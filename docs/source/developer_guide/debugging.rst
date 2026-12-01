@@ -168,6 +168,21 @@ validator also runs ``hgraph-graph`` at the paused sink, follows its
 ``switched`` connection to ``switch_`` and requires the replayed value
 ``4 [modified]``.
 
+The LLDB validator also checks the scalar ``Out`` and ``In`` summaries:
+published, retained, null and invalid states.  The ``In`` cases read through an
+input link, and cover an active input, a passive input, a link to an unwritten
+output, a link to a nullable output and the borrowed nullable view of a plain
+output.  The fixture exits with status 6 if the runtime does not agree with the
+state each case is named for, so ``hgraph.debugger_fixture`` fails even where no
+debugger runs.
+
+The macOS leg of ``.github/workflows/native-cpp.yml`` enables the option, on
+both the hosted and the self-hosted runner, and so runs
+``hgraph.debugger_lldb``.  A local macOS ``lldb`` also needs permission to
+debug processes.  A non-interactive session whose account lacks that permission
+fails at ``run`` with ``cannot get permission to debug processes``; this does
+not exercise the printers either.
+
 Some VM security configurations deny ``ptrace``.  In that environment GDB may
 load both scripts successfully but fail with ``Couldn't get registers`` before
 the fixture breakpoint.  Use a native Linux host or the required Linux CI gate
