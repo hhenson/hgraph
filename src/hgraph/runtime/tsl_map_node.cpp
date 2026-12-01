@@ -609,7 +609,7 @@ namespace hgraph
                     throw std::invalid_argument("tsl_map_node multiplexed input indices must be unique");
                 }
                 seen_mux_inputs.push_back(mux_index);
-                const auto *schema = TypeRegistry::instance().dereference(input_fields[mux_index].type);
+                const auto *schema = input_fields[mux_index].type;
                 if (schema == nullptr || schema->kind != TSTypeKind::TSL || !schema->is_unbounded_tsl()) {
                     throw std::invalid_argument("tsl_map_node multiplexed input index must "
                                                 "select a dynamic TSL input field");

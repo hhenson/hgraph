@@ -522,6 +522,40 @@ def test_native_map_lifted_kernel_grows_dynamic_tsl_output():
     check(result == [{0: 11}, {1: 22}, {0: 103}], f"dynamic TSL map: {result}")
 
 
+def test_native_lifted_map_publishes_and_withdraws_dynamic_lists():
+    dynamic = TSL[TS[int], Size[-1]]
+
+    @graph
+    def negate(source: dynamic) -> dynamic:
+        return hg.map_("neg_", source)
+
+    @hg.compute_node
+    def publish(action: TS[int], _output: TSL = None) -> dynamic:
+        if action.value < 0:
+            _output.invalidate()
+        elif action.value == 0:
+            _output.resize(0)
+        else:
+            return (2, 3)
+
+    @hg.compute_node(valid=())
+    def observe(mapped: dynamic) -> TS[bool]:
+        return mapped.valid
+
+    @graph
+    def app(action: TS[int]) -> TS[bool]:
+        return observe(negate(publish(action)))
+
+    empty = hg.TSLDelta(size_modified=0)
+    assert eval_node(negate, [None, empty, empty, {0: 2, 1: 3}, empty]) == [
+        None, hg.TSLDelta(), None, hg.TSLDelta({0: -2, 1: -3}, size_modified=2),
+        hg.TSLDelta(removed={0, 1}, size_modified=0),
+    ]
+    assert eval_node(app, [None, 0, 0, 2, 0, -1, -1, 0, 2, -1]) == [
+        None, True, None, True, True, False, None, True, True, False,
+    ]
+
+
 def test_native_dynamic_tsl_map_runs_python_child_nodes_by_index():
     @hg.compute_node
     def combine(
