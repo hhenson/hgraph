@@ -168,9 +168,13 @@ detaches the observer set before it calls ``source_invalidated``, so the
 subscriber drops the handle whose tracking record is invalidating then
 and never unsubscribes through it again. Without that, a later ``REF``
 tick unsubscribes through a stale handle, which is a use-after-free once
-the branch slot is reused. Collection skips outputs that are no longer
-alive at the reference time. The interior from-``REF`` alternative's
-source and per-leaf observers follow the same rule.
+the branch slot is reused. After rebinding, the subscriber rereads the
+current reference because a child rebind can invalidate a sibling's
+peer. A live forwarding output stays observed while its current target
+is unavailable, so its next retarget wakes the subscriber. In an
+interior from-``REF`` alternative, leaf invalidation also clears the
+cached root identity so a rebuilt bundle or list at the same address
+gets fresh leaf subscriptions.
 
 The target endpoint is not necessarily a single link. A
 ``TimeSeriesReference`` can describe a non-peered structure whose

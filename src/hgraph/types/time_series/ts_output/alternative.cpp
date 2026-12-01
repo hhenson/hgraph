@@ -947,18 +947,13 @@ namespace hgraph::detail
         }
 
         void collect_forwarding_reference_sources(const TimeSeriesReference &reference,
-                                                  DateTime modified_time,
                                                   std::vector<TSOutputHandle> &sources)
         {
             if (reference.is_peered())
             {
                 const auto &source = TSOutputAlternativeStore::peered_reference_target(reference);
                 if (!source.bound()) { return; }
-                auto view = source.view(modified_time);
-                // A retired owner (a stopped switch_ branch) may still hold the
-                // output; observing it would keep a handle its owner will free.
-                if (!ts_data_alive_at(view.data_view().borrowed_ref(), modified_time)) { return; }
-                if (!view.forwarding()) { return; }
+                if (!source.view(MIN_DT).forwarding()) { return; }
                 if (std::ranges::none_of(sources, [&](const TSOutputHandle &existing) {
                         return existing.same_as(source);
                     }))
@@ -970,7 +965,7 @@ namespace hgraph::detail
             if (!reference.is_non_peered()) { return; }
             for (const auto &item : reference.items())
             {
-                collect_forwarding_reference_sources(item, modified_time, sources);
+                collect_forwarding_reference_sources(item, sources);
             }
         }
 
@@ -2064,16 +2059,14 @@ namespace hgraph::detail
             auto target = data.view();
             validate_adapter_clocks(target, image);
             auto source_view = source.view(time);
-            std::vector<TSOutputHandle> next_reference_sources;
             if (source_view.valid())
             {
                 const auto value = source_view.value();
-                const auto &reference = value.checked_as<TimeSeriesReference>();
+                const auto reference = value.checked_as<TimeSeriesReference>();
                 restore_from_ref_reference(descriptor.plan, target, reference, image, time);
-                collect_forwarding_reference_sources(reference, time, next_reference_sources);
             }
             else { restore_from_ref_output(descriptor.plan, target, {}, image); }
-            replace_reference_sources(std::move(next_reference_sources));
+            refresh_reference_sources(time);
         }
 
       private:
@@ -2124,8 +2117,18 @@ namespace hgraph::detail
             reference_sources.clear();
         }
 
-        void replace_reference_sources(std::vector<TSOutputHandle> next)
+        // Rebinding can invalidate a peer or synchronously refresh this alternative.
+        // Read the current designation after callbacks return. No borrowed handle
+        // crosses a callback between collection and registration.
+        void refresh_reference_sources(DateTime time)
         {
+            std::vector<TSOutputHandle> next;
+            const auto current = source.view(time);
+            if (current.valid())
+            {
+                const auto value = current.value();
+                collect_forwarding_reference_sources(value.checked_as<TimeSeriesReference>(), next);
+            }
             unsubscribe_reference_sources();
             reference_sources = std::move(next);
             for (const auto &observed : reference_sources)
@@ -2143,16 +2146,14 @@ namespace hgraph::detail
             if (!source_view.valid())
             {
                 unbind_from_ref_data(descriptor.plan, target, modified_time);
-                replace_reference_sources({});
-                return;
             }
-
-            const auto  source_value = source_view.value();
-            const auto &reference = source_value.checked_as<TimeSeriesReference>();
-            std::vector<TSOutputHandle> next_reference_sources;
-            collect_forwarding_reference_sources(reference, modified_time, next_reference_sources);
-            apply_reference_to_from_ref_data(descriptor.plan, target, reference, modified_time);
-            replace_reference_sources(std::move(next_reference_sources));
+            else
+            {
+                const auto value = source_view.value();
+                const auto reference = value.checked_as<TimeSeriesReference>();
+                apply_reference_to_from_ref_data(descriptor.plan, target, reference, modified_time);
+            }
+            refresh_reference_sources(modified_time);
         }
     };
 
@@ -2234,8 +2235,12 @@ namespace hgraph::detail
                 if (owner != nullptr) { owner->refresh_leaf(path, modified_time); }
             }
 
-            /** The leaf's source has detached this notifier; forget it. */
-            void source_invalidated(const TSDataTracking *) noexcept override { subscribed.reset(); }
+            void source_invalidated(const TSDataTracking *) noexcept override
+            {
+                subscribed.reset();
+                // A rebuilt bundle or list can occupy the same address.
+                owner->leaf_root.reset();
+            }
 
             InteriorFromRefAlternativeState *owner{nullptr};
             /// Child positions from the plan root to the reference leaf.
