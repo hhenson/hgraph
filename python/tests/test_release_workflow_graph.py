@@ -90,6 +90,20 @@ def test_extension_read_permissions_are_granted_to_each_job():
         assert job["permissions"] == {"actions": "read", "contents": "read"}
 
 
+def test_native_macos_selects_openssl_3_before_configuring_curl():
+    steps = workflow("native-cpp.yml")["jobs"]["native-cpp"]["steps"]
+    select = next(i for i, step in enumerate(steps)
+                  if step.get("name") == "Select OpenSSL 3 on macOS")
+    configure = next(i for i, step in enumerate(steps)
+                     if step.get("name") == "Configure native C++ tests")
+    assert select < configure
+    step = steps[select]
+    assert step["if"] == "runner.os == 'macOS'"
+    assert "brew list --versions openssl@3 >/dev/null || brew install openssl@3" in step["run"]
+    assert 'OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)' in step["run"]
+    assert '>> "$GITHUB_ENV"' in step["run"]
+
+
 def test_core_and_extensions_use_one_immutable_manylinux_image():
     core = workflow("release-wheels.yml")["jobs"]["build-linux-wheel"]["container"]["image"]
     extension = workflow("build-extension-wheel.yml")["jobs"]["linux"]["container"]["image"]
