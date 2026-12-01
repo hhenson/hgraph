@@ -34,13 +34,13 @@ namespace hgraph::python_bridge
             return current_value_to_python(*type.ops(), memory, form);
         }
 
-        [[nodiscard]] nb::object child_delta_to_python(TSRoleTypeRef type, const void *memory, DateTime evaluation_time)
+        [[nodiscard]] nb::object child_delta_to_python(const TSDataView &child, DateTime evaluation_time)
         {
-            if (!type || memory == nullptr) { return {}; }
-            const auto &ops      = *type.ops();
-            const auto *tracking = ops.tracking_impl(ops.context, memory);
+            if (!child.valid()) { return {}; }
+            const auto &ops      = child.ops();
+            const auto *tracking = ops.tracking_impl(ops.context, child.data());
             if (tracking == nullptr || tracking->last_modified_time != evaluation_time) { return {}; }
-            return published_child_delta(ops, memory, evaluation_time);
+            return published_child_delta(ops, child.data(), evaluation_time);
         }
 
         // -- endpoint shapes -----------------------------------------------------------
@@ -89,8 +89,7 @@ namespace hgraph::python_bridge
             {
                 const auto &field = schema.fields()[index];
                 if (field.name == nullptr) { continue; }
-                auto child_delta = child_delta_to_python(seams::input_child_type(context, memory, index),
-                                                         seams::input_child_memory(context, memory, index),
+                auto child_delta = child_delta_to_python(seams::input_child_delta_source(context, memory, index),
                                                          evaluation_time);
                 if (child_delta.is_valid()) { result[nb::str{field.name}] = child_delta; }
             }
@@ -103,8 +102,7 @@ namespace hgraph::python_bridge
             nb::dict result;
             for (std::size_t index = 0, count = seams::input_child_count(context); index < count; ++index)
             {
-                auto child_delta = child_delta_to_python(seams::input_child_type(context, memory, index),
-                                                         seams::input_child_memory(context, memory, index),
+                auto child_delta = child_delta_to_python(seams::input_child_delta_source(context, memory, index),
                                                          evaluation_time);
                 if (child_delta.is_valid()) { result[nb::int_{index}] = child_delta; }
             }
@@ -194,6 +192,33 @@ namespace hgraph::python_bridge
             result[nb::str{"modified"}] = std::move(modified);
             return result;
         }
+
+        [[nodiscard]] nb::object target_link_key_set_to_python(const void *context, const void *memory)
+        {
+            return value_to_python(seams::target_link_set_target_view(context, memory));
+        }
+
+        [[nodiscard]] nb::object target_link_key_set_value_as_delta_to_python(const void *context, const void *memory)
+        {
+            return value_as_delta_to_python(seams::target_link_set_target_view(context, memory));
+        }
+
+        [[nodiscard]] nb::object target_link_set_delta_to_python(const void *context, const void *memory,
+                                                                 DateTime evaluation_time)
+        {
+            if (!seams::target_link_transition(context, memory, evaluation_time))
+            {
+                return delta_value_to_python(seams::target_link_set_target_view(context, memory), evaluation_time);
+            }
+            nb::set added;
+            nb::set removed;
+            for (const auto &key : seams::target_link_added_set_keys(context, memory)) { added.add(to_python(key)); }
+            for (const auto &key : seams::target_link_removed_set_keys(context, memory)) { removed.add(to_python(key)); }
+            nb::dict result;
+            result[nb::str{"added"}] = std::move(added);
+            result[nb::str{"removed"}] = std::move(removed);
+            return result;
+        }
     }  // namespace
 
     void fill_ts_input_conversions(PythonOps::TSData &section) noexcept
@@ -212,5 +237,8 @@ namespace hgraph::python_bridge
         section.target_link_to_python            = &to_python_slot<&target_link_to_python>;
         section.target_link_delta_to_python      = &ts_delta_to_python_slot<&target_link_delta_to_python>;
         section.target_link_dict_delta_to_python = &ts_delta_to_python_slot<&target_link_dict_delta_to_python>;
+        section.target_link_key_set_to_python = &to_python_slot<&target_link_key_set_to_python>;
+        section.target_link_key_set_value_as_delta_to_python = &to_python_slot<&target_link_key_set_value_as_delta_to_python>;
+        section.target_link_set_delta_to_python = &ts_delta_to_python_slot<&target_link_set_delta_to_python>;
     }
 }  // namespace hgraph::python_bridge
