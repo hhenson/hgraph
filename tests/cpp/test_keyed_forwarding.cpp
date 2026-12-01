@@ -10,6 +10,7 @@
 #include <hgraph/util/scope.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
 
 #include <array>
 #include <chrono>
@@ -607,6 +608,33 @@ namespace
         CHECK(after.valid());
         CHECK(set_keys(after.as_dict().keys()) == std::set<Int>{1});
         CHECK(resolve_forwarding_source(inner.view(next)).handle().same_as(producer.view(next).handle()));
+    }
+
+    TEST_CASE("Keyed delta write-through requires a bound producer", "[keyed-forwarding]")
+    {
+        const auto *schema = book_schema();
+        const auto endpoint = TSEndpointSchema::peered(schema);
+        TSOutput producer{schema}, inner{endpoint}, outer{endpoint};
+        const auto delta = dict_delta<Int, N>({{1, 10}});
+        constexpr auto error = "TSInput target-link delta write-through requires a bound target output";
+
+        outer.view(MIN_ST).bind_forwarding_target(inner.view(MIN_ST));
+        REQUIRE(outer.view(MIN_ST).forwarding_bound());
+        REQUIRE_FALSE(inner.view(MIN_ST).forwarding_bound());
+        CHECK_THROWS_WITH(apply_delta(outer.view(MIN_ST), delta.view()), error);
+        CHECK_THROWS_WITH(apply_observed_delta(outer.view(MIN_ST), delta.view()), error);
+
+        const auto attach = MIN_ST + MIN_TD;
+        inner.view(attach).bind_forwarding_target(producer.view(attach));
+        REQUIRE_FALSE(outer.view(attach).valid());
+        apply_delta(outer.view(attach), delta.view());
+        REQUIRE(producer.view(attach).valid());
+
+        const auto next = attach + MIN_TD;
+        const auto observed = dict_delta<Int, N>({{2, 20}});
+        apply_observed_delta(outer.view(next), observed.view());
+        const auto owned = producer.view(next);
+        CHECK(set_keys(owned.as_dict().keys()) == std::set<Int>{1, 2});
     }
 
     TEST_CASE("Keyed forwarding rejects cycles without disturbing the existing binding", "[keyed-forwarding]")

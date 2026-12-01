@@ -1362,7 +1362,7 @@ namespace hgraph::detail
 
         /**
          * Delta write-through (the copy/move pattern extended): a delta
-         * applied to a forwarding endpoint lands on the TARGET output through
+         * applied to a forwarding endpoint lands on its producer through
          * its own ops - python map_ children apply canonical deltas to their
          * re-homed terminals.
          */
@@ -1370,7 +1370,7 @@ namespace hgraph::detail
         {
             const auto *link =
                 target_link_storage_at(*static_cast<const TSInputTargetLinkContext *>(context), out.data_view().data());
-            if (link == nullptr || !link->target_output().bound())
+            if (link == nullptr || !link->producer_output().bound())
             {
                 throw std::logic_error("TSInput target-link delta write-through requires a bound target output");
             }
