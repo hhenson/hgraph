@@ -139,7 +139,8 @@ namespace {
                 throw std::invalid_argument("map_: multiplexed indices must be unique");
             }
             const auto *collection = checked_map_collection(schemas[index], schema);
-            if constexpr (std::is_same_v<Spec, MeshNodeSpec>) {
+            if (std::is_same_v<Spec, MeshNodeSpec> ||
+                (std::is_same_v<Spec, TslMapNodeSpec> && schemas[index]->kind == TSTypeKind::REF)) {
                 inputs[index] = graph_wiring_detail::adapt_source_for_input(w, collection, std::move(inputs[index]));
                 schemas[index] = inputs[index].schema;
             }
