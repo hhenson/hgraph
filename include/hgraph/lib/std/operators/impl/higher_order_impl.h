@@ -3469,6 +3469,7 @@ namespace hgraph::stdlib
             node_schema.input_schema = input_schema;
             node_schema.output_schema = plan->output_schema;
             node_schema.node_kind = NodeKind::Compute;
+            if (plan->dynamic) { node_schema.valid_inputs = std::vector<std::size_t>{}; }
 
             const LiftedKernel *kernel = plan->kernel;
             std::vector<bool> multiplexed = plan->multiplexed;
@@ -3486,11 +3487,23 @@ namespace hgraph::stdlib
                     std::size_t runtime_size = dynamic ? 0 : size;
                     if (dynamic)
                     {
+                        bool has_valid_empty_source = false;
                         for (std::size_t arg = 0; arg < multiplexed.size(); ++arg)
                         {
                             if (!multiplexed[arg]) { continue; }
                             auto input = bundle[arg];
-                            runtime_size = std::max(runtime_size, input.as_list().size());
+                            const auto length = input.as_list().size();
+                            runtime_size = std::max(runtime_size, length);
+                            has_valid_empty_source = has_valid_empty_source || (length == 0 && input.valid());
+                        }
+                        if (runtime_size == 0)
+                        {
+                            if (has_valid_empty_source) {
+                                output.resize(0);
+                            } else if (output_root.valid() || output.size() != 0) {
+                                static_cast<void>(output_root.begin_mutation(evaluation_time).invalidate());
+                            }
+                            return;
                         }
                         // The output list tracks the longest source, in both
                         // directions: a shrinking source truncates it
