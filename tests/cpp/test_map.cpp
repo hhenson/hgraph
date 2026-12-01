@@ -4195,6 +4195,18 @@ TEST_CASE("compiled map: dynamic lists broadcast whole ports and pass their inde
                       dynamic_list_delta<TS<Int>>({{0, 13}, {1, 24}})));
 }
 
+TEST_CASE("compiled map: a published empty dynamic list produces a valid empty result", "[map]")
+{
+    using namespace hgraph;
+    const auto empty = dynamic_list_delta<TS<Int>>({}, {}, 0);
+    CHECK_OUTPUT(eval_node<CompiledListMap>(
+        values<Value>(none, empty, empty, dynamic_list_delta<TS<Int>>({{0, 2}, {1, 3}}, {}, 2), empty),
+        values<Int>(2, 2, 2, 2, 2)),
+        values<Value>(none, dynamic_list_delta<TS<Int>>({}), none,
+                      dynamic_list_delta<TS<Int>>({{0, 4}, {1, 6}}, {}, 2),
+                      dynamic_list_delta<TS<Int>>({}, {0, 1}, 0)));
+}
+
 
 TEST_CASE("compiled map preserves a growing position when its producer withdraws")
 {

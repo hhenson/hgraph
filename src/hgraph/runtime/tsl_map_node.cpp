@@ -164,6 +164,7 @@ namespace hgraph
             /** An outer source re-pointed: every child's boundary may have moved. */
             bool        bindings_changed{false};
             std::size_t runtime_size{0};
+            bool        has_valid_empty_source{false};
             /** Logical indices some multiplexed source gained or lost this cycle.
                 Only children at those indices see a different boundary -- an
                 element that now exists, or no longer does -- so only they are
@@ -195,6 +196,7 @@ namespace hgraph
                 auto              source      = root_input.indexed_child_at(outer_index).bound_output();
                 const std::size_t size        = source.bound() ? source.as_list().size() : 0;
                 status.runtime_size           = std::max(status.runtime_size, size);
+                status.has_valid_empty_source = status.has_valid_empty_source || (size == 0 && source.valid());
                 if (sizes_initialized && size != storage.multiplexed_sizes[mux])
                 {
                     status.resized_begin = std::min(status.resized_begin, std::min(size, storage.multiplexed_sizes[mux]));
@@ -301,6 +303,10 @@ namespace hgraph
                 const auto child_count = context.spec.partition.child_count(sources.runtime_size);
                 if (child_count < storage.live_count) {
                     retire_tsl_map_entries(view, storage, child_count, sources.runtime_size, evaluation_time);
+                } else if (sources.runtime_size == 0 && sources.has_valid_empty_source && view.has_output()) {
+                    // No child can publish the empty result. Resizing an already valid empty list is silent.
+                    auto output = view.output(evaluation_time);
+                    output.as_list().resize(0);
                 }
                 // Preserve ordinary grow-on-child-write behavior. A worker
                 // that loses no child may still need to discard unowned tail

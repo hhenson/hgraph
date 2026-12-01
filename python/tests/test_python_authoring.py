@@ -467,6 +467,21 @@ def test_native_map_truncates_a_dynamic_tsl_output_with_its_source():
     check(result == [{0: 11, 1: 22}, {1: hg.REMOVE}], f"map truncation: {result}")
 
 
+def test_native_map_publishes_an_initial_empty_dynamic_tsl():
+    @graph
+    def app(values: TSL[TS[int], Size[-1]]) -> TSL[TS[int], Size[-1]]:
+        return hg.map_(lambda value: value + 2, values)
+
+    empty = hg.TSLDelta(size_modified=0)
+    assert eval_node(app, [None, empty, empty, {0: 2, 1: 4}, empty]) == [
+        None,
+        hg.TSLDelta(),
+        None,
+        hg.TSLDelta({0: 4, 1: 6}, size_modified=2),
+        hg.TSLDelta(removed={0, 1}, size_modified=0),
+    ]
+
+
 def test_native_map_lifted_kernel_grows_dynamic_tsl_output():
     @graph
     def app(
