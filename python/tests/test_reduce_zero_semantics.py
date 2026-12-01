@@ -305,3 +305,26 @@ def test_ordered_reduce_retains_delayed_source_schedules():
     assert eval_node(_ordered_delayed_reduce, [{0: 1}] + [None] * 9, [0] + [None] * 9) == [
         None, None, None, None, None, 42, None, None, 43, None
     ]
+
+
+def test_ordered_reduce_resolves_selected_reference_zero():
+    @hg.compute_node
+    def select_zero(
+        select_right: TS[bool], left: hg.REF[TS[int]], right: hg.REF[TS[int]]
+    ) -> hg.REF[TS[int]]:
+        return (right if select_right.value else left).value
+
+    @graph
+    def ordered_reduce(
+        values: TSD[int, TS[int]], left: TS[int], right: TS[int], select_right: TS[bool]
+    ) -> TS[int]:
+        zero = select_zero(select_right, left, right)
+        return hg.reduce(hg.add_, values, zero, is_associative=False)
+
+    assert eval_node(
+        ordered_reduce,
+        [{0: 1, 1: 2}, None],
+        [100, None],
+        [1_000, None],
+        [False, True],
+    ) == [103, 1_003]
