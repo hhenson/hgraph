@@ -169,6 +169,14 @@ def run(debugger, _command, exe_ctx, result, _internal_dict):
             actual = _summary(_global(target, "fixture_" + name))
             if actual != expected:
                 raise RuntimeError("{}: expected {}, got {}".format(name, expected, actual))
+        for name, expected in (("modified", "7 [modified]"), ("retained", "7"),
+                               ("passive_modified", "7 [modified]"), ("passive_retained", "7"),
+                               ("invalid", "<invalid>"),
+                               ("null_modified", "null [modified]"), ("null_retained", "null"),
+                               ("borrowed_modified", "7 [modified]"), ("borrowed_retained", "7")):
+            actual = _summary(_global(target, "fixture_in_" + name))
+            if actual != expected:
+                raise RuntimeError("input {}: expected {}, got {}".format(name, expected, actual))
 
         input_view = _global(target, "fixture_ts_input_view")
         output_view = _global(target, "fixture_ts_output_view")
