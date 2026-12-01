@@ -74,7 +74,8 @@ def test_host_upload_retries_failures_without_weakening_the_artifact_gate():
     assert second["continue-on-error"] == "true"
     assert last["if"] == "steps.upload_second.outcome == 'failure'"
     assert "continue-on-error" not in last
-    assert first["with"] == second["with"] == last["with"]
+    assert "overwrite" not in first["with"]
+    assert second["with"] == last["with"] == {**first["with"], "overwrite": "true"}
     assert last["with"]["if-no-files-found"] == "error"
     for previous, attempt, delay in ((first, second, "sleep 10"),
                                      (second, last, "sleep 30")):

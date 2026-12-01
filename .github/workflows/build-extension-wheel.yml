@@ -153,6 +153,7 @@ jobs:
           name: ${{ inputs.package }}-distribution-wheel-${{ inputs.os }}
           path: ${{ inputs.package }}-dist/*.whl
           if-no-files-found: error
+          overwrite: true
       - name: Wait before final upload attempt
         if: steps.upload_second.outcome == 'failure'
         shell: bash
@@ -163,6 +164,7 @@ jobs:
           name: ${{ inputs.package }}-distribution-wheel-${{ inputs.os }}
           path: ${{ inputs.package }}-dist/*.whl
           if-no-files-found: error
+          overwrite: true
 
   linux:
     permissions:
