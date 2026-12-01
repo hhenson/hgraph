@@ -708,7 +708,7 @@ namespace hgraph::stdlib
                 {
                     return;
                 }
-                bind_graph_output(resolution, context.args[2].port.schema, "V");
+                bind_output_like_arg(resolution, context, 2, "V");
             }
 
             static WiringPortRef compose(
