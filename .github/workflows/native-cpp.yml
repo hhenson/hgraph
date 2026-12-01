@@ -105,9 +105,11 @@ jobs:
           brew list --versions openssl@3 >/dev/null || brew install openssl@3
           openssl_root="$(brew --prefix openssl@3)"
           echo "OPENSSL_ROOT_DIR=$openssl_root" >> "$GITHUB_ENV"
-          # Some dependencies add Homebrew's shared include directory before
-          # OpenSSL's include directory; prefer matching OpenSSL 3 headers.
-          echo "CPATH=$openssl_root/include${CPATH:+:$CPATH}" >> "$GITHUB_ENV"
+          # CMake also passes the original path as -isystem; a separate copy
+          # keeps CPATH ahead of Homebrew's shared OpenSSL 4 headers.
+          mkdir -p "$RUNNER_TEMP/hgraph-openssl-include"
+          cp -R "$openssl_root/include/openssl" "$RUNNER_TEMP/hgraph-openssl-include/"
+          echo "CPATH=$RUNNER_TEMP/hgraph-openssl-include${CPATH:+:$CPATH}" >> "$GITHUB_ENV"
       - name: Configure GCC 14 on Linux
         if: runner.os == 'Linux'
         shell: bash

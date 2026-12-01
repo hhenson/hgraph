@@ -102,7 +102,8 @@ def test_native_macos_selects_openssl_3_before_configuring_curl():
     assert "brew list --versions openssl@3 >/dev/null || brew install openssl@3" in step["run"]
     assert 'openssl_root="$(brew --prefix openssl@3)"' in step["run"]
     assert 'OPENSSL_ROOT_DIR=$openssl_root' in step["run"]
-    assert 'CPATH=$openssl_root/include${CPATH:+:$CPATH}' in step["run"]
+    assert 'cp -R "$openssl_root/include/openssl"' in step["run"]
+    assert 'CPATH=$RUNNER_TEMP/hgraph-openssl-include${CPATH:+:$CPATH}' in step["run"]
     assert '>> "$GITHUB_ENV"' in step["run"]
 
 
