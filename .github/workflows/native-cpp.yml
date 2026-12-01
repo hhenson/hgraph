@@ -103,7 +103,11 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           brew list --versions openssl@3 >/dev/null || brew install openssl@3
-          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          openssl_root="$(brew --prefix openssl@3)"
+          echo "OPENSSL_ROOT_DIR=$openssl_root" >> "$GITHUB_ENV"
+          # Some dependencies add Homebrew's shared include directory before
+          # OpenSSL's include directory; prefer matching OpenSSL 3 headers.
+          echo "CPATH=$openssl_root/include${CPATH:+:$CPATH}" >> "$GITHUB_ENV"
       - name: Configure GCC 14 on Linux
         if: runner.os == 'Linux'
         shell: bash
