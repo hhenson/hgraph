@@ -329,6 +329,97 @@ namespace
         }
     };
 
+    struct PublishOrWithdrawList
+    {
+        static void eval(In<"value", TS<Int>> value, Out<TSL<TS<Int>>> out)
+        {
+            if (value.value() < 0) { static_cast<void>(out.begin_mutation(out.evaluation_time()).invalidate()); }
+            else if (value.value() == 0) { out.resize(0); }
+            else { out[0].set(value.value()); }
+        }
+    };
+
+    struct ObserveMappedListValidity
+    {
+        static void eval(In<"mapped", TSL<TS<Int>>, InputValidity::Unchecked> mapped, Out<TS<Bool>> out)
+        {
+            out.set(mapped.valid());
+        }
+    };
+
+    struct CompiledListMapValidity
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> value)
+        {
+            auto source = wire<PublishOrWithdrawList>(w, value);
+            auto mapped = compiled::map_(w, source.erased(), {}, compile_subgraph<MappedWithdrawNegative>(w));
+            return wire<ObserveMappedListValidity>(w, Port<TSL<TS<Int>>>{w, std::move(mapped)});
+        }
+    };
+
+    using GrowingIntList = TSL<TS<Int>>;
+
+    struct LiftedNegateList
+    {
+        static Port<GrowingIntList> compose(Wiring &w, Port<GrowingIntList> source)
+        {
+            return wire<stdlib::map_>(w, fn<stdlib::neg_>(), source).as<GrowingIntList>();
+        }
+    };
+
+    struct LiftedListMapValidity
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> value)
+        {
+            return wire<ObserveMappedListValidity>(w, LiftedNegateList::compose(w, wire<PublishOrWithdrawList>(w, value)));
+        }
+    };
+
+    struct ChooseGrowingListReference
+    {
+        static void eval(In<"connected", TS<Bool>> connected,
+                         In<"source", REF<GrowingIntList>, InputActivity::Passive, InputValidity::Unchecked> source,
+                         Out<REF<GrowingIntList>> out)
+        {
+            out.set(connected.value() ? source.value() : TimeSeriesReference::empty_reference());
+        }
+    };
+
+    struct CompiledReferencedListMapValidity
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Bool>> connected, Port<GrowingIntList> source)
+        {
+            auto reference = wire<ChooseGrowingListReference>(w, connected, source);
+            auto mapped = compiled::map_(w, reference.erased(), {}, compile_subgraph<MappedWithdrawNegative>(w));
+            return wire<ObserveMappedListValidity>(w, Port<GrowingIntList>{w, std::move(mapped)});
+        }
+    };
+
+    template <bool Connected> struct GrowingListSwitchBranch
+    {
+        static Port<GrowingIntList> compose(Wiring &, Port<GrowingIntList> source, Port<GrowingIntList> absent)
+        {
+            if constexpr (Connected) { return source; }
+            return absent;
+        }
+    };
+
+    struct CompiledSwitchedListMapValidity
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Bool>> connected, Port<GrowingIntList> source,
+                                     Port<GrowingIntList> absent)
+        {
+            auto switched = compiled::switch_(w, connected.erased(), std::array{source.erased(), absent.erased()},
+                {{Value{true}, compile_subgraph<GrowingListSwitchBranch<true>>(w)},
+                 {Value{false}, compile_subgraph<GrowingListSwitchBranch<false>>(w)}});
+            if (switched.schema->kind != TSTypeKind::REF) {
+                throw std::logic_error("compiled switch must expose the selected list reference");
+            }
+            auto mapped = compiled::map_(w, std::move(switched), {}, compile_subgraph<MappedWithdrawNegative>(w));
+            return wire<ObserveMappedListValidity>(w, Port<GrowingIntList>{w, std::move(mapped)});
+        }
+    };
+
     struct MapSinkGraph
     {
         static constexpr auto name = "map_sink_graph";
@@ -4193,6 +4284,50 @@ TEST_CASE("compiled map: dynamic lists broadcast whole ports and pass their inde
         values<Value>(dynamic_list_delta<TS<Int>>({{0, 10}, {1, 20}}, {}, 2), none), values<Int>(2, 3)),
         values<Value>(dynamic_list_delta<TS<Int>>({{0, 12}, {1, 23}}, {}, 2),
                       dynamic_list_delta<TS<Int>>({{0, 13}, {1, 24}})));
+}
+
+TEST_CASE("compiled map: a published empty dynamic list produces a valid empty result", "[map]")
+{
+    using namespace hgraph;
+    const auto empty = dynamic_list_delta<TS<Int>>({}, {}, 0);
+    CHECK_OUTPUT(eval_node<CompiledListMap>(
+        values<Value>(none, empty, empty, dynamic_list_delta<TS<Int>>({{0, 2}, {1, 3}}, {}, 2), empty),
+        values<Int>(2, 2, 2, 2, 2)),
+        values<Value>(none, dynamic_list_delta<TS<Int>>({}), none,
+                      dynamic_list_delta<TS<Int>>({{0, 4}, {1, 6}}, {}, 2),
+                      dynamic_list_delta<TS<Int>>({}, {0, 1}, 0)));
+}
+
+TEST_CASE("compiled map: withdrawing a dynamic list withdraws the mapped result", "[map]")
+{
+    using namespace hgraph;
+    CHECK_OUTPUT(eval_node<CompiledListMapValidity>(values<Int>(none, 0, -1, -1, 0, 3, -1, 0)),
+                 values<Bool>(none, true, false, none, true, true, false, true));
+}
+
+TEST_CASE("lifted map: empty dynamic lists publish and withdrawn lists become invalid", "[map]")
+{
+    stdlib::register_standard_operators();
+    const auto empty = dynamic_list_delta<TS<Int>>({}, {}, 0);
+    CHECK_OUTPUT(eval_node<LiftedNegateList>(values<Value>(
+                     none, empty, empty, dynamic_list_delta<TS<Int>>({{0, 2}, {1, 3}}, {}, 2), empty)),
+                 values<Value>(none, dynamic_list_delta<TS<Int>>({}), none,
+                               dynamic_list_delta<TS<Int>>({{0, -2}, {1, -3}}, {}, 2),
+                               dynamic_list_delta<TS<Int>>({}, {0, 1}, 0)));
+    CHECK_OUTPUT(eval_node<LiftedListMapValidity>(values<Int>(none, 0, 0, 2, 0, -1, -1, 0, 2, -1)),
+                 values<Bool>(none, true, none, true, true, false, none, true, true, false));
+}
+
+TEST_CASE("compiled map: dynamic list references can withdraw and reconnect", "[map]")
+{
+    const auto connected = values<Bool>(true, false, none, true);
+    const auto expected = values<Bool>(true, false, none, true);
+    for (const auto &initial : {dynamic_list_delta<TS<Int>>({}, {}, 0),
+                                dynamic_list_delta<TS<Int>>({{0, 2}, {1, 3}}, {}, 2)}) {
+        const auto source = values<Value>(initial);
+        CHECK_OUTPUT(eval_node<CompiledReferencedListMapValidity>(connected, source), expected);
+        CHECK_OUTPUT(eval_node<CompiledSwitchedListMapValidity>(connected, source, values<Value>(none)), expected);
+    }
 }
 
 

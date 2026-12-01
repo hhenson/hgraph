@@ -159,30 +159,30 @@ TEST_CASE("Saved REF to a forwarding branch output survives branch retirement an
           "[reference][switch][hgraph#1938]")
 {
     stdlib::register_standard_operators();
-    // Branch 0 is saved, switch_ retires it at 1, and the REF is overwritten
-    // with branch 1's forwarding output at 3.
+    // Branch 0 remains readable during retirement at 1 and expires at 2.
+    // At 3 the REF is overwritten with branch 1's forwarding output.
     CHECK_OUTPUT(eval_node<SavedRefToForwardingBranch>(
                      values<Int>(0, 1, none, none, none),
                      values<Value>(dict_delta<Int, N>({{1, 10}}), none, none, none, none),
                      values<Value>(dict_delta<Int, N>({{2, 20}, {3, 30}}), none, none, none, none),
                      values<Bool>(true, false, false, true, false),
                      values<Int>(0, 1, 2, 3, 4)),
-                 values<Int>(1, -1, -1, 2, 2));
+                 values<Int>(1, 1, -1, 2, 2));
 }
 
 TEST_CASE("Saved REF to a forwarding branch output survives branch slot reuse and an overwrite",
           "[reference][switch][hgraph#1938]")
 {
     stdlib::register_standard_operators();
-    // Switching 0 -> 1 -> 0 rebuilds branch 0 in the slot the saved output
-    // lived in; the overwrite at 3 names the rebuilt branch's output.
+    // The saved REF is readable during retirement at 1 and stays expired
+    // after branch 0's slot is reused at 2, until the overwrite at 3.
     CHECK_OUTPUT(eval_node<SavedRefToForwardingBranch>(
                      values<Int>(0, 1, 0, none, none),
                      values<Value>(dict_delta<Int, N>({{1, 10}}), none, none, none, dict_delta<Int, N>({{4, 40}})),
                      values<Value>(dict_delta<Int, N>({{2, 20}, {3, 30}}), none, none, none, none),
                      values<Bool>(true, false, false, true, false),
                      values<Int>(0, 1, 2, 3, 4)),
-                 values<Int>(1, -1, -1, 1, 2));
+                 values<Int>(1, 1, -1, 1, 2));
 }
 
 TEST_CASE("Saved REF to a reduce_ output survives branch retirement and an overwrite",
