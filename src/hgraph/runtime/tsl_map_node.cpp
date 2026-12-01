@@ -248,12 +248,12 @@ namespace hgraph
          *
          * Truncation is the dynamic-TSL removal shape (RFC 0031): the surplus
          * children are the tail, so they stop and destroy in reverse index
-         * order before the owned output list is shortened to match. A later
+         * order before the owned output list is shortened or withdrawn. A later
          * re-grow constructs a fresh child, exactly as the keyed maps do on
          * re-insertion.
          */
         void retire_tsl_map_entries(const NodeView &view, TslMapNodeStorage &storage,
-                                    std::size_t child_count, std::size_t runtime_size, DateTime evaluation_time) {
+                                    std::size_t child_count, const TslMapSourceStatus &sources, DateTime evaluation_time) {
             FirstExceptionRecorder failures;
             for (std::size_t index = storage.live_count; index-- > child_count;) {
                 auto *entry = storage.entries.entry_at(index);
@@ -268,7 +268,15 @@ namespace hgraph
             }
             storage.live_count = child_count;
             auto output = view.has_output() ? view.output(evaluation_time) : TSOutputView{};
-            if (output.bound()) { failures.capture([&] { output.as_list().resize(runtime_size); }); }
+            if (output.bound()) {
+                failures.capture([&] {
+                    if (sources.runtime_size != 0 || sources.has_valid_empty_source) {
+                        output.as_list().resize(sources.runtime_size);
+                    } else {
+                        static_cast<void>(output.begin_mutation(evaluation_time).invalidate());
+                    }
+                });
+            }
             failures.rethrow_if_any();
         }
 
@@ -302,13 +310,14 @@ namespace hgraph
                 bindings_changed                 = sources.bindings_changed;
                 const auto child_count = context.spec.partition.child_count(sources.runtime_size);
                 if (child_count < storage.live_count) {
-                    retire_tsl_map_entries(view, storage, child_count, sources.runtime_size, evaluation_time);
+                    retire_tsl_map_entries(view, storage, child_count, sources, evaluation_time);
                 } else if (sources.runtime_size == 0 && view.has_output()) {
                     auto output = view.output(evaluation_time);
+                    auto list = output.as_list();
                     if (sources.has_valid_empty_source) {
                         // No child can publish the empty result. Repeating the resize is silent.
-                        output.as_list().resize(0);
-                    } else if (output.valid() && output.as_list().size() == 0) {
+                        list.resize(0);
+                    } else if (output.valid() || list.size() != 0) {
                         static_cast<void>(output.begin_mutation(evaluation_time).invalidate());
                     }
                 }

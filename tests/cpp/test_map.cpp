@@ -329,16 +329,17 @@ namespace
         }
     };
 
-    struct PublishOrWithdrawEmptyList
+    struct PublishOrWithdrawList
     {
-        static void eval(In<"publish", TS<Bool>> publish, Out<TSL<TS<Int>>> out)
+        static void eval(In<"value", TS<Int>> value, Out<TSL<TS<Int>>> out)
         {
-            if (publish.value()) { out.resize(0); }
-            else { static_cast<void>(out.begin_mutation(out.evaluation_time()).invalidate()); }
+            if (value.value() < 0) { static_cast<void>(out.begin_mutation(out.evaluation_time()).invalidate()); }
+            else if (value.value() == 0) { out.resize(0); }
+            else { out[0].set(value.value()); }
         }
     };
 
-    struct ObserveEmptyMappedListValidity
+    struct ObserveMappedListValidity
     {
         static void eval(In<"mapped", TSL<TS<Int>>, InputValidity::Unchecked> mapped, Out<TS<Bool>> out)
         {
@@ -346,13 +347,13 @@ namespace
         }
     };
 
-    struct EmptyCompiledListMapValidity
+    struct CompiledListMapValidity
     {
-        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Bool>> publish)
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> value)
         {
-            auto source = wire<PublishOrWithdrawEmptyList>(w, publish);
+            auto source = wire<PublishOrWithdrawList>(w, value);
             auto mapped = compiled::map_(w, source.erased(), {}, compile_subgraph<MappedWithdrawNegative>(w));
-            return wire<ObserveEmptyMappedListValidity>(w, Port<TSL<TS<Int>>>{w, std::move(mapped)});
+            return wire<ObserveMappedListValidity>(w, Port<TSL<TS<Int>>>{w, std::move(mapped)});
         }
     };
 
@@ -4234,11 +4235,11 @@ TEST_CASE("compiled map: a published empty dynamic list produces a valid empty r
                       dynamic_list_delta<TS<Int>>({}, {0, 1}, 0)));
 }
 
-TEST_CASE("compiled map: withdrawing an empty dynamic list withdraws the mapped result", "[map]")
+TEST_CASE("compiled map: withdrawing a dynamic list withdraws the mapped result", "[map]")
 {
     using namespace hgraph;
-    CHECK_OUTPUT(eval_node<EmptyCompiledListMapValidity>(values<Bool>(none, true, false, false, true)),
-                 values<Bool>(none, true, false, none, true));
+    CHECK_OUTPUT(eval_node<CompiledListMapValidity>(values<Int>(none, 0, -1, -1, 0, 3, -1, 0)),
+                 values<Bool>(none, true, false, none, true, true, false, true));
 }
 
 
