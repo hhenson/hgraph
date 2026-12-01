@@ -61,6 +61,28 @@ def test_each_extension_is_tested_before_its_artifact_is_uploaded():
         assert "if" not in steps[upload]  # Failed tests must not publish a wheel.
 
 
+def test_host_upload_retries_failures_without_weakening_the_artifact_gate():
+    steps = workflow("build-extension-wheel.yml")["jobs"]["host"]["steps"]
+    uploads = [step for step in steps
+               if step.get("uses", "").startswith("actions/upload-artifact@")]
+    assert len(uploads) == 3
+    first, second, last = uploads
+    assert first["id"] == "upload_first"
+    assert first["continue-on-error"] == "true"
+    assert second["id"] == "upload_second"
+    assert second["if"] == "steps.upload_first.outcome == 'failure'"
+    assert second["continue-on-error"] == "true"
+    assert last["if"] == "steps.upload_second.outcome == 'failure'"
+    assert "continue-on-error" not in last
+    assert first["with"] == second["with"] == last["with"]
+    assert last["with"]["if-no-files-found"] == "error"
+    for previous, attempt, delay in ((first, second, "sleep 10"),
+                                     (second, last, "sleep 30")):
+        wait = steps[steps.index(attempt) - 1]
+        assert wait["if"] == f"steps.{previous['id']}.outcome == 'failure'"
+        assert wait["run"] == delay
+
+
 def test_extension_read_permissions_are_granted_to_each_job():
     builder = workflow("build-extension-wheel.yml")
     assert builder["permissions"] == {}

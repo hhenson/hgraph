@@ -133,7 +133,32 @@ jobs:
           if os.environ.get("HGRAPH_MANYLINUX") == "1":
               command.append("--manylinux")
           subprocess.check_call(command)
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      # Retry transient artifact-service failures without rebuilding the wheel.
+      - id: upload_first
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ inputs.package }}-distribution-wheel-${{ inputs.os }}
+          path: ${{ inputs.package }}-dist/*.whl
+          if-no-files-found: error
+      - name: Wait before second upload attempt
+        if: steps.upload_first.outcome == 'failure'
+        shell: bash
+        run: sleep 10
+      - id: upload_second
+        if: steps.upload_first.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ inputs.package }}-distribution-wheel-${{ inputs.os }}
+          path: ${{ inputs.package }}-dist/*.whl
+          if-no-files-found: error
+      - name: Wait before final upload attempt
+        if: steps.upload_second.outcome == 'failure'
+        shell: bash
+        run: sleep 30
+      - if: steps.upload_second.outcome == 'failure'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: ${{ inputs.package }}-distribution-wheel-${{ inputs.os }}
           path: ${{ inputs.package }}-dist/*.whl
