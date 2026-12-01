@@ -933,16 +933,27 @@ namespace hgraph::detail
             plan.ops->apply_non_peered_reference(plan, target, reference, modified_time);
         }
 
+        /** Whether ``handle`` names the TSData whose tracking record is ``tracking``.
+            Only called for handles still registered with their source, which
+            ``source_invalidated`` keeps alive by dropping each one as its
+            record invalidates. */
+        [[nodiscard]] bool handle_tracks(const TSOutputHandle &handle, const TSDataTracking *tracking) noexcept
+        {
+            if (tracking == nullptr || !handle.bound()) { return false; }
+            return fallback_on_exception(false, [&] {
+                const auto view = handle.data_view();
+                return view.valid() && &view.tracking() == tracking;
+            });
+        }
+
         void collect_forwarding_reference_sources(const TimeSeriesReference &reference,
-                                                  DateTime modified_time,
                                                   std::vector<TSOutputHandle> &sources)
         {
             if (reference.is_peered())
             {
                 const auto &source = TSOutputAlternativeStore::peered_reference_target(reference);
                 if (!source.bound()) { return; }
-                auto view = source.view(modified_time);
-                if (!view.forwarding()) { return; }
+                if (!source.view(MIN_DT).forwarding()) { return; }
                 if (std::ranges::none_of(sources, [&](const TSOutputHandle &existing) {
                         return existing.same_as(source);
                     }))
@@ -954,7 +965,7 @@ namespace hgraph::detail
             if (!reference.is_non_peered()) { return; }
             for (const auto &item : reference.items())
             {
-                collect_forwarding_reference_sources(item, modified_time, sources);
+                collect_forwarding_reference_sources(item, sources);
             }
         }
 
@@ -1971,6 +1982,11 @@ namespace hgraph::detail
                 if (owner != nullptr) { owner->refresh(modified_time); }
             }
 
+            void source_invalidated(const TSDataTracking *tracking) noexcept override
+            {
+                if (owner != nullptr) { owner->source_invalidated(tracking); }
+            }
+
             RefLinkAlternativeState *owner{nullptr};
         };
 
@@ -2043,19 +2059,29 @@ namespace hgraph::detail
             auto target = data.view();
             validate_adapter_clocks(target, image);
             auto source_view = source.view(time);
-            std::vector<TSOutputHandle> next_reference_sources;
             if (source_view.valid())
             {
                 const auto value = source_view.value();
-                const auto &reference = value.checked_as<TimeSeriesReference>();
+                const auto reference = value.checked_as<TimeSeriesReference>();
                 restore_from_ref_reference(descriptor.plan, target, reference, image, time);
-                collect_forwarding_reference_sources(reference, time, next_reference_sources);
             }
             else { restore_from_ref_output(descriptor.plan, target, {}, image); }
-            replace_reference_sources(std::move(next_reference_sources));
+            refresh_reference_sources(time);
         }
 
       private:
+        /**
+         * An observed record is about to be destroyed and has already detached
+         * the notifier. Drop every handle naming it so no later unsubscribe
+         * reaches the freed (or reused) storage.
+         */
+        void source_invalidated(const TSDataTracking *tracking) noexcept
+        {
+            std::erase_if(reference_sources,
+                          [&](const TSOutputHandle &observed) { return handle_tracks(observed, tracking); });
+            if (handle_tracks(source, tracking)) { source.reset(); }
+        }
+
         void subscribe_source()
         {
             if (source.bound()) { source.data_view().subscribe(&notifier); }
@@ -2091,8 +2117,18 @@ namespace hgraph::detail
             reference_sources.clear();
         }
 
-        void replace_reference_sources(std::vector<TSOutputHandle> next)
+        // Rebinding can invalidate a peer or synchronously refresh this alternative.
+        // Read the current designation after callbacks return. No borrowed handle
+        // crosses a callback between collection and registration.
+        void refresh_reference_sources(DateTime time)
         {
+            std::vector<TSOutputHandle> next;
+            const auto current = source.view(time);
+            if (current.valid())
+            {
+                const auto value = current.value();
+                collect_forwarding_reference_sources(value.checked_as<TimeSeriesReference>(), next);
+            }
             unsubscribe_reference_sources();
             reference_sources = std::move(next);
             for (const auto &observed : reference_sources)
@@ -2110,16 +2146,14 @@ namespace hgraph::detail
             if (!source_view.valid())
             {
                 unbind_from_ref_data(descriptor.plan, target, modified_time);
-                replace_reference_sources({});
-                return;
             }
-
-            const auto  source_value = source_view.value();
-            const auto &reference = source_value.checked_as<TimeSeriesReference>();
-            std::vector<TSOutputHandle> next_reference_sources;
-            collect_forwarding_reference_sources(reference, modified_time, next_reference_sources);
-            apply_reference_to_from_ref_data(descriptor.plan, target, reference, modified_time);
-            replace_reference_sources(std::move(next_reference_sources));
+            else
+            {
+                const auto value = source_view.value();
+                const auto reference = value.checked_as<TimeSeriesReference>();
+                apply_reference_to_from_ref_data(descriptor.plan, target, reference, modified_time);
+            }
+            refresh_reference_sources(modified_time);
         }
     };
 
@@ -2174,6 +2208,11 @@ namespace hgraph::detail
                 if (owner != nullptr) { owner->refresh(modified_time); }
             }
 
+            void source_invalidated(const TSDataTracking *tracking) noexcept override
+            {
+                if (owner != nullptr) { owner->source_invalidated(tracking); }
+            }
+
             InteriorFromRefAlternativeState *owner{nullptr};
         };
 
@@ -2194,6 +2233,13 @@ namespace hgraph::detail
             void notify(DateTime modified_time) override
             {
                 if (owner != nullptr) { owner->refresh_leaf(path, modified_time); }
+            }
+
+            void source_invalidated(const TSDataTracking *) noexcept override
+            {
+                subscribed.reset();
+                // A rebuilt bundle or list can occupy the same address.
+                owner->leaf_root.reset();
             }
 
             InteriorFromRefAlternativeState *owner{nullptr};
@@ -2328,6 +2374,19 @@ namespace hgraph::detail
         }
 
       private:
+        /**
+         * The source record is about to be destroyed and has already detached
+         * the root notifier. Behind a forwarding source the leaves live on
+         * another output, so release them here: once ``source`` is reset,
+         * ``unsubscribe_source`` no longer reaches them.
+         */
+        void source_invalidated(const TSDataTracking *tracking) noexcept
+        {
+            if (!handle_tracks(source, tracking)) { return; }
+            unsubscribe_leaves(false);
+            source.reset();
+        }
+
         void release_links(DateTime release_time)
         {
             plan.ops->release(plan, data.view(), release_time);
