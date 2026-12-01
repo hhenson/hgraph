@@ -184,6 +184,9 @@ proportional to depth times keys. The implementation proves this with a
 doubling benchmark (100 to 1,600 links) that prints the cost per link for
 growth, for a tick and for a move; each must stay flat. The benchmark wires
 a direct chain of N keyed links (chained ``switch_``) with no reduce in it.
+Before a bind changes the topology, it rejects a direct cycle. If the link
+already has followers, the bind also checks the proposed followed path for
+a cycle. Adding a follower with no followers of its own takes constant time.
 
 **P11. Storage.** The producer handle and the follower list live in the
 structural link storage, beside the slot-observer list. Scalar and other

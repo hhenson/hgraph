@@ -272,6 +272,20 @@ namespace hgraph::detail
             return static_cast<const TSInputTargetLinkStructuralStorage &>(owner);
         }
 
+        void check_keyed_forwarding_cycle(const TSInputTargetLinkStorage &owner,
+                                          const TSOutputHandle &target)
+        {
+            const auto &destination = structural_storage(owner);
+            const auto *source = target_link_storage(target.data_view());
+            if (source == &owner) { throw std::logic_error("Time-series forwarding output cycle"); }
+            // An indirect path back to this link must enter through a registered follower.
+            if (destination.followers.empty() || source == nullptr || !source->tracks_keyed_producer()) { return; }
+            for (const auto *link = &structural_storage(*source); link != nullptr; link = link->followed)
+            {
+                if (link == &destination) { throw std::logic_error("Time-series forwarding output cycle"); }
+            }
+        }
+
         [[nodiscard]] TSInputTargetLinkStructuralStorage::StructuralTransition &
         ensure_structural_transition(TSInputTargetLinkStorage &owner)
         {
@@ -1261,7 +1275,6 @@ namespace hgraph::detail
         const auto &endpoint = target_output();
         const auto data = endpoint.data_view();
         auto *link = mutable_target_link_storage(data);
-        if (link == this) { throw std::logic_error("Time-series forwarding output cycle"); }
         if (link != nullptr && link->tracks_keyed_producer())
         {
             auto &source = structural_storage(*link);
@@ -1444,6 +1457,7 @@ namespace hgraph::detail
             {
                 throw std::invalid_argument("checkpoint alias source schema mismatch");
             }
+            if (tracks_keyed_producer()) { check_keyed_forwarding_cycle(*this, target); }
         }
         auto rollback = make_scope_exit<true>([this] { unbind(); tracking.last_modified_time = MIN_DT; });
         state_.target = target;
@@ -1481,6 +1495,7 @@ namespace hgraph::detail
 
         const bool structural = tracks_keyed_producer();
         if (structural && sampled && state_.target.same_as(target)) { return false; }
+        if (structural) { check_keyed_forwarding_cycle(*this, target); }
         const auto previous_producer = producer_output();
         const bool previous_was_valid = !structural && sampled && state_.target.view(modified_time).valid();
         if (state_.target.bound() || (sampled && structural)) { detach_target(sampled && structural, modified_time); }

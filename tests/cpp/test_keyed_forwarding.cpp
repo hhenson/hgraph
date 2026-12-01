@@ -528,6 +528,45 @@ namespace
         CHECK(resolve_forwarding_source(inner.view(next)).handle().same_as(producer.view(next).handle()));
     }
 
+    TEST_CASE("Keyed forwarding rejects cycles without disturbing the existing binding", "[keyed-forwarding]")
+    {
+        const auto *schema = book_schema();
+        const auto endpoint = TSEndpointSchema::peered(schema);
+        TSOutput source{schema}, first{endpoint}, second{endpoint}, third{endpoint};
+
+        SECTION("An unpublished endpoint rejects a direct or indirect cycle")
+        {
+            CHECK_THROWS_AS(first.view(MIN_DT).bind_forwarding_target(first.view(MIN_DT)), std::logic_error);
+            second.view(MIN_DT).bind_forwarding_target(first.view(MIN_DT));
+            CHECK_THROWS_AS(first.view(MIN_DT).bind_forwarding_target(second.view(MIN_DT)), std::logic_error);
+            CHECK_FALSE(first.view(MIN_DT).forwarding_bound());
+            CHECK(second.view(MIN_DT).forwarding_target().same_as(first.view(MIN_DT).handle()));
+
+            set_book(source, MIN_ST, 1, 10);
+            first.view(MIN_ST).bind_forwarding_target(source.view(MIN_ST));
+            const auto observed = second.view(MIN_ST);
+            CHECK(set_keys(observed.as_dict().keys()) == std::set<Int>{1});
+        }
+        SECTION("A sampled rebind leaves a published chain intact")
+        {
+            set_book(source, MIN_ST, 1, 10);
+            first.view(MIN_DT).bind_forwarding_target(source.view(MIN_DT));
+            second.view(MIN_DT).bind_forwarding_target(first.view(MIN_DT));
+            third.view(MIN_DT).bind_forwarding_target(second.view(MIN_DT));
+
+            const auto next = MIN_ST + MIN_TD;
+            CHECK_THROWS_AS(first.view(next).bind_forwarding_target_sampled(third.view(next)), std::logic_error);
+            CHECK(first.view(next).forwarding_target().same_as(source.view(next).handle()));
+            CHECK(resolve_forwarding_source(third.view(next)).handle().same_as(source.view(next).handle()));
+            CHECK_FALSE(third.view(next).modified());
+
+            set_book(source, next, 2, 20);
+            const auto observed = third.view(next);
+            CHECK(observed.modified());
+            CHECK(set_keys(observed.as_dict().keys()) == std::set<Int>{1, 2});
+        }
+    }
+
     struct ObserveInitialBookReference
     {
         static void eval(In<"book", REF<Book>> book, Out<TS<Bool>> out)
