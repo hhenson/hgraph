@@ -252,14 +252,30 @@ int main()
     fixture_in_null_retained = DebugNullIn{input_at("null", later)};
     fixture_in_borrowed_modified = DebugBorrowedIn{input_at("borrowed", MIN_ST)};
     fixture_in_borrowed_retained = DebugBorrowedIn{input_at("borrowed", later)};
-    // The debugger expectations only mean something if the runtime agrees.
-    if (!fixture_in_modified.bound() || !fixture_in_modified.active() ||
-        !fixture_in_passive_modified.bound() || fixture_in_passive_modified.active() ||
-        !fixture_in_modified.modified() || fixture_in_retained.modified() ||
-        fixture_in_modified.value() != 7 || fixture_in_passive_modified.value() != 7 ||
-        !fixture_in_invalid.bound() || fixture_in_invalid.valid() ||
-        !fixture_in_null_modified.valid() || fixture_in_null_modified.value().has_value() ||
-        fixture_in_borrowed_modified.try_value().checked_as<std::int32_t>() != 7)
+    // The debugger expectations only mean something if the runtime agrees, so
+    // check every case: its link, activity, validity, modification and value.
+    const auto holds = [](const TSInputView &input, bool active, bool valid, bool modified) {
+        return input.bound() && input.active() == active && input.valid() == valid &&
+               input.modified() == modified;
+    };
+    const auto linked_seven = [&](const auto &input, bool active, bool modified) {
+        return holds(input, active, true, modified) && input.value() == 7;
+    };
+    const auto linked_null = [&](const DebugNullIn &input, bool modified) {
+        return holds(input, true, true, modified) && !input.value().has_value();
+    };
+    const auto borrowed_seven = [&](const DebugBorrowedIn &input, bool modified) {
+        return holds(input, true, true, modified) && input.try_value().checked_as<std::int32_t>() == 7;
+    };
+    if (!linked_seven(fixture_in_modified, true, true) ||
+        !linked_seven(fixture_in_retained, true, false) ||
+        !linked_seven(fixture_in_passive_modified, false, true) ||
+        !linked_seven(fixture_in_passive_retained, false, false) ||
+        !holds(fixture_in_invalid, true, false, false) ||
+        !linked_null(fixture_in_null_modified, true) ||
+        !linked_null(fixture_in_null_retained, false) ||
+        !borrowed_seven(fixture_in_borrowed_modified, true) ||
+        !borrowed_seven(fixture_in_borrowed_retained, false))
     {
         return 6;
     }
