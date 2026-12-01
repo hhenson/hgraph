@@ -482,6 +482,27 @@ def test_native_map_publishes_an_initial_empty_dynamic_tsl():
     ]
 
 
+def test_native_map_withdraws_an_empty_result_when_its_source_is_invalidated():
+    dynamic = TSL[TS[int], Size[-1]]
+
+    @hg.compute_node
+    def source(publish: TS[bool], _output: TSL = None) -> dynamic:
+        if publish.value:
+            _output.resize(0)
+        else:
+            _output.invalidate()
+
+    @hg.compute_node(valid=())
+    def observe(values: dynamic) -> TS[bool]:
+        return values.valid
+
+    @graph
+    def app(publish: TS[bool]) -> TS[bool]:
+        return observe(hg.map_(lambda value: value + 2, source(publish)))
+
+    assert eval_node(app, [None, True, False, False, True]) == [None, True, False, None, True]
+
+
 def test_native_map_lifted_kernel_grows_dynamic_tsl_output():
     @graph
     def app(

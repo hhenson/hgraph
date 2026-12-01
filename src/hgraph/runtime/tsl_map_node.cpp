@@ -303,10 +303,14 @@ namespace hgraph
                 const auto child_count = context.spec.partition.child_count(sources.runtime_size);
                 if (child_count < storage.live_count) {
                     retire_tsl_map_entries(view, storage, child_count, sources.runtime_size, evaluation_time);
-                } else if (sources.runtime_size == 0 && sources.has_valid_empty_source && view.has_output()) {
-                    // No child can publish the empty result. Resizing an already valid empty list is silent.
+                } else if (sources.runtime_size == 0 && view.has_output()) {
                     auto output = view.output(evaluation_time);
-                    output.as_list().resize(0);
+                    if (sources.has_valid_empty_source) {
+                        // No child can publish the empty result. Repeating the resize is silent.
+                        output.as_list().resize(0);
+                    } else if (output.valid() && output.as_list().size() == 0) {
+                        static_cast<void>(output.begin_mutation(evaluation_time).invalidate());
+                    }
                 }
                 // Preserve ordinary grow-on-child-write behavior. A worker
                 // that loses no child may still need to discard unowned tail

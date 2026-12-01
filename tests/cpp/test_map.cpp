@@ -329,6 +329,33 @@ namespace
         }
     };
 
+    struct PublishOrWithdrawEmptyList
+    {
+        static void eval(In<"publish", TS<Bool>> publish, Out<TSL<TS<Int>>> out)
+        {
+            if (publish.value()) { out.resize(0); }
+            else { static_cast<void>(out.begin_mutation(out.evaluation_time()).invalidate()); }
+        }
+    };
+
+    struct ObserveEmptyMappedListValidity
+    {
+        static void eval(In<"mapped", TSL<TS<Int>>, InputValidity::Unchecked> mapped, Out<TS<Bool>> out)
+        {
+            out.set(mapped.valid());
+        }
+    };
+
+    struct EmptyCompiledListMapValidity
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Bool>> publish)
+        {
+            auto source = wire<PublishOrWithdrawEmptyList>(w, publish);
+            auto mapped = compiled::map_(w, source.erased(), {}, compile_subgraph<MappedWithdrawNegative>(w));
+            return wire<ObserveEmptyMappedListValidity>(w, Port<TSL<TS<Int>>>{w, std::move(mapped)});
+        }
+    };
+
     struct MapSinkGraph
     {
         static constexpr auto name = "map_sink_graph";
@@ -4205,6 +4232,13 @@ TEST_CASE("compiled map: a published empty dynamic list produces a valid empty r
         values<Value>(none, dynamic_list_delta<TS<Int>>({}), none,
                       dynamic_list_delta<TS<Int>>({{0, 4}, {1, 6}}, {}, 2),
                       dynamic_list_delta<TS<Int>>({}, {0, 1}, 0)));
+}
+
+TEST_CASE("compiled map: withdrawing an empty dynamic list withdraws the mapped result", "[map]")
+{
+    using namespace hgraph;
+    CHECK_OUTPUT(eval_node<EmptyCompiledListMapValidity>(values<Bool>(none, true, false, false, true)),
+                 values<Bool>(none, true, false, none, true));
 }
 
 
