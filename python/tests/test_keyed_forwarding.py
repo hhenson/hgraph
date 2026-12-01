@@ -264,6 +264,83 @@ def test_saved_reference_to_a_stopped_forwarding_branch_expires():
     ]
 
 
+class _AssembledBooks(hg.TimeSeriesSchema):
+    book: Book
+    sibling: Book
+
+
+@pytest.mark.parametrize("is_list", [False, True], ids=["bundle", "list"])
+@pytest.mark.parametrize("retire", [False, True], ids=["retarget-and-withdraw", "stop-cycle"])
+def test_assembled_input_reads_the_keyed_child_value_and_delta(is_list, retire):
+    container = hg.TSL[Book, hg.Size[2]] if is_list else hg.TSB[_AssembledBooks]
+    field = 0 if is_list else "book"
+    observations = []
+
+    @hg.compute_node(active=("save",), valid=("save",))
+    def save_reference(save: hg.TS[bool], selected: hg.REF[Book]) -> hg.REF[Book]:
+        if save.value:
+            return selected.value
+
+    @hg.sink_node(active=("clock",), valid=("clock",))
+    def observe(clock: hg.TS[int], books: container):
+        child = books[field]
+        current = books.value[field]
+        delta = books.delta_value
+        observations.append((
+            books.valid, books.all_valid, dict(current) if current is not None else None,
+            dict(child.value) if child.valid else None,
+            delta.get(field) if delta is not None else None,
+        ))
+
+    @hg.graph
+    def run(choice: hg.TS[int], a: Book, b: Book, save: hg.TS[bool], clock: hg.TS[int]):
+        if retire:
+            reference = save_reference(save, _branch_reference(choice, a, b))
+        else:
+            reference = _choose_book(choice, a, b)
+        book = WiringPort(_unwrap(reference).dereferenced)
+        books = hg.TSL.from_ts(book, b) if is_list else container.from_ts(book=book, sibling=b)
+        observe(clock, books)
+
+    eval_node(run, [0, 1, 2] if not retire else [0, 1], [{1: 10}], [{2: 20}], [True], [0, 1, 2])
+    assert observations == (
+        [
+            (True, True, {1: 10}, {1: 10}, {1: 10}),
+            (True, True, {1: 10}, {1: 10}, None),
+            (True, False, None, None, None),
+        ]
+        if retire else [
+            (True, True, {1: 10}, {1: 10}, {1: 10}),
+            (True, True, {2: 20}, {2: 20}, {1: hg.REMOVE, 2: 20}),
+            (True, False, None, None, {2: hg.REMOVE}),
+        ]
+    )
+
+
+@pytest.mark.parametrize("is_list", [False, True], ids=["bundle", "list"])
+def test_assembled_input_reports_a_sample_of_idle_keyed_producers(is_list):
+    container = hg.TSL[Book, hg.Size[2]] if is_list else hg.TSB[_AssembledBooks]
+    observations = []
+
+    @hg.compute_node
+    def observe(books: container) -> hg.TS[int]:
+        assert not books.has_peer
+        observations.append(books.delta_value)
+        return 1
+
+    @hg.graph
+    def branch(a: Book, b: Book) -> hg.TS[int]:
+        books = hg.TSL.from_ts(a, b) if is_list else container.from_ts(book=a, sibling=b)
+        return observe(books)
+
+    @hg.graph
+    def run(select: hg.TS[int], a: Book, b: Book) -> hg.TS[int]:
+        return _switch(select, {0: branch}, hg.TS[int], a, b)
+
+    assert eval_node(run, [None, 0], [{1: 10}], [{2: 20}]) == [None, 1]
+    assert observations == [{0: {1: 10}, 1: {2: 20}} if is_list else {"book": {1: 10}, "sibling": {2: 20}}]
+
+
 def test_saved_dictionary_reference_can_be_overwritten_after_expiry():
     @hg.graph
     def owned_left(a: Book, b: Book) -> hg.REF[Book]:

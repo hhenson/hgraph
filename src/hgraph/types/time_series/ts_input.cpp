@@ -917,6 +917,12 @@ namespace hgraph
             return context != nullptr ? detail::target_link_storage_at(*context, memory) : nullptr;
         }
 
+        [[nodiscard]] TSDataView child_producer_view(const InputChild &child, const void *memory) noexcept
+        {
+            const auto *link = child_target_storage(child, memory);
+            return link != nullptr ? link->producer_view() : TSDataView{};
+        }
+
         [[nodiscard]] const TSDataLayout *input_layout(const void *context) noexcept
         {
             const auto *state = static_cast<const InputBindingContext *>(context);
@@ -943,9 +949,8 @@ namespace hgraph
             if (index >= state->children.size()) { return {}; }
             const auto &child = state->children[index];
             if (!child.target_link) { return child.input_type; }
-            const auto *link = child_target_storage(child, memory);
-            return link != nullptr && link->bound() ? link->target_output().data_view().storage_type()
-                                                    : child.regular_type;
+            const auto producer = child_producer_view(child, memory);
+            return producer.valid() ? producer.storage_type() : child.regular_type;
         }
 
         [[nodiscard]] const void *input_element_memory(const void *context,
@@ -961,8 +966,7 @@ namespace hgraph
                            ? advance(memory, child.data_offset)
                            : memory;
             }
-            const auto *link = child_target_storage(child, memory);
-            return link != nullptr && link->bound() ? link->target_output().data_view().data() : nullptr;
+            return child_producer_view(child, memory).data();
         }
 
         [[nodiscard]] const void *input_element_storage_memory(const void *context,
@@ -975,6 +979,36 @@ namespace hgraph
             // Embedded records use root-relative ops. Independently planned
             // children use their local allocation base.
             return advance(memory, child.storage_base_offset());
+        }
+
+        [[nodiscard]] TSDataView input_indexed_child_view(const void *context, const void *memory,
+                                                           std::size_t index) noexcept
+        {
+            const auto *state = static_cast<const InputBindingContext *>(context);
+            if (index >= state->children.size()) { return {}; }
+            const auto &child = state->children[index];
+            const auto *link = child_target_storage(child, memory);
+            // Indexed traversal can be used to form a REF before the keyed
+            // producer arrives. Keep the endpoint and let its ops read the
+            // producer, including changes owned only by the link.
+            if (link != nullptr && link->tracks_keyed_producer() &&
+                (link->bound() || link->structural_transition_active()))
+            {
+                return {child.input_type, input_element_storage_memory(context, memory, index)};
+            }
+            return {input_value_storage_type(context, memory, index), input_element_memory(context, memory, index)};
+        }
+
+        [[nodiscard]] TSRoleTypeRef input_indexed_child_binding(const void *context, const void *memory,
+                                                               std::size_t index) noexcept
+        {
+            return input_indexed_child_view(context, memory, index).storage_type();
+        }
+
+        [[nodiscard]] const void *input_indexed_child_memory(const void *context, const void *memory,
+                                                             std::size_t index) noexcept
+        {
+            return input_indexed_child_view(context, memory, index).data();
         }
 
         [[nodiscard]] std::size_t input_owned_child_count(const void *context, const void *) noexcept
@@ -1039,7 +1073,7 @@ namespace hgraph
                                                          void *memory,
                                                          std::size_t index) noexcept
         {
-            return const_cast<void *>(input_element_memory(context, memory, index));
+            return const_cast<void *>(input_indexed_child_memory(context, memory, index));
         }
 
         [[nodiscard]] bool input_has_current_value(const void *context, const void *memory)
@@ -1098,8 +1132,8 @@ namespace hgraph
                 const auto *layout = ops != nullptr ? ops->layout_impl(ops->context) : nullptr;
                 return layout != nullptr ? layout->value_binding : ValueTypeRef{};
             }
-            const auto *link = child_target_storage(child, memory);
-            return link != nullptr && link->bound() ? link->target_view().value().binding() : child.regular_value_binding;
+            const auto producer = child_producer_view(child, memory);
+            return producer.valid() ? producer.value().binding() : child.regular_value_binding;
         }
 
         [[nodiscard]] const void *input_value_element_at(const void *context,
@@ -1120,15 +1154,10 @@ namespace hgraph
                 if (!ops.has_current_value_impl(ops.context, child_memory)) { return nullptr; }
                 return ops.value_memory_impl(ops.context, child_memory);
             }
-            const auto *link = child_target_storage(child, memory);
-            if (link == nullptr || !link->bound()) { return nullptr; }
             // A bound-but-INVALID child is UNSET in the assembled value
             // (Bundle field validity, core_concepts.rst): never a default.
-            auto target = link->target_view();
-            if (!target.valid()) { return nullptr; }
-            const auto &target_ops = target.ops();
-            if (!target_ops.has_current_value_impl(target_ops.context, target.data())) { return nullptr; }
-            return target.value().data();
+            const auto producer = child_producer_view(child, memory);
+            return producer.has_current_value() ? producer.value().data() : nullptr;
         }
 
         [[nodiscard]] ValueView input_value_project_value(const void *context, const void *memory, std::size_t index)
@@ -1326,7 +1355,9 @@ namespace hgraph
             if (index >= state->children.size()) { return false; }
             const DateTime time = input_tracking(context, memory)->last_modified_time;
             const auto    *link = child_target_storage(state->children[index], memory);
-            if (link != nullptr && link->tracking.last_modified_time == time && link->target_view().has_current_value()) {
+            if (link != nullptr && link->tracking.last_modified_time == time &&
+                (link->producer_view().has_current_value() || link->structural_transition_active()))
+            {
                 return true;
             }
             const auto type = input_value_storage_type(context, memory, index);
@@ -2240,8 +2271,8 @@ namespace hgraph
                                           ? &ts_data_detail::capture_delta_tsb
                                           : &ts_data_detail::capture_delta_tsl,
                 .indexed_child_count_impl = &input_indexed_size,
-                .indexed_child_binding_impl = &input_value_storage_type,
-                .indexed_child_memory_impl = &input_element_memory,
+                .indexed_child_binding_impl = &input_indexed_child_binding,
+                .indexed_child_memory_impl = &input_indexed_child_memory,
                 .mutable_indexed_child_memory_impl = &input_mutable_element_memory,
                 .to_python_impl = &input_to_python,
                 .delta_to_python_impl = &input_delta_to_python,
@@ -2254,8 +2285,8 @@ namespace hgraph
                 };
             }
             context->ts_data_ops.size_impl = &input_indexed_size;
-            context->ts_data_ops.element_binding_impl = &input_value_storage_type;
-            context->ts_data_ops.element_memory_impl = &input_element_memory;
+            context->ts_data_ops.element_binding_impl = &input_indexed_child_binding;
+            context->ts_data_ops.element_memory_impl = &input_indexed_child_memory;
             context->ts_data_ops.mutable_element_memory_impl = &input_mutable_element_memory;
 
             const auto type = intern_ts_type(
@@ -2696,10 +2727,10 @@ namespace hgraph
                 // it is constructed or moved. Projection is a read-only hot
                 // path and must not rebind the same tracking link per access.
                 TSDataView link{child.input_type, input_element_storage_memory(context, parent.data(), index)};
-                const auto *storage = ::hgraph::target_storage(link);
-                if (storage != nullptr && storage->bound())
+                auto producer = child_producer_view(child, parent.data());
+                if (producer.valid())
                 {
-                    return TSInputChildProjection{storage->target_view(), std::move(link)};
+                    return TSInputChildProjection{std::move(producer), std::move(link)};
                 }
                 return TSInputChildProjection{TSDataView{child.regular_type, static_cast<const void *>(nullptr)},
                                               std::move(link)};
@@ -3370,6 +3401,11 @@ namespace hgraph::ts_input_seams
     const void *input_child_memory(const void *context, const void *memory, std::size_t index) noexcept
     {
         return input_element_memory(context, memory, index);
+    }
+
+    TSDataView input_child_delta_source(const void *context, const void *memory, std::size_t index) noexcept
+    {
+        return input_indexed_child_view(context, memory, index);
     }
 
     bool input_child_modified(const void *context, const void *memory, std::size_t index)

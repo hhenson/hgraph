@@ -441,6 +441,87 @@ namespace
         return found;
     }
 
+    TEST_CASE("Assembled inputs read retained keyed producers and forward their deltas", "[keyed-forwarding]")
+    {
+        auto &registry = TypeRegistry::instance();
+        const auto *book = book_schema();
+        const auto endpoint = TSEndpointSchema::peered(book);
+        const auto stop = MIN_ST + MIN_TD;
+        const auto move = stop + MIN_TD;
+        const auto withdrawal = move + MIN_TD;
+        const Value zero{Int{0}};
+        for (const bool is_list : {false, true})
+        {
+            CAPTURE(is_list);
+            const auto *schema = is_list ? registry.tsl(book, 2)
+                                         : registry.tsb("AssembledForwardingBook", {{"book", book}, {"sibling", book}});
+            const auto annotation = is_list ? TSEndpointSchema::non_peered_list(schema, endpoint)
+                                            : TSEndpointSchema::non_peered(schema, {endpoint, endpoint});
+            const auto *root_schema = registry.un_named_tsb({{"books", schema}});
+            TSOutput first{book}, second{book}, forwarding{endpoint};
+            TSInput input{TSInputBuilderFactory::checked_builder_for(
+                *root_schema, TSEndpointSchema::non_peered(root_schema, {annotation}))};
+            const auto assembled_at = [&](DateTime time) {
+                const auto parent = input.view(nullptr, time);
+                const auto root = parent.as_bundle();
+                return root.field("books");
+            };
+            const auto child = [is_list](const TSInputView &parent, std::size_t index) {
+                if (is_list)
+                {
+                    const auto list = parent.as_list();
+                    return list[index];
+                }
+                const auto bundle = parent.as_bundle();
+                return bundle.field(index == 0 ? "book" : "sibling");
+            };
+            const auto book_delta = [&](const Value &captured) {
+                const auto delta = captured.view().as_bundle();
+                return is_list ? delta.at("modified").as_map().at(zero.view()) : delta.at("book");
+            };
+
+            set_book(first, MIN_ST, 1, 10);
+            set_book(second, MIN_ST, 2, 20);
+            forwarding.view(MIN_ST).bind_forwarding_target(first.view(MIN_ST));
+            const auto initial = assembled_at(MIN_ST);
+            child(initial, 0).bind_output(forwarding.view(MIN_ST));
+            child(initial, 1).bind_output(second.view(MIN_ST));
+
+            forwarding.view(MIN_DT).clear_forwarding_target();
+            const auto stopped = assembled_at(stop);
+            CHECK(stopped.valid());
+            CHECK(stopped.all_valid());
+            CHECK_FALSE(stopped.modified());
+            const auto held = child(stopped, 0);
+            REQUIRE(held.valid());
+            const auto assembled = stopped.value();
+            const auto aggregate_child = is_list ? assembled.as_list().at(0) : assembled.as_bundle().at("book");
+            CHECK(aggregate_child.equals(held.value()));
+
+            forwarding.view(move).bind_forwarding_target_sampled(second.view(move));
+            const auto moved = assembled_at(move);
+            const auto expected_move = dict_delta<Int, N>({{2, 20}}, {1});
+            REQUIRE(moved.modified());
+            const auto moved_delta = capture_delta(moved);
+            CHECK(book_delta(moved_delta).equals(expected_move.view()));
+
+            forwarding.view(withdrawal).clear_forwarding_target_sampled();
+            const auto withdrawn = assembled_at(withdrawal);
+            const auto expected_withdrawal = dict_delta<Int, N>({}, {2});
+            CHECK(withdrawn.valid());
+            CHECK_FALSE(withdrawn.all_valid());
+            CHECK_FALSE(child(withdrawn, 0).valid());
+            REQUIRE(withdrawn.modified());
+            const auto withdrawn_delta = capture_delta(withdrawn);
+            CHECK(book_delta(withdrawn_delta).equals(expected_withdrawal.view()));
+            if (is_list)
+            {
+                const auto delta = withdrawn.delta_value().as_bundle();
+                CHECK(delta.at("modified").as_map().contains(zero.view()));
+            }
+        }
+    }
+
     template <typename T>
     struct KeyedSwitchCombiner
     {

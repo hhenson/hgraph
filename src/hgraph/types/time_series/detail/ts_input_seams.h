@@ -28,7 +28,7 @@ namespace hgraph::ts_input_seams
     // -- non-peered TSB / TSL input bindings (ts_input.cpp) ---------------------
     // ``context`` is the binding context the facade's ops carry. Children are
     // reached through their own erased TSDataOps (``input_child_type``); a
-    // bound target-link child answers the target output's storage type and
+    // bound target-link child answers the producer's storage type and
     // memory, an owned child its local storage.
     [[nodiscard]] const TSValueTypeMetaData &input_schema(const void *context) noexcept;
     /** The endpoint-shape table (its ``to_python`` / ``delta_to_python`` slots). */
@@ -40,6 +40,8 @@ namespace hgraph::ts_input_seams
     [[nodiscard]] std::size_t input_child_count(const void *context) noexcept;
     [[nodiscard]] TSRoleTypeRef input_child_type(const void *context, const void *memory, std::size_t index) noexcept;
     [[nodiscard]] const void *input_child_memory(const void *context, const void *memory, std::size_t index) noexcept;
+    /** Keyed children retain their link facade for sampled and withdrawal deltas. */
+    [[nodiscard]] TSDataView input_child_delta_source(const void *context, const void *memory, std::size_t index) noexcept;
     /** True when child ``index`` was modified at the parent's last modified time. */
     [[nodiscard]] bool input_child_modified(const void *context, const void *memory, std::size_t index);
     /** The TSL delta's ordinal key for child ``index``. */

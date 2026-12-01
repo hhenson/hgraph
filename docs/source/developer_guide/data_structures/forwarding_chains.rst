@@ -64,6 +64,10 @@ the same at any depth. ``resolve_forwarding_source`` returns the recorded
 producer in one step. When there is no producer, it returns the keyed
 endpoint, so a consumer can attach before the first producer arrives.
 See `TS-17`_ for which output a follower shows.
+Non-peered bundles and fixed lists assemble current child values from those
+producers. Indexed traversal retains the keyed link so a projection can
+attach before its producer arrives. Python deltas also dispatch through the
+link so its sample clock and removals stay visible.
 
 **P3. A move re-points the followers.** A link keeps the links that follow
 it. When its producer changes in a running graph it tells each follower,
@@ -403,6 +407,7 @@ Each step lands green on its own.
      (P11), ``ts_output/forwarding.h``, ``ts_output/base_view.cpp`` (P3
      and P6), and the slot-observer list (moving a follower in place);
    - readers: the input set and dictionary views, ``ts_input/base_view.cpp``,
+     ``ts_input.cpp`` (assembled bundle and list children),
      ``ts_data/storage.cpp`` (``ts_data_alive_at`` reads the producer, P10),
      and ``collection_input_semantics.h`` (projected keyed collections wait
      for a producer);

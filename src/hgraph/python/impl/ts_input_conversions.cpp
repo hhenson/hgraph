@@ -34,13 +34,13 @@ namespace hgraph::python_bridge
             return current_value_to_python(*type.ops(), memory, form);
         }
 
-        [[nodiscard]] nb::object child_delta_to_python(TSRoleTypeRef type, const void *memory, DateTime evaluation_time)
+        [[nodiscard]] nb::object child_delta_to_python(const TSDataView &child, DateTime evaluation_time)
         {
-            if (!type || memory == nullptr) { return {}; }
-            const auto &ops      = *type.ops();
-            const auto *tracking = ops.tracking_impl(ops.context, memory);
+            if (!child.valid()) { return {}; }
+            const auto &ops      = child.ops();
+            const auto *tracking = ops.tracking_impl(ops.context, child.data());
             if (tracking == nullptr || tracking->last_modified_time != evaluation_time) { return {}; }
-            return published_child_delta(ops, memory, evaluation_time);
+            return published_child_delta(ops, child.data(), evaluation_time);
         }
 
         // -- endpoint shapes -----------------------------------------------------------
@@ -89,8 +89,7 @@ namespace hgraph::python_bridge
             {
                 const auto &field = schema.fields()[index];
                 if (field.name == nullptr) { continue; }
-                auto child_delta = child_delta_to_python(seams::input_child_type(context, memory, index),
-                                                         seams::input_child_memory(context, memory, index),
+                auto child_delta = child_delta_to_python(seams::input_child_delta_source(context, memory, index),
                                                          evaluation_time);
                 if (child_delta.is_valid()) { result[nb::str{field.name}] = child_delta; }
             }
@@ -103,8 +102,7 @@ namespace hgraph::python_bridge
             nb::dict result;
             for (std::size_t index = 0, count = seams::input_child_count(context); index < count; ++index)
             {
-                auto child_delta = child_delta_to_python(seams::input_child_type(context, memory, index),
-                                                         seams::input_child_memory(context, memory, index),
+                auto child_delta = child_delta_to_python(seams::input_child_delta_source(context, memory, index),
                                                          evaluation_time);
                 if (child_delta.is_valid()) { result[nb::int_{index}] = child_delta; }
             }
