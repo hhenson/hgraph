@@ -465,6 +465,31 @@ namespace
         }
     };
 
+    struct SelectOrderedReduceZero
+    {
+        static constexpr auto name = "select_ordered_reduce_zero";
+
+        static void eval(In<"select_right", TS<Bool>> select_right,
+                         In<"left", TS<Int>> left, In<"right", TS<Int>> right,
+                         Out<REF<TS<Int>>> out)
+        {
+            if (select_right.modified()) { out.set(select_right.value() ? right.reference() : left.reference()); }
+        }
+    };
+
+    struct OrderedRefZeroTsdGraph
+    {
+        static constexpr auto name = "ordered_ref_zero_tsd_graph";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> values,
+                                     Port<TS<Int>> left, Port<TS<Int>> right,
+                                     Port<TS<Bool>> select_right)
+        {
+            auto zero = wire<SelectOrderedReduceZero>(w, select_right, left, right);
+            return wire<stdlib::reduce_>(w, fn<stdlib::add_>(), values, zero, Bool{false}).as<TS<Int>>();
+        }
+    };
+
     struct OrderedAppendTsdGraph
     {
         static constexpr auto name = "ordered_append_tsd_graph";
@@ -1004,6 +1029,20 @@ TEST_CASE("reduce: ordered TSD uses a live seed and contiguous integer order")
             values<Str>(Str{"a"}, none, none, none, Str{"b"}, none)),
         values<Str>(Str{"a"}, Str{"a, 1, 2"}, Str{"a, 1, 3"},
                     Str{"a, 1, 3, 4"}, Str{"b, 1, 3, 4"}, Str{"b, 1, 3"}));
+}
+
+TEST_CASE("reduce: ordered TSD resolves a selected scalar reference zero")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    CHECK_OUTPUT(
+        eval_node<OrderedRefZeroTsdGraph>(
+            values<Value>(dict_delta<Int, TS<Int>>({{0, 1}, {1, 2}}), none),
+            values<Int>(100, none),
+            values<Int>(1'000, none),
+            values<Bool>(false, true)),
+        values<Int>(103, 1'003));
 }
 
 TEST_CASE("reduce: ordered TSD rejects holes in its integer key sequence")
