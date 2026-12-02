@@ -3516,11 +3516,23 @@ namespace hgraph::stdlib
                     // the fast path (audit 2026-08-15).
                     std::vector<ValueView> values;
                     values.reserve(multiplexed.size());
+                    // A list input that retargeted to another already-valid
+                    // list (a REF<TSL> switching between populated lists) is a
+                    // sampled rebind: the elements keep the new target's
+                    // earlier modified times, so those that did not tick read
+                    // as unmodified. Every element must recompute, whether or
+                    // not the new target also ticked this cycle (#1947).
+                    bool retargeted = false;
+                    for (std::size_t arg = 0; arg < multiplexed.size() && !retargeted; ++arg)
+                    {
+                        if (!multiplexed[arg]) { continue; }
+                        retargeted = bundle[arg].delta_is_sampled_rebind();
+                    }
                     for (std::size_t i = 0; i < runtime_size; ++i)
                     {
                         values.clear();
                         bool ready = true;
-                        bool input_modified = false;
+                        bool input_modified = retargeted;
                         for (std::size_t arg = 0; arg < multiplexed.size(); ++arg)
                         {
                             auto input = bundle[arg];
