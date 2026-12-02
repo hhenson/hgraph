@@ -1152,7 +1152,13 @@ input(s) — an operator like the rest of the family
   single native node.  It discovers the runtime length from its multiplexed
   inputs and grows — or truncates — its dynamic TSL output in place without
   child graphs. Arbitrary graph/node functions select the slot-backed indexed
-  runtime above.
+  runtime above.  Per element, the kernel reruns only when an input element
+  ticked or its output is not yet valid.  A multiplexed list input that is
+  modified without a delta is a ``REF<TSL>`` retarget to another already-published
+  list: the new target's elements keep their earlier modified times, so every
+  element reruns on that cycle (hgraph#1947).  A retarget that coincides with
+  an element tick in the new target publishes a delta, so it is not seen as a
+  retarget; the untouched elements keep their previous results until they tick.
 
 Tests: ``tests/cpp/test_map.cpp`` and
 ``python/tests/test_python_authoring.py``. Keyed create/destroy churn is

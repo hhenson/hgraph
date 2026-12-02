@@ -566,6 +566,44 @@ namespace
         }
     };
 
+    /** Selects between two live lists through a REF output (#1947). */
+    template <typename List> struct SelectListReference
+    {
+        static void eval(In<"pick_b", TS<Bool>> pick_b,
+                         In<"a", REF<List>, InputActivity::Passive, InputValidity::Unchecked> a,
+                         In<"b", REF<List>, InputActivity::Passive, InputValidity::Unchecked> b,
+                         Out<REF<List>> out)
+        {
+            out.set(pick_b.value() ? b.value() : a.value());
+        }
+    };
+
+    struct NegateIntChild
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> value)
+        {
+            return wire<stdlib::neg_>(w, value).as<TS<Int>>();
+        }
+    };
+
+    template <typename List> struct LiftedRetargetedListMap
+    {
+        static Port<List> compose(Wiring &w, Port<TS<Bool>> pick_b, Port<List> a, Port<List> b)
+        {
+            auto reference = wire<SelectListReference<List>>(w, pick_b, a, b);
+            return wire<stdlib::map_>(w, fn<stdlib::neg_>(), reference).template as<List>();
+        }
+    };
+
+    template <typename List> struct CompiledRetargetedListMap
+    {
+        static Port<List> compose(Wiring &w, Port<TS<Bool>> pick_b, Port<List> a, Port<List> b)
+        {
+            auto reference = wire<SelectListReference<List>>(w, pick_b, a, b);
+            return Port<List>{w, compiled::map_(w, reference.erased(), {}, compile_subgraph<NegateIntChild>(w))};
+        }
+    };
+
     struct MapSinkGraph
     {
         static constexpr auto name = "map_sink_graph";
@@ -4566,4 +4604,25 @@ TEST_CASE("compiled map preserves a growing position when its producer withdraws
                       dynamic_list_delta<TS<Int>>({{0, -1}}), none, dynamic_list_delta<TS<Int>>({{0, 11}})),
         values<Int>(0, 1, 2, 3)),
         values<Str>("2:7:42", "2:invalid:42", "2:invalid:42", "2:11:42"));
+}
+
+TEST_CASE("map_ over dynamic TSL: a REF retarget between populated lists recomputes (#1947)", "[map]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const auto pick_b = values<Bool>(false, true, true);
+    {
+        const auto a = values<Value>(dynamic_list_delta<TS<Int>>({{0, 2}, {1, 3}}, {}, 2));
+        const auto b = values<Value>(dynamic_list_delta<TS<Int>>({{0, 10}, {1, 20}}, {}, 2));
+        const auto expected = values<Value>(dynamic_list_delta<TS<Int>>({{0, -2}, {1, -3}}, {}, 2),
+                                            dynamic_list_delta<TS<Int>>({{0, -10}, {1, -20}}), none);
+        CHECK_OUTPUT(eval_node<CompiledRetargetedListMap<GrowingIntList>>(pick_b, a, b), expected);
+        CHECK_OUTPUT(eval_node<LiftedRetargetedListMap<GrowingIntList>>(pick_b, a, b), expected);
+    }
+    {
+        const auto a = values<Value>(list_delta<TS<Int>>({2, 3}));
+        const auto b = values<Value>(list_delta<TS<Int>>({10, 20}));
+        const auto expected = values<Value>(list_delta<TS<Int>>({-2, -3}), list_delta<TS<Int>>({-10, -20}), none);
+        CHECK_OUTPUT(eval_node<LiftedRetargetedListMap<FixedIntList>>(pick_b, a, b), expected);
+    }
 }
