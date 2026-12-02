@@ -11,6 +11,7 @@
 #include <hgraph/types/metadata/ts_data_plan_factory.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/registry_reset.h>
+#include <hgraph/types/time_series/ts_data/storage.h>
 #include <hgraph/types/time_series/ts_input.h>
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/types/time_series_reference.h>
@@ -2180,6 +2181,72 @@ TEST_CASE("TimeSeriesReference: from-REF alternative expands non-peered bundle r
     REQUIRE(modified_items[0].second.value().checked_as<std::int32_t>() == 3);
 }
 
+TEST_CASE("A REF observes a live forwarding endpoint across removal of its target", "[reference]")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *scalar = registry.ts(integer);
+    const auto *pair = registry.tsl(scalar, 2);
+    const auto [start, remove, refresh, retarget] = sequential_times<4>();
+
+    TSOutput values{registry.tsd(integer, scalar)}, sibling{scalar};
+    TSOutput forwarding{TSEndpointSchema::peered(scalar)}, selected{registry.ref(pair)};
+    const Value one{1}, two{2};
+    set_dict_value(values, 1, 10, start);
+    set_dict_value(values, 2, 20, start);
+    set_output_value(sibling, 30, start);
+    auto initial = values.view(start);
+    forwarding.view(start).bind_forwarding_target(initial.as_dict().at(one.view()));
+    const TimeSeriesReference peer{forwarding.view(start)};
+    set_output_reference(selected, TimeSeriesReference::non_peered(pair, {peer, {}}), start);
+    const auto projected = selected.view(start).binding_for(*pair);
+    REQUIRE(projected.view(start).indexed_child_at(0).value().checked_as<int>() == 10);
+
+    auto data = values.data_view();
+    REQUIRE(data.as_dict().begin_mutation(remove).erase(one.view()));
+    set_output_reference(selected, TimeSeriesReference::non_peered(pair, {peer, TimeSeriesReference{sibling.view(refresh)}}),
+                         refresh);
+    CHECK_FALSE(projected.view(refresh).indexed_child_at(0).valid());
+    auto current = values.view(retarget);
+    forwarding.view(retarget).bind_forwarding_target_sampled(current.as_dict().at(two.view()));
+    const auto recovered = projected.view(retarget).indexed_child_at(0);
+    REQUIRE(recovered.valid());
+    CHECK(recovered.value().checked_as<int>() == 20);
+}
+
+TEST_CASE("A REF refresh leaves peers invalidated during rebinding detached", "[reference]")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *scalar = registry.ts(registry.register_scalar<int>("int32"));
+    const auto *pair = registry.tsl(scalar, 2);
+    const auto [start, retarget] = sequential_times<2>();
+    TSOutput value{scalar}, forwarding{TSEndpointSchema::peered(scalar)}, selected{registry.ref(pair)};
+    set_output_value(value, 10, start);
+    forwarding.view(start).bind_forwarding_target(value.view(start));
+    const TimeSeriesReference peer{forwarding.view(start)};
+    set_output_reference(selected, TimeSeriesReference::non_peered(pair, {{}, peer}), start);
+    const auto projected = selected.view(start).binding_for(*pair);
+
+    // Model a child projection retiring a peer during a sibling rebind. Keep
+    // the endpoint allocated so we can inspect its observer set afterwards.
+    struct RetirePeer final : Notifiable
+    {
+        explicit RetirePeer(TSOutput &peer) : peer{peer} {}
+        void notify(DateTime) override { detail::invalidate_owned_ts_data_tree(peer.data_view().borrowed_ref()); }
+        TSOutput &peer;
+    } retire{forwarding};
+    auto first = projected.view(start).indexed_child_at(0);
+    first.data_view().subscribe(&retire);
+    set_output_reference(selected, TimeSeriesReference::non_peered(pair, {TimeSeriesReference{value.view(retarget)}, peer}),
+                         retarget);
+    first.data_view().unsubscribe(&retire);
+    REQUIRE(peer.is_empty());
+    CHECK_FALSE(projected.view(retarget).indexed_child_at(1).valid());
+    CHECK(forwarding.data_view().tracking().observers.empty());
+}
+
 TEST_CASE("TimeSeriesReference: from-REF alternative expands non-peered fixed-list references")
 {
     using namespace hgraph;
@@ -2236,8 +2303,9 @@ TEST_CASE("TimeSeriesReference: interior from-REF applies every list child retar
 
     // The adapter observes the list of references directly, or through a
     // forwarding endpoint bound to it, as a nested-graph boundary does.
-    const bool forwarded = GENERATE(false, true);
-    CAPTURE(forwarded);
+    enum class Source { Direct, Forwarded, Reused };
+    const auto route = GENERATE(Source::Direct, Source::Forwarded, Source::Reused);
+    CAPTURE(route);
 
     TSOutput target{*ts_int};
     TSOutput refs{*ref_list};
@@ -2247,8 +2315,8 @@ TEST_CASE("TimeSeriesReference: interior from-REF applies every list child retar
     set_output_value(target, 5, t1);
     set_list_child_reference(refs, 0, TimeSeriesReference{target.view(t1)}, t1);
     set_list_child_reference(refs, 1, TimeSeriesReference::empty(), t1);
-    if (forwarded) { forwarding.view(t1).bind_forwarding_target(refs.view(t1)); }
-    TSOutput &source = forwarded ? forwarding : refs;
+    if (route != Source::Direct) { forwarding.view(t1).bind_forwarding_target(refs.view(t1)); }
+    TSOutput &source = route == Source::Direct ? refs : forwarding;
 
     auto handle = source.view(t1).binding_for(*value_list);
     {
@@ -2257,6 +2325,12 @@ TEST_CASE("TimeSeriesReference: interior from-REF applies every list child retar
         REQUIRE(list[0].valid());
         CHECK(list[0].value().checked_as<std::int32_t>() == 5);
         CHECK_FALSE(list[1].valid());
+    }
+
+    if (route == Source::Reused)
+    {
+        detail::invalidate_owned_ts_data_tree(refs.data_view().borrowed_ref());
+        forwarding.view(t2).bind_forwarding_target_sampled(refs.view(t2));
     }
 
     // Both children retarget in one evaluation, child 0 written first.

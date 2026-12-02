@@ -23,6 +23,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -53,6 +54,20 @@ DebugInt fixture_modified{TSOutputView{}, MIN_DT};
 DebugInt fixture_retained{TSOutputView{}, MIN_DT};
 DebugInt fixture_invalid{TSOutputView{}, MIN_DT};
 DebugOptional fixture_null{TSOutputView{}, MIN_DT};
+using DebugLinkedIn = In<"linked", TS<std::int32_t>>;
+using DebugPassiveIn = In<"passive", TS<std::int32_t>, InputActivity::Passive>;
+using DebugUnwrittenIn = In<"unwritten", TS<std::int32_t>>;
+using DebugNullIn = In<"null", TS<Optional<std::int32_t>>>;
+using DebugBorrowedIn = In<"borrowed", TS<Optional<std::int32_t>>>;
+DebugLinkedIn fixture_in_modified{TSInputView{}};
+DebugLinkedIn fixture_in_retained{TSInputView{}};
+DebugPassiveIn fixture_in_passive_modified{TSInputView{}};
+DebugPassiveIn fixture_in_passive_retained{TSInputView{}};
+DebugUnwrittenIn fixture_in_invalid{TSInputView{}};
+DebugNullIn fixture_in_null_modified{TSInputView{}};
+DebugNullIn fixture_in_null_retained{TSInputView{}};
+DebugBorrowedIn fixture_in_borrowed_modified{TSInputView{}};
+DebugBorrowedIn fixture_in_borrowed_retained{TSInputView{}};
 TSOutput fixture_tss_output{};
 TSOutput fixture_tsd_output{};
 TSOutput fixture_tsb_output{};
@@ -197,6 +212,73 @@ int main()
     fixture_invalid = DebugInt{invalid.view(later), later};
     fixture_null = DebugOptional{nullable.view(MIN_ST), MIN_ST};
     fixture_null.set(Null);
+
+    // A scalar input reads another endpoint's storage through a link: active,
+    // passive, to an unwritten output, to a nullable output, and to the
+    // borrowed nullable view of a plain output.
+    const auto *ts_optional_int = registry.ts(registry.optional(int_schema));
+    const auto *inputs_schema = registry.tsb(
+        "DebuggerScalarInputs", {{"linked", ts_int}, {"passive", ts_int}, {"unwritten", ts_int},
+                                 {"null", ts_optional_int}, {"borrowed", ts_optional_int}});
+    TSInput scalar_inputs{TSInputBuilderFactory::checked_builder_for(
+        *inputs_schema,
+        TSEndpointSchema::non_peered(
+            inputs_schema, {TSEndpointSchema::peered(ts_int), TSEndpointSchema::peered(ts_int),
+                            TSEndpointSchema::peered(ts_int), TSEndpointSchema::peered(ts_optional_int),
+                            TSEndpointSchema::peered(ts_optional_int)}))};
+    const auto widened = scalar.view(MIN_ST).binding_for(*ts_optional_int);
+    const auto input_at = [&](std::string_view name, DateTime time) {
+        auto root = scalar_inputs.view(&fixture_subscriber, time);
+        auto fields = root.as_bundle();
+        return fields.field(name);
+    };
+    const auto bind_input = [&](std::string_view name, const TSOutputView &source) {
+        auto input = input_at(name, MIN_ST);
+        input.bind_output(source);
+        if (name != "passive") { input.make_active(); }
+    };
+    bind_input("linked", scalar.view(MIN_ST));
+    bind_input("passive", scalar.view(MIN_ST));
+    bind_input("unwritten", invalid.view(MIN_ST));
+    bind_input("null", nullable.view(MIN_ST));
+    bind_input("borrowed", widened.view(MIN_ST));
+
+    fixture_in_modified = DebugLinkedIn{input_at("linked", MIN_ST)};
+    fixture_in_retained = DebugLinkedIn{input_at("linked", later)};
+    fixture_in_passive_modified = DebugPassiveIn{input_at("passive", MIN_ST)};
+    fixture_in_passive_retained = DebugPassiveIn{input_at("passive", later)};
+    fixture_in_invalid = DebugUnwrittenIn{input_at("unwritten", later)};
+    fixture_in_null_modified = DebugNullIn{input_at("null", MIN_ST)};
+    fixture_in_null_retained = DebugNullIn{input_at("null", later)};
+    fixture_in_borrowed_modified = DebugBorrowedIn{input_at("borrowed", MIN_ST)};
+    fixture_in_borrowed_retained = DebugBorrowedIn{input_at("borrowed", later)};
+    // The debugger expectations only mean something if the runtime agrees, so
+    // check every case: its link, activity, validity, modification and value.
+    const auto holds = [](const TSInputView &input, bool active, bool valid, bool modified) {
+        return input.bound() && input.active() == active && input.valid() == valid &&
+               input.modified() == modified;
+    };
+    const auto linked_seven = [&](const auto &input, bool active, bool modified) {
+        return holds(input, active, true, modified) && input.value() == 7;
+    };
+    const auto linked_null = [&](const DebugNullIn &input, bool modified) {
+        return holds(input, true, true, modified) && !input.value().has_value();
+    };
+    const auto borrowed_seven = [&](const DebugBorrowedIn &input, bool modified) {
+        return holds(input, true, true, modified) && input.try_value().checked_as<std::int32_t>() == 7;
+    };
+    if (!linked_seven(fixture_in_modified, true, true) ||
+        !linked_seven(fixture_in_retained, true, false) ||
+        !linked_seven(fixture_in_passive_modified, false, true) ||
+        !linked_seven(fixture_in_passive_retained, false, false) ||
+        !holds(fixture_in_invalid, true, false, false) ||
+        !linked_null(fixture_in_null_modified, true) ||
+        !linked_null(fixture_in_null_retained, false) ||
+        !borrowed_seven(fixture_in_borrowed_modified, true) ||
+        !borrowed_seven(fixture_in_borrowed_retained, false))
+    {
+        return 6;
+    }
 
     fixture_tss_output = TSOutput{*registry.tss(int_schema)};
     {

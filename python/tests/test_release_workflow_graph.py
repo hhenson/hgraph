@@ -61,11 +61,51 @@ def test_each_extension_is_tested_before_its_artifact_is_uploaded():
         assert "if" not in steps[upload]  # Failed tests must not publish a wheel.
 
 
+def test_host_upload_retries_failures_without_weakening_the_artifact_gate():
+    steps = workflow("build-extension-wheel.yml")["jobs"]["host"]["steps"]
+    uploads = [step for step in steps
+               if step.get("uses", "").startswith("actions/upload-artifact@")]
+    assert len(uploads) == 3
+    first, second, last = uploads
+    assert first["id"] == "upload_first"
+    assert first["continue-on-error"] == "true"
+    assert second["id"] == "upload_second"
+    assert second["if"] == "steps.upload_first.outcome == 'failure'"
+    assert second["continue-on-error"] == "true"
+    assert last["if"] == "steps.upload_second.outcome == 'failure'"
+    assert "continue-on-error" not in last
+    assert "overwrite" not in first["with"]
+    assert second["with"] == last["with"] == {**first["with"], "overwrite": "true"}
+    assert last["with"]["if-no-files-found"] == "error"
+    for previous, attempt, delay in ((first, second, "sleep 10"),
+                                     (second, last, "sleep 30")):
+        wait = steps[steps.index(attempt) - 1]
+        assert wait["if"] == f"steps.{previous['id']}.outcome == 'failure'"
+        assert wait["run"] == delay
+
+
 def test_extension_read_permissions_are_granted_to_each_job():
     builder = workflow("build-extension-wheel.yml")
     assert builder["permissions"] == {}
     for job in builder["jobs"].values():
         assert job["permissions"] == {"actions": "read", "contents": "read"}
+
+
+def test_native_macos_selects_openssl_3_before_configuring_curl():
+    steps = workflow("native-cpp.yml")["jobs"]["native-cpp"]["steps"]
+    select = next(i for i, step in enumerate(steps)
+                  if step.get("name") == "Select OpenSSL 3 on macOS")
+    configure = next(i for i, step in enumerate(steps)
+                     if step.get("name") == "Configure native C++ tests")
+    assert select < configure
+    step = steps[select]
+    assert step["if"] == "runner.os == 'macOS'"
+    assert "brew list --versions openssl@3 >/dev/null || brew install openssl@3" in step["run"]
+    assert 'openssl_root="$(brew --prefix openssl@3)"' in step["run"]
+    assert 'OPENSSL_ROOT_DIR=$openssl_root' in step["run"]
+    assert 'cp -R "$openssl_root/include/openssl"' in step["run"]
+    assert 'CPATH=$RUNNER_TEMP/hgraph-openssl-include${CPATH:+:$CPATH}' in step["run"]
+    assert '>> "$GITHUB_ENV"' in step["run"]
 
 
 def test_core_and_extensions_use_one_immutable_manylinux_image():

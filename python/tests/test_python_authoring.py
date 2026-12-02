@@ -467,6 +467,46 @@ def test_native_map_truncates_a_dynamic_tsl_output_with_its_source():
     check(result == [{0: 11, 1: 22}, {1: hg.REMOVE}], f"map truncation: {result}")
 
 
+def test_native_map_publishes_an_initial_empty_dynamic_tsl():
+    @graph
+    def app(values: TSL[TS[int], Size[-1]]) -> TSL[TS[int], Size[-1]]:
+        return hg.map_(lambda value: value + 2, values)
+
+    empty = hg.TSLDelta(size_modified=0)
+    assert eval_node(app, [None, empty, empty, {0: 2, 1: 4}, empty]) == [
+        None,
+        hg.TSLDelta(),
+        None,
+        hg.TSLDelta({0: 4, 1: 6}, size_modified=2),
+        hg.TSLDelta(removed={0, 1}, size_modified=0),
+    ]
+
+
+def test_native_map_withdraws_its_result_when_the_dynamic_source_is_invalidated():
+    dynamic = TSL[TS[int], Size[-1]]
+
+    @hg.compute_node
+    def source(value: TS[int], _output: TSL = None) -> dynamic:
+        if value.value < 0:
+            _output.invalidate()
+        elif value.value == 0:
+            _output.resize(0)
+        else:
+            _output[0].value = value.value
+
+    @hg.compute_node(valid=())
+    def observe(values: dynamic) -> TS[bool]:
+        return values.valid
+
+    @graph
+    def app(value: TS[int]) -> TS[bool]:
+        return observe(hg.map_(lambda value: value + 2, source(value)))
+
+    assert eval_node(app, [None, 0, -1, -1, 0, 3, -1, 0]) == [
+        None, True, False, None, True, True, False, True
+    ]
+
+
 def test_native_map_lifted_kernel_grows_dynamic_tsl_output():
     @graph
     def app(
@@ -480,6 +520,40 @@ def test_native_map_lifted_kernel_grows_dynamic_tsl_output():
         [{0: 10}, {1: 20}, {0: 100}],
     )
     check(result == [{0: 11}, {1: 22}, {0: 103}], f"dynamic TSL map: {result}")
+
+
+def test_native_lifted_map_publishes_and_withdraws_dynamic_lists():
+    dynamic = TSL[TS[int], Size[-1]]
+
+    @graph
+    def negate(source: dynamic) -> dynamic:
+        return hg.map_("neg_", source)
+
+    @hg.compute_node
+    def publish(action: TS[int], _output: TSL = None) -> dynamic:
+        if action.value < 0:
+            _output.invalidate()
+        elif action.value == 0:
+            _output.resize(0)
+        else:
+            return (2, 3)
+
+    @hg.compute_node(valid=())
+    def observe(mapped: dynamic) -> TS[bool]:
+        return mapped.valid
+
+    @graph
+    def app(action: TS[int]) -> TS[bool]:
+        return observe(negate(publish(action)))
+
+    empty = hg.TSLDelta(size_modified=0)
+    assert eval_node(negate, [None, empty, empty, {0: 2, 1: 3}, empty]) == [
+        None, hg.TSLDelta(), None, hg.TSLDelta({0: -2, 1: -3}, size_modified=2),
+        hg.TSLDelta(removed={0, 1}, size_modified=0),
+    ]
+    assert eval_node(app, [None, 0, 0, 2, 0, -1, -1, 0, 2, -1]) == [
+        None, True, None, True, True, False, None, True, True, False,
+    ]
 
 
 def test_native_dynamic_tsl_map_runs_python_child_nodes_by_index():

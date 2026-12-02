@@ -487,3 +487,26 @@ def test_ordered_reduce_preserves_fixed_list_position_removals_through_reference
 
     assert eval_node(read_fold, [members], [0, 1, 2, 3]) == [0, 1, 2, 3]
     assert eval_node(fold, [members], [0, 1, 2, 3]) == [{0: 10, 1: 20}, {0: hg.REMOVE}, None, {0: 30}]
+
+
+def test_ordered_reduce_resolves_selected_reference_zero():
+    @hg.compute_node
+    def select_zero(
+        select_right: TS[bool], left: hg.REF[TS[int]], right: hg.REF[TS[int]]
+    ) -> hg.REF[TS[int]]:
+        return (right if select_right.value else left).value
+
+    @graph
+    def ordered_reduce(
+        values: TSD[int, TS[int]], left: TS[int], right: TS[int], select_right: TS[bool]
+    ) -> TS[int]:
+        zero = select_zero(select_right, left, right)
+        return hg.reduce(hg.add_, values, zero, is_associative=False)
+
+    assert eval_node(
+        ordered_reduce,
+        [{0: 1, 1: 2}, None],
+        [100, None],
+        [1_000, None],
+        [False, True],
+    ) == [103, 1_003]
