@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Iterable
 import fnmatch
+from http import client as http_client
 import json
 import os
 from pathlib import Path
@@ -28,10 +29,19 @@ TIER_PATTERNS: dict[str, tuple[str, ...]] = {
         "extensions/fabric/**",
         "extensions/kafka/**",
         "extensions/persistence/**",
+        "include/hgraph/lib/std/operators/collection.h",
+        "include/hgraph/lib/std/operators/container.h",
+        "include/hgraph/lib/std/operators/conversion.h",
+        "include/hgraph/lib/std/operators/impl/container_impl.h",
+        "include/hgraph/lib/std/operators/impl/conversion_impl.h",
+        "include/hgraph/lib/std/operators/registration.h",
         "include/hgraph/lib/testing/runtime_support.h",
         "include/hgraph/runtime/**",
         "include/hgraph/types/**",
         "include/hgraph/util/environment.h",
+        "src/hgraph/lib/std/operators/container_impl.cpp",
+        "src/hgraph/lib/std/operators/conversion_impl_scalar.cpp",
+        "src/hgraph/lib/std/operators/registration.cpp",
         "src/hgraph/runtime/**",
         "src/hgraph/types/**",
         "tools/ci_path_gate.py",
@@ -163,6 +173,12 @@ def collect_pull_request_files(
         expected_head = head.get("sha") if isinstance(head, dict) else None
         if not isinstance(expected_head, str) or not expected_head:
             return [], True
+        base = pull_request.get("base")
+        expected_base = base.get("sha") if isinstance(base, dict) else None
+        if expected_base is not None and (
+            not isinstance(expected_base, str) or not expected_base
+        ):
+            return [], True
 
         event_count_raw = pull_request.get("changed_files")
         event_count = (
@@ -178,6 +194,12 @@ def collect_pull_request_files(
             live_head_obj.get("sha") if isinstance(live_head_obj, dict) else None
         )
         if live_head != expected_head:
+            return [], True
+        live_base_obj = live_pull.get("base")
+        live_base = (
+            live_base_obj.get("sha") if isinstance(live_base_obj, dict) else None
+        )
+        if expected_base is not None and live_base != expected_base:
             return [], True
         live_count = live_pull.get("changed_files")
         if not _is_non_negative_int(live_count):
@@ -206,6 +228,27 @@ def collect_pull_request_files(
         if not files or len(files) != live_count:
             return [], True
 
+        # Recheck PR revisions after pagination so a push or base update
+        # between requests cannot replace the file list while keeping the count.
+        post_pull = fetcher(pull_url, token)
+        if not isinstance(post_pull, dict):
+            return [], True
+        post_head_obj = post_pull.get("head")
+        post_head = (
+            post_head_obj.get("sha") if isinstance(post_head_obj, dict) else None
+        )
+        post_base_obj = post_pull.get("base")
+        post_base = (
+            post_base_obj.get("sha") if isinstance(post_base_obj, dict) else None
+        )
+        post_count = post_pull.get("changed_files")
+        if (
+            post_head != expected_head
+            or post_base != live_base
+            or post_count != live_count
+        ):
+            return [], True
+
         paths: list[str] = []
         for entry in files:
             if not isinstance(entry, dict):
@@ -220,6 +263,7 @@ def collect_pull_request_files(
         return paths, False
     except (
         OSError,
+        http_client.HTTPException,
         urllib_error.URLError,
         ValueError,
         KeyError,

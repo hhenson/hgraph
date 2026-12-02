@@ -255,8 +255,17 @@ def test_fabric_kafka_broker_conformance_is_path_gated_in_native_ci():
         "extensions/fabric/tools/run_kafka_broker_conformance.py",
         "extensions/kafka/src/librdkafka_service.cpp",
         "extensions/persistence/src/memory_store.cpp",
+        "include/hgraph/lib/std/operators/collection.h",
+        "include/hgraph/lib/std/operators/container.h",
+        "include/hgraph/lib/std/operators/conversion.h",
+        "include/hgraph/lib/std/operators/impl/container_impl.h",
+        "include/hgraph/lib/std/operators/impl/conversion_impl.h",
+        "include/hgraph/lib/std/operators/registration.h",
         "include/hgraph/lib/testing/runtime_support.h",
         "include/hgraph/runtime/push_source_node.h",
+        "src/hgraph/lib/std/operators/container_impl.cpp",
+        "src/hgraph/lib/std/operators/conversion_impl_scalar.cpp",
+        "src/hgraph/lib/std/operators/registration.cpp",
         "src/hgraph/runtime/executor.cpp",
         "include/hgraph/types/service_wiring.h",
         "src/hgraph/types/service_runtime.cpp",
@@ -305,15 +314,21 @@ def _run_collector_and_gate_cli(
     *,
     event_payload: dict,
     live_pull: dict | None = None,
+    live_pulls: list[dict] | None = None,
     file_pages: dict[int, list[dict]] | None = None,
     pull_status: int = 200,
     files_status: int = 200,
+    truncate_files_by: int = 0,
+    truncate_pull_by: int = 0,
     event_name: str = "pull_request",
 ) -> str:
     pages = file_pages or {}
+    pull_responses = list(live_pulls) if live_pulls is not None else [live_pull]
+    pull_index = 0
 
     class _StubGitHubHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
+            nonlocal pull_index
             parsed = urlsplit(self.path)
             if parsed.path.endswith("/files"):
                 if files_status != 200:
@@ -324,6 +339,15 @@ def _run_collector_and_gate_cli(
                 body = json.dumps(pages.get(page, [])).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                if truncate_files_by > 0:
+                    self.send_header(
+                        "Content-Length", str(len(body) + truncate_files_by)
+                    )
+                    self.end_headers()
+                    self.wfile.write(body)
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -332,9 +356,22 @@ def _run_collector_and_gate_cli(
                 self.send_response(pull_status)
                 self.end_headers()
                 return
-            body = json.dumps(live_pull).encode("utf-8")
+            current_pull = pull_responses[
+                min(pull_index, len(pull_responses) - 1)
+            ]
+            pull_index += 1
+            body = json.dumps(current_pull).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            if truncate_pull_by > 0:
+                self.send_header(
+                    "Content-Length", str(len(body) + truncate_pull_by)
+                )
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                self.close_connection = True
+                return
             self.end_headers()
             self.wfile.write(body)
 
@@ -403,6 +440,8 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     # Direct build and execution inputs trigger conformance through collector + gate.
     for path in (
         "CMakeLists.txt",
+        "include/hgraph/lib/std/operators/conversion.h",
+        "src/hgraph/lib/std/operators/conversion_impl_scalar.cpp",
         "include/hgraph/lib/testing/runtime_support.h",
         "include/hgraph/util/environment.h",
         "extensions/fabric/tests/test_kafka.cpp",
@@ -457,6 +496,73 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
             event_payload={"pull_request": base_pr},
             live_pull={"changed_files": 1, "head": {"sha": "b" * 40}},
             file_pages={1: [{"filename": "docs/source/index.rst"}]},
+        )
+        == "true"
+    )
+
+    # Push during pagination (pre-check matches, file list replaced with 1 docs
+    # file, post-check observes the new head) fails safe to run conformance.
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "head-drift-during-pagination",
+            event_payload={"pull_request": base_pr},
+            live_pulls=[
+                {
+                    "changed_files": 1,
+                    "head": {"sha": "a" * 40},
+                    "base": {"sha": "0" * 40},
+                },
+                {
+                    "changed_files": 1,
+                    "head": {"sha": "b" * 40},
+                    "base": {"sha": "0" * 40},
+                },
+            ],
+            file_pages={1: [{"filename": "docs/source/index.rst"}]},
+        )
+        == "true"
+    )
+
+    # Base SHA drift during pagination fails safe even when head and count match.
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "base-drift-during-pagination",
+            event_payload={"pull_request": base_pr},
+            live_pulls=[
+                {
+                    "changed_files": 1,
+                    "head": {"sha": "a" * 40},
+                    "base": {"sha": "0" * 40},
+                },
+                {
+                    "changed_files": 1,
+                    "head": {"sha": "a" * 40},
+                    "base": {"sha": "1" * 40},
+                },
+            ],
+            file_pages={1: [{"filename": "docs/source/index.rst"}]},
+        )
+        == "true"
+    )
+
+    # Truncated HTTP bodies (http.client.IncompleteRead) exit 0 with true.
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "truncated-files-body",
+            event_payload={"pull_request": base_pr},
+            live_pull=base_live,
+            file_pages={1: [{"filename": "docs/source/index.rst"}]},
+            truncate_files_by=30,
+        )
+        == "true"
+    )
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "truncated-pull-body",
+            event_payload={"pull_request": base_pr},
+            live_pull=base_live,
+            file_pages={1: [{"filename": "docs/source/index.rst"}]},
+            truncate_pull_by=30,
         )
         == "true"
     )
