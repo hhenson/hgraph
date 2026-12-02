@@ -751,7 +751,9 @@ must return a child-owned output. Their dynamically sized child storage is
 owned by the switch; precompiled branches keep fixed in-place storage.
 Checkpoint recovery saves the active child and the pre-composition values of
 the global-state keys it accessed, then reconstructs that activation without
-reapplying its writes to the live store.
+reapplying its writes to the live store. Use keyed reads for those decisions;
+aggregate ``size()`` and ``as_value()`` reads are rejected because their
+recovery dependencies cannot be captured.
 
 ``reduce_`` — fold a collection
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

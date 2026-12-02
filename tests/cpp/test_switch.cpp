@@ -34,6 +34,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_template_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <array>
 #include <cstdint>
@@ -1422,6 +1423,37 @@ namespace
         }
     };
 
+    template <bool UseSize>
+    struct AggregateReadChoice
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pulse)
+        {
+            const std::size_t entries = [&] {
+                if constexpr (UseSize) { return w.global_state().size(); }
+                else { return w.global_state().as_value().view().as_map().size(); }
+            }();
+            if (entries != 0) { return wire<AddConfigured<100>>(w, pulse); }
+            return wire<AddConfigured<200>>(w, pulse);
+        }
+    };
+
+    template <bool UseSize>
+    struct AggregateReadSwitchGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> enabled, Port<TS<Int>> pulse)
+        {
+            w.global_state().set("visits", Value{Int{0}});
+            SwitchBranchGraph branch;
+            branch.key = Value{Bool{true}};
+            branch.boundary = boundary_of<AggregateReadChoice<UseSize>>();
+            branch.compose = [](Wiring &live) { return compile_subgraph<AggregateReadChoice<UseSize>>(live); };
+            std::vector<SwitchBranchGraph> branches;
+            branches.push_back(std::move(branch));
+            return Port<void>{w, compiled::switch_(w, enabled.erased(), std::array{pulse.erased()},
+                std::move(branches))}.as<TS<Int>>();
+        }
+    };
+
     EvalNodeRunOptions switch_run_window(std::size_t begin, std::size_t end)
     {
         return {.start_time = MIN_ST + MIN_TD * static_cast<Int>(begin),
@@ -2080,6 +2112,23 @@ TEST_CASE("compiled switch: deferred branches compose against live global state 
                      values<Bool>(false, true, true, false, true),
                      values<Int>(0, 0, 0, 0, 0)),
                  values<Int>(0, 100, 100, 1, 200));
+}
+
+TEST_CASE("compiled switch: deferred branches reject aggregate global-state reads")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    SECTION("size")
+    {
+        CHECK_THROWS_WITH(eval_node<AggregateReadSwitchGraph<true>>(values<Bool>(true), values<Int>(0)),
+                          Catch::Matchers::ContainsSubstring("aggregate GlobalState"));
+    }
+    SECTION("as_value")
+    {
+        CHECK_THROWS_WITH(eval_node<AggregateReadSwitchGraph<false>>(values<Bool>(true), values<Int>(0)),
+                          Catch::Matchers::ContainsSubstring("aggregate GlobalState"));
+    }
 }
 
 TEST_CASE("compiled switch: deferred branch checkpoints recover every activation cut", "[checkpoint][switch]")

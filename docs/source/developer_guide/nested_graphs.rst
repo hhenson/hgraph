@@ -81,9 +81,11 @@ starts, and may select different nodes on each activation. An unselected branch
 does not compose. Every activation must still match the declared input and
 output schemas. Deferred children cannot capture outer ports or external
 services, and must terminate at a child output rather than passing a boundary
-input straight through; those cases retain the precompiled path. Set
-``preserve_terminal`` when a value-output branch requires forwarding terminal
-topology.
+input straight through; those cases retain the precompiled path. Aggregate
+``GlobalState`` reads through ``size()`` or ``as_value()`` are rejected during
+composition because recovery cannot capture their arbitrary dependencies; use
+keyed reads instead. Set ``preserve_terminal`` when a value-output branch
+requires forwarding terminal topology.
 
 An associative reduction combines live dictionary or list elements. An omitted
 zero leaves an empty reduction invalid. A supplied zero is the empty result

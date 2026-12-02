@@ -360,6 +360,12 @@ void capture_switch_composition_access(void *raw, std::string_view key) {
   }
 }
 
+void reject_switch_composition_aggregate(void *) {
+  throw std::invalid_argument(
+      "deferred switch composition: aggregate GlobalState reads (size/as_value) "
+      "cannot be checkpointed; use keyed reads so recovery can capture them");
+}
+
 [[nodiscard]] SingleNestedGraphNodeSpec compose_switch_branch(
     const NodeView &view, const SwitchBranch &branch, SwitchNodeStorage &storage,
     std::size_t slot, const Value *restored_state = nullptr) {
@@ -386,6 +392,7 @@ void capture_switch_composition_access(void *raw, std::string_view key) {
   GlobalStateAccessObserver observer{
       .context = &capture,
       .on_access = &capture_switch_composition_access,
+      .on_aggregate = &reject_switch_composition_aggregate,
   };
   auto spec = branch.compose(capture.source.with_access_observer(&observer));
   storage.composition_states[slot] = Value{capture.state.as_value()};

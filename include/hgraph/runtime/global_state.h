@@ -18,6 +18,7 @@ namespace hgraph
     {
         void *context{nullptr};
         void (*on_access)(void *, std::string_view){nullptr};
+        void (*on_aggregate)(void *){nullptr};
     };
 
     /** Borrowed access to a prevalidated, stable cell with one exact storage
@@ -112,13 +113,23 @@ namespace hgraph
         void copy_from(const GlobalStateView &other) const;
 
         /** The underlying ``Map<string, Any>`` value. */
-        [[nodiscard]] const Value &as_value() const noexcept { return *map_; }
+        [[nodiscard]] const Value &as_value() const
+        {
+            observe_aggregate();
+            return *map_;
+        }
 
       private:
         void observe(std::string_view key) const
         {
             if (observer_ != nullptr && observer_->on_access != nullptr) {
                 observer_->on_access(observer_->context, key);
+            }
+        }
+        void observe_aggregate() const
+        {
+            if (observer_ != nullptr && observer_->on_aggregate != nullptr) {
+                observer_->on_aggregate(observer_->context);
             }
         }
 

@@ -127,6 +127,7 @@ namespace hgraph
 
     std::size_t GlobalStateView::size() const
     {
+        observe_aggregate();
         return map_->as_map().size() - (absent_ != nullptr ? *absent_ : 0);
     }
 
