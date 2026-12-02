@@ -696,8 +696,8 @@ Ordered reduce watches every forwarding leaf on the zero's alias chain, and
 the reference that owns each, so a change of designation wakes it even when
 the zero's targets have not published or a bundle or fixed-list zero has no
 value tick (T3). Withdrawing a zero sends the notification a direct ``REF``
-withdrawal sends, for every leaf kind (T4); what a window or dynamic list
-then reads is hgraph#1934's to settle. The previous published producer
+withdrawal sends, for every leaf kind (T4); a window or dynamic list then
+reads invalid and unmodified (hgraph#1934). The previous published producer
 remains bound until the fold selects its final tail for the cycle, so a
 keyed transition compares against the keys that were actually published (T5).
 After a collection re-point, each quiet valid leaf of an output that forwards

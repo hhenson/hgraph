@@ -1283,6 +1283,110 @@ TEST_CASE("compiled dictionary map validates its multiplexed indices, collection
                     std::invalid_argument);
 }
 
+/** A REF to ``left`` (0), to ``right`` (1), an empty reference (2) or nothing, and
+    invalid (3). */
+template <typename T> struct SelectOrInvalidate {
+    static void eval(In<"choice", N> choice,
+                     In<"left", REF<T>, InputActivity::Passive, InputValidity::Unchecked> left,
+                     In<"right", REF<T>, InputActivity::Passive, InputValidity::Unchecked> right,
+                     Out<REF<T>> out) {
+        if (choice.value() == 0) { out.set(left.value()); }
+        else if (choice.value() == 1) { out.set(right.value()); }
+        else if (choice.value() == 2) { out.set(TimeSeriesReference::empty()); }
+        else if (choice.value() == 3) { static_cast<void>(out.begin_mutation(out.evaluation_time()).invalidate()); }
+    }
+};
+
+/** What an active consumer with unchecked validity reads. */
+template <typename T> struct ObserveReading {
+    static void eval(In<"val", T, InputActivity::Active, InputValidity::Unchecked> val, Out<TS<Str>> out) {
+        const TSInputView &ts = val.base();
+        Str reading = ts.valid() ? "valid" : "invalid";
+        reading += ts.modified() ? ":mod" : ":unmod";
+        reading += ts.delta_value().has_value() ? ":delta" : ":nodelta";
+        out.set(reading);
+    }
+};
+
+using Window3 = TSW<Int, 3, 1>;
+
+template <typename T> struct DirectSelected {
+    static Port<T> compose(Wiring &w, Port<N> choice, Port<T> left, Port<T> right) {
+        const auto selected = wire<SelectOrInvalidate<T>>(w, choice, left, right).template as<REF<T>>();
+        return {w, selected.erased()};
+    }
+};
+
+template <typename T> struct ObserveDirectSelected {
+    static Port<TS<Str>> compose(Wiring &w, Port<N> choice, Port<T> left, Port<T> right) {
+        return wire<ObserveReading<T>>(w, DirectSelected<T>::compose(w, choice, left, right));
+    }
+};
+
+template <typename T> struct ObserveReducedSelected {
+    static Port<TS<Str>> compose(Wiring &w, Port<Book> book, Port<N> choice, Port<T> left, Port<T> right) {
+        const auto zero = wire<SelectOrInvalidate<T>>(w, choice, left, right).template as<REF<T>>();
+        const Port<T> result{w, compiled::reduce_(w, book.erased(), compile_subgraph<PassAccumulator<T>>(w),
+                                                  zero.erased(), compiled::ReduceOrder::Ordered)};
+        return wire<ObserveReading<T>>(w, result);
+    }
+};
+
+struct WindowOf {
+    static Port<Window3> compose(Wiring &w, Port<N> value) {
+        return wire<stdlib::to_window>(w, value, Int{3}, Int{1}).as<Window3>();
+    }
+};
+
+struct SelectWindows {
+    static Port<TS<Str>> compose(Wiring &w, Port<N> choice, Port<N> left, Port<N> right) {
+        return ObserveDirectSelected<Window3>::compose(w, choice, WindowOf::compose(w, left),
+                                                        WindowOf::compose(w, right));
+    }
+};
+
+/** The window itself is the graph output, so the harness records what it publishes. */
+struct RecordSelectedWindow {
+    static Port<Window3> compose(Wiring &w, Port<N> choice, Port<N> left, Port<N> right) {
+        return DirectSelected<Window3>::compose(w, choice, WindowOf::compose(w, left), WindowOf::compose(w, right));
+    }
+};
+
+struct SelectWindowsThroughReduce {
+    static Port<TS<Str>> compose(Wiring &w, Port<Book> book, Port<N> choice, Port<N> left, Port<N> right) {
+        return ObserveReducedSelected<Window3>::compose(w, book, choice, WindowOf::compose(w, left),
+                                                         WindowOf::compose(w, right));
+    }
+};
+
+TEST_CASE("a withdrawn window or dynamic list reads invalid and unmodified with no delta",
+          "[ref-withdrawal-1934]") {
+    stdlib::register_standard_operators();
+    // Cycle 0 publishes; 1 is an empty reference; 2 is quiet; 3 selects again.
+    const auto choice = values<Int>(0, 2, none, 0);
+    const auto expected = values<Str>("valid:mod:delta", "invalid:unmod:nodelta", none, "valid:mod:nodelta");
+    const auto left = values<Int>(1, none, none, none);
+    const auto right = values<Int>(10, none, none, none);
+    CHECK_OUTPUT(eval_node<SelectWindows>(choice, left, right), expected);
+    // Invalidating the selector reads the same.
+    CHECK_OUTPUT(eval_node<SelectWindows>(values<Int>(0, 3, none, 0), left, right), expected);
+    for (const auto &book : {values<Value>(dict_delta<Int, N>({})), values<Value>(dict_delta<Int, N>({{0, 1}}))}) {
+        CHECK_OUTPUT(eval_node<SelectWindowsThroughReduce>(book, choice, left, right), expected);
+    }
+    // A recorder on the window publishes nothing at the withdrawal cycle.
+    const auto recorded = eval_node<RecordSelectedWindow>(choice, left, right);
+    REQUIRE(recorded.size() == 4);
+    CHECK(recorded[0].has_value());
+    CHECK_FALSE(recorded[1].has_value());
+    CHECK_FALSE(recorded[2].has_value());
+    CHECK(recorded[3].has_value());
+    const auto lists = values<Value>(dynamic_list_delta<N>({{0, 10}, {1, 20}}, {}, 2));
+    CHECK_OUTPUT(eval_node<ObserveDirectSelected<TSL<N>>>(choice, lists, lists), expected);
+    for (const auto &book : {values<Value>(dict_delta<Int, N>({})), values<Value>(dict_delta<Int, N>({{0, 1}}))}) {
+        CHECK_OUTPUT(eval_node<ObserveReducedSelected<TSL<N>>>(book, choice, lists, lists), expected);
+    }
+}
+
 TEST_CASE("compiled ordered reduce follows a zero designation that moves between unpublished outputs",
           "[ordered-reduce-review-r5]") {
     stdlib::register_standard_operators();

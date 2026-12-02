@@ -576,6 +576,49 @@ def test_ordered_reduce_follows_a_combiner_through_shrink_and_flip():
     assert eval_node(_conditional_fold, members, [100, None, None, None]) == [-2, 100, -9, 100]
 
 
+# hgraph#1934: a withdrawn window or dynamic list wakes its consumer once and
+# reads invalid and unmodified with no delta (TS-2, TS-7, TS-32), directly and
+# through an ordered reduce zero.
+
+
+@hg.compute_node
+def _select_reference(
+    select: TS[int], left: hg.REF[hg.TSW[int, 3, 1]], right: hg.REF[hg.TSW[int, 3, 1]]
+) -> hg.REF[hg.TSW[int, 3, 1]]:
+    if select.value == 0:
+        return left.value
+    if select.value == 1:
+        return right.value
+    return hg.TimeSeriesReference.make()
+
+
+@hg.compute_node(valid=())
+def _read_window(window: hg.TSW[int, 3, 1]) -> TS[str]:
+    return f"{'valid' if window.valid else 'invalid'}:{'mod' if window.modified else 'unmod'}"
+
+
+def test_withdrawn_window_reads_invalid_and_unmodified():
+    @graph
+    def direct(select: TS[int], left: hg.TSW[int, 3, 1], right: hg.TSW[int, 3, 1]) -> TS[str]:
+        return _read_window(_select_reference(select, left, right))
+
+    assert eval_node(direct, [0, 2, None, 0], [1, None, None, None], [10, None, None, None]) == [
+        "valid:mod", "invalid:unmod", None, "valid:mod"
+    ]
+
+    @graph
+    def reduced(
+        values: TSD[int, TS[int]], select: TS[int], left: hg.TSW[int, 3, 1], right: hg.TSW[int, 3, 1]
+    ) -> TS[str]:
+        zero = _select_reference(select, left, right)
+        return _read_window(hg.reduce(lambda a, m: a, values, zero, is_associative=False))
+
+    for members in ([{}] + [None] * 3, [{0: 1}] + [None] * 3):
+        assert eval_node(
+            reduced, members, [0, 2, None, 0], [1, None, None, None], [10, None, None, None]
+        ) == ["valid:mod", "invalid:unmod", None, "valid:mod"]
+
+
 # R4-F2: a zero designation that moves between outputs that have not published
 # must detach the output from the old target (TS-17, REF-WITHDRAWAL).
 

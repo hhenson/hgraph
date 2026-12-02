@@ -333,10 +333,10 @@ Implementation notes on the round that applied T1 to T6 (hgraph#1927):
 - T3 walks the alias chain from the zero and, for each forwarding leaf, also
   subscribes the output that owns it, which is the ``REF`` of a from-``REF``
   alternative. A tick of that owner wakes the node, which re-reads the chain.
-- T4 sends the direct-``REF`` notification for every leaf kind. A window or
-  dynamic-list consumer is not woken by it today, because that consumer
-  observes the structure, not the link; the wake and the unmodified read are
-  hgraph#1934's, as the landing order states.
+- T4 sends the direct-``REF`` notification for every leaf kind. The wake is
+  that notification; the unmodified read of a window or dynamic list is
+  ``TSInputView::InputDataCursor::modified``, which ignores the link's own
+  tick there (hgraph#1934, folded into hgraph#1927).
 
 T1 and T3 are interim. When non-keyed links follow the same model (step 4
 below) the tail simply follows the zero endpoint and both rules go.
@@ -351,10 +351,13 @@ When a fixed-list or bundle follower is itself withdrawn, it also reports no
 public delta, including removals from its keyed children (hgraph_spec#183).
 A keyed child bound through its own reference follows the keyed rules.
 
-Today a direct ``REF<TSW>`` or dynamic ``REF<TSL>``, with no reduce, reads
-invalid and *modified*, and the window publishes an empty replacement
-(hgraph#1934). T4 would make the reduce copy that defect, so hgraph#1934
-lands before hgraph#1927.
+A direct ``REF<TSW>`` or dynamic ``REF<TSL>``, with no reduce, used to read
+invalid and *modified*, and the window published an empty replacement
+(hgraph#1934). The controller folded that fix into hgraph#1927: the input
+cursor no longer counts the link's withdrawal tick as a modification of a
+window or dynamic list that has nothing to read, so both the direct reference
+and the reduce read invalid and unmodified, with no delta, and an active
+consumer is still woken once.
 
 Evidence
 --------
@@ -448,6 +451,8 @@ Each step lands green on its own.
    specification containing `REF-CHAINED`_ and `REF-ROUND-TRIP`_.
 2. **hgraph#1934: direct REF withdrawal of a window or dynamic list** reads
    invalid and unmodified and publishes no delta. An active consumer wakes once.
+   Folded into hgraph#1927 by the controller (the pull request cap), so it
+   lands with step 3.
 3. **hgraph#1927.** Merge ``main`` after steps 1 and 2; do not rebase. Apply
    T1 to T6: the round 5 candidate, T3 at every hop, and no early tail bind.
    Add r4's matrix, the tail-moves-while-an-endpoint-moves case and R3-7 as
