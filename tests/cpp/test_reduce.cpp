@@ -490,6 +490,32 @@ namespace
         }
     };
 
+    struct OrderedRefZeroFixedTslGraph
+    {
+        static constexpr auto name = "ordered_ref_zero_fixed_tsl_graph";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TSL<TS<Int>, 2>> values,
+                                     Port<TS<Int>> left, Port<TS<Int>> right,
+                                     Port<TS<Bool>> select_right)
+        {
+            auto zero = wire<SelectOrderedReduceZero>(w, select_right, left, right);
+            return wire<stdlib::reduce_>(w, fn<stdlib::add_>(), values, zero, Bool{false}).as<TS<Int>>();
+        }
+    };
+
+    struct OrderedRefZeroDynamicTslGraph
+    {
+        static constexpr auto name = "ordered_ref_zero_dynamic_tsl_graph";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TSL<TS<Int>>> values,
+                                     Port<TS<Int>> left, Port<TS<Int>> right,
+                                     Port<TS<Bool>> select_right)
+        {
+            auto zero = wire<SelectOrderedReduceZero>(w, select_right, left, right);
+            return wire<stdlib::reduce_>(w, fn<stdlib::add_>(), values, zero, Bool{false}).as<TS<Int>>();
+        }
+    };
+
     struct OrderedAppendTsdGraph
     {
         static constexpr auto name = "ordered_append_tsd_graph";
@@ -1043,6 +1069,36 @@ TEST_CASE("reduce: ordered TSD resolves a selected scalar reference zero")
             values<Int>(1'000, none),
             values<Bool>(false, true)),
         values<Int>(103, 1'003));
+}
+
+TEST_CASE("reduce: ordered fixed TSL resolves a selected scalar reference zero")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    CHECK_OUTPUT(
+        eval_node<OrderedRefZeroFixedTslGraph>(
+            values<Value>(list_delta<TS<Int>>({{0, 1}, {1, 2}}),
+                          list_delta<TS<Int>>({{0, 3}, {1, 4}})),
+            values<Int>(100, none),
+            values<Int>(1'000, none),
+            values<Bool>(false, true)),
+        values<Int>(3, 7));
+}
+
+TEST_CASE("reduce: ordered dynamic TSL resolves a selected scalar reference zero")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    CHECK_OUTPUT(
+        eval_node<OrderedRefZeroDynamicTslGraph>(
+            values<Value>(dynamic_list_delta<TS<Int>>({{0, 1}, {1, 2}}, {}, 2),
+                          dynamic_list_delta<TS<Int>>({{0, 3}, {1, 4}}, {}, 2)),
+            values<Int>(100, none),
+            values<Int>(1'000, none),
+            values<Bool>(false, true)),
+        values<Int>(103, 1'007));
 }
 
 TEST_CASE("reduce: ordered TSD rejects holes in its integer key sequence")
