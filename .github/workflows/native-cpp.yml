@@ -23,6 +23,9 @@ env:
 jobs:
   native-cpp:
     name: Native C++ / ${{ matrix.os }}
+    permissions:
+      contents: read
+      pull-requests: read
     # Linux and macOS routing can be enabled independently; see build_system.rst.
     runs-on: >-
       ${{ matrix.os == 'ubuntu-24.04' && vars.HGRAPH_SELF_HOSTED == 'true'
@@ -150,8 +153,52 @@ jobs:
         run: cmake --build build-native --parallel ${{ runner.environment == 'self-hosted' && env.HGRAPH_BUILD_PARALLELISM || matrix.parallel }}
       - name: Run native C++ tests
         run: ctest --test-dir build-native --output-on-failure --parallel ${{ runner.environment == 'self-hosted' && env.HGRAPH_TEST_PARALLELISM || matrix.parallel }}
-      - name: Run restartable Kafka broker conformance
+      - name: Collect changed files for Kafka broker conformance gate
+        id: changed-files
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const fs = require("fs");
+            const path = require("path");
+            const files = await github.paginate(
+              github.rest.pulls.listFiles,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: context.payload.pull_request.number,
+                per_page: 100,
+              },
+            );
+            const paths = [];
+            for (const file of files) {
+              if (file.filename) paths.push(file.filename);
+              if (file.previous_filename) paths.push(file.previous_filename);
+            }
+            const outputPath = path.join(process.env.RUNNER_TEMP, "changed-files.txt");
+            fs.writeFileSync(outputPath, paths.join("\n") + "\n", "utf8");
+            core.setOutput("truncated", files.length >= 3000 ? "true" : "false");
+      - name: Decide Kafka broker conformance tier
+        id: fabric-kafka-gate
         if: runner.os == 'Linux'
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TRUNCATED: ${{ steps.changed-files.outputs.truncated }}
+        run: |
+          args=(--tier fabric-kafka --event-name "$EVENT_NAME")
+          if [ "$TRUNCATED" = "true" ]; then
+            args+=(--truncated)
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            run_gate="$(python3 tools/ci_path_gate.py "${args[@]}" --stdin < "$RUNNER_TEMP/changed-files.txt")"
+          else
+            run_gate="$(python3 tools/ci_path_gate.py "${args[@]}")"
+          fi
+          echo "run=$run_gate" >> "$GITHUB_OUTPUT"
+          echo "run-fabric-kafka-conformance=$run_gate"
+      - name: Run restartable Kafka broker conformance
+        if: runner.os == 'Linux' && steps.fabric-kafka-gate.outputs.run == 'true'
         run: >-
           python3 extensions/fabric/tools/run_kafka_broker_conformance.py
           --test-executable

@@ -9,6 +9,17 @@ import fnmatch
 import sys
 
 TIER_PATTERNS: dict[str, tuple[str, ...]] = {
+    "fabric-kafka": (
+        "extensions/fabric/**",
+        "extensions/kafka/**",
+        "extensions/persistence/**",
+        "include/hgraph/runtime/**",
+        "include/hgraph/types/**",
+        "src/hgraph/runtime/**",
+        "src/hgraph/types/**",
+        "tools/ci_path_gate.py",
+        ".github/workflows/native-cpp.yml",
+    ),
     "kafka": (
         "extensions/kafka/**",
         "include/hgraph/runtime/**",
