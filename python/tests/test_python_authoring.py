@@ -499,6 +499,54 @@ def test_native_map_children_resize_dynamic_tsl_outputs():
     ]
 
 
+def test_native_map_dynamic_tsl_resize_matches_standalone_empty_and_truncation_semantics():
+    dynamic = TSL[TS[int], Size[-1]]
+
+    @hg.compute_node
+    def resize(value: TS[int], _output: dynamic = None) -> dynamic:
+        action = value.value
+        if action == -1:
+            _output.invalidate()
+        elif action == -2:
+            _output.invalidate()
+            _output.resize(0)
+        elif action == 99:
+            _output.resize(2)
+            _output[0].value = 20
+            _output[1].value = 21
+        elif action == 98:
+            _output.resize(2)
+            assert not _output[0].valid and not _output[1].valid
+            _output[0].value = 50
+            _output[1].value = 51
+        else:
+            _output.resize(action)
+
+    @graph
+    def child(value: TS[int]) -> dynamic:
+        return resize(value)
+
+    @graph
+    def list_app(values: dynamic) -> TSL[dynamic, Size[-1]]:
+        return hg.map_(child, values)
+
+    @graph
+    def dict_app(values: TSD[int, TS[int]]) -> TSD[int, dynamic]:
+        return hg.map_(child, values)
+
+    actions = [0, 0, 99, -2, 99, -1, 0, 99, 1, 0, 98]
+    expected = eval_node(resize, actions)
+    list_expected = [
+        None if delta is None else hg.TSLDelta({0: delta}, size_modified=1 if index == 0 else None)
+        for index, delta in enumerate(expected)
+    ]
+    dict_expected = [None if delta is None else {4: delta} for delta in expected]
+    assert eval_node(list_app, [{0: action} for action in actions]) == list_expected
+    dict_actual = eval_node(dict_app, [{4: action} for action in actions])
+    dict_actual = [None if delta == {} else delta for delta in dict_actual]
+    assert dict_actual == dict_expected
+
+
 def test_native_map_publishes_an_initial_empty_dynamic_tsl():
     @graph
     def app(values: TSL[TS[int], Size[-1]]) -> TSL[TS[int], Size[-1]]:
