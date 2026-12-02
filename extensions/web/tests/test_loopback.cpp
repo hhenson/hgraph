@@ -21,13 +21,17 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace hgraph;
@@ -461,6 +465,507 @@ sync_get(asio::io_context &ioc, int port, std::string_view target,
       stream.socket().shutdown(tcp::socket::shutdown_both, ec));
   return parser.release();
 }
+
+inline std::atomic<int> teardown_idle_port{0};
+
+struct IdleTeardownStatsCapture {
+  static constexpr auto name = "web_loopback_idle_teardown_stats_capture";
+
+  static void eval(NodeView node,
+                   In<"stats", TS<WebServerStats>, InputValidity::Unchecked>
+                       stats) {
+    if (!stats.valid() || !stats.modified()) {
+      return;
+    }
+    const int port = static_cast<int>(stats.base()
+                                          .value()
+                                          .as_bundle()
+                                          .at("listening_port")
+                                          .checked_as<Int>());
+    if (port != 0) {
+      teardown_idle_port.store(port, std::memory_order_release);
+      node.graph().executor().request_stop();
+    }
+  }
+};
+
+struct IdleTeardownGraph {
+  static constexpr auto name = "web_loopback_idle_teardown_graph";
+
+  static void compose(Wiring &w) {
+    const auto path = service::path("web-loopback-idle-teardown");
+    register_server(w, path,
+                    server_config()
+                        .port(0)
+                        .io_threads(2)
+                        .stats_interval(10ms)
+                        .build());
+    static_cast<void>(
+        wire<IdleTeardownStatsCapture>(w, server_stats(w, path)));
+  }
+};
+
+inline std::atomic<int> forced_teardown_port{0};
+inline std::atomic<Int> forced_teardown_connections{0};
+
+struct ForcedTeardownStatsCapture {
+  static constexpr auto name = "web_loopback_forced_teardown_stats_capture";
+
+  static void
+  eval(In<"stats", TS<WebServerStats>, InputValidity::Unchecked> stats) {
+    if (!stats.valid() || !stats.modified()) {
+      return;
+    }
+    const auto fields = stats.base().value().as_bundle();
+    const int port = static_cast<int>(fields.at("listening_port").checked_as<Int>());
+    if (port != 0) {
+      forced_teardown_port.store(port, std::memory_order_release);
+    }
+    forced_teardown_connections.store(
+        fields.at("connection_count").checked_as<Int>(),
+        std::memory_order_release);
+  }
+};
+
+struct ForcedTeardownGraph {
+  static constexpr auto name = "web_loopback_forced_teardown_graph";
+
+  static void compose(Wiring &w) {
+    const auto path = service::path("web-loopback-forced-teardown");
+    register_server(w, path,
+                    server_config()
+                        .port(0)
+                        .io_threads(2)
+                        .stats_interval(10ms)
+                        .shutdown_drain_timeout(0ms)
+                        .build());
+    auto route = wire<stdlib::const_, TS<WebRoute>>(
+        w, make_route(HttpMethod::Get, "/stalled"));
+    static_cast<void>(wire<NullRouteSink>(w, serve(w, path, route)));
+    static_cast<void>(
+        wire<ForcedTeardownStatsCapture>(w, server_stats(w, path)));
+  }
+};
+
+void test_listener_teardown_releases_strand_service() {
+  // Repeatedly start an accepting listener with no client connections and stop
+  // it as soon as the bound port is reported. Stopping io_context_ before the
+  // pending async_accept / stop_accepting handlers drain strands the listener
+  // and its strand_executor_service in a reference cycle under LeakSanitizer.
+  for (int iteration = 0; iteration != 5; ++iteration) {
+    teardown_idle_port.store(0, std::memory_order_release);
+    auto executor = start_realtime(
+        build_graph<IdleTeardownGraph>(WiringOptions{.is_realtime = true}),
+        TimeDelta{5'000'000});
+    auto view = executor.view();
+    view.run();
+    require(teardown_idle_port.load(std::memory_order_acquire) != 0,
+            "idle teardown server did not report its listening port");
+  }
+
+  // Also exercise forced teardown when shutdown_drain_timeout expires while a
+  // client connection is still open mid-request: tearing down io_context_ must
+  // release stranded connection and listener handlers without leaking or UAF.
+  forced_teardown_port.store(0, std::memory_order_release);
+  forced_teardown_connections.store(0, std::memory_order_release);
+  auto executor = start_realtime(
+      build_graph<ForcedTeardownGraph>(WiringOptions{.is_realtime = true}),
+      TimeDelta{5'000'000});
+  auto view = executor.view();
+  AsyncGraphExecutorRun runner{view};
+
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  int port = 0;
+  while (std::chrono::steady_clock::now() < deadline) {
+    port = forced_teardown_port.load(std::memory_order_acquire);
+    if (port != 0) {
+      break;
+    }
+    std::this_thread::sleep_for(10ms);
+  }
+  require(port != 0, "forced teardown server did not report its listening port");
+
+  asio::io_context client_ioc;
+  beast::tcp_stream stalled_client{client_ioc};
+  stalled_client.expires_after(5s);
+  stalled_client.connect(loopback_endpoint(port));
+  // Send incomplete headers so the server's ServerConnection remains blocked
+  // in async_read_header while shutdown_drain_timeout(0ms) forces teardown.
+  const std::string partial_request =
+      "GET /stalled HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+  asio::write(stalled_client, asio::buffer(partial_request));
+
+  const auto accept_deadline = std::chrono::steady_clock::now() + 5s;
+  while (forced_teardown_connections.load(std::memory_order_acquire) == 0 &&
+         std::chrono::steady_clock::now() < accept_deadline) {
+    std::this_thread::sleep_for(10ms);
+  }
+  require(forced_teardown_connections.load(std::memory_order_acquire) >= 1,
+          "forced teardown server did not observe the stalled client connection");
+
+  view.request_stop();
+  runner.join();
+
+  beast::error_code ec;
+  static_cast<void>(
+      stalled_client.socket().shutdown(tcp::socket::shutdown_both, ec));
+  static_cast<void>(stalled_client.socket().close(ec));
+}
+
+[[nodiscard]] int reserve_ephemeral_port() {
+  asio::io_context ioc;
+  tcp::acceptor probe{ioc};
+  const tcp::endpoint endpoint{asio::ip::make_address("127.0.0.1"), 0};
+  probe.open(endpoint.protocol());
+  probe.set_option(asio::socket_base::reuse_address(true));
+  probe.bind(endpoint);
+  const int port = static_cast<int>(probe.local_endpoint().port());
+  beast::error_code ec;
+  static_cast<void>(probe.close(ec));
+  return port;
+}
+
+inline std::atomic<int> shared_teardown_port{0};
+inline std::atomic<int> shared_teardown_drain_ms{0};
+inline std::atomic<int> shared_a_listening_port{0};
+inline std::atomic<int> shared_b_listening_port{0};
+
+struct NullWsSink {
+  static constexpr auto name = "web_loopback_null_ws_sink";
+
+  static void eval(In<"routed", WsRouteOutput, InputValidity::Unchecked>) {}
+};
+
+struct SharedStatsCaptureA {
+  static constexpr auto name = "web_loopback_shared_stats_capture_a";
+
+  static void
+  eval(In<"stats", TS<WebServerStats>, InputValidity::Unchecked> stats) {
+    if (!stats.valid() || !stats.modified()) {
+      return;
+    }
+    const int port = static_cast<int>(stats.base()
+                                          .value()
+                                          .as_bundle()
+                                          .at("listening_port")
+                                          .checked_as<Int>());
+    if (port != 0) {
+      shared_a_listening_port.store(port, std::memory_order_release);
+    }
+  }
+};
+
+struct SharedStatsCaptureB {
+  static constexpr auto name = "web_loopback_shared_stats_capture_b";
+
+  static void
+  eval(In<"stats", TS<WebServerStats>, InputValidity::Unchecked> stats) {
+    if (!stats.valid() || !stats.modified()) {
+      return;
+    }
+    const int port = static_cast<int>(stats.base()
+                                          .value()
+                                          .as_bundle()
+                                          .at("listening_port")
+                                          .checked_as<Int>());
+    if (port != 0) {
+      shared_b_listening_port.store(port, std::memory_order_release);
+    }
+  }
+};
+
+struct SharedPortGraphA {
+  static constexpr auto name = "web_loopback_shared_port_graph_a";
+
+  static void compose(Wiring &w) {
+    const auto path = service::path("web-loopback-shared-a");
+    register_server(
+        w, path,
+        server_config()
+            .port(shared_teardown_port.load(std::memory_order_acquire))
+            .io_threads(2)
+            .stats_interval(10ms)
+            .shutdown_drain_timeout(std::chrono::milliseconds{
+                shared_teardown_drain_ms.load(std::memory_order_acquire)})
+            .build());
+    auto route = wire<stdlib::const_, TS<WebRoute>>(
+        w, make_route(HttpMethod::Get, "/shared-a"));
+    static_cast<void>(wire<NullRouteSink>(w, serve(w, path, route)));
+    auto ws_route = wire<stdlib::const_, TS<WebRoute>>(
+        w, make_route(HttpMethod::Get, "/shared-ws-a", true));
+    static_cast<void>(wire<NullWsSink>(w, ws_serve(w, path, ws_route)));
+    static_cast<void>(wire<SharedStatsCaptureA>(w, server_stats(w, path)));
+  }
+};
+
+struct SharedPortGraphB {
+  static constexpr auto name = "web_loopback_shared_port_graph_b";
+
+  static void compose(Wiring &w) {
+    const auto path = service::path("web-loopback-shared-b");
+    register_server(
+        w, path,
+        server_config()
+            .port(shared_teardown_port.load(std::memory_order_acquire))
+            .io_threads(2)
+            .stats_interval(10ms)
+            .shutdown_drain_timeout(std::chrono::milliseconds{
+                shared_teardown_drain_ms.load(std::memory_order_acquire)})
+            .build());
+    auto route = wire<stdlib::const_, TS<WebRoute>>(
+        w, make_route(HttpMethod::Get, "/shared-b"));
+    static_cast<void>(wire<NullRouteSink>(w, serve(w, path, route)));
+    static_cast<void>(wire<SharedStatsCaptureB>(w, server_stats(w, path)));
+  }
+};
+
+void test_shared_port_concurrent_teardown() {
+  // Exercise concurrent stops of two independent graphs sharing one listening
+  // port: the last detacher must wait until every non-last detacher has
+  // released its io_context-backed timers and pending work before tearing down
+  // io_context_.
+  auto await_shared_ready = [](int expected_port) {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (shared_a_listening_port.load(std::memory_order_acquire) ==
+              expected_port &&
+          shared_b_listening_port.load(std::memory_order_acquire) ==
+              expected_port) {
+        return;
+      }
+      std::this_thread::sleep_for(5ms);
+    }
+    require(false, "shared-port servers did not both report the bound port");
+  };
+
+  // Scenario 1: overlapping stops with a stalled WebSocket client on A so A
+  // (the non-last detacher) remains inside its retire drain holding its timers
+  // while B (the last detacher, with no connections of its own) stops. Closing
+  // the client mid-drain across phases lets B finish draining and reach
+  // teardown_io() while A's stop frame is still asleep holding its timers.
+  for (int iteration = 0; iteration != 6; ++iteration) {
+    const int port = reserve_ephemeral_port();
+    shared_teardown_port.store(port, std::memory_order_release);
+    shared_teardown_drain_ms.store(200, std::memory_order_release);
+    shared_a_listening_port.store(0, std::memory_order_release);
+    shared_b_listening_port.store(0, std::memory_order_release);
+
+    auto exec_a = start_realtime(
+        build_graph<SharedPortGraphA>(WiringOptions{.is_realtime = true}),
+        TimeDelta{5'000'000});
+    auto exec_b = start_realtime(
+        build_graph<SharedPortGraphB>(WiringOptions{.is_realtime = true}),
+        TimeDelta{5'000'000});
+    auto view_a = exec_a.view();
+    auto view_b = exec_b.view();
+    AsyncGraphExecutorRun runner_a{view_a};
+    AsyncGraphExecutorRun runner_b{view_b};
+    await_shared_ready(port);
+
+    asio::io_context client_ioc;
+    bws::stream<beast::tcp_stream> stalled_ws{client_ioc};
+    beast::get_lowest_layer(stalled_ws).expires_after(5s);
+    beast::get_lowest_layer(stalled_ws).connect(loopback_endpoint(port));
+    stalled_ws.handshake("127.0.0.1", "/shared-ws-a");
+
+    // Stop A first so A detaches non-last and enters its retire drain loop
+    // while stalled_ws ignores the close frame; offset B's stop by 5ms so B
+    // becomes the last detacher with its 10ms poll phase staggered against A,
+    // then close the client socket across the poll phase.
+    view_a.request_stop();
+    std::this_thread::sleep_for(5ms);
+    view_b.request_stop();
+    std::this_thread::sleep_for(std::chrono::milliseconds{30 + iteration * 2});
+
+    beast::error_code ec;
+    static_cast<void>(beast::get_lowest_layer(stalled_ws)
+                          .socket()
+                          .shutdown(tcp::socket::shutdown_both, ec));
+    static_cast<void>(beast::get_lowest_layer(stalled_ws).socket().close(ec));
+
+    runner_a.join();
+    runner_b.join();
+  }
+
+  // Scenario 2: rapid simultaneous stops with shutdown_drain_timeout(0ms)
+  // stressing the race between non-last timer resets and last teardown_io().
+  for (int iteration = 0; iteration != 8; ++iteration) {
+    const int port = reserve_ephemeral_port();
+    shared_teardown_port.store(port, std::memory_order_release);
+    shared_teardown_drain_ms.store(0, std::memory_order_release);
+    shared_a_listening_port.store(0, std::memory_order_release);
+    shared_b_listening_port.store(0, std::memory_order_release);
+
+    auto exec_a = start_realtime(
+        build_graph<SharedPortGraphA>(WiringOptions{.is_realtime = true}),
+        TimeDelta{5'000'000});
+    auto exec_b = start_realtime(
+        build_graph<SharedPortGraphB>(WiringOptions{.is_realtime = true}),
+        TimeDelta{5'000'000});
+    auto view_a = exec_a.view();
+    auto view_b = exec_b.view();
+    AsyncGraphExecutorRun runner_a{view_a};
+    AsyncGraphExecutorRun runner_b{view_b};
+    await_shared_ready(port);
+
+    if (iteration % 2 == 0) {
+      view_a.request_stop();
+      view_b.request_stop();
+    } else {
+      view_b.request_stop();
+      view_a.request_stop();
+    }
+
+    runner_a.join();
+    runner_b.join();
+  }
+}
+
+inline std::atomic<int> natural_expiry_drain_ms{0};
+inline std::atomic<int> natural_expiry_port{0};
+inline std::atomic<Int> natural_expiry_connections{0};
+inline std::mutex natural_expiry_stop_mutex{};
+inline std::condition_variable natural_expiry_stop_cv{};
+inline bool natural_expiry_stopping{false};
+
+struct NaturalExpiryStatsCapture {
+  static constexpr auto name = "web_loopback_natural_expiry_stats_capture";
+
+  static void stop() {
+    {
+      std::lock_guard lock{natural_expiry_stop_mutex};
+      natural_expiry_stopping = true;
+    }
+    natural_expiry_stop_cv.notify_all();
+  }
+
+  static void
+  eval(In<"stats", TS<WebServerStats>, InputValidity::Unchecked> stats) {
+    if (!stats.valid() || !stats.modified()) {
+      return;
+    }
+    const auto fields = stats.base().value().as_bundle();
+    const int port =
+        static_cast<int>(fields.at("listening_port").checked_as<Int>());
+    if (port != 0) {
+      natural_expiry_port.store(port, std::memory_order_release);
+    }
+    natural_expiry_connections.store(
+        fields.at("connection_count").checked_as<Int>(),
+        std::memory_order_release);
+  }
+};
+
+struct NaturalExpiryBodyGraph {
+  static constexpr auto name = "web_loopback_natural_expiry_body_graph";
+
+  static void compose(Wiring &w) {
+    const auto path = service::path("web-loopback-natural-expiry-body");
+    register_server(
+        w, path,
+        server_config()
+            .port(0)
+            .io_threads(2)
+            .stats_interval(10ms)
+            .shutdown_drain_timeout(std::chrono::milliseconds{
+                natural_expiry_drain_ms.load(std::memory_order_acquire)})
+            .build());
+    auto route = wire<stdlib::const_, TS<WebRoute>>(
+        w, make_route(HttpMethod::Post, "/late-body"));
+    static_cast<void>(wire<NullRouteSink>(w, serve(w, path, route)));
+    static_cast<void>(
+        wire<NaturalExpiryStatsCapture>(w, server_stats(w, path)));
+  }
+};
+
+void test_body_completion_during_natural_expiry() {
+  // Exercise already-matched HTTP requests whose bodies arrive across a
+  // graph's natural end-of-run teardown (without request_stop()): pending
+  // registration must be closed before tearing down io_context_ so a late
+  // dispatch_http() cannot insert an owning ServerConnection reference into
+  // pending_ that outlives io_context_.
+  constexpr int kDrainTimeoutsMs[] = {0, 0, 20, 20};
+  for (const int drain_ms : kDrainTimeoutsMs) {
+    natural_expiry_drain_ms.store(drain_ms, std::memory_order_release);
+    natural_expiry_port.store(0, std::memory_order_release);
+    natural_expiry_connections.store(0, std::memory_order_release);
+    {
+      std::lock_guard lock{natural_expiry_stop_mutex};
+      natural_expiry_stopping = false;
+    }
+
+    auto builder =
+        build_graph<NaturalExpiryBodyGraph>(WiringOptions{.is_realtime = true});
+    auto executor = start_realtime(std::move(builder), TimeDelta{400'000});
+    auto view = executor.view();
+    AsyncGraphExecutorRun runner{view};
+
+    const auto port_deadline = std::chrono::steady_clock::now() + 5s;
+    int port = 0;
+    while (std::chrono::steady_clock::now() < port_deadline) {
+      port = natural_expiry_port.load(std::memory_order_acquire);
+      if (port != 0) {
+        break;
+      }
+      std::this_thread::sleep_for(5ms);
+    }
+    require(port != 0,
+            "natural expiry server did not report its listening port");
+
+    constexpr std::size_t kClients = 24;
+    asio::io_context client_ioc;
+    std::vector<std::unique_ptr<beast::tcp_stream>> clients;
+    clients.reserve(kClients);
+    const std::string headers =
+        "POST /late-body HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Content-Length: 16\r\n"
+        "Connection: close\r\n\r\n";
+    for (std::size_t i = 0; i != kClients; ++i) {
+      auto client = std::make_unique<beast::tcp_stream>(client_ioc);
+      client->expires_after(5s);
+      client->connect(loopback_endpoint(port));
+      asio::write(*client, asio::buffer(headers));
+      clients.push_back(std::move(client));
+    }
+
+    // Wait until the server has accepted all connections and parsed headers
+    // (putting each connection into read_body() with route already matched).
+    const auto accept_deadline = std::chrono::steady_clock::now() + 5s;
+    while (natural_expiry_connections.load(std::memory_order_acquire) <
+               static_cast<Int>(kClients) &&
+           std::chrono::steady_clock::now() < accept_deadline) {
+      std::this_thread::sleep_for(5ms);
+    }
+    require(natural_expiry_connections.load(std::memory_order_acquire) >=
+                static_cast<Int>(kClients),
+            "natural expiry server did not accept all body-stalled clients");
+
+    // Wait until the downstream sink's stop() fires on natural end_time (right
+    // before WebServerRuntime::stop() runs), then immediately stream body
+    // completions across pending_ clearing, retirement, and teardown.
+    {
+      std::unique_lock lock{natural_expiry_stop_mutex};
+      const bool stopped = natural_expiry_stop_cv.wait_for(
+          lock, 5s, [] { return natural_expiry_stopping; });
+      require(stopped, "natural expiry graph did not enter stop()");
+    }
+    const std::string body = "0123456789abcdef";
+    for (auto &client : clients) {
+      beast::error_code write_ec;
+      static_cast<void>(asio::write(*client, asio::buffer(body), write_ec));
+    }
+
+    runner.join();
+
+    for (auto &client : clients) {
+      beast::error_code close_ec;
+      static_cast<void>(
+          client->socket().shutdown(tcp::socket::shutdown_both, close_ec));
+      static_cast<void>(client->socket().close(close_ec));
+    }
+  }
+}
 } // namespace
 
 int main() {
@@ -745,6 +1250,11 @@ int main() {
 
     view.request_stop();
     runner.join();
+
+    test_listener_teardown_releases_strand_service();
+    test_shared_port_concurrent_teardown();
+    test_body_completion_during_natural_expiry();
+
     std::cout << "hgraph-web loopback tests passed\n";
     return 0;
   } catch (const std::exception &error) {
