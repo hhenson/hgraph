@@ -1927,6 +1927,88 @@ TEST_CASE("TSD structural ranges ignore stale bits when only the root reticks")
     CHECK(range_count(current.removed_items()) == 0);
 }
 
+// GitHub issue #1922: a key written, erased and restored within one cycle is
+// live at the end of that cycle carrying this cycle's value, so the dictionary
+// must report it modified — exactly as a single final write does. The child's
+// clock already covers the window by the time of the restoring write, so that
+// write no longer bubbles a modification; insertion has to restore the slot
+// mark that the erase cleared. The same must hold for an already-held key
+// erased and restored twice.
+TEST_CASE("TSD key erased and restored within one cycle is reported modified")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts_integer = registry.ts(integer);
+    const auto *dict_schema = registry.tsd(integer, ts_integer);
+
+    const auto start = MIN_ST;
+    const auto now = start + TimeDelta{1};
+    Value seed_key{std::int32_t{1}};
+    Value initial{std::int32_t{10}};
+
+    for (const bool held : {false, true})
+    {
+        const std::int32_t key_id = held ? 1 : 7;
+        Value key{key_id};
+        Value middle{std::int32_t{held ? 11 : 1}};
+        Value restored{std::int32_t{held ? 12 : 2}};
+
+        TSOutput output{*dict_schema};
+        {
+            auto start_view = output.view(start);
+            auto mutation = start_view.data_view().as_dict().begin_mutation(start);
+            mutation.set(seed_key.view(), initial.view());
+        }
+
+        auto view = output.view(now);
+        auto dict = view.data_view().as_dict();
+        auto mutation = dict.begin_mutation(now);
+        if (held) { REQUIRE(mutation.erase(key.view())); }
+        mutation.set(key.view(), middle.view());
+        REQUIRE(mutation.erase(key.view()));
+        mutation.set(key.view(), restored.view());
+
+        const auto entry = dict.at(key.view());
+        REQUIRE(entry.has_current_value());
+        REQUIRE(entry.value().equals(restored.view()));
+        CHECK(entry.modified(now));
+        CHECK(dict.modified(now));
+
+        std::vector<std::int32_t> modified_keys;
+        for (const auto &[modified_key, value] : dict.modified_items(now))
+        {
+            modified_keys.push_back(modified_key.checked_as<std::int32_t>());
+            CHECK(value.has_current_value());
+            CHECK(value.value().equals(restored.view()));
+        }
+        CHECK(modified_keys == std::vector<std::int32_t>{key_id});
+
+        CHECK(range_count(dict.removed_keys()) == 0);
+        CHECK(range_count(dict.removed_items()) == 0);
+        if (held)
+        {
+            CHECK(range_count(dict.added_keys()) == 0);
+        }
+        else
+        {
+            std::size_t added_count = 0;
+            for (const auto added : dict.added_keys())
+            {
+                ++added_count;
+                CHECK(added.equals(key.view()));
+            }
+            CHECK(added_count == 1);
+        }
+
+        const auto delta = dict.delta_value(now).as_bundle();
+        CHECK(delta.at("removed").as_set().empty());
+        REQUIRE(delta.at("modified").as_map().contains(key.view()));
+        CHECK(delta.at("modified").as_map().at(key.view()).checked_as<std::int32_t>() ==
+              restored.view().checked_as<std::int32_t>());
+    }
+}
 
 TEST_CASE("dynamic TSL forwarding resize publishes empty and rejects unbound targets")
 {
