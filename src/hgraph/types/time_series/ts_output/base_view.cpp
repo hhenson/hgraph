@@ -144,6 +144,19 @@ namespace hgraph
         detail::bind_target_link_sampled(data_, source, evaluation_time_);
     }
 
+    bool TSOutputView::resample_forwarding_target() const
+    {
+        if (!forwarding())
+        {
+            throw std::logic_error("TSOutputView::resample_forwarding_target requires a forwarding output view");
+        }
+        if (evaluation_time_ == MIN_DT)
+        {
+            throw std::invalid_argument("TSOutputView::resample_forwarding_target requires an evaluation time");
+        }
+        return detail::resample_target_link(data_, evaluation_time_);
+    }
+
     TSCheckpointImage TSOutputView::checkpoint_forwarding() const
     {
         if (!bound()) { throw std::invalid_argument("checkpoint forwarding image requires endpoint storage"); }

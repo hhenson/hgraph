@@ -223,6 +223,15 @@ namespace hgraph
                 if (!ops.is_target_link && collection && data.tracking().cleared_at(evaluation_time) && !moved) {
                     return false;
                 }
+                // The link's tick on a window or dynamic list with nothing to
+                // read is a wake, not a modification: it reads invalid and
+                // unmodified (TS-2, TS-7, TS-32; hgraph#1934). Scalars, bundles
+                // and fixed lists keep the link's tick as their own.
+                const auto *declared = schema();
+                const bool window_or_dynamic_list =
+                    ops.kind == TSTypeKind::TSW ||
+                    (ops.kind == TSTypeKind::TSL && declared != nullptr && declared->is_unbounded_tsl());
+                if (window_or_dynamic_list && !data.has_current_value()) { return false; }
                 return !data.invalidated(evaluation_time) &&
                        (!detail::has_input_children(data) || data.has_current_value());
             }
@@ -625,7 +634,7 @@ namespace hgraph
             // cycle.
             if (is_target_position())
             {
-                if (data.ops().kind == TSTypeKind::TSL && !data.has_current_value()) {
+                if ((data.ops().kind == TSTypeKind::TSL || data.ops().kind == TSTypeKind::TSW) && !data.has_current_value()) {
                     return ValueView{data.layout().delta_binding, nullptr};
                 }
                 const auto *link = data_.link_storage();
@@ -1198,7 +1207,11 @@ namespace hgraph
     {
         if (is_target_position())
         {
-            auto child = data_view().indexed_child_at(index);
+            const auto &parent = data_view();
+            // Match typed bundle/list access so a fixed forwarding leaf keeps
+            // its own sampled-binding observation when indexed generically.
+            if (detail::has_input_children(parent)) { return child_from_resolved_input(parent, index); }
+            auto child = parent.indexed_child_at(index);
             return child_from_target(std::move(child), index);
         }
         return child_from_input(index);

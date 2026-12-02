@@ -25,6 +25,11 @@ jobs:
   validate-release:
     name: Validate release metadata
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run-kafka-integration: ${{ steps.kafka-integration-gate.outputs.run }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -44,6 +49,49 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: python tools/validate_release.py "$RELEASE_TAG"
+      - name: Collect changed files for path-gated integration tiers
+        id: changed-files
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const fs = require("fs");
+            const path = require("path");
+            const files = await github.paginate(
+              github.rest.pulls.listFiles,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: context.payload.pull_request.number,
+                per_page: 100,
+              },
+            );
+            const paths = [];
+            for (const file of files) {
+              if (file.filename) paths.push(file.filename);
+              if (file.previous_filename) paths.push(file.previous_filename);
+            }
+            const outputPath = path.join(process.env.RUNNER_TEMP, "changed-files.txt");
+            fs.writeFileSync(outputPath, paths.join("\n") + "\n", "utf8");
+            core.setOutput("truncated", files.length >= 3000 ? "true" : "false");
+      - name: Decide Kafka integration tier
+        id: kafka-integration-gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TRUNCATED: ${{ steps.changed-files.outputs.truncated }}
+        run: |
+          args=(--tier kafka --event-name "$EVENT_NAME")
+          if [ "$TRUNCATED" = "true" ]; then
+            args+=(--truncated)
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            run_gate="$(python tools/ci_path_gate.py "${args[@]}" --stdin < "$RUNNER_TEMP/changed-files.txt")"
+          else
+            run_gate="$(python tools/ci_path_gate.py "${args[@]}")"
+          fi
+          echo "run=$run_gate" >> "$GITHUB_OUTPUT"
+          echo "run-kafka-integration=$run_gate"
 
   reuse-build:
     name: Find tested distributions for this commit
@@ -549,6 +597,48 @@ jobs:
     with:
       os: ubuntu-latest
 
+  test-windows-kafka-integration:
+    name: Test Windows Kafka integration
+    needs:
+      - validate-release
+      - reuse-build
+      - build-windows-wheel
+      - build-windows-extensions
+    if: >-
+      needs.reuse-build.outputs.run-id == '' &&
+      needs.validate-release.outputs.run-kafka-integration == 'true'
+    uses: ./.github/workflows/test-kafka-integration.yml
+    with:
+      os: windows-latest
+
+  test-macos-kafka-integration:
+    name: Test macOS Kafka integration
+    needs:
+      - validate-release
+      - reuse-build
+      - build-macos-wheel
+      - build-macos-extensions
+    if: >-
+      needs.reuse-build.outputs.run-id == '' &&
+      needs.validate-release.outputs.run-kafka-integration == 'true'
+    uses: ./.github/workflows/test-kafka-integration.yml
+    with:
+      os: macos-26
+
+  test-linux-kafka-integration:
+    name: Test Linux Kafka integration
+    needs:
+      - validate-release
+      - reuse-build
+      - build-linux-wheel
+      - build-linux-extensions
+    if: >-
+      needs.reuse-build.outputs.run-id == '' &&
+      needs.validate-release.outputs.run-kafka-integration == 'true'
+    uses: ./.github/workflows/test-kafka-integration.yml
+    with:
+      os: ubuntu-latest
+
   parity-smoke:
     name: Differential parity smoke / Python 3.14
     needs:
@@ -672,7 +762,10 @@ jobs:
           needs.build-sdist.result == 'success' &&
           needs.test-windows-wheel.result == 'success' &&
           needs.test-macos-wheel.result == 'success' &&
-          needs.test-linux-wheel.result == 'success'
+          needs.test-linux-wheel.result == 'success' &&
+          needs.test-windows-kafka-integration.result == 'success' &&
+          needs.test-macos-kafka-integration.result == 'success' &&
+          needs.test-linux-kafka-integration.result == 'success'
         )
       )
     needs:
@@ -682,6 +775,9 @@ jobs:
       - test-windows-wheel
       - test-macos-wheel
       - test-linux-wheel
+      - test-windows-kafka-integration
+      - test-macos-kafka-integration
+      - test-linux-kafka-integration
       - build-linux-wheel
     runs-on: ubuntu-latest
     environment:

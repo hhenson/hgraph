@@ -307,6 +307,188 @@ def test_ordered_reduce_retains_delayed_source_schedules():
     ]
 
 
+def test_ordered_reduce_samples_a_dictionary_first_selected_after_publication():
+    book = TSD[int, TS[int]]
+
+    @hg.compute_node
+    def decimal_fold(accumulator: TS[int], member: TS[int]) -> TS[int]:
+        assert member.modified
+        assert member.delta_value == member.value
+        return 10 * accumulator.value + member.value
+
+    @graph
+    def fold(left: book, right: book, choose_right: TS[bool], zero: TS[int]) -> TS[int]:
+        return hg.reduce(decimal_fold, hg.if_then_else(choose_right, right, left), zero, is_associative=False)
+
+    assert eval_node(fold, [{0: 1, 1: 2}], [{0: 10, 1: 20}], [None, False, True], [None, 100]) == [
+        None, 10012, 10120,
+    ]
+
+
+def test_ordered_reduce_retarget_keeps_a_deduplicated_output_quiet():
+    book = TSD[int, TS[int]]
+
+    @graph
+    def combine(accumulator: TS[int], member: TS[int]) -> TS[int]:
+        return hg.dedup(10 * accumulator + member)
+
+    @graph
+    def fold(left: book, right: book, choose_right: TS[bool], zero: TS[int]) -> TS[int]:
+        return hg.reduce(combine, hg.if_then_else(choose_right, right, left), zero, is_associative=False)
+
+    assert eval_node(fold, [{0: 1, 1: 2}], [{0: 1, 1: 2}, None, {1: 3}], [False, True], [100]) == [
+        10012, None, 10013,
+    ]
+
+
+@pytest.mark.parametrize("members", [{}, {0: 1}])
+def test_ordered_reduce_retarget_samples_each_quiet_field_of_a_passed_through_zero(members):
+    class Seed(hg.TimeSeriesSchema):
+        a: TS[int]
+        b: TS[int]
+
+    book = TSD[int, TS[int]]
+    seed = hg.TSB[Seed]
+
+    @graph
+    def pass_zero(accumulator: seed, member: TS[int]) -> seed:
+        return accumulator
+
+    @graph
+    def fold(left: book, right: book, choose_right: TS[bool], zero: seed) -> seed:
+        return hg.reduce(pass_zero, hg.if_then_else(choose_right, right, left), zero, is_associative=False)
+
+    assert eval_node(fold, [members], [members], [False, True], [{"a": 10, "b": 20}, {"a": 11}]) == [
+        {"a": 10, "b": 20}, {"a": 11, "b": 20},
+    ]
+
+
+@pytest.mark.parametrize("members", [{}, {0: 1}])
+def test_ordered_reduce_forwards_dictionary_zero_removals(members):
+    book = TSD[int, TS[int]]
+
+    @hg.compute_node(valid=("choice",), active=("choice",))
+    def select(choice: TS[int], left: hg.REF[book], right: hg.REF[book]) -> hg.REF[book]:
+        return (left.value, right.value, hg.TimeSeriesReference.make())[choice.value]
+
+    @graph
+    def pass_zero(accumulator: book, member: TS[int]) -> book:
+        return accumulator
+
+    @graph
+    def fold(values: book, choice: TS[int], left: book, right: book) -> book:
+        return hg.reduce(pass_zero, values, select(choice, left, right), is_associative=False, output_type=book)
+
+    assert eval_node(fold, [members], [0, 1, 2, 0], [{1: 10, 2: 20}], [{2: 200, 3: 300}]) == [
+        {1: 10, 2: 20}, {1: hg.REMOVE, 2: 200, 3: 300}, {2: hg.REMOVE, 3: hg.REMOVE}, {1: 10, 2: 20},
+    ]
+
+
+def test_ordered_reduce_exposes_scalar_clear_through_a_reference_zero():
+    class Seed(hg.TimeSeriesSchema):
+        a: TS[int]
+        b: TS[int]
+
+    book = TSD[int, TS[int]]
+    seed = hg.TSB[Seed]
+
+    @hg.compute_node
+    def source(step: TS[int], _output: hg.TS_OUT[seed] = None) -> seed:
+        if step.value == 0:
+            return {"a": 10, "b": 20}
+        _output["a" if step.value == 1 else "b"].invalidate()
+
+    @hg.compute_node
+    def select(zero: hg.REF[seed]) -> hg.REF[seed]:
+        return zero.value
+
+    @graph
+    def pass_zero(accumulator: seed, member: TS[int]) -> seed:
+        return accumulator
+
+    @hg.compute_node(valid=("step",), active=("step",))
+    def observe(step: TS[int], zero: seed) -> TS[tuple[bool, bool, bool]]:
+        child = zero["a" if step.value < 2 else "b"]
+        return child.valid, child.modified, child.invalidated
+
+    @graph
+    def fold(values: book, step: TS[int]) -> TS[tuple[bool, bool, bool]]:
+        zero = hg.reduce(pass_zero, values, select(source(step)), is_associative=False, output_type=seed)
+        return observe(step, zero)
+
+    assert eval_node(fold, [{0: 1}], [0, 1, 2]) == [
+        (True, True, False), (False, False, True), (False, False, True),
+    ]
+
+
+@pytest.mark.parametrize("choice", [1, 2], ids=["retarget", "withdraw"])
+@pytest.mark.parametrize("member, delta", [({9: 90}, {1: hg.REMOVE, 2: hg.REMOVE, 9: 90}),
+                                          ({2: 200}, {1: hg.REMOVE, 2: 200})])
+def test_ordered_reduce_compares_first_member_to_previously_published_zero(choice, member, delta):
+    book = TSD[int, TS[int]]
+    shelf = TSD[int, book]
+
+    @hg.compute_node(valid=("choice",), active=("choice",))
+    def select(choice: TS[int], left: hg.REF[book], right: hg.REF[book]) -> hg.REF[book]:
+        return (left.value, right.value, hg.TimeSeriesReference.make())[choice.value]
+
+    @graph
+    def take_member(accumulator: book, member: book) -> book:
+        return member
+
+    @graph
+    def fold(values: shelf, choice: TS[int], left: book, right: book) -> book:
+        zero = select(choice, left, right)
+        return hg.reduce(take_member, values, zero, is_associative=False, output_type=book)
+
+    assert eval_node(fold, [{}, {0: member}], [0, choice], [{1: 10, 2: 20}], [{3: 300}]) == [
+        {1: 10, 2: 20}, delta,
+    ]
+
+
+@pytest.mark.parametrize("members", [{}, {0: 1}])
+def test_ordered_reduce_preserves_fixed_list_position_removals_through_reference_zero(members):
+    book = TSD[int, TS[int]]
+    fixed = hg.TSL[TS[int], hg.Size[2]]
+
+    @hg.compute_node
+    def source(step: TS[int], _output: hg.TS_OUT[fixed] = None) -> fixed:
+        if step.value == 0:
+            return (10, 20)
+        if step.value == 3:
+            return {0: 30}
+        _output[step.value - 1].invalidate()
+
+    @hg.compute_node
+    def select(zero: hg.REF[fixed]) -> hg.REF[fixed]:
+        return zero.value
+
+    @graph
+    def pass_zero(accumulator: fixed, member: TS[int]) -> fixed:
+        return accumulator
+
+    @hg.compute_node(valid=("step",), active=("step",))
+    def observe(step: TS[int], zero: fixed) -> TS[int]:
+        if step.value == 1:
+            assert list(zero.removed_keys()) == [0]
+            assert zero.delta_value == {0: hg.REMOVE}
+        elif step.value == 2:
+            assert not zero.valid
+            assert zero.delta_value is None
+        return step.value
+
+    @graph
+    def fold(values: book, step: TS[int]) -> fixed:
+        return hg.reduce(pass_zero, values, select(source(step)), is_associative=False, output_type=fixed)
+
+    @graph
+    def read_fold(values: book, step: TS[int]) -> TS[int]:
+        return observe(step, fold(values, step))
+
+    assert eval_node(read_fold, [members], [0, 1, 2, 3]) == [0, 1, 2, 3]
+    assert eval_node(fold, [members], [0, 1, 2, 3]) == [{0: 10, 1: 20}, {0: hg.REMOVE}, None, {0: 30}]
+
+
 def test_ordered_reduce_resolves_selected_reference_zero():
     @hg.compute_node
     def select_zero(
@@ -369,3 +551,290 @@ def test_ordered_dynamic_tsl_reduce_resolves_selected_reference_zero():
         [1_000, None],
         [False, True],
     ) == [103, 1_007]
+
+
+# R4-F1: the output follows the combiner's own endpoint. A combiner that returns
+# a conditional or a switch publishes an endpoint that moves later, inside the
+# link, and the reduce must carry that move (forwarding_chains.rst, T2).
+
+
+@graph
+def _conditional_fold(values: TSD[int, TS[int]], zero: TS[int]) -> TS[int]:
+    @graph
+    def pick(accumulator: TS[int], member: TS[int]) -> TS[int]:
+        return hg.if_then_else(member > 0, accumulator, member)
+
+    return hg.reduce(pick, values, zero, is_associative=False)
+
+
+def test_ordered_reduce_follows_a_conditional_combiner_retarget():
+    assert eval_node(_conditional_fold, [{0: 1}, {0: -5}, {0: 7}, {0: -6}], [100, None, None, None]) == [
+        100, -5, 100, -6
+    ]
+
+
+@graph
+def _switch_fold(values: TSD[int, TS[int]], zero: TS[int]) -> TS[int]:
+    @graph
+    def pick(accumulator: TS[int], member: TS[int]) -> TS[int]:
+        return hg.switch_(
+            member > 0,
+            {True: lambda a, m: a, False: lambda a, m: m},
+            accumulator,
+            member,
+        )
+
+    return hg.reduce(pick, values, zero, is_associative=False)
+
+
+def test_ordered_reduce_follows_a_switching_combiner_retarget():
+    assert eval_node(_switch_fold, [{0: 1}, {0: -5}, {0: 7}, {0: -6}], [100, None, None, None]) == [
+        100, -5, 100, -6
+    ]
+
+
+@graph
+def _nested_conditional_fold(values: TSD[int, TS[int]], zero: TS[int]) -> TS[int]:
+    @graph
+    def pick(accumulator: TS[int], member: TS[int]) -> TS[int]:
+        return hg.if_then_else(member > 0, accumulator, member)
+
+    @graph
+    def outer(accumulator: TS[int], member: TS[int]) -> TS[int]:
+        return pick(accumulator, member)
+
+    return hg.reduce(outer, values, zero, is_associative=False)
+
+
+def test_ordered_reduce_follows_a_nested_conditional_retarget():
+    assert eval_node(_nested_conditional_fold, [{0: 1, 1: 2}, {1: -3}, {1: 4}], [100, None, None]) == [
+        100, -3, 100
+    ]
+
+
+def test_ordered_reduce_follows_a_combiner_through_shrink_and_flip():
+    members = [{0: 1, 1: -2}, {1: hg.REMOVE}, {0: -9}, {0: 9}]
+    assert eval_node(_conditional_fold, members, [100, None, None, None]) == [-2, 100, -9, 100]
+
+
+# hgraph#1934: a withdrawn window or dynamic list wakes its consumer once and
+# reads invalid and unmodified with no delta (TS-2, TS-7, TS-32), directly and
+# through an ordered reduce zero.
+
+
+@hg.compute_node
+def _select_reference(
+    select: TS[int], left: hg.REF[hg.TSW[int, 3, 1]], right: hg.REF[hg.TSW[int, 3, 1]]
+) -> hg.REF[hg.TSW[int, 3, 1]]:
+    if select.value == 0:
+        return left.value
+    if select.value == 1:
+        return right.value
+    return hg.TimeSeriesReference.make()
+
+
+@hg.compute_node(valid=())
+def _read_window(window: hg.TSW[int, 3, 1]) -> TS[str]:
+    return f"{'valid' if window.valid else 'invalid'}:{'mod' if window.modified else 'unmod'}"
+
+
+def test_withdrawn_window_reads_invalid_and_unmodified():
+    @graph
+    def direct(select: TS[int], left: hg.TSW[int, 3, 1], right: hg.TSW[int, 3, 1]) -> TS[str]:
+        return _read_window(_select_reference(select, left, right))
+
+    assert eval_node(direct, [0, 2, None, 0], [1, None, None, None], [10, None, None, None]) == [
+        "valid:mod", "invalid:unmod", None, "valid:mod"
+    ]
+
+    @graph
+    def reduced(
+        values: TSD[int, TS[int]], select: TS[int], left: hg.TSW[int, 3, 1], right: hg.TSW[int, 3, 1]
+    ) -> TS[str]:
+        zero = _select_reference(select, left, right)
+        return _read_window(hg.reduce(lambda a, m: a, values, zero, is_associative=False))
+
+    for members in ([{}] + [None] * 3, [{0: 1}] + [None] * 3):
+        assert eval_node(
+            reduced, members, [0, 2, None, 0], [1, None, None, None], [10, None, None, None]
+        ) == ["valid:mod", "invalid:unmod", None, "valid:mod"]
+
+
+# R4-F2: a zero designation that moves between outputs that have not published
+# must detach the output from the old target (TS-17, REF-WITHDRAWAL).
+
+
+def test_ordered_reduce_detaches_from_an_unpublished_zero_target():
+    @hg.compute_node
+    def select_zero(
+        select: TS[int], left: hg.REF[TS[int]], right: hg.REF[TS[int]]
+    ) -> hg.REF[TS[int]]:
+        if select.value == 0:
+            return left.value
+        if select.value == 1:
+            return right.value
+        return hg.TimeSeriesReference.make()
+
+    @graph
+    def fold(values: TSD[int, TS[int]], select: TS[int], left: TS[int], right: TS[int]) -> TS[int]:
+        return hg.reduce(lambda a, m: a, values, select_zero(select, left, right), is_associative=False)
+
+    for members in ([{}] + [None] * 5, [{0: 1}] + [None] * 5):
+        assert eval_node(
+            fold,
+            members,
+            [0, 1, None, 2, None, None],
+            [None, None, 7, None, None, None],
+            [None, None, None, 8, 9, None],
+        ) is None
+
+    @graph
+    def chained(
+        values: TSD[int, TS[int]], inner: TS[int], outer: TS[int], left: TS[int], right: TS[int], other: TS[int]
+    ) -> TS[int]:
+        # The designation passes through two references (T3: every hop).
+        zero = select_zero(outer, select_zero(inner, left, right), other)
+        return hg.reduce(lambda a, m: a, values, zero, is_associative=False)
+
+    for members in ([{}] + [None] * 5, [{0: 1}] + [None] * 5):
+        assert eval_node(
+            chained,
+            members,
+            [0, 1, None, 2, None, None],
+            [0] * 6,
+            [None, None, 7, None, None, None],
+            [None, None, None, 8, 9, None],
+            [None] * 6,
+        ) is None
+
+
+# r4 round 6 (hgraph#1927 at 6151b66ae). A re-pointed collection samples the
+# zero as it is now; it does not replay the transition of an earlier cycle.
+
+
+def test_ordered_reduce_collection_repoint_does_not_replay_an_earlier_zero_removal():
+    book = TSD[int, TS[int]]
+
+    @graph
+    def fold(
+        coll_a: book, coll_b: book, choose_b: TS[bool], zero_l: book, zero_r: book, choose_zero_r: TS[bool]
+    ) -> book:
+        return hg.reduce(
+            lambda a, m: a,
+            hg.if_then_else(choose_b, coll_b, coll_a),
+            hg.if_then_else(choose_zero_r, zero_r, zero_l),
+            is_associative=False,
+            output_type=book,
+        )
+
+    assert eval_node(
+        fold,
+        [{}], [{}], [False, None, True],
+        [{1: 10, 2: 20}], [{2: 200, 3: 300}], [False, True, None],
+    ) == [{1: 10, 2: 20}, {1: hg.REMOVE, 2: 200, 3: 300}, {2: 200, 3: 300}]
+
+
+def test_ordered_reduce_collection_repoint_does_not_replay_an_earlier_set_zero_change():
+    @graph
+    def fold(
+        coll_a: TSD[int, TS[int]], coll_b: TSD[int, TS[int]], choose_b: TS[bool],
+        zero_l: TSS[int], zero_r: TSS[int], choose_zero_r: TS[bool],
+    ) -> TSS[int]:
+        return hg.reduce(
+            lambda a, m: a,
+            hg.if_then_else(choose_b, coll_b, coll_a),
+            hg.if_then_else(choose_zero_r, zero_r, zero_l),
+            is_associative=False,
+            output_type=TSS[int],
+        )
+
+    assert eval_node(
+        fold,
+        [{}], [{}], [False, None, True],
+        [{1, 2}], [{2, 3}], [False, True, None],
+    ) == [{1, 2}, {hg.Removed(1), 3}, {2, 3}]
+
+
+# A combiner that returns its member shows the member's own endpoint (T2). The
+# member here is the output of a conditional, which moves inside its link.
+
+
+def test_ordered_reduce_returning_a_member_follows_the_members_endpoint():
+    @graph
+    def fold(items: TSD[int, TS[int]], zero: TS[int]) -> TS[int]:
+        clamped = hg.map_(lambda item: hg.if_then_else(item > 0, item, hg.const(-1)), items)
+        return hg.reduce(lambda a, m: m, clamped, zero, is_associative=False)
+
+    assert eval_node(fold, [{0: 5}, {0: -3}, {0: 8}], [100, None, None]) == [5, -1, 8]
+
+
+def test_ordered_reduce_returning_a_member_follows_a_reference_member_as_it_moves():
+    @hg.compute_node
+    def references(
+        choice: TS[int], a: hg.REF[TS[int]], b: hg.REF[TS[int]]
+    ) -> TSD[int, hg.REF[TS[int]]]:
+        return {0: (hg.TimeSeriesReference.make(), a.value, b.value)[choice.value]}
+
+    @graph
+    def fold(choice: TS[int], a: TS[int], b: TS[int], zero: TS[int]) -> TS[int]:
+        return hg.reduce(lambda acc, m: m, references(choice, a, b), zero, is_associative=False)
+
+    assert eval_node(fold, [0, 1, 2], [10], [20], [100]) == [None, 10, 20]
+
+
+# A nested reduce is a zero whose endpoint moves. When it moves between outputs
+# that have not published, the outer reduce must leave the old one (TS-17).
+
+
+def test_ordered_reduce_follows_a_nested_reduce_zero_between_unpublished_outputs():
+    @graph
+    def fold(
+        keys: TSS[int], outer_values: TSD[int, TS[int]], left: TS[int], unpublished: TS[int]
+    ) -> TS[int]:
+        members = hg.map_(lambda value: value, hg.pass_through(unpublished), __keys__=keys)
+        inner = hg.reduce(lambda a, m: m, members, left, is_associative=False)
+        return hg.reduce(lambda a, m: a, outer_values, inner, is_associative=False)
+
+    for members in ([{}] + [None] * 3, [{0: 1}] + [None] * 3):
+        # The inner reduce moves from ``left`` to ``unpublished`` at cycle 1;
+        # ``left`` then publishes, which is no longer the zero's.
+        assert eval_node(
+            fold, [set(), {0}, None, None], members, [None, None, 999, None], [None, None, None, 7]
+        ) == [None, None, None, 7]
+
+
+@pytest.mark.parametrize("watch", ["inner", "outer"])
+@pytest.mark.parametrize("members", [{}, {0: 1}])
+def test_a_quiet_tail_move_wakes_no_consumer(watch, members):
+    # Moving between outputs that have not published is not a modification
+    # (TS-17, TS-18): an active consumer that needs no valid input still must not
+    # run for it, at cycle 0 or at the move.
+    @hg.compute_node(valid=())
+    def woke(value: hg.SIGNAL) -> TS[str]:
+        return "woke"
+
+    @graph
+    def fold(keys: TSS[int], outer_values: TSD[int, TS[int]], left: TS[int], unpublished: TS[int]) -> TS[str]:
+        mapped = hg.map_(lambda value: value, hg.pass_through(unpublished), __keys__=keys)
+        inner = hg.reduce(lambda a, m: m, mapped, left, is_associative=False)
+        outer = hg.reduce(lambda a, m: a, outer_values, inner, is_associative=False)
+        return woke(inner if watch == "inner" else outer)
+
+    assert eval_node(
+        fold, [set(), {0}, None, None], [members] + [None] * 3, [None, None, 999, None], [None, None, None, 7]
+    ) == [None, None, None, "woke"]
+
+
+def test_ordered_reduce_follows_a_nested_dictionary_reduce_zero_between_unpublished_outputs():
+    book = TSD[int, TS[int]]
+
+    @graph
+    def fold(keys: TSS[int], outer_values: book, left: book, unpublished: book) -> book:
+        members = hg.map_(lambda value: value, hg.pass_through(unpublished), __keys__=keys)
+        inner = hg.reduce(lambda a, m: m, members, left, is_associative=False, output_type=book)
+        return hg.reduce(lambda a, m: a, outer_values, inner, is_associative=False, output_type=book)
+
+    assert eval_node(
+        fold, [set(), {0}, None, None], [{}] + [None] * 3, [None, None, {1: 999}, None],
+        [None, None, None, {1: 7}],
+    ) == [None, None, None, {1: 7}]

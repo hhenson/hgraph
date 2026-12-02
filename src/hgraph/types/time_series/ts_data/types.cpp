@@ -252,7 +252,18 @@ namespace hgraph
         static_cast<void>(replaced);
     }
 
-    void TSDataObserverSet::notify_many(DateTime modified_time) const
+    void TSDataObserverSet::notify_designation_moved(DateTime modified_time) const
+    {
+        if (!observers_) { return; }
+        if (auto *entry = observers_.get<Notifiable>(); entry != nullptr)
+        {
+            entry->designation_moved(modified_time);
+            return;
+        }
+        notify_many(modified_time, true);
+    }
+
+    void TSDataObserverSet::notify_many(DateTime modified_time, bool designation_moved) const
     {
         auto *entries = many();
         if (entries == nullptr) { return; }
@@ -271,7 +282,9 @@ namespace hgraph
         for (std::size_t index = 0; index < limit; ++index)
         {
             auto *observer = entries->entries[index];
-            if (observer != nullptr) { observer->notify(modified_time); }
+            if (observer == nullptr) { continue; }
+            if (designation_moved) { observer->designation_moved(modified_time); }
+            else { observer->notify(modified_time); }
         }
     }
 

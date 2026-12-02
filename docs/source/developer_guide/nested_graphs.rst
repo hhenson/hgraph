@@ -666,14 +666,56 @@ it linear, and each was separately quadratic before:
 * **A link is rebound only when what it is bound to has moved**: the collection
   or the zero re-pointed (every link, which is inherent), or an element was
   removed and put back in the same cycle (that link and everything after it,
-  since they may publish something different). A collection that merely ticks
-  rebinds nothing; value changes and live-zero ticks use the standing bindings.
+  since they may publish something different). The collection is identified
+  by its effective target, followed through forwarding endpoints, and elements
+  are projected from that target. A rebound link samples its new sources and
+  keeps its state, so the due links refold from the zero, in index order, in
+  the cycle of the move. The first selection also samples already-published
+  members when it builds the chain. A collection that merely ticks rebinds
+  nothing. Value changes and live-zero ticks use the standing bindings.
 * **Only due links are visited.** A link is scheduled by its element or by the
   link before it, and its graph reports that through the child-schedule
   observer; the node keeps a heap of due link indices and visits those in
   order, rather than asking every link whether it is due. Schedules a link makes
   while it is itself evaluating are not observed, so they are pulled after it
   runs, exactly as the keyed map does.
+
+The output forwards to the last link, or to the zero while the chain is empty
+(the *tail*). How it binds depends on what the tail is
+(:doc:`data_structures/forwarding_chains`, T1 and T2):
+
+* A zero, or the accumulator the combiner returns unchanged while every link
+  before it does the same, is resolved: each output leaf binds to the producer
+  behind any alias (a from-``REF`` alternative, an outer forwarding endpoint).
+* Anything else the combiner returns is followed as the endpoint it is and
+  never resolved, so a later move inside the link reaches the output. That is
+  the combiner's own output, forwarding endpoint or ``REF`` included, and a
+  member it returns: an element of the collection is an endpoint too, such as
+  the output of a ``map_`` of ``if_then_else``. A combiner that returns its
+  accumulator shows what the link before it shows.
+
+When the output is bound, or moved, between outputs that have not published,
+no data tick says so, and it is no modification, so no consumer wakes. The
+output sends its observers ``designation_moved``, which ``Notifiable`` ignores
+unless overridden; a reduce that takes this one as its zero overrides it and
+leaves the old producer (T3).
+
+Ordered reduce watches every forwarding leaf on the zero's alias chain, and
+the reference that owns each, so a change of designation wakes it even when
+the zero's targets have not published or a bundle or fixed-list zero has no
+value tick (T3). Withdrawing a zero sends the notification a direct ``REF``
+withdrawal sends, for every leaf kind (T4); a window or dynamic list then
+reads invalid and unmodified (hgraph#1934). The previous published producer
+remains bound until the fold selects its final tail for the cycle, so a
+keyed transition compares against the keys that were actually published (T5).
+After a collection re-point, each quiet valid leaf of an output that forwards
+to an outer input is sampled, as when two empty collections forward the same
+zero; a keyed leaf already following that producer is sampled in place
+(``resample_forwarding_target``), because a rebind to the same endpoint is no
+move (P6). The sample belongs to the cycle that makes it: a keyed link that
+resamples shows every key added and none removed, and does not replay the
+removals of an earlier cycle's move. A combiner's own output follows its usual publication rules,
+including filtering and deduplication (T6).
 
 The length and the ``0..n-1`` key contract are checked from the change, not by
 walking every key: the keys are distinct and non-negative, so they are exactly
@@ -688,7 +730,9 @@ chain and the list map both do.
 Runtime: ``runtime/ordered_reduce_node.{h,cpp}``. Tests:
 ``tests/cpp/test_reduce.cpp`` -- including the link start/stop counts that tell
 a kept link from a rebuilt one, and the ``[ordered-reduce-scaling]`` benchmark --
-and ``python/tests/test_python_authoring.py``.
+and ``python/tests/test_python_authoring.py``. Re-pointed collections and
+zeros: ``tests/cpp/test_compiled_reduce_mesh.cpp``, whose re-point benchmark
+carries the same tag.
 
 
 Scheduling delegation
