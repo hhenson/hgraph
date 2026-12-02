@@ -1160,7 +1160,10 @@ input(s) — an operator like the rest of the family
   earlier modified times, so they would otherwise read as unmodified
   (hgraph#1947).  The from-REF alternative records the retarget as a sampled
   rebind on its own link (``bind_current_value`` sets ``last_sample_time``), and
-  the consumer's rebind query follows the forwarding chain to it.
+  the consumer's rebind query follows the forwarding chain to it.  The behavior
+  contract is the sampled-bind rule (TS-14) and the ``LIST-MAP-RETARGET``
+  scenario in ``external/hgraph_spec/runtime`` (``cases_growing_lists.md``,
+  hgraph_spec#188).
 
 Tests: ``tests/cpp/test_map.cpp`` and
 ``python/tests/test_python_authoring.py``. Keyed create/destroy churn is
