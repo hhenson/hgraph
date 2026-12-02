@@ -148,6 +148,8 @@ namespace hgraph
         [[nodiscard]] TSOutputHandle forwarding_target() const noexcept;
         void bind_forwarding_target(const TSOutputView &source) const;
         void bind_forwarding_target_sampled(const TSOutputView &source) const;
+        /** Sample the keyed producer this endpoint already follows, again. */
+        bool resample_forwarding_target() const;
         void clear_forwarding_target() const;
         void clear_forwarding_target_sampled() const;
 

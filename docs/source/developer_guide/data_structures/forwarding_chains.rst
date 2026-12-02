@@ -316,7 +316,27 @@ Revision 1 bound it before retiring links. P7 makes that unnecessary (the
 spike passes the shrink case without it), and it caused a second move in the
 cycle.
 
-**T6. Sampling is unchanged** (H1, H3, H6).
+**T6. Sampling is unchanged** (H1, H3, H6). P6 makes a sampled rebind to the
+endpoint a keyed link already follows a no-op, so the republish after a
+collection re-point cannot be a rebind there. A keyed link has one additive
+operation, ``resample_current`` (``TSOutputView::resample_forwarding_target``):
+it samples the producer it already shows at the cycle time, with every key
+added and none removed, and does the same for the links that follow it. It
+changes no producer and no follower list.
+
+Implementation notes on the round that applied T1 to T6 (hgraph#1927):
+
+- T2 is a per-link flag, ``follows_endpoint``, set when the link is bound:
+  true for a combiner's own output, and for a returned accumulator only when
+  the link before it is true. The tail resolves only when the flag is false
+  (or the chain is empty).
+- T3 walks the alias chain from the zero and, for each forwarding leaf, also
+  subscribes the output that owns it, which is the ``REF`` of a from-``REF``
+  alternative. A tick of that owner wakes the node, which re-reads the chain.
+- T4 sends the direct-``REF`` notification for every leaf kind. A window or
+  dynamic-list consumer is not woken by it today, because that consumer
+  observes the structure, not the link; the wake and the unmodified read are
+  hgraph#1934's, as the landing order states.
 
 T1 and T3 are interim. When non-keyed links follow the same model (step 4
 below) the tail simply follows the zero endpoint and both rules go.

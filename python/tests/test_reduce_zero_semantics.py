@@ -510,3 +510,115 @@ def test_ordered_reduce_resolves_selected_reference_zero():
         [1_000, None],
         [False, True],
     ) == [103, 1_003]
+
+
+# R4-F1: the output follows the combiner's own endpoint. A combiner that returns
+# a conditional or a switch publishes an endpoint that moves later, inside the
+# link, and the reduce must carry that move (forwarding_chains.rst, T2).
+
+
+@graph
+def _conditional_fold(values: TSD[int, TS[int]], zero: TS[int]) -> TS[int]:
+    @graph
+    def pick(accumulator: TS[int], member: TS[int]) -> TS[int]:
+        return hg.if_then_else(member > 0, accumulator, member)
+
+    return hg.reduce(pick, values, zero, is_associative=False)
+
+
+def test_ordered_reduce_follows_a_conditional_combiner_retarget():
+    assert eval_node(_conditional_fold, [{0: 1}, {0: -5}, {0: 7}, {0: -6}], [100, None, None, None]) == [
+        100, -5, 100, -6
+    ]
+
+
+@graph
+def _switch_fold(values: TSD[int, TS[int]], zero: TS[int]) -> TS[int]:
+    @graph
+    def pick(accumulator: TS[int], member: TS[int]) -> TS[int]:
+        return hg.switch_(
+            member > 0,
+            {True: lambda a, m: a, False: lambda a, m: m},
+            accumulator,
+            member,
+        )
+
+    return hg.reduce(pick, values, zero, is_associative=False)
+
+
+def test_ordered_reduce_follows_a_switching_combiner_retarget():
+    assert eval_node(_switch_fold, [{0: 1}, {0: -5}, {0: 7}, {0: -6}], [100, None, None, None]) == [
+        100, -5, 100, -6
+    ]
+
+
+@graph
+def _nested_conditional_fold(values: TSD[int, TS[int]], zero: TS[int]) -> TS[int]:
+    @graph
+    def pick(accumulator: TS[int], member: TS[int]) -> TS[int]:
+        return hg.if_then_else(member > 0, accumulator, member)
+
+    @graph
+    def outer(accumulator: TS[int], member: TS[int]) -> TS[int]:
+        return pick(accumulator, member)
+
+    return hg.reduce(outer, values, zero, is_associative=False)
+
+
+def test_ordered_reduce_follows_a_nested_conditional_retarget():
+    assert eval_node(_nested_conditional_fold, [{0: 1, 1: 2}, {1: -3}, {1: 4}], [100, None, None]) == [
+        100, -3, 100
+    ]
+
+
+def test_ordered_reduce_follows_a_combiner_through_shrink_and_flip():
+    members = [{0: 1, 1: -2}, {1: hg.REMOVE}, {0: -9}, {0: 9}]
+    assert eval_node(_conditional_fold, members, [100, None, None, None]) == [-2, 100, -9, 100]
+
+
+# R4-F2: a zero designation that moves between outputs that have not published
+# must detach the output from the old target (TS-17, REF-WITHDRAWAL).
+
+
+def test_ordered_reduce_detaches_from_an_unpublished_zero_target():
+    @hg.compute_node
+    def select_zero(
+        select: TS[int], left: hg.REF[TS[int]], right: hg.REF[TS[int]]
+    ) -> hg.REF[TS[int]]:
+        if select.value == 0:
+            return left.value
+        if select.value == 1:
+            return right.value
+        return hg.TimeSeriesReference.make()
+
+    @graph
+    def fold(values: TSD[int, TS[int]], select: TS[int], left: TS[int], right: TS[int]) -> TS[int]:
+        return hg.reduce(lambda a, m: a, values, select_zero(select, left, right), is_associative=False)
+
+    for members in ([{}] + [None] * 5, [{0: 1}] + [None] * 5):
+        assert eval_node(
+            fold,
+            members,
+            [0, 1, None, 2, None, None],
+            [None, None, 7, None, None, None],
+            [None, None, None, 8, 9, None],
+        ) is None
+
+    @graph
+    def chained(
+        values: TSD[int, TS[int]], inner: TS[int], outer: TS[int], left: TS[int], right: TS[int], other: TS[int]
+    ) -> TS[int]:
+        # The designation passes through two references (T3: every hop).
+        zero = select_zero(outer, select_zero(inner, left, right), other)
+        return hg.reduce(lambda a, m: a, values, zero, is_associative=False)
+
+    for members in ([{}] + [None] * 5, [{0: 1}] + [None] * 5):
+        assert eval_node(
+            chained,
+            members,
+            [0, 1, None, 2, None, None],
+            [0] * 6,
+            [None, None, 7, None, None, None],
+            [None, None, None, 8, 9, None],
+            [None] * 6,
+        ) is None

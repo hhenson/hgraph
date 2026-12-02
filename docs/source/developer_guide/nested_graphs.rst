@@ -680,16 +680,32 @@ it linear, and each was separately quadratic before:
   while it is itself evaluating are not observed, so they are pulled after it
   runs, exactly as the keyed map does.
 
-The output forwards to the last link, or to the zero while the chain is empty.
-Output leaves bind directly to the resolved producers. Ordered reduce watches
-forwarding endpoints in the zero so a change of designation can wake it even
-when a bundle or fixed-list zero has no value tick. The previous published
-producer remains bound until the fold selects its final tail for the cycle,
-so a keyed transition compares against the keys that were actually published.
-After a collection re-point, each quiet valid leaf of an output that
-forwards to an outer input is sampled, as when two empty collections forward
-the same zero. A combiner's own output follows its usual publication rules,
-including filtering and deduplication.
+The output forwards to the last link, or to the zero while the chain is empty
+(the *tail*). How it binds depends on what the tail is
+(:doc:`data_structures/forwarding_chains`, T1 and T2):
+
+* A zero, or an argument the combiner returns unchanged, is resolved: each
+  output leaf binds to the producer behind any alias (a from-``REF``
+  alternative, an outer forwarding endpoint).
+* A combiner's own output, forwarding endpoint or ``REF`` included, is
+  followed as the endpoint it is and never resolved, so a later move inside
+  the link reaches the output. A combiner that returns its accumulator shows
+  what the link before it shows.
+
+Ordered reduce watches every forwarding leaf on the zero's alias chain, and
+the reference that owns each, so a change of designation wakes it even when
+the zero's targets have not published or a bundle or fixed-list zero has no
+value tick (T3). Withdrawing a zero sends the notification a direct ``REF``
+withdrawal sends, for every leaf kind (T4); what a window or dynamic list
+then reads is hgraph#1934's to settle. The previous published producer
+remains bound until the fold selects its final tail for the cycle, so a
+keyed transition compares against the keys that were actually published (T5).
+After a collection re-point, each quiet valid leaf of an output that forwards
+to an outer input is sampled, as when two empty collections forward the same
+zero; a keyed leaf already following that producer is sampled in place
+(``resample_forwarding_target``), because a rebind to the same endpoint is no
+move (P6). A combiner's own output follows its usual publication rules,
+including filtering and deduplication (T6).
 
 The length and the ``0..n-1`` key contract are checked from the change, not by
 walking every key: the keys are distinct and non-negative, so they are exactly

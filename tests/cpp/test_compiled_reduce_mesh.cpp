@@ -1282,3 +1282,23 @@ TEST_CASE("compiled dictionary map validates its multiplexed indices, collection
     CHECK_THROWS_AS(compiled::mesh_(w, std::array{book, offset, other}, split, child, MapKeyArg::None, key_set),
                     std::invalid_argument);
 }
+
+TEST_CASE("compiled ordered reduce follows a zero designation that moves between unpublished outputs",
+          "[ordered-reduce-review-r5]") {
+    stdlib::register_standard_operators();
+    const auto empty = values<Value>(dict_delta<Int, N>({}));
+    const auto live = values<Value>(dict_delta<Int, N>({{0, 1}}));
+    for (const auto &book : {empty, live}) {
+        // Neither target has published when it is designated, withdrawn or left.
+        // Their later publications are not the zero's (R4-F2, TS-17, REF-WITHDRAWAL).
+        CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassAccumulator<N>>>(
+                         book, values<Int>(0, 1, none, 2, none, none), values<Int>(none, none, 7, none, none, none),
+                         values<Int>(none, none, none, 8, 9, none))),
+                     values<Int>(none, none, none, none, none, none));
+        // The first target has published; the designation then moves away from it.
+        CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassAccumulator<N>>>(
+                         book, values<Int>(0, 1, 2, 0), values<Int>(5, none, 6, none),
+                         values<Int>(none, none, 8, none))),
+                     values<Int>(5, none, none, 6));
+    }
+}

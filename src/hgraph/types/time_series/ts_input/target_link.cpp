@@ -1430,6 +1430,25 @@ namespace hgraph::detail
         return bind_impl(schema, output, modified_time, true, false);
     }
 
+    bool TSInputTargetLinkStorage::resample_current(DateTime modified_time)
+    {
+        if (modified_time == MIN_DT)
+        {
+            throw std::invalid_argument("Resampling a TSInput target requires an evaluation time");
+        }
+        if (!tracks_keyed_producer() || !producer_output().bound() || !producer_view().valid()) { return false; }
+        last_sample_time = modified_time;
+        structural_ops_->publish_sampled_transition(*this, modified_time, true);
+        record_target_modified(modified_time);
+        if (active(nullptr)) { state_.scheduling_notifier.notify(modified_time); }
+        // A link showing this one shows the same producer, so it reads the
+        // same sample.
+        structural_storage(*this).followers.for_each([&](SlotObserver *observer) {
+            static_cast<TSInputTargetLinkStructuralStorage::Follower *>(observer)->owner.resample_current(modified_time);
+        });
+        return true;
+    }
+
     DateTime TSInputTargetLinkStorage::checkpoint_key_set_time() const
     {
         return structural_ops_->checkpoint_key_set_time(*this);
@@ -1936,6 +1955,13 @@ namespace hgraph::detail
             }
         }
         link->bind(*schema, output);
+    }
+
+    bool resample_target_link(const TSDataView &view, DateTime modified_time)
+    {
+        auto *link = mutable_target_link_storage(view);
+        if (link == nullptr) { throw std::logic_error("Resampled TSInput target requires TargetLink storage"); }
+        return link->resample_current(modified_time);
     }
 
     bool bind_target_link_sampled(const TSDataView &view, const TSOutputView &output,
