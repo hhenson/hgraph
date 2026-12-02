@@ -580,12 +580,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 if (membership_removed_.test(result.slot)) membership_removed_.reset(result.slot);
                 else membership_added_.set(result.slot);
 
-                if (child_valid(result.slot))
-                {
-                    if (slot_removed(result.slot)) { removed_.reset(result.slot); }
-                    else { added_.set(result.slot); }
-                    value_published_.set(result.slot);
-                }
+                restore_resurrected_publication(result.slot, result.constructed);
                 key_set_tracking_.observers.notify_key(
                     ValueView{key_binding_, keys_.key_memory(result.slot)}, modified_time);
                 (void)key_set_tracking_.record_modified(modified_time);
@@ -608,12 +603,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 if (membership_removed_.test(result.slot)) membership_removed_.reset(result.slot);
                 else membership_added_.set(result.slot);
 
-                if (child_valid(result.slot))
-                {
-                    if (slot_removed(result.slot)) { removed_.reset(result.slot); }
-                    else { added_.set(result.slot); }
-                    value_published_.set(result.slot);
-                }
+                restore_resurrected_publication(result.slot, result.constructed);
                 key_set_tracking_.observers.notify_key(
                     ValueView{key_binding_, keys_.key_memory(result.slot)}, modified_time);
                 (void)key_set_tracking_.record_modified(modified_time);
@@ -762,6 +752,28 @@ namespace hgraph::ts_data_plan_factory_detail
                 {
                     throw std::invalid_argument("TSD TSData mutation requires a concrete evaluation time");
                 }
+            }
+
+            /** Restore published/structural bits for a slot the insert made live.
+             *
+             * ``constructed`` is true only for a fresh physical key slot. A
+             * retained slot (removed earlier in this delta window) is being
+             * resurrected: if its child value was already modified in the same
+             * window, ``record_child_modified`` cleared the slot's modification
+             * mark when the erase withdrew the child, and the child's own clock
+             * no longer lets the restoring write bubble a fresh record. The key
+             * is live when the window closes carrying this window's value, so
+             * the mark must be reinstated (GitHub issue #1922). */
+            void restore_resurrected_publication(std::size_t slot, bool constructed)
+            {
+                const auto &ops      = element_type_.ops_ref();
+                const auto &tracking = *ops.tracking_impl(ops.context, values_.value_memory(slot));
+                if (tracking.last_modified_time == MIN_DT) { return; }
+
+                if (slot_removed(slot)) { removed_.reset(slot); }
+                else { added_.set(slot); }
+                value_published_.set(slot);
+                if (!constructed && tracking.last_modified_time == delta_time_) { modified_.set(slot); }
             }
 
             void reset_retained_child_before_insert(const ValueView &key, DateTime now)

@@ -343,8 +343,11 @@ TSData implementation families
     owned child tree and marks the slot not live, but retains the constructed
     key and child for the rest of the engine cycle. Reinsertion during that
     interval resurrects the same slot without allocating or reconstructing its
-    payload. The later erase notification precedes child and key destruction;
-    only then may the slot be reused.
+    payload. Its delta bookkeeping is re-derived from the resurrected state:
+    the earlier removal is withdrawn, and a child modified in the current
+    window is reported modified again even though its once-per-window
+    modification record was already consumed. The later erase notification
+    precedes child and key destruction; only then may the slot be reused.
 
 ``DynamicTSLStorage``
     Used for ``TSL<C>`` (whose implicit extent is the ``-1`` unbounded
