@@ -972,7 +972,8 @@ namespace hgraph::stdlib
                                             ? branch.compile(*parent, shapes)
                                             : branch.compile(shapes);
             return bind_switch_branch(std::move(compiled), bound_slots.takes_leading_key, bound_slots.ordered,
-                                      key_source, slot_sources, output_schema, branches_have_output, external_services);
+                                      key_source, slot_sources, output_schema, branches_have_output, external_services,
+                                      parent != nullptr ? parent->checkpoint_component() : std::string_view{});
         }
 
         /** The shared switch wiring: compile every branch, then add one switch node. */
@@ -1876,7 +1877,8 @@ namespace hgraph::stdlib
                 retarget_boundary_path(spec.output_binding->parent_source_path);
                 materialize_switch_pass_through_terminal(
                     spec, "dispatch_", compiled.output_schema, nullptr,
-                    {slot_sources.data(), slot_sources.size()});
+                    {slot_sources.data(), slot_sources.size()},
+                    parent != nullptr ? parent->checkpoint_component() : std::string_view{});
             }
             return spec;
         }

@@ -35,6 +35,8 @@ namespace hgraph
         SingleNestedGraphNodeSpec spec{};
         std::function<SingleNestedGraphNodeSpec(GlobalStateView)> compose{};
         bool                       deferred{false};
+        bool                       takes_key{false};
+        std::vector<const TSValueTypeMetaData *> deferred_input_schemas{};
         const TSValueTypeMetaData *deferred_output_schema{nullptr};
         bool                       preserve_terminal{false};
         std::string                checkpoint_signature{};

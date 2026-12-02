@@ -2059,7 +2059,7 @@ NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std
     const TSCheckpointContext checkpoint_context{};
     auto probe = builder.make_node();
     auto node = probe.view();
-    if ((node.has_output() && node.owns_output() && checkpoint_ops.captures_output &&
+    if ((node.has_output() && node.owns_output() && captures_output(node, checkpoint_ops) &&
          !ts_checkpoint_eligible(node.output(MIN_DT).data_view(), &checkpoint_context)) ||
         (node.has_recordable_state() &&
          !ts_checkpoint_eligible(node.recordable_state(MIN_DT).data_view(), &checkpoint_context)) ||
@@ -3861,7 +3861,8 @@ CompiledSubGraph Wiring::finish_subgraph(
   }
 
   if (impl_->live_global_state.has_value()) {
-    for (const auto &[key, binding] : impl_->global_entries->entries) {
+    compiled.prepared_global_entries = impl_->global_entries->entries;
+    for (const auto &[key, binding] : compiled.prepared_global_entries) {
       (void)impl_->live_global_state->prepare(key, binding);
     }
   } else if (impl_->global_state.as_value().view().as_map().size() != 0) {

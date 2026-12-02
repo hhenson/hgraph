@@ -384,7 +384,8 @@ namespace hgraph::subgraph_wiring_detail
     inline void materialize_switch_pass_through_terminal(
         SingleNestedGraphNodeSpec &spec, const char *operation_name,
         const TSValueTypeMetaData *output_schema, const WiringPortRef *key_source,
-        std::span<const WiringPortRef> slot_sources)
+        std::span<const WiringPortRef> slot_sources,
+        std::string_view checkpoint_component = {})
     {
         const auto &source_path = spec.output_binding->parent_source_path;
         const WiringPortRef *terminal_source = nullptr;
@@ -425,8 +426,14 @@ namespace hgraph::subgraph_wiring_detail
         if (path_index != source_path.size()) { source.schema = output_schema; }
 
         const std::size_t terminal_index = spec.graph_builder.node_count();
-        spec.graph_builder.add_node(
-            graph_wiring_detail::reference_terminal_builder(output_schema, source));
+        auto terminal = graph_wiring_detail::reference_terminal_builder(output_schema, source);
+        if (!checkpoint_component.empty()) {
+            auto identity = terminal.checkpoint_identity();
+            identity.component = checkpoint_component;
+            identity.id = "switch_terminal";
+            terminal.checkpoint_identity(std::move(identity));
+        }
+        spec.graph_builder.add_node(std::move(terminal));
         spec.input_bindings.push_back(NestedGraphInputBinding{
             .source_path = source_path,
             .target = NestedGraphEndpoint{.node = terminal_index, .path = {0}},
@@ -497,7 +504,8 @@ namespace hgraph::subgraph_wiring_detail
         CompiledSubGraph compiled, bool takes_key, std::span<const std::size_t> ordered_slots,
         const WiringPortRef &key_source, std::vector<WiringPortRef> &slot_sources,
         const TSValueTypeMetaData *&output_schema, std::optional<bool> &branches_have_output,
-        std::vector<ExternalServiceSlot> &external_services)
+        std::vector<ExternalServiceSlot> &external_services,
+        std::string_view checkpoint_component = {})
     {
         const std::size_t declared_arity = ordered_slots.size() + (takes_key ? 1 : 0);
         std::vector<std::size_t> captured_slots;
@@ -555,6 +563,7 @@ namespace hgraph::subgraph_wiring_detail
         spec.graph_builder  = std::move(compiled.graph_builder);
         spec.input_bindings = std::move(compiled.input_bindings);
         spec.output_binding = compiled.output_binding;
+        spec.prepared_global_entries = std::move(compiled.prepared_global_entries);
         // Re-target boundary ordinals onto the outer input root: ordinal 0
         // is the key when the branch consumes it; every other parameter
         // maps through its resolved outer slot (+1 past the key input).
@@ -602,7 +611,7 @@ namespace hgraph::subgraph_wiring_detail
             retarget_boundary_path(spec.output_binding->parent_source_path);
             materialize_switch_pass_through_terminal(
                 spec, "switch_", compiled.output_schema, &key_source,
-                {slot_sources.data(), slot_sources.size()});
+                {slot_sources.data(), slot_sources.size()}, checkpoint_component);
         }
         return spec;
     }

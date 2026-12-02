@@ -75,6 +75,8 @@ namespace hgraph
         std::vector<WiringPortRef> captured_inputs{};
         /** Service endpoint sources supplied by the graph that owns this child. */
         std::vector<NestedServiceInput> external_service_inputs{};
+        /** Global entries declared during a live activation compile. */
+        PreparedGlobalTypes prepared_global_entries{};
     };
 
     namespace subgraph_wiring_detail
@@ -291,6 +293,8 @@ namespace hgraph
         bool takes_key{false};
         SubGraphBoundary boundary{};
         std::function<CompiledSubGraph(Wiring &)> compose{};
+        /** Stable application-owned identity recorded in component checkpoints. */
+        std::string checkpoint_signature{};
     };
 
     enum class MapKeyArg : std::uint8_t { None, First };

@@ -89,15 +89,21 @@ namespace {
                         throw std::invalid_argument("switch_: all branches must produce the same output schema");
                     }
                 }
+                if (entry.checkpoint_signature.empty()) {
+                    throw std::invalid_argument(
+                        "switch_: a deferred branch requires a stable checkpoint_signature");
+                }
                 result.deferred = true;
+                result.takes_key = entry.takes_key;
+                result.deferred_input_schemas = entry.boundary.input_schemas;
                 result.deferred_output_schema = entry.boundary.output_schema;
                 result.preserve_terminal = entry.boundary.preserve_terminal;
-                result.checkpoint_signature = entry.compose.target_type().name();
+                result.checkpoint_signature = entry.checkpoint_signature;
                 return result;
             }
             check_child_inputs(entry.graph, std::span{schemas}.subspan(entry.takes_key ? 0 : 1));
             result.spec = bind_switch_branch(std::move(entry.graph), entry.takes_key, positions, key_boundary, slots,
-                                             output, has_output, services);
+                                             output, has_output, services, w.checkpoint_component());
             return result;
         };
         SwitchNodeSpec spec;
@@ -121,6 +127,7 @@ namespace {
         configure_switch_outputs(spec, output, has_output, returns_value);
         for (auto [branch, entry] : deferred) {
             branch->compose = [compose = std::move(entry->compose), takes_key = entry->takes_key, positions, schemas,
+                               declared_output = branch->deferred_output_schema,
                                expected_output = output, output_mode = spec.output_mode, options = w.options(),
                                component = std::string{w.checkpoint_component()}](GlobalStateView state) mutable {
                 Wiring live = Wiring::live_subgraph(state, options);
@@ -134,7 +141,7 @@ namespace {
                     throw std::invalid_argument("switch_: deferred branches must terminate at a child output");
                 }
                 check_child_inputs(compiled, std::span{schemas}.subspan(takes_key ? 0 : 1));
-                if (!time_series_schema_equivalent(expected_output, switch_branch_published_schema(compiled))) {
+                if (!time_series_schema_equivalent(declared_output, switch_branch_published_schema(compiled))) {
                     throw std::invalid_argument("switch_: deferred branch output differs from its declared boundary");
                 }
                 const TSValueTypeMetaData *actual_output = expected_output;
@@ -143,8 +150,13 @@ namespace {
                 std::vector<WiringPortRef> empty_slots;
                 std::vector<ExternalServiceSlot> empty_services;
                 auto result = bind_switch_branch(std::move(compiled), takes_key, positions, empty_key, empty_slots,
-                                                 actual_output, actual_has_output, empty_services);
+                                                 actual_output, actual_has_output, empty_services, component);
                 if (expected_output != nullptr) {
+                    if (output_mode == SwitchOutputMode::Local &&
+                        switch_branch_requires_preserved_terminal(result, expected_output)) {
+                        throw std::invalid_argument(
+                            "switch_: deferred branch requires preserve_terminal for its forwarding output");
+                    }
                     configure_switch_branch_output(result, expected_output, output_mode);
                 }
                 return result;

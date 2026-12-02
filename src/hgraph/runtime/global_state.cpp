@@ -99,6 +99,7 @@ namespace hgraph
 
     bool GlobalStateView::is_prepared(std::string_view key) const
     {
+        observe_aggregate();
         return prepared_ != nullptr && prepared_->contains(std::string{key});
     }
 
@@ -197,6 +198,7 @@ namespace hgraph
 
     void GlobalStateView::copy_from(const GlobalStateView &other) const
     {
+        observe_aggregate();
         if (prepared_ != nullptr && !prepared_->empty()) {
             throw std::logic_error("cannot replace prepared global-state storage");
         }
