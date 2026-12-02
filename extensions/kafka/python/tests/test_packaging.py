@@ -221,6 +221,7 @@ def test_kafka_integration_tier_is_path_gated_and_excluded_from_default_wheel_su
         assert f"  {job}:\n" in release_workflow
     assert "uses: ./.github/workflows/test-kafka-integration.yml" in release_workflow
     assert "extensions/kafka/python/tests" in integration_workflow
+    assert "--no-build --python 3.12" in integration_workflow
     assert "-q -m integration" in integration_workflow
 
     runtime_tests = (

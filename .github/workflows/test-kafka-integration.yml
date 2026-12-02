@@ -36,8 +36,12 @@ jobs:
         with:
           name: kafka-distribution-wheel-${{ inputs.os }}
           path: kafka-dist
+      # Pinned by uv.lock; --no-build forbids building any source distribution,
+      # so no dependency setup script runs.
       - name: Sync test dependencies
-        run: uv sync --frozen --all-extras --all-groups --no-install-workspace --python 3.12
+        run: >-
+          uv sync --frozen --all-extras --all-groups --no-install-workspace
+          --no-build --python 3.12
       - name: Install wheels
         shell: python
         run: |
