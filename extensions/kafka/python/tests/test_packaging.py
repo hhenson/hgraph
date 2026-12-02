@@ -304,13 +304,12 @@ def test_fabric_kafka_broker_conformance_is_path_gated_in_native_ci():
     ).read_text()
     assert "pull-requests: read" in native_workflow
     assert "--tier fabric-kafka" in native_workflow
-    assert '--github-event-path "$GITHUB_EVENT_PATH"' in native_workflow
+    assert '--github-event-stdin < "$GITHUB_EVENT_PATH"' in native_workflow
     assert "steps.fabric-kafka-gate.outputs.run == 'true'" in native_workflow
     assert "run_kafka_broker_conformance.py" in native_workflow
 
 
 def _run_collector_and_gate_cli(
-    tmp_path: Path,
     *,
     event_payload: dict,
     live_pull: dict | None = None,
@@ -384,9 +383,6 @@ def _run_collector_and_gate_cli(
     )
     thread.start()
     try:
-        tmp_path.mkdir(parents=True, exist_ok=True)
-        event_path = tmp_path / "event.json"
-        event_path.write_text(json.dumps(event_payload), encoding="utf-8")
         env = os.environ.copy()
         env.update(
             {
@@ -403,9 +399,9 @@ def _run_collector_and_gate_cli(
                 "fabric-kafka",
                 "--event-name",
                 event_name,
-                "--github-event-path",
-                str(event_path),
+                "--github-event-stdin",
             ],
+            input=json.dumps(event_payload),
             check=True,
             capture_output=True,
             text=True,
@@ -418,7 +414,7 @@ def _run_collector_and_gate_cli(
         server.server_close()
 
 
-def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path):
+def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists():
     base_pr = {
         "number": 1960,
         "changed_files": 1,
@@ -429,7 +425,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     # Complete unrelated PR skips conformance.
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "unrelated",
             event_payload={"pull_request": base_pr},
             live_pull=base_live,
             file_pages={1: [{"filename": "docs/source/index.rst"}]},
@@ -448,7 +443,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     ):
         assert (
             _run_collector_and_gate_cli(
-                tmp_path / f"direct-{path.replace('/', '_')}",
                 event_payload={"pull_request": base_pr},
                 live_pull=base_live,
                 file_pages={1: [{"filename": path}]},
@@ -461,7 +455,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     two_file_live = {**base_live, "changed_files": 2}
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "short-list",
             event_payload={"pull_request": two_file_pr},
             live_pull=two_file_live,
             file_pages={1: [{"filename": "docs/source/index.rst"}]},
@@ -472,7 +465,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     # Empty response fails safe even when changed_files is 0 or 2.
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "empty-two",
             event_payload={"pull_request": two_file_pr},
             live_pull=two_file_live,
             file_pages={1: []},
@@ -481,7 +473,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     )
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "empty-zero",
             event_payload={"pull_request": {**base_pr, "changed_files": 0}},
             live_pull={**base_live, "changed_files": 0},
             file_pages={1: []},
@@ -492,7 +483,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     # Reviewed revision drift (newer PR push) fails safe to run conformance.
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "head-mismatch",
             event_payload={"pull_request": base_pr},
             live_pull={"changed_files": 1, "head": {"sha": "b" * 40}},
             file_pages={1: [{"filename": "docs/source/index.rst"}]},
@@ -504,7 +494,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     # file, post-check observes the new head) fails safe to run conformance.
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "head-drift-during-pagination",
             event_payload={"pull_request": base_pr},
             live_pulls=[
                 {
@@ -526,7 +515,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     # Base SHA drift during pagination fails safe even when head and count match.
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "base-drift-during-pagination",
             event_payload={"pull_request": base_pr},
             live_pulls=[
                 {
@@ -548,7 +536,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     # Truncated HTTP bodies (http.client.IncompleteRead) exit 0 with true.
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "truncated-files-body",
             event_payload={"pull_request": base_pr},
             live_pull=base_live,
             file_pages={1: [{"filename": "docs/source/index.rst"}]},
@@ -558,7 +545,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     )
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "truncated-pull-body",
             event_payload={"pull_request": base_pr},
             live_pull=base_live,
             file_pages={1: [{"filename": "docs/source/index.rst"}]},
@@ -570,7 +556,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     # Count disagreement between event payload and live PR fails safe.
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "count-disagreement",
             event_payload={"pull_request": two_file_pr},
             live_pull=base_live,
             file_pages={1: [{"filename": "docs/source/index.rst"}]},
@@ -581,7 +566,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     # Unavailable PR metadata or file list fails safe to run conformance.
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "files-503",
             event_payload={"pull_request": base_pr},
             live_pull=base_live,
             files_status=503,
@@ -590,7 +574,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     )
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "pull-502",
             event_payload={"pull_request": base_pr},
             pull_status=502,
         )
@@ -602,7 +585,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     page2 = [{"filename": f"docs/page2_{i}.rst"} for i in range(20)]
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "multi-page-complete",
             event_payload={"pull_request": {**base_pr, "changed_files": 120}},
             live_pull={**base_live, "changed_files": 120},
             file_pages={1: page1, 2: page2},
@@ -611,7 +593,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     )
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "multi-page-short",
             event_payload={"pull_request": {**base_pr, "changed_files": 120}},
             live_pull={**base_live, "changed_files": 120},
             file_pages={1: page1, 2: page2[:10]},
@@ -622,7 +603,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     # 3,000-file GitHub API cap fails safe to run conformance.
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "cap-3000",
             event_payload={"pull_request": {**base_pr, "changed_files": 3000}},
             live_pull={**base_live, "changed_files": 3000},
             file_pages={1: page1},
@@ -633,7 +613,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     # Rename where previous_filename matches runs conformance.
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "rename",
             event_payload={"pull_request": base_pr},
             live_pull=base_live,
             file_pages={
@@ -651,7 +630,6 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
     # Non-PR events always run conformance without contacting the API.
     assert (
         _run_collector_and_gate_cli(
-            tmp_path / "push-event",
             event_payload={},
             pull_status=500,
             files_status=500,
@@ -660,20 +638,21 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path
         == "true"
     )
 
-    # Missing event file fails safe to run conformance.
-    missing = subprocess.run(
-        [
-            sys.executable,
-            str(REPOSITORY_ROOT / "tools" / "ci_path_gate.py"),
-            "--tier",
-            "fabric-kafka",
-            "--event-name",
-            "pull_request",
-            "--github-event-path",
-            str(tmp_path / "does-not-exist.json"),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert missing.stdout.strip() == "true"
+    # Empty or malformed event JSON on stdin fails safe to run conformance.
+    for raw_event in ("", "{not-json"):
+        malformed = subprocess.run(
+            [
+                sys.executable,
+                str(REPOSITORY_ROOT / "tools" / "ci_path_gate.py"),
+                "--tier",
+                "fabric-kafka",
+                "--event-name",
+                "pull_request",
+                "--github-event-stdin",
+            ],
+            input=raw_event,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert malformed.stdout.strip() == "true"

@@ -9,7 +9,6 @@ import fnmatch
 from http import client as http_client
 import json
 import os
-from pathlib import Path
 import re
 import sys
 from typing import Any
@@ -283,20 +282,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--event-name", default="pull_request")
     parser.add_argument("--truncated", action="store_true")
     parser.add_argument("--stdin", action="store_true")
-    parser.add_argument("--github-event-path")
+    parser.add_argument("--github-event-stdin", action="store_true")
     parser.add_argument("paths", nargs="*")
     args = parser.parse_args(argv)
 
     paths = list(args.paths)
     truncated = args.truncated
-    if args.github_event_path is not None:
+    if args.github_event_stdin:
         if args.event_name == "pull_request" and not truncated:
             try:
-                if not args.github_event_path:
-                    raise ValueError("empty GitHub event path")
-                event_payload = json.loads(
-                    Path(args.github_event_path).read_text(encoding="utf-8")
-                )
+                raw_event = sys.stdin.read()
+                if not raw_event.strip():
+                    raise ValueError("empty GitHub event payload")
+                event_payload = json.loads(raw_event)
                 if not isinstance(event_payload, dict):
                     raise ValueError("GitHub event payload is not a JSON object")
                 collected_paths, incomplete = collect_pull_request_files(
