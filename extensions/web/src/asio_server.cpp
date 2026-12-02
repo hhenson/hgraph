@@ -663,11 +663,17 @@ public:
               std::size_t io_threads, CompiledStaticFiles static_files)
       : address_{std::move(address)}, port_{port},
         config_identity_{std::move(config_identity)}, io_threads_{io_threads},
-        acceptor_{io_context_}, static_files_{std::move(static_files)} {}
+        io_context_{std::in_place},
+        acceptor_strand_{std::in_place, asio::make_strand(*io_context_)},
+        acceptor_{std::in_place, *io_context_},
+        static_files_{std::move(static_files)} {}
 
-  ~WebListener() { stop_io(); }
+  ~WebListener() {
+    stop_io();
+    teardown_io();
+  }
 
-  [[nodiscard]] asio::io_context &io_context() noexcept { return io_context_; }
+  [[nodiscard]] asio::io_context &io_context() noexcept { return *io_context_; }
 
   [[nodiscard]] std::uint16_t bound_port() const noexcept {
     return bound_port_.load(std::memory_order_acquire);
@@ -710,6 +716,10 @@ public:
   void start_io();
   void stop_accepting();
   void stop_io();
+  void teardown_io() noexcept;
+  [[nodiscard]] bool accept_pending() const noexcept {
+    return pending_accept_ops_.load(std::memory_order_acquire) != 0;
+  }
 
   [[nodiscard]] std::optional<MatchedRoute>
   match(HttpMethod method, std::string_view path, bool upgrade);
@@ -758,14 +768,17 @@ private:
   std::uint16_t port_{};
   Value config_identity_{};
   std::size_t io_threads_{1};
-  asio::io_context io_context_{};
-  tcp::acceptor acceptor_;
+  std::optional<asio::io_context> io_context_{};
+  std::optional<asio::strand<asio::io_context::executor_type>>
+      acceptor_strand_{};
+  std::optional<tcp::acceptor> acceptor_{};
   std::optional<asio::executor_work_guard<asio::io_context::executor_type>>
       work_{};
   std::vector<std::thread> threads_{};
   std::atomic<std::uint16_t> bound_port_{0};
   std::atomic<bool> accepting_{false};
   std::atomic<bool> listening_{false};
+  std::atomic<std::size_t> pending_accept_ops_{0};
   std::atomic<std::size_t> open_connections_{0};
   std::array<std::atomic<std::size_t>, 2> pause_counts_{};
   std::mutex mutex_{};
@@ -1032,10 +1045,11 @@ public:
   }
 
 private:
-  void sweep_expired_requests();
-  void arm_sweep_timer();
-  void arm_stats_timer();
-  void emit_stats_once();
+  void sweep_expired_requests(std::shared_ptr<asio::steady_timer> timer);
+  void arm_sweep_timer(std::shared_ptr<asio::steady_timer> timer);
+  void arm_stats_timer(std::shared_ptr<asio::steady_timer> timer,
+                       std::shared_ptr<WebListener> listener);
+  void emit_stats_once(const WebListener &listener);
   void rebuild(PublishedRoutes &slot,
                std::vector<std::tuple<HttpMethod, std::string, Value, DateTime>>
                    &master,
@@ -1592,40 +1606,64 @@ void WebListener::ensure_listening() {
   if (listening_.exchange(true)) {
     return;
   }
+  auto rollback = make_scope_exit<true>([this] {
+    accepting_.store(false, std::memory_order_release);
+    if (acceptor_) {
+      beast::error_code ec;
+      static_cast<void>(acceptor_->close(ec));
+    }
+    listening_.store(false, std::memory_order_release);
+  });
   tcp::endpoint endpoint{asio::ip::make_address(address_), port_};
-  acceptor_.open(endpoint.protocol());
-  acceptor_.set_option(asio::socket_base::reuse_address(true));
-  acceptor_.bind(endpoint);
-  acceptor_.listen(asio::socket_base::max_listen_connections);
-  bound_port_.store(acceptor_.local_endpoint().port(),
+  acceptor_->open(endpoint.protocol());
+  acceptor_->set_option(asio::socket_base::reuse_address(true));
+  acceptor_->bind(endpoint);
+  acceptor_->listen(asio::socket_base::max_listen_connections);
+  bound_port_.store(acceptor_->local_endpoint().port(),
                     std::memory_order_release);
   accepting_.store(true, std::memory_order_release);
+  rollback.release();
   accept_next();
 }
 
 void WebListener::start_io() {
-  if (!threads_.empty()) {
+  if (!threads_.empty() || !io_context_) {
     return;
   }
-  work_.emplace(asio::make_work_guard(io_context_));
+  work_.emplace(asio::make_work_guard(*io_context_));
   threads_.reserve(io_threads_);
   for (std::size_t index = 0; index != io_threads_; ++index) {
-    threads_.emplace_back([this] { io_context_.run(); });
+    threads_.emplace_back([this] { io_context_->run(); });
   }
 }
 
 void WebListener::stop_accepting() {
   accepting_.store(false, std::memory_order_release);
-  asio::post(io_context_, [self = shared_from_this()] {
-    beast::error_code ec;
-    static_cast<void>(self->acceptor_.cancel(ec));
-    static_cast<void>(self->acceptor_.close(ec));
+  if (!listening_.load(std::memory_order_acquire) || !acceptor_strand_) {
+    return;
+  }
+  pending_accept_ops_.fetch_add(1, std::memory_order_acq_rel);
+  auto op_rollback = make_scope_exit<true>([this] {
+    pending_accept_ops_.fetch_sub(1, std::memory_order_acq_rel);
   });
+  asio::post(*acceptor_strand_, [self = shared_from_this()] {
+    const auto done = make_scope_exit([&] {
+      self->pending_accept_ops_.fetch_sub(1, std::memory_order_acq_rel);
+    });
+    if (self->acceptor_) {
+      beast::error_code ec;
+      static_cast<void>(self->acceptor_->cancel(ec));
+      static_cast<void>(self->acceptor_->close(ec));
+    }
+  });
+  op_rollback.release();
 }
 
 void WebListener::stop_io() {
   work_.reset();
-  io_context_.stop();
+  if (io_context_) {
+    io_context_->stop();
+  }
   for (auto &thread : threads_) {
     if (thread.joinable()) {
       thread.join();
@@ -1634,28 +1672,65 @@ void WebListener::stop_io() {
   threads_.clear();
 }
 
+void WebListener::teardown_io() noexcept {
+  // All IO worker threads must be joined before destroying io_context_ and its
+  // services. Drop any parked connection callbacks outside mutex_ while
+  // io_context_ is still alive, then destroy acceptor_, acceptor_strand_, and
+  // io_context_ so Boost.Asio's shutdown_services() releases any remaining
+  // queued handlers and breaks every handler -> listener reference cycle.
+  std::array<std::vector<std::function<void()>>, 2> dropped_parked{};
+  {
+    std::lock_guard lock{mutex_};
+    live_connections_.clear();
+    dropped_parked.swap(parked_);
+  }
+  dropped_parked = {};
+  if (acceptor_) {
+    beast::error_code ec;
+    static_cast<void>(acceptor_->cancel(ec));
+    static_cast<void>(acceptor_->close(ec));
+    acceptor_.reset();
+  }
+  acceptor_strand_.reset();
+  io_context_.reset();
+}
+
 void WebListener::accept_next() {
-  if (!accepting_.load(std::memory_order_acquire)) {
+  if (!accepting_.load(std::memory_order_acquire) || !acceptor_ ||
+      !acceptor_strand_) {
     return;
   }
-  acceptor_.async_accept([self = shared_from_this()](beast::error_code ec,
-                                                     tcp::socket socket) {
-    if (!ec && self->accepting_.load(std::memory_order_acquire)) {
-      std::shared_ptr<WebServerRuntime> owner;
-      {
-        std::lock_guard lock{self->mutex_};
-        owner = self->runtimes_.empty() ? nullptr : self->runtimes_.front();
-      }
-      if (owner != nullptr &&
-          !self->at_connection_limit(owner->config().max_connections)) {
-        auto connection = std::make_shared<ServerConnection>(
-            self, owner->config_ptr(), std::move(socket),
-            owner->tls_context());
-        connection->run();
-      }
-    }
-    self->accept_next();
+  pending_accept_ops_.fetch_add(1, std::memory_order_acq_rel);
+  auto op_rollback = make_scope_exit<true>([this] {
+    pending_accept_ops_.fetch_sub(1, std::memory_order_acq_rel);
   });
+  acceptor_->async_accept(asio::bind_executor(
+      *acceptor_strand_,
+      [self = shared_from_this()](beast::error_code ec, tcp::socket socket) {
+        const auto done = make_scope_exit([&] {
+          self->pending_accept_ops_.fetch_sub(1, std::memory_order_acq_rel);
+        });
+        if (!ec && self->accepting_.load(std::memory_order_acquire)) {
+          std::shared_ptr<WebServerRuntime> owner;
+          {
+            std::lock_guard lock{self->mutex_};
+            owner = self->runtimes_.empty() ? nullptr : self->runtimes_.front();
+          }
+          if (owner != nullptr &&
+              !self->at_connection_limit(owner->config().max_connections)) {
+            auto connection = std::make_shared<ServerConnection>(
+                self, owner->config_ptr(), std::move(socket),
+                owner->tls_context());
+            connection->run();
+          }
+        }
+        if (self->accepting_.load(std::memory_order_acquire) &&
+            ec != asio::error::operation_aborted &&
+            ec != asio::error::bad_descriptor) {
+          self->accept_next();
+        }
+      }));
+  op_rollback.release();
 }
 
 std::optional<MatchedRoute> WebListener::match(HttpMethod method,
@@ -1948,6 +2023,7 @@ void WebServerRuntime::start() {
   } catch (...) {
     if (ListenerRegistry::instance().release(listener_, this)) {
       listener_->stop_io();
+      listener_->teardown_io();
     }
     listener_.reset();
     throw;
@@ -1998,11 +2074,11 @@ void WebServerRuntime::start() {
   // unsafe across threads).
   sweep_timer_ = std::make_shared<asio::steady_timer>(
       asio::make_strand(listener_->io_context()));
-  arm_sweep_timer();
+  arm_sweep_timer(sweep_timer_);
   if (config_->stats_interval.count() > 0) {
     stats_timer_ = std::make_shared<asio::steady_timer>(
         asio::make_strand(listener_->io_context()));
-    arm_stats_timer();
+    arm_stats_timer(stats_timer_, listener_);
   }
   if (!config_->bind_deferred) {
     emit_event(WebSeverity::Info, Str{"server"}, Str{"listening"},
@@ -2020,16 +2096,12 @@ void WebServerRuntime::stop() noexcept {
   try {
     if (listener_) {
       // Cancel the runtime-owned timers while the listener's io pool is
-      // still running.  Their wait handlers capture this runtime; stopping
-      // the io_context first would strand those handlers and form the cycle
-      // runtime -> listener -> io_context -> handler -> runtime.
-      // Keep the member handles immutable after start. Timer callbacks run
-      // on the Asio strand and may copy these handles while graph teardown is
-      // cancelling them; exchanging the members here would race those reads.
-      // The callbacks release their runtime captures after cancellation, so
-      // retaining the member handles until destruction does not form a cycle.
-      auto sweep_timer = sweep_timer_;
-      auto stats_timer = stats_timer_;
+      // still running.  Timer callbacks pass their own timer/listener captures
+      // rather than reading member handles, so stop() can take ownership of
+      // the member handles without racing the Asio strand and destroy them
+      // before listener_->teardown_io() destroys io_context_ and its services.
+      auto sweep_timer = std::exchange(sweep_timer_, {});
+      auto stats_timer = std::exchange(stats_timer_, {});
       const auto cancel_timer = [](const auto &timer) {
         if (timer) {
           asio::post(timer->get_executor(), [timer] {
@@ -2072,30 +2144,43 @@ void WebServerRuntime::stop() noexcept {
         const auto retire_deadline = std::chrono::steady_clock::now() +
                                      config_->shutdown_drain_timeout;
         while (std::chrono::steady_clock::now() < retire_deadline &&
-               barrier.use_count() > 1) {
+               (barrier.use_count() > 1 ||
+                (sweep_timer && sweep_timer.use_count() > 1) ||
+                (stats_timer && stats_timer.use_count() > 1))) {
           std::this_thread::sleep_for(std::chrono::milliseconds{10});
         }
       }
       if (last) {
         // The listener is going away: every live connection — idle ones
         // included — gets its orderly shutdown (GOAWAY on h2), and only
-        // then is the connection drain awaited.  A non-last stop must NOT
-        // wait on listener-wide connections that stay open serving the
-        // other attachees (review P1); its 503s flush on the live io pool.
+        // then is the connection/acceptor/timer drain awaited.  A non-last
+        // stop must NOT wait on listener-wide connections that stay open
+        // serving the other attachees (review P1); its 503s flush on the
+        // live io pool.
         listener_->shutdown_connections();
         const auto deadline = std::chrono::steady_clock::now() +
                               config_->shutdown_drain_timeout;
         while (std::chrono::steady_clock::now() < deadline &&
                (listener_->open_connections() != 0 ||
-                // One reference is retained by the runtime and one by this
-                // stop frame. Any additional reference belongs to a posted
-                // cancellation or wait handler that must drain before the IO
-                // pool is stopped.
-                (sweep_timer && sweep_timer.use_count() > 2) ||
-                (stats_timer && stats_timer.use_count() > 2))) {
+                listener_->accept_pending() ||
+                // Only this stop frame retains a reference to each timer once
+                // posted cancellations and wait handlers have drained.
+                (sweep_timer && sweep_timer.use_count() > 1) ||
+                (stats_timer && stats_timer.use_count() > 1))) {
           std::this_thread::sleep_for(std::chrono::milliseconds{10});
         }
+        // Join IO worker threads while io_context_ is still alive, release
+        // our timer handles while deadline_timer_service and
+        // strand_executor_service still exist, and then tear down io_context_
+        // so any handlers stranded by a drain timeout release their listener
+        // references cleanly.
         listener_->stop_io();
+        sweep_timer.reset();
+        stats_timer.reset();
+        listener_->teardown_io();
+      } else {
+        sweep_timer.reset();
+        stats_timer.reset();
       }
       listener_.reset();
     }
@@ -2381,7 +2466,8 @@ void WebServerRuntime::emit_event(WebSeverity severity, Str component,
   }
 }
 
-void WebServerRuntime::sweep_expired_requests() {
+void WebServerRuntime::sweep_expired_requests(
+    std::shared_ptr<asio::steady_timer> timer) {
   if (stopping_.load(std::memory_order_acquire)) {
     return;
   }
@@ -2401,11 +2487,11 @@ void WebServerRuntime::sweep_expired_requests() {
   for (auto &[request_id, target] : expired) {
     target->answer_timeout(request_id);
   }
-  arm_sweep_timer();
+  arm_sweep_timer(std::move(timer));
 }
 
-void WebServerRuntime::arm_sweep_timer() {
-  auto timer = sweep_timer_;
+void WebServerRuntime::arm_sweep_timer(
+    std::shared_ptr<asio::steady_timer> timer) {
   if (!timer || stopping_.load(std::memory_order_acquire)) {
     return;
   }
@@ -2413,28 +2499,29 @@ void WebServerRuntime::arm_sweep_timer() {
   timer->async_wait(
       [self = shared_from_this(), timer](beast::error_code ec) {
         if (!ec && !self->stopping_.load(std::memory_order_acquire)) {
-          self->sweep_expired_requests();
+          self->sweep_expired_requests(timer);
         }
       });
 }
 
-void WebServerRuntime::arm_stats_timer() {
-  auto timer = stats_timer_;
-  if (!timer || stopping_.load(std::memory_order_acquire)) {
+void WebServerRuntime::arm_stats_timer(
+    std::shared_ptr<asio::steady_timer> timer,
+    std::shared_ptr<WebListener> listener) {
+  if (!timer || !listener || stopping_.load(std::memory_order_acquire)) {
     return;
   }
   timer->expires_after(config_->stats_interval);
-  timer->async_wait([self = shared_from_this(),
-                     timer](beast::error_code ec) {
+  timer->async_wait([self = shared_from_this(), timer,
+                     listener = std::move(listener)](beast::error_code ec) {
     if (ec || self->stopping_.load(std::memory_order_acquire)) {
       return;
     }
-    self->emit_stats_once();
-    self->arm_stats_timer();
+    self->emit_stats_once(*listener);
+    self->arm_stats_timer(timer, listener);
   });
 }
 
-void WebServerRuntime::emit_stats_once() {
+void WebServerRuntime::emit_stats_once(const WebListener &listener) {
   std::size_t pending_count = 0;
   std::size_t ws_count = 0;
   {
@@ -2447,11 +2534,9 @@ void WebServerRuntime::emit_stats_once() {
           WebTransportEventKind::ServerStats, "server_stats",
           build_on(b.server_stats,
                    {
-                       {"listening_port",
-                        b.number(Int{listener_ ? listener_->bound_port() : 0})},
+                       {"listening_port", b.number(Int{listener.bound_port()})},
                        {"connection_count",
-                        b.number(Int(listener_ ? listener_->open_connections()
-                                               : 0))},
+                        b.number(Int(listener.open_connections()))},
                        {"ws_connection_count", b.number(Int(ws_count))},
                        {"pending_request_count", b.number(Int(pending_count))},
                        {"ingress_record_count",

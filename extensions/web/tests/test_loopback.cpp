@@ -461,6 +461,152 @@ sync_get(asio::io_context &ioc, int port, std::string_view target,
       stream.socket().shutdown(tcp::socket::shutdown_both, ec));
   return parser.release();
 }
+
+inline std::atomic<int> teardown_idle_port{0};
+
+struct IdleTeardownStatsCapture {
+  static constexpr auto name = "web_loopback_idle_teardown_stats_capture";
+
+  static void eval(NodeView node,
+                   In<"stats", TS<WebServerStats>, InputValidity::Unchecked>
+                       stats) {
+    if (!stats.valid() || !stats.modified()) {
+      return;
+    }
+    const int port = static_cast<int>(stats.base()
+                                          .value()
+                                          .as_bundle()
+                                          .at("listening_port")
+                                          .checked_as<Int>());
+    if (port != 0) {
+      teardown_idle_port.store(port, std::memory_order_release);
+      node.graph().executor().request_stop();
+    }
+  }
+};
+
+struct IdleTeardownGraph {
+  static constexpr auto name = "web_loopback_idle_teardown_graph";
+
+  static void compose(Wiring &w) {
+    const auto path = service::path("web-loopback-idle-teardown");
+    register_server(w, path,
+                    server_config()
+                        .port(0)
+                        .io_threads(2)
+                        .stats_interval(10ms)
+                        .build());
+    static_cast<void>(
+        wire<IdleTeardownStatsCapture>(w, server_stats(w, path)));
+  }
+};
+
+inline std::atomic<int> forced_teardown_port{0};
+inline std::atomic<Int> forced_teardown_connections{0};
+
+struct ForcedTeardownStatsCapture {
+  static constexpr auto name = "web_loopback_forced_teardown_stats_capture";
+
+  static void
+  eval(In<"stats", TS<WebServerStats>, InputValidity::Unchecked> stats) {
+    if (!stats.valid() || !stats.modified()) {
+      return;
+    }
+    const auto fields = stats.base().value().as_bundle();
+    const int port = static_cast<int>(fields.at("listening_port").checked_as<Int>());
+    if (port != 0) {
+      forced_teardown_port.store(port, std::memory_order_release);
+    }
+    forced_teardown_connections.store(
+        fields.at("connection_count").checked_as<Int>(),
+        std::memory_order_release);
+  }
+};
+
+struct ForcedTeardownGraph {
+  static constexpr auto name = "web_loopback_forced_teardown_graph";
+
+  static void compose(Wiring &w) {
+    const auto path = service::path("web-loopback-forced-teardown");
+    register_server(w, path,
+                    server_config()
+                        .port(0)
+                        .io_threads(2)
+                        .stats_interval(10ms)
+                        .shutdown_drain_timeout(0ms)
+                        .build());
+    auto route = wire<stdlib::const_, TS<WebRoute>>(
+        w, make_route(HttpMethod::Get, "/stalled"));
+    static_cast<void>(wire<NullRouteSink>(w, serve(w, path, route)));
+    static_cast<void>(
+        wire<ForcedTeardownStatsCapture>(w, server_stats(w, path)));
+  }
+};
+
+void test_listener_teardown_releases_strand_service() {
+  // Repeatedly start an accepting listener with no client connections and stop
+  // it as soon as the bound port is reported. Stopping io_context_ before the
+  // pending async_accept / stop_accepting handlers drain strands the listener
+  // and its strand_executor_service in a reference cycle under LeakSanitizer.
+  for (int iteration = 0; iteration != 5; ++iteration) {
+    teardown_idle_port.store(0, std::memory_order_release);
+    auto executor = start_realtime(
+        build_graph<IdleTeardownGraph>(WiringOptions{.is_realtime = true}),
+        TimeDelta{5'000'000});
+    auto view = executor.view();
+    view.run();
+    require(teardown_idle_port.load(std::memory_order_acquire) != 0,
+            "idle teardown server did not report its listening port");
+  }
+
+  // Also exercise forced teardown when shutdown_drain_timeout expires while a
+  // client connection is still open mid-request: tearing down io_context_ must
+  // release stranded connection and listener handlers without leaking or UAF.
+  forced_teardown_port.store(0, std::memory_order_release);
+  forced_teardown_connections.store(0, std::memory_order_release);
+  auto executor = start_realtime(
+      build_graph<ForcedTeardownGraph>(WiringOptions{.is_realtime = true}),
+      TimeDelta{5'000'000});
+  auto view = executor.view();
+  AsyncGraphExecutorRun runner{view};
+
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  int port = 0;
+  while (std::chrono::steady_clock::now() < deadline) {
+    port = forced_teardown_port.load(std::memory_order_acquire);
+    if (port != 0) {
+      break;
+    }
+    std::this_thread::sleep_for(10ms);
+  }
+  require(port != 0, "forced teardown server did not report its listening port");
+
+  asio::io_context client_ioc;
+  beast::tcp_stream stalled_client{client_ioc};
+  stalled_client.expires_after(5s);
+  stalled_client.connect(loopback_endpoint(port));
+  // Send incomplete headers so the server's ServerConnection remains blocked
+  // in async_read_header while shutdown_drain_timeout(0ms) forces teardown.
+  const std::string partial_request =
+      "GET /stalled HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+  asio::write(stalled_client, asio::buffer(partial_request));
+
+  const auto accept_deadline = std::chrono::steady_clock::now() + 5s;
+  while (forced_teardown_connections.load(std::memory_order_acquire) == 0 &&
+         std::chrono::steady_clock::now() < accept_deadline) {
+    std::this_thread::sleep_for(10ms);
+  }
+  require(forced_teardown_connections.load(std::memory_order_acquire) >= 1,
+          "forced teardown server did not observe the stalled client connection");
+
+  view.request_stop();
+  runner.join();
+
+  beast::error_code ec;
+  static_cast<void>(
+      stalled_client.socket().shutdown(tcp::socket::shutdown_both, ec));
+  static_cast<void>(stalled_client.socket().close(ec));
+}
 } // namespace
 
 int main() {
@@ -745,6 +891,9 @@ int main() {
 
     view.request_stop();
     runner.join();
+
+    test_listener_teardown_releases_strand_service();
+
     std::cout << "hgraph-web loopback tests passed\n";
     return 0;
   } catch (const std::exception &error) {
