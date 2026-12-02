@@ -4623,10 +4623,14 @@ TEST_CASE("map_ over dynamic TSL: a REF retarget between populated lists recompu
         // The retarget coincides with a tick in the NEW target: the list has a
         // delta, yet the untouched element must still follow the new list.
         const auto a = values<Value>(dynamic_list_delta<TS<Int>>({{0, 2}, {1, 3}}, {}, 2));
+        // Same-target control (#1958): with ``b`` still selected, a later tick
+        // on ``b[0]`` alone updates only index 0.
         const auto b = values<Value>(dynamic_list_delta<TS<Int>>({{0, 10}, {1, 20}}, {}, 2),
-                                     dynamic_list_delta<TS<Int>>({{0, 11}}));
+                                     dynamic_list_delta<TS<Int>>({{0, 11}}),
+                                     dynamic_list_delta<TS<Int>>({{0, 12}}));
         const auto expected = values<Value>(dynamic_list_delta<TS<Int>>({{0, -2}, {1, -3}}, {}, 2),
-                                            dynamic_list_delta<TS<Int>>({{0, -11}, {1, -20}}), none);
+                                            dynamic_list_delta<TS<Int>>({{0, -11}, {1, -20}}),
+                                            dynamic_list_delta<TS<Int>>({{0, -12}}));
         CHECK_OUTPUT(eval_node<CompiledRetargetedListMap<GrowingIntList>>(pick_b, a, b), expected);
         CHECK_OUTPUT(eval_node<LiftedRetargetedListMap<GrowingIntList>>(pick_b, a, b), expected);
     }
