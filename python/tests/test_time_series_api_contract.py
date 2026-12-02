@@ -715,6 +715,73 @@ def test_tsd_input_views_distinguish_added_modified_valid_and_removed_items():
     assert readd["removed_keys"] == ()
 
 
+def test_tsd_same_evaluation_write_erase_restore_is_modified_to_producer_and_consumer():
+    """Issue #1922: a key written, erased and restored in one producer
+    evaluation -- and a held key erased and restored twice -- is live at the
+    end of that evaluation carrying the final write. The producer's ``_output``
+    and a downstream input therefore agree that the key is added/modified and
+    never removed, including the canonical ``delta_value``."""
+    producer_observations = []
+    consumer_observations = []
+
+    def snapshot(view):
+        return {
+            "added": tuple(sorted(view.added_keys())),
+            "removed": tuple(sorted(view.removed_keys())),
+            "modified": tuple(
+                sorted((key, child.value) for key, child in view.modified_items())
+            ),
+            "delta": tuple(
+                sorted((key, value) for key, value in dict(view.delta_value).items())
+            ),
+        }
+
+    @compute_node
+    def produce(
+        command: TS[int], _output: TSD_OUT[str, TS[int]] = None
+    ) -> TSD[str, TS[int]]:
+        if command.value == 1:
+            _output["held"] = 10
+        else:
+            _output["new"] = 1
+            assert _output.pop("new") is not None
+            _output["new"] = 2
+
+            assert _output.pop("held") is not None
+            _output["held"] = 11
+            assert _output.pop("held") is not None
+            _output["held"] = 12
+        producer_observations.append(snapshot(_output))
+
+    @compute_node(valid=())
+    def consume(value: TSD[str, TS[int]]) -> TS[int]:
+        consumer_observations.append(snapshot(value))
+        return len(value)
+
+    @graph
+    def probe(command: TS[int]) -> TS[int]:
+        return consume(produce(command))
+
+    assert eval_node(probe, [1, 2]) == [1, 2]
+
+    expected = [
+        {
+            "added": ("held",),
+            "removed": (),
+            "modified": (("held", 10),),
+            "delta": (("held", 10),),
+        },
+        {
+            "added": ("new",),
+            "removed": (),
+            "modified": (("held", 12), ("new", 2)),
+            "delta": (("held", 12), ("new", 2)),
+        },
+    ]
+    assert producer_observations == expected
+    assert consumer_observations == expected
+
+
 def test_tsl_input_views_expose_ordered_complete_modified_and_valid_ranges():
     observations = []
 

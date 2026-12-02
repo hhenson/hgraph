@@ -10,7 +10,10 @@
 
 #include <cstdint>
 
+#include <algorithm>
+#include <map>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -222,6 +225,108 @@ namespace
         }
     };
 
+    struct SetEraseRestoreDict
+    {
+        static constexpr auto name = "eval_set_erase_restore_dict";
+        static void           eval(In<"command", TS<Int>> command, Out<TSD<Str, TS<Int>>> out)
+        {
+            if (command.value() == 1)
+            {
+                out.set(Str{"held"}, Int{10});
+                return;
+            }
+
+            // A new key written, erased and restored in one evaluation.
+            out.set(Str{"new"}, Int{1});
+            REQUIRE(out.erase(Str{"new"}));
+            out.set(Str{"new"}, Int{2});
+
+            // A held key erased and restored twice in one evaluation.
+            REQUIRE(out.erase(Str{"held"}));
+            out.set(Str{"held"}, Int{11});
+            REQUIRE(out.erase(Str{"held"}));
+            out.set(Str{"held"}, Int{12});
+        }
+    };
+
+    // Downstream consumer: reports what a wired input sees through the public
+    // view surface, so the producer's publication is checked across the edge.
+    struct ObserveDictDelta
+    {
+        static constexpr auto name = "eval_observe_dict_delta";
+        static void           eval(In<"dict", TSD<Str, TS<Int>>> dict, Out<TS<Str>> out)
+        {
+            std::vector<Str> added;
+            for (const ValueView key : dict.added_keys()) { added.push_back(key.checked_as<Str>()); }
+            std::sort(added.begin(), added.end());
+
+            std::vector<Str> removed;
+            for (const ValueView key : dict.removed_keys()) { removed.push_back(key.checked_as<Str>()); }
+            std::sort(removed.begin(), removed.end());
+
+            std::map<Str, Int> modified;
+            for (const auto &[key, child] : dict.modified_items())
+            {
+                modified.emplace(key.checked_as<Str>(), child.value());
+            }
+
+            const auto delta = dict.delta_value().as_bundle();
+            // Named: GCC 14's -Wdangling-reference reads the chained
+            // ``at(...).as_set()`` as a reference into a temporary.
+            const auto removed_value = delta.at("removed");
+            std::vector<Str> delta_removed;
+            for (const ValueView key : removed_value.as_set())
+            {
+                delta_removed.push_back(key.checked_as<Str>());
+            }
+            std::sort(delta_removed.begin(), delta_removed.end());
+            const auto modified_value = delta.at("modified");
+            std::map<Str, Int> delta_modified;
+            for (const auto entry : modified_value.as_map())
+            {
+                delta_modified.emplace(entry.first.checked_as<Str>(), entry.second.checked_as<Int>());
+            }
+
+            const auto join_keys = [](const std::vector<Str> &keys) {
+                std::string text = "[";
+                for (std::size_t index = 0; index < keys.size(); ++index)
+                {
+                    if (index != 0) { text += ","; }
+                    text += keys[index];
+                }
+                text += "]";
+                return text;
+            };
+            const auto join_items = [](const std::map<Str, Int> &items) {
+                std::string text = "[";
+                bool        first = true;
+                for (const auto &[key, value] : items)
+                {
+                    if (!first) { text += ","; }
+                    first = false;
+                    text += key;
+                    text += "=";
+                    text += std::to_string(value);
+                }
+                text += "]";
+                return text;
+            };
+
+            out.set("added=" + join_keys(added) + ";removed=" + join_keys(removed) + ";modified=" +
+                    join_items(modified) + ";delta_removed=" + join_keys(delta_removed) + ";delta_modified=" +
+                    join_items(delta_modified));
+        }
+    };
+
+    struct SetEraseRestoreDictGraph
+    {
+        static constexpr auto name = "eval_set_erase_restore_dict_graph";
+        static Port<TS<Str>>  compose(Wiring &w, Port<TS<Int>> command)
+        {
+            return wire<ObserveDictDelta>(w, wire<SetEraseRestoreDict>(w, command));
+        }
+    };
+
     using OutputAccessBundle = TSB<"OutputAccessBundle",
                                    Field<"p1", TS<Int>>,
                                    Field<"p2", TS<Str>>>;
@@ -423,6 +528,23 @@ TEST_CASE("eval_node: TSD output can create and remove an invalid child")
     using namespace hgraph;
     CHECK_OUTPUT(testing::eval_node<CreateInvalidThenEraseDict>(values<Bool>(false, true)),
                  values<Value>(dict_delta<Str, TS<Int>>({}), dict_delta<Str, TS<Int>>({})));
+}
+
+TEST_CASE("eval_node: TSD key written, erased and restored in one cycle reaches a downstream input modified")
+{
+    using namespace hgraph;
+
+    // Cycle 1 establishes the held key. Cycle 2 writes a new key and restores
+    // it after an erase, then erases and restores the held key twice (GitHub
+    // issue #1922). Both keys are live carrying this cycle's final value, so
+    // the dictionary reports them modified and never removed, and the wired
+    // input sees the same added/modified/removed sets and canonical delta as
+    // the producer.
+    CHECK_OUTPUT(testing::eval_node<SetEraseRestoreDictGraph>(values<Int>(1, 2)),
+                 values<Str>(Str{"added=[held];removed=[];modified=[held=10];"
+                                 "delta_removed=[];delta_modified=[held=10]"},
+                             Str{"added=[new];removed=[];modified=[held=12,new=2];"
+                                 "delta_removed=[];delta_modified=[held=12,new=2]"}));
 }
 
 TEST_CASE("eval_node: a node can inspect its prior TSB output before emitting a delta")
