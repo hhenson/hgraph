@@ -1368,6 +1368,13 @@ TEST_CASE("a withdrawn window or dynamic list reads invalid and unmodified with 
     const auto left = values<Int>(1, none, none, none);
     const auto right = values<Int>(10, none, none, none);
     CHECK_OUTPUT(eval_node<SelectWindows>(choice, left, right), expected);
+    // Selecting a window that has not published reads the same: no delta, however
+    // the empty window behind the link is stored (r4-D4).
+    const auto unpublished = values<Int>(none, none, none, none);
+    CHECK_OUTPUT(eval_node<SelectWindows>(values<Int>(0, 1, none, 0), left, unpublished), expected);
+    CHECK_OUTPUT(eval_node<SelectWindowsThroughReduce>(values<Value>(dict_delta<Int, N>({{0, 1}})),
+                                                       values<Int>(0, 1, none, 0), left, unpublished),
+                 expected);
     // Invalidating the selector reads the same.
     CHECK_OUTPUT(eval_node<SelectWindows>(values<Int>(0, 3, none, 0), left, right), expected);
     for (const auto &book : {values<Value>(dict_delta<Int, N>({})), values<Value>(dict_delta<Int, N>({{0, 1}}))}) {

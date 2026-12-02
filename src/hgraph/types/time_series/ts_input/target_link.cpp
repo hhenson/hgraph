@@ -407,6 +407,9 @@ namespace hgraph::detail
                                                    DateTime modified_time, bool sampled)
         {
             auto &transition = ensure_structural_transition(owner);
+            // A transition left by an earlier cycle names a prior producer this
+            // cycle never moved from; a sample must not replay its removals.
+            if (transition.modified_time != modified_time) { transition.clear(); }
             transition.modified_time = modified_time;
             transition.sampled_current = sampled;
             structural_record_key_set_modified(owner, modified_time);

@@ -327,9 +327,16 @@ changes no producer and no follower list.
 Implementation notes on the round that applied T1 to T6 (hgraph#1927):
 
 - T2 is a per-link flag, ``follows_endpoint``, set when the link is bound:
-  true for a combiner's own output, and for a returned accumulator only when
-  the link before it is true. The tail resolves only when the flag is false
-  (or the chain is empty).
+  true for anything the combiner returns but its accumulator (its own output,
+  or a member, which is an element endpoint), and for a returned accumulator
+  only when the link before it is true. The tail resolves only when the flag
+  is false (or the chain is empty).
+- A tail that moves between outputs that have not published sends no data
+  tick, so the reduce announces the move to the observers of its output. A
+  reduce that takes it as its zero then rebinds (T3).
+- ``resample_current`` samples the cycle it is asked for. A transition left by
+  an earlier cycle names a prior producer this cycle never moved from, so it is
+  cleared first, and the sample never replays its removals (T6).
 - T3 walks the alias chain from the zero and, for each forwarding leaf, also
   subscribes the output that owns it, which is the ``REF`` of a from-``REF``
   alternative. A tick of that owner wakes the node, which re-reads the chain.

@@ -684,13 +684,19 @@ The output forwards to the last link, or to the zero while the chain is empty
 (the *tail*). How it binds depends on what the tail is
 (:doc:`data_structures/forwarding_chains`, T1 and T2):
 
-* A zero, or an argument the combiner returns unchanged, is resolved: each
-  output leaf binds to the producer behind any alias (a from-``REF``
-  alternative, an outer forwarding endpoint).
-* A combiner's own output, forwarding endpoint or ``REF`` included, is
-  followed as the endpoint it is and never resolved, so a later move inside
-  the link reaches the output. A combiner that returns its accumulator shows
-  what the link before it shows.
+* A zero, or the accumulator the combiner returns unchanged while every link
+  before it does the same, is resolved: each output leaf binds to the producer
+  behind any alias (a from-``REF`` alternative, an outer forwarding endpoint).
+* Anything else the combiner returns is followed as the endpoint it is and
+  never resolved, so a later move inside the link reaches the output. That is
+  the combiner's own output, forwarding endpoint or ``REF`` included, and a
+  member it returns: an element of the collection is an endpoint too, such as
+  the output of a ``map_`` of ``if_then_else``. A combiner that returns its
+  accumulator shows what the link before it shows.
+
+When the output is bound, or moved, between outputs that have not published,
+no data tick says so. The output announces the move to its observers, so a
+reduce that takes this one as its zero leaves the old producer (T3).
 
 Ordered reduce watches every forwarding leaf on the zero's alias chain, and
 the reference that owns each, so a change of designation wakes it even when
@@ -704,7 +710,9 @@ After a collection re-point, each quiet valid leaf of an output that forwards
 to an outer input is sampled, as when two empty collections forward the same
 zero; a keyed leaf already following that producer is sampled in place
 (``resample_forwarding_target``), because a rebind to the same endpoint is no
-move (P6). A combiner's own output follows its usual publication rules,
+move (P6). The sample belongs to the cycle that makes it: a keyed link that
+resamples shows every key added and none removed, and does not replay the
+removals of an earlier cycle's move. A combiner's own output follows its usual publication rules,
 including filtering and deduplication (T6).
 
 The length and the ``0..n-1`` key contract are checked from the change, not by

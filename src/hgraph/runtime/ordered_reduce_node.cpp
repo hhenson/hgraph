@@ -107,9 +107,9 @@ namespace hgraph
                 const TSOutput *owner = leaf.handle().output();
                 if (owner == nullptr) { return; }
                 const TSOutputView root = owner->view(leaf.evaluation_time());
+                if (!root.bound()) { return; }
                 const auto *tracking = &root.data_view().tracking();
-                if (!root.bound() ||
-                    std::ranges::any_of(leaves, [tracking](const auto &known) { return known.first == tracking; }))
+                if (std::ranges::any_of(leaves, [tracking](const auto &known) { return known.first == tracking; }))
                 {
                     return;
                 }
@@ -544,12 +544,15 @@ namespace hgraph
                                          : walk_ts_path(child.node_at(output.source.node).output(evaluation_time),
                                                         output.source.path);
             entry->output = published.bound() ? published.handle() : TSOutputHandle{};
-            // A combiner that returns its accumulator shows whatever the link
-            // before it shows, so it follows an endpoint only if that one does.
+            // Only a combiner that returns its accumulator shows what the link
+            // before it shows (the zero for link 0), so it follows an endpoint
+            // only if that one does. Any other output, including a returned
+            // member, is the combiner's own endpoint (T2).
             const auto *previous = index == 0 ? nullptr : storage.entries.entry_at(index - 1);
-            entry->follows_endpoint = output.kind != NestedGraphOutputBinding::Kind::ParentInput ||
-                                      (previous != nullptr && previous->follows_endpoint &&
-                                       output.parent_source_path[0] == 0);
+            const bool returns_accumulator = output.kind == NestedGraphOutputBinding::Kind::ParentInput &&
+                                             output.parent_source_path[0] == 0;
+            entry->follows_endpoint = !returns_accumulator ||
+                                      (previous != nullptr && previous->follows_endpoint);
         }
 
         [[nodiscard]] TSOutputView tail_source(const NodeView &view, const OrderedReduceStorage &storage,
@@ -609,15 +612,23 @@ namespace hgraph
                 return;
             }
             if (target.forwarding_target().same_as(source.handle())) { return; }
+            auto &link = *detail::mutable_target_link_storage(target.data_view());
+            // A move between outputs that have not published carries no data
+            // tick. A reduce that took this output as its own zero watches it
+            // (T3), so the move is announced to it even though no value changed.
+            const bool quiet = !target.valid() && !source.valid();
+            const auto announce_quiet_move = [&] {
+                if (quiet && !target.modified()) { link.tracking.observers.notify(target.evaluation_time()); }
+            };
             if (!resolve)
             {
                 if (source.bound()) { target.bind_forwarding_target_sampled(source); }
                 else if (target.forwarding_bound()) { target.clear_forwarding_target_sampled(); }
+                announce_quiet_move();
                 return;
             }
 
             const auto kind = target.schema()->kind;
-            auto &link = *detail::mutable_target_link_storage(target.data_view());
             if (source.valid() || kind == TSTypeKind::TSD || kind == TSTypeKind::TSS)
             {
                 if (source.bound()) { target.bind_forwarding_target_sampled(source); }
@@ -633,6 +644,7 @@ namespace hgraph
                 // hgraph#1934's to settle, for the direct REF and this alike.
                 if (had_value) { link.tracking.observers.notify(target.evaluation_time()); }
             }
+            announce_quiet_move();
         }
 
         void sample_published_tail(const TSOutputView &output)

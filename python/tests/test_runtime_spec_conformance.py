@@ -160,8 +160,10 @@ def test_bundle_window_reference_designation_and_followed_ticks(collection_sourc
     # Withdraw the designation, rebind it to a concurrently cleared owner,
     # publish again, then clear the still-designated target.
     withdrawal = schema == _WINDOW_RESET
-    # A withdrawn window reads unmodified (hgraph#1934); the second case below,
-    # a rebind to a concurrently cleared owner, is not a withdrawal.
+    # A withdrawn window reads unmodified (hgraph#1934). Of the two cleared
+    # reads below, the rebind to a concurrently cleared owner (index 2) reads
+    # unmodified for every schema; only clearing the still-designated window
+    # (index 4) is the withdrawal that differs for a window.
     actions = [1, None, -1, 2, -1, None, 3]
     assert eval_node(run, actions, [True, False, True, None, None, None, None], [True] * len(actions)) == [
         (True, True, True), (True, False, False), (True, False, False),

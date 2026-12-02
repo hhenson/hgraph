@@ -634,7 +634,7 @@ namespace hgraph
             // cycle.
             if (is_target_position())
             {
-                if (data.ops().kind == TSTypeKind::TSL && !data.has_current_value()) {
+                if ((data.ops().kind == TSTypeKind::TSL || data.ops().kind == TSTypeKind::TSW) && !data.has_current_value()) {
                     return ValueView{data.layout().delta_binding, nullptr};
                 }
                 const auto *link = data_.link_storage();

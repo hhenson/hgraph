@@ -665,3 +665,113 @@ def test_ordered_reduce_detaches_from_an_unpublished_zero_target():
             [None, None, None, 8, 9, None],
             [None] * 6,
         ) is None
+
+
+# r4 round 6 (hgraph#1927 at 6151b66ae). A re-pointed collection samples the
+# zero as it is now; it does not replay the transition of an earlier cycle.
+
+
+def test_ordered_reduce_collection_repoint_does_not_replay_an_earlier_zero_removal():
+    book = TSD[int, TS[int]]
+
+    @graph
+    def fold(
+        coll_a: book, coll_b: book, choose_b: TS[bool], zero_l: book, zero_r: book, choose_zero_r: TS[bool]
+    ) -> book:
+        return hg.reduce(
+            lambda a, m: a,
+            hg.if_then_else(choose_b, coll_b, coll_a),
+            hg.if_then_else(choose_zero_r, zero_r, zero_l),
+            is_associative=False,
+            output_type=book,
+        )
+
+    assert eval_node(
+        fold,
+        [{}], [{}], [False, None, True],
+        [{1: 10, 2: 20}], [{2: 200, 3: 300}], [False, True, None],
+    ) == [{1: 10, 2: 20}, {1: hg.REMOVE, 2: 200, 3: 300}, {2: 200, 3: 300}]
+
+
+def test_ordered_reduce_collection_repoint_does_not_replay_an_earlier_set_zero_change():
+    @graph
+    def fold(
+        coll_a: TSD[int, TS[int]], coll_b: TSD[int, TS[int]], choose_b: TS[bool],
+        zero_l: TSS[int], zero_r: TSS[int], choose_zero_r: TS[bool],
+    ) -> TSS[int]:
+        return hg.reduce(
+            lambda a, m: a,
+            hg.if_then_else(choose_b, coll_b, coll_a),
+            hg.if_then_else(choose_zero_r, zero_r, zero_l),
+            is_associative=False,
+            output_type=TSS[int],
+        )
+
+    assert eval_node(
+        fold,
+        [{}], [{}], [False, None, True],
+        [{1, 2}], [{2, 3}], [False, True, None],
+    ) == [{1, 2}, {hg.Removed(1), 3}, {2, 3}]
+
+
+# A combiner that returns its member shows the member's own endpoint (T2). The
+# member here is the output of a conditional, which moves inside its link.
+
+
+def test_ordered_reduce_returning_a_member_follows_the_members_endpoint():
+    @graph
+    def fold(items: TSD[int, TS[int]], zero: TS[int]) -> TS[int]:
+        clamped = hg.map_(lambda item: hg.if_then_else(item > 0, item, hg.const(-1)), items)
+        return hg.reduce(lambda a, m: m, clamped, zero, is_associative=False)
+
+    assert eval_node(fold, [{0: 5}, {0: -3}, {0: 8}], [100, None, None]) == [5, -1, 8]
+
+
+def test_ordered_reduce_returning_a_member_follows_a_reference_member_as_it_moves():
+    @hg.compute_node
+    def references(
+        choice: TS[int], a: hg.REF[TS[int]], b: hg.REF[TS[int]]
+    ) -> TSD[int, hg.REF[TS[int]]]:
+        return {0: (hg.TimeSeriesReference.make(), a.value, b.value)[choice.value]}
+
+    @graph
+    def fold(choice: TS[int], a: TS[int], b: TS[int], zero: TS[int]) -> TS[int]:
+        return hg.reduce(lambda acc, m: m, references(choice, a, b), zero, is_associative=False)
+
+    assert eval_node(fold, [0, 1, 2], [10], [20], [100]) == [None, 10, 20]
+
+
+# A nested reduce is a zero whose endpoint moves. When it moves between outputs
+# that have not published, the outer reduce must leave the old one (TS-17).
+
+
+def test_ordered_reduce_follows_a_nested_reduce_zero_between_unpublished_outputs():
+    @graph
+    def fold(
+        keys: TSS[int], outer_values: TSD[int, TS[int]], left: TS[int], unpublished: TS[int]
+    ) -> TS[int]:
+        members = hg.map_(lambda value: value, hg.pass_through(unpublished), __keys__=keys)
+        inner = hg.reduce(lambda a, m: m, members, left, is_associative=False)
+        return hg.reduce(lambda a, m: a, outer_values, inner, is_associative=False)
+
+    for members in ([{}] + [None] * 3, [{0: 1}] + [None] * 3):
+        # The inner reduce moves from ``left`` to ``unpublished`` at cycle 1;
+        # ``left`` then publishes, which is no longer the zero's.
+        assert eval_node(
+            fold, [set(), {0}, None, None], members, [None, None, 999, None], [None, None, None, 7]
+        ) == [None, None, None, 7]
+
+
+def test_ordered_reduce_follows_a_nested_dictionary_reduce_zero_between_unpublished_outputs():
+    book = TSD[int, TS[int]]
+
+    @graph
+    def fold(keys: TSS[int], outer_values: book, left: book, unpublished: book) -> book:
+        members = hg.map_(lambda value: value, hg.pass_through(unpublished), __keys__=keys)
+        inner = hg.reduce(lambda a, m: m, members, left, is_associative=False, output_type=book)
+        return hg.reduce(lambda a, m: a, outer_values, inner, is_associative=False, output_type=book)
+
+    assert eval_node(
+        fold, [set(), {0}, None, None], [{}] + [None] * 3, [None, None, {1: 999}, None],
+        [None, None, None, {1: 7}],
+    ) == [None, None, None, {1: 7}]
