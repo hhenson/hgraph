@@ -66,6 +66,9 @@ std::filesystem::path actual_control_dir{};
 std::vector<std::int64_t> actual_live_values{};
 std::map<hg::Str, hg::Str> actual_diagnostics{};
 std::map<hg::Str, hgf::FabricDiagnosticEventInput> actual_events{};
+bool actual_live_complete{};
+bool actual_notification_delivered{};
+bool actual_notification_failed{};
 
 struct ActualBrokerRecord {
   hg::Int partition{};
@@ -75,6 +78,34 @@ struct ActualBrokerRecord {
 };
 
 std::vector<ActualBrokerRecord> actual_broker_records{};
+
+void reset_actual_broker_state() {
+  actual_live_values.clear();
+  actual_diagnostics.clear();
+  actual_events.clear();
+  actual_live_complete = false;
+  actual_notification_delivered = false;
+  actual_notification_failed = false;
+}
+
+[[nodiscard]] bool actual_broker_should_stop(bool live_complete,
+                                             bool notification_delivered,
+                                             bool notification_failed) noexcept {
+  // Consumer reconnect triggers durable reconciliation, which can observe
+  // revision 2 before the retried Kafka producer record is acknowledged by the
+  // broker. Wait for both live recovery and broker delivery (or permanent
+  // delivery failure) before stopping so the subsequent snapshot audit always
+  // sees the retried broker record.
+  return notification_failed || (live_complete && notification_delivered);
+}
+
+void maybe_stop_actual_broker_graph(hg::NodeView &node) {
+  if (actual_broker_should_stop(actual_live_complete,
+                                actual_notification_delivered,
+                                actual_notification_failed)) {
+    node.graph().executor().request_stop();
+  }
+}
 
 template <typename G>
 [[nodiscard]] hg::GraphBuilder build_realtime_graph() {
@@ -271,8 +302,9 @@ struct CaptureActualLiveFrame {
       write_marker("initial-ready");
     }
     if (observed == 2) {
+      actual_live_complete = true;
       write_marker("live-complete");
-      node.graph().executor().request_stop();
+      maybe_stop_actual_broker_graph(node);
     }
   }
 };
@@ -293,7 +325,8 @@ struct CaptureActualDiagnostics {
   static constexpr auto name =
       "hgraph.fabric.kafka.test.actual_diagnostics_capture";
 
-  static void eval(hg::In<"values", hgf::FabricDiagnostics> values) {
+  static void eval(hg::NodeView node,
+                   hg::In<"values", hgf::FabricDiagnostics> values) {
     const auto metrics = values.template field<"metrics">();
     for (const auto &[key, value] : metrics.valid_items()) {
       actual_diagnostics.insert_or_assign(key.checked_as<hg::Str>(),
@@ -313,6 +346,17 @@ struct CaptureActualDiagnostics {
               .occurrences = fields.at("occurrences").checked_as<hg::Int>(),
           });
     }
+    if (const auto delivered =
+            actual_diagnostics.find("transport.notification.delivered");
+        delivered != actual_diagnostics.end() && delivered->second != "0") {
+      actual_notification_delivered = true;
+    }
+    if (const auto failed =
+            actual_diagnostics.find("transport.notification.failed");
+        failed != actual_diagnostics.end() && failed->second != "0") {
+      actual_notification_failed = true;
+    }
+    maybe_stop_actual_broker_graph(node);
   }
 };
 
@@ -411,6 +455,44 @@ struct KafkaFabricFakeGraph {
   }
 };
 
+void audit_actual_broker_records(hg::Str group_id) {
+  actual_audit_key =
+      hgk::subscription_key()
+          .topics({actual_topic})
+          .group_id(group_id)
+          .assignment_mode(hgk::KafkaAssignmentMode::Independent)
+          .start(
+              hgk::make_start_position(hgk::KafkaStartPositionKind::Earliest))
+          .stop(hgk::make_stop_position(hgk::KafkaStopPositionKind::Snapshot))
+          .sharing_identity(std::move(group_id))
+          .build();
+  actual_broker_records.clear();
+  {
+    const hg::DateTime audit_start = hg::testing::wall_now();
+    hg::GraphExecutorBuilder audit_builder;
+    audit_builder.graph_builder(build_realtime_graph<ActualBrokerAuditGraph>())
+        .mode(hg::GraphExecutorMode::RealTime)
+        .start_time(audit_start)
+        .end_time(audit_start + hg::TimeDelta{20'000'000});
+    audit_builder.make_executor().view().run();
+  }
+
+  REQUIRE(actual_broker_records.size() >= 2);
+  CHECK(actual_broker_records.front().revision.revision == 1);
+  CHECK(actual_broker_records.back().revision.revision == 2);
+  for (std::size_t index = 0; index < actual_broker_records.size(); ++index) {
+    const auto &record = actual_broker_records[index];
+    CHECK(record.key.data == "prices");
+    CHECK(record.revision.data_id == "prices");
+    CHECK(record.partition == actual_broker_records.front().partition);
+    if (index > 0) {
+      CHECK(record.offset > actual_broker_records[index - 1].offset);
+      CHECK(record.revision.revision >=
+            actual_broker_records[index - 1].revision.revision);
+    }
+  }
+}
+
 template <typename Fn> void require_invalid(Fn &&fn) {
   CHECK_THROWS_AS(std::forward<Fn>(fn)(), std::invalid_argument);
 }
@@ -461,6 +543,15 @@ TEST_CASE("Fabric Kafka subscription consumes the complete topic with explicit "
         hgk::KafkaStartPositionKind::Committed);
   CHECK(start.at("fallback").checked_as<hgk::KafkaOffsetFallback>() ==
         hgk::KafkaOffsetFallback::Earliest);
+}
+
+TEST_CASE("broker conformance stop condition waits for notification delivery") {
+  CHECK_FALSE(actual_broker_should_stop(false, false, false));
+  CHECK_FALSE(actual_broker_should_stop(true, false, false));
+  CHECK_FALSE(actual_broker_should_stop(false, true, false));
+  CHECK(actual_broker_should_stop(true, true, false));
+  CHECK(actual_broker_should_stop(false, false, true));
+  CHECK(actual_broker_should_stop(true, false, true));
 }
 
 TEST_CASE("Kafka queue wakes live Fabric through the Kafka root push source") {
@@ -597,11 +688,11 @@ TEST_CASE("manual Kafka assignment recovers after every broker disconnects") {
                             .ingress_limit(8)
                             .outbound_limit(2)
                             .shutdown_drain_timeout(2s)
+                            .common_option("reconnect.backoff.ms", "100")
+                            .common_option("reconnect.backoff.max.ms", "500")
                             .producer_option("message.timeout.ms", "750")
                             .build();
-  actual_live_values.clear();
-  actual_diagnostics.clear();
-  actual_events.clear();
+  reset_actual_broker_state();
 
   auto graph = build_realtime_graph<ActualBrokerGraph>();
   hgf::set_fabric_config(graph.global_state(), config);
@@ -653,9 +744,16 @@ TEST_CASE("manual Kafka assignment recovers after every broker disconnects") {
 
   CHECK((actual_live_values == std::vector<std::int64_t>{1, 2}));
   CHECK(std::filesystem::exists(marker("live-complete")));
+  CHECK(actual_diagnostics.at("transport.notification.retried") != "0");
+  CHECK(actual_diagnostics.at("transport.notification.delivered") == "1");
+  CHECK(actual_diagnostics.at("transport.notification.failed") == "0");
+
+  audit_actual_broker_records("fabric-manual-reconnect-audit");
+
   std::error_code ignored;
   std::filesystem::remove_all(actual_control_dir, ignored);
   actual_kafka_config = {};
+  actual_audit_key = {};
 }
 
 TEST_CASE("actual broker preserves Fabric recovery, retry, and ordering",
@@ -714,9 +812,7 @@ TEST_CASE("actual broker preserves Fabric recovery, retry, and ordering",
             .checked_as<hgk::KafkaDeliveryStatus>() ==
         hgk::KafkaDeliveryStatus::Delivered);
 
-  actual_live_values.clear();
-  actual_diagnostics.clear();
-  actual_events.clear();
+  reset_actual_broker_state();
   auto graph = build_realtime_graph<ActualBrokerGraph>();
   hgf::set_fabric_config(graph.global_state(), config);
   const hg::DateTime start = hg::testing::wall_now();
@@ -782,46 +878,14 @@ TEST_CASE("actual broker preserves Fabric recovery, retry, and ordering",
   CHECK(actual_diagnostics.at("publication.queue_limit_per_data_id") == "1024");
   CHECK(actual_diagnostics.at("live.notice_limit_per_session") == "4096");
   CHECK(actual_diagnostics.at("transport.notification.retried") != "0");
+  CHECK(actual_diagnostics.at("transport.notification.delivered") == "1");
+  CHECK(actual_diagnostics.at("transport.notification.failed") == "0");
   const auto retriable = std::ranges::find_if(
       actual_events, [](const auto &entry) { return entry.second.retriable; });
   REQUIRE(retriable != actual_events.end());
   CHECK_FALSE(retriable->second.fatal);
 
-  actual_audit_key =
-      hgk::subscription_key()
-          .topics({actual_topic})
-          .group_id("fabric-broker-audit")
-          .assignment_mode(hgk::KafkaAssignmentMode::Independent)
-          .start(
-              hgk::make_start_position(hgk::KafkaStartPositionKind::Earliest))
-          .stop(hgk::make_stop_position(hgk::KafkaStopPositionKind::Snapshot))
-          .sharing_identity("fabric-broker-audit")
-          .build();
-  actual_broker_records.clear();
-  {
-    const hg::DateTime audit_start = hg::testing::wall_now();
-    hg::GraphExecutorBuilder audit_builder;
-    audit_builder.graph_builder(build_realtime_graph<ActualBrokerAuditGraph>())
-        .mode(hg::GraphExecutorMode::RealTime)
-        .start_time(audit_start)
-        .end_time(audit_start + hg::TimeDelta{20'000'000});
-    audit_builder.make_executor().view().run();
-  }
-
-  REQUIRE(actual_broker_records.size() >= 2);
-  CHECK(actual_broker_records.front().revision.revision == 1);
-  CHECK(actual_broker_records.back().revision.revision == 2);
-  for (std::size_t index = 0; index < actual_broker_records.size(); ++index) {
-    const auto &record = actual_broker_records[index];
-    CHECK(record.key.data == "prices");
-    CHECK(record.revision.data_id == "prices");
-    CHECK(record.partition == actual_broker_records.front().partition);
-    if (index > 0) {
-      CHECK(record.offset > actual_broker_records[index - 1].offset);
-      CHECK(record.revision.revision >=
-            actual_broker_records[index - 1].revision.revision);
-    }
-  }
+  audit_actual_broker_records("fabric-broker-audit");
 
   actual_kafka_config = {};
   actual_notice_record = {};
