@@ -5,64 +5,62 @@
 #include <hgraph/types/value/any_ops.h>
 #include <hgraph/types/value/mutable_container_ops.h>
 
-#include <algorithm>
 #include <atomic>
-#include <cstdint>
 #include <string>
+#include <type_traits>
 
 namespace hgraph
 {
     namespace
     {
+        static_assert(std::is_trivially_copyable_v<ValueTypeRef>);
+        static_assert(std::atomic<ValueTypeRef>::is_always_lock_free);
+
         // The active C++ authoring context: one process-wide slot, never a
         // thread-local (the build is single-threaded; bridges hand the state
         // to the Wiring directly and never touch this).
         GlobalContext *active_global_context = nullptr;
 
         // Canonical binding for the GlobalState backing: a mutable Map<string,
-        // Any>. Generation-checked cache shared by every thread (no
-        // thread-local: ruling 2026-09-05): readers take one acquire load and
-        // stay off the registry mutexes; a stale generation (a test-only
-        // registry reset) resolves again under the registry and publishes a
-        // fresh immutable record. The record a reset retires is left to the
-        // process rather than freed under a concurrent reader -- a few bytes
-        // per test-only reset.
-        struct CachedBinding
+        // Any>. One shared, lock-free atomic cache (no thread-local: ruling
+        // 2026-09-05): readers take one acquire load and stay off the registry
+        // mutexes; ``clear_global_state_binding()`` clears it on test-only
+        // registry resets before ``TypeRecordRegistry`` releases the record.
+        std::atomic<ValueTypeRef> &global_state_binding_cache() noexcept
         {
-            std::uint64_t generation{0};
-            ValueTypeRef  binding{};
-        };
+            static std::atomic<ValueTypeRef> cache{ValueTypeRef{}};
+            return cache;
+        }
 
         ValueTypeRef global_state_binding()
         {
-            static std::atomic<const CachedBinding *> cache{nullptr};
-
-            auto               &registry   = TypeRegistry::instance();
-            const std::uint64_t generation = registry.reset_generation();
-            if (const CachedBinding *cached = cache.load(std::memory_order_acquire);
-                cached != nullptr && cached->generation == generation && cached->binding.bound())
+            auto &cache = global_state_binding_cache();
+            if (const ValueTypeRef cached = cache.load(std::memory_order_acquire); cached.bound())
             {
-                return cached->binding;
+                return cached;
             }
 
+            auto       &registry = TypeRegistry::instance();
             const auto *str_meta = registry.register_scalar<std::string>("str");
             const auto *any_meta = registry.any();
             const auto *schema   = registry.mutable_map(str_meta, any_meta);
-            auto binding = ValuePlanFactory::instance().type_for(schema);
+            const auto  binding  = ValuePlanFactory::instance().type_for(schema);
             if (!binding) { throw std::logic_error("GlobalState: no binding for Map<string, Any>"); }
-            auto *fresh = new CachedBinding{generation, binding};
-            const CachedBinding *expected = cache.load(std::memory_order_acquire);
-            while (!cache.compare_exchange_weak(expected, fresh, std::memory_order_acq_rel, std::memory_order_acquire))
+
+            ValueTypeRef expected{};
+            if (!cache.compare_exchange_strong(expected, binding, std::memory_order_acq_rel, std::memory_order_acquire) &&
+                expected.bound())
             {
-                if (expected != nullptr && expected->generation == generation)
-                {
-                    delete fresh;   // a concurrent refresh published the same interned binding
-                    return expected->binding;
-                }
+                return expected;
             }
             return binding;
         }
     }  // namespace
+
+    void clear_global_state_binding() noexcept
+    {
+        global_state_binding_cache().store(ValueTypeRef{}, std::memory_order_release);
+    }
 
     GlobalState::GlobalState() : map_{global_state_binding()} {}
 

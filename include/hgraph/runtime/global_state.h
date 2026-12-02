@@ -210,6 +210,9 @@ namespace hgraph
         GlobalState *state_{nullptr};
         GlobalSeed   seed_{};
     };
+
+    /** Clear the cached ``GlobalState`` backing binding (registry reset — see registry_reset.h). */
+    HGRAPH_EXPORT void clear_global_state_binding() noexcept;
 }  // namespace hgraph
 
 #endif  // HGRAPH_RUNTIME_GLOBAL_STATE_H
