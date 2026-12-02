@@ -927,6 +927,20 @@ TEST_CASE("REF rebinding: a SIGNAL on a dictionary reference reads the alternati
     CHECK_OUTPUT(eval_node<ObserveSelectedBook<BookObserver::Parameter>>(command, a, b), signal);
 }
 
+// The third withdrawal action: moving to a dictionary that has not published
+// shows no value, so a SIGNAL reads it as it reads an empty or invalid REF.
+TEST_CASE("REF rebinding: a SIGNAL moved to an unpublished dictionary wakes once and reads unmodified")
+{
+    stdlib::register_standard_operators();
+    const auto command = values<Str>("a", none, "b", "b", none, "a", "b");
+    const auto a = values<Value>(dict_delta<Int, TS<Int>>({{1, 10}}));
+    const auto b = values<Value>();
+    const auto signal = values<Str>("valid modified", none, "invalid unmodified", none, none,
+                                    "valid modified", "invalid unmodified");
+    CHECK_OUTPUT(eval_node<ObserveSelectedBook<BookObserver::Direct>>(command, a, b), signal);
+    CHECK_OUTPUT(eval_node<ObserveSelectedBook<BookObserver::Parameter>>(command, a, b), signal);
+}
+
 TEST_CASE("REF rebinding: a dictionary follower reports a withdrawal as a modification")
 {
     stdlib::register_standard_operators();

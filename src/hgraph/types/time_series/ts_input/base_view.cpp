@@ -227,8 +227,18 @@ namespace hgraph
             }
             const auto *declared_schema = schema();
             const auto *forwarding_link = data.valid() ? detail::target_link_storage(data) : nullptr;
+            // A forwarding output shows no value when its link is unbound or
+            // follows an output that has not published; an output cleared in
+            // this cycle still reports that clear.
+            const auto forwards_no_value = [&] {
+                if (forwarding_link == nullptr) { return false; }
+                if (!forwarding_link->bound()) { return true; }
+                const auto followed = forwarding_link->target_view();
+                return !followed.valid() || (!followed.has_current_value() &&
+                                             !followed.tracking().cleared_at(evaluation_time));
+            };
             if (is_target_root() && declared_schema != nullptr && declared_schema->kind == TSTypeKind::SIGNAL &&
-                (!data.valid() || (forwarding_link != nullptr && !forwarding_link->bound())))
+                (!data.valid() || forwards_no_value()))
             {
                 // TS-18: a SIGNAL is bound to the output it observes and is
                 // modified exactly when that output is. A forwarding output

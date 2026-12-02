@@ -186,11 +186,18 @@ when it withdraws, because its followers read that stamp as the removal
 event. The input cursor therefore answers ``modified`` for a ``SIGNAL``
 at the target root from the output it observes: when that output shows no
 value and was not invalidated, the answer is false whatever the link
-stamped (``TSInputView::InputDataCursor::modified``). The same read serves a
+stamped (``TSInputView::InputDataCursor::modified``). An output shows no
+value when its link is unbound, or follows an output that has not published
+and was not cleared in this cycle, so an empty or invalid ``REF`` and a move
+to an unpublished dictionary read alike. The Python ``delta_value`` of a
+``SIGNAL`` is ``None`` whenever it reads unmodified, so the removals the link
+keeps for followers do not reach it (``delta_value_to_python``). The same read serves a
 ``SIGNAL`` bound straight to the forwarding output of a graph parameter and
 one bound to a ``REF`` alternative. A Python ``SIGNAL`` parameter is packed
 into the node's argument bundle as a ``SIGNAL`` field when its source is
-peered and holds no ``REF`` (``bundle_port``); it used to take the source's
+peered and holds no ``REF`` below its own top-level reference
+(``bundle_port`` looks at the source's shape, because ``dereference`` would
+strip nested references first); it used to take the source's
 dereferenced shape, which made it an ordinary dictionary follower and gave
 it the follower's withdrawal reading. An assembled or reference-bearing
 source keeps the dereferenced shape, whose children are followed one by one.

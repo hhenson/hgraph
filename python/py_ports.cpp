@@ -713,10 +713,14 @@ void bind_ports(nb::module_ &m) {
       const auto *shape =
           has_shape ? nb::cast<PyTsType &>(reference_shapes[index]).meta
                     : nullptr;
+      // ``dereference`` strips nested references too, so look for REF
+      // children in the source's own shape below its top-level reference.
       const bool signal_field =
           shape != nullptr && shape->kind == TSTypeKind::SIGNAL &&
-          !ref.is_structural_source() &&
-          !TypeRegistry::contains_ref(registry.dereference(ref.schema));
+          !ref.is_structural_source() && ref.schema != nullptr &&
+          !TypeRegistry::contains_ref(ref.schema->kind == TSTypeKind::REF
+                                          ? ref.schema->referenced_ts()
+                                          : ref.schema);
       const auto *field_schema =
           signal_field ? shape
           : has_shape && shape->kind != TSTypeKind::SIGNAL ? shape
