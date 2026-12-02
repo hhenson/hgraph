@@ -9,6 +9,7 @@
 #include <hgraph/types/temporal.h>
 
 #include <hgraph/runtime/executor.h>
+#include <hgraph/runtime/global_state.h>
 #include <hgraph/types/metadata/ts_data_plan_factory.h>
 #include <hgraph/types/metadata/type_record_registry.h>
 #include <hgraph/types/metadata/type_realization.h>
@@ -65,6 +66,7 @@ namespace hgraph
         // handles may survive this test-only reset, so withdraw the arena
         // before the records it names.
         value_impl::reset_shared_value_pool();
+        clear_global_state_binding();  // borrows a Map<string, Any> ValueTypeRef; withdraw before records/plans
         TypeRecordRegistry::instance().reset();
         clear_type_realization_snapshots();
         clear_executor_runtime_types();
