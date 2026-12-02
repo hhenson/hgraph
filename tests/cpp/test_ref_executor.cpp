@@ -856,3 +856,84 @@ TEST_CASE("REF rebinding: a position reader observes designation changes through
     CHECK_OUTPUT(eval_node<CountPositionChanges<false>>(right, a, b), expected);
     CHECK_OUTPUT(eval_node<CountPositionChanges<true>>(right, a, b), expected);
 }
+
+namespace
+{
+    using Book = TSD<Int, TS<Int>>;
+    using BookRef = REF<Book>;
+
+    struct SelectBook
+    {
+        static void eval(In<"command", TS<Str>> command,
+                         In<"a", BookRef, InputActivity::Passive, InputValidity::Unchecked> a,
+                         In<"b", BookRef, InputActivity::Passive, InputValidity::Unchecked> b,
+                         Out<BookRef> out)
+        {
+            const auto &action = command.value();
+            if (action == "empty") { out.set(TimeSeriesReference{}); }
+            else { out.set(action == "a" ? a.value() : b.value()); }
+        }
+    };
+
+    struct ObserveBookSignal
+    {
+        static void eval(In<"signal", SIGNAL, InputValidity::Unchecked> signal, Out<TS<Str>> out)
+        {
+            out.set(Str{signal.valid() ? "valid" : "invalid"} + (signal.modified() ? " modified" : " unmodified"));
+        }
+    };
+
+    struct ObserveBookAlternative
+    {
+        static void eval(In<"book", Book, InputValidity::Unchecked> book, Out<TS<Str>> out)
+        {
+            out.set(Str{book.valid() ? "valid" : "invalid"} + (book.modified() ? " modified" : " unmodified"));
+        }
+    };
+
+    struct ObserveBookParameter
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<Book> book) { return wire<ObserveBookSignal>(w, book); }
+    };
+
+    enum class BookObserver { Direct, Parameter, Alternative };
+
+    template<BookObserver Observer>
+    struct ObserveSelectedBook
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Str>> command, Port<Book> a, Port<Book> b)
+        {
+            auto selected = wire<SelectBook>(w, command, a, b);
+            if constexpr (Observer == BookObserver::Direct) { return wire<ObserveBookSignal>(w, selected); }
+            else if constexpr (Observer == BookObserver::Parameter) { return wire<ObserveBookParameter>(w, selected); }
+            else { return wire<ObserveBookAlternative>(w, selected); }
+        }
+    };
+}
+
+// TS-18, REF-WITHDRAWAL: a SIGNAL offered a REF stays bound to its alternative
+// output and is modified exactly when that output is, a re-point's sample
+// included. On withdrawal it reads invalid and unmodified (the output shows no
+// value; removals belong to a dictionary follower) and wakes once.
+TEST_CASE("REF rebinding: a SIGNAL on a dictionary reference reads the alternative output on withdrawal")
+{
+    stdlib::register_standard_operators();
+    const auto command = values<Str>("a", none, "b", none, "empty", none, "a", "empty");
+    const auto a = values<Value>(dict_delta<Int, TS<Int>>({{1, 10}}), dict_delta<Int, TS<Int>>({{1, 11}}));
+    const auto b = values<Value>(dict_delta<Int, TS<Int>>({{5, 50}}), none, none, dict_delta<Int, TS<Int>>({{5, 51}}));
+    const auto signal = values<Str>("valid modified", "valid modified", "valid modified", "valid modified",
+                                    "invalid unmodified", none, "valid modified", "invalid unmodified");
+    CHECK_OUTPUT(eval_node<ObserveSelectedBook<BookObserver::Direct>>(command, a, b), signal);
+    CHECK_OUTPUT(eval_node<ObserveSelectedBook<BookObserver::Parameter>>(command, a, b), signal);
+}
+
+TEST_CASE("REF rebinding: a dictionary follower reports a withdrawal as a modification")
+{
+    stdlib::register_standard_operators();
+    const auto command = values<Str>("a", none, "b", none, "empty", none, "a", "empty");
+    const auto a = values<Value>(dict_delta<Int, TS<Int>>({{1, 10}}), dict_delta<Int, TS<Int>>({{1, 11}}));
+    const auto b = values<Value>(dict_delta<Int, TS<Int>>({{5, 50}}), none, none, dict_delta<Int, TS<Int>>({{5, 51}}));
+    CHECK_OUTPUT(eval_node<ObserveSelectedBook<BookObserver::Alternative>>(command, a, b),
+                 values<Str>("valid modified", "valid modified", "valid modified", "valid modified",
+                             "invalid modified", none, "valid modified", "invalid modified"));
+}

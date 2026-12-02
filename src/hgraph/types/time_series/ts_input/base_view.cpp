@@ -225,6 +225,19 @@ namespace hgraph
                 const auto *forward = detail::target_link_storage(data);
                 if (forward == nullptr || forward->bound()) { return false; }
             }
+            const auto *declared_schema = schema();
+            const auto *forwarding_link = data.valid() ? detail::target_link_storage(data) : nullptr;
+            if (is_target_root() && declared_schema != nullptr && declared_schema->kind == TSTypeKind::SIGNAL &&
+                (!data.valid() || (forwarding_link != nullptr && !forwarding_link->bound())))
+            {
+                // TS-18: a SIGNAL is bound to the output it observes and is
+                // modified exactly when that output is. A forwarding output
+                // that stops showing a value reads unmodified; the link's
+                // withdrawal stamp is for dictionary and set followers, which
+                // report the removals. An owning output that is cleared keeps
+                // its own reading.
+                return false;
+            }
             if (!data.valid()) { return raw_data.modified(evaluation_time); }
             if (data.modified(evaluation_time)) { return true; }
             if ((is_target_root() && raw_data.modified(evaluation_time)) ||

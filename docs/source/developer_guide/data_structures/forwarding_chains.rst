@@ -181,6 +181,20 @@ a ``REF`` stays bound to its alternative output. On withdrawal it reads
 invalid and unmodified, and an active ``SIGNAL`` wakes once. Keyed removal
 deltas belong to followers.
 
+Implementation (hgraph#1937). A keyed forwarding link stamps its own clock
+when it withdraws, because its followers read that stamp as the removal
+event. The input cursor therefore answers ``modified`` for a ``SIGNAL``
+at the target root from the output it observes: when that output shows no
+value and was not invalidated, the answer is false whatever the link
+stamped (``TSInputView::InputDataCursor::modified``). The same read serves a
+``SIGNAL`` bound straight to the forwarding output of a graph parameter and
+one bound to a ``REF`` alternative. A Python ``SIGNAL`` parameter is packed
+into the node's argument bundle as a ``SIGNAL`` field when its source is
+peered and holds no ``REF`` (``bundle_port``); it used to take the source's
+dereferenced shape, which made it an ordinary dictionary follower and gave
+it the follower's withdrawal reading. An assembled or reference-bearing
+source keeps the dereferenced shape, whose children are followed one by one.
+
 **P10. Cost.** A read is O(1) in depth. A move costs one step per link that
 shows the moved producer, which is the number of endpoints whose content
 changed. A tick notifies each link that shows the producer once. Nothing is

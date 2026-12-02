@@ -705,8 +705,22 @@ void bind_ports(nb::module_ &m) {
                              nb::isinstance<PyTsType>(reference_shapes[index]);
       const bool as_ref = !has_shape && index < nb::len(reference_shapes) &&
                           nb::cast<bool>(reference_shapes[index]);
-      const auto *field_schema =
+      // A SIGNAL parameter observes the output its source designates (TS-18),
+      // so a peered, reference-free source is bound to a SIGNAL field and
+      // reads the output's own validity and modification. An assembled or
+      // reference-bearing source keeps its dereferenced shape, whose children
+      // are followed one by one.
+      const auto *shape =
           has_shape ? nb::cast<PyTsType &>(reference_shapes[index]).meta
+                    : nullptr;
+      const bool signal_field =
+          shape != nullptr && shape->kind == TSTypeKind::SIGNAL &&
+          !ref.is_structural_source() &&
+          !TypeRegistry::contains_ref(registry.dereference(ref.schema));
+      const auto *field_schema =
+          signal_field ? shape
+          : has_shape && shape->kind != TSTypeKind::SIGNAL ? shape
+          : has_shape ? registry.dereference(ref.schema)
           : as_ref
               ? (ref.schema != nullptr && ref.schema->kind == TSTypeKind::REF
                      ? ref.schema
