@@ -26,6 +26,12 @@ namespace hgraph
 
         /** The observed TSData tracking record is about to be destroyed. */
         virtual void source_invalidated(const TSDataTracking *) noexcept {}
+
+        /** The observed forwarding endpoint changed its target without a data
+            tick, between outputs that have not published. Not a modification:
+            only an observer that follows the target itself acts on it, so the
+            default ignores it and no consumer wakes (TS-17, TS-18). */
+        virtual void designation_moved(DateTime) {}
     };
 }  // namespace hgraph
 

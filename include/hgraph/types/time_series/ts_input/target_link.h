@@ -150,6 +150,11 @@ namespace hgraph::detail
         /** Returns false when a keyed sampled bind is redundant or cancels a move. */
         bool bind_sampled(const TSValueTypeMetaData &schema, const TSOutputView &output,
                           DateTime modified_time);
+        /** Sample a keyed link's current producer again at ``modified_time``: every key
+            reads as added, none as removed. Returns false when the link is not
+            keyed or its producer is not valid. The producer does not move
+            (P6), so nothing else changes. */
+        bool resample_current(DateTime modified_time);
         /** Quiet import of an owner-reconstructed alias into a fresh link. */
         void restore_binding(const TSValueTypeMetaData &schema, const TSOutputView &output,
                              DateTime modified_time, DateTime key_set_time);
@@ -253,6 +258,7 @@ namespace hgraph::detail
                                                                   TSInputTargetActiveNode *parent,
                                                                   std::size_t slot);
     void bind_target_link(const TSDataView &view, const TSOutputView &output);
+    bool resample_target_link(const TSDataView &view, DateTime modified_time);
     bool bind_target_link_sampled(const TSDataView &view, const TSOutputView &output,
                                   DateTime modified_time);
     void unbind_target_link(const TSDataView &view, DateTime evaluation_time = MIN_DT);

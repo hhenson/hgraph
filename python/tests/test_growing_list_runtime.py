@@ -182,7 +182,7 @@ def test_withdrawing_a_list_reference_reports_the_detached_route_once():
         return inspect(clock, choose(selected, source))
 
     assert eval_node(run, [0, 1, 2, 3], [True, False, None, True], [(1, 2)]) == [
-        (True, True), (False, True), (False, False), (True, True),
+        (True, True), (False, False), (False, False), (True, True),
     ]
 
 
