@@ -9,7 +9,7 @@ withdrawal as a modification and reports the removals; the SIGNAL does not.
 """
 import pytest
 
-from hgraph import (REF, SIGNAL, TS, TSD, TSL, Size, TimeSeriesReference, compute_node, const,
+from hgraph import (REF, SIGNAL, TS, TSD, TSL, TSS, TS_OUT, Size, TimeSeriesReference, compute_node, const,
                     graph, switch_)
 from hgraph.test import eval_node
 
@@ -149,3 +149,112 @@ def _list_reference_app(observe):
         return observe(_designate_child(choice, a))
 
     return app
+
+
+_KEYED = [TSD[int, TS[int]], TSS[int]]
+_KEYED_IDS = ["dictionary", "set"]
+
+
+def _keyed_apps(schema):
+    """SIGNAL observers of a REF selecting between two owning keyed outputs."""
+
+    @compute_node
+    def owner(action: TS[int], _output: TS_OUT[schema] = None) -> schema:
+        # A negative action invalidates the owner in place.
+        if action.value < 0:
+            _output.invalidate()
+            return None
+        return {action.value} if schema == TSS[int] else {action.value: 7}
+
+    @compute_node(active=("choice",), valid=("choice",))
+    def choose(choice: TS[int], a: REF[schema], b: REF[schema]) -> REF[schema]:
+        return a.value if choice.value == 0 else b.value
+
+    @compute_node(valid=())
+    def observe(value: SIGNAL) -> TS[object]:
+        # The delta is reported by presence: a modified reading has one.
+        return value.valid, value.modified, value.delta_value is not None
+
+    @graph
+    def parameter(book: schema) -> TS[object]:
+        return observe(book)
+
+    @graph
+    def branch(book: schema) -> TS[object]:
+        return observe(book)
+
+    @graph
+    def unused(book: schema) -> TS[object]:
+        return observe(book)
+
+    @graph
+    def direct(choice: TS[int], a: TS[int], b: TS[int]) -> TS[object]:
+        return observe(choose(choice, owner(a), owner(b)))
+
+    @graph
+    def through_parameter(choice: TS[int], a: TS[int], b: TS[int]) -> TS[object]:
+        return parameter(choose(choice, owner(a), owner(b)))
+
+    @graph
+    def through_switch(choice: TS[int], a: TS[int], b: TS[int]) -> TS[object]:
+        return switch_(const(True), {True: branch, False: unused}, choose(choice, owner(a), owner(b)))
+
+    return {"direct": direct, "parameter": through_parameter, "nested": through_switch}
+
+
+@pytest.mark.parametrize("route", ["direct", "parameter", "nested"])
+@pytest.mark.parametrize("schema", _KEYED, ids=_KEYED_IDS)
+def test_signal_reads_the_invalidation_of_a_selected_keyed_owner_as_unmodified(schema, route):
+    # TS-7: the owner invalidates in place; the SIGNAL is the output it
+    # observes, so it reads invalid and unmodified (once), and recovers.
+    app = _keyed_apps(schema)[route]
+    assert eval_node(app, [0, None, None, None, None], [1, None, -1, -1, 2], [5]) == [
+        (True, True, True), None, (False, False, False), None, (True, True, True)]
+
+
+@pytest.mark.parametrize("route", ["direct", "parameter", "nested"])
+@pytest.mark.parametrize("schema", _KEYED, ids=_KEYED_IDS)
+def test_signal_moved_onto_a_concurrently_invalidated_keyed_owner_reads_unmodified(schema, route):
+    # A is valid and selected; B invalidates in the cycle the selection moves
+    # to it. B shows no value, so the SIGNAL reads invalid and unmodified and
+    # does not report A's removals.
+    app = _keyed_apps(schema)[route]
+    assert eval_node(app, [0, 1, None, 0], [1, None, None, None], [5, -1]) == [
+        (True, True, True), (False, False, False), None, (True, True, True)]
+
+
+Refs = TSD[int, REF[TS[int]]]
+
+
+@compute_node(valid=("child",))
+def _refs(child: REF[TS[int]]) -> Refs:
+    return {1: child.value}
+
+
+@compute_node(active=("choice",), valid=("choice",))
+def _publish_refs(choice: TS[int], refs: REF[Refs]) -> REF[Refs]:
+    return refs.value if choice.value else TimeSeriesReference.make()
+
+
+@compute_node(valid=())
+def _observe_refs_signal(value: SIGNAL) -> TS[object]:
+    return value.valid, value.modified, value.delta_value is not None
+
+
+@graph
+def _refs_parameter(refs: Refs) -> TS[object]:
+    return _observe_refs_signal(refs)
+
+
+@pytest.mark.parametrize("through_parameter", [False, True], ids=["direct", "parameter"])
+def test_signal_on_a_reference_to_a_dictionary_of_references_follows_children_and_withdrawal(through_parameter):
+    @graph
+    def app(choice: TS[int], child: TS[int]) -> TS[object]:
+        published = _publish_refs(choice, _refs(child))
+        return _refs_parameter(published) if through_parameter else _observe_refs_signal(published)
+
+    # Designate, tick the designated child, withdraw (one wake), stay silent,
+    # tick the child while withdrawn (no wake), and recover.
+    assert eval_node(app, [1, None, 0, None, None, 1], [7, 8, None, None, 9, None]) == [
+        (True, True, True), (True, True, True), (False, False, False), None, None,
+        (True, True, True)]

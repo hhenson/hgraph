@@ -187,17 +187,21 @@ event. The input cursor therefore answers ``modified`` for a ``SIGNAL``
 at the target root from the output it observes: when that output shows no
 value and was not invalidated, the answer is false whatever the link
 stamped (``TSInputView::InputDataCursor::modified``). An output shows no
-value when its link is unbound, or follows an output that has not published
-and was not cleared in this cycle, so an empty or invalid ``REF`` and a move
-to an unpublished dictionary read alike. The Python ``delta_value`` of a
+value when its link is unbound, or follows an output that has no value: one
+that has not published or that was invalidated, a dictionary or set included.
+An empty or invalid ``REF``, a move to an unpublished or concurrently
+invalidated dictionary, and the in-place invalidation of the selected owner
+therefore read alike. Only a window cleared in place in this cycle keeps
+reporting that clear (TS-7). The Python ``delta_value`` of a
 ``SIGNAL`` is ``None`` whenever it reads unmodified, so the removals the link
 keeps for followers do not reach it (``delta_value_to_python``). The same read serves a
 ``SIGNAL`` bound straight to the forwarding output of a graph parameter and
 one bound to a ``REF`` alternative. A Python ``SIGNAL`` parameter is packed
 into the node's argument bundle as a ``SIGNAL`` field when its source is
-peered and holds no ``REF`` below its own top-level reference
-(``bundle_port`` looks at the source's shape, because ``dereference`` would
-strip nested references first); it used to take the source's
+a reference (the binding owner dereferences it whole, nested references
+included) or holds no ``REF`` at all (``bundle_port`` looks at the source's
+own shape, because ``dereference`` would strip nested references first); it
+used to take the source's
 dereferenced shape, which made it an ordinary dictionary follower and gave
 it the follower's withdrawal reading. An assembled or reference-bearing
 source keeps the dereferenced shape, whose children are followed one by one.
