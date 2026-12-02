@@ -7,7 +7,9 @@
 #include <hgraph/types/value/value.h>
 
 #include <cstddef>
+#include <functional>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace hgraph
@@ -31,12 +33,17 @@ namespace hgraph
     {
         Value                     key{};
         SingleNestedGraphNodeSpec spec{};
+        std::function<SingleNestedGraphNodeSpec(GlobalStateView)> compose{};
+        bool                       deferred{false};
+        const TSValueTypeMetaData *deferred_output_schema{nullptr};
+        bool                       preserve_terminal{false};
+        std::string                checkpoint_signature{};
     };
 
     struct HGRAPH_CLASS_EXPORT SwitchNodeSpec
     {
-        std::vector<SwitchBranch>                branches{};
-        std::optional<SingleNestedGraphNodeSpec> default_branch{};
+        std::vector<SwitchBranch>   branches{};
+        std::optional<SwitchBranch> default_branch{};
         bool                                     reload_on_ticked{false};
         /**
          * Preserve branch terminals that own forwarding or structural endpoint
@@ -81,17 +88,18 @@ namespace hgraph
     };
 
     /**
-     * Build a node with two fixed child-graph memory slots, selected by its first
+     * Build a node with two logical child-graph slots, selected by its first
      * (``key``) input per ``switch_`` semantics: on a key change (or any key
      * tick with ``reload_on_ticked``) the inactive slot is reused for the new
      * branch and the old active child is stopped. That stopped child remains in
      * the previous slot until the following switch, when its destructor runs
-     * before the slot is reused. The switch node normally owns one fixed output
-     * and branches write into it directly. If a branch terminal already owns a
-     * forwarding or structural endpoint, the switch preserves that topology and
-     * its output forwards to the active terminal instead. A VALUE branch under a
-     * REF-shaped switch owns its output in its graph slot and the switch publishes
-     * a reference to that terminal.
+     * before the slot is reused. Precompiled branches use fixed in-place memory;
+     * activation-composed branches own dynamically sized storage in their slot.
+     * The switch node normally owns one fixed output and branches write into it
+     * directly. If a branch terminal already owns a forwarding or structural
+     * endpoint, the switch preserves that topology and its output forwards to
+     * the active terminal instead. A VALUE branch under a REF-shaped switch owns
+     * its output in its graph slot and the switch publishes a reference to it.
      */
     [[nodiscard]] HGRAPH_EXPORT NodeBuilder switch_node(NodeTypeMetaData meta, SwitchNodeSpec spec);
 }  // namespace hgraph

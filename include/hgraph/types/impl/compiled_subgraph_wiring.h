@@ -665,26 +665,26 @@ namespace hgraph::subgraph_wiring_detail
         }
         if (output_required)
         {
-            const auto requires_preserved_terminal = [output_schema](const SingleNestedGraphNodeSpec &branch) {
-                return switch_branch_requires_preserved_terminal(branch, output_schema);
+            const auto requires_preserved_terminal = [output_schema](const SwitchBranch &branch) {
+                return branch.deferred
+                           ? branch.preserve_terminal
+                           : switch_branch_requires_preserved_terminal(branch.spec, output_schema);
             };
             spec.output_mode = switch_output_mode_for(
                 output_schema,
-                std::any_of(spec.branches.begin(), spec.branches.end(),
-                            [&](const SwitchBranch &branch) {
-                                return requires_preserved_terminal(branch.spec);
-                            }) ||
+                std::any_of(spec.branches.begin(), spec.branches.end(), requires_preserved_terminal) ||
                     (spec.default_branch.has_value() &&
                      requires_preserved_terminal(*spec.default_branch)));
             for (SwitchBranch &branch : spec.branches)
             {
-                configure_switch_branch_output(
-                    branch.spec, output_schema, spec.output_mode);
+                if (!branch.deferred) {
+                    configure_switch_branch_output(branch.spec, output_schema, spec.output_mode);
+                }
             }
-            if (spec.default_branch.has_value())
+            if (spec.default_branch.has_value() && !spec.default_branch->deferred)
             {
                 configure_switch_branch_output(
-                    *spec.default_branch, output_schema, spec.output_mode);
+                    spec.default_branch->spec, output_schema, spec.output_mode);
             }
         }
     }

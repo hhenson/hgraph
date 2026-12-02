@@ -14,6 +14,12 @@ namespace hgraph
 {
     using PreparedGlobalTypes = std::unordered_map<std::string, ValueTypeRef>;
 
+    struct GlobalStateAccessObserver
+    {
+        void *context{nullptr};
+        void (*on_access)(void *, std::string_view){nullptr};
+    };
+
     /** Borrowed access to a prevalidated, stable cell with one exact storage
         binding. The caller supplies exactly the schema checked at preparation;
         writes retain into that binding and hooks perform no lookup. */
@@ -49,8 +55,9 @@ namespace hgraph
     {
       public:
         GlobalStateView() noexcept = default;
-        explicit GlobalStateView(Value &map, PreparedGlobalTypes *prepared = nullptr, std::size_t *absent = nullptr) noexcept
-            : map_(&map), prepared_(prepared), absent_(absent) {}
+        explicit GlobalStateView(Value &map, PreparedGlobalTypes *prepared = nullptr, std::size_t *absent = nullptr,
+                                 const GlobalStateAccessObserver *observer = nullptr) noexcept
+            : map_(&map), prepared_(prepared), absent_(absent), observer_(observer) {}
 
         /** Repeated preparation requires the identical storage binding, even
             when another representation has the same schema. Existing seeds
@@ -60,6 +67,13 @@ namespace hgraph
         [[nodiscard]] bool is_prepared(std::string_view key) const;
 
         [[nodiscard]] bool valid() const noexcept { return map_ != nullptr; }
+
+        [[nodiscard]] GlobalStateView with_access_observer(const GlobalStateAccessObserver *observer) const
+        {
+            GlobalStateView copy = *this;
+            copy.observer_ = observer;
+            return copy;
+        }
 
         /** Number of keys currently stored. */
         [[nodiscard]] std::size_t size() const;
@@ -101,9 +115,17 @@ namespace hgraph
         [[nodiscard]] const Value &as_value() const noexcept { return *map_; }
 
       private:
+        void observe(std::string_view key) const
+        {
+            if (observer_ != nullptr && observer_->on_access != nullptr) {
+                observer_->on_access(observer_->context, key);
+            }
+        }
+
         Value *map_{nullptr};  // borrowed; owned by a GlobalState
         PreparedGlobalTypes *prepared_{};
         std::size_t *absent_{};
+        const GlobalStateAccessObserver *observer_{};
     };
 
     /**

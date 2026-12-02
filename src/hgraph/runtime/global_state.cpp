@@ -66,6 +66,7 @@ namespace hgraph
 
     PreparedGlobalEntry GlobalStateView::prepare(std::string_view key, ValueTypeRef binding) const
     {
+        observe(key);
         if (prepared_ == nullptr || absent_ == nullptr || !binding) {
             throw std::logic_error("global-state preparation requires an owning store and a concrete binding");
         }
@@ -131,6 +132,7 @@ namespace hgraph
 
     bool GlobalStateView::contains(std::string_view key) const
     {
+        observe(key);
         const Value key_value{std::string{key}};
         if (prepared_ != nullptr && prepared_->contains(std::string{key})) { return get(key).has_value(); }
         return map_->as_map().contains(key_value.view());
@@ -138,6 +140,7 @@ namespace hgraph
 
     ValueView GlobalStateView::get(std::string_view key) const
     {
+        observe(key);
         const Value key_value{std::string{key}};
         if (!map_->as_map().contains(key_value.view())) { return ValueView{}; }
         // The GlobalState is by definition a mutable store, so a read honours the
@@ -151,6 +154,7 @@ namespace hgraph
 
     void GlobalStateView::set(std::string_view key, const ValueView &value) const
     {
+        observe(key);
         if (prepared_ != nullptr) {
             const auto bound = prepared_->find(std::string{key});
             if (bound != prepared_->end()) {
@@ -171,6 +175,7 @@ namespace hgraph
 
     void GlobalStateView::set(std::string_view key, Value &&value) const
     {
+        observe(key);
         if (prepared_ != nullptr && prepared_->contains(std::string{key})) {
             set(key, value.view());
             return;
@@ -181,6 +186,7 @@ namespace hgraph
 
     bool GlobalStateView::erase(std::string_view key) const
     {
+        observe(key);
         if (prepared_ != nullptr && prepared_->contains(std::string{key})) {
             throw std::logic_error("cannot erase prepared global-state entry '" + std::string{key} + "'");
         }

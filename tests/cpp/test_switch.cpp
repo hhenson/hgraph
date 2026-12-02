@@ -9,6 +9,7 @@
 // (graphs, nodes, or operators) and may take the key when their first parameter
 // is named "key". See the developer guide *Nested Graphs*.
 
+#include <hgraph/lib/std/component.h>
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/std/std_nodes.h>
 #include <hgraph/lib/std/value_util.h>
@@ -18,6 +19,7 @@
 #include <hgraph/lib/testing/record_replay.h>
 #include <hgraph/lib/testing/runtime_support.h>
 #include <hgraph/runtime/checkpoint_codec.h>
+#include <hgraph/runtime/component_checkpoint.h>
 #include <hgraph/runtime/nested_bindings.h>
 #include <hgraph/types/graph_wiring.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
@@ -1352,6 +1354,87 @@ namespace
             return wire<stdlib::sample>(w, trigger, next).as<TS<Int>>();
         }
     };
+
+    template <Int Extra>
+    struct AddConfigured
+    {
+        static void eval(In<"pulse", TS<Int>> pulse, Out<TS<Int>> out) { out.set(pulse.value() + Extra); }
+    };
+
+    struct ConfiguredChoice
+    {
+        static constexpr auto name = "configured_choice";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pulse)
+        {
+            const Int visits = w.global_state().get_as<Int>("visits");
+            w.global_state().set("visits", Value{visits + 1});
+            if (visits == 0) { return wire<AddConfigured<100>>(w, pulse); }
+            return wire<AddConfigured<200>>(w, pulse);
+        }
+    };
+
+    struct ReadVisitsBranch
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>)
+        {
+            return wire<stdlib::const_, TS<Int>>(w, w.global_state().get_as<Int>("visits"));
+        }
+    };
+
+    Port<TS<Int>> compose_configured_switch(Wiring &w, Port<TS<Bool>> enabled, Port<TS<Int>> pulse)
+    {
+        if (!w.global_state().contains("visits")) { w.global_state().set("visits", Value{Int{0}}); }
+        SwitchBranchGraph configured;
+        configured.key = Value{Bool{true}};
+        configured.boundary = boundary_of<ConfiguredChoice>();
+        configured.compose = [](Wiring &live) { return compile_subgraph<ConfiguredChoice>(live); };
+        std::vector<SwitchBranchGraph> branches;
+        branches.push_back(std::move(configured));
+        SwitchBranchGraph sampled;
+        sampled.boundary = boundary_of<ReadVisitsBranch>();
+        sampled.compose = [](Wiring &live) { return compile_subgraph<ReadVisitsBranch>(live); };
+        return Port<void>{w, compiled::switch_(w, enabled.erased(), std::array{pulse.erased()}, std::move(branches),
+            std::move(sampled))}.as<TS<Int>>();
+    }
+
+    struct ConfiguredSwitchGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> enabled, Port<TS<Int>> pulse)
+        {
+            return compose_configured_switch(w, enabled, pulse);
+        }
+    };
+
+    struct ConfiguredSwitchStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> enabled, Port<TS<Int>> pulse)
+        {
+            return compose_configured_switch(w, enabled, pulse);
+        }
+    };
+
+    struct ConfiguredSwitchComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> enabled, Port<TS<Int>> pulse)
+        {
+            return stdlib::component<ConfiguredSwitchStrategy>(w, "configured-switch", enabled, pulse);
+        }
+    };
+
+    EvalNodeRunOptions switch_run_window(std::size_t begin, std::size_t end)
+    {
+        return {.start_time = MIN_ST + MIN_TD * static_cast<Int>(begin),
+                .end_time = MIN_ST + MIN_TD * static_cast<Int>(end)};
+    }
+
+    template <typename T>
+    std::vector<std::optional<T>> switch_input_slice(const std::vector<std::optional<T>> &input,
+                                                     std::size_t begin, std::size_t end)
+    {
+        return {input.begin() + static_cast<std::ptrdiff_t>(begin),
+                input.begin() + static_cast<std::ptrdiff_t>(end)};
+    }
 }  // namespace
 
 TEST_CASE("switch_: the key selects the branch and a swap samples the held input")
@@ -1986,4 +2069,54 @@ TEST_CASE("compiled switch: sink case and fallback can take the selector")
     const auto keys = values<Str>(Str{"one"}, Str{"two"});
     CHECK_OUTPUT(eval_node<CompiledSinkSwitch>(keys), keys);
     CHECK(switch_sink_values == std::vector<Str>{"one", "two"});
+}
+
+TEST_CASE("compiled switch: deferred branches compose against live global state on each activation")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    CHECK_OUTPUT(eval_node<ConfiguredSwitchGraph>(
+                     values<Bool>(false, true, true, false, true),
+                     values<Int>(0, 0, 0, 0, 0)),
+                 values<Int>(0, 100, 100, 1, 200));
+}
+
+TEST_CASE("compiled switch: deferred branch checkpoints recover every activation cut", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const auto enabled = values<Bool>(false, true, true, false, true);
+    const auto pulses = values<Int>(0, 0, 0, 0, 0);
+    const auto expected = values<Int>(0, 100, 100, 1, 200);
+
+    for (std::size_t cut = 1; cut < enabled.size(); ++cut)
+    {
+        INFO("checkpoint after input index " << cut - 1);
+        GlobalContext context;
+        std::optional<ComponentCheckpoint> completed;
+        std::size_t commits = 0;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "configured-switch",
+            .load = [&] { return completed; },
+            .commit = [&](const auto &image) {
+                std::string bytes;
+                encode_component_checkpoint(image, bytes);
+                completed = decode_component_checkpoint(bytes);
+                ++commits;
+            }});
+
+        CHECK_OUTPUT(eval_node_with_options<ConfiguredSwitchComponent>(
+                         switch_run_window(0, cut),
+                         switch_input_slice(enabled, 0, cut),
+                         switch_input_slice(pulses, 0, cut)),
+                     switch_input_slice(expected, 0, cut));
+        REQUIRE(completed);
+        CHECK_OUTPUT(eval_node_with_options<ConfiguredSwitchComponent>(
+                         switch_run_window(cut, enabled.size()),
+                         switch_input_slice(enabled, cut, enabled.size()),
+                         switch_input_slice(pulses, cut, pulses.size())),
+                     switch_input_slice(expected, cut, expected.size()));
+        CHECK(commits == 2);
+    }
 }

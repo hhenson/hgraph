@@ -1029,12 +1029,12 @@ namespace hgraph::stdlib
             }
             if (cases.default_branch.has_value())
             {
-                spec.default_branch = compile_switch_branch(*cases.default_branch, key_boundary,
+                spec.default_branch = SwitchBranch{.spec = compile_switch_branch(*cases.default_branch, key_boundary,
                                                             ts,
                                                             positional_count,
                                                             {named_slots.data(), named_slots.size()},
                                                             output_schema, branches_have_output,
-                                                            external_services, &w);
+                                                            external_services, &w)};
             }
 
             materialize_external_service_slots(w, std::move(external_services), ts);
@@ -1949,14 +1949,14 @@ namespace hgraph::stdlib
             }
             if (reachable_cases.default_branch.has_value())
             {
-                spec.default_branch = compile_dispatch_branch(
+                spec.default_branch = SwitchBranch{.spec = compile_dispatch_branch(
                     &w,
                     *reachable_cases.default_branch, {},
                     {reachable_cases.dispatch_args.data(),
                      reachable_cases.dispatch_args.size()},
                     ts, positional_count,
                     {named_slots.data(), named_slots.size()}, output_schema,
-                    external_services);
+                    external_services)};
             }
             materialize_external_service_slots(w, std::move(external_services), ts);
             spec.output_mode = switch_output_mode_for(
@@ -1968,7 +1968,7 @@ namespace hgraph::stdlib
                             }) ||
                     (spec.default_branch.has_value() &&
                      switch_branch_requires_preserved_terminal(
-                         *spec.default_branch, output_schema)));
+                         spec.default_branch->spec, output_schema)));
             for (SwitchBranch &branch : spec.branches)
             {
                 configure_switch_branch_output(
@@ -1977,7 +1977,7 @@ namespace hgraph::stdlib
             if (spec.default_branch.has_value())
             {
                 configure_switch_branch_output(
-                    *spec.default_branch, output_schema, spec.output_mode);
+                    spec.default_branch->spec, output_schema, spec.output_mode);
             }
             return add_compiled_switch(
                 w, std::move(key), std::move(ts), std::move(spec), output_schema,
