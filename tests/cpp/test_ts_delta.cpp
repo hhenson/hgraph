@@ -791,14 +791,18 @@ TEST_CASE("ts_delta: atomic capture constructs an immutable canonical owner") {
   const auto canonical = value_factory.type_for(integer);
 
   // Model a graph-local representation whose portable owner is immutable,
-  // as with a realized Python-object hierarchy.
-  auto *graph_ops = new ValueOps{canonical.ops_ref()};
-  auto *owner_ops = new ValueOps{canonical.ops_ref()};
-  owner_ops->allows_mutation = false;
+  // as with a realized Python-object hierarchy. The interned TypeRecords retain
+  // pointers to these ops tables for the process lifetime, so give them static
+  // storage matching production ValueOps tables.
+  static ValueOps graph_ops{};
+  static ValueOps owner_ops{};
+  graph_ops = canonical.ops_ref();
+  owner_ops = canonical.ops_ref();
+  owner_ops.allows_mutation = false;
   const auto graph_binding =
-      intern_value_type(*integer, canonical.checked_plan(), *graph_ops);
+      intern_value_type(*integer, canonical.checked_plan(), graph_ops);
   const auto owner_binding =
-      intern_value_type(*integer, canonical.checked_plan(), *owner_ops);
+      intern_value_type(*integer, canonical.checked_plan(), owner_ops);
   register_value_owning_type(graph_binding, owner_binding);
 
   TSOutput output{

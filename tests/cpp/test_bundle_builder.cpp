@@ -300,16 +300,19 @@ TEST_CASE("BundleBuilder: constructs a registered non-composite Bundle binding")
         "ProjectedBundle",
         {{"count", count_meta}, {"label", label_meta}});
 
-    // The registered ops table is process-global, so its context must outlive
-    // this test case just as a production extension binding's context does.
-    auto *context = new ProjectedBundleContext{
+    // The registered ops table is process-global, so both the ops table and
+    // its context must outlive this test case just as a production extension
+    // binding's static tables do.
+    static ProjectedBundleContext context{};
+    context = ProjectedBundleContext{
         .count_binding = factory.type_for(count_meta),
         .label_binding = factory.type_for(label_meta),
     };
-    IndexedValueOps ops{};
+    static IndexedValueOps ops{};
+    ops = IndexedValueOps{};
     static_cast<ValueOps &>(ops) = ops_for<ProjectedBundleStorage>();
     ops.kind = ValueOpsKind::Indexed;
-    ops.context = context;
+    ops.context = &context;
     ops.allows_mutation = false;
     ops.hash_impl = &projected_bundle_hash;
     ops.compare_impl = &projected_bundle_compare;
@@ -326,17 +329,17 @@ TEST_CASE("BundleBuilder: constructs a registered non-composite Bundle binding")
     ops.element_at = &projected_bundle_element_at;
     ops.make_range = &projected_bundle_range;
 
-    context->binding = intern_value_type(
+    context.binding = intern_value_type(
         *schema, MemoryUtils::plan_for<ProjectedBundleStorage>(), ops);
-    factory.register_type(context->binding);
-    REQUIRE_FALSE(context->binding.checked_plan().is_composite());
+    factory.register_type(context.binding);
+    REQUIRE_FALSE(context.binding.checked_plan().is_composite());
 
-    BundleBuilder builder{context->binding};
+    BundleBuilder builder{context.binding};
     builder.set("count", Value{std::int32_t{7}});
     builder.set("label", Value{Str{"seven"}});
     Value value = builder.build();
 
-    REQUIRE(value.binding() == context->binding);
+    REQUIRE(value.binding() == context.binding);
     const auto bundle = value.as_bundle();
     REQUIRE(bundle.size() == 2);
     CHECK(bundle.at("count").checked_as<std::int32_t>() == 7);
