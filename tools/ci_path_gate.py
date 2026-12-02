@@ -11,7 +11,11 @@ import sys
 TIER_PATTERNS: dict[str, tuple[str, ...]] = {
     "kafka": (
         "extensions/kafka/**",
+        "include/hgraph/runtime/**",
+        "include/hgraph/types/**",
         "python/hgraph/adaptors/kafka/**",
+        "src/hgraph/runtime/**",
+        "src/hgraph/types/**",
         "pyproject.toml",
         "tools/build_extension_wheel.py",
         "tools/ci_path_gate.py",

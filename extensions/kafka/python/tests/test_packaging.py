@@ -167,23 +167,28 @@ def test_ci_builds_and_tests_separate_kafka_artifacts():
 
 
 def test_kafka_integration_tier_is_path_gated_and_excluded_from_default_wheel_suites():
-    assert PATH_GATE_MODULE.should_run(
-        "kafka", ["extensions/kafka/src/librdkafka_service.cpp"]
-    )
-    assert PATH_GATE_MODULE.should_run(
-        "kafka", ["extensions/kafka/python/tests/test_runtime.py"]
-    )
-    assert PATH_GATE_MODULE.should_run(
-        "kafka", ["python/hgraph/adaptors/kafka/__init__.py"]
-    )
-    assert PATH_GATE_MODULE.should_run(
-        "kafka", [".github/workflows/test-kafka-integration.yml"]
-    )
+    for selected_path in (
+        "extensions/kafka/src/librdkafka_service.cpp",
+        "extensions/kafka/python/tests/test_runtime.py",
+        "python/hgraph/adaptors/kafka/__init__.py",
+        "include/hgraph/runtime/push_source_node.h",
+        "src/hgraph/runtime/push_source_node.cpp",
+        "include/hgraph/runtime/node_scheduler.h",
+        "src/hgraph/runtime/executor.cpp",
+        "include/hgraph/types/service_wiring.h",
+        "src/hgraph/types/service_runtime.cpp",
+        ".github/workflows/test-kafka-integration.yml",
+    ):
+        assert PATH_GATE_MODULE.should_run("kafka", [selected_path]), selected_path
+
     assert not PATH_GATE_MODULE.should_run(
         "kafka",
         [
             "extensions/web/src/client.cpp",
             "tests/cpp/test_graph_executor.cpp",
+            "include/hgraph/lib/std/operators/math.h",
+            "src/hgraph/lib/std/math.cpp",
+            "docs/source/index.rst",
         ],
     )
     assert not PATH_GATE_MODULE.should_run(
