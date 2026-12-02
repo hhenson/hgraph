@@ -1167,6 +1167,17 @@ namespace hgraph::detail
             });
         }
 
+        void target_link_resize(const void *context, void *memory, std::size_t size, DateTime modified_time)
+        {
+            const auto *link = target_link_storage_at(*static_cast<const TSInputTargetLinkContext *>(context), memory);
+            if (link == nullptr || !link->target_output().bound())
+            {
+                throw std::logic_error("TSInput target-link list resize requires a bound target output");
+            }
+            auto target = link->target_output().view(modified_time);
+            target.as_list().resize(size);
+        }
+
         [[nodiscard]] TSWDataView target_link_window_view(const void *context, const void *memory)
         {
             auto target = target_link_target_view(context, memory);
@@ -1706,6 +1717,7 @@ namespace hgraph::detail
             {
                 context->ops.structural_delta_impl = &target_link_structural_delta;
                 context->ops.retained_element_memory_impl = &target_link_retained_element_memory;
+                context->ops.resize_impl = &target_link_resize;
             }
             context->ops.size_impl = &target_link_indexed_size;
             context->ops.element_binding_impl = &target_link_indexed_element_binding;

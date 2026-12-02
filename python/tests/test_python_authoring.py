@@ -467,6 +467,38 @@ def test_native_map_truncates_a_dynamic_tsl_output_with_its_source():
     check(result == [{0: 11, 1: 22}, {1: hg.REMOVE}], f"map truncation: {result}")
 
 
+def test_native_map_children_resize_dynamic_tsl_outputs():
+    dynamic = TSL[TS[int], Size[-1]]
+
+    @hg.compute_node
+    def resize(value: TS[int], _output: dynamic = None) -> dynamic:
+        _output.resize(value.value)
+        for index in range(value.value):
+            _output[index].value = value.value + index
+
+    @graph
+    def child(value: TS[int]) -> dynamic:
+        return resize(value)
+
+    @graph
+    def list_app(values: dynamic) -> TSL[dynamic, Size[-1]]:
+        return hg.map_(child, values)
+
+    @graph
+    def dict_app(values: TSD[int, TS[int]]) -> TSD[int, dynamic]:
+        return hg.map_(child, values)
+
+    first = hg.TSLDelta({0: 2, 1: 3}, size_modified=2)
+    shrunk = hg.TSLDelta({0: 1}, removed={1}, size_modified=1)
+    grown = hg.TSLDelta({0: 3, 1: 4, 2: 5}, size_modified=3)
+    assert eval_node(list_app, [{0: 2}, {0: 1}, {1: 3}]) == [
+        {0: first}, {0: shrunk}, {1: grown}
+    ]
+    assert eval_node(dict_app, [{4: 2}, {4: 1}, {7: 3}]) == [
+        {4: first}, {4: shrunk}, {7: grown}
+    ]
+
+
 def test_native_map_publishes_an_initial_empty_dynamic_tsl():
     @graph
     def app(values: TSL[TS[int], Size[-1]]) -> TSL[TS[int], Size[-1]]:

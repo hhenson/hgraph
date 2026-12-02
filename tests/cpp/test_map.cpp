@@ -329,6 +329,48 @@ namespace
         }
     };
 
+    using DynamicIntList = TSL<TS<Int>>;
+
+    struct ResizeDynamicList
+    {
+        static constexpr auto name = "resize_dynamic_list";
+
+        static void eval(In<"value", TS<Int>> value, Out<DynamicIntList> out)
+        {
+            out.resize(static_cast<std::size_t>(value.value()));
+            for (std::size_t index = 0; index < out.size(); ++index)
+            {
+                out[index].set(value.value() + static_cast<Int>(index));
+            }
+        }
+    };
+
+    struct ResizeDynamicListChild
+    {
+        static Port<DynamicIntList> compose(Wiring &w, Port<TS<Int>> value)
+        {
+            return wire<ResizeDynamicList>(w, value);
+        }
+    };
+
+    struct CompiledNestedDynamicListMap
+    {
+        static Port<TSL<DynamicIntList>> compose(Wiring &w, Port<TSL<TS<Int>>> collection)
+        {
+            return Port<TSL<DynamicIntList>>{
+                w, compiled::map_(w, collection.erased(), {}, compile_subgraph<ResizeDynamicListChild>(w))};
+        }
+    };
+
+    struct CompiledKeyedDynamicListMap
+    {
+        static Port<TSD<Int, DynamicIntList>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> collection)
+        {
+            return Port<TSD<Int, DynamicIntList>>{
+                w, compiled::map_(w, collection.erased(), {}, compile_subgraph<ResizeDynamicListChild>(w))};
+        }
+    };
+
     struct PublishOrWithdrawList
     {
         static void eval(In<"value", TS<Int>> value, Out<TSL<TS<Int>>> out)
@@ -4284,6 +4326,40 @@ TEST_CASE("compiled map: dynamic lists broadcast whole ports and pass their inde
         values<Value>(dynamic_list_delta<TS<Int>>({{0, 10}, {1, 20}}, {}, 2), none), values<Int>(2, 3)),
         values<Value>(dynamic_list_delta<TS<Int>>({{0, 12}, {1, 23}}, {}, 2),
                       dynamic_list_delta<TS<Int>>({{0, 13}, {1, 24}})));
+}
+
+TEST_CASE("compiled map: a child resizes its dynamic list output through a list element", "[map]")
+{
+    using namespace hgraph;
+    CHECK_OUTPUT(
+        eval_node<CompiledNestedDynamicListMap>(values<Value>(
+            dynamic_list_delta<TS<Int>>({{0, 2}}, {}, 1),
+            dynamic_list_delta<TS<Int>>({{0, 1}}),
+            dynamic_list_delta<TS<Int>>({{1, 3}}, {}, 2))),
+        values<Value>(
+            dynamic_list_delta<DynamicIntList>(
+                {{0, dynamic_list_delta<TS<Int>>({{0, 2}, {1, 3}}, {}, 2)}}, {}, 1),
+            dynamic_list_delta<DynamicIntList>(
+                {{0, dynamic_list_delta<TS<Int>>({{0, 1}}, {1}, 1)}}),
+            dynamic_list_delta<DynamicIntList>(
+                {{1, dynamic_list_delta<TS<Int>>({{0, 3}, {1, 4}, {2, 5}}, {}, 3)}}, {}, 2)));
+}
+
+TEST_CASE("compiled map: a child resizes its dynamic list output through a dictionary element", "[map]")
+{
+    using namespace hgraph;
+    CHECK_OUTPUT(
+        eval_node<CompiledKeyedDynamicListMap>(values<Value>(
+            dict_delta<Int, TS<Int>>({{4, 2}}),
+            dict_delta<Int, TS<Int>>({{4, 1}}),
+            dict_delta<Int, TS<Int>>({{7, 3}}))),
+        values<Value>(
+            dict_delta<Int, DynamicIntList>(
+                {{4, dynamic_list_delta<TS<Int>>({{0, 2}, {1, 3}}, {}, 2)}}),
+            dict_delta<Int, DynamicIntList>(
+                {{4, dynamic_list_delta<TS<Int>>({{0, 1}}, {1}, 1)}}),
+            dict_delta<Int, DynamicIntList>(
+                {{7, dynamic_list_delta<TS<Int>>({{0, 3}, {1, 4}, {2, 5}}, {}, 3)}})));
 }
 
 TEST_CASE("compiled map: a published empty dynamic list produces a valid empty result", "[map]")
