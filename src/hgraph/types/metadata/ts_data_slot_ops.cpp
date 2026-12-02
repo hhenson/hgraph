@@ -549,12 +549,6 @@ namespace hgraph::ts_data_plan_factory_detail
                 return ops.has_current_value_impl(ops.context, values_.value_memory(slot));
             }
 
-            [[nodiscard]] bool child_valid(std::size_t slot) const
-            {
-                const auto &ops = element_type_.ops_ref();
-                return ops.tracking_impl(ops.context, values_.value_memory(slot))->last_modified_time != MIN_DT;
-            }
-
             void reserve(std::size_t capacity)
             {
                 keys_.reserve_to(capacity);
@@ -758,12 +752,12 @@ namespace hgraph::ts_data_plan_factory_detail
              *
              * ``constructed`` is true only for a fresh physical key slot. A
              * retained slot (removed earlier in this delta window) is being
-             * resurrected: if its child value was already modified in the same
-             * window, ``record_child_modified`` cleared the slot's modification
-             * mark when the erase withdrew the child, and the child's own clock
-             * no longer lets the restoring write bubble a fresh record. The key
-             * is live when the window closes carrying this window's value, so
-             * the mark must be reinstated (GitHub issue #1922). */
+             * resurrected: ``remove_key`` / ``remove_slot`` cleared the slot's
+             * modification mark when the erase withdrew the child, and the
+             * child's own clock already covers this window, so the restoring
+             * write cannot bubble a fresh ``record_child_modified``. The key is
+             * live when the window closes carrying this window's value, so the
+             * mark must be reinstated (GitHub issue #1922). */
             void restore_resurrected_publication(std::size_t slot, bool constructed)
             {
                 const auto &ops      = element_type_.ops_ref();
