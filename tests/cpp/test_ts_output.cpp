@@ -11,6 +11,7 @@
 #include <hgraph/util/date_time.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <cstdint>
 
@@ -1924,4 +1925,55 @@ TEST_CASE("TSD structural ranges ignore stale bits when only the root reticks")
     CHECK(range_count(current.removed_keys()) == 0);
     CHECK(range_count(current.removed_values()) == 0);
     CHECK(range_count(current.removed_items()) == 0);
+}
+
+
+TEST_CASE("dynamic TSL forwarding resize publishes empty and rejects unbound targets")
+{
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *schema = registry.tsl(registry.ts(integer));
+    const auto endpoint = TSEndpointSchema::peered(schema);
+    constexpr auto error = "TSInput target-link list resize requires a bound target output";
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + MIN_TD;
+    TSOutput producer{schema}, unbound{endpoint}, inner{endpoint}, outer{endpoint};
+
+    for (const std::size_t size : {std::size_t{0}, std::size_t{2}})
+    {
+        auto view = unbound.view(t1);
+        CHECK_THROWS_WITH(view.as_list().resize(size), error);
+        CHECK(view.last_modified_time() == MIN_DT);
+    }
+
+    outer.view(t1).bind_forwarding_target(inner.view(t1));
+    for (const std::size_t size : {std::size_t{0}, std::size_t{2}})
+    {
+        auto view = outer.view(t1);
+        CHECK_THROWS_WITH(view.as_list().resize(size), error);
+        CHECK(view.last_modified_time() == MIN_DT);
+    }
+
+    inner.view(t1).bind_forwarding_target(producer.view(t1));
+    RecordingNotifiable observer;
+    outer.data_view().subscribe(&observer);
+    auto published = outer.view(t1);
+    published.as_list().resize(0);
+    auto owned = producer.view(t1);
+    CHECK(owned.valid());
+    CHECK(owned.all_valid());
+    CHECK(owned.modified());
+    CHECK(owned.as_list().size() == 0);
+    CHECK(published.valid());
+    CHECK(published.modified());
+    CHECK(observer.notified == std::vector<DateTime>{t1});
+
+    auto quiet = outer.view(t2);
+    quiet.as_list().resize(0);
+    CHECK_FALSE(producer.view(t2).modified());
+    CHECK_FALSE(quiet.modified());
+    CHECK(observer.notified == std::vector<DateTime>{t1});
+    outer.data_view().unsubscribe(&observer);
 }

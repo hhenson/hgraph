@@ -329,6 +329,152 @@ namespace
         }
     };
 
+    using DynamicIntList = TSL<TS<Int>>;
+
+    struct ResizeDynamicList
+    {
+        static constexpr auto name = "resize_dynamic_list";
+
+        static void eval(In<"value", TS<Int>> value, Out<DynamicIntList> out)
+        {
+            out.resize(static_cast<std::size_t>(value.value()));
+            for (std::size_t index = 0; index < out.size(); ++index)
+            {
+                out[index].set(value.value() + static_cast<Int>(index));
+            }
+        }
+    };
+
+    struct ResizeDynamicListChild
+    {
+        static Port<DynamicIntList> compose(Wiring &w, Port<TS<Int>> value)
+        {
+            return wire<ResizeDynamicList>(w, value);
+        }
+    };
+
+    struct CompiledNestedDynamicListMap
+    {
+        static Port<TSL<DynamicIntList>> compose(Wiring &w, Port<TSL<TS<Int>>> collection)
+        {
+            return Port<TSL<DynamicIntList>>{
+                w, compiled::map_(w, collection.erased(), {}, compile_subgraph<ResizeDynamicListChild>(w))};
+        }
+    };
+
+    struct CompiledKeyedDynamicListMap
+    {
+        static Port<TSD<Int, DynamicIntList>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> collection)
+        {
+            return Port<TSD<Int, DynamicIntList>>{
+                w, compiled::map_(w, collection.erased(), {}, compile_subgraph<ResizeDynamicListChild>(w))};
+        }
+    };
+
+    struct ResizeDynamicListAction
+    {
+        static constexpr auto name = "resize_dynamic_list_action";
+
+        static void eval(In<"value", TS<Int>> value, Out<DynamicIntList> out)
+        {
+            switch (value.value())
+            {
+                case -1:
+                    static_cast<void>(out.begin_mutation(out.evaluation_time()).invalidate());
+                    return;
+                case -2:
+                    static_cast<void>(out.begin_mutation(out.evaluation_time()).invalidate());
+                    out.resize(0);
+                    return;
+                case 99:
+                    out.resize(2);
+                    out[0].set(20);
+                    out[1].set(21);
+                    return;
+                case 98:
+                    out.resize(2);
+                    if (out[0].valid() || out[1].valid())
+                    {
+                        throw std::logic_error("regrown dynamic list retained removed elements");
+                    }
+                    out[0].set(50);
+                    out[1].set(51);
+                    return;
+                default: out.resize(static_cast<std::size_t>(value.value())); return;
+            }
+        }
+    };
+
+    struct ResizeDynamicListActionChild
+    {
+        static Port<DynamicIntList> compose(Wiring &w, Port<TS<Int>> value)
+        {
+            return wire<ResizeDynamicListAction>(w, value);
+        }
+    };
+
+    struct CompiledNestedDynamicListActionMap
+    {
+        static Port<TSL<DynamicIntList>> compose(Wiring &w, Port<TSL<TS<Int>>> collection)
+        {
+            return Port<TSL<DynamicIntList>>{
+                w, compiled::map_(w, collection.erased(), {}, compile_subgraph<ResizeDynamicListActionChild>(w))};
+        }
+    };
+
+    struct CompiledKeyedDynamicListActionMap
+    {
+        static Port<TSD<Int, DynamicIntList>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> collection)
+        {
+            return Port<TSD<Int, DynamicIntList>>{
+                w, compiled::map_(w, collection.erased(), {}, compile_subgraph<ResizeDynamicListActionChild>(w))};
+        }
+    };
+
+    using FixedIntList = TSL<TS<Int>, 2>;
+
+    struct WriteFixedIntList
+    {
+        static void eval(In<"value", TS<Int>> value, Out<FixedIntList> out)
+        {
+            out[0].set(value.value());
+            out[1].set(value.value() + 1);
+        }
+    };
+
+    struct ResizeFixedIntList
+    {
+        static void eval(In<"value", TS<Int>>, Out<FixedIntList> out) { out.resize(0); }
+    };
+
+    struct WriteFixedIntListChild
+    {
+        static Port<FixedIntList> compose(Wiring &w, Port<TS<Int>> value) { return wire<WriteFixedIntList>(w, value); }
+    };
+
+    struct ResizeFixedIntListChild
+    {
+        static Port<FixedIntList> compose(Wiring &w, Port<TS<Int>> value) { return wire<ResizeFixedIntList>(w, value); }
+    };
+
+    struct CompiledFixedIntListMap
+    {
+        static Port<TSL<FixedIntList>> compose(Wiring &w, Port<TSL<TS<Int>>> collection)
+        {
+            return Port<TSL<FixedIntList>>{
+                w, compiled::map_(w, collection.erased(), {}, compile_subgraph<WriteFixedIntListChild>(w))};
+        }
+    };
+
+    struct CompiledFixedIntListResizeMap
+    {
+        static Port<TSL<FixedIntList>> compose(Wiring &w, Port<TSL<TS<Int>>> collection)
+        {
+            return Port<TSL<FixedIntList>>{
+                w, compiled::map_(w, collection.erased(), {}, compile_subgraph<ResizeFixedIntListChild>(w))};
+        }
+    };
+
     struct PublishOrWithdrawList
     {
         static void eval(In<"value", TS<Int>> value, Out<TSL<TS<Int>>> out)
@@ -4284,6 +4430,87 @@ TEST_CASE("compiled map: dynamic lists broadcast whole ports and pass their inde
         values<Value>(dynamic_list_delta<TS<Int>>({{0, 10}, {1, 20}}, {}, 2), none), values<Int>(2, 3)),
         values<Value>(dynamic_list_delta<TS<Int>>({{0, 12}, {1, 23}}, {}, 2),
                       dynamic_list_delta<TS<Int>>({{0, 13}, {1, 24}})));
+}
+
+TEST_CASE("compiled map: a child resizes its dynamic list output through a list element", "[map]")
+{
+    using namespace hgraph;
+    CHECK_OUTPUT(
+        eval_node<CompiledNestedDynamicListMap>(values<Value>(
+            dynamic_list_delta<TS<Int>>({{0, 2}}, {}, 1),
+            dynamic_list_delta<TS<Int>>({{0, 1}}),
+            dynamic_list_delta<TS<Int>>({{1, 3}}, {}, 2))),
+        values<Value>(
+            dynamic_list_delta<DynamicIntList>(
+                {{0, dynamic_list_delta<TS<Int>>({{0, 2}, {1, 3}}, {}, 2)}}, {}, 1),
+            dynamic_list_delta<DynamicIntList>(
+                {{0, dynamic_list_delta<TS<Int>>({{0, 1}}, {1}, 1)}}),
+            dynamic_list_delta<DynamicIntList>(
+                {{1, dynamic_list_delta<TS<Int>>({{0, 3}, {1, 4}, {2, 5}}, {}, 3)}}, {}, 2)));
+}
+
+TEST_CASE("compiled map: a child resizes its dynamic list output through a dictionary element", "[map]")
+{
+    using namespace hgraph;
+    CHECK_OUTPUT(
+        eval_node<CompiledKeyedDynamicListMap>(values<Value>(
+            dict_delta<Int, TS<Int>>({{4, 2}}),
+            dict_delta<Int, TS<Int>>({{4, 1}}),
+            dict_delta<Int, TS<Int>>({{7, 3}}))),
+        values<Value>(
+            dict_delta<Int, DynamicIntList>(
+                {{4, dynamic_list_delta<TS<Int>>({{0, 2}, {1, 3}}, {}, 2)}}),
+            dict_delta<Int, DynamicIntList>(
+                {{4, dynamic_list_delta<TS<Int>>({{0, 1}}, {1}, 1)}}),
+            dict_delta<Int, DynamicIntList>(
+                {{7, dynamic_list_delta<TS<Int>>({{0, 3}, {1, 4}, {2, 5}}, {}, 3)}})));
+}
+
+TEST_CASE("compiled map: dynamic child resize matches standalone empty and truncation semantics", "[map]")
+{
+    using namespace hgraph;
+    const auto actions = values<Int>(0, 0, 99, -2, 99, -1, 0, 99, 1, 0, 98);
+    const auto expected = eval_node<ResizeDynamicListAction>(actions);
+    std::vector<std::optional<Value>> list_inputs;
+    std::vector<std::optional<Value>> dict_inputs;
+    std::vector<std::optional<Value>> list_expected;
+    std::vector<std::optional<Value>> dict_expected;
+    for (std::size_t index = 0; index < actions.size(); ++index)
+    {
+        const Int action = actions[index].value();
+        list_inputs.push_back(index == 0 ? dynamic_list_delta<TS<Int>>({{0, action}}, {}, 1)
+                                         : dynamic_list_delta<TS<Int>>({{0, action}}));
+        dict_inputs.push_back(dict_delta<Int, TS<Int>>({{4, action}}));
+        if (!expected[index].has_value())
+        {
+            list_expected.push_back(std::nullopt);
+            dict_expected.push_back(std::nullopt);
+            continue;
+        }
+        const auto &delta = expected[index].value();
+        list_expected.push_back(dynamic_list_delta<DynamicIntList>(
+            {{0, delta}}, {}, index == 0 ? std::optional<std::size_t>{1} : std::nullopt));
+        dict_expected.push_back(dict_delta<Int, DynamicIntList>({{4, delta}}));
+    }
+    CHECK_OUTPUT(eval_node<CompiledNestedDynamicListActionMap>(list_inputs), list_expected);
+    auto dict_actual = eval_node<CompiledKeyedDynamicListActionMap>(dict_inputs);
+    const auto empty_dict_delta = dict_delta<Int, DynamicIntList>({});
+    for (auto &delta : dict_actual)
+    {
+        if (delta.has_value() && delta->equals(empty_dict_delta)) { delta.reset(); }
+    }
+    CHECK_OUTPUT(dict_actual, dict_expected);
+}
+
+TEST_CASE("compiled map: fixed child lists still write and reject resize", "[map]")
+{
+    using namespace hgraph;
+    CHECK_OUTPUT(eval_node<CompiledFixedIntListMap>(values<Value>(dynamic_list_delta<TS<Int>>({{0, 7}}, {}, 1))),
+                 values<Value>(dynamic_list_delta<FixedIntList>(
+                     {{0, list_delta<TS<Int>>({{0, 7}, {1, 8}})}}, {}, 1)));
+    REQUIRE_THROWS_WITH(
+        eval_node<CompiledFixedIntListResizeMap>(values<Value>(dynamic_list_delta<TS<Int>>({{0, 7}}, {}, 1))),
+        Catch::Matchers::ContainsSubstring("TSLOutputView::resize requires a dynamic TSL output"));
 }
 
 TEST_CASE("compiled map: a published empty dynamic list produces a valid empty result", "[map]")
