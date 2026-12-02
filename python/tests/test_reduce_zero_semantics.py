@@ -762,6 +762,28 @@ def test_ordered_reduce_follows_a_nested_reduce_zero_between_unpublished_outputs
         ) == [None, None, None, 7]
 
 
+@pytest.mark.parametrize("watch", ["inner", "outer"])
+@pytest.mark.parametrize("members", [{}, {0: 1}])
+def test_a_quiet_tail_move_wakes_no_consumer(watch, members):
+    # Moving between outputs that have not published is not a modification
+    # (TS-17, TS-18): an active consumer that needs no valid input still must not
+    # run for it, at cycle 0 or at the move.
+    @hg.compute_node(valid=())
+    def woke(value: hg.SIGNAL) -> TS[str]:
+        return "woke"
+
+    @graph
+    def fold(keys: TSS[int], outer_values: TSD[int, TS[int]], left: TS[int], unpublished: TS[int]) -> TS[str]:
+        mapped = hg.map_(lambda value: value, hg.pass_through(unpublished), __keys__=keys)
+        inner = hg.reduce(lambda a, m: m, mapped, left, is_associative=False)
+        outer = hg.reduce(lambda a, m: a, outer_values, inner, is_associative=False)
+        return woke(inner if watch == "inner" else outer)
+
+    assert eval_node(
+        fold, [set(), {0}, None, None], [members] + [None] * 3, [None, None, 999, None], [None, None, None, 7]
+    ) == [None, None, None, "woke"]
+
+
 def test_ordered_reduce_follows_a_nested_dictionary_reduce_zero_between_unpublished_outputs():
     book = TSD[int, TS[int]]
 

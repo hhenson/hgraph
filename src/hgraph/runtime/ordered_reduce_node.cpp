@@ -69,6 +69,10 @@ namespace hgraph
                 if (owner.valid()) { owner.graph().schedule_node(owner.node_index(), time); }
             }
 
+            /** A zero that is another reduce's output moved between outputs
+                that have not published: no data ticked, but the designation did. */
+            void designation_moved(DateTime time) override { notify(time); }
+
             void source_invalidated(const TSDataTracking *tracking) noexcept override
             {
                 std::erase_if(leaves, [tracking](const auto &leaf) { return leaf.first == tracking; });
@@ -614,11 +618,12 @@ namespace hgraph
             if (target.forwarding_target().same_as(source.handle())) { return; }
             auto &link = *detail::mutable_target_link_storage(target.data_view());
             // A move between outputs that have not published carries no data
-            // tick. A reduce that took this output as its own zero watches it
-            // (T3), so the move is announced to it even though no value changed.
+            // tick and is no modification, so no consumer wakes for it. A reduce
+            // that took this output as its own zero watches the designation
+            // (T3) and is told through the separate designation_moved channel.
             const bool quiet = !target.valid() && !source.valid();
             const auto announce_quiet_move = [&] {
-                if (quiet && !target.modified()) { link.tracking.observers.notify(target.evaluation_time()); }
+                if (quiet && !target.modified()) { link.tracking.observers.notify_designation_moved(target.evaluation_time()); }
             };
             if (!resolve)
             {

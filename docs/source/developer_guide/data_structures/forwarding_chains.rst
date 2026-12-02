@@ -332,8 +332,12 @@ Implementation notes on the round that applied T1 to T6 (hgraph#1927):
   only when the link before it is true. The tail resolves only when the flag
   is false (or the chain is empty).
 - A tail that moves between outputs that have not published sends no data
-  tick, so the reduce announces the move to the observers of its output. A
-  reduce that takes it as its zero then rebinds (T3).
+  tick, and the move is not a modification (TS-17, TS-18), so no consumer may
+  wake for it. The reduce sends ``TSDataObserverSet::notify_designation_moved``,
+  which calls ``Notifiable::designation_moved`` (an additive virtual that
+  defaults to nothing). Only the zero observer of a reduce that takes this
+  output as its zero overrides it, and rebinds (T3). A generic ``notify`` here
+  woke active consumers that need no valid input (r4, hgraph#1927).
 - ``resample_current`` samples the cycle it is asked for. A transition left by
   an earlier cycle names a prior producer this cycle never moved from, so it is
   cleared first, and the sample never replays its removals (T6).

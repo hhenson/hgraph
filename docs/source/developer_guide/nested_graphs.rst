@@ -695,8 +695,10 @@ The output forwards to the last link, or to the zero while the chain is empty
   accumulator shows what the link before it shows.
 
 When the output is bound, or moved, between outputs that have not published,
-no data tick says so. The output announces the move to its observers, so a
-reduce that takes this one as its zero leaves the old producer (T3).
+no data tick says so, and it is no modification, so no consumer wakes. The
+output sends its observers ``designation_moved``, which ``Notifiable`` ignores
+unless overridden; a reduce that takes this one as its zero overrides it and
+leaves the old producer (T3).
 
 Ordered reduce watches every forwarding leaf on the zero's alias chain, and
 the reference that owns each, so a change of designation wakes it even when
