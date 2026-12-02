@@ -39,8 +39,9 @@ namespace hgraph
      *    schemas, their owned Values retain common type records, native-zone
      *    bindings borrow ``ZoneId`` handles, and stale handles must be
      *    invalidated between tests.
-     * 2. The process-wide immutable shared-value arena — slots borrow concrete
-     *    value records and must be withdrawn while those records are live.
+     * 2. The process-wide immutable shared-value arena and cached ``GlobalState``
+     *    backing binding — both borrow concrete value records and must be
+     *    withdrawn while those records are live.
      * 3. ``TypeRecordRegistry`` — records borrow plan and ops contexts from the
      *    time-series and value factories below. Cached record handles are
      *    trivially cleared later and are never dereferenced during reset.

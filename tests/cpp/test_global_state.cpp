@@ -9,6 +9,7 @@
 #include <hgraph/lib/testing/mock_runtime.h>
 #include <hgraph/runtime/runtime.h>
 #include <hgraph/types/graph_wiring.h>
+#include <hgraph/types/registry_reset.h>
 #include <hgraph/types/subgraph_wiring.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
@@ -18,7 +19,10 @@
 #include <hgraph/types/value/mutable_container_ops.h>
 #include <hgraph/types/utils/counted_mutex.h>
 
+#include <array>
+#include <barrier>
 #include <string>
+#include <thread>
 
 namespace
 {
@@ -839,4 +843,48 @@ TEST_CASE("wiring snapshots realize independent copies of declaration plans", "[
     auto first_entry = first.global_state().prepare("first", integer.binding());
     first_entry.set(integer.view());
     CHECK_FALSE(second.global_state().contains("first"));
+}
+
+TEST_CASE("global state: repeated registry resets refresh and release cached bindings", "[global-state][registry-reset]")
+{
+    using namespace hgraph;
+
+    for (int round = 0; round < 3; ++round)
+    {
+        {
+            GlobalState first;
+            first.view().set("round", Value{Int{round}});
+            CHECK(first.view().get_as<Int>("round") == round);
+
+            const auto before = type_system_lock_count();
+            GlobalState second;
+            const auto after = type_system_lock_count();
+            CHECK(after == before);
+            CHECK(second.view().size() == 0);
+            CHECK(second.as_value().binding() == first.as_value().binding());
+        }
+
+        const auto generation = TypeRegistry::instance().reset_generation();
+        reset_all_registries();
+        REQUIRE(TypeRegistry::instance().reset_generation() != generation);
+    }
+
+    constexpr std::size_t thread_count = 4;
+    std::array<ValueTypeRef, thread_count> bindings{};
+    std::barrier start{static_cast<std::ptrdiff_t>(thread_count)};
+    std::array<std::thread, thread_count> threads;
+    for (std::size_t i = 0; i < thread_count; ++i)
+    {
+        threads[i] = std::thread([&, i] {
+            start.arrive_and_wait();
+            GlobalState state;
+            bindings[i] = state.as_value().binding();
+        });
+    }
+    for (auto &thread : threads) { thread.join(); }
+    for (const auto binding : bindings)
+    {
+        REQUIRE(binding.bound());
+        CHECK(binding == bindings.front());
+    }
 }
