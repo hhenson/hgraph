@@ -261,11 +261,14 @@ def test_fabric_kafka_broker_conformance_is_path_gated_in_native_ci():
         "extensions/persistence/src/memory_store.cpp",
         "include/hgraph/lib/std/operators/collection.h",
         "include/hgraph/lib/std/operators/container.h",
+        "include/hgraph/lib/std/operators/control.h",
         "include/hgraph/lib/std/operators/conversion.h",
         "include/hgraph/lib/std/operators/impl/container_impl.h",
         "include/hgraph/lib/std/operators/impl/conversion_impl.h",
         "include/hgraph/lib/std/operators/registration.h",
+        "include/hgraph/lib/std/value_util.h",
         "include/hgraph/lib/testing/runtime_support.h",
+        "include/hgraph/manifest/schema_descriptor.h",
         "include/hgraph/runtime/push_source_node.h",
         "src/hgraph/lib/std/operators/container_impl.cpp",
         "src/hgraph/lib/std/operators/conversion_impl_scalar.cpp",
@@ -274,6 +277,9 @@ def test_fabric_kafka_broker_conformance_is_path_gated_in_native_ci():
         "include/hgraph/types/service_wiring.h",
         "src/hgraph/types/service_runtime.cpp",
         "include/hgraph/util/environment.h",
+        "include/hgraph/util/scope.h",
+        "include/hgraph/util/sha256.h",
+        "src/hgraph/util/sha256.cpp",
         "tools/ci_path_gate.py",
         ".github/workflows/native-cpp.yml",
     ):
@@ -443,6 +449,7 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists():
         "src/hgraph/lib/std/operators/conversion_impl_scalar.cpp",
         "include/hgraph/lib/testing/runtime_support.h",
         "include/hgraph/util/environment.h",
+        "include/hgraph/util/scope.h",
         "extensions/fabric/tests/test_kafka.cpp",
     ):
         assert (
