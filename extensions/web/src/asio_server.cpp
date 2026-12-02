@@ -33,6 +33,7 @@
 #include <chrono>
 #include <cctype>
 #include <compare>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -686,6 +687,7 @@ public:
   void attach(std::shared_ptr<WebServerRuntime> runtime) {
     std::lock_guard lock{mutex_};
     runtimes_.push_back(std::move(runtime));
+    ++active_io_users_;
   }
 
   /** Every live connection registers here so a stopping runtime can
@@ -706,10 +708,35 @@ public:
   /** @return true when this was the last attached runtime. */
   bool detach(const WebServerRuntime *runtime) {
     std::lock_guard lock{mutex_};
-    std::erase_if(runtimes_, [runtime](const auto &attached) {
+    const auto erased = std::erase_if(runtimes_, [runtime](const auto &attached) {
       return attached.get() == runtime;
     });
-    return runtimes_.empty();
+    return erased != 0 && runtimes_.empty();
+  }
+
+  void release_io_user() noexcept {
+    bool notify = false;
+    {
+      std::lock_guard lock{mutex_};
+      if (active_io_users_ > 0) {
+        --active_io_users_;
+      }
+      notify = active_io_users_ <= 1;
+    }
+    if (notify) {
+      teardown_cv_.notify_all();
+    }
+  }
+
+  void wait_for_other_io_users() {
+    std::unique_lock lock{mutex_};
+    teardown_cv_.wait(lock, [this] { return active_io_users_ <= 1; });
+  }
+
+  void begin_io_teardown() {
+    std::unique_lock lock{mutex_};
+    teardown_cv_.wait(lock, [this] { return active_io_users_ <= 1; });
+    io_stopping_ = true;
   }
 
   void ensure_listening();
@@ -781,7 +808,14 @@ private:
   std::atomic<std::size_t> pending_accept_ops_{0};
   std::atomic<std::size_t> open_connections_{0};
   std::array<std::atomic<std::size_t>, 2> pause_counts_{};
+  std::mutex lifecycle_mutex_{};
   std::mutex mutex_{};
+  std::condition_variable teardown_cv_{};
+  // Counts attached/stopping runtimes and active parked-resume invocations
+  // that still own io_context_-backed objects or may post to io_context_.
+  // Final teardown waits until only the last detacher remains.
+  std::size_t active_io_users_{0};
+  bool io_stopping_{false};
   // Owning (P1): a connection's asynchronous callbacks may outlive one
   // attachee's stop when the peer stalls its close handshake, so runtimes
   // stay alive until every reference (match results, WS connections, queued
@@ -977,9 +1011,10 @@ public:
     return atomic_load_routes(&ws_routes_);
   }
 
-  [[nodiscard]] Int register_pending(const std::shared_ptr<PendingTarget> &target);
+  [[nodiscard]] std::optional<Int>
+  register_pending(const std::shared_ptr<PendingTarget> &target);
   void unregister_pending(Int request_id) noexcept;
-  [[nodiscard]] Int register_ws_connection(
+  [[nodiscard]] std::optional<Int> register_ws_connection(
       const std::shared_ptr<ServerConnection> &connection);
   void unregister_ws_connection(Int connection_id) noexcept;
 
@@ -1079,6 +1114,7 @@ private:
   std::vector<std::tuple<HttpMethod, std::string, Value, DateTime>> ws_master_{};
 
   std::mutex pending_mutex_{};
+  bool registration_closed_{false};
   struct Pending {
     // Owning: between dispatch and the graph's answer no async operation
     // holds the transport target, so the pending registry keeps it alive
@@ -1603,7 +1639,8 @@ private:
 // Listener implementation
 
 void WebListener::ensure_listening() {
-  if (listening_.exchange(true)) {
+  std::lock_guard lock{lifecycle_mutex_};
+  if (listening_.load(std::memory_order_acquire)) {
     return;
   }
   auto rollback = make_scope_exit<true>([this] {
@@ -1622,11 +1659,13 @@ void WebListener::ensure_listening() {
   bound_port_.store(acceptor_->local_endpoint().port(),
                     std::memory_order_release);
   accepting_.store(true, std::memory_order_release);
+  listening_.store(true, std::memory_order_release);
   rollback.release();
   accept_next();
 }
 
 void WebListener::start_io() {
+  std::lock_guard lock{lifecycle_mutex_};
   if (!threads_.empty() || !io_context_) {
     return;
   }
@@ -1872,8 +1911,12 @@ void WebListener::set_reads_paused(ReadTier tier, const void *token,
                                    bool paused) {
   const auto index = static_cast<std::size_t>(tier);
   std::vector<std::function<void()>> parked;
+  bool acquired_io_user = false;
   {
     std::lock_guard lock{mutex_};
+    if (io_stopping_) {
+      return;
+    }
     if (paused) {
       // Only attached runtimes may pause: a watermark callback racing a
       // stop() could otherwise re-add the departing runtime's token after
@@ -1899,7 +1942,18 @@ void WebListener::set_reads_paused(ReadTier tier, const void *token,
       return;
     }
     parked.swap(parked_[index]);
+    if (!parked.empty()) {
+      ++active_io_users_;
+      acquired_io_user = true;
+    }
   }
+  if (!acquired_io_user) {
+    return;
+  }
+  const auto release = make_scope_exit([this, &parked] {
+    parked.clear();
+    release_io_user();
+  });
   for (auto &resume : parked) {
     resume();
   }
@@ -2021,11 +2075,15 @@ void WebServerRuntime::start() {
     }
     listener_->start_io();
   } catch (...) {
-    if (ListenerRegistry::instance().release(listener_, this)) {
-      listener_->stop_io();
-      listener_->teardown_io();
+    if (auto listener = std::exchange(listener_, {})) {
+      const auto io_user_guard =
+          make_scope_exit([&listener] { listener->release_io_user(); });
+      if (ListenerRegistry::instance().release(listener, this)) {
+        listener->begin_io_teardown();
+        listener->stop_io();
+        listener->teardown_io();
+      }
     }
-    listener_.reset();
     throw;
   }
   started_ = true;
@@ -2094,12 +2152,17 @@ void WebServerRuntime::stop() noexcept {
   started_ = false;
   stopping_.store(true, std::memory_order_release);
   try {
-    if (listener_) {
+    if (auto listener = std::exchange(listener_, {})) {
+      // Release this runtime's IO-user count only after its timers and pending
+      // registry have dropped every io_context_-backed object.
+      const auto io_user_guard =
+          make_scope_exit([&listener] { listener->release_io_user(); });
+
       // Cancel the runtime-owned timers while the listener's io pool is
       // still running.  Timer callbacks pass their own timer/listener captures
       // rather than reading member handles, so stop() can take ownership of
       // the member handles without racing the Asio strand and destroy them
-      // before listener_->teardown_io() destroys io_context_ and its services.
+      // before listener->teardown_io() destroys io_context_ and its services.
       auto sweep_timer = std::exchange(sweep_timer_, {});
       auto stats_timer = std::exchange(stats_timer_, {});
       const auto cancel_timer = [](const auto &timer) {
@@ -2115,22 +2178,27 @@ void WebServerRuntime::stop() noexcept {
       // (1) stop intake, (2) 503 pending + drain, (3) WS Close(1001),
       // (4) cancel + join IO, (5) admission budget last (RFC 0024, lifecycle).
       const bool last =
-          ListenerRegistry::instance().release(listener_, this);
+          ListenerRegistry::instance().release(listener, this);
 
       // Withdraw this runtime's pause tokens AFTER detaching: from here the
       // listener refuses new pauses from this runtime, so a watermark
       // callback racing this stop cannot re-add the token that
       // admission stop below would orphan (review P1).
-      listener_->set_reads_paused(WebListener::ReadTier::Http, this, false);
-      listener_->set_reads_paused(WebListener::ReadTier::Ws, this, false);
+      listener->set_reads_paused(WebListener::ReadTier::Http, this, false);
+      listener->set_reads_paused(WebListener::ReadTier::Ws, this, false);
 
+      std::map<Int, Pending> cleared_pending;
       {
-        // The pending and WS registries are bookkeeping only from here;
-        // retirement itself reaches EVERY live connection through the
-        // listener, so streams still blocked before dispatch retire too
-        // (review P1).
+        // Close pending and WS registration atomically before retiring
+        // connections so a late body completion on natural graph expiry cannot
+        // repopulate pending_ with an owning connection reference that outlives
+        // listener->teardown_io(). Keep the swapped-out targets alive across
+        // retire_runtime_connections so unanswered HTTP/1.1 connections still
+        // receive their 503 retirement, then release them while io_context_ is
+        // live.
         std::lock_guard lock{pending_mutex_};
-        pending_.clear();
+        registration_closed_ = true;
+        cleared_pending.swap(pending_);
         ws_connections_.clear();
       }
       // Retirement completion barrier: the barrier is captured by every
@@ -2139,7 +2207,8 @@ void WebServerRuntime::stop() noexcept {
       // on other attachees' live connections (review P1).
       const std::shared_ptr<const void> barrier =
           std::make_shared<const int>(0);
-      listener_->retire_runtime_connections(this, barrier);
+      listener->retire_runtime_connections(this, barrier);
+      cleared_pending.clear();
       {
         const auto retire_deadline = std::chrono::steady_clock::now() +
                                      config_->shutdown_drain_timeout;
@@ -2151,38 +2220,46 @@ void WebServerRuntime::stop() noexcept {
         }
       }
       if (last) {
+        // Coordinate with any concurrent non-last detachers sharing this
+        // listener before shutting down remaining connections and stopping IO:
+        // every other stopping runtime must finish retiring, clearing its
+        // pending map, and releasing its steady_timers while io_context_ and
+        // its workers are still live.
+        listener->wait_for_other_io_users();
+
         // The listener is going away: every live connection — idle ones
         // included — gets its orderly shutdown (GOAWAY on h2), and only
         // then is the connection/acceptor/timer drain awaited.  A non-last
         // stop must NOT wait on listener-wide connections that stay open
         // serving the other attachees (review P1); its 503s flush on the
         // live io pool.
-        listener_->shutdown_connections();
+        listener->shutdown_connections();
         const auto deadline = std::chrono::steady_clock::now() +
                               config_->shutdown_drain_timeout;
         while (std::chrono::steady_clock::now() < deadline &&
-               (listener_->open_connections() != 0 ||
-                listener_->accept_pending() ||
+               (listener->open_connections() != 0 ||
+                listener->accept_pending() ||
                 // Only this stop frame retains a reference to each timer once
                 // posted cancellations and wait handlers have drained.
                 (sweep_timer && sweep_timer.use_count() > 1) ||
                 (stats_timer && stats_timer.use_count() > 1))) {
           std::this_thread::sleep_for(std::chrono::milliseconds{10});
         }
-        // Join IO worker threads while io_context_ is still alive, release
-        // our timer handles while deadline_timer_service and
+        // Wait for any in-flight watermark resume callbacks and block new ones,
+        // join IO worker threads while io_context_ is still alive, release our
+        // timer handles while deadline_timer_service and
         // strand_executor_service still exist, and then tear down io_context_
         // so any handlers stranded by a drain timeout release their listener
         // references cleanly.
-        listener_->stop_io();
+        listener->begin_io_teardown();
+        listener->stop_io();
         sweep_timer.reset();
         stats_timer.reset();
-        listener_->teardown_io();
+        listener->teardown_io();
       } else {
         sweep_timer.reset();
         stats_timer.reset();
       }
-      listener_.reset();
     }
   } catch (...) {
   }
@@ -2288,10 +2365,13 @@ void WebServerRuntime::apply_ws_routes(std::vector<SubscriptionBinding> added,
   }
 }
 
-Int WebServerRuntime::register_pending(
+std::optional<Int> WebServerRuntime::register_pending(
     const std::shared_ptr<PendingTarget> &target) {
-  const Int request_id = ++process_request_ids;
   std::lock_guard lock{pending_mutex_};
+  if (registration_closed_) {
+    return std::nullopt;
+  }
+  const Int request_id = ++process_request_ids;
   pending_[request_id] =
       Pending{target, std::chrono::steady_clock::now() +
                           config_->request_timeout};
@@ -2299,14 +2379,23 @@ Int WebServerRuntime::register_pending(
 }
 
 void WebServerRuntime::unregister_pending(Int request_id) noexcept {
-  std::lock_guard lock{pending_mutex_};
-  pending_.erase(request_id);
+  std::shared_ptr<PendingTarget> dropped;
+  {
+    std::lock_guard lock{pending_mutex_};
+    if (const auto found = pending_.find(request_id); found != pending_.end()) {
+      dropped = std::move(found->second.target);
+      pending_.erase(found);
+    }
+  }
 }
 
-Int WebServerRuntime::register_ws_connection(
+std::optional<Int> WebServerRuntime::register_ws_connection(
     const std::shared_ptr<ServerConnection> &connection) {
-  const Int connection_id = ++process_request_ids;
   std::lock_guard lock{pending_mutex_};
+  if (registration_closed_) {
+    return std::nullopt;
+  }
+  const Int connection_id = ++process_request_ids;
   ws_connections_[connection_id] = connection;
   return connection_id;
 }
@@ -2870,7 +2959,7 @@ void ServerConnection::read_body(MatchedRoute matched) {
   const auto on_read = asio::bind_executor(
       strand_,
       [self = shared_from_this(), held](beast::error_code ec, std::size_t) {
-        if (ec) {
+        if (ec || self->shutting_down_) {
           self->release_admission();
           self->close();
           return;
@@ -2995,10 +3084,18 @@ Value ServerConnection::build_server_request(const MatchedRoute &matched,
 
 void ServerConnection::dispatch_http(MatchedRoute matched, bool keep_alive) {
   const std::shared_ptr<WebServerRuntime> runtime = matched.runtime;
-  const Int request_id = runtime->register_pending(shared_from_this());
+  const auto request_id = runtime->register_pending(shared_from_this());
+  if (!request_id.has_value()) {
+    release_admission();
+    request_ = http::request<http::string_body>{};
+    decoded_path_ = std::string{};
+    send_simple_response(http::status::service_unavailable,
+                         "server shutting down", false);
+    return;
+  }
   std::size_t retained_bytes = 0;
   Value server_request =
-      build_server_request(matched, request_id, retained_bytes);
+      build_server_request(matched, *request_id, retained_bytes);
   // The reserved send consumes the admission taken before the body read;
   // capacity was decided there, so no retry can retain a body outside the
   // standard push-source queue (review P1). It fails only once graph teardown
@@ -3009,12 +3106,14 @@ void ServerConnection::dispatch_http(MatchedRoute matched, bool keep_alive) {
   admitted_runtime_.reset();
   admitted_bytes_ = 0;
   if (!pushed) {
-    runtime->unregister_pending(request_id);
+    runtime->unregister_pending(*request_id);
+    request_ = http::request<http::string_body>{};
+    decoded_path_ = std::string{};
     send_simple_response(http::status::service_unavailable,
                          "server shutting down", false);
     return;
   }
-  pending_request_id_ = request_id;
+  pending_request_id_ = *request_id;
   request_keep_alive_ = keep_alive;
   pending_is_head_ = request_.method() == http::verb::head;
   // The graph value owns its copies; drop the transport's source message
@@ -3300,13 +3399,19 @@ void ServerConnection::send_file_response(http::status status, std::string path,
 
 void ServerConnection::accept_ws(MatchedRoute matched) {
   const std::shared_ptr<WebServerRuntime> runtime = matched.runtime;
+  const auto connection_id = runtime->register_ws_connection(shared_from_this());
+  if (!connection_id.has_value()) {
+    send_simple_response(http::status::service_unavailable,
+                         "server shutting down", false);
+    return;
+  }
   serving_runtime_ = runtime.get();
   ws_runtime_ = runtime;
   ws_route_snapshot_ = matched.snapshot;
   ws_route_ = matched.route;
   ws_generation_ = matched.generation;
   ws_route_weight_ = route_weight(*ws_route_);
-  ws_connection_id_ = runtime->register_ws_connection(shared_from_this());
+  ws_connection_id_ = *connection_id;
 
   const auto &config = runtime->config();
   websocket::stream_base::timeout timeout{};
@@ -4379,10 +4484,15 @@ void H2Driver::maybe_dispatch(std::int32_t stream_id) {
   }
   Stream &stream = found->second;
   if (!stream.admitted || !stream.end_stream_seen ||
-      stream.unaccounted != 0 || stream.request_id >= 0) {
+      stream.unaccounted != 0 || stream.request_id >= 0 || stream.discarding) {
     return;
   }
   const std::shared_ptr<WebServerRuntime> runtime = stream.matched.runtime;
+  const auto request_id = runtime->register_pending(shared_from_this());
+  if (!request_id.has_value()) {
+    respond_transport(stream_id, 503, "server shutting down");
+    return;
+  }
   const auto &b = runtime->bindings();
   if (connection_id_ < 0) {
     connection_id_ = runtime->allocate_connection_id();
@@ -4431,11 +4541,10 @@ void H2Driver::maybe_dispatch(std::int32_t stream_id) {
   stream.decoded_path = std::string{};
   stream.matched.params.clear();
   stream.matched.params.shrink_to_fit();
-  const Int request_id = runtime->register_pending(shared_from_this());
   Value server_request =
       build_on(b.server_request,
                {
-                   {"request_id", b.number(request_id)},
+                   {"request_id", b.number(*request_id)},
                    {"connection_id", b.number(connection_id_)},
                    {"stream_id", b.number(Int{stream_id})},
                    {"request", std::move(request)},
@@ -4447,15 +4556,15 @@ void H2Driver::maybe_dispatch(std::int32_t stream_id) {
       stream.matched.route->clone(), stream.matched.generation,
       std::move(server_request), retained, reserved);
   if (!pushed) {
-    runtime->unregister_pending(request_id);
+    runtime->unregister_pending(*request_id);
     respond_transport(stream_id, 503, "server shutting down");
     return;
   }
   stream.target = std::string{};
   stream.matched.route = nullptr;
   stream.matched.snapshot.reset();
-  stream.request_id = request_id;
-  request_to_stream_[request_id] = stream_id;
+  stream.request_id = *request_id;
+  request_to_stream_[*request_id] = stream_id;
 }
 
 void H2Driver::respond_transport(std::int32_t stream_id, int status,
