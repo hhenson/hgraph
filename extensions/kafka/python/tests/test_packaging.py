@@ -3,12 +3,16 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import tomllib
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+
+import pytest
+import yaml
 
 EXTENSION_ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY_ROOT = EXTENSION_ROOT.parents[1]
@@ -656,3 +660,113 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists():
             text=True,
         )
         assert malformed.stdout.strip() == "true"
+
+
+def test_native_workflow_fabric_kafka_gate_handles_unreadable_event_file(
+    tmp_path: Path,
+):
+    if sys.platform == "win32":
+        pytest.skip("native-cpp fabric-kafka-gate step runs under Linux bash")
+    bash = shutil.which("bash")
+    assert bash is not None, "bash is required to execute the workflow step"
+
+    workflow = yaml.safe_load(
+        (REPOSITORY_ROOT / ".github/workflows/native-cpp.yml").read_text()
+    )
+    steps = workflow["jobs"]["native-cpp"]["steps"]
+    gate_step = next(
+        (step for step in steps if step.get("id") == "fabric-kafka-gate"),
+        None,
+    )
+    assert gate_step is not None
+    step_script = gate_step["run"]
+
+    base_pr = {
+        "number": 1960,
+        "changed_files": 1,
+        "head": {"sha": "a" * 40},
+        "base": {"sha": "0" * 40},
+    }
+
+    class _UnrelatedPRHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlsplit(self.path)
+            payload = (
+                [{"filename": "docs/source/index.rst"}]
+                if parsed.path.endswith("/files")
+                else base_pr
+            )
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    shim_bin = tmp_path / "bin"
+    shim_bin.mkdir()
+    (shim_bin / "python3").symlink_to(sys.executable)
+
+    def run_step(event_path: Path) -> tuple[subprocess.CompletedProcess[str], str]:
+        output_file = tmp_path / f"github-output-{event_path.name}.txt"
+        output_file.write_text("", encoding="utf-8")
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{shim_bin}{os.pathsep}{env.get('PATH', '')}",
+                "EVENT_NAME": "pull_request",
+                "GITHUB_EVENT_PATH": str(event_path),
+                "GITHUB_OUTPUT": str(output_file),
+                "GITHUB_REPOSITORY": "hhenson/hgraph",
+                "GITHUB_API_URL": f"http://127.0.0.1:{server.server_port}",
+                "GITHUB_TOKEN": "test-token",
+            }
+        )
+        completed = subprocess.run(
+            [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", step_script],
+            cwd=REPOSITORY_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        return completed, output_file.read_text(encoding="utf-8")
+
+    server = HTTPServer(("127.0.0.1", 0), _UnrelatedPRHandler)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        readable = tmp_path / "readable-event.json"
+        readable.write_text(
+            json.dumps({"pull_request": base_pr}), encoding="utf-8"
+        )
+        ok_proc, ok_out = run_step(readable)
+        assert ok_proc.returncode == 0, ok_proc.stderr
+        assert "run=false\n" in ok_out
+
+        missing_proc, missing_out = run_step(tmp_path / "missing-event.json")
+        assert missing_proc.returncode == 0, missing_proc.stderr
+        assert "run=true\n" in missing_out
+
+        unreadable = tmp_path / "unreadable-event.json"
+        unreadable.write_text(
+            json.dumps({"pull_request": base_pr}), encoding="utf-8"
+        )
+        unreadable.chmod(0o000)
+        try:
+            assert unreadable.is_file()
+            if os.geteuid() != 0:
+                with pytest.raises(PermissionError):
+                    unreadable.open("r", encoding="utf-8")
+                proc, out = run_step(unreadable)
+                assert proc.returncode == 0, proc.stderr
+                assert "run=true\n" in out
+        finally:
+            unreadable.chmod(0o600)
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()

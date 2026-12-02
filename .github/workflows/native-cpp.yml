@@ -161,9 +161,13 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
+          run_gate=""
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$GITHUB_EVENT_PATH" ] && [ -f "$GITHUB_EVENT_PATH" ]; then
-            run_gate="$(python3 tools/ci_path_gate.py --tier fabric-kafka --event-name "$EVENT_NAME" --github-event-stdin < "$GITHUB_EVENT_PATH")"
-          else
+            if ! run_gate="$( ( python3 tools/ci_path_gate.py --tier fabric-kafka --event-name "$EVENT_NAME" --github-event-stdin < "$GITHUB_EVENT_PATH" ) )"; then
+              run_gate=""
+            fi
+          fi
+          if [ "$run_gate" != "true" ] && [ "$run_gate" != "false" ]; then
             run_gate="$(python3 tools/ci_path_gate.py --tier fabric-kafka --event-name "$EVENT_NAME" --truncated)"
           fi
           echo "run=$run_gate" >> "$GITHUB_OUTPUT"
