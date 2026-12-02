@@ -208,6 +208,11 @@ namespace hgraph
         {
             throw std::logic_error("TSLOutputView::resize requires a dynamic TSL output");
         }
+        if (view_.forwarding())
+        {
+            list.resize(size, evaluation_time);
+            return;
+        }
         if (list.size() == size) {
             // The extent starts at zero even before the list owns a value.
             if (size == 0 && !view_.valid()) { base.begin_mutation(evaluation_time).mark_empty_delta(); }
