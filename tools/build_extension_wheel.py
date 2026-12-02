@@ -100,7 +100,8 @@ def build_extension(package: str, *, manylinux: bool) -> None:
     ])
     subprocess.check_call([
         sys.executable, "-m", "pytest",
-        str(ROOT / "extensions" / package / "python/tests"), "-q", "-m", "not wip",
+        str(ROOT / "extensions" / package / "python/tests"),
+        "-q", "-m", "not wip and not integration",
     ], cwd=ROOT)
 
 

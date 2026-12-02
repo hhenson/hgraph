@@ -15,6 +15,14 @@ assert AUDIT_SPEC is not None and AUDIT_SPEC.loader is not None
 AUDIT_MODULE = importlib.util.module_from_spec(AUDIT_SPEC)
 AUDIT_SPEC.loader.exec_module(AUDIT_MODULE)
 
+PATH_GATE_SPEC = importlib.util.spec_from_file_location(
+    "hgraph_ci_path_gate",
+    REPOSITORY_ROOT / "tools" / "ci_path_gate.py",
+)
+assert PATH_GATE_SPEC is not None and PATH_GATE_SPEC.loader is not None
+PATH_GATE_MODULE = importlib.util.module_from_spec(PATH_GATE_SPEC)
+PATH_GATE_SPEC.loader.exec_module(PATH_GATE_MODULE)
+
 
 def _load(path: Path) -> dict:
     return tomllib.loads(path.read_text())
@@ -156,3 +164,71 @@ def test_ci_builds_and_tests_separate_kafka_artifacts():
         assert dependency in wheel_workflows
     assert '"scikit-build-core>=0.11"' not in wheel_workflows
     assert '"pyarrow>=26,<27"' not in wheel_workflows
+
+
+def test_kafka_integration_tier_is_path_gated_and_excluded_from_default_wheel_suites():
+    assert PATH_GATE_MODULE.should_run(
+        "kafka", ["extensions/kafka/src/librdkafka_service.cpp"]
+    )
+    assert PATH_GATE_MODULE.should_run(
+        "kafka", ["extensions/kafka/python/tests/test_runtime.py"]
+    )
+    assert PATH_GATE_MODULE.should_run(
+        "kafka", ["python/hgraph/adaptors/kafka/__init__.py"]
+    )
+    assert PATH_GATE_MODULE.should_run(
+        "kafka", [".github/workflows/test-kafka-integration.yml"]
+    )
+    assert not PATH_GATE_MODULE.should_run(
+        "kafka",
+        [
+            "extensions/web/src/client.cpp",
+            "tests/cpp/test_graph_executor.cpp",
+        ],
+    )
+    assert not PATH_GATE_MODULE.should_run(
+        "kafka", ["extensions/kafka_other/README.md"]
+    )
+    assert PATH_GATE_MODULE.should_run(
+        "kafka", ["extensions/web/src/client.cpp"], event_name="push"
+    )
+    assert PATH_GATE_MODULE.should_run(
+        "kafka", ["extensions/web/src/client.cpp"], truncated=True
+    )
+
+    test_workflow = (
+        REPOSITORY_ROOT / ".github/workflows/test-platform-wheel.yml"
+    ).read_text()
+    extension_builder = (
+        REPOSITORY_ROOT / "tools/build_extension_wheel.py"
+    ).read_text()
+    release_workflow = (
+        REPOSITORY_ROOT / ".github/workflows/release-wheels.yml"
+    ).read_text()
+    integration_workflow = (
+        REPOSITORY_ROOT / ".github/workflows/test-kafka-integration.yml"
+    ).read_text()
+
+    assert '-m "not wip and not integration"' in test_workflow
+    assert '"not wip and not integration"' in extension_builder
+    assert "tools/ci_path_gate.py" in release_workflow
+    assert "run-kafka-integration" in release_workflow
+    for job in (
+        "test-windows-kafka-integration",
+        "test-macos-kafka-integration",
+        "test-linux-kafka-integration",
+    ):
+        assert f"  {job}:\n" in release_workflow
+    assert "uses: ./.github/workflows/test-kafka-integration.yml" in release_workflow
+    assert "extensions/kafka/python/tests" in integration_workflow
+    assert "-q -m integration" in integration_workflow
+
+    runtime_tests = (
+        EXTENSION_ROOT / "python" / "tests" / "test_runtime.py"
+    ).read_text()
+    assert (
+        '@pytest.mark.integration\n'
+        '@pytest.mark.parametrize("clock", ["ARRIVAL", "RECORD_TIMESTAMP"])\n'
+        '@pytest.mark.parametrize("assignment", ["INDEPENDENT", "GROUP"])\n'
+        'def test_disconnect_preserves_initial_recovery_and_live_position('
+    ) in runtime_tests
