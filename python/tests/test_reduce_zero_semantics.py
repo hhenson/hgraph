@@ -34,7 +34,7 @@ See issue #44 and the documented reduce deviations in
 import pytest
 
 import hgraph as hg
-from hgraph import TS, TSD, TSS, graph
+from hgraph import TS, TSD, TSL, TSS, Size, graph
 from hgraph.test import eval_node
 
 
@@ -510,6 +510,47 @@ def test_ordered_reduce_resolves_selected_reference_zero():
         [1_000, None],
         [False, True],
     ) == [103, 1_003]
+
+
+@hg.compute_node
+def _select_reference_zero(
+    select_right: TS[bool], left: hg.REF[TS[int]], right: hg.REF[TS[int]]
+) -> hg.REF[TS[int]]:
+    return (right if select_right.value else left).value
+
+
+def test_ordered_fixed_tsl_reduce_resolves_selected_reference_zero():
+    @graph
+    def ordered_reduce(
+        values: TSL[TS[int], Size[2]], left: TS[int], right: TS[int], select_right: TS[bool]
+    ) -> TS[int]:
+        zero = _select_reference_zero(select_right, left, right)
+        return hg.reduce(hg.add_, values, zero, is_associative=False)
+
+    assert eval_node(
+        ordered_reduce,
+        [(1, 2), (3, 4)],
+        [100, None],
+        [1_000, None],
+        [False, True],
+    ) == [3, 7]
+
+
+def test_ordered_dynamic_tsl_reduce_resolves_selected_reference_zero():
+    @graph
+    def ordered_reduce(
+        values: TSL[TS[int], Size[-1]], left: TS[int], right: TS[int], select_right: TS[bool]
+    ) -> TS[int]:
+        zero = _select_reference_zero(select_right, left, right)
+        return hg.reduce(hg.add_, values, zero, is_associative=False)
+
+    assert eval_node(
+        ordered_reduce,
+        [(1, 2), (3, 4)],
+        [100, None],
+        [1_000, None],
+        [False, True],
+    ) == [103, 1_007]
 
 
 # R4-F1: the output follows the combiner's own endpoint. A combiner that returns

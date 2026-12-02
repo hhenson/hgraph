@@ -455,7 +455,7 @@ namespace hgraph::stdlib
                 {
                     return;
                 }
-                bind_graph_output(resolution, context.args[2].port.schema, "V");
+                bind_output_like_arg(resolution, context, 2, "V");
             }
 
             static WiringPortRef compose(Wiring &w,
@@ -895,7 +895,7 @@ namespace hgraph::stdlib
                 if (!output_bound(resolution) && context.args.size() >= 3 &&
                     context.args[2].kind == WiringArg::Kind::TimeSeries)
                 {
-                    bind_graph_output(resolution, context.args[2].port.schema, "V");
+                    bind_output_like_arg(resolution, context, 2, "V");
                 }
             }
 
