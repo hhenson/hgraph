@@ -30,6 +30,23 @@ namespace hgraph
             return sampled;
         }
 
+        /** True when this link, or a link it forwards through (a from-REF
+            alternative that retargeted), sampled its source at ``time``. A
+            REF retarget of a list records on the alternative's own link, not
+            on the consumer's, so the consumer's link alone never sees it. */
+        [[nodiscard]] bool sampled_through_chain(const detail::TSInputTargetLinkStorage *link,
+                                                 DateTime time) noexcept
+        {
+            while (link != nullptr)
+            {
+                if (link->last_sample_time == time) { return true; }
+                if (link->tracks_keyed_producer()) { break; }
+                auto target = link->target_view();
+                link = detail::target_link_storage(target);
+            }
+            return false;
+        }
+
         [[nodiscard]] detail::TSInputTargetActiveNode *target_root_marker() noexcept
         {
             static detail::TSInputTargetActiveNode marker{};
@@ -670,7 +687,7 @@ namespace hgraph
         // Sampling is an explicit input event even when a child notification
         // stamped the producer at the same evaluation time.
         return link != nullptr &&
-               ((evaluation_time_ != MIN_DT && link->last_sample_time == evaluation_time_) ||
+               ((evaluation_time_ != MIN_DT && sampled_through_chain(link, evaluation_time_)) ||
                 link->tracking.last_modified_time > data.last_modified_time() ||
                 (evaluation_time_ != MIN_DT && structural_sample_time(link) == evaluation_time_));
     }

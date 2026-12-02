@@ -1418,7 +1418,14 @@ namespace hgraph::detail
         }
         const bool had_value = bound() && target_view().has_current_value();
         bind_impl(schema, output, MIN_DT, false, false);
-        if (output.data_view().has_current_value()) { record_target_modified(modified_time); }
+        if (output.data_view().has_current_value())
+        {
+            // The retarget samples a live source: record it as a sampled rebind
+            // (distinct from the source's own modification) so a consumer of a
+            // collection can tell it from a tick in the new target (#1947).
+            last_sample_time = modified_time;
+            record_target_modified(modified_time);
+        }
         else if (had_value) { tracking.observers.notify(modified_time); }
     }
 

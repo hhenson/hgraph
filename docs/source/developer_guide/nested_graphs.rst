@@ -1153,12 +1153,14 @@ input(s) — an operator like the rest of the family
   inputs and grows — or truncates — its dynamic TSL output in place without
   child graphs. Arbitrary graph/node functions select the slot-backed indexed
   runtime above.  Per element, the kernel reruns only when an input element
-  ticked or its output is not yet valid.  A multiplexed list input that is
-  modified without a delta is a ``REF<TSL>`` retarget to another already-published
-  list: the new target's elements keep their earlier modified times, so every
-  element reruns on that cycle (hgraph#1947).  A retarget that coincides with
-  an element tick in the new target publishes a delta, so it is not seen as a
-  retarget; the untouched elements keep their previous results until they tick.
+  ticked or its output is not yet valid.  A multiplexed list input whose
+  ``REF<TSL>`` source retargeted to another already-published list this cycle
+  (``TSInputView::delta_is_sampled_rebind()``, true whether or not the new
+  target also ticked) reruns every element: the new target's elements keep their
+  earlier modified times, so they would otherwise read as unmodified
+  (hgraph#1947).  The from-REF alternative records the retarget as a sampled
+  rebind on its own link (``bind_current_value`` sets ``last_sample_time``), and
+  the consumer's rebind query follows the forwarding chain to it.
 
 Tests: ``tests/cpp/test_map.cpp`` and
 ``python/tests/test_python_authoring.py``. Keyed create/destroy churn is

@@ -3517,18 +3517,16 @@ namespace hgraph::stdlib
                     std::vector<ValueView> values;
                     values.reserve(multiplexed.size());
                     // A list input that retargeted to another already-valid
-                    // list (a REF<TSL> switching between populated lists) is
-                    // modified, yet its target published nothing this cycle:
-                    // the elements keep the new target's earlier modified
-                    // times, so none reads as modified. A modified list with
-                    // no delta is that sampled rebind, and every element must
-                    // recompute (#1947).
+                    // list (a REF<TSL> switching between populated lists) is a
+                    // sampled rebind: the elements keep the new target's
+                    // earlier modified times, so those that did not tick read
+                    // as unmodified. Every element must recompute, whether or
+                    // not the new target also ticked this cycle (#1947).
                     bool retargeted = false;
                     for (std::size_t arg = 0; arg < multiplexed.size() && !retargeted; ++arg)
                     {
                         if (!multiplexed[arg]) { continue; }
-                        auto input = bundle[arg];
-                        retargeted = input.valid() && input.modified() && !input.delta_value().has_value();
+                        retargeted = bundle[arg].delta_is_sampled_rebind();
                     }
                     for (std::size_t i = 0; i < runtime_size; ++i)
                     {
