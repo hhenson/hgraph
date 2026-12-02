@@ -46,3 +46,8 @@ sdist.include = [
     "test_package/**",
     "tools/**",
 ]
+
+[tool.pytest.ini_options]
+markers = [
+    "integration: real-time or real-broker integration tests run in path-gated CI jobs",
+]

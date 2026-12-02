@@ -146,7 +146,7 @@ jobs:
           extensions/analytics/python/tests
           extensions/kafka/python/tests
           extensions/web/python/tests
-          -q
+          -q -m "not wip and not integration"
       - name: Build installed Python extension consumer
         if: matrix.python-version == '3.12'
         run: uv run --no-sync --no-build python tests/python_extension_consumer/check.py

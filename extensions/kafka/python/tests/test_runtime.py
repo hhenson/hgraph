@@ -896,6 +896,7 @@ def test_simulation_rejects_asynchronous_or_nondeterministic_subscriptions(
         )
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("clock", ["ARRIVAL", "RECORD_TIMESTAMP"])
 @pytest.mark.parametrize("assignment", ["INDEPENDENT", "GROUP"])
 def test_disconnect_preserves_initial_recovery_and_live_position(clock, assignment):
@@ -943,6 +944,8 @@ def test_disconnect_preserves_initial_recovery_and_live_position(clock, assignme
                 consumer_defaults=kafka.KafkaConsumerDefaults(options=(
                     kafka.KafkaOption("session.timeout.ms", "1000"),
                     kafka.KafkaOption("heartbeat.interval.ms", "100"),
+                    kafka.KafkaOption("reconnect.backoff.ms", "50"),
+                    kafka.KafkaOption("reconnect.backoff.max.ms", "200"),
                 )),
             ),
             path="reconnect",
