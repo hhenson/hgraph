@@ -1183,7 +1183,18 @@ input(s) — an operator like the rest of the family
   single native node.  It discovers the runtime length from its multiplexed
   inputs and grows — or truncates — its dynamic TSL output in place without
   child graphs. Arbitrary graph/node functions select the slot-backed indexed
-  runtime above.
+  runtime above.  Per element, the kernel reruns only when an input element
+  ticked or its output is not yet valid.  A multiplexed list input whose
+  ``REF<TSL>`` source retargeted to another already-published list this cycle
+  (``TSInputView::delta_is_sampled_rebind()``, true whether or not the new
+  target also ticked) reruns every element: the new target's elements keep their
+  earlier modified times, so they would otherwise read as unmodified
+  (hgraph#1947).  The from-REF alternative records the retarget as a sampled
+  rebind on its own link (``bind_current_value`` sets ``last_sample_time``), and
+  the consumer's rebind query follows the forwarding chain to it.  The behavior
+  contract is the sampled-bind rule (TS-14) and the ``LIST-MAP-RETARGET``
+  scenario in ``external/hgraph_spec/runtime`` (``cases_growing_lists.md``,
+  hgraph_spec#188).
 
 Tests: ``tests/cpp/test_map.cpp`` and
 ``python/tests/test_python_authoring.py``. Keyed create/destroy churn is
