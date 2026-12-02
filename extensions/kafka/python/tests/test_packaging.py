@@ -1,7 +1,14 @@
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
+import json
+import os
 import re
+import subprocess
+import sys
+import threading
 import tomllib
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 EXTENSION_ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY_ROOT = EXTENSION_ROOT.parents[1]
@@ -242,15 +249,18 @@ def test_kafka_integration_tier_is_path_gated_and_excluded_from_default_wheel_su
 
 def test_fabric_kafka_broker_conformance_is_path_gated_in_native_ci():
     for selected_path in (
+        "CMakeLists.txt",
         "extensions/fabric/src/kafka.cpp",
         "extensions/fabric/tests/test_kafka.cpp",
         "extensions/fabric/tools/run_kafka_broker_conformance.py",
         "extensions/kafka/src/librdkafka_service.cpp",
         "extensions/persistence/src/memory_store.cpp",
+        "include/hgraph/lib/testing/runtime_support.h",
         "include/hgraph/runtime/push_source_node.h",
         "src/hgraph/runtime/executor.cpp",
         "include/hgraph/types/service_wiring.h",
         "src/hgraph/types/service_runtime.cpp",
+        "include/hgraph/util/environment.h",
         "tools/ci_path_gate.py",
         ".github/workflows/native-cpp.yml",
     ):
@@ -272,6 +282,7 @@ def test_fabric_kafka_broker_conformance_is_path_gated_in_native_ci():
     assert not PATH_GATE_MODULE.should_run(
         "fabric-kafka", ["extensions/fabric_other/README.md"]
     )
+    assert PATH_GATE_MODULE.should_run("fabric-kafka", [])
     assert PATH_GATE_MODULE.should_run(
         "fabric-kafka", ["extensions/web/src/client.cpp"], event_name="push"
     )
@@ -284,5 +295,279 @@ def test_fabric_kafka_broker_conformance_is_path_gated_in_native_ci():
     ).read_text()
     assert "pull-requests: read" in native_workflow
     assert "--tier fabric-kafka" in native_workflow
+    assert '--github-event-path "$GITHUB_EVENT_PATH"' in native_workflow
     assert "steps.fabric-kafka-gate.outputs.run == 'true'" in native_workflow
     assert "run_kafka_broker_conformance.py" in native_workflow
+
+
+def _run_collector_and_gate_cli(
+    tmp_path: Path,
+    *,
+    event_payload: dict,
+    live_pull: dict | None = None,
+    file_pages: dict[int, list[dict]] | None = None,
+    pull_status: int = 200,
+    files_status: int = 200,
+    event_name: str = "pull_request",
+) -> str:
+    pages = file_pages or {}
+
+    class _StubGitHubHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlsplit(self.path)
+            if parsed.path.endswith("/files"):
+                if files_status != 200:
+                    self.send_response(files_status)
+                    self.end_headers()
+                    return
+                page = int(parse_qs(parsed.query).get("page", ["1"])[0])
+                body = json.dumps(pages.get(page, [])).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if pull_status != 200:
+                self.send_response(pull_status)
+                self.end_headers()
+                return
+            body = json.dumps(live_pull).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _StubGitHubHandler)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        event_path = tmp_path / "event.json"
+        event_path.write_text(json.dumps(event_payload), encoding="utf-8")
+        env = os.environ.copy()
+        env.update(
+            {
+                "GITHUB_REPOSITORY": "hhenson/hgraph",
+                "GITHUB_API_URL": f"http://127.0.0.1:{server.server_port}",
+                "GITHUB_TOKEN": "test-token",
+            }
+        )
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(REPOSITORY_ROOT / "tools" / "ci_path_gate.py"),
+                "--tier",
+                "fabric-kafka",
+                "--event-name",
+                event_name,
+                "--github-event-path",
+                str(event_path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        return completed.stdout.strip()
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists(tmp_path: Path):
+    base_pr = {
+        "number": 1960,
+        "changed_files": 1,
+        "head": {"sha": "a" * 40},
+    }
+    base_live = {"changed_files": 1, "head": {"sha": "a" * 40}}
+
+    # Complete unrelated PR skips conformance.
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "unrelated",
+            event_payload={"pull_request": base_pr},
+            live_pull=base_live,
+            file_pages={1: [{"filename": "docs/source/index.rst"}]},
+        )
+        == "false"
+    )
+
+    # Direct build and execution inputs trigger conformance through collector + gate.
+    for path in (
+        "CMakeLists.txt",
+        "include/hgraph/lib/testing/runtime_support.h",
+        "include/hgraph/util/environment.h",
+        "extensions/fabric/tests/test_kafka.cpp",
+    ):
+        assert (
+            _run_collector_and_gate_cli(
+                tmp_path / f"direct-{path.replace('/', '_')}",
+                event_payload={"pull_request": base_pr},
+                live_pull=base_live,
+                file_pages={1: [{"filename": path}]},
+            )
+            == "true"
+        )
+
+    # Short file list (2-file PR, 1-file docs response) fails safe to run conformance.
+    two_file_pr = {**base_pr, "changed_files": 2}
+    two_file_live = {**base_live, "changed_files": 2}
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "short-list",
+            event_payload={"pull_request": two_file_pr},
+            live_pull=two_file_live,
+            file_pages={1: [{"filename": "docs/source/index.rst"}]},
+        )
+        == "true"
+    )
+
+    # Empty response fails safe even when changed_files is 0 or 2.
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "empty-two",
+            event_payload={"pull_request": two_file_pr},
+            live_pull=two_file_live,
+            file_pages={1: []},
+        )
+        == "true"
+    )
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "empty-zero",
+            event_payload={"pull_request": {**base_pr, "changed_files": 0}},
+            live_pull={**base_live, "changed_files": 0},
+            file_pages={1: []},
+        )
+        == "true"
+    )
+
+    # Reviewed revision drift (newer PR push) fails safe to run conformance.
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "head-mismatch",
+            event_payload={"pull_request": base_pr},
+            live_pull={"changed_files": 1, "head": {"sha": "b" * 40}},
+            file_pages={1: [{"filename": "docs/source/index.rst"}]},
+        )
+        == "true"
+    )
+
+    # Count disagreement between event payload and live PR fails safe.
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "count-disagreement",
+            event_payload={"pull_request": two_file_pr},
+            live_pull=base_live,
+            file_pages={1: [{"filename": "docs/source/index.rst"}]},
+        )
+        == "true"
+    )
+
+    # Unavailable PR metadata or file list fails safe to run conformance.
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "files-503",
+            event_payload={"pull_request": base_pr},
+            live_pull=base_live,
+            files_status=503,
+        )
+        == "true"
+    )
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "pull-502",
+            event_payload={"pull_request": base_pr},
+            pull_status=502,
+        )
+        == "true"
+    )
+
+    # Multi-page complete unrelated PR skips conformance; short second page runs it.
+    page1 = [{"filename": f"docs/page1_{i}.rst"} for i in range(100)]
+    page2 = [{"filename": f"docs/page2_{i}.rst"} for i in range(20)]
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "multi-page-complete",
+            event_payload={"pull_request": {**base_pr, "changed_files": 120}},
+            live_pull={**base_live, "changed_files": 120},
+            file_pages={1: page1, 2: page2},
+        )
+        == "false"
+    )
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "multi-page-short",
+            event_payload={"pull_request": {**base_pr, "changed_files": 120}},
+            live_pull={**base_live, "changed_files": 120},
+            file_pages={1: page1, 2: page2[:10]},
+        )
+        == "true"
+    )
+
+    # 3,000-file GitHub API cap fails safe to run conformance.
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "cap-3000",
+            event_payload={"pull_request": {**base_pr, "changed_files": 3000}},
+            live_pull={**base_live, "changed_files": 3000},
+            file_pages={1: page1},
+        )
+        == "true"
+    )
+
+    # Rename where previous_filename matches runs conformance.
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "rename",
+            event_payload={"pull_request": base_pr},
+            live_pull=base_live,
+            file_pages={
+                1: [
+                    {
+                        "filename": "docs/moved.rst",
+                        "previous_filename": "extensions/fabric/README.md",
+                    }
+                ]
+            },
+        )
+        == "true"
+    )
+
+    # Non-PR events always run conformance without contacting the API.
+    assert (
+        _run_collector_and_gate_cli(
+            tmp_path / "push-event",
+            event_payload={},
+            pull_status=500,
+            files_status=500,
+            event_name="push",
+        )
+        == "true"
+    )
+
+    # Missing event file fails safe to run conformance.
+    missing = subprocess.run(
+        [
+            sys.executable,
+            str(REPOSITORY_ROOT / "tools" / "ci_path_gate.py"),
+            "--tier",
+            "fabric-kafka",
+            "--event-name",
+            "pull_request",
+            "--github-event-path",
+            str(tmp_path / "does-not-exist.json"),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert missing.stdout.strip() == "true"

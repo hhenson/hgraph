@@ -4,17 +4,34 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 import fnmatch
+import json
+import os
+from pathlib import Path
+import re
 import sys
+from typing import Any
+from urllib import error as urllib_error
+from urllib import parse as urllib_parse
+from urllib import request as urllib_request
+
+GITHUB_API_MAX_PR_FILES = 3000
+GITHUB_API_PAGE_SIZE = 100
+GITHUB_API_TIMEOUT_SECONDS = 15
+_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 TIER_PATTERNS: dict[str, tuple[str, ...]] = {
     "fabric-kafka": (
+        "CMakeLists.txt",
         "extensions/fabric/**",
         "extensions/kafka/**",
         "extensions/persistence/**",
+        "include/hgraph/lib/testing/runtime_support.h",
         "include/hgraph/runtime/**",
         "include/hgraph/types/**",
+        "include/hgraph/util/environment.h",
         "src/hgraph/runtime/**",
         "src/hgraph/types/**",
         "tools/ci_path_gate.py",
@@ -70,11 +87,150 @@ def should_run(
         raise ValueError(f"unsupported integration tier: {tier}") from None
     if event_name != "pull_request" or truncated:
         return True
+    normalized_paths = [
+        normalized
+        for path in changed_paths
+        if (normalized := _normalize(path))
+    ]
+    if not normalized_paths:
+        return True
     return any(
         _matches(path, pattern)
-        for path in changed_paths
+        for path in normalized_paths
         for pattern in patterns
     )
+
+
+def _is_non_negative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _validated_api_base(api_url: str) -> str:
+    parsed = urllib_parse.urlsplit(api_url.rstrip("/"))
+    if parsed.scheme == "https" and parsed.netloc:
+        return parsed.geturl()
+    if (
+        parsed.scheme == "http"
+        and parsed.hostname in _LOOPBACK_HOSTS
+        and parsed.netloc
+    ):
+        return parsed.geturl()
+    raise ValueError(f"unsupported GitHub API URL: {api_url!r}")
+
+
+def _fetch_github_json(url: str, token: str | None) -> Any:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "hgraph-ci-path-gate",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib_request.Request(url, headers=headers)
+    with urllib_request.urlopen(req, timeout=GITHUB_API_TIMEOUT_SECONDS) as resp:
+        if getattr(resp, "status", 200) != 200:
+            raise ValueError(f"unexpected GitHub API status {resp.status}")
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def collect_pull_request_files(
+    event_payload: dict[str, Any],
+    *,
+    repository: str,
+    api_url: str = "https://api.github.com",
+    token: str | None = None,
+    fetch_json: Callable[[str, str | None], Any] | None = None,
+) -> tuple[list[str], bool]:
+    """Collect changed PR paths and report whether the list is incomplete.
+
+    Returns ``(paths, incomplete)``. Any unavailable API response, revision
+    mismatch against the event's reviewed ``pull_request.head.sha``, empty
+    file list, 3,000-file truncation cap, or disagreement with ``changed_files``
+    marks the result ``incomplete=True`` so callers fail safe and run the tier.
+    """
+    fetcher = fetch_json or _fetch_github_json
+    try:
+        if not _REPO_PATTERN.match(repository):
+            return [], True
+        api_base = _validated_api_base(api_url)
+        pull_request = event_payload.get("pull_request")
+        if not isinstance(pull_request, dict):
+            return [], True
+        pull_number = pull_request.get("number")
+        if not _is_non_negative_int(pull_number) or pull_number <= 0:
+            return [], True
+        head = pull_request.get("head")
+        expected_head = head.get("sha") if isinstance(head, dict) else None
+        if not isinstance(expected_head, str) or not expected_head:
+            return [], True
+
+        event_count_raw = pull_request.get("changed_files")
+        event_count = (
+            event_count_raw if _is_non_negative_int(event_count_raw) else None
+        )
+
+        pull_url = f"{api_base}/repos/{repository}/pulls/{pull_number}"
+        live_pull = fetcher(pull_url, token)
+        if not isinstance(live_pull, dict):
+            return [], True
+        live_head_obj = live_pull.get("head")
+        live_head = (
+            live_head_obj.get("sha") if isinstance(live_head_obj, dict) else None
+        )
+        if live_head != expected_head:
+            return [], True
+        live_count = live_pull.get("changed_files")
+        if not _is_non_negative_int(live_count):
+            return [], True
+        if event_count is not None and live_count != event_count:
+            return [], True
+        if live_count == 0 or live_count >= GITHUB_API_MAX_PR_FILES:
+            return [], True
+
+        files: list[Any] = []
+        max_pages = (GITHUB_API_MAX_PR_FILES // GITHUB_API_PAGE_SIZE) + 1
+        for page in range(1, max_pages + 1):
+            files_url = (
+                f"{api_base}/repos/{repository}/pulls/{pull_number}/files"
+                f"?per_page={GITHUB_API_PAGE_SIZE}&page={page}"
+            )
+            page_items = fetcher(files_url, token)
+            if not isinstance(page_items, list):
+                return [], True
+            files.extend(page_items)
+            if len(files) >= GITHUB_API_MAX_PR_FILES:
+                return [], True
+            if len(page_items) < GITHUB_API_PAGE_SIZE:
+                break
+
+        if not files or len(files) != live_count:
+            return [], True
+
+        paths: list[str] = []
+        for entry in files:
+            if not isinstance(entry, dict):
+                return [], True
+            filename = entry.get("filename")
+            if not isinstance(filename, str) or not filename.strip():
+                return [], True
+            paths.append(filename)
+            previous_filename = entry.get("previous_filename")
+            if isinstance(previous_filename, str) and previous_filename.strip():
+                paths.append(previous_filename)
+        return paths, False
+    except (
+        OSError,
+        urllib_error.URLError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as exc:
+        print(
+            f"ci_path_gate: PR file list unavailable ({type(exc).__name__}); "
+            "failing safe to run tier",
+            file=sys.stderr,
+        )
+        return [], True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -83,18 +239,47 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--event-name", default="pull_request")
     parser.add_argument("--truncated", action="store_true")
     parser.add_argument("--stdin", action="store_true")
+    parser.add_argument("--github-event-path")
     parser.add_argument("paths", nargs="*")
     args = parser.parse_args(argv)
 
     paths = list(args.paths)
-    if args.stdin:
+    truncated = args.truncated
+    if args.github_event_path is not None:
+        if args.event_name == "pull_request" and not truncated:
+            try:
+                if not args.github_event_path:
+                    raise ValueError("empty GitHub event path")
+                event_payload = json.loads(
+                    Path(args.github_event_path).read_text(encoding="utf-8")
+                )
+                if not isinstance(event_payload, dict):
+                    raise ValueError("GitHub event payload is not a JSON object")
+                collected_paths, incomplete = collect_pull_request_files(
+                    event_payload,
+                    repository=os.environ.get("GITHUB_REPOSITORY", ""),
+                    api_url=os.environ.get(
+                        "GITHUB_API_URL", "https://api.github.com"
+                    ),
+                    token=os.environ.get("GITHUB_TOKEN"),
+                )
+                paths.extend(collected_paths)
+                truncated = truncated or incomplete
+            except (OSError, ValueError) as exc:
+                print(
+                    f"ci_path_gate: unable to read GitHub event ({type(exc).__name__}); "
+                    "failing safe to run tier",
+                    file=sys.stderr,
+                )
+                truncated = True
+    elif args.stdin:
         paths.extend(line.rstrip("\r\n") for line in sys.stdin)
 
     selected = should_run(
         args.tier,
         paths,
         event_name=args.event_name,
-        truncated=args.truncated,
+        truncated=truncated,
     )
     print("true" if selected else "false")
     return 0
