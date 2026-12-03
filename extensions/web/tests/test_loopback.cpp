@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -29,6 +30,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -612,18 +614,92 @@ void test_listener_teardown_releases_strand_service() {
   static_cast<void>(stalled_client.socket().close(ec));
 }
 
-[[nodiscard]] int reserve_ephemeral_port() {
-  asio::io_context ioc;
-  tcp::acceptor probe{ioc};
-  const tcp::endpoint endpoint{asio::ip::make_address("127.0.0.1"), 0};
-  probe.open(endpoint.protocol());
-  probe.set_option(asio::socket_base::reuse_address(true));
-  probe.bind(endpoint);
-  const int port = static_cast<int>(probe.local_endpoint().port());
-  beast::error_code ec;
-  static_cast<void>(probe.close(ec));
-  return port;
-}
+// Reserve an ephemeral 127.0.0.1 port and keep the probe acceptor bound across
+// graph wiring/executor construction so the reservation is released only right
+// before the shared-port servers start.  Omitting SO_REUSEADDR avoids selecting
+// a port already in TIME_WAIT or bound by another 127.0.0.1 socket.
+class ReservedLoopbackPort {
+public:
+  ReservedLoopbackPort() {
+    const tcp::endpoint endpoint{asio::ip::make_address("127.0.0.1"), 0};
+    acceptor_.open(endpoint.protocol());
+    acceptor_.bind(endpoint);
+    port_ = static_cast<int>(acceptor_.local_endpoint().port());
+  }
+
+  ~ReservedLoopbackPort() { release(); }
+
+  ReservedLoopbackPort(const ReservedLoopbackPort &) = delete;
+  ReservedLoopbackPort &operator=(const ReservedLoopbackPort &) = delete;
+
+  [[nodiscard]] int port() const noexcept { return port_; }
+
+  void release() noexcept {
+    if (acceptor_.is_open()) {
+      beast::error_code ec;
+      static_cast<void>(acceptor_.close(ec));
+    }
+  }
+
+private:
+  asio::io_context ioc_{};
+  tcp::acceptor acceptor_{ioc_};
+  int port_{0};
+};
+
+// Background executor runner that reports early termination so readiness waits
+// surface startup/bind exceptions immediately instead of timing out and
+// discarding them during stack unwinding.
+class TrackedExecutorRun {
+public:
+  explicit TrackedExecutorRun(GraphExecutorView &executor)
+      : executor_(&executor),
+        runner_([this, &executor] {
+          try {
+            executor.run();
+          } catch (...) {
+            std::lock_guard lock{error_mutex_};
+            error_ = std::current_exception();
+          }
+          finished_.store(true, std::memory_order_release);
+        }) {}
+
+  TrackedExecutorRun(const TrackedExecutorRun &) = delete;
+  TrackedExecutorRun &operator=(const TrackedExecutorRun &) = delete;
+
+  ~TrackedExecutorRun() {
+    if (!runner_.joinable()) {
+      return;
+    }
+    executor_->request_stop();
+    runner_.join();
+  }
+
+  [[nodiscard]] bool finished() const noexcept {
+    return finished_.load(std::memory_order_acquire);
+  }
+
+  [[nodiscard]] std::exception_ptr join_and_capture() {
+    if (runner_.joinable()) {
+      runner_.join();
+    }
+    std::lock_guard lock{error_mutex_};
+    return error_;
+  }
+
+  void join() {
+    if (std::exception_ptr error = join_and_capture()) {
+      std::rethrow_exception(error);
+    }
+  }
+
+private:
+  GraphExecutorView *executor_{nullptr};
+  mutable std::mutex error_mutex_{};
+  std::exception_ptr error_{};
+  std::atomic<bool> finished_{false};
+  std::thread runner_{};
+};
 
 inline std::atomic<int> shared_teardown_port{0};
 inline std::atomic<int> shared_teardown_drain_ms{0};
@@ -682,6 +758,7 @@ struct SharedPortGraphA {
     register_server(
         w, path,
         server_config()
+            .bind_address("127.0.0.1")
             .port(shared_teardown_port.load(std::memory_order_acquire))
             .io_threads(2)
             .stats_interval(10ms)
@@ -706,6 +783,7 @@ struct SharedPortGraphB {
     register_server(
         w, path,
         server_config()
+            .bind_address("127.0.0.1")
             .port(shared_teardown_port.load(std::memory_order_acquire))
             .io_threads(2)
             .stats_interval(10ms)
@@ -719,24 +797,50 @@ struct SharedPortGraphB {
   }
 };
 
+void await_shared_ready(int expected_port, GraphExecutorView &view_a,
+                        TrackedExecutorRun &runner_a, GraphExecutorView &view_b,
+                        TrackedExecutorRun &runner_b) {
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (shared_a_listening_port.load(std::memory_order_acquire) ==
+            expected_port &&
+        shared_b_listening_port.load(std::memory_order_acquire) ==
+            expected_port) {
+      return;
+    }
+    if (runner_a.finished() || runner_b.finished()) {
+      break;
+    }
+    std::this_thread::sleep_for(5ms);
+  }
+  const int port_a = shared_a_listening_port.load(std::memory_order_acquire);
+  const int port_b = shared_b_listening_port.load(std::memory_order_acquire);
+  if (port_a == expected_port && port_b == expected_port &&
+      !runner_a.finished() && !runner_b.finished()) {
+    return;
+  }
+  view_a.request_stop();
+  view_b.request_stop();
+  std::exception_ptr first_error = runner_a.join_and_capture();
+  if (std::exception_ptr second_error = runner_b.join_and_capture();
+      !first_error) {
+    first_error = second_error;
+  }
+  if (first_error) {
+    std::rethrow_exception(first_error);
+  }
+  require(false, "shared-port servers did not both report the bound port "
+                 "(expected=" +
+                     std::to_string(expected_port) +
+                     ", a=" + std::to_string(port_a) +
+                     ", b=" + std::to_string(port_b) + ")");
+}
+
 void test_shared_port_concurrent_teardown() {
   // Exercise concurrent stops of two independent graphs sharing one listening
   // port: the last detacher must wait until every non-last detacher has
   // released its io_context-backed timers and pending work before tearing down
   // io_context_.
-  auto await_shared_ready = [](int expected_port) {
-    const auto deadline = std::chrono::steady_clock::now() + 5s;
-    while (std::chrono::steady_clock::now() < deadline) {
-      if (shared_a_listening_port.load(std::memory_order_acquire) ==
-              expected_port &&
-          shared_b_listening_port.load(std::memory_order_acquire) ==
-              expected_port) {
-        return;
-      }
-      std::this_thread::sleep_for(5ms);
-    }
-    require(false, "shared-port servers did not both report the bound port");
-  };
 
   // Scenario 1: overlapping stops with a stalled WebSocket client on A so A
   // (the non-last detacher) remains inside its retire drain holding its timers
@@ -744,23 +848,25 @@ void test_shared_port_concurrent_teardown() {
   // the client mid-drain across phases lets B finish draining and reach
   // teardown_io() while A's stop frame is still asleep holding its timers.
   for (int iteration = 0; iteration != 6; ++iteration) {
-    const int port = reserve_ephemeral_port();
+    ReservedLoopbackPort reserved_port;
+    const int port = reserved_port.port();
     shared_teardown_port.store(port, std::memory_order_release);
     shared_teardown_drain_ms.store(200, std::memory_order_release);
     shared_a_listening_port.store(0, std::memory_order_release);
     shared_b_listening_port.store(0, std::memory_order_release);
 
-    auto exec_a = start_realtime(
-        build_graph<SharedPortGraphA>(WiringOptions{.is_realtime = true}),
-        TimeDelta{5'000'000});
-    auto exec_b = start_realtime(
-        build_graph<SharedPortGraphB>(WiringOptions{.is_realtime = true}),
-        TimeDelta{5'000'000});
+    auto graph_a =
+        build_graph<SharedPortGraphA>(WiringOptions{.is_realtime = true});
+    auto graph_b =
+        build_graph<SharedPortGraphB>(WiringOptions{.is_realtime = true});
+    auto exec_a = start_realtime(std::move(graph_a), TimeDelta{5'000'000});
+    auto exec_b = start_realtime(std::move(graph_b), TimeDelta{5'000'000});
     auto view_a = exec_a.view();
     auto view_b = exec_b.view();
-    AsyncGraphExecutorRun runner_a{view_a};
-    AsyncGraphExecutorRun runner_b{view_b};
-    await_shared_ready(port);
+    reserved_port.release();
+    TrackedExecutorRun runner_a{view_a};
+    TrackedExecutorRun runner_b{view_b};
+    await_shared_ready(port, view_a, runner_a, view_b, runner_b);
 
     asio::io_context client_ioc;
     bws::stream<beast::tcp_stream> stalled_ws{client_ioc};
@@ -790,23 +896,25 @@ void test_shared_port_concurrent_teardown() {
   // Scenario 2: rapid simultaneous stops with shutdown_drain_timeout(0ms)
   // stressing the race between non-last timer resets and last teardown_io().
   for (int iteration = 0; iteration != 8; ++iteration) {
-    const int port = reserve_ephemeral_port();
+    ReservedLoopbackPort reserved_port;
+    const int port = reserved_port.port();
     shared_teardown_port.store(port, std::memory_order_release);
     shared_teardown_drain_ms.store(0, std::memory_order_release);
     shared_a_listening_port.store(0, std::memory_order_release);
     shared_b_listening_port.store(0, std::memory_order_release);
 
-    auto exec_a = start_realtime(
-        build_graph<SharedPortGraphA>(WiringOptions{.is_realtime = true}),
-        TimeDelta{5'000'000});
-    auto exec_b = start_realtime(
-        build_graph<SharedPortGraphB>(WiringOptions{.is_realtime = true}),
-        TimeDelta{5'000'000});
+    auto graph_a =
+        build_graph<SharedPortGraphA>(WiringOptions{.is_realtime = true});
+    auto graph_b =
+        build_graph<SharedPortGraphB>(WiringOptions{.is_realtime = true});
+    auto exec_a = start_realtime(std::move(graph_a), TimeDelta{5'000'000});
+    auto exec_b = start_realtime(std::move(graph_b), TimeDelta{5'000'000});
     auto view_a = exec_a.view();
     auto view_b = exec_b.view();
-    AsyncGraphExecutorRun runner_a{view_a};
-    AsyncGraphExecutorRun runner_b{view_b};
-    await_shared_ready(port);
+    reserved_port.release();
+    TrackedExecutorRun runner_a{view_a};
+    TrackedExecutorRun runner_b{view_b};
+    await_shared_ready(port, view_a, runner_a, view_b, runner_b);
 
     if (iteration % 2 == 0) {
       view_a.request_stop();
@@ -819,6 +927,67 @@ void test_shared_port_concurrent_teardown() {
     runner_a.join();
     runner_b.join();
   }
+}
+
+void test_shared_port_bind_failure_is_reported() {
+  // Keep an occupying listener on 127.0.0.1 and verify that concurrent
+  // shared-port startup fails promptly with the underlying bind error rather
+  // than waiting out the readiness deadline or reporting a bound port.
+  asio::io_context ioc;
+  tcp::acceptor occupant{ioc};
+  const tcp::endpoint endpoint{asio::ip::make_address("127.0.0.1"), 0};
+  occupant.open(endpoint.protocol());
+#if defined(_WIN32)
+  const int exclusive = 1;
+  require(::setsockopt(occupant.native_handle(), SOL_SOCKET,
+                       SO_EXCLUSIVEADDRUSE,
+                       reinterpret_cast<const char *>(&exclusive),
+                       sizeof(exclusive)) == 0,
+          "failed to enable SO_EXCLUSIVEADDRUSE on bind-failure occupant");
+#endif
+  occupant.bind(endpoint);
+  occupant.listen(asio::socket_base::max_listen_connections);
+  const int occupied_port = static_cast<int>(occupant.local_endpoint().port());
+
+  shared_teardown_port.store(occupied_port, std::memory_order_release);
+  shared_teardown_drain_ms.store(0, std::memory_order_release);
+  shared_a_listening_port.store(0, std::memory_order_release);
+  shared_b_listening_port.store(0, std::memory_order_release);
+
+  auto graph_a =
+      build_graph<SharedPortGraphA>(WiringOptions{.is_realtime = true});
+  auto graph_b =
+      build_graph<SharedPortGraphB>(WiringOptions{.is_realtime = true});
+  auto exec_a = start_realtime(std::move(graph_a), TimeDelta{5'000'000});
+  auto exec_b = start_realtime(std::move(graph_b), TimeDelta{5'000'000});
+  auto view_a = exec_a.view();
+  auto view_b = exec_b.view();
+
+  const auto started = std::chrono::steady_clock::now();
+  bool caught_bind_error = false;
+  try {
+    TrackedExecutorRun runner_a{view_a};
+    TrackedExecutorRun runner_b{view_b};
+    await_shared_ready(occupied_port, view_a, runner_a, view_b, runner_b);
+  } catch (const std::exception &error) {
+    const std::string_view message{error.what()};
+    require(message.find("bind:") != std::string_view::npos,
+            "shared-port bind failure did not surface the bind error: " +
+                std::string{message});
+    caught_bind_error = true;
+  }
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+
+  beast::error_code ec;
+  static_cast<void>(occupant.close(ec));
+
+  require(caught_bind_error,
+          "shared-port startup on an occupied port did not fail");
+  require(elapsed < 4s,
+          "shared-port bind failure waited out the readiness timeout");
+  require(shared_a_listening_port.load(std::memory_order_acquire) == 0 &&
+              shared_b_listening_port.load(std::memory_order_acquire) == 0,
+          "failed shared-port bind unexpectedly reported a listening port");
 }
 
 inline std::atomic<int> natural_expiry_drain_ms{0};
@@ -1253,6 +1422,7 @@ int main() {
 
     test_listener_teardown_releases_strand_service();
     test_shared_port_concurrent_teardown();
+    test_shared_port_bind_failure_is_reported();
     test_body_completion_during_natural_expiry();
 
     std::cout << "hgraph-web loopback tests passed\n";
