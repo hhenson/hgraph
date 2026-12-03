@@ -63,9 +63,10 @@ namespace hgraph
     };
 
     /**
-     * Build the associative ``reduce`` node over a multiplexed TSD or TSL
+     * Build the associative ``reduce`` node over a multiplexed TSD, TSL, or TSS
      * input: a balanced binary tree whose **leaves alias the live source
-     * elements** and whose internal combine points own combiner child graphs
+     * elements** (or pointer-stable synthetic ``TS<K>`` sources for live TSS
+     * elements) and whose internal combine points own combiner child graphs
      * — instantiated when both subtrees are non-empty, plus the root when a
      * supplied zero combines with a single live value
      * (``combine_singleton_with_zero``). The node's forwarding output publishes
@@ -77,7 +78,7 @@ namespace hgraph
      * re-points, becomes invalid, or is first observed. See *Nested Graphs >
      * Associative reduce runtime*.
      *
-     * Outer inputs: ``[ts (TSD or dynamic TSL)]`` with an optional trailing
+     * Outer inputs: ``[ts (TSD, TSL, or TSS)]`` with an optional trailing
      * ``zero (element)``.
      * Scalar configuration is reserved for the owned runtime context. The
      * compiled child plan is retained by builders and runtime instances, not

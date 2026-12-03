@@ -474,14 +474,22 @@ WiringPortRef compiled::reduce_(Wiring &w, WiringPortRef collection, CompiledSub
 {
     auto &registry = TypeRegistry::instance();
     const auto *schema = registry.dereference(collection.schema);
-    if (!schema || (schema->kind != TSTypeKind::TSD && schema->kind != TSTypeKind::TSL)) {
-        throw std::invalid_argument("reduce_: requires a dictionary or list");
+    if (!schema || (schema->kind != TSTypeKind::TSD && schema->kind != TSTypeKind::TSL &&
+                    schema->kind != TSTypeKind::TSS)) {
+        throw std::invalid_argument("reduce_: requires a dictionary, list, or set");
+    }
+    const bool ordered = order == ReduceOrder::Ordered;
+    if (ordered && schema->kind == TSTypeKind::TSS) {
+        throw std::invalid_argument("reduce_: ordered reduction is not supported for sets");
+    }
+    if (schema->kind == TSTypeKind::TSS &&
+        (schema->value_type == nullptr || schema->value_type->element_type == nullptr)) {
+        throw std::invalid_argument("reduce_: set collection requires a concrete element type");
     }
     collection = graph_wiring_detail::adapt_source_for_input(w, schema, std::move(collection));
     if (!child.external_service_inputs.empty()) {
         throw std::invalid_argument("reduce_: combiner external service inputs are unsupported");
     }
-    const bool ordered = order == ReduceOrder::Ordered;
     if (ordered && !zero) { throw std::invalid_argument("reduce_: an ordered fold requires zero"); }
     if (ordered && zero_policy != ReduceZeroPolicy::CombineSingleton) {
         throw std::invalid_argument("reduce_: empty-only zero applies only to associative reductions");
@@ -489,7 +497,9 @@ WiringPortRef compiled::reduce_(Wiring &w, WiringPortRef collection, CompiledSub
     if (ordered && schema->kind == TSTypeKind::TSD && schema->key_type() != scalar_descriptor<Int>::value_meta()) {
         throw std::invalid_argument("reduce_: an ordered dictionary requires contiguous integer keys");
     }
-    const auto *element = schema->element_ts();
+    const auto *element = schema->kind == TSTypeKind::TSS
+        ? registry.ts(schema->value_type->element_type)
+        : schema->element_ts();
     if (zero) {
         const auto *zero_type = registry.dereference(zero->schema);
         if (!ordered && !time_series_value_equivalent(element, zero_type)) {
