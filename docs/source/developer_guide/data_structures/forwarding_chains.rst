@@ -181,7 +181,46 @@ a ``REF`` stays bound to its alternative output. On withdrawal it reads
 invalid and unmodified, and an active ``SIGNAL`` wakes once. Keyed removal
 deltas belong to followers.
 
-**P10. Cost.** A read is O(1) in depth. A move costs one step per link that
+Implementation (hgraph#1937). A keyed forwarding link stamps its own clock
+when it withdraws, because its followers read that stamp as the removal
+event. The input cursor therefore answers ``modified`` for a ``SIGNAL``
+at the target root from the output it observes: when that output shows no
+value and was not invalidated, the answer is false whatever the link
+stamped (``TSInputView::InputDataCursor::modified``). An output shows no
+value when its link is unbound, or follows an output that has no value: one
+that has not published or that was invalidated, a dictionary or set included.
+An empty or invalid ``REF``, a move to an unpublished or concurrently
+invalidated dictionary, and the in-place invalidation of the selected owner
+therefore read alike. Only a window cleared in place in this cycle keeps
+reporting that clear (TS-7). The output examined is the one the whole chain of
+forwarding links ends at (nested ``switch_`` outputs, graph parameters, a
+``REF`` alternative), not the first link's target: a link's own tracking
+never records the clear, so stopping after one hop read a window cleared behind
+two forwarding outputs as unmodified and one behind a single output as
+modified. Only a window without a value pays for that walk, one step per link;
+a dictionary, set, list or scalar answers from the first link (P10), and a
+window that shows a value answers there too. The Python ``delta_value`` of a
+``SIGNAL`` is ``None`` whenever it reads unmodified, so the removals the link
+keeps for followers do not reach it (``delta_value_to_python``). A ``SIGNAL``
+that a sampled bind modifies (a new ``switch_`` branch, a reload, a new
+``map_`` key) on a forwarding link that did not tick reads the followed
+output's current value as its delta, as a plain input does. The same read serves a
+``SIGNAL`` bound straight to the forwarding output of a graph parameter and
+one bound to a ``REF`` alternative. A Python ``SIGNAL`` parameter is packed
+into the node's argument bundle as a ``SIGNAL`` field when its source is
+a reference (the binding owner dereferences it whole, nested references
+included) or holds no ``REF`` at all (``bundle_port`` looks at the source's
+own shape, because ``dereference`` would strip nested references first); it
+used to take the source's
+dereferenced shape, which made it an ordinary dictionary follower and gave
+it the follower's withdrawal reading. An assembled or reference-bearing
+source keeps the dereferenced shape, whose children are followed one by one.
+
+**P10. Cost.** A read is O(1) in depth; the one exception is a ``SIGNAL`` on a
+window that shows no value, which follows its links to the window that
+cleared (P9) and is not a keyed chain. The doubling benchmark reads a
+``SIGNAL`` at the end of the keyed chain each cycle and prints the cost of
+that read (``signal_read_ns``), which must stay flat. A move costs one step per link that
 shows the moved producer, which is the number of endpoints whose content
 changed. A tick notifies each link that shows the producer once. Nothing is
 proportional to depth times keys. The implementation proves this with a
