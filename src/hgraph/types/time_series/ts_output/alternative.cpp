@@ -418,7 +418,8 @@ namespace hgraph::detail
                 throw std::logic_error("TSOutput from-REF target unbinding requires TargetLink storage");
             }
             if (teardown) { link->unbind_noexcept(); }
-            else
+            else if (link->tracks_keyed_producer() || target.schema() == nullptr ||
+                     (target.schema()->kind != TSTypeKind::TSS && target.schema()->kind != TSTypeKind::TSD))
             {
                 // hgraph#1936: a withdrawal is a move to nothing (P3). Every
                 // link that records a producer unbinds through the move
@@ -426,6 +427,14 @@ namespace hgraph::detail
                 // follower reads invalid and unmodified, hgraph#1934), and
                 // the links that follow it re-point.
                 link->unbind(modified_time);
+            }
+            else
+            {
+                // Keyed structures must reconcile the published key set, as
+                // before: the source slot store remains allocated until
+                // erase, so the link can project removals without copying
+                // its keys.
+                link->unbind_structural(modified_time);
             }
         }
 

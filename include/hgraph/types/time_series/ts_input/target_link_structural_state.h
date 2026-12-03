@@ -67,6 +67,10 @@ namespace hgraph::detail
                                TSInputTargetLinkProducerMove &move);
         /** The link this one follows, or null (P1). */
         TSInputTargetLinkStorage *(*followed_endpoint)(TSInputTargetLinkStorage &owner) noexcept;
+        /** Re-point this link's own followed-endpoint back-pointer after the
+            endpoint it follows moves (a slot-store move); the registration
+            itself travels with the endpoint's follower list. */
+        void (*repoint_followed)(TSInputTargetLinkStorage &owner, TSInputTargetLinkStorage *endpoint) noexcept;
         /** The list of links that follow this one; never null. */
         SlotObserverList &(*followers_list)(TSInputTargetLinkStorage &owner) noexcept;
         void (*producer_changed)(TSInputTargetLinkStorage &owner, DateTime time);

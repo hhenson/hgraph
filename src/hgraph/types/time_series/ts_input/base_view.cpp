@@ -162,6 +162,14 @@ namespace hgraph
             // which must not leak into per-child modified state.
             if (is_target_root())
             {
+                const auto *link = link_storage();
+                if (link != nullptr && !link->tracks_keyed_producer() &&
+                    link->structural_transition_active() &&
+                    link->structural_transition_time() == evaluation_time &&
+                    !link->sampled_structural_transition())
+                {
+                    return data.last_modified_time();
+                }
                 return std::max(raw_data.last_modified_time(), data.last_modified_time());
             }
             return std::max(data.last_modified_time(), structural_sample_time(link_storage()));
@@ -552,7 +560,32 @@ namespace hgraph
         const auto *schema = detail::target_link_schema(data_.raw_data);
         const auto *link = data_.link_storage();
         if (schema == nullptr || link == nullptr) { return {}; }
-        if (data_.is_target_root()) { return link->target_output().view(evaluation_time_); }
+        if (data_.is_target_root())
+        {
+            return link->target_output().view(evaluation_time_);
+        }
+        // hgraph#1936: the BOUND output names the endpoint this link is
+        // bound to, not the producer it shows (P1): the producer is a
+        // reading shortcut, and a checkpoint ingress or reference captured
+        // from it would resolve back to the producer's storage, which the
+        // restore's from-REF projection then re-parents. Keyed links keep
+        // their keyed-producer observation.
+        if (!link->tracks_keyed_producer())
+        {
+            auto view = link->target_output().view(evaluation_time_);
+            std::vector<std::size_t> slots;
+            for (const auto *node = data_.target_path_node(); node != nullptr && node->parent != nullptr;
+                 node = node->parent)
+            {
+                slots.push_back(node->slot);
+            }
+            for (auto position = slots.rbegin(); position != slots.rend(); ++position)
+            {
+                if (!view.bound()) { return {}; }
+                view = view.indexed_child_at(*position);
+            }
+            return view;
+        }
         return link->resolved_target_at_path(*schema, data_.target_path_node()).view(evaluation_time_);
     }
 
@@ -824,8 +857,32 @@ namespace hgraph
                 throw std::logic_error("TSInputView::reference requires target-link storage");
             }
 
-            auto target = data_.is_target_root() ? link->target_output()
-                                                  : link->resolved_target_at_path(*target_schema, data_.target_path_node());
+            auto target = [&]() -> TSOutputHandle {
+                if (data_.is_target_root()) { return link->target_output(); }
+                // hgraph#1936: a reference names the ENDPOINT this link is
+                // bound to, not the producer it shows (P1): the producer is a
+                // reading shortcut, and a checkpoint captured from it would
+                // resolve back to the producer's storage, which the restore's
+                // from-REF projection then re-parents. Keyed links keep their
+                // keyed-producer observation.
+                if (!link->tracks_keyed_producer())
+                {
+                    auto view = link->target_output().view(evaluation_time_);
+                    std::vector<std::size_t> slots;
+                    for (const auto *node = data_.target_path_node(); node != nullptr && node->parent != nullptr;
+                         node = node->parent)
+                    {
+                        slots.push_back(node->slot);
+                    }
+                    for (auto position = slots.rbegin(); position != slots.rend(); ++position)
+                    {
+                        if (!view.bound()) { return TSOutputHandle{}; }
+                        view = view.indexed_child_at(*position);
+                    }
+                    return view.handle();
+                }
+                return link->resolved_target_at_path(*target_schema, data_.target_path_node());
+            }();
             if (!target.bound()) { return TimeSeriesReference::empty(view_schema); }
             // A target landing on a from-ref ALTERNATIVE position stays a
             // reference TO that position while the alternative is BOUND (the
@@ -909,12 +966,18 @@ namespace hgraph
     TSOutputHandle PreparedInputReferenceRoute::target() const
     {
         if (path_.empty()) { return link_->target_output(); }
-        auto current = link_->producer_view();
+        // hgraph#1936: a reference names the ENDPOINT this link is bound to,
+        // not the producer it shows (P1). The producer is a reading shortcut;
+        // a checkpoint captured from it would resolve back to the producer's
+        // storage and the restore's from-REF projection would re-parent it.
+        // Keyed links keep their keyed-producer observation.
+        const bool keyed = link_->tracks_keyed_producer();
+        TSDataView current = keyed ? link_->producer_view() : link_->target_view();
         for (const auto &step : path_) {
             current = step.project(current, step.index);
             if (!current.valid()) { return {}; }
         }
-        return TSOutputHandle{link_->producer_output().output(), current};
+        return TSOutputHandle{keyed ? link_->producer_output().output() : link_->target_output().output(), current};
     }
 
     PreparedInputReferenceRoute::PreparedInputReferenceRoute(PreparedInputReferenceRoute &&other) noexcept

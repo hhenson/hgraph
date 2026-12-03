@@ -683,6 +683,10 @@ namespace hgraph::detail
                 .followed_endpoint = [](TSInputTargetLinkStorage &owner) noexcept -> TSInputTargetLinkStorage * {
                     return structural_storage(owner).followed;
                 },
+                .repoint_followed = [](TSInputTargetLinkStorage &owner,
+                                       TSInputTargetLinkStorage *endpoint) noexcept {
+                    structural_storage(owner).followed = endpoint;
+                },
                 .followers_list = [](TSInputTargetLinkStorage &owner) noexcept -> SlotObserverList & {
                     return structural_storage(owner).followers;
                 },
@@ -826,6 +830,7 @@ namespace hgraph::detail
             .followed_endpoint = [](TSInputTargetLinkStorage &) noexcept -> TSInputTargetLinkStorage * {
                 return nullptr;
             },
+            .repoint_followed = [](TSInputTargetLinkStorage &, TSInputTargetLinkStorage *) noexcept {},
             .followers_list = [](TSInputTargetLinkStorage &) noexcept -> SlotObserverList & {
                 static SlotObserverList empty_followers{};
                 return empty_followers;
@@ -1335,14 +1340,20 @@ namespace hgraph::detail
         const auto &endpoint = target_output();
         const auto data = endpoint.data_view();
         auto *link = mutable_target_link_storage(data);
-        if (link != nullptr && link->tracks_keyed_producer())
+        // hgraph#1936: a keyed link follows its endpoint whatever kind it is:
+        // a non-keyed forwarding endpoint (a from-REF output, a switch hop)
+        // re-points its followers when its producer changes (P3), and the
+        // keyed observation re-resolves its key set then.
+        if (link != nullptr && link->tracks_producer())
         {
-            auto &source = structural_storage(*link);
-            source.followers.add(&follower);
-            followed = &source;
+            link->structural_ops_->followers_list(*link).add(&follower);
+            followed = link;
             producer = keyed_link_producer(data);
         }
-        else { producer = endpoint; }
+        else
+        {
+            producer = endpoint;
+        }
     }
 
     void TSInputTargetLinkStructuralStorage::unfollow_endpoint() noexcept
@@ -1674,9 +1685,6 @@ namespace hgraph::detail
         if (!cancelled && prior_was_published(*this, modified_time))
         {
             structural_ops_->publish_sampled_transition(*this, modified_time, false);
-            // Keyed removals are a modification; a non-keyed withdrawal is a
-            // wake: the reading is invalid and unmodified (TS-17, hgraph#1934).
-            // An owner's explicit clear stamps through its caller instead.
             if (tracks_keyed_producer()) { record_target_modified(modified_time); }
             else if (active(nullptr)) { state_.scheduling_notifier.notify(modified_time); }
         }
@@ -1921,9 +1929,10 @@ namespace hgraph::detail
     TSOutputHandle keyed_link_producer(const TSDataView &view) noexcept
     {
         const auto *link = target_link_storage(view);
-        if (link == nullptr || !link->tracks_keyed_producer()) { return {}; }
+        if (link == nullptr || !link->tracks_producer()) { return {}; }
         const auto &producer = link->producer_output();
-        if (producer.bound() && view.schema()->kind == TSTypeKind::TSS && producer.schema()->kind == TSTypeKind::TSD)
+        if (producer.bound() && view.schema() != nullptr && view.schema()->kind == TSTypeKind::TSS &&
+            producer.schema() != nullptr && producer.schema()->kind == TSTypeKind::TSD)
         {
             const auto data = producer.data_view();
             return {producer.output(), data.as_dict().key_set().base()};

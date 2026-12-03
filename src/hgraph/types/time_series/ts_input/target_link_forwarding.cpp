@@ -279,6 +279,14 @@ namespace hgraph::detail
         {
             followed->structural_ops_->followers_list(*followed).replace(&other.follower, &follower);
         }
+        // The followers' registrations moved with the list; their owner
+        // links' back-pointers still name the moved-from storage. Re-point
+        // each so a later unfollow removes from THIS list (the moved-from's
+        // is empty) and the registration cannot outlive its follower.
+        followers.for_each([this](SlotObserver *observer) {
+            auto &owner_link = static_cast<TSInputTargetLinkFollower *>(observer)->owner;
+            owner_link.structural_ops_->repoint_followed(owner_link, this);
+        });
         other.followers.clear();
     }
 
@@ -287,20 +295,29 @@ namespace hgraph::detail
     {
         if (this != &other)
         {
+            // The links following THIS storage followed its old content;
+            // that content is replaced, so they are dropped. The links
+            // following OTHER transfer their registrations, exactly as the
+            // move constructor does.
             expire_followers();
             unbind_noexcept();
-            other.expire_followers();
             state_.active_root_node.reset();
             tracking = std::move(other.tracking);
             last_sample_time = std::exchange(other.last_sample_time, MIN_DT);
             other.clear_declared_source_view();
             producer = std::exchange(other.producer, {});
             followed = std::exchange(other.followed, nullptr);
+            followers = std::move(other.followers);
             state_.move_from(other.state_);
             if (followed != nullptr)
             {
                 followed->structural_ops_->followers_list(*followed).replace(&other.follower, &follower);
             }
+            followers.for_each([this](SlotObserver *observer) {
+                auto &owner_link = static_cast<TSInputTargetLinkFollower *>(observer)->owner;
+                owner_link.structural_ops_->repoint_followed(owner_link, this);
+            });
+            other.followers.clear();
             move_record = std::move(other.move_record);
         }
         return *this;
@@ -381,11 +398,6 @@ namespace hgraph::detail
         {
             if (sampled) { last_sample_time = time; }
             forwarding_publish_sampled_transition(*this, time, sampled);
-            // A move to a published producer is a modification. A withdrawal
-            // (a move to nothing) is not: it wakes an active consumer once
-            // and reads invalid and unmodified, with no delta (TS-17,
-            // hgraph#1934), so neither this link nor an assembled parent is
-            // stamped.
             if (sampled) { record_target_modified(time); }
             if (active(nullptr)) { state_.scheduling_notifier.notify(time); }
         }
@@ -425,6 +437,10 @@ namespace hgraph::detail
             },
             .followed_endpoint = [](TSInputTargetLinkStorage &owner) noexcept -> TSInputTargetLinkStorage * {
                 return forwarding_storage(owner).followed;
+            },
+            .repoint_followed = [](TSInputTargetLinkStorage &owner,
+                                   TSInputTargetLinkStorage *endpoint) noexcept {
+                forwarding_storage(owner).followed = endpoint;
             },
             .followers_list = [](TSInputTargetLinkStorage &owner) noexcept -> SlotObserverList & {
                 return forwarding_storage(owner).followers;
