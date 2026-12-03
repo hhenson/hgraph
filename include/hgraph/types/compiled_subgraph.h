@@ -337,14 +337,16 @@ namespace hgraph
             std::span<const std::size_t> multiplexed, CompiledSubGraph child,
             MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
 
-        /** An associative reduction accepts a same-element zero or leaves an empty collection invalid.
+        /** An associative reduction combines live dictionary, list, or set elements. It accepts a
+         * same-element zero (``TS<K>`` for ``TSS<K>``) or leaves an empty collection invalid.
          * With ``ReduceZeroPolicy::CombineSingleton`` (default), a supplied zero also enters the
          * singleton combiner as ``combiner(value, zero)``, matching the ``reduce`` operator contract.
          * With ``ReduceZeroPolicy::EmptyOnly``, a supplied zero supplies only the empty-collection
          * result; a single valid element forwards directly without invoking the combiner or waiting
          * for ``zero`` to become valid.
-         * Ordered reduction requires a live zero. An integer-keyed dictionary or dynamic list uses it
-         * as the seed, while a fixed list uses it as the default for each invalid position. */
+         * Ordered reduction requires a live zero and supports integer-keyed dictionaries and lists
+         * (not sets). An integer-keyed dictionary or dynamic list uses zero as the seed, while a
+         * fixed list uses it as the default for each invalid position. */
         enum class ReduceOrder : std::uint8_t { Associative, Ordered };
         enum class ReduceZeroPolicy : std::uint8_t { CombineSingleton, EmptyOnly };
         [[nodiscard]] HGRAPH_EXPORT WiringPortRef reduce_(Wiring &w, WiringPortRef collection,

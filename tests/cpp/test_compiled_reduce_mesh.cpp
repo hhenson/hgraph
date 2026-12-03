@@ -1803,3 +1803,282 @@ TEST_CASE("compiled ordered reduce follows a zero designation that moves between
                      values<Int>(5, none, none, 6));
     }
 }
+
+namespace {
+struct Issue1926SetChanges {
+    static void eval(In<"step", N> step, Out<TSS<Int>> out) {
+        static_cast<void>(out.add(step.value()));
+    }
+};
+
+struct Issue1926Add {
+    static inline std::vector<std::array<Int, 3>> zero_calls;
+    static void eval(DateTime now, In<"left", N> left, In<"right", N> right, Out<N> out) {
+        if (left.value() == 0 || right.value() == 0) {
+            zero_calls.push_back({static_cast<Int>((now - MIN_ST).count()), left.value(), right.value()});
+        }
+        out.set(left.value() + right.value());
+    }
+};
+
+struct Issue1926AddCombiner {
+    static Port<N> compose(Wiring &w, Port<N> left, Port<N> right) { return wire<Issue1926Add>(w, left, right); }
+};
+
+struct Issue1926GrowingSetGraph {
+    static Port<N> compose(Wiring &w, Port<N> step, Port<N> zero) {
+        auto set = wire<Issue1926SetChanges>(w, step).as<TSS<Int>>();
+        return {w, compiled::reduce_(w, set.erased(), compile_subgraph<Issue1926AddCombiner>(w), zero.erased())};
+    }
+};
+
+template <typename K, typename Op, compiled::ReduceZeroPolicy Policy = compiled::ReduceZeroPolicy::CombineSingleton>
+struct SetReduction {
+    static Port<TS<K>> compose(Wiring &w, Port<TSS<K>> set, Port<TS<K>> zero) {
+        struct Combiner {
+            static Port<TS<K>> compose(Wiring &cw, Port<TS<K>> lhs, Port<TS<K>> rhs) {
+                return wire<Op>(cw, lhs, rhs).template as<TS<K>>();
+            }
+        };
+        return {w, compiled::reduce_(w, set.erased(), compile_subgraph<Combiner>(w), zero.erased(),
+                                     compiled::ReduceOrder::Associative, Policy)};
+    }
+};
+
+template <typename K, typename Op>
+struct UnseededSetReduction {
+    static Port<TS<K>> compose(Wiring &w, Port<TSS<K>> set) {
+        struct Combiner {
+            static Port<TS<K>> compose(Wiring &cw, Port<TS<K>> lhs, Port<TS<K>> rhs) {
+                return wire<Op>(cw, lhs, rhs).template as<TS<K>>();
+            }
+        };
+        return {w, compiled::reduce_(w, set.erased(), compile_subgraph<Combiner>(w))};
+    }
+};
+
+struct MinStr {
+    static void eval(In<"lhs", TS<Str>> lhs, In<"rhs", TS<Str>> rhs, Out<TS<Str>> out) {
+        out.set(lhs.value() < rhs.value() ? lhs.value() : rhs.value());
+    }
+};
+
+struct SelectedSetReduction {
+    static Port<N> compose(Wiring &w, Port<N> choice, Port<TSS<Int>> left, Port<TSS<Int>> right, Port<N> zero) {
+        const auto selected = wire<SelectTarget<TSS<Int>>>(w, choice, left, right).as<REF<TSS<Int>>>();
+        return {w, compiled::reduce_(w, selected.erased(), compile_subgraph<Binary<stdlib::add_>>(w), zero.erased(),
+                                     compiled::ReduceOrder::Associative, compiled::ReduceZeroPolicy::EmptyOnly)};
+    }
+};
+
+struct UnseededSelectedSetReduction {
+    static Port<N> compose(Wiring &w, Port<N> choice, Port<TSS<Int>> left, Port<TSS<Int>> right) {
+        const auto selected = wire<SelectOrInvalidate<TSS<Int>>>(w, choice, left, right).as<REF<TSS<Int>>>();
+        return {w, compiled::reduce_(w, selected.erased(), compile_subgraph<Binary<stdlib::add_>>(w))};
+    }
+};
+
+struct KeySetProjectionReduction {
+    static Port<N> compose(Wiring &w, Port<Book> book, Port<N> zero) {
+        auto keys = wire<stdlib::keys_>(w, book).as<TSS<Int>>();
+        return {w, compiled::reduce_(w, keys.erased(), compile_subgraph<Binary<stdlib::add_>>(w), zero.erased())};
+    }
+};
+
+template <compiled::ReduceZeroPolicy Policy>
+struct LiftedSetReduceNodeGraph {
+    static Port<N> compose(Wiring &w, Port<TSS<Int>> collection, Port<N> zero) {
+        auto &registry = TypeRegistry::instance();
+        const auto *collection_schema = schema_descriptor<TSS<Int>>::ts_meta();
+        const auto *element_schema = schema_descriptor<N>::ts_meta();
+        auto combiner = fn<stdlib::add_>();
+        const std::array<const TSValueTypeMetaData *, 2> schemas{element_schema, element_schema};
+        CompiledSubGraph child = combiner.compile(w, schemas);
+
+        ReduceNodeSpec spec;
+        spec.child.graph_builder = std::move(child.graph_builder);
+        spec.child.input_bindings = std::move(child.input_bindings);
+        spec.child.output_binding = child.output_binding;
+        spec.lifted_kernel = lift<stdlib::scalar_add<Int>>().lifted;
+        spec.has_zero = true;
+        spec.combine_singleton_with_zero = Policy == compiled::ReduceZeroPolicy::CombineSingleton;
+
+        std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields{
+            {"ts", collection_schema}, {"zero", element_schema}};
+        NodeTypeMetaData meta;
+        meta.display_name = "reduce_set_lifted";
+        meta.input_schema = registry.un_named_tsb(fields);
+        meta.output_schema = element_schema;
+        const std::array inputs{collection.erased(), zero.erased()};
+        NodeBuilder builder = reduce_node(std::move(meta), std::move(spec));
+        builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(meta.input_schema, inputs));
+        return {w, w.add_unique_node(typeid(LiftedSetReduceNodeGraph<Policy>), std::move(builder), inputs, {})};
+    }
+};
+
+struct PassLeftSetReduction {
+    static Port<N> compose(Wiring &w, Port<TSS<Int>> set, Port<N> zero) {
+        return {w, compiled::reduce_(w, set.erased(), compile_subgraph<PassLeft<N>>(w), zero.erased())};
+    }
+};
+}  // namespace
+
+// hgraph#1926: Associative compiled::reduce_ supports TSS collections (including the supplied-zero
+// integer sum case, singleton/empty policies, growth/shrink, REF re-points, captures, and validation).
+TEST_CASE("compiled associative reduce supports TSS with supplied zero, empty-only, and omitted zero",
+          "[associative-reduce-1926]") {
+    stdlib::register_standard_operators();
+
+    // Direct #1926 probe: growing TSS<Int> with supplied zero 0 across capacity growth (1 -> 2 -> 4 -> 8).
+    Issue1926Add::zero_calls.clear();
+    CHECK_OUTPUT(eval_node<Issue1926GrowingSetGraph>(values<Int>(0, 1, 2, 3, 4, 5), values<Int>(0)),
+                 values<Int>(0, 1, 3, 6, 10, 15));
+
+    // Singleton {2} with ready identity 0 -> 2, grow to {2, 7} -> 9, shrink to {2} -> 2, empty -> 0, re-add {5} -> 5.
+    const auto timeline = values<Value>(set_delta<Int>({}, {}), set_delta<Int>({2}, {}), set_delta<Int>({7}, {}),
+                                        set_delta<Int>({}, {7}), set_delta<Int>({}, {2}), set_delta<Int>({5}, {}));
+    const auto ready_zero = values<Int>(0, none, none, none, none, none);
+    const auto late_zero = values<Int>(none, none, 0, none, none, none);
+
+    CHECK_OUTPUT((eval_node<SetReduction<Int, stdlib::add_, compiled::ReduceZeroPolicy::CombineSingleton>>(
+                     timeline, ready_zero)),
+                 values<Int>(0, 2, 9, 2, 0, 5));
+    CHECK_OUTPUT((eval_node<SetReduction<Int, stdlib::add_, compiled::ReduceZeroPolicy::EmptyOnly>>(
+                     timeline, ready_zero)),
+                 values<Int>(0, 2, 9, 2, 0, 5));
+    CHECK_OUTPUT((eval_node<SetReduction<Int, stdlib::add_, compiled::ReduceZeroPolicy::CombineSingleton>>(
+                     timeline, late_zero)),
+                 values<Int>(none, none, 9, 2, 0, 5));
+    CHECK_OUTPUT((eval_node<SetReduction<Int, stdlib::add_, compiled::ReduceZeroPolicy::EmptyOnly>>(
+                     timeline, late_zero)),
+                 values<Int>(none, 2, 9, 2, 0, 5));
+    CHECK_OUTPUT((eval_node<UnseededSetReduction<Int, stdlib::add_>>(timeline)),
+                 values<Int>(none, 2, 9, 2, none, 5));
+
+    // Lifted reduce_node path over TSS<Int> matches both policies.
+    CHECK_OUTPUT((eval_node<LiftedSetReduceNodeGraph<compiled::ReduceZeroPolicy::CombineSingleton>>(
+                     timeline, late_zero)),
+                 values<Int>(none, none, 9, 2, 0, 5));
+    CHECK_OUTPUT((eval_node<LiftedSetReduceNodeGraph<compiled::ReduceZeroPolicy::EmptyOnly>>(
+                     timeline, late_zero)),
+                 values<Int>(none, 2, 9, 2, 0, 5));
+
+    // Non-identity zero distinguishes CombineSingleton from EmptyOnly on singletons and zero ticks.
+    const auto set_ticks = values<Value>(set_delta<Int>({}, {}), set_delta<Int>({4}, {}), set_delta<Int>({7}, {}),
+                                         none, set_delta<Int>({}, {7}), set_delta<Int>({}, {4}),
+                                         set_delta<Int>({2}, {}), set_delta<Int>({}, {}));
+    const auto moving_zero = values<Int>(10, none, none, 20, none, none, none, none);
+    CHECK_OUTPUT((eval_node<SetReduction<Int, stdlib::add_, compiled::ReduceZeroPolicy::CombineSingleton>>(
+                     set_ticks, moving_zero)),
+                 values<Int>(10, 14, 11, none, 24, 20, 22, none));
+    CHECK_OUTPUT((eval_node<SetReduction<Int, stdlib::add_, compiled::ReduceZeroPolicy::EmptyOnly>>(
+                     set_ticks, moving_zero)),
+                 values<Int>(10, 4, 11, none, 4, 20, 2, none));
+
+    // Same-cycle remove + add (including singleton replacement and multi-element replacement) and never-ticking TSS.
+    const auto swap_ticks = values<Value>(set_delta<Int>({2}, {}), set_delta<Int>({5}, {2}),
+                                          set_delta<Int>({1, 3}, {}), set_delta<Int>({4, 6}, {3, 5}),
+                                          set_delta<Int>({}, {1, 4, 6}), set_delta<Int>({9}, {}));
+    CHECK_OUTPUT((eval_node<SetReduction<Int, stdlib::add_, compiled::ReduceZeroPolicy::EmptyOnly>>(
+                     swap_ticks, values<Int>(0))),
+                 values<Int>(2, 5, 9, 11, 0, 9));
+    CHECK_OUTPUT((eval_node<UnseededSetReduction<Int, stdlib::add_>>(swap_ticks)),
+                 values<Int>(2, 5, 9, 11, none, 9));
+    CHECK_OUTPUT((eval_node<SetReduction<Int, stdlib::add_, compiled::ReduceZeroPolicy::CombineSingleton>>(
+                     values<Value>(none, none, none), values<Int>(42, none, none))),
+                 values<Int>(42, none, none));
+}
+
+TEST_CASE("compiled associative reduce supports TSS of strings, REF re-points, key sets, captures, and validation",
+          "[associative-reduce-1926]") {
+    stdlib::register_standard_operators();
+
+    // Non-Int scalar set: TSS<Str> with associative min.
+    CHECK_OUTPUT((eval_node<SetReduction<Str, MinStr, compiled::ReduceZeroPolicy::EmptyOnly>>(
+                     values<Value>(set_delta<Str>({}, {}), set_delta<Str>({"pear"}, {}),
+                                   set_delta<Str>({"apple", "plum"}, {}), set_delta<Str>({}, {"apple"}),
+                                   set_delta<Str>({}, {"pear", "plum"})),
+                     values<Str>("empty"))),
+                 values<Str>("empty", "pear", "apple", "pear", "empty"));
+
+    // REF<TSS<Int>> re-pointing, withdrawal, updates while unselected, and same-singleton re-point.
+    const auto left = values<Value>(set_delta<Int>({2}, {}), none, none, none, none, none);
+    const auto right = values<Value>(set_delta<Int>({10, 20, 30}, {}), none, set_delta<Int>({}, {30}),
+                                     none, none, set_delta<Int>({5}, {}));
+    CHECK_OUTPUT(eval_node<SelectedSetReduction>(values<Int>(0, 1, none, 2, 0, 1), left, right, values<Int>(0)),
+                 values<Int>(2, 60, 30, 0, 2, 35));
+    CHECK_OUTPUT(eval_node<UnseededSelectedSetReduction>(values<Int>(0, 2, 3, 0, 1),
+                                                         values<Value>(set_delta<Int>({2}, {})),
+                                                         values<Value>(set_delta<Int>({2}, {}))),
+                 values<Int>(2, none, none, 2, 2));
+
+    // TSD key_set projection reduced as TSS<Int> (value-only updates do not re-trigger the set).
+    CHECK_OUTPUT(eval_node<KeySetProjectionReduction>(
+                     values<Value>(dict_delta<Int, N>({{2, 100}}), dict_delta<Int, N>({{2, 999}}),
+                                   dict_delta<Int, N>({{5, 1}}), dict_delta<Int, N>({}, {2}),
+                                   dict_delta<Int, N>({}, {5})),
+                     values<Int>(0)),
+                 values<Int>(2, none, 7, 5, 0));
+
+    // Captured outer ports broadcast to TSS combiners and keep empty/singleton rules.
+    const auto cap_set = values<Value>(set_delta<Int>({}, {}), set_delta<Int>({4}, {}), none,
+                                       set_delta<Int>({7}, {}), set_delta<Int>({}, {7}),
+                                       set_delta<Int>({}, {4}), none);
+    const auto bias = values<Int>(10, none, 20, none, none, none, 30);
+    const auto zero = values<Int>(100, none, none, none, none, none, none);
+    CHECK_OUTPUT((eval_node<CapturedReduction<TSS<Int>, compiled::ReduceOrder::Associative>>(cap_set, bias)),
+                 values<Int>(none, 4, none, 31, 4, none, none));
+    CHECK_OUTPUT((eval_node<SeededCapturedReduction<TSS<Int>, compiled::ReduceOrder::Associative>>(
+                     cap_set, bias, zero)),
+                 values<Int>(100, 114, 124, 31, 124, 100, none));
+
+    // ParentInput pass-through combiner works over TSS<Int>: adding 7 keeps Leaf(0) = 2
+    // pointer-stable without a spurious re-tick; removing 2 switches Leaf(0) to 7.
+    CHECK_OUTPUT(eval_node<PassLeftSetReduction>(
+                     values<Value>(set_delta<Int>({}, {}), set_delta<Int>({2}, {}), set_delta<Int>({7}, {}),
+                                   set_delta<Int>({}, {2})),
+                     values<Int>(99)),
+                 values<Int>(99, 2, none, 7));
+
+    // Singleton TSS with EmptyOnly keeps combiner_count == 0 and leaf_count == 1;
+    // CombineSingleton keeps combiner_count == 1.
+    const auto check_counts = [](compiled::ReduceZeroPolicy policy, std::size_t expected_combiners) {
+        Wiring count_w;
+        auto count_set = wire<stdlib::const_, TSS<Int>>(count_w, stdlib::make_set<Int>({Int{2}}));
+        auto count_zero = wire<stdlib::const_, N>(count_w, Int{0});
+        auto count_out = compiled::reduce_(count_w, count_set.erased(), compile_subgraph<Binary<stdlib::add_>>(count_w),
+                                           count_zero.erased(), compiled::ReduceOrder::Associative, policy);
+        wire<stdlib::null_sink>(count_w, Port<N>{count_w, std::move(count_out)});
+        auto executor = run_graph(std::move(count_w).finish());
+        auto graph = executor.view().graph();
+        bool saw_reduce = false;
+        for (std::size_t index = 0; index < graph.node_count(); ++index) {
+            auto node = graph.node_at(index);
+            if (node.is<ReduceNodeView>()) {
+                auto rv = node.as<ReduceNodeView>();
+                CHECK(rv.leaf_count() == 1);
+                CHECK(rv.combiner_count() == expected_combiners);
+                saw_reduce = true;
+            }
+        }
+        CHECK(saw_reduce);
+    };
+    check_counts(compiled::ReduceZeroPolicy::EmptyOnly, 0);
+    check_counts(compiled::ReduceZeroPolicy::CombineSingleton, 1);
+
+    // Schema and policy validation errors for TSS.
+    Wiring w;
+    const auto set_port = WiringPortRef::null_source(schema_descriptor<TSS<Int>>::ts_meta());
+    const auto int_port = WiringPortRef::null_source(schema_descriptor<N>::ts_meta());
+    const auto str_port = WiringPortRef::null_source(schema_descriptor<TS<Str>>::ts_meta());
+    const auto add_child = compile_subgraph<Binary<stdlib::add_>>(w);
+    CHECK_THROWS_WITH(
+        compiled::reduce_(w, set_port, add_child, int_port, compiled::ReduceOrder::Ordered),
+        "reduce_: ordered reduction is not supported for sets");
+    CHECK_THROWS_WITH(
+        compiled::reduce_(w, set_port, add_child, str_port),
+        "reduce_: zero must match the collection element");
+    CHECK_THROWS_WITH(
+        compiled::reduce_(w, int_port, add_child, int_port),
+        "reduce_: requires a dictionary, list, or set");
+}

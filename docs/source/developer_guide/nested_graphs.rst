@@ -91,7 +91,8 @@ their arbitrary dependencies; use keyed reads instead. Set
 topology. A forwarding terminal without that declaration is rejected rather
 than rebound into switch-owned storage.
 
-An associative reduction combines live dictionary or list elements. An omitted
+An associative reduction combines live dictionary, list, or set elements (for
+``TSS<K>``, each live element is exposed to the combiner as ``TS<K>``). An omitted
 zero leaves an empty reduction invalid. A supplied zero is the empty result
 and, under the default ``ReduceZeroPolicy::CombineSingleton``, participates in
 the singleton combination; passing ``ReduceZeroPolicy::EmptyOnly`` to
@@ -99,7 +100,8 @@ the singleton combination; passing ``ReduceZeroPolicy::EmptyOnly`` to
 uses a supplied zero only when no element is valid and forwards a singleton
 directly without invoking the combiner or waiting for the zero to become valid.
 An ordered reduction takes a zero and a child with accumulator and element
-inputs. Integer-keyed dictionaries and growing lists start with that zero. A
+inputs; it supports integer-keyed dictionaries and lists (not sets). Integer-keyed
+dictionaries and growing lists start with that zero. A
 fixed list folds its positions from left to right, using the zero for each
 invalid position. Both orders pass the combiner's captured ports after its two
 explicit inputs. All live combiners share those ports. A captured input tick
@@ -659,10 +661,22 @@ subscription or forwarding output is left pointing at dead child storage. Future
 optimisations to the rebuild path must keep that stop-after-failure safety
 property even if they make the key/combiner update more transactional.
 
-**Deferred:** ``TSS`` reduction.
+**``TSS`` leaves:** a ``TSS<K>`` collection has no per-element child outputs, so
+each live dense leaf owns a pointer-stable ``MappedKeySource`` presenting its
+scalar key as ``TS<K>`` (bound at the cycle the element joined the set). When a
+set element is removed or the set re-points/withdraws, its synthetic leaf source
+moves into ``retired_set_leaves`` and stays alive through the retirement cycle
+alongside ``previous_generation`` before being destroyed after retired combiners
+unbind; on node teardown, all combiners destroy before live or retired set leaf
+sources. Component checkpoints persist each set leaf's ``last_modified_time`` and
+expose the synthetic leaf sources through ``visit_reduce_checkpoint_endpoints``
+so restored singletons and combiners keep their exact modification history and
+reference locators.
 
-Runtime: ``runtime/reduce_node.{h,cpp}``. Tests: ``tests/cpp/test_reduce.cpp``
-(fixed/dynamic ``TSL`` and ``TSD`` cases, including every zero cardinality).
+Runtime: ``runtime/reduce_node.{h,cpp}``. Tests: ``tests/cpp/test_reduce.cpp``,
+``tests/cpp/test_compiled_reduce_mesh.cpp``, and
+``tests/cpp/test_reduce_checkpoint.cpp`` (fixed/dynamic ``TSL``, ``TSD``, and
+``TSS`` cases, including every zero cardinality and policy).
 
 
 Ordered ``reduce`` over contiguous ``TSD[int, E]``
