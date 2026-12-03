@@ -512,6 +512,9 @@ namespace hgraph
             active ``GlobalContext``. The seed must outlive the wiring's
             build; ``release_seed`` drops the binding early. */
         explicit Wiring(GlobalState &seed, WiringOptions options = {});
+        /** A child composed against a running graph's store. The borrowed view
+            must remain valid until finish_subgraph returns. */
+        [[nodiscard]] static Wiring live_subgraph(GlobalStateView state, WiringOptions options = {});
         ~Wiring();
         Wiring(const Wiring &)            = delete;
         Wiring &operator=(const Wiring &) = delete;

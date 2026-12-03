@@ -732,6 +732,34 @@ fall-through branch for unmatched keys. A branch whose first parameter is named
 mixed). ``switch_cases({…}).reload()`` re-instantiates the active branch every
 time the key *ticks*, even to the same value.
 
+The direct ``compiled::switch_`` API can defer one branch's composition until
+selection. Declare its concrete boundary with ``boundary_of<G>()`` and supply a
+``compose`` callback instead of a precompiled ``graph``::
+
+   SwitchBranchGraph branch;
+   branch.key = Value{Bool{true}};
+   branch.boundary = boundary_of<Configured>();
+   branch.compose = [](Wiring &live) {
+       // Reads and writes here use the running root graph's live GlobalState.
+       return compile_subgraph<Configured>(live);
+   };
+   branch.checkpoint_signature = "configured-v1";
+
+The callback runs once per activation before the child starts, so a live-state
+read may choose the branch's nodes or scalar configuration. Unselected branches
+do not run it. Deferred branches cannot capture outer ports or services and
+must return a child-owned output. Their dynamically sized child storage is
+owned by the switch; precompiled branches keep fixed in-place storage.
+Checkpoint recovery saves the active child and the pre-composition values of
+the global-state keys it accessed, then reconstructs that activation without
+reapplying its writes to the live store. Use keyed reads for those decisions;
+aggregate ``size()``, ``as_value()``, ``is_prepared()`` and ``copy_from()``
+reads are rejected because their recovery dependencies cannot be captured.
+Prepared-entry declarations are replayed onto the recovered live store, but
+the checkpoint is not a persistence mechanism for the whole ``GlobalState``:
+when restarting in a fresh context, the caller must separately supply any live
+values the recovered run needs.
+
 ``reduce_`` — fold a collection
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
