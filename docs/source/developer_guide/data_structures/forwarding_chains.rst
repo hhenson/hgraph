@@ -349,8 +349,14 @@ Implementation notes on the round that applied T1 to T6 (hgraph#1927):
   ``TSInputView::InputDataCursor::modified``, which ignores the link's own
   tick there (hgraph#1934, folded into hgraph#1927).
 
-T1 and T3 are interim. When non-keyed links follow the same model (step 4
-below) the tail simply follows the zero endpoint and both rules go.
+T1 and T3 are interim. Non-keyed links now follow the same model
+(hgraph#1936, below), so the tail simply follows the zero endpoint and both
+rules are gone: ``bind_tail`` follows whatever endpoint it is given, the
+``follows_endpoint`` flag and the zero observer are deleted, and the
+``designation_moved`` channel is removed from the observer API. A later move
+of a zero, a bundle leaf, or a two-hop forwarding endpoint reaches the output
+through the link itself (P3), including a designation that moves between
+outputs that have not published (R3-7a, R3-7b).
 
 Ruling: window and list withdrawal
 ----------------------------------
@@ -469,8 +475,57 @@ Each step lands green on its own.
    Add r4's matrix, the tail-moves-while-an-endpoint-moves case and R3-7 as
    C++ and Python regression tests.
 4. **Non-keyed links follow the same model** (scalar, window, reference,
-   signal, dynamic list), hgraph#1936. It removes the remaining per-hop reads
-   and the scalar forwarding special cases, and lets the reduce drop T1 and
-   T3. Not needed by step 3: those chains exist on ``main`` today and
-   hgraph#1927 does not lengthen them. It moves the producer handle onto
-   every link, 24 bytes per input, and measures that before widening.
+   signal, dynamic list, and the bundle/fixed-list kinds), hgraph#1936.
+   Landed. It removes the remaining per-hop reads and the scalar forwarding
+   special cases, and lets the reduce drop T1 and T3.
+
+   What it adds:
+
+   - A ``TSInputTargetLinkForwardingStorage`` selected by the plan for every
+     non-keyed kind, holding the producer handle, the followed endpoint, the
+     follower list (one tagged pointer, the slot-observer protocol) and the
+     cycle-boundary move record (P4). The record subscribes to the recorded
+     prior producer for its lifetime, exactly like the keyed transition, and
+     is cleared when the link's own unbind completes.
+   - The shared ``TSInputTargetLinkFollower`` registration, so a keyed link
+     re-points non-keyed followers and the reverse, through the passive ops
+     table (``adopt_producer``, ``followed_endpoint``, ``followers_list``).
+   - The scalar special cases are gone: ``scalar_target_link``,
+     ``empty_scalar_route`` and the withdrawal branches of the input cursor
+     that carried a scalar withdrawal through a chain. The producer model
+     makes them unnecessary: a link with no producer does not tick at all.
+   - A runtime rebind of a non-keyed forwarding output goes through the
+     sampled path (``bind_target_link``), so a placeholder that acquires its
+     source re-points its followers with the sample; a running
+     ``clear_forwarding_target`` goes through the move record and re-points
+     followers too.
+   - Withdrawal readings (TS-17, TS-18, hgraph#1934): a follower that loses
+     its value through its endpoint wakes an active consumer once and reads
+     invalid and unmodified, with no delta, for scalar, window and
+     dynamic-list alike; a fixed-list or bundle field withdrawn through its
+     reference reports no public delta. The link's own stamp is still kept
+     where the owner's explicit clear requires it. The keyed kinds keep
+     their removal deltas unchanged.
+   - ``ts_data_alive_at``, ``resolve_forwarding_source`` and the input
+     cursor's sample-time helpers jump to the recorded producer in one step;
+     the per-hop chain walks in ``structural_sample_time`` and
+     ``sampled_through_chain`` are gone (every link records its own moves,
+     P3). The one-hop unwrap in ``ts_input.cpp`` inherits the fix: the
+     producer is the final output at any depth.
+   - A non-keyed sampled re-offer of the endpoint it already follows still
+     samples (a wiring-time bind never sampled, and a re-selected branch
+     samples again); the P6 round-trip cancellation fires only when the
+     cycle record pre-dated the bind. ``resample_current`` now serves every
+     link kind (T6).
+   - ``delta_value`` answers with a typed null delta for a withdrawn window
+     or dynamic list and a null view for the other kinds, and reads the
+     producer's delta at the link's own stamp; ``input_data_view`` keeps the
+     declared layout when the producer's layout differs (downcast,
+     storage-category bindings).
+
+   Growth: the non-keyed link storage gains the producer handle, the followed
+   pointer, the follower list and the follower registration (the shared
+   follower is 16 bytes with its vtable pointer; the list is one word), about
+   48 bytes per non-keyed input child; ``dynamic_storage_metrics`` reports
+   the record. The doubling benchmark (P10) is extended to the scalar and
+   dynamic-list chains below.

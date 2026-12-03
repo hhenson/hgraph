@@ -1,5 +1,6 @@
 #include <hgraph/types/time_series/ts_input/target_link.h>
 
+#include "impl/target_link_forwarding_storage.h"
 #include "impl/target_link_structural_storage.h"
 #include "target_link_ops.h"
 
@@ -96,14 +97,6 @@ namespace hgraph::detail
         {
             key_set_notifier.owner = &owner;
         }
-    };
-
-    struct TSInputTargetLinkStructuralStorage::ProducerMove
-    {
-        DateTime time;
-        // A same-cycle producer tick may require a membership check. Share
-        // its result across followers that held the same prior producer.
-        std::unordered_map<const TSDataTracking *, bool> prior_publications{};
     };
 
     namespace
@@ -272,17 +265,25 @@ namespace hgraph::detail
             return static_cast<const TSInputTargetLinkStructuralStorage &>(owner);
         }
 
-        void check_keyed_forwarding_cycle(const TSInputTargetLinkStorage &owner,
-                                          const TSOutputHandle &target)
+        /** P10: a bind that closes a direct or indirect cycle is rejected.
+            A cycle back to this link must enter through a registered follower,
+            so the proposed followed path is walked only when one exists. */
+        void check_forwarding_cycle(const TSInputTargetLinkStorage &owner,
+                                    const TSOutputHandle &target)
         {
-            const auto &destination = structural_storage(owner);
             const auto *source = target_link_storage(target.data_view());
             if (source == &owner) { throw std::logic_error("Time-series forwarding output cycle"); }
-            // An indirect path back to this link must enter through a registered follower.
-            if (destination.followers.empty() || source == nullptr || !source->tracks_keyed_producer()) { return; }
-            for (const auto *link = &structural_storage(*source); link != nullptr; link = link->followed)
+            auto &destination = const_cast<TSInputTargetLinkStorage &>(owner);
+            if (owner.structural_ops().followers_list(destination).empty() || source == nullptr ||
+                !source->tracks_producer())
             {
-                if (link == &destination) { throw std::logic_error("Time-series forwarding output cycle"); }
+                return;
+            }
+            for (const auto *link = source; link != nullptr;
+                 link = link->structural_ops().followed_endpoint(
+                     const_cast<TSInputTargetLinkStorage &>(*link)))
+            {
+                if (link == &owner) { throw std::logic_error("Time-series forwarding output cycle"); }
             }
         }
 
@@ -432,7 +433,7 @@ namespace hgraph::detail
             return true;
         }
 
-        [[nodiscard]] bool prior_was_published(const TSInputTargetLinkStorage &owner, DateTime time,
+        [[nodiscard]] bool structural_prior_was_published(const TSInputTargetLinkStorage &owner, DateTime time,
                                                TSInputTargetLinkStructuralStorage::ProducerMove *move = nullptr)
         {
             const auto prior = owner.previous_target_view();
@@ -446,7 +447,7 @@ namespace hgraph::detail
             return position->second;
         }
 
-        void suppress_unpublished_withdrawal(TSInputTargetLinkStorage &owner, DateTime time)
+        void structural_suppress_unpublished_withdrawal(TSInputTargetLinkStorage &owner, DateTime time)
         {
             const auto &transition = structural_storage(owner).structural_transition;
             if (!transition) { return; }
@@ -458,6 +459,19 @@ namespace hgraph::detail
             {
                 transition->key_set_tracking.last_modified_time = transition->prior_key_set_time;
             }
+        }
+
+        /** P5 dispatch: the recorded prior producer decides, whatever the kind. */
+        [[nodiscard]] bool prior_was_published(const TSInputTargetLinkStorage &owner, DateTime time)
+        {
+            return owner.tracks_keyed_producer() ? structural_prior_was_published(owner, time)
+                                                 : forwarding_prior_was_published(owner, time);
+        }
+
+        void suppress_unpublished_withdrawal(TSInputTargetLinkStorage &owner, DateTime time)
+        {
+            if (owner.tracks_keyed_producer()) { structural_suppress_unpublished_withdrawal(owner, time); }
+            else { forwarding_suppress_unpublished_withdrawal(owner, time); }
         }
 
         void structural_detach_target(TSInputTargetLinkStorage &owner,
@@ -623,6 +637,7 @@ namespace hgraph::detail
         }
 
         void no_structural_action(TSInputTargetLinkStorage &) noexcept {}
+        void no_structural_adopt(TSInputTargetLinkStorage &, TSInputTargetLinkProducerMove &) noexcept {}
         void no_structural_action_at(TSInputTargetLinkStorage &, DateTime) {}
         void no_structural_sample(TSInputTargetLinkStorage &, DateTime, bool) {}
         bool no_structural_cancel(TSInputTargetLinkStorage &, DateTime) { return false; }
@@ -655,11 +670,22 @@ namespace hgraph::detail
         {
             static const TSInputTargetLinkStructuralOps ops{
                 .supports_structural = true,
+                .supports_forwarding = true,
                 .producer = [](const TSInputTargetLinkStorage &owner) noexcept -> const TSOutputHandle & {
                     return structural_storage(owner).producer;
                 },
                 .attach_endpoint = [](TSInputTargetLinkStorage &owner) { structural_storage(owner).follow_endpoint(); },
                 .detach_endpoint = [](TSInputTargetLinkStorage &owner) noexcept { structural_storage(owner).unfollow_endpoint(); },
+                .adopt_producer = [](TSInputTargetLinkStorage &owner,
+                                     TSInputTargetLinkProducerMove &move) {
+                    structural_storage(owner).adopt_producer(move);
+                },
+                .followed_endpoint = [](TSInputTargetLinkStorage &owner) noexcept -> TSInputTargetLinkStorage * {
+                    return structural_storage(owner).followed;
+                },
+                .followers_list = [](TSInputTargetLinkStorage &owner) noexcept -> SlotObserverList & {
+                    return structural_storage(owner).followers;
+                },
                 .producer_changed = [](TSInputTargetLinkStorage &owner, DateTime time) {
                     structural_storage(owner).producer_changed(time);
                 },
@@ -790,11 +816,20 @@ namespace hgraph::detail
     {
         static const TSInputTargetLinkStructuralOps ops{
             .supports_structural = false,
+            .supports_forwarding = false,
             .producer = [](const TSInputTargetLinkStorage &owner) noexcept -> const TSOutputHandle & {
                 return owner.target_output();
             },
             .attach_endpoint = &no_structural_action,
             .detach_endpoint = &no_structural_action,
+            .adopt_producer = &no_structural_adopt,
+            .followed_endpoint = [](TSInputTargetLinkStorage &) noexcept -> TSInputTargetLinkStorage * {
+                return nullptr;
+            },
+            .followers_list = [](TSInputTargetLinkStorage &) noexcept -> SlotObserverList & {
+                static SlotObserverList empty_followers{};
+                return empty_followers;
+            },
             .producer_changed = &no_structural_action_at,
             .expire_followers = &no_structural_action,
             .clear_transition = &no_structural_action,
@@ -830,6 +865,11 @@ namespace hgraph::detail
         {
             return MemoryUtils::plan_for<TSInputTargetLinkStructuralStorage>();
         }
+        if (kind == TSTypeKind::TS || kind == TSTypeKind::TSW || kind == TSTypeKind::REF ||
+            kind == TSTypeKind::SIGNAL || kind == TSTypeKind::TSL || kind == TSTypeKind::TSB)
+        {
+            return MemoryUtils::plan_for<TSInputTargetLinkForwardingStorage>();
+        }
         return MemoryUtils::plan_for<TSInputTargetLinkStorage>();
     }
 
@@ -858,7 +898,25 @@ namespace hgraph::detail
                            : nullptr;
             },
         };
-        return kind == TSTypeKind::TSS || kind == TSTypeKind::TSD ? structural : common;
+        static const TSInputTargetLinkStorageAccessOps forwarding{
+            .get_const = [](const void *memory) noexcept -> const TSInputTargetLinkStorage * {
+                return memory != nullptr
+                           ? static_cast<const TSInputTargetLinkStorage *>(
+                                 MemoryUtils::cast<TSInputTargetLinkForwardingStorage>(memory))
+                           : nullptr;
+            },
+            .get_mutable = [](void *memory) noexcept -> TSInputTargetLinkStorage * {
+                return memory != nullptr
+                           ? static_cast<TSInputTargetLinkStorage *>(
+                                 MemoryUtils::cast<TSInputTargetLinkForwardingStorage>(memory))
+                           : nullptr;
+            },
+        };
+        if (kind == TSTypeKind::TSS || kind == TSTypeKind::TSD) { return structural; }
+        return kind == TSTypeKind::TS || kind == TSTypeKind::TSW || kind == TSTypeKind::REF ||
+                       kind == TSTypeKind::SIGNAL || kind == TSTypeKind::TSL || kind == TSTypeKind::TSB
+                   ? forwarding
+                   : common;
     }
 
     TSInputTargetActiveNode *TSInputTargetActiveNode::child_at(std::size_t slot_index) const noexcept
@@ -994,7 +1052,6 @@ namespace hgraph::detail
         target_is_reference = std::exchange(other.target_is_reference, false);
         writes_parent_output = std::exchange(other.writes_parent_output, false);
         tracks_structure = std::exchange(other.tracks_structure, false);
-        scalar_target_link = std::exchange(other.scalar_target_link, nullptr);
         tracks_key = std::exchange(other.tracks_key, false);
         if (producer().bound())
         {
@@ -1233,7 +1290,7 @@ namespace hgraph::detail
         state_.move_from(other.state_);
         if (followed != nullptr)
         {
-            followed->followers.replace(&other.follower, &follower);
+            followed->structural_ops().followers_list(*followed).replace(&other.follower, &follower);
         }
         other.slot_observers.clear();
         if (structural_transition) { structural_transition->rebind_owner(*this); }
@@ -1257,7 +1314,7 @@ namespace hgraph::detail
             state_.move_from(other.state_);
             if (followed != nullptr)
             {
-                followed->followers.replace(&other.follower, &follower);
+                followed->structural_ops().followers_list(*followed).replace(&other.follower, &follower);
             }
             structural_transition = std::move(other.structural_transition);
             if (structural_transition) { structural_transition->rebind_owner(*this); }
@@ -1292,7 +1349,7 @@ namespace hgraph::detail
     {
         if (auto *source = std::exchange(followed, nullptr); source != nullptr)
         {
-            source->followers.remove(&follower);
+            source->structural_ops().followers_list(*source).remove(&follower);
         }
         producer.reset();
     }
@@ -1306,7 +1363,8 @@ namespace hgraph::detail
     void TSInputTargetLinkStructuralStorage::producer_changed(ProducerMove &move)
     {
         followers.for_each([&](SlotObserver *observer) {
-            static_cast<Follower *>(observer)->owner.adopt_producer(move);
+            auto &link = static_cast<TSInputTargetLinkFollower *>(observer)->owner;
+            link.structural_ops().adopt_producer(link, move);
         });
     }
 
@@ -1335,24 +1393,24 @@ namespace hgraph::detail
         rollback.release();
         if (!running || cancelled || !producer.same_as(next)) { return; }
         const bool sampled = producer.view(time).valid();
-        if (sampled || prior_was_published(*this, time, &move))
+        if (sampled || structural_prior_was_published(*this, time, &move))
         {
             if (sampled) { last_sample_time = time; }
             structural_publish_sampled_transition(*this, time, sampled);
             record_target_modified(time);
             if (active(nullptr)) { state_.scheduling_notifier.notify(time); }
         }
-        else { suppress_unpublished_withdrawal(*this, time); }
+        else { structural_suppress_unpublished_withdrawal(*this, time); }
     }
 
     void TSInputTargetLinkStructuralStorage::expire_followers() noexcept
     {
         followers.for_each([](SlotObserver *observer) {
-            auto &link = static_cast<Follower *>(observer)->owner;
+            auto &link = static_cast<TSInputTargetLinkFollower *>(observer)->owner;
             link.unbind_noexcept();
             // Descendants still follow this endpoint, which now has no producer.
             static_cast<void>(fallback_on_exception(false, [&] {
-                link.producer_changed(MIN_DT);
+                link.structural_ops().producer_changed(link, MIN_DT);
                 return true;
             }));
         });
@@ -1416,17 +1474,25 @@ namespace hgraph::detail
         {
             throw std::invalid_argument("Current-value TSInput target binding requires an evaluation time");
         }
-        const bool had_value = bound() && target_view().has_current_value();
-        bind_impl(schema, output, MIN_DT, false, false);
-        if (output.data_view().has_current_value())
+        if (!tracks_producer())
         {
-            // The retarget samples a live source: record it as a sampled rebind
-            // (distinct from the source's own modification) so a consumer of a
-            // collection can tell it from a tick in the new target (#1947).
-            last_sample_time = modified_time;
-            record_target_modified(modified_time);
+            const bool had_value = bound() && target_view().has_current_value();
+            bind_impl(schema, output, MIN_DT, false, false);
+            if (output.data_view().has_current_value())
+            {
+                // The retarget samples a live source: record it as a sampled rebind
+                // (distinct from the source's own modification) so a consumer of a
+                // collection can tell it from a tick in the new target (#1947).
+                last_sample_time = modified_time;
+                record_target_modified(modified_time);
+            }
+            else if (had_value) { tracking.observers.notify(modified_time); }
+            return;
         }
-        else if (had_value) { tracking.observers.notify(modified_time); }
+        // A running-graph rebind is a move (P3, P4): it records the prior
+        // producer, re-points the followers and publishes per kind — a live
+        // source samples, a withdrawal wakes once (hgraph#1934, TS-17).
+        bind_impl(schema, output, modified_time, true, false);
     }
 
     bool TSInputTargetLinkStorage::bind_sampled(const TSValueTypeMetaData &schema,
@@ -1446,15 +1512,15 @@ namespace hgraph::detail
         {
             throw std::invalid_argument("Resampling a TSInput target requires an evaluation time");
         }
-        if (!tracks_keyed_producer() || !producer_output().bound() || !producer_view().valid()) { return false; }
+        if (!tracks_producer() || !producer_output().bound() || !producer_view().valid()) { return false; }
         last_sample_time = modified_time;
         structural_ops_->publish_sampled_transition(*this, modified_time, true);
         record_target_modified(modified_time);
         if (active(nullptr)) { state_.scheduling_notifier.notify(modified_time); }
         // A link showing this one shows the same producer, so it reads the
         // same sample.
-        structural_storage(*this).followers.for_each([&](SlotObserver *observer) {
-            static_cast<TSInputTargetLinkStructuralStorage::Follower *>(observer)->owner.resample_current(modified_time);
+        structural_ops().followers_list(*this).for_each([&](SlotObserver *observer) {
+            static_cast<TSInputTargetLinkFollower *>(observer)->owner.resample_current(modified_time);
         });
         return true;
     }
@@ -1486,14 +1552,12 @@ namespace hgraph::detail
             {
                 throw std::invalid_argument("checkpoint alias source schema mismatch");
             }
-            if (tracks_keyed_producer()) { check_keyed_forwarding_cycle(*this, target); }
+            if (tracks_producer()) { check_forwarding_cycle(*this, target); }
         }
         auto rollback = make_scope_exit<true>([this] { unbind(); tracking.last_modified_time = MIN_DT; });
         state_.target = target;
         if (target.bound()) { structural_ops_->attach_endpoint(*this); }
         state_.target_is_reference = target.bound() && target_can_move(target);
-        state_.scalar_target_link = target.bound() && target.schema()->kind == TSTypeKind::TS
-                                        ? target_link_storage(target.data_view()) : nullptr;
         if (producer_output().bound()) { producer_view().subscribe(&state_); }
         structural_ops_->restore_key_set_time(*this, key_set_time);
         structural_ops_->subscribe_slot_observers(*this);
@@ -1522,12 +1586,23 @@ namespace hgraph::detail
             throw std::invalid_argument("TSInput target binding schema does not match the input slot schema");
         }
 
-        const bool structural = tracks_keyed_producer();
-        if (structural && sampled && state_.target.same_as(target)) { return false; }
-        if (structural) { check_keyed_forwarding_cycle(*this, target); }
+        const bool tracked = tracks_producer();
+        // P6: a sampled re-offer of the endpoint a KEYED link already follows
+        // is not a move; a republish uses resample_current instead (T6). A
+        // non-keyed link re-samples: its wiring-time bind never sampled, and
+        // a re-selected branch samples again ("compiled switch: reselect").
+        if (tracks_keyed_producer() && sampled && state_.target.same_as(target)) { return false; }
+        if (tracked) { check_forwarding_cycle(*this, target); }
         const auto previous_producer = producer_output();
-        const bool previous_was_valid = !structural && sampled && state_.target.view(modified_time).valid();
-        if (state_.target.bound() || (sampled && structural)) { detach_target(sampled && structural, modified_time); }
+        const bool previous_was_valid = !tracked && sampled && state_.target.view(modified_time).valid();
+        // P6: the cycle record must pre-date this bind for the round trip to
+        // cancel. A record created by this bind's own detach (the producer
+        // was already what the bind re-offers) is not a move back: the link
+        // never sampled it, so the re-offer samples (TS-14, TS-17).
+        const bool prior_cycle_record =
+            sampled && structural_ops_->transition_active(*this) &&
+            structural_ops_->transition_time(*this) == modified_time;
+        if (state_.target.bound() || (sampled && tracked)) { detach_target(sampled && tracked, modified_time); }
         else { structural_ops_->clear_transition(*this); }
 
         auto &state = state_;
@@ -1540,8 +1615,6 @@ namespace hgraph::detail
         // reference ticks; an output itself reached through a target link (a
         // from-REF alternative, a chained adaptor's relay) retargets with it.
         state.target_is_reference = target_can_move(target);
-        state.scalar_target_link = target.schema()->kind == TSTypeKind::TS
-                                       ? target_link_storage(target.data_view()) : nullptr;
         const auto &producer = producer_output();
         if (producer.bound()) { producer.data_view().subscribe(&state); }
         // A sampled rebind represents the source's current value at
@@ -1555,17 +1628,23 @@ namespace hgraph::detail
         structural_ops_->subscribe_key_set_tracking(*this);
         structural_ops_->subscribe_slot_observers(*this);
         resubscribe_active_target(schema);
-        const bool cancelled = sampled && structural_ops_->cancel_transition(*this, modified_time);
+        // Keyed links cancel unconditionally (their transition's previous
+        // producer is the cycle anchor); a non-keyed link cancels only when
+        // the cycle record pre-dated this bind, so a wiring-time bind that
+        // never sampled still samples on its first running re-offer (TS-14).
+        const bool cancelled =
+            sampled && (tracks_keyed_producer() || prior_cycle_record) &&
+            structural_ops_->cancel_transition(*this, modified_time);
         if (!previous_producer.same_as(producer)) { structural_ops_->producer_changed(*this, modified_time); }
-        const bool current_valid = sampled && (structural ? producer.view(modified_time).valid() : output.valid());
+        const bool current_valid = sampled && (tracked ? producer.view(modified_time).valid() : output.valid());
         if (sampled && !cancelled && (current_valid || previous_was_valid ||
-                                     (structural && prior_was_published(*this, modified_time))))
+                                     (tracked && prior_was_published(*this, modified_time))))
         {
             if (current_valid) { last_sample_time = modified_time; }
             structural_ops_->publish_sampled_transition(*this, modified_time, current_valid);
             record_target_modified(modified_time);
         }
-        else if (structural && sampled && !cancelled) { suppress_unpublished_withdrawal(*this, modified_time); }
+        else if (tracked && sampled && !cancelled) { suppress_unpublished_withdrawal(*this, modified_time); }
         rollback.release();
         return !cancelled;
     }
@@ -1573,7 +1652,7 @@ namespace hgraph::detail
     void TSInputTargetLinkStorage::unbind(DateTime evaluation_time)
     {
         clear_declared_source_view();
-        if (structural_ops_->supports_structural && evaluation_time != MIN_DT)
+        if (tracks_producer() && evaluation_time != MIN_DT)
         {
             unbind_structural(evaluation_time);
         }
@@ -1595,9 +1674,17 @@ namespace hgraph::detail
         if (!cancelled && prior_was_published(*this, modified_time))
         {
             structural_ops_->publish_sampled_transition(*this, modified_time, false);
-            record_target_modified(modified_time);
+            // Keyed removals are a modification; a non-keyed withdrawal is a
+            // wake: the reading is invalid and unmodified (TS-17, hgraph#1934).
+            // An owner's explicit clear stamps through its caller instead.
+            if (tracks_keyed_producer()) { record_target_modified(modified_time); }
+            else if (active(nullptr)) { state_.scheduling_notifier.notify(modified_time); }
         }
         else if (!cancelled) { suppress_unpublished_withdrawal(*this, modified_time); }
+        // A non-keyed withdrawal is complete: the record served the cycle
+        // boundary (P4, P5) and must not keep observing the prior producer
+        // after the link is unbound.
+        if (!tracks_keyed_producer()) { structural_ops_->clear_transition(*this); }
     }
 
     void TSInputTargetLinkStorage::detach_target(bool retain_structural_target, DateTime modified_time)
@@ -1612,14 +1699,12 @@ namespace hgraph::detail
         state_.tracks_structure = false;
         state_.tracks_key = false;
         state_.target_is_reference = false;
-        state_.scalar_target_link = nullptr;
     }
 
     void TSInputTargetLinkStorage::unbind_noexcept() noexcept
     {
         clear_declared_source_view();
         last_sample_time = MIN_DT;
-        state_.scalar_target_link = nullptr;
         structural_ops_->unbind_noexcept(*this);
         if (state_.active_root_node) { unsubscribe_tree_noexcept(*state_.active_root_node, state_.scheduling_notifier); }
         if (state_.tracks_key)
@@ -1646,21 +1731,20 @@ namespace hgraph::detail
 
     void TSInputTargetLinkStorage::source_invalidated(const TSDataTracking *source) noexcept
     {
-        const bool keyed = tracks_keyed_producer();
+        const bool tracked = tracks_producer();
         last_sample_time = MIN_DT;
-        if (keyed) { unsubscribe_active_target(); }
+        if (tracked) { unsubscribe_active_target(); }
         else { state_.clear_active_observed(); }
         state_.tracks_structure = false;
         state_.tracks_key = false;
         // Only endpoint retirement ends a follower's binding. A live endpoint
-        // can supply another producer after the current producer expires.
-        if (!keyed || structural_storage(*this).followed == nullptr)
+        // can supply another producer after the current producer expires (P7).
+        if (!tracked || structural_ops().followed_endpoint(*this) == nullptr)
         {
             clear_declared_source_view();
             state_.target.reset();
             state_.writes_parent_output = false;
             state_.target_is_reference = false;
-            state_.scalar_target_link = nullptr;
         }
         structural_ops_->source_invalidated(*this, source);
     }
@@ -1824,6 +1908,16 @@ namespace hgraph::detail
         return structural_ops_->supports_structural;
     }
 
+    bool TSInputTargetLinkStorage::tracks_producer() const noexcept
+    {
+        return structural_ops_->supports_structural || structural_ops_->supports_forwarding;
+    }
+
+    const TSInputTargetLinkStructuralOps &TSInputTargetLinkStorage::structural_ops() const noexcept
+    {
+        return *structural_ops_;
+    }
+
     TSOutputHandle keyed_link_producer(const TSDataView &view) noexcept
     {
         const auto *link = target_link_storage(view);
@@ -1877,22 +1971,6 @@ namespace hgraph::detail
     bool TSInputTargetLinkStorage::bound_target_is_reference() const noexcept
     {
         return state_.target.bound() && state_.target_is_reference;
-    }
-
-    bool TSInputTargetLinkStorage::empty_scalar_route() const noexcept
-    {
-        auto *link = this;
-        while (link != nullptr)
-        {
-            if (!link->bound()) { return true; }
-            const auto target = link->target_view();
-            // An invalid scalar target has no current payload, whether it is
-            // unpublished or explicitly invalidated. Notification still wakes
-            // an active consumer; it does not manufacture a modified value.
-            if (!target.has_current_value()) { return true; }
-            link = link->state_.scalar_target_link;
-        }
-        return false;
     }
 
     DynamicStorageMetrics TSInputTargetLinkStorage::dynamic_storage_metrics() const noexcept
@@ -1952,7 +2030,7 @@ namespace hgraph::detail
         {
             throw std::logic_error("TSInput target binding requires TargetLink storage");
         }
-        if (link->tracks_keyed_producer() && view.storage_type().role() == TypeRole::Output &&
+        if (link->tracks_producer() && view.storage_type().role() == TypeRole::Output &&
             output.evaluation_time() != MIN_DT)
         {
             const auto owner = view.owner_node();
@@ -1960,6 +2038,9 @@ namespace hgraph::detail
                                                : link->bound();
             if (running)
             {
+                // A runtime rebind of a forwarding output is a move (P3): it
+                // re-points the links that follow it with the sample, so a
+                // placeholder that acquires its source wakes its consumers.
                 link->bind_sampled(*schema, output, output.evaluation_time());
                 return;
             }

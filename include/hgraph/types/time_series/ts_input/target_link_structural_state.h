@@ -8,9 +8,41 @@
 #include <hgraph/types/utils/memory_utils.h>
 #include <hgraph/types/utils/slot_observer.h>
 
+#include <unordered_map>
+
 namespace hgraph::detail
 {
     struct TSInputTargetLinkStorage;
+
+    /**
+     * One producer transition, carried from the moved endpoint to every link
+     * that shows its producer (P3, P4). The prior-publication cache lets
+     * followers that shared one prior producer answer the membership test
+     * once.
+     */
+    struct TSInputTargetLinkProducerMove
+    {
+        DateTime time{MIN_DT};
+        std::unordered_map<const TSDataTracking *, bool> prior_publications{};
+    };
+
+    /**
+     * Registration of one link in the follower list of the endpoint it
+     * follows. Both keyed and non-keyed links embed one of these, so a
+     * followed endpoint of either kind re-points a follower of either kind
+     * through the follower's structural-ops ``adopt_producer``.
+     */
+    struct TSInputTargetLinkFollower final : SlotObserver
+    {
+        explicit TSInputTargetLinkFollower(TSInputTargetLinkStorage &link) noexcept : owner(link) {}
+        void on_capacity(std::size_t, std::size_t) override {}
+        void on_insert(std::size_t) override {}
+        void on_remove(std::size_t) override {}
+        void on_erase(std::size_t) override {}
+        void on_clear() override {}
+
+        TSInputTargetLinkStorage &owner;
+    };
 
     /**
      * Passive type-erased contract for target-link structural state.
@@ -23,10 +55,20 @@ namespace hgraph::detail
     struct HGRAPH_CLASS_EXPORT TSInputTargetLinkStructuralOps
     {
         bool supports_structural{false};
+        /** Non-keyed links record a producer and a follower list too (P1,
+            hgraph#1936); keyed kinds set both flags. */
+        bool supports_forwarding{false};
 
         const TSOutputHandle &(*producer)(const TSInputTargetLinkStorage &owner) noexcept;
         void (*attach_endpoint)(TSInputTargetLinkStorage &owner);
         void (*detach_endpoint)(TSInputTargetLinkStorage &owner) noexcept;
+        /** Re-point this link and everything that follows it (P3). */
+        void (*adopt_producer)(TSInputTargetLinkStorage &owner,
+                               TSInputTargetLinkProducerMove &move);
+        /** The link this one follows, or null (P1). */
+        TSInputTargetLinkStorage *(*followed_endpoint)(TSInputTargetLinkStorage &owner) noexcept;
+        /** The list of links that follow this one; never null. */
+        SlotObserverList &(*followers_list)(TSInputTargetLinkStorage &owner) noexcept;
         void (*producer_changed)(TSInputTargetLinkStorage &owner, DateTime time);
         void (*expire_followers)(TSInputTargetLinkStorage &owner) noexcept;
         void (*clear_transition)(TSInputTargetLinkStorage &owner) noexcept;
@@ -77,6 +119,11 @@ namespace hgraph::detail
     /** Canonical no-op structural table used by default and moved-from owners. */
     [[nodiscard]] HGRAPH_EXPORT const TSInputTargetLinkStructuralOps &
     target_link_no_structural_ops() noexcept;
+
+    /** Non-keyed forwarding table: producer, follower list and move record
+        (hgraph#1936). */
+    [[nodiscard]] HGRAPH_EXPORT const TSInputTargetLinkStructuralOps &
+    target_link_forwarding_ops() noexcept;
 
     /** Wiring-time storage plan selected from immutable schema metadata. */
     [[nodiscard]] HGRAPH_EXPORT const MemoryUtils::StoragePlan &

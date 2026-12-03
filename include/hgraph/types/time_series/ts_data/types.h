@@ -282,11 +282,6 @@ namespace hgraph
             notify_many(modified_time);
         }
 
-        /** Tell the observers that follow the target itself that it moved with
-            no data tick. Not a modification: ``Notifiable::designation_moved``
-            ignores it unless overridden, so no consumer wakes. */
-        void notify_designation_moved(DateTime modified_time) const;
-
         /** Indexed membership subscriptions; keys may be absent from the set.
             Ordinary notify() does not visit these observers. */
         void subscribe_key(const ValueView &key, Notifiable *observer);
@@ -320,7 +315,7 @@ namespace hgraph
         void set_single(Notifiable *observer) noexcept;
         void set_many(ObserverList *observers) noexcept;
         void compact_many(ObserverList &observers) noexcept;
-        void notify_many(DateTime modified_time, bool designation_moved = false) const;
+        void notify_many(DateTime modified_time) const;
 
         ObserverStorage observers_{};
     };

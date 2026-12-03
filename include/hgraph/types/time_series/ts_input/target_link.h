@@ -23,6 +23,7 @@ namespace hgraph::detail
     struct TSInputTargetLinkState;
     struct TSInputTargetLinkStorage;
     struct TSInputTargetLinkStructuralStorage;
+    struct TSInputTargetLinkForwardingStorage;
 
     /**
      * Non-pruning invariant (RFC 0008 stage 5): an active-trie node, once
@@ -113,10 +114,6 @@ namespace hgraph::detail
         bool tracks_key{false};
         // True when a nested writer uses the target as its output storage.
         bool writes_parent_output{false};
-        /** Bind-time scalar forwarding route, borrowed under ``target``'s
-            existing endpoint lifetime protocol. Null for physical producers,
-            REF values and structural targets. */
-        const TSInputTargetLinkStorage *scalar_target_link{nullptr};
         SchedulingNotifier  scheduling_notifier;
         std::unique_ptr<TSInputTargetActiveNode> active_root_node{};
     };
@@ -141,9 +138,6 @@ namespace hgraph::detail
         /** The bind-time record: true while bound to an output that can
             retarget without this link rebinding (RFC 0036). */
         [[nodiscard]] bool bound_target_is_reference() const noexcept;
-        /** Whether a scalar forwarding chain ends at an empty designation.
-            Producer invalidation remains a distinct, observable event. */
-        [[nodiscard]] bool empty_scalar_route() const noexcept;
         void bind(const TSValueTypeMetaData &schema, const TSOutputView &output);
         void bind_current_value(const TSValueTypeMetaData &schema, const TSOutputView &output,
                                 DateTime modified_time);
@@ -191,6 +185,11 @@ namespace hgraph::detail
         [[nodiscard]] const TSOutputHandle &producer_output() const noexcept;
         [[nodiscard]] TSDataView producer_view() const noexcept;
         [[nodiscard]] bool tracks_keyed_producer() const noexcept;
+        /** Whether this link records a producer and its followers (P1): the
+            keyed structural kinds and the non-keyed forwarding kinds. */
+        [[nodiscard]] bool tracks_producer() const noexcept;
+        /** The passive ops table selected for this storage. */
+        [[nodiscard]] const TSInputTargetLinkStructuralOps &structural_ops() const noexcept;
         [[nodiscard]] TSDataView previous_target_view() const noexcept;
         [[nodiscard]] const TSOutputHandle &target_output() const noexcept;
         /**
@@ -220,6 +219,7 @@ namespace hgraph::detail
 
       private:
         friend struct TSInputTargetLinkStructuralStorage;
+        friend struct TSInputTargetLinkForwardingStorage;
 
         explicit TSInputTargetLinkStorage(
             const TSInputTargetLinkStructuralOps &structural_ops) noexcept;

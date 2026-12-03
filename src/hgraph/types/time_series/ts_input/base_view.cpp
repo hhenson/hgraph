@@ -14,37 +14,21 @@ namespace hgraph
 {
     namespace
     {
+        /** The link's own sampled transition. Every link records its own
+            moves (P3, P4): an upstream retarget (a from-REF alternative that
+            moved) re-points this link, which records the sample itself. */
         [[nodiscard]] DateTime structural_sample_time(const detail::TSInputTargetLinkStorage *link) noexcept
         {
-            DateTime sampled = MIN_DT;
-            while (link != nullptr)
-            {
-                if (link->sampled_structural_transition())
-                {
-                    sampled = std::max(sampled, link->structural_transition_time());
-                }
-                if (link->tracks_keyed_producer()) { break; }
-                auto target = link->target_view();
-                link = detail::target_link_storage(target);
-            }
-            return sampled;
+            return link != nullptr && link->sampled_structural_transition()
+                       ? link->structural_transition_time()
+                       : MIN_DT;
         }
 
-        /** True when this link, or a link it forwards through (a from-REF
-            alternative that retargeted), sampled its source at ``time``. A
-            REF retarget of a list records on the alternative's own link, not
-            on the consumer's, so the consumer's link alone never sees it. */
+        /** True when this link sampled its source at ``time``. */
         [[nodiscard]] bool sampled_through_chain(const detail::TSInputTargetLinkStorage *link,
                                                  DateTime time) noexcept
         {
-            while (link != nullptr)
-            {
-                if (link->last_sample_time == time) { return true; }
-                if (link->tracks_keyed_producer()) { break; }
-                auto target = link->target_view();
-                link = detail::target_link_storage(target);
-            }
-            return false;
+            return link != nullptr && link->last_sample_time == time;
         }
 
         [[nodiscard]] detail::TSInputTargetActiveNode *target_root_marker() noexcept
@@ -206,27 +190,42 @@ namespace hgraph
             if (!is_target_root() || !raw_data.modified(evaluation_time)) { return false; }
             const auto &source = route_node->observed.data_view();
             if (source.has_current_value()) { return true; }
+            // A withdrawal (a move to an unpublished producer) is a wake, not
+            // a modification (TS-17, hgraph#1934); only the producer's own
+            // invalidation is an event.
             const auto *link = link_storage();
-            return link != nullptr && !link->empty_scalar_route() && !source.invalidated(evaluation_time);
+            if (link != nullptr && !link->tracks_keyed_producer() &&
+                link->structural_transition_active() &&
+                link->structural_transition_time() == evaluation_time &&
+                !link->sampled_structural_transition())
+            {
+                return false;
+            }
+            return !source.invalidated(evaluation_time);
         }
         const auto &data = resolved_value_data(evaluation_time);
         if (is_target_position())
         {
-            // A target can tick before its REF route becomes empty in this
-            // cycle. The link's scheduling stamp is still real, but REF-SAMPLE
-            // gives the followed scalar no event. Select this policy at bind
-            // time, preserving structural withdrawals and designation ticks.
+            // Binding to a vacant owner gives no list publication.
             const auto *link = link_storage();
-            if (is_target_root() && link != nullptr && link->state()->scalar_target_link != nullptr &&
-                (!data.valid() || !data.has_current_value()) && link->empty_scalar_route()) { return false; }
-            if (data.valid() && data.ops().kind == TSTypeKind::TSL && !data.has_current_value()) {
-                // Binding to a vacant owner gives no list publication. A
-                // withdrawn REF route retains the structural link's own tick.
-                const auto *forward = detail::target_link_storage(data);
-                if (forward == nullptr || forward->bound()) { return false; }
+            if (data.valid() && data.ops().kind == TSTypeKind::TSL && !data.has_current_value()) { return false; }
+            // A withdrawal — a move to nothing, or to a producer that has not
+            // published — is a wake, not a modification, for every non-keyed
+            // kind (TS-17, hgraph#1934): the link's stamp still carries the
+            // removal to an assembled parent, but this position reads invalid
+            // and unmodified.
+            const bool withdrawn_move =
+                link != nullptr && !link->tracks_keyed_producer() &&
+                link->structural_transition_active() &&
+                link->structural_transition_time() == evaluation_time &&
+                !link->sampled_structural_transition();
+            if (!data.valid())
+            {
+                if (withdrawn_move) { return false; }
+                return raw_data.modified(evaluation_time);
             }
-            if (!data.valid()) { return raw_data.modified(evaluation_time); }
             if (data.modified(evaluation_time)) { return true; }
+            if (withdrawn_move && !data.has_current_value()) { return false; }
             if ((is_target_root() && raw_data.modified(evaluation_time)) ||
                 structural_sample_time(link) == evaluation_time)
             {
@@ -642,6 +641,26 @@ namespace hgraph
     ValueView TSInputView::delta_value() const
     {
         const auto &data = data_view();
+        if (!data.valid())
+        {
+            // A follower with nothing to show has no delta (a withdrawal per
+            // TS-17/hgraph#1934, or a value that never arrived): a recorder
+            // publishes nothing. A window or dynamic list answers with its
+            // typed empty delta; every other kind answers with a null view.
+            const auto *link = data_.link_storage();
+            if (link != nullptr && !link->tracks_keyed_producer())
+            {
+                const auto *declared = schema();
+                if (declared != nullptr &&
+                    (declared->kind == TSTypeKind::TSW ||
+                     (declared->kind == TSTypeKind::TSL && declared->is_unbounded_tsl())))
+                {
+                    return ValueView{data_.raw_data.layout().delta_binding, nullptr};
+                }
+                return {};
+            }
+            throw std::logic_error("TSInputView::delta_value requires a live input view");
+        }
         if (data.valid())
         {
             // Sampled rebind (the sampled-runtime contract): when the input's
@@ -655,12 +674,28 @@ namespace hgraph
                     return ValueView{data.layout().delta_binding, nullptr};
                 }
                 const auto *link = data_.link_storage();
-                if (link != nullptr && link->tracking.last_modified_time > data.last_modified_time())
+                // A window or dynamic list never publishes its value as a
+                // rebind delta (hgraph#1934): the re-selection reads valid and
+                // modified with no delta. Scalars, bundles and fixed lists
+                // keep the sampled-rebind value delta.
+                if (link != nullptr && link->tracking.last_modified_time > data.last_modified_time() &&
+                    data.has_current_value() &&
+                    data.ops().kind != TSTypeKind::TSW &&
+                    !(data.ops().kind == TSTypeKind::TSL && schema() != nullptr &&
+                      schema()->is_unbounded_tsl()))
                 {
                     return data.value();
                 }
             }
-            ValueView delta = data.delta_value(evaluation_time_);
+            // The producer's delta at the link's own stamp: the input's
+            // observation time is its own clock, not the evaluation time, so
+            // a value that was removed or never sampled reads no delta.
+            const auto *stamp_link = data_.link_storage();
+            const DateTime delta_time =
+                is_target_position() && stamp_link != nullptr
+                    ? stamp_link->tracking.last_modified_time
+                    : evaluation_time_;
+            ValueView delta = data.delta_value(delta_time);
             if (delta.has_value()) { return delta; }
 
             // A migrated from-REF alternative can carry the sampled
@@ -669,7 +704,8 @@ namespace hgraph
             // current value, so preserve the same sampled-rebind contract as
             // a direct TargetLink instead of exposing an empty target delta.
             const auto *view_schema = schema();
-            if (view_schema != nullptr && view_schema->kind == TSTypeKind::TS && modified())
+            if (view_schema != nullptr && view_schema->kind == TSTypeKind::TS && modified() &&
+                data.has_current_value())
             {
                 return data.value();
             }
@@ -1319,7 +1355,22 @@ namespace hgraph
             }
         }
         const auto &resolved = data_.resolved_value_data(evaluation_time_);
-        if (resolved.valid()) { return resolved.borrowed_ref(); }
+        if (!resolved.valid()) { return data_.raw_data.borrowed_ref(); }
+        // The resolved view is the producer's own storage. When it is not
+        // laid out as this input declared it (a downcast reference, a
+        // differing storage category), the link facade carries the declared
+        // layout and its canonical delta binding, which the delta capture
+        // validates against.
+        // The input's declared schema (its own target-path schema; for a
+        // descendant the raw link view is its parent's).
+        const auto *raw = schema();
+        const auto *seen = resolved.schema();
+        if (raw == seen ||
+            (raw != nullptr && seen != nullptr &&
+             fallback_on_exception(false, [&] { return time_series_schema_equivalent(seen, raw); })))
+        {
+            return resolved.borrowed_ref();
+        }
         return data_.raw_data.borrowed_ref();
     }
 
