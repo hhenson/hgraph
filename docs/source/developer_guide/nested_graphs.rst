@@ -497,7 +497,17 @@ slots: compacting the leaves is what keeps the live combiner count at ``n-1``.
   ``func(value, zero)``; when zero is omitted the output aliases the value and
   no combiner exists. With two or more values the zero is completely excluded
   from the tree. A zero tick therefore schedules work only in the singleton
-  state.
+  state, with one exception: while the collection is empty the output *is*
+  the zero, so a tick of the zero re-resolves the published output.
+  A bundle or fixed-list zero behind a ``REF`` reaches the node as the from-``REF``
+  alternative, whose root handle stays put while its fields follow the
+  reference; the node therefore cannot tell a move from the root and re-binds
+  the output leaf by leaf on every zero tick (hgraph#1928, the ordered form's
+  rule in hgraph#1927). A bind to the producer a leaf already follows is a
+  no-op, so a data tick of the zero publishes nothing extra. A move between
+  outputs that have not published sends the node no tick and is not seen here;
+  the ordered form watches those (``forwarding_chains.rst``, T3), and the
+  associative form does not yet (hgraph#1974).
 - **Dense leaves over a power-of-two capacity.** ``key ↔ dense leaf``
   mappings; erasing a key moves the **last** live leaf into the vacated
   position (bounded rebalancing). Internal nodes are heap-indexed
