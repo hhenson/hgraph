@@ -338,12 +338,19 @@ namespace hgraph
             MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
 
         /** An associative reduction accepts a same-element zero or leaves an empty collection invalid.
+         * With ``ReduceZeroPolicy::CombineSingleton`` (default), a supplied zero also enters the
+         * singleton combiner as ``combiner(value, zero)``, matching the ``reduce`` operator contract.
+         * With ``ReduceZeroPolicy::EmptyOnly``, a supplied zero supplies only the empty-collection
+         * result; a single valid element forwards directly without invoking the combiner or waiting
+         * for ``zero`` to become valid.
          * Ordered reduction requires a live zero. An integer-keyed dictionary or dynamic list uses it
          * as the seed, while a fixed list uses it as the default for each invalid position. */
         enum class ReduceOrder : std::uint8_t { Associative, Ordered };
+        enum class ReduceZeroPolicy : std::uint8_t { CombineSingleton, EmptyOnly };
         [[nodiscard]] HGRAPH_EXPORT WiringPortRef reduce_(Wiring &w, WiringPortRef collection,
             CompiledSubGraph combiner, std::optional<WiringPortRef> zero = {},
-            ReduceOrder order = ReduceOrder::Associative);
+            ReduceOrder order = ReduceOrder::Associative,
+            ReduceZeroPolicy zero_policy = ReduceZeroPolicy::CombineSingleton);
 
         /** A dictionary mesh has the same child arguments and broadcast rules as map_. Its child
          * may read another instance with mesh_peer, including through a nested child graph. */

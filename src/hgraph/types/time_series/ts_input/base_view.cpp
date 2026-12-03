@@ -219,6 +219,47 @@ namespace hgraph
                 link->structural_transition_active() &&
                 link->structural_transition_time() == evaluation_time &&
                 !link->sampled_structural_transition();
+            const auto *declared_schema = schema();
+            const auto *forwarding_link = data.valid() ? detail::target_link_storage(data) : nullptr;
+            // A forwarding output shows no value when its link is unbound or
+            // follows an output that has no value: one that has not published
+            // or was invalidated, a dictionary or set included. Only a window
+            // cleared in place in this cycle keeps reporting that clear.
+            const auto forwards_no_value = [&] {
+                if (forwarding_link == nullptr) { return false; }
+                if (!forwarding_link->bound()) { return true; }
+                auto followed = forwarding_link->target_view();
+                if (!followed.valid()) { return true; }
+                if (followed.has_current_value()) { return false; }
+                // Only a window keeps the clear, and only a window pays for the
+                // walk (P10: every other read is one hop). The followed output
+                // can itself forward (a nested switch_, a graph parameter, a
+                // REF alternative): read the output the whole chain ends at,
+                // whose tracking holds the in-place clear. A link's own
+                // tracking never records it.
+                if (data.ops().kind != TSTypeKind::TSW) { return true; }
+                for (const auto *link = detail::target_link_storage(followed); link != nullptr;
+                     link = detail::target_link_storage(followed))
+                {
+                    if (!link->bound()) { return true; }
+                    followed = link->target_view();
+                    if (!followed.valid()) { return true; }
+                }
+                return !followed.has_current_value() &&
+                       !(followed.ops().kind == TSTypeKind::TSW &&
+                         followed.tracking().cleared_at(evaluation_time));
+            };
+            if (is_target_root() && declared_schema != nullptr && declared_schema->kind == TSTypeKind::SIGNAL &&
+                (!data.valid() || forwards_no_value()))
+            {
+                // TS-18: a SIGNAL is bound to the output it observes and is
+                // modified exactly when that output is. A forwarding output
+                // that stops showing a value reads unmodified; the link's
+                // withdrawal stamp is for dictionary and set followers, which
+                // report the removals. An owning output that is cleared keeps
+                // its own reading.
+                return false;
+            }
             if (!data.valid())
             {
                 if (withdrawn_move) { return false; }
