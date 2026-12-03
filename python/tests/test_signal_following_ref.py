@@ -9,8 +9,8 @@ withdrawal as a modification and reports the removals; the SIGNAL does not.
 """
 import pytest
 
-from hgraph import (REF, SIGNAL, TS, TSD, TSL, TSS, TSW, TS_OUT, Null, Size, TimeSeriesReference, compute_node, const,
-                    graph, map_, pass_through, switch_)
+from hgraph import (REF, SIGNAL, TS, TSD, TSL, TSS, TSW, TSW_OUT, TS_OUT, Null, Size, TimeSeriesReference, WindowSize,
+                    compute_node, const, graph, map_, pass_through, switch_, take, to_window)
 from hgraph.test import eval_node
 
 Book = TSD[int, TS[int]]
@@ -335,3 +335,110 @@ def test_signal_on_a_reference_to_a_dictionary_of_references_follows_children_an
     assert eval_node(app, [1, None, 0, None, None, 1], [7, 8, None, None, 9, None]) == [
         (True, True, True), (True, True, True), (False, False, False), None, None,
         (True, True, True)]
+
+
+# A window cleared in place keeps reporting the clear to a SIGNAL (TS-7), however
+# many forwarding outputs lie between the SIGNAL and the window that cleared.
+Window = TSW[int, WindowSize[3], WindowSize[1]]
+_OPERATIONS = [1, 2, 0, 3, 4, 0]
+
+
+@compute_node
+def _window_owner(operation: TS[int], _output: TSW_OUT[int, WindowSize[3], WindowSize[1]] = None) -> Window:
+    # Zero clears the window in place; any other value is appended.
+    if operation.value == 0:
+        _output.invalidate()
+        return None
+    return operation.value
+
+
+@compute_node(valid=())
+def _observe_window(value: SIGNAL) -> TS[object]:
+    # The delta of a sample reaches a forwarded SIGNAL in the window's own
+    # form, so the clear is compared by whether a delta is read at all.
+    return value.valid, value.modified, value.delta_value is not None
+
+
+@graph
+def _window_signal(window: Window) -> TS[object]:
+    return _observe_window(window)
+
+
+@graph
+def _window_forward(window: Window) -> Window:
+    return window
+
+
+@compute_node
+def _publish_window(window: REF[Window]) -> REF[Window]:
+    return window.value
+
+
+_WINDOW_ROUTES = {
+    "direct": (False, 0),
+    "one_switch": (False, 1),
+    "two_switches": (False, 2),
+    "reference": (True, 0),
+    "reference_one_switch": (True, 1),
+    "reference_two_switches": (True, 2),
+}
+
+
+def _forwarded(window, route):
+    """The window as ``route`` forwards it: through a REF and nested switch_ outputs."""
+    through_reference, switches = _WINDOW_ROUTES[route]
+    if through_reference:
+        window = _publish_window(window)
+    for _ in range(switches):
+        window = switch_(const(0), {0: _window_forward, 1: _window_forward}, window)
+    return window
+
+
+def _signal_app(route):
+    @graph
+    def app(operation: TS[int]) -> TS[object]:
+        return _window_signal(_forwarded(_window_owner(operation), route))
+
+    return app
+
+
+@pytest.mark.parametrize("route", [route for route in _WINDOW_ROUTES if route != "direct"])
+def test_signal_reads_an_in_place_window_clear_through_the_whole_forwarding_chain(route):
+    # A forwarded window cleared in place reads invalid and modified with no
+    # delta (TS-7), whether one forwarding output or several lie in between.
+    clear = (False, True, False)
+    assert eval_node(_signal_app(route), _OPERATIONS) == [
+        (True, True, True), (True, True, True), clear, (True, True, True), (True, True, True), clear]
+
+
+@pytest.mark.parametrize("route", [route for route in _WINDOW_ROUTES if route != "direct"])
+def test_take_follows_an_in_place_window_clear_through_forwarding_outputs(route):
+    def app_for(route):
+        @graph
+        def app(operation: TS[int], prices: TS[int]) -> TS[int]:
+            return take(prices, count=1, reset=_forwarded(_window_owner(operation), route))
+
+        return app
+
+    # The clear of the forwarded window rearms take at the third and sixth price.
+    prices = [10, 20, 30, 40, 50, 60]
+    assert eval_node(app_for(route), _OPERATIONS, prices) == prices
+
+
+@pytest.mark.parametrize("route", [route for route in _WINDOW_ROUTES if route != "direct"])
+def test_take_rearms_on_a_to_window_reset_through_forwarding_outputs(route):
+    def app_for(route):
+        @graph
+        def app(samples: TS[int], reset: SIGNAL, prices: TS[int]) -> TS[int]:
+            window = to_window(samples, 3, 1, reset=reset)
+            return take(prices, count=1, reset=_forwarded(window, route))
+
+        return app
+
+    samples = [7, None, None, None, None, None, None, None]
+    reset = [None, None, None, None, True, None, True, None]
+    prices = [10, 20, 30, 40, 50, 60, 70, 80]
+    expected = eval_node(app_for("direct"), samples, reset, prices)
+    # An explicit reset rearms take, so the comparison is not vacuous.
+    assert expected[4] == 50 and expected[6] == 70
+    assert eval_node(app_for(route), samples, reset, prices) == expected

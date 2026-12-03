@@ -192,7 +192,12 @@ that has not published or that was invalidated, a dictionary or set included.
 An empty or invalid ``REF``, a move to an unpublished or concurrently
 invalidated dictionary, and the in-place invalidation of the selected owner
 therefore read alike. Only a window cleared in place in this cycle keeps
-reporting that clear (TS-7). The Python ``delta_value`` of a
+reporting that clear (TS-7). The output examined is the one the whole chain of
+forwarding links ends at (nested ``switch_`` outputs, graph parameters, a
+``REF`` alternative), not the first link's target: a link's own tracking
+never records the clear, so stopping after one hop read a window cleared behind
+two forwarding outputs as unmodified and one behind a single output as
+modified. The Python ``delta_value`` of a
 ``SIGNAL`` is ``None`` whenever it reads unmodified, so the removals the link
 keeps for followers do not reach it (``delta_value_to_python``). A ``SIGNAL``
 that a sampled bind modifies (a new ``switch_`` branch, a reload, a new

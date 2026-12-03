@@ -233,9 +233,17 @@ namespace hgraph
             // cleared in place in this cycle keeps reporting that clear.
             const auto forwards_no_value = [&] {
                 if (forwarding_link == nullptr) { return false; }
-                if (!forwarding_link->bound()) { return true; }
-                const auto followed = forwarding_link->target_view();
-                if (!followed.valid()) { return true; }
+                // The followed output can itself forward (a nested switch_, a
+                // graph parameter, a REF alternative): read the output the
+                // whole chain ends at, whose tracking holds the in-place clear.
+                auto followed = TSDataView{};
+                for (const auto *link = forwarding_link; link != nullptr;
+                     link = detail::target_link_storage(followed))
+                {
+                    if (!link->bound()) { return true; }
+                    followed = link->target_view();
+                    if (!followed.valid()) { return true; }
+                }
                 return !followed.has_current_value() &&
                        !(followed.ops().kind == TSTypeKind::TSW &&
                          followed.tracking().cleared_at(evaluation_time));
