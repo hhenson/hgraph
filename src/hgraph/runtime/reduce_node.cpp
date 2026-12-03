@@ -1315,10 +1315,20 @@ namespace hgraph
                 return;
             }
 
+            if (!resolved_source.bound())
+            {
+                // No live source (e.g. omitted zero on withdrawal/emptying):
+                // clear the forwarding link with a sampled structural unbind so
+                // the retiring source stays alive as this cycle's prior producer
+                // (preserving the withdrawal delta) while exposing invalidity.
+                bind_reduce_output(std::move(output), source, evaluation_time);
+                return;
+            }
+
             const TSOutputHandle previous = output.forwarding() ? output.forwarding_target()
                                                                  : TSOutputHandle{};
             const bool changed = output.forwarding() && previous.bound() &&
-                                 (!resolved_source.bound() || !previous.same_as(resolved_source.handle()));
+                                 !previous.same_as(resolved_source.handle());
             if (!changed)
             {
                 bind_reduce_output(std::move(output), source, evaluation_time);
@@ -1341,20 +1351,6 @@ namespace hgraph
             reconcile_current_state(
                 snapshot_view, previous_view.data_view(),
                 TSCurrentReconcileOptions{TSCurrentReconcileScope::Full, false});
-            // A valid empty keyed source (for example an empty zero dictionary
-            // from a withdrawn cycle) has no entries for reconcile_current_state
-            // to copy; touch at snapshot_time so the equal snapshot stays valid.
-            if (!snapshot_view.valid())
-            {
-                if (schema->kind == TSTypeKind::TSD)
-                {
-                    snapshot_view.as_dict().begin_mutation(snapshot_time).touch();
-                }
-                else if (schema->kind == TSTypeKind::TSS)
-                {
-                    snapshot_view.as_set().begin_mutation(snapshot_time).touch();
-                }
-            }
 
             // First move the forwarding endpoint to an equal, stable snapshot
             // without publishing a second transition. The snapshot is updated
@@ -1362,9 +1358,7 @@ namespace hgraph
             // while the retired source is free to stop immediately.
             auto timeless_output = output.handle().view(MIN_DT);
             timeless_output.bind_forwarding_target(snapshot_view);
-            storage.pending_publication_source = resolved_source.bound()
-                                                     ? resolved_source.handle()
-                                                     : TSOutputHandle{};
+            storage.pending_publication_source = resolved_source.handle();
             storage.publication_snapshot_active = true;
             storage.publication_full_reconcile = true;
             storage.publication_sample_all = sample_all;
@@ -1380,7 +1374,8 @@ namespace hgraph
                        : direct_ops;
         }
 
-        void finish_reduce_publication(ReduceNodeStorage &storage, DateTime evaluation_time)
+        void finish_reduce_publication(const NodeView &view, ReduceNodeStorage &storage,
+                                       DateTime evaluation_time)
         {
             if (!storage.publication_snapshot_active) { return; }
 
@@ -1394,15 +1389,35 @@ namespace hgraph
                                       ? storage.pending_publication_source.view(evaluation_time)
                                       : TSOutputView{};
 
+            auto output = view.output(evaluation_time);
+            if (!source.bound() || !source.valid())
+            {
+                // Detach from the stable snapshot so it serves as the prior
+                // producer for this cycle's keyed removal delta while exposing
+                // invalidity until a live source returns.
+                if (output.forwarding() && output.forwarding_bound())
+                {
+                    output.clear_forwarding_target_sampled();
+                }
+                storage.publication_full_reconcile = false;
+                storage.publication_sample_all = false;
+                return;
+            }
+
+            const bool reattaching = output.forwarding() && !output.forwarding_bound();
             auto snapshot_view = snapshot->view(evaluation_time);
             reconcile_current_state(
                 snapshot_view,
-                source.bound() ? source.data_view().borrowed_ref() : TSDataView{},
+                source.data_view().borrowed_ref(),
                 TSCurrentReconcileOptions{
-                    storage.publication_full_reconcile
+                    (storage.publication_full_reconcile || reattaching)
                         ? TSCurrentReconcileScope::Full
                         : TSCurrentReconcileScope::Incremental,
                     storage.publication_sample_all});
+            if (reattaching)
+            {
+                output.bind_forwarding_target_sampled(snapshot_view);
+            }
             storage.publication_full_reconcile = false;
             storage.publication_sample_all = false;
         }
@@ -1968,7 +1983,7 @@ namespace hgraph
                     storage.evaluation_positions.clear();
                 }
                 if (!evaluate_captured_combiners(view, storage, evaluation_time)) { return false; }
-                finish_reduce_publication(storage, evaluation_time);
+                finish_reduce_publication(view, storage, evaluation_time);
                 return true;
             }
 
@@ -1992,7 +2007,7 @@ namespace hgraph
             }
             storage.resume_candidate_plus_one = 0;
             storage.evaluation_positions.clear();
-            finish_reduce_publication(storage, evaluation_time);
+            finish_reduce_publication(view, storage, evaluation_time);
             return true;
         }
 
@@ -2375,7 +2390,9 @@ namespace hgraph
             if (storage.publication_snapshot_active)
             {
                 storage.pending_publication_source = source.bound() ? source.handle() : TSOutputHandle{};
-                source = storage.publication_snapshot->view(time);
+                source = (source.bound() && source.valid())
+                             ? storage.publication_snapshot->view(time)
+                             : TSOutputView{};
             }
             view.output(time).restore_checkpoint_forwarding(source, image.endpoints[0]);
         }
