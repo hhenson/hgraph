@@ -1,0 +1,29 @@
+name: Set up the native compiler cache
+description: Start sccache with a disk cache fallback on GitHub-hosted runners
+
+runs:
+  using: composite
+  steps:
+    - name: Install sccache
+      uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+      with:
+        version: ${{ runner.environment == 'self-hosted' && 'v0.16.0' || 'v0.15.0' }}
+    - name: Start compiler cache on GitHub-hosted runners
+      if: runner.environment == 'github-hosted'
+      shell: bash
+      env:
+        SCCACHE_IDLE_TIMEOUT: "0"
+      run: |
+        # Startup checks the remote cache before the compiler can run. Keep
+        # this server alive across job steps and omit diagnostics with signed URLs.
+        if ! sccache --start-server >/dev/null 2>&1; then
+          echo "::warning::GitHub compiler cache startup failed. Using the runner's disk cache."
+          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+          SCCACHE_GHA_ENABLED=false sccache --start-server
+        fi
+    - name: Restart compiler cache on self-hosted runners
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      run: |
+        sccache --stop-server || true
+        sccache --start-server
