@@ -197,7 +197,9 @@ forwarding links ends at (nested ``switch_`` outputs, graph parameters, a
 ``REF`` alternative), not the first link's target: a link's own tracking
 never records the clear, so stopping after one hop read a window cleared behind
 two forwarding outputs as unmodified and one behind a single output as
-modified. The Python ``delta_value`` of a
+modified. Only a window without a value pays for that walk, one step per link;
+a dictionary, set, list or scalar answers from the first link (P10), and a
+window that shows a value answers there too. The Python ``delta_value`` of a
 ``SIGNAL`` is ``None`` whenever it reads unmodified, so the removals the link
 keeps for followers do not reach it (``delta_value_to_python``). A ``SIGNAL``
 that a sampled bind modifies (a new ``switch_`` branch, a reload, a new
@@ -214,7 +216,11 @@ dereferenced shape, which made it an ordinary dictionary follower and gave
 it the follower's withdrawal reading. An assembled or reference-bearing
 source keeps the dereferenced shape, whose children are followed one by one.
 
-**P10. Cost.** A read is O(1) in depth. A move costs one step per link that
+**P10. Cost.** A read is O(1) in depth; the one exception is a ``SIGNAL`` on a
+window that shows no value, which follows its links to the window that
+cleared (P9) and is not a keyed chain. The doubling benchmark reads a
+``SIGNAL`` at the end of the keyed chain each cycle and prints the cost of
+that read (``signal_read_ns``), which must stay flat. A move costs one step per link that
 shows the moved producer, which is the number of endpoints whose content
 changed. A tick notifies each link that shows the producer once. Nothing is
 proportional to depth times keys. The implementation proves this with a

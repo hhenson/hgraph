@@ -233,11 +233,18 @@ namespace hgraph
             // cleared in place in this cycle keeps reporting that clear.
             const auto forwards_no_value = [&] {
                 if (forwarding_link == nullptr) { return false; }
-                // The followed output can itself forward (a nested switch_, a
-                // graph parameter, a REF alternative): read the output the
-                // whole chain ends at, whose tracking holds the in-place clear.
-                auto followed = TSDataView{};
-                for (const auto *link = forwarding_link; link != nullptr;
+                if (!forwarding_link->bound()) { return true; }
+                auto followed = forwarding_link->target_view();
+                if (!followed.valid()) { return true; }
+                if (followed.has_current_value()) { return false; }
+                // Only a window keeps the clear, and only a window pays for the
+                // walk (P10: every other read is one hop). The followed output
+                // can itself forward (a nested switch_, a graph parameter, a
+                // REF alternative): read the output the whole chain ends at,
+                // whose tracking holds the in-place clear. A link's own
+                // tracking never records it.
+                if (data.ops().kind != TSTypeKind::TSW) { return true; }
+                for (const auto *link = detail::target_link_storage(followed); link != nullptr;
                      link = detail::target_link_storage(followed))
                 {
                     if (!link->bound()) { return true; }

@@ -1065,3 +1065,75 @@ TEST_CASE("REF rebinding: a dictionary follower reports a withdrawal as a modifi
                  values<Str>("valid modified", "valid modified", "valid modified", "valid modified",
                              "invalid modified", none, "valid modified", "invalid modified"));
 }
+
+namespace
+{
+    using ClearedWindow = TSW<Int, 3, 1>;
+
+    // A negative action clears the owning window in place.
+    struct OwnClearedWindow
+    {
+        static void eval(In<"action", TS<Int>> action, Out<ClearedWindow> out)
+        {
+            if (action.value() < 0)
+            {
+                static_cast<void>(out.TSOutputTypedView<TSWOutputView>::begin_mutation(out.evaluation_time()).invalidate());
+            }
+            else { out.push(action.value()); }
+        }
+    };
+
+    struct PublishClearedWindow
+    {
+        static void eval(In<"window", REF<ClearedWindow>> window, Out<REF<ClearedWindow>> out)
+        {
+            if (window.modified()) { out.set(window.value()); }
+        }
+    };
+
+    struct ForwardClearedWindow
+    {
+        static Port<ClearedWindow> compose(Wiring &, Port<ClearedWindow> window) { return window; }
+    };
+
+    // The window reaches the SIGNAL through an optional REF and Hops nested
+    // switch_ outputs, each a forwarding link of its own.
+    template<int Hops, bool Reference>
+    struct ObserveClearedWindow
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> action)
+        {
+            auto window = wire<OwnClearedWindow>(w, action);
+            if constexpr (Reference) {
+                window = wire<PublishClearedWindow>(w, window.as<REF<ClearedWindow>>()).as<ClearedWindow>();
+            }
+            for (int hop = 0; hop < Hops; ++hop) {
+                window = wire<stdlib::switch_>(
+                             w, wire<stdlib::const_, TS<Int>>(w, Int{0}),
+                             stdlib::switch_cases({{Value{Int{0}}, fn<ForwardClearedWindow>()}}), window)
+                             .as<ClearedWindow>();
+            }
+            return wire<ObserveBookSignal>(w, window);
+        }
+    };
+}
+
+// TS-7: a window cleared in place keeps reporting that clear to a SIGNAL,
+// however many forwarding outputs lie between them; a link's own tracking
+// never records the clear, so the read ends at the output the chain ends at.
+TEST_CASE("REF rebinding: a SIGNAL reads a window cleared in place through every forwarding hop")
+{
+    stdlib::register_standard_operators();
+    const auto actions = values<Int>(1, 2, -1, 3, -1);
+    const auto expected = values<Str>("valid modified", "valid modified", "invalid modified", "valid modified",
+                                      "invalid modified");
+    // An owning output that is cleared keeps its own reading (TS-18).
+    CHECK_OUTPUT((eval_node<ObserveClearedWindow<0, false>>(actions)),
+                 values<Str>("valid modified", "valid modified", "invalid unmodified", "valid modified",
+                             "invalid unmodified"));
+    CHECK_OUTPUT((eval_node<ObserveClearedWindow<1, false>>(actions)), expected);
+    CHECK_OUTPUT((eval_node<ObserveClearedWindow<2, false>>(actions)), expected);
+    CHECK_OUTPUT((eval_node<ObserveClearedWindow<0, true>>(actions)), expected);
+    CHECK_OUTPUT((eval_node<ObserveClearedWindow<1, true>>(actions)), expected);
+    CHECK_OUTPUT((eval_node<ObserveClearedWindow<2, true>>(actions)), expected);
+}
