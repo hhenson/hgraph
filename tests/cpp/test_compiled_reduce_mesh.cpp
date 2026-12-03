@@ -350,15 +350,21 @@ template <typename Collection> void check_repointed_collection(const auto &a, co
     CHECK_OUTPUT((eval_node<SumSelected<Collection, false>>(choice, a, b)), sums);
 }
 
-template <typename Zero, typename Combiner, typename Collection = Book> struct ReduceFromSelectedZero {
+template <typename Zero, typename Combiner, typename Collection = Book,
+          compiled::ReduceOrder order = compiled::ReduceOrder::Ordered>
+struct ReduceFromSelectedZero {
     static Port<Zero> compose(Wiring &w, Port<Collection> collection, Port<N> choice, Port<Zero> left, Port<Zero> right) {
         const auto zero = wire<SelectTarget<Zero>>(w, choice, left, right).template as<REF<Zero>>();
-        return {w, compiled::reduce_(w, collection.erased(), compile_subgraph<Combiner>(w), zero.erased(),
-                                     compiled::ReduceOrder::Ordered)};
+        return {w, compiled::reduce_(w, collection.erased(), compile_subgraph<Combiner>(w), zero.erased(), order)};
     }
 };
 
 using Seed = UnNamedTSB<Field<"v", N>>;
+
+/** A combiner over two operands of one type that keeps its left operand. */
+template <typename T> struct PassLeft {
+    static Port<T> compose(Wiring &, Port<T> left, Port<T>) { return left; }
+};
 using SeedPair = UnNamedTSB<Field<"a", N>, Field<"b", N>>;
 using FixedZeroList = TSL<N, 2>;
 
@@ -900,6 +906,51 @@ TEST_CASE("compiled ordered reduce folds from a re-pointed zero") {
     CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Seed, PassAccumulator<Seed>>>(book, choice, first_seed,
                                                                                   second_seed)),
                  values<Value>(tsb_delta<Seed>(Int{100}), tsb_delta<Seed>(Int{200}), tsb_delta<Seed>(Int{100})));
+}
+
+// hgraph#1928: the associative reduce decides whether the zero moved from its root handle,
+// but a bundle zero behind a reference arrives as the from-REF alternative whose root stays put.
+TEST_CASE("compiled associative reduce publishes a re-pointed bundle zero on an empty collection",
+          "[associative-reduce-1928]") {
+    stdlib::register_standard_operators();
+    using SeedBook = TSD<Int, Seed>;
+    const auto empty = values<Value>(dict_delta<Int, Seed>({}));
+    const auto first_seed = values<Value>(tsb_delta<Seed>(Int{100}));
+    const auto second_seed = values<Value>(tsb_delta<Seed>(Int{200}));
+    constexpr auto associative = compiled::ReduceOrder::Associative;
+    constexpr auto ordered = compiled::ReduceOrder::Ordered;
+    const auto expected = values<Value>(tsb_delta<Seed>(Int{100}), tsb_delta<Seed>(Int{200}),
+                                        tsb_delta<Seed>(Int{100}));
+
+    // The ordered reduce is the control (hgraph#1927).
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Seed, PassLeft<Seed>, SeedBook, ordered>>(
+                     empty, values<Int>(0, 1, 0), first_seed, second_seed)),
+                 expected);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Seed, PassLeft<Seed>, SeedBook, associative>>(
+                     empty, values<Int>(0, 1, 0), first_seed, second_seed)),
+                 expected);
+
+    // A tick of the selected zero is one tick, not a tick and a republication.
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Seed, PassLeft<Seed>, SeedBook, associative>>(
+                     empty, values<Int>(0, none, 1, none),
+                     values<Value>(tsb_delta<Seed>(Int{100}), tsb_delta<Seed>(Int{101})), second_seed)),
+                 values<Value>(tsb_delta<Seed>(Int{100}), tsb_delta<Seed>(Int{101}), tsb_delta<Seed>(Int{200}),
+                               none));
+
+    // The move samples a field the new target did not tick in that cycle.
+    using PairBook = TSD<Int, SeedPair>;
+    const auto empty_pairs = values<Value>(dict_delta<Int, SeedPair>({}));
+    const auto left_pair = values<Value>(tsb_delta<SeedPair>(Int{10}, Int{20}), tsb_delta<SeedPair>(Int{11}, none));
+    const auto right_pair = values<Value>(tsb_delta<SeedPair>(Int{30}, Int{40}));
+    const auto expected_pairs = values<Value>(tsb_delta<SeedPair>(Int{10}, Int{20}),
+                                              tsb_delta<SeedPair>(Int{30}, Int{40}),
+                                              tsb_delta<SeedPair>(Int{11}, Int{20}));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<SeedPair, PassLeft<SeedPair>, PairBook, ordered>>(
+                     empty_pairs, values<Int>(0, 1, 0), left_pair, right_pair)),
+                 expected_pairs);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<SeedPair, PassLeft<SeedPair>, PairBook, associative>>(
+                     empty_pairs, values<Int>(0, 1, 0), left_pair, right_pair)),
+                 expected_pairs);
 }
 
 TEST_CASE("compiled ordered reduce follows withdrawal of a structural reference zero", "[ordered-reduce-review]") {

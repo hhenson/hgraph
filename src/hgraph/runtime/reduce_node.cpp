@@ -1730,8 +1730,19 @@ namespace hgraph
                 storage.primed = false;
             }
 
+            // An empty collection publishes the zero itself. A structural zero
+            // behind a reference (a bundle or fixed list) reaches the node as
+            // the from-REF alternative: its root handle stays put while its
+            // fields follow the reference, so the root comparison above never
+            // sees a move. A tick of the zero re-resolves the published output
+            // leaf by leaf, as the ordered reduce does (hgraph#1928); a bind to
+            // the producer it already follows is a no-op, so a data tick of
+            // the zero publishes nothing extra.
+            const bool zero_fields_may_have_moved =
+                context.spec.has_zero && storage.dense_to_key.empty() && storage.published &&
+                root_input.indexed_child_at(1).modified();
             const bool zero_affects_structure =
-                zero_repointed && storage.dense_to_key.size() <= 1;
+                (zero_repointed && storage.dense_to_key.size() <= 1) || zero_fields_may_have_moved;
             const bool captures_affect_combiners =
                 captures_changed && storage.dense_to_key.size() >= (context.spec.has_zero ? 1U : 2U);
             full_structure = full_structure || zero_affects_structure || captures_affect_combiners;
