@@ -158,10 +158,44 @@ namespace hgraph::python_bridge
                                                              DateTime evaluation_time)
         {
             auto target = seams::target_link_target_view(context, memory);
+            const bool sampled = seams::target_link_sampled(context, memory, evaluation_time);
+            // A sampled re-point carries the transition's removals (TS-18,
+            // hgraph#1964): the keys the previous keyed owner still showed
+            // are removed, and the newly sampled contents are modified. The
+            // base context serves TS, SIGNAL and REF links, whose delta is
+            // the observed output's own; the previous owner's key set lives
+            // on the link's transition record, not on the new target.
+            if (sampled && seams::target_link_transition(context, memory, evaluation_time))
+            {
+                const auto previous = seams::target_link_previous_target_view(context, memory);
+                if (previous.valid() && previous.ops().kind == TSTypeKind::TSD)
+                {
+                    const auto  previous_dict  = previous.as_dict();
+                    const auto  previous_items = previous_dict.items();
+                    nb::set removed;
+                    for (const auto &[key, child] : previous_items)
+                    {
+                        if (child.has_current_value()) { removed.add(to_python(key)); }
+                    }
+                    nb::object whole = value_as_delta_to_python(target);
+                    nb::dict   modified;
+                    if (nb::isinstance<nb::dict>(whole))
+                    {
+                        const auto dict = nb::cast<nb::dict>(whole);
+                        if (dict.contains(nb::str{"modified"}) && nb::isinstance<nb::dict>(dict[nb::str{"modified"}]))
+                        {
+                            modified = nb::cast<nb::dict>(dict[nb::str{"modified"}]);
+                        }
+                    }
+                    nb::dict result;
+                    result[nb::str{"removed"}]  = std::move(removed);
+                    result[nb::str{"modified"}] = std::move(modified);
+                    return result;
+                }
+            }
             // A sampled link's delta is its target's current value, in the
             // form the target gives a delta (RFC 0050).
-            return seams::target_link_sampled(context, memory, evaluation_time)
-                       ? value_as_delta_to_python(target) : delta_value_to_python(target, evaluation_time);
+            return sampled ? value_as_delta_to_python(target) : delta_value_to_python(target, evaluation_time);
         }
 
         [[nodiscard]] nb::object target_link_dict_delta_to_python(const void *context, const void *memory,

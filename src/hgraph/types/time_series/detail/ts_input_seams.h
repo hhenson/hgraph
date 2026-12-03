@@ -52,6 +52,8 @@ namespace hgraph::ts_input_seams
     [[nodiscard]] TSDataView target_link_target_view(const void *context, const void *memory);
     [[nodiscard]] bool target_link_sampled(const void *context, const void *memory, DateTime time);
     [[nodiscard]] bool target_link_transition(const void *context, const void *memory, DateTime time);
+    /** The producer this link showed before its current transition (P5). */
+    [[nodiscard]] TSDataView target_link_previous_target_view(const void *context, const void *memory);
     [[nodiscard]] Range<ValueView> target_link_removed_keys(const void *context, const void *memory);
     [[nodiscard]] TSDataView target_link_set_target_view(const void *context, const void *memory);
     [[nodiscard]] Range<ValueView> target_link_added_set_keys(const void *context, const void *memory);

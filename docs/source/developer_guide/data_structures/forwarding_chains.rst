@@ -192,7 +192,10 @@ that has not published or that was invalidated, a dictionary or set included.
 An empty or invalid ``REF``, a move to an unpublished or concurrently
 invalidated dictionary, and the in-place invalidation of the selected owner
 therefore read alike. Only a window cleared in place in this cycle keeps
-reporting that clear (TS-7). The output examined is the one the whole chain of
+reporting that clear (TS-7); the dereferenced value consumer of the same
+chain reads it the same way — ``modified()`` lets the link's re-tracked
+stamp through for a ``TSW`` cleared in place — while a direct peer reads
+the output's own stamp, which a window's clear does not record. The output examined is the one the whole chain of
 forwarding links ends at (nested ``switch_`` outputs, graph parameters, a
 ``REF`` alternative), not the first link's target: a link's own tracking
 never records the clear, so stopping after one hop read a window cleared behind
@@ -204,7 +207,16 @@ window that shows a value answers there too. The Python ``delta_value`` of a
 keeps for followers do not reach it (``delta_value_to_python``). A ``SIGNAL``
 that a sampled bind modifies (a new ``switch_`` branch, a reload, a new
 ``map_`` key) on a forwarding link that did not tick reads the followed
-output's current value as its delta, as a plain input does. The same read serves a
+output's current value as its delta, as a plain input does. A sampled
+re-point from one keyed owner to another carries the transition's removals
+in that delta: the keys the previous dictionary still showed are
+``removed`` and the newly sampled contents are ``modified``
+(``target_link_delta_to_python`` reads the transition record), exactly the
+dictionary follower's delta. The modification-time operators over a
+``REF`` read the designation's own stamp when the selector published this
+cycle (``timestamp_ref_compute``), so a publication coincident with the
+chosen owner's clear keeps its timestamp instead of reading the owner's
+clear. The same read serves a
 ``SIGNAL`` bound straight to the forwarding output of a graph parameter and
 one bound to a ``REF`` alternative. A Python ``SIGNAL`` parameter is packed
 into the node's argument bundle as a ``SIGNAL`` field when its source is

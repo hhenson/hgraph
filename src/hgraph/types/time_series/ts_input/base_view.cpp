@@ -292,10 +292,9 @@ namespace hgraph
                 // reporting through the hops (the window's own stamp does not
                 // record the clear); every other loss of value — an
                 // invalidation, a withdrawal — reads unmodified.
-                return data.valid() && data.ops().kind == TSTypeKind::TSW &&
-                               data.tracking().cleared_at(evaluation_time)
-                           ? raw_data.modified(evaluation_time)
-                           : false;
+                const bool in_place_clear = data.valid() && data.ops().kind == TSTypeKind::TSW &&
+                                            data.tracking().cleared_at(evaluation_time);
+                return in_place_clear ? raw_data.modified(evaluation_time) : false;
             }
             if (data.modified(evaluation_time)) { return true; }
             if (withdrawn_move && !data.has_current_value()) { return false; }
@@ -303,24 +302,38 @@ namespace hgraph
                 structural_sample_time(link) == evaluation_time)
             {
                 // A link can carry the producer's invalidation notification
-                // or a sampled rebind. Only the former suppresses modification.
+                // or a sampled rebind. Only the former suppresses modification,
+                // and a window is the exception: its invalidation is an
+                // in-place clear, which keeps its reading (TS-18, hgraph#1934
+                // — only the withdrawal shape reads unmodified).
                 const auto &ops = data.ops();
-                const bool collection = ops.kind == TSTypeKind::TSS || ops.kind == TSTypeKind::TSD ||
-                                        ops.kind == TSTypeKind::TSB || ops.kind == TSTypeKind::TSW;
                 const bool moved = link != nullptr && link->structural_transition_active() &&
                                    link->structural_transition_time() == evaluation_time;
-                if (!ops.is_target_link && collection && data.tracking().cleared_at(evaluation_time) && !moved) {
+                // Only a forwarding observation (the link shows another
+                // output than its target) reports an in-place window clear;
+                // a direct peer reads the output's own modification, which a
+                // window's clear does not record.
+                const bool forwarding_observation = link != nullptr && !link->tracks_keyed_producer() &&
+                                                    !link->target_output().same_as(link->producer_output());
+                const bool in_place_window_clear = forwarding_observation && ops.kind == TSTypeKind::TSW &&
+                                                   data.tracking().cleared_at(evaluation_time);
+                if (!ops.is_target_link && !in_place_window_clear &&
+                    (ops.kind == TSTypeKind::TSS || ops.kind == TSTypeKind::TSD ||
+                     ops.kind == TSTypeKind::TSB) &&
+                    data.tracking().cleared_at(evaluation_time) && !moved)
+                {
                     return false;
                 }
                 // The link's tick on a window or dynamic list with nothing to
                 // read is a wake, not a modification: it reads invalid and
                 // unmodified (TS-2, TS-7, TS-32; hgraph#1934). Scalars, bundles
-                // and fixed lists keep the link's tick as their own.
+                // and fixed lists keep the link's tick as their own. A window
+                // cleared in place in this cycle still reports that clear.
                 const auto *declared = schema();
                 const bool window_or_dynamic_list =
                     ops.kind == TSTypeKind::TSW ||
                     (ops.kind == TSTypeKind::TSL && declared != nullptr && declared->is_unbounded_tsl());
-                if (window_or_dynamic_list && !data.has_current_value()) { return false; }
+                if (window_or_dynamic_list && !data.has_current_value() && !in_place_window_clear) { return false; }
                 return !data.invalidated(evaluation_time) &&
                        (!detail::has_input_children(data) || data.has_current_value());
             }
