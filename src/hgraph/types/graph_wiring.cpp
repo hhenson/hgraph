@@ -1759,6 +1759,7 @@ struct Wiring::Impl {
   bool building_services{false};
   std::string service_materialization_path{};
   GlobalState global_state{};  // stateless-wiring fallback (no seed bound)
+  std::optional<GlobalStateView> live_global_state{};
   struct GlobalEntryDeclarations {
     PreparedGlobalTypes entries{};
     bool closed{false};
@@ -1805,6 +1806,15 @@ Wiring::Wiring(WiringKind kind,
                std::vector<std::string> path)
     : impl_(std::make_unique<Impl>(kind, options, std::move(observers),
                                   std::move(path))) {}
+
+Wiring Wiring::live_subgraph(GlobalStateView state, WiringOptions options) {
+  if (!state.valid()) {
+    throw std::invalid_argument("Wiring::live_subgraph requires a valid GlobalState");
+  }
+  Wiring wiring{WiringKind::SubGraph, options};
+  wiring.impl_->live_global_state = state;
+  return wiring;
+}
 
 WiringObservationScope::WiringObservationScope(Wiring &wiring,
                                                WiringScopeEvent event) {
@@ -1888,6 +1898,7 @@ Wiring Wiring::child_wiring() const {
   // owner's detach reaches it too; it never copies the raw pointer out.
   child.impl_->seed = impl_->seed;
   child.impl_->owns_seed = false;
+  child.impl_->live_global_state = impl_->live_global_state;
   child.impl_->global_entries = impl_->global_entries;
   // The boundary scope is for the runtime's own nodes. What one of them
   // contains -- the child template of a worker's map_ -- is the user's.
@@ -2048,7 +2059,7 @@ NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std
     const TSCheckpointContext checkpoint_context{};
     auto probe = builder.make_node();
     auto node = probe.view();
-    if ((node.has_output() && node.owns_output() && checkpoint_ops.captures_output &&
+    if ((node.has_output() && node.owns_output() && captures_output(node, checkpoint_ops) &&
          !ts_checkpoint_eligible(node.output(MIN_DT).data_view(), &checkpoint_context)) ||
         (node.has_recordable_state() &&
          !ts_checkpoint_eligible(node.recordable_state(MIN_DT).data_view(), &checkpoint_context)) ||
@@ -2203,6 +2214,9 @@ void Wiring::release_seed() noexcept { impl_->release_seed(); }
 TypeRealizationOptions Wiring::realization_options() const {
   if (const TypeRealizationSnapshot *active = active_type_realization()) {
     return active->options();
+  }
+  if (impl_->live_global_state.has_value()) {
+    return type_realization_options(*impl_->live_global_state);
   }
   GlobalState *seed = impl_->seed_state();
   return seed != nullptr ? type_realization_options(seed->view())
@@ -3491,6 +3505,9 @@ Wiring::activate_error_capture(const WiringInstance *node,
 }
 
 GlobalStateView Wiring::global_state() noexcept {
+  if (impl_->live_global_state.has_value()) {
+    return *impl_->live_global_state;
+  }
   // The bound live seed while it is bound (a C++ context that exits early
   // nulls the binding, so nothing dangles); the internal store otherwise.
   if (GlobalState *seed = impl_->seed_state();
@@ -3501,6 +3518,9 @@ GlobalStateView Wiring::global_state() noexcept {
 }
 
 GlobalStateView Wiring::operator_state() noexcept {
+  if (impl_->live_global_state.has_value()) {
+    return *impl_->live_global_state;
+  }
   if (GlobalState *seed = impl_->seed_state();
       impl_->kind == WiringKind::SubGraph && seed != nullptr) {
     return seed->view();
@@ -3840,11 +3860,14 @@ CompiledSubGraph Wiring::finish_subgraph(
     compiled.input_schemas.push_back(input.source_schema);
   }
 
-  // Wiring-time GlobalState entries cannot be carried by a sub-graph:
-  // nested graphs delegate global state to the root graph at runtime, so
-  // the seeded store would be silently discarded. Seed it on the OUTER
-  // wiring instead.
-  if (impl_->global_state.as_value().view().as_map().size() != 0) {
+  if (impl_->live_global_state.has_value()) {
+    compiled.prepared_global_entries = impl_->global_entries->entries;
+    for (const auto &[key, binding] : compiled.prepared_global_entries) {
+      (void)impl_->live_global_state->prepare(key, binding);
+    }
+  } else if (impl_->global_state.as_value().view().as_map().size() != 0) {
+    // An isolated child's private seed would be discarded: nested graphs
+    // delegate global state to the root graph at runtime.
     throw std::invalid_argument(
         "Wiring::finish_subgraph: a sub-graph compose must not seed "
         "GlobalState (nested graphs share the "

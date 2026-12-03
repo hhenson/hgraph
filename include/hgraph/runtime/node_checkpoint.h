@@ -146,6 +146,7 @@ namespace hgraph
         bool captures_output{true};
         /** This node owns a component input boundary, including source baseline. */
         bool boundary_input{false};
+        bool (*captures_output_impl)(const NodeView &){nullptr};
         NodeCheckpointState (*capture_impl)(
             const NodeView &, const CaptureGraphCheckpoint &){&node_checkpoint_detail::capture_none};
         /** Create saved topology and import child-owned endpoints before REF
@@ -177,6 +178,11 @@ namespace hgraph
         std::string (*signature_impl)(const NodeBuilder &){&node_checkpoint_detail::signature_none};
         std::string (*id_impl)(const NodeBuilder &){&node_checkpoint_detail::signature_none};
     };
+
+    [[nodiscard]] inline bool captures_output(const NodeView &node, const NodeCheckpointOps &ops)
+    {
+        return ops.captures_output_impl != nullptr ? ops.captures_output_impl(node) : ops.captures_output;
+    }
 
     [[nodiscard]] inline const NodeCheckpointOps &unsupported_node_checkpoint_ops() noexcept
     {
