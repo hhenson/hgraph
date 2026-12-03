@@ -51,6 +51,7 @@ inline bool auth_header_seen{};
 inline std::set<Int> welcomed_connections{};
 inline Value observed_response{};
 inline Value observed_failure{};
+inline DateTime observed_response_time{MIN_DT};
 
 void release_test_state() {
   observed_response = Value{};
@@ -122,6 +123,7 @@ struct CallResultCapture {
     auto response = result.template field<"response">();
     if (response.valid() && response.modified()) {
       observed_response = response.base().value().clone();
+      observed_response_time = node.graph().evaluation_time();
       http_response_seen.store(true);
     }
     auto failure = result.template field<"failure">();
@@ -344,15 +346,19 @@ struct ClientLoopbackGraph {
 template<bool Authenticate>
 struct ClientLoopbackEvalGraph {
   static constexpr auto name = ClientLoopbackGraph<Authenticate>::name;
-  static Port<HttpCallResult> compose(Wiring &w, Port<TS<Bool>>) {
-    return ClientLoopbackGraph<Authenticate>::compose(w);
+  static Port<TS<Bool>> compose(Wiring &w, Port<TS<Bool>> trigger) {
+    static_cast<void>(ClientLoopbackGraph<Authenticate>::compose(w));
+    // CallResultCapture and the WebSocket sinks observe the sparse real-time
+    // loopback outputs directly. Return only the cycle-0 trigger through
+    // eval_node so its dense output need not span real-time execution delay.
+    return trigger;
   }
 };
 } // namespace
 
 namespace {
 template<bool Authenticate>
-void run_loopback_once() {
+void run_loopback_once(TimeDelta start_lead = TimeDelta{0}) {
     http_triggered.store(false);
     ws_triggered.store(false);
     http_response_seen.store(false);
@@ -365,14 +371,19 @@ void run_loopback_once() {
     server_saw_client_ping.store(false);
     observed_response = Value{};
     observed_failure = Value{};
+    observed_response_time = MIN_DT;
 
-    const DateTime start = wall_now();
-    static_cast<void>(eval_node_with_options<ClientLoopbackEvalGraph<Authenticate>>(
-        EvalNodeRunOptions{.start_time = start,
-                           .end_time = start + TimeDelta{20'000'000},
-                           .mode = GraphExecutorMode::RealTime},
-        std::vector<std::optional<Bool>>{true}));
+    const DateTime now = wall_now();
+    const DateTime start = now - start_lead;
+    const auto trigger_ticks =
+        eval_node_with_options<ClientLoopbackEvalGraph<Authenticate>>(
+            EvalNodeRunOptions{.start_time = start,
+                               .end_time = now + TimeDelta{20'000'000},
+                               .mode = GraphExecutorMode::RealTime},
+            std::vector<std::optional<Bool>>{true});
 
+    require(trigger_ticks == std::vector<std::optional<Bool>>{true},
+            "eval_node did not return only the cycle-0 trigger");
     require(http_response_seen.load(),
             std::string{"the client call did not complete"} +
                 (http_failure_seen.load()
@@ -381,14 +392,23 @@ void run_loopback_once() {
                                               .at("message")
                                               .checked_as<Str>()}
                      : ""));
-    require(auth_negotiate_seen == Authenticate, "NTLM negotiation did not respect authentication opt-in");
-    require(auth_token_seen == Authenticate, "NTLM response did not respect authentication opt-in");
-    require(auth_header_seen == Authenticate, "Authorization header did not respect authentication opt-in");
+    const TimeDelta dense_span_limit = MIN_TD * static_cast<Int>(max_dense_cycles);
+    if (start_lead >= dense_span_limit) {
+      require(observed_response_time >= start &&
+                  static_cast<std::size_t>((observed_response_time - start) / MIN_TD) >=
+                      max_dense_cycles,
+              "delayed-start loopback response did not span past eval_node's dense cycle limit");
+    }
     require(!http_failure_seen.load(),
             "the client call took the transport-failure arm");
     const auto response = observed_response.view().as_bundle();
-    require(response.at("status").checked_as<Int>() == Int{Authenticate ? 200 : 401},
-            "the loopback response status did not respect authentication opt-in");
+    const Int status = response.at("status").checked_as<Int>();
+    require(status == Int{Authenticate ? 200 : 401},
+            "the loopback response status did not respect authentication opt-in (status=" +
+                std::to_string(status) + ")");
+    require(auth_negotiate_seen == Authenticate, "NTLM negotiation did not respect authentication opt-in");
+    require(auth_token_seen == Authenticate, "NTLM response did not respect authentication opt-in");
+    require(auth_header_seen == Authenticate, "Authorization header did not respect authentication opt-in");
     require(response.at("body").checked_as<Bytes>().data == (Authenticate ? "hello client" : "challenge"),
             "the loopback response body did not round-trip");
     require(welcomed_connections.size() == 2, "identities did not create independent WS connections");
@@ -410,6 +430,10 @@ int main() {
     run_loopback_once<false>();
     run_loopback_once<true>();
     run_loopback_once<false>();
+    // Regression (#1969): a response arriving more than max_dense_cycles after
+    // start_time must still be checked without overflowing eval_node's dense
+    // output vector.
+    run_loopback_once<true>(MIN_TD * static_cast<Int>(max_dense_cycles) + 100ms);
     std::cout << "hgraph-web client loopback tests passed\n";
     return 0;
   } catch (const std::exception &error) {
