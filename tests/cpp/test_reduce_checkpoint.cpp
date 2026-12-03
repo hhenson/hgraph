@@ -573,3 +573,73 @@ TEST_CASE("reduce checkpoint rejects a version-1 image of a lifted reduce and st
         check.template operator()<ReduceComponent<TSD<Int, TS<Int>>>>(initial, next, 112, 302);
     }
 }
+
+namespace
+{
+    struct CheckpointAddCombiner
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> lhs, Port<TS<Int>> rhs)
+        {
+            return wire<stdlib::add_>(w, lhs, rhs).as<TS<Int>>();
+        }
+    };
+
+    template <typename Collection, compiled::ReduceZeroPolicy Policy>
+    struct CompiledPolicyStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, NamedPort<"values", Collection> input,
+                                     NamedPort<"zero", TS<Int>> zero)
+        {
+            return {w, compiled::reduce_(w, input.erased(), compile_subgraph<CheckpointAddCombiner>(w),
+                                         zero.erased(), compiled::ReduceOrder::Associative, Policy)};
+        }
+    };
+
+    template <typename Collection, compiled::ReduceZeroPolicy Policy>
+    struct CompiledPolicyComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<Collection> input, Port<TS<Int>> zero)
+        {
+            return stdlib::component<CompiledPolicyStrategy<Collection, Policy>>(w, "strategy", input, zero);
+        }
+    };
+}  // namespace
+
+TEST_CASE("reduce checkpoint preserves empty-only zero policy across every cut and rejects policy mismatch",
+          "[checkpoint][reduce][associative-reduce-1925]")
+{
+    stdlib::register_standard_operators();
+    compare_every_cut<CompiledPolicyComponent<TSD<Int, TS<Int>>, compiled::ReduceZeroPolicy::EmptyOnly>>(
+        values<Value>(dict_delta<Int, TS<Int>>({}),
+                      dict_delta<Int, TS<Int>>({{0, 2}}),
+                      dict_delta<Int, TS<Int>>({{1, 7}}),
+                      dict_delta<Int, TS<Int>>({}, {1}),
+                      dict_delta<Int, TS<Int>>({}, {0}),
+                      dict_delta<Int, TS<Int>>({{1, 5}})),
+        values<Int>(none, none, 0, none, none, none));
+    compare_every_cut<CompiledPolicyComponent<TSL<TS<Int>>, compiled::ReduceZeroPolicy::EmptyOnly>>(
+        values<Value>(dynamic_list_delta<TS<Int>>({}, {}, 2),
+                      dynamic_list_delta<TS<Int>>({{0, 2}}, {}, 2),
+                      dynamic_list_delta<TS<Int>>({{1, 7}}, {}, 2),
+                      dynamic_list_delta<TS<Int>>({}, {1}, 2),
+                      dynamic_list_delta<TS<Int>>({}, {0}, 2),
+                      dynamic_list_delta<TS<Int>>({{1, 5}}, {}, 2)),
+        values<Int>(none, none, 0, none, none, none));
+
+    GlobalContext context;
+    std::optional<ComponentCheckpoint> saved;
+    configure_component_recovery(context.state().view(), {
+        .component_id = "strategy",
+        .load = [&] { return saved; },
+        .commit = [&](const auto &image) { saved = image; }});
+    using CombineComp = CompiledPolicyComponent<TSD<Int, TS<Int>>, compiled::ReduceZeroPolicy::CombineSingleton>;
+    using EmptyOnlyComp = CompiledPolicyComponent<TSD<Int, TS<Int>>, compiled::ReduceZeroPolicy::EmptyOnly>;
+    CHECK_OUTPUT(eval_node_with_options<CombineComp>(interval(0, 1),
+                                                     values<Value>(dict_delta<Int, TS<Int>>({{0, 2}})),
+                                                     values<Int>(10)),
+                 values<Int>(12));
+    REQUIRE(saved.has_value());
+    CHECK_THROWS(eval_node_with_options<EmptyOnlyComp>(interval(1, 2),
+                                                       values<Value>(dict_delta<Int, TS<Int>>({{1, 7}})),
+                                                       values<Int>(none)));
+}

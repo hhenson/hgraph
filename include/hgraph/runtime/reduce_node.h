@@ -25,6 +25,14 @@ namespace hgraph
         const LiftedKernel *lifted_kernel{nullptr};
         /** Whether the optional outer ``zero`` input is present. */
         bool has_zero{false};
+        /**
+         * Whether a supplied ``zero`` also enters the singleton combiner
+         * (``func(value, zero)``). When false, a supplied zero only supplies the
+         * empty-collection result and a single live element aliases that element
+         * directly without invoking the combiner or waiting for ``zero`` to
+         * become valid.
+         */
+        bool combine_singleton_with_zero{true};
     };
 
     /** Typed extension view exposed by ``reduce_node`` (runtime inspection surface). */
@@ -37,7 +45,7 @@ namespace hgraph
         [[nodiscard]] const NodeView &node() const noexcept;
         /** Live key (dense leaf) count. */
         [[nodiscard]] std::size_t leaf_count() const noexcept;
-        /** Live combiner count (``n - 1`` normally; one for explicit-zero singleton). */
+        /** Live combiner count (``n - 1`` normally; one for explicit-zero singleton when combining singletons with zero). */
         [[nodiscard]] std::size_t combiner_count() const noexcept;
         /** True when every live combiner graph resides in one of the two stable banks. */
         [[nodiscard]] bool        child_graphs_use_in_place_storage() const noexcept;
@@ -59,13 +67,15 @@ namespace hgraph
      * input: a balanced binary tree whose **leaves alias the live source
      * elements** and whose internal combine points own combiner child graphs
      * — instantiated when both subtrees are non-empty, plus the root when a
-     * supplied zero must combine with a single live value. The node's
-     * forwarding output publishes the root aggregate: no live values publish
-     * the supplied zero or remain invalid when it is omitted; one live value
-     * aliases that value when zero is omitted and combines it with zero when
-     * supplied. The live key set is reconciled against the current
-     * collection input when it modifies, re-points, becomes invalid, or is
-     * first observed. See *Nested Graphs > Associative reduce runtime*.
+     * supplied zero combines with a single live value
+     * (``combine_singleton_with_zero``). The node's forwarding output publishes
+     * the root aggregate: no live values publish the supplied zero or remain
+     * invalid when it is omitted; one live value aliases that value when zero
+     * is omitted or empty-only, and combines it with zero when
+     * ``combine_singleton_with_zero`` is enabled. The live key set is
+     * reconciled against the current collection input when it modifies,
+     * re-points, becomes invalid, or is first observed. See *Nested Graphs >
+     * Associative reduce runtime*.
      *
      * Outer inputs: ``[ts (TSD or dynamic TSL)]`` with an optional trailing
      * ``zero (element)``.

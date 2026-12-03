@@ -10,6 +10,7 @@ using namespace hgraph;
 namespace {
 using Number = TS<Int>;
 using Book = TSD<Int, Number>;
+using Maybe = std::optional<Int>;
 
 struct Clock {
     static constexpr bool schedule_on_start = true;
@@ -53,6 +54,48 @@ struct Keys {
         case 4: static_cast<void>(out.remove(Int{0})); break;
         case 5: static_cast<void>(out.add(Int{0})); static_cast<void>(out.add(Int{1})); break;
         }
+    }
+};
+
+struct LateZero {
+    static void eval(In<"tick", Number> tick, Out<Number> out) {
+        if (tick.value() == 2) { out.set(Int{0}); }
+    }
+};
+
+struct LateList {
+    static void eval(In<"tick", Number> tick, Out<TSL<Number>> out) {
+        switch (tick.value()) {
+        case 0: out.resize(2); break;
+        case 1: out[0].set(Int{2}); break;
+        case 2: out[1].set(Int{7}); break;
+        case 3: static_cast<void>(out[1].begin_mutation(out.evaluation_time()).invalidate()); break;
+        case 4: static_cast<void>(out[0].begin_mutation(out.evaluation_time()).invalidate()); break;
+        case 5: out[1].set(Int{5}); break;
+        }
+    }
+};
+
+struct LateDict {
+    static void eval(In<"tick", Number> tick, Out<Book> out) {
+        switch (tick.value()) {
+        case 0: static_cast<void>(out[Int{0}]); static_cast<void>(out[Int{1}]); break;
+        case 1: out[Int{0}].set(Int{2}); break;
+        case 2: out[Int{1}].set(Int{7}); break;
+        case 3: static_cast<void>(out[Int{1}].begin_mutation(out.evaluation_time()).invalidate()); break;
+        case 4: static_cast<void>(out[Int{0}].begin_mutation(out.evaluation_time()).invalidate()); break;
+        case 5: out[Int{1}].set(Int{5}); break;
+        }
+    }
+};
+
+struct ObserveEmptyOnly {
+    static inline std::vector<std::array<Maybe, 2>> rows;
+    static void eval(In<"tick", Number>,
+                     In<"list_sum", Number, InputActivity::Passive, InputValidity::Unchecked> list_sum,
+                     In<"dict_sum", Number, InputActivity::Passive, InputValidity::Unchecked> dict_sum) {
+        rows.push_back({list_sum.valid() ? Maybe{list_sum.value()} : Maybe{},
+                        dict_sum.valid() ? Maybe{dict_sum.value()} : Maybe{}});
     }
 };
 
@@ -118,7 +161,6 @@ struct Sink {
     }
 };
 
-using Maybe = std::optional<Int>;
 using Row = std::array<Maybe, 4>;
 struct Observe {
     static inline std::vector<Row> rows;
@@ -166,6 +208,17 @@ int main() {
     auto mesh_pairs = compiled::mesh_(w, inputs, per_key, compile_subgraph<Both>(w), MapKeyArg::None, keys);
     compiled::map_sink_(w, inputs, per_key, compile_subgraph<Sink>(w), MapKeyArg::First, keys);
     wire<ObservePair>(w, tick, Port<Book>{w, std::move(pairs)}, Port<Book>{w, std::move(mesh_pairs)});
+    auto late_zero = wire<LateZero>(w, tick);
+    auto late_list = wire<LateList>(w, tick);
+    auto late_dict = wire<LateDict>(w, tick);
+    auto late_list_sum = compiled::reduce_(w, late_list.erased(), compile_subgraph<Combine<Add>>(w),
+                                           late_zero.erased(), compiled::ReduceOrder::Associative,
+                                           compiled::ReduceZeroPolicy::EmptyOnly);
+    auto late_dict_sum = compiled::reduce_(w, late_dict.erased(), compile_subgraph<Combine<Add>>(w),
+                                           late_zero.erased(), compiled::ReduceOrder::Associative,
+                                           compiled::ReduceZeroPolicy::EmptyOnly);
+    wire<ObserveEmptyOnly>(w, tick, Port<Number>{w, std::move(late_list_sum)},
+                           Port<Number>{w, std::move(late_dict_sum)});
     GraphExecutorBuilder graph;
     graph.graph_builder(std::move(w).finish()).start_time(MIN_ST).end_time(MIN_ST + 6 * MIN_TD);
     auto executor = graph.make_executor();
@@ -174,7 +227,12 @@ int main() {
                                     {6, 4, 16, {}}, {std::nullopt, 10, {}, {}}, {11, -1, 18, 31}};
     const std::vector<Row> pairs_expected{{114, {}, 114, {}}, {114, 217, 114, 217}, {116, 217, 116, 217},
                                           {116, {}, 116, {}}, {std::nullopt, {}, {}, {}}, {318, 213, 318, 213}};
+    const std::vector<std::array<Maybe, 2>> empty_only_expected{
+        {std::nullopt, std::nullopt}, {2, 2}, {9, 9}, {2, 2}, {0, 0}, {5, 5}};
     std::sort(Visit::items.begin(), Visit::items.end());
     const std::vector<std::pair<Int, Int>> visits{{0, 114}, {0, 116}, {0, 318}, {1, 213}, {1, 217}};
-    return Observe::rows == expected && ObservePair::rows == pairs_expected && Visit::items == visits ? 0 : 1;
+    return Observe::rows == expected && ObservePair::rows == pairs_expected &&
+                   ObserveEmptyOnly::rows == empty_only_expected && Visit::items == visits
+               ? 0
+               : 1;
 }

@@ -425,12 +425,17 @@ namespace hgraph
             return {Aggregate::Kind::Node, aggregate_position};
         }
 
+        [[nodiscard]] bool uses_singleton_combiner(const ReduceNodeSpec &spec) noexcept
+        {
+            return spec.has_zero && spec.combine_singleton_with_zero;
+        }
+
         [[nodiscard]] Aggregate root_aggregate(const ReduceNodeContext &context,
                                                const ReduceNodeStorage &storage)
         {
             const std::size_t live = storage.dense_to_key.size();
             if (live == 0) { return {Aggregate::Kind::Empty, 0}; }
-            if (context.spec.has_zero && live == 1 && !storage.combiners.empty())
+            if (uses_singleton_combiner(context.spec) && live == 1 && !storage.combiners.empty())
             {
                 return {Aggregate::Kind::Node, 0};
             }
@@ -1479,7 +1484,7 @@ namespace hgraph
             {
                 const Aggregate left   = resolve_aggregate(storage, 2 * position + 1);
                 const Aggregate right  = resolve_aggregate(storage, 2 * position + 2);
-                const bool      needed = (position == 0 && context.spec.has_zero && live == 1) ||
+                const bool      needed = (position == 0 && uses_singleton_combiner(context.spec) && live == 1) ||
                                          (left.kind != Aggregate::Kind::Empty &&
                                           right.kind != Aggregate::Kind::Empty);
                 auto &live_flag = storage.lifted_live[position];
@@ -1502,10 +1507,11 @@ namespace hgraph
             const std::size_t old_capacity = storage.leaf_capacity;
             const std::size_t live = storage.dense_to_key.size();
             std::size_t       capacity = storage.leaf_capacity;
-            // Only the explicit-zero form needs a singleton root combiner.
-            // The no-zero form keeps cardinality zero/one free of combiner
-            // slots and grows to the ordinary tree when a second value arrives.
-            const std::size_t minimum_capacity = context.spec.has_zero ? 2U : 0U;
+            // Only the explicit-zero form that combines singletons with zero
+            // needs a singleton root combiner. Otherwise cardinality zero/one
+            // stays free of combiner slots and grows to the ordinary tree when
+            // a second value arrives.
+            const std::size_t minimum_capacity = uses_singleton_combiner(context.spec) ? 2U : 0U;
             capacity = std::max(
                 {capacity, minimum_capacity, live > 0 ? std::bit_ceil(live) : std::size_t{0}});
 
@@ -1583,7 +1589,7 @@ namespace hgraph
             {
                 const Aggregate left   = resolve_aggregate(storage, 2 * position + 1);
                 const Aggregate right  = resolve_aggregate(storage, 2 * position + 2);
-                const bool      needed = (position == 0 && context.spec.has_zero && live == 1) ||
+                const bool      needed = (position == 0 && uses_singleton_combiner(context.spec) && live == 1) ||
                                          (left.kind != Aggregate::Kind::Empty &&
                                           right.kind != Aggregate::Kind::Empty);
                 auto &entry = storage.combiners[position];
@@ -1741,10 +1747,12 @@ namespace hgraph
             const bool zero_fields_may_have_moved =
                 context.spec.has_zero && storage.dense_to_key.empty() && storage.published &&
                 root_input.indexed_child_at(1).modified();
+            const bool singleton_combines_zero = uses_singleton_combiner(context.spec);
             const bool zero_affects_structure =
-                (zero_repointed && storage.dense_to_key.size() <= 1) || zero_fields_may_have_moved;
+                (zero_repointed && storage.dense_to_key.size() <= (singleton_combines_zero ? 1U : 0U)) ||
+                zero_fields_may_have_moved;
             const bool captures_affect_combiners =
-                captures_changed && storage.dense_to_key.size() >= (context.spec.has_zero ? 1U : 2U);
+                captures_changed && storage.dense_to_key.size() >= (singleton_combines_zero ? 1U : 2U);
             full_structure = full_structure || zero_affects_structure || captures_affect_combiners;
             if (structural || collection_repointed || zero_affects_structure || captures_affect_combiners ||
                 !storage.published)
@@ -1845,10 +1853,12 @@ namespace hgraph
                 }
             }
 
-            // The explicit zero is an operand only for a singleton. It must
-            // neither schedule nor perturb a reduction containing 2+ values.
-            if (!full_scan && zero_event && storage.dense_to_key.size() == 1 &&
-                !storage.combiners.empty() && combiner_live(storage, 0))
+            // The explicit zero is an operand only for a singleton when
+            // singleton-zero combination is enabled. It must neither schedule
+            // nor perturb a reduction containing 2+ values or an empty-only
+            // singleton.
+            if (!full_scan && zero_event && uses_singleton_combiner(context.spec) &&
+                storage.dense_to_key.size() == 1 && !storage.combiners.empty() && combiner_live(storage, 0))
             {
                 storage.evaluation_candidates.set(0);
             }
@@ -2028,7 +2038,9 @@ namespace hgraph
             const auto &context = *scalar.checked_as<ReduceNodeContextPtr>();
             manifest::CanonicalWriter signature;
             signature.varint(1);
-            signature.varint(context.spec.has_zero);
+            signature.varint(context.spec.has_zero
+                                 ? (uses_singleton_combiner(context.spec) ? 1U : 2U)
+                                 : 0U);
             const auto *kernel = context.spec.lifted_kernel;
             signature.varint(kernel != nullptr);
             if (kernel != nullptr)
@@ -2208,7 +2220,7 @@ namespace hgraph
                 const bool live = flag_at(7 + leaf_count + position);
                 const auto left = resolve_aggregate(storage, 2 * position + 1);
                 const auto right = resolve_aggregate(storage, 2 * position + 2);
-                const bool needed = (position == 0 && context.spec.has_zero && leaf_count == 1) ||
+                const bool needed = (position == 0 && uses_singleton_combiner(context.spec) && leaf_count == 1) ||
                     (left.kind != Aggregate::Kind::Empty && right.kind != Aggregate::Kind::Empty);
                 if (live != needed) { throw std::invalid_argument("reduce checkpoint combiner topology differs"); }
                 if (live) { positions.push_back(position); }
