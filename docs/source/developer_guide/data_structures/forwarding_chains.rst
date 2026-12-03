@@ -545,6 +545,12 @@ Each step lands green on its own.
      reference reports no public delta. The link's own stamp is still kept
      where the owner's explicit clear requires it. The keyed kinds keep
      their removal deltas unchanged.
+   - A SIGNAL at the target root keeps the hgraph#1964 contract with the
+     producer-direct observation: the stage-6 native route no longer answers
+     for it, and when its producer shows no value through a forwarding hop
+     the SIGNAL reads the endpoint link's own stamp (P10) only for an
+     in-place window clear — the window's own stamp does not record the
+     clear — while an invalidation or a withdrawal reads unmodified (TS-18).
    - ``ts_data_alive_at``, ``resolve_forwarding_source`` and the input
      cursor's sample-time helpers jump to the recorded producer in one step;
      the per-hop chain walks in ``structural_sample_time`` and
@@ -568,3 +574,107 @@ Each step lands green on its own.
    48 bytes per non-keyed input child; ``dynamic_storage_metrics`` reports
    the record. The doubling benchmark (P10) is extended to the scalar and
    dynamic-list chains below.
+
+   The doubling benchmark (``tests/cpp/test_non_keyed_forwarding.cpp``,
+   tagged ``[.][non-keyed-forwarding-scaling]``, 100 to 1,600 links, Linux,
+   GCC, Release; before = ``main`` at ``02cbb41f7``, after = this change):
+
+   .. list-table:: Scalar switch chain (growth µs per link; tick and move ns per link)
+      :header-rows: 1
+
+      * - links
+        - growth before
+        - growth after
+        - tick before
+        - tick after
+        - move before
+        - move after
+      * - 100
+        - 58.5
+        - 40.4
+        - 2,145
+        - 377
+        - 3,043
+        - 1,263
+      * - 200
+        - 66.7
+        - 43.3
+        - 3,543
+        - 449
+        - 3,068
+        - 1,252
+      * - 400
+        - 61.9
+        - 52.3
+        - 5,967
+        - 528
+        - 5,862
+        - 1,439
+      * - 800
+        - 92.6
+        - 47.2
+        - 13,322
+        - 512
+        - 14,089
+        - 1,472
+      * - 1,600
+        - 167.7
+        - 63.2
+        - 23,969
+        - 477
+        - 23,679
+        - 1,962
+
+   The tick cost is flat at about half a microsecond per link (main grew
+   linearly with depth — the hop-by-hop read, O(n²) in the chain); the move
+   cost is flat at about one and a half microseconds per link (main grew
+   from 3.0 to 23.7 µs). Growth is flat and a little lower.
+
+   .. list-table:: Ordered dynamic-list chain (growth µs per link; tick and move ns per link)
+      :header-rows: 1
+
+      * - links
+        - growth before
+        - growth after
+        - tick after
+        - move after
+      * - 100
+        - 166.6
+        - 29.1
+        - 41
+        - 142
+      * - 200
+        - 27.8
+        - 26.0
+        - ~0
+        - 138
+      * - 400
+        - 37.5
+        - 39.2
+        - 6
+        - 140
+      * - 800
+        - 58.9
+        - 62.3
+        - 3
+        - 141
+      * - 1,600
+        - 103.2
+        - 105.0
+        - 5
+        - 152
+
+   On ``main`` the pass-through chain did not re-evaluate at all (tick and
+   move below the noise floor); after the change a tick of the zero and a
+   move of its reference reach every link at a flat per-link cost — O(n)
+   total, one notification per link (P10, P3) — which is the behaviour the
+   specification reads, and the tests pin the recorded traces: the move
+   alternation per cycle, and the TS-16 pattern for growth (the tail
+   re-points each cycle but shows the same output, so only the initial
+   publication records).
+
+   Two known-open cases remain and are reported as validation limits: a
+   component reference recovery on a moving list (``test_reference_checkpoint.cpp:173``)
+   and a service-wiring request/reply switch flip (``test_service_wiring.cpp:3115``);
+   the suite is otherwise green including the merged hgraph#1964 SIGNAL
+   cases.
