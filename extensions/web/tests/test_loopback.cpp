@@ -797,27 +797,89 @@ struct SharedPortGraphB {
   }
 };
 
-void await_shared_ready(int expected_port, GraphExecutorView &view_a,
-                        TrackedExecutorRun &runner_a, GraphExecutorView &view_b,
-                        TrackedExecutorRun &runner_b) {
+enum class SharedReadyOutcome {
+  Ready,
+  RunnerExited,
+  TimedOut,
+};
+
+struct SharedReadyResult {
+  SharedReadyOutcome outcome{SharedReadyOutcome::TimedOut};
+  std::exception_ptr error{};
+  int observed_a{0};
+  int observed_b{0};
+  bool a_finished{false};
+  bool b_finished{false};
+};
+
+[[nodiscard]] bool is_confirmed_bind_collision(std::exception_ptr error) {
+  if (!error) {
+    return false;
+  }
+  try {
+    std::rethrow_exception(error);
+  } catch (const std::exception &failure) {
+    const std::string_view message{failure.what()};
+    if (message.find("bind:") == std::string_view::npos) {
+      return false;
+    }
+    const std::string in_use =
+        beast::error_code{asio::error::address_in_use}.message();
+    if (!in_use.empty() && message.find(in_use) != std::string_view::npos) {
+      return true;
+    }
+#if defined(_WIN32)
+    const std::string access_denied =
+        beast::error_code{asio::error::access_denied}.message();
+    if (!access_denied.empty() &&
+        message.find(access_denied) != std::string_view::npos) {
+      return true;
+    }
+#endif
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+
+[[nodiscard]] SharedReadyResult
+wait_for_shared_ready(int expected_port, GraphExecutorView &view_a,
+                      TrackedExecutorRun &runner_a, GraphExecutorView &view_b,
+                      TrackedExecutorRun &runner_b) {
   const auto deadline = std::chrono::steady_clock::now() + 5s;
+  SharedReadyOutcome outcome = SharedReadyOutcome::TimedOut;
   while (std::chrono::steady_clock::now() < deadline) {
+    if (runner_a.finished() || runner_b.finished()) {
+      outcome = SharedReadyOutcome::RunnerExited;
+      break;
+    }
     if (shared_a_listening_port.load(std::memory_order_acquire) ==
             expected_port &&
         shared_b_listening_port.load(std::memory_order_acquire) ==
             expected_port) {
-      return;
-    }
-    if (runner_a.finished() || runner_b.finished()) {
-      break;
+      if (runner_a.finished() || runner_b.finished()) {
+        outcome = SharedReadyOutcome::RunnerExited;
+        break;
+      }
+      return SharedReadyResult{
+          .outcome = SharedReadyOutcome::Ready,
+          .observed_a = expected_port,
+          .observed_b = expected_port,
+      };
     }
     std::this_thread::sleep_for(5ms);
   }
+  const bool a_finished = runner_a.finished();
+  const bool b_finished = runner_b.finished();
   const int port_a = shared_a_listening_port.load(std::memory_order_acquire);
   const int port_b = shared_b_listening_port.load(std::memory_order_acquire);
-  if (port_a == expected_port && port_b == expected_port &&
-      !runner_a.finished() && !runner_b.finished()) {
-    return;
+  if (outcome == SharedReadyOutcome::TimedOut && port_a == expected_port &&
+      port_b == expected_port && !a_finished && !b_finished) {
+    return SharedReadyResult{
+        .outcome = SharedReadyOutcome::Ready,
+        .observed_a = port_a,
+        .observed_b = port_b,
+    };
   }
   view_a.request_stop();
   view_b.request_stop();
@@ -826,14 +888,34 @@ void await_shared_ready(int expected_port, GraphExecutorView &view_a,
       !first_error) {
     first_error = second_error;
   }
-  if (first_error) {
-    std::rethrow_exception(first_error);
+  return SharedReadyResult{
+      .outcome = outcome,
+      .error = first_error,
+      .observed_a = port_a,
+      .observed_b = port_b,
+      .a_finished = a_finished,
+      .b_finished = b_finished,
+  };
+}
+
+void require_shared_ready(int expected_port, const SharedReadyResult &result) {
+  if (result.outcome == SharedReadyOutcome::Ready) {
+    return;
   }
-  require(false, "shared-port servers did not both report the bound port "
-                 "(expected=" +
-                     std::to_string(expected_port) +
-                     ", a=" + std::to_string(port_a) +
-                     ", b=" + std::to_string(port_b) + ")");
+  if (result.error) {
+    std::rethrow_exception(result.error);
+  }
+  const char *reason =
+      result.outcome == SharedReadyOutcome::RunnerExited
+          ? "a shared-port server exited before readiness completed"
+          : "shared-port servers did not both report the bound port";
+  require(false,
+          std::string{reason} +
+              " (expected=" + std::to_string(expected_port) +
+              ", a=" + std::to_string(result.observed_a) +
+              ", b=" + std::to_string(result.observed_b) +
+              ", a_finished=" + (result.a_finished ? "true" : "false") +
+              ", b_finished=" + (result.b_finished ? "true" : "false") + ")");
 }
 
 void test_shared_port_concurrent_teardown() {
@@ -841,6 +923,7 @@ void test_shared_port_concurrent_teardown() {
   // port: the last detacher must wait until every non-last detacher has
   // released its io_context-backed timers and pending work before tearing down
   // io_context_.
+  constexpr int kMaxBindAttempts = 5;
 
   // Scenario 1: overlapping stops with a stalled WebSocket client on A so A
   // (the non-last detacher) remains inside its retire drain holding its timers
@@ -848,91 +931,116 @@ void test_shared_port_concurrent_teardown() {
   // the client mid-drain across phases lets B finish draining and reach
   // teardown_io() while A's stop frame is still asleep holding its timers.
   for (int iteration = 0; iteration != 6; ++iteration) {
-    ReservedLoopbackPort reserved_port;
-    const int port = reserved_port.port();
-    shared_teardown_port.store(port, std::memory_order_release);
-    shared_teardown_drain_ms.store(200, std::memory_order_release);
-    shared_a_listening_port.store(0, std::memory_order_release);
-    shared_b_listening_port.store(0, std::memory_order_release);
+    for (int attempt = 0;; ++attempt) {
+      ReservedLoopbackPort reserved_port;
+      const int port = reserved_port.port();
+      shared_teardown_port.store(port, std::memory_order_release);
+      shared_teardown_drain_ms.store(200, std::memory_order_release);
+      shared_a_listening_port.store(0, std::memory_order_release);
+      shared_b_listening_port.store(0, std::memory_order_release);
 
-    auto graph_a =
-        build_graph<SharedPortGraphA>(WiringOptions{.is_realtime = true});
-    auto graph_b =
-        build_graph<SharedPortGraphB>(WiringOptions{.is_realtime = true});
-    auto exec_a = start_realtime(std::move(graph_a), TimeDelta{5'000'000});
-    auto exec_b = start_realtime(std::move(graph_b), TimeDelta{5'000'000});
-    auto view_a = exec_a.view();
-    auto view_b = exec_b.view();
-    reserved_port.release();
-    TrackedExecutorRun runner_a{view_a};
-    TrackedExecutorRun runner_b{view_b};
-    await_shared_ready(port, view_a, runner_a, view_b, runner_b);
+      auto graph_a =
+          build_graph<SharedPortGraphA>(WiringOptions{.is_realtime = true});
+      auto graph_b =
+          build_graph<SharedPortGraphB>(WiringOptions{.is_realtime = true});
+      auto exec_a = start_realtime(std::move(graph_a), TimeDelta{5'000'000});
+      auto exec_b = start_realtime(std::move(graph_b), TimeDelta{5'000'000});
+      auto view_a = exec_a.view();
+      auto view_b = exec_b.view();
+      reserved_port.release();
+      TrackedExecutorRun runner_a{view_a};
+      TrackedExecutorRun runner_b{view_b};
+      const SharedReadyResult ready =
+          wait_for_shared_ready(port, view_a, runner_a, view_b, runner_b);
+      if (ready.outcome != SharedReadyOutcome::Ready) {
+        if (attempt + 1 < kMaxBindAttempts &&
+            is_confirmed_bind_collision(ready.error)) {
+          continue;
+        }
+        require_shared_ready(port, ready);
+      }
 
-    asio::io_context client_ioc;
-    bws::stream<beast::tcp_stream> stalled_ws{client_ioc};
-    beast::get_lowest_layer(stalled_ws).expires_after(5s);
-    beast::get_lowest_layer(stalled_ws).connect(loopback_endpoint(port));
-    stalled_ws.handshake("127.0.0.1", "/shared-ws-a");
+      asio::io_context client_ioc;
+      bws::stream<beast::tcp_stream> stalled_ws{client_ioc};
+      beast::get_lowest_layer(stalled_ws).expires_after(5s);
+      beast::get_lowest_layer(stalled_ws).connect(loopback_endpoint(port));
+      stalled_ws.handshake("127.0.0.1", "/shared-ws-a");
 
-    // Stop A first so A detaches non-last and enters its retire drain loop
-    // while stalled_ws ignores the close frame; offset B's stop by 5ms so B
-    // becomes the last detacher with its 10ms poll phase staggered against A,
-    // then close the client socket across the poll phase.
-    view_a.request_stop();
-    std::this_thread::sleep_for(5ms);
-    view_b.request_stop();
-    std::this_thread::sleep_for(std::chrono::milliseconds{30 + iteration * 2});
+      // Stop A first so A detaches non-last and enters its retire drain loop
+      // while stalled_ws ignores the close frame; offset B's stop by 5ms so B
+      // becomes the last detacher with its 10ms poll phase staggered against A,
+      // then close the client socket across the poll phase.
+      view_a.request_stop();
+      std::this_thread::sleep_for(5ms);
+      view_b.request_stop();
+      std::this_thread::sleep_for(
+          std::chrono::milliseconds{30 + iteration * 2});
 
-    beast::error_code ec;
-    static_cast<void>(beast::get_lowest_layer(stalled_ws)
-                          .socket()
-                          .shutdown(tcp::socket::shutdown_both, ec));
-    static_cast<void>(beast::get_lowest_layer(stalled_ws).socket().close(ec));
+      beast::error_code ec;
+      static_cast<void>(beast::get_lowest_layer(stalled_ws)
+                            .socket()
+                            .shutdown(tcp::socket::shutdown_both, ec));
+      static_cast<void>(
+          beast::get_lowest_layer(stalled_ws).socket().close(ec));
 
-    runner_a.join();
-    runner_b.join();
+      runner_a.join();
+      runner_b.join();
+      break;
+    }
   }
 
   // Scenario 2: rapid simultaneous stops with shutdown_drain_timeout(0ms)
   // stressing the race between non-last timer resets and last teardown_io().
   for (int iteration = 0; iteration != 8; ++iteration) {
-    ReservedLoopbackPort reserved_port;
-    const int port = reserved_port.port();
-    shared_teardown_port.store(port, std::memory_order_release);
-    shared_teardown_drain_ms.store(0, std::memory_order_release);
-    shared_a_listening_port.store(0, std::memory_order_release);
-    shared_b_listening_port.store(0, std::memory_order_release);
+    for (int attempt = 0;; ++attempt) {
+      ReservedLoopbackPort reserved_port;
+      const int port = reserved_port.port();
+      shared_teardown_port.store(port, std::memory_order_release);
+      shared_teardown_drain_ms.store(0, std::memory_order_release);
+      shared_a_listening_port.store(0, std::memory_order_release);
+      shared_b_listening_port.store(0, std::memory_order_release);
 
-    auto graph_a =
-        build_graph<SharedPortGraphA>(WiringOptions{.is_realtime = true});
-    auto graph_b =
-        build_graph<SharedPortGraphB>(WiringOptions{.is_realtime = true});
-    auto exec_a = start_realtime(std::move(graph_a), TimeDelta{5'000'000});
-    auto exec_b = start_realtime(std::move(graph_b), TimeDelta{5'000'000});
-    auto view_a = exec_a.view();
-    auto view_b = exec_b.view();
-    reserved_port.release();
-    TrackedExecutorRun runner_a{view_a};
-    TrackedExecutorRun runner_b{view_b};
-    await_shared_ready(port, view_a, runner_a, view_b, runner_b);
+      auto graph_a =
+          build_graph<SharedPortGraphA>(WiringOptions{.is_realtime = true});
+      auto graph_b =
+          build_graph<SharedPortGraphB>(WiringOptions{.is_realtime = true});
+      auto exec_a = start_realtime(std::move(graph_a), TimeDelta{5'000'000});
+      auto exec_b = start_realtime(std::move(graph_b), TimeDelta{5'000'000});
+      auto view_a = exec_a.view();
+      auto view_b = exec_b.view();
+      reserved_port.release();
+      TrackedExecutorRun runner_a{view_a};
+      TrackedExecutorRun runner_b{view_b};
+      const SharedReadyResult ready =
+          wait_for_shared_ready(port, view_a, runner_a, view_b, runner_b);
+      if (ready.outcome != SharedReadyOutcome::Ready) {
+        if (attempt + 1 < kMaxBindAttempts &&
+            is_confirmed_bind_collision(ready.error)) {
+          continue;
+        }
+        require_shared_ready(port, ready);
+      }
 
-    if (iteration % 2 == 0) {
-      view_a.request_stop();
-      view_b.request_stop();
-    } else {
-      view_b.request_stop();
-      view_a.request_stop();
+      if (iteration % 2 == 0) {
+        view_a.request_stop();
+        view_b.request_stop();
+      } else {
+        view_b.request_stop();
+        view_a.request_stop();
+      }
+
+      runner_a.join();
+      runner_b.join();
+      break;
     }
-
-    runner_a.join();
-    runner_b.join();
   }
 }
 
 void test_shared_port_bind_failure_is_reported() {
-  // Keep an occupying listener on 127.0.0.1 and verify that concurrent
-  // shared-port startup fails promptly with the underlying bind error rather
-  // than waiting out the readiness deadline or reporting a bound port.
+  // Single-attempt regression: keep an occupying listener on 127.0.0.1 and
+  // verify that concurrent shared-port startup ends the readiness wait on
+  // runner completion (before the deadline), surfaces the bind collision
+  // error, and reports no listening port.
   asio::io_context ioc;
   tcp::acceptor occupant{ioc};
   const tcp::endpoint endpoint{asio::ip::make_address("127.0.0.1"), 0};
@@ -963,31 +1071,108 @@ void test_shared_port_bind_failure_is_reported() {
   auto view_a = exec_a.view();
   auto view_b = exec_b.view();
 
-  const auto started = std::chrono::steady_clock::now();
-  bool caught_bind_error = false;
-  try {
+  SharedReadyResult result;
+  {
     TrackedExecutorRun runner_a{view_a};
     TrackedExecutorRun runner_b{view_b};
-    await_shared_ready(occupied_port, view_a, runner_a, view_b, runner_b);
-  } catch (const std::exception &error) {
-    const std::string_view message{error.what()};
-    require(message.find("bind:") != std::string_view::npos,
-            "shared-port bind failure did not surface the bind error: " +
-                std::string{message});
-    caught_bind_error = true;
+    result =
+        wait_for_shared_ready(occupied_port, view_a, runner_a, view_b, runner_b);
   }
-  const auto elapsed = std::chrono::steady_clock::now() - started;
 
   beast::error_code ec;
   static_cast<void>(occupant.close(ec));
 
-  require(caught_bind_error,
-          "shared-port startup on an occupied port did not fail");
-  require(elapsed < 4s,
-          "shared-port bind failure waited out the readiness timeout");
-  require(shared_a_listening_port.load(std::memory_order_acquire) == 0 &&
+  require(result.outcome == SharedReadyOutcome::RunnerExited,
+          "shared-port bind failure did not end readiness on runner exit");
+  require(is_confirmed_bind_collision(result.error),
+          "shared-port bind failure did not surface a bind collision error");
+  require(result.observed_a == 0 && result.observed_b == 0 &&
+              shared_a_listening_port.load(std::memory_order_acquire) == 0 &&
               shared_b_listening_port.load(std::memory_order_acquire) == 0,
           "failed shared-port bind unexpectedly reported a listening port");
+
+  bool rethrew_bind_error = false;
+  try {
+    require_shared_ready(occupied_port, result);
+  } catch (const std::exception &error) {
+    require(std::string_view{error.what()}.find("bind:") !=
+                std::string_view::npos,
+            "require_shared_ready did not rethrow the bind error: " +
+                std::string{error.what()});
+    rethrew_bind_error = true;
+  }
+  require(rethrew_bind_error,
+          "require_shared_ready accepted a failed shared-port bind");
+}
+
+void test_shared_port_exited_runner_is_not_ready() {
+  // Cover already-published (stale) ports when one runner has already exited:
+  // wait_for_shared_ready must not report Ready and must stop/join the still
+  // running sibling before returning RunnerExited.
+  constexpr int kMaxBindAttempts = 5;
+  for (int attempt = 0;; ++attempt) {
+    ReservedLoopbackPort reserved_port;
+    const int port = reserved_port.port();
+    shared_teardown_port.store(port, std::memory_order_release);
+    shared_teardown_drain_ms.store(0, std::memory_order_release);
+    shared_a_listening_port.store(0, std::memory_order_release);
+    shared_b_listening_port.store(0, std::memory_order_release);
+
+    auto graph_a =
+        build_graph<SharedPortGraphA>(WiringOptions{.is_realtime = true});
+    auto graph_b =
+        build_graph<SharedPortGraphB>(WiringOptions{.is_realtime = true});
+    auto exec_a = start_realtime(std::move(graph_a), TimeDelta{5'000'000});
+    auto exec_b = start_realtime(std::move(graph_b), TimeDelta{5'000'000});
+    auto view_a = exec_a.view();
+    auto view_b = exec_b.view();
+    reserved_port.release();
+    TrackedExecutorRun runner_a{view_a};
+    TrackedExecutorRun runner_b{view_b};
+    const SharedReadyResult initial =
+        wait_for_shared_ready(port, view_a, runner_a, view_b, runner_b);
+    if (initial.outcome != SharedReadyOutcome::Ready) {
+      if (attempt + 1 < kMaxBindAttempts &&
+          is_confirmed_bind_collision(initial.error)) {
+        continue;
+      }
+      require_shared_ready(port, initial);
+    }
+
+    // Stop only A and wait until A has exited while both published port
+    // atomics remain equal to `port` and B is still live.
+    view_a.request_stop();
+    const auto exit_deadline = std::chrono::steady_clock::now() + 5s;
+    while (!runner_a.finished() &&
+           std::chrono::steady_clock::now() < exit_deadline) {
+      std::this_thread::sleep_for(5ms);
+    }
+    require(runner_a.finished(),
+            "shared-port runner A did not exit before stale-port check");
+    require(!runner_b.finished(),
+            "shared-port runner B exited unexpectedly before stale-port check");
+
+    const SharedReadyResult stale =
+        wait_for_shared_ready(port, view_a, runner_a, view_b, runner_b);
+    require(stale.outcome == SharedReadyOutcome::RunnerExited,
+            "wait_for_shared_ready accepted stale ports from an exited runner");
+    require(stale.observed_a == port && stale.observed_b == port,
+            "stale-port check did not preserve the published port values");
+    require(stale.a_finished,
+            "stale-port check did not record runner A as already finished");
+    require(runner_b.finished(),
+            "wait_for_shared_ready did not stop and join the live sibling");
+
+    bool rejected_stale = false;
+    try {
+      require_shared_ready(port, stale);
+    } catch (const std::exception &) {
+      rejected_stale = true;
+    }
+    require(rejected_stale,
+            "require_shared_ready accepted stale ports after runner exit");
+    break;
+  }
 }
 
 inline std::atomic<int> natural_expiry_drain_ms{0};
@@ -1423,6 +1608,7 @@ int main() {
     test_listener_teardown_releases_strand_service();
     test_shared_port_concurrent_teardown();
     test_shared_port_bind_failure_is_reported();
+    test_shared_port_exited_runner_is_not_ready();
     test_body_completion_during_natural_expiry();
 
     std::cout << "hgraph-web loopback tests passed\n";
