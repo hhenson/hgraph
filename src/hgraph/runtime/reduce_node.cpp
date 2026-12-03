@@ -570,9 +570,12 @@ namespace hgraph
                 }
                 case Aggregate::Kind::Empty:
                 {
-                    return storage.zero_source.bound()
-                               ? storage.zero_source.view(evaluation_time)
-                               : TSOutputView{};
+                    // The zero endpoint itself, not the producer it currently
+                    // shows: a from-REF zero keeps its root handle while its
+                    // designation moves, so a consumer bound through it follows
+                    // a move between outputs that have not published (T3).
+                    if (!context.spec.has_zero) { return TSOutputView{}; }
+                    return view.input(evaluation_time).indexed_child_at(1).bound_output();
                 }
             }
             return TSOutputView{};
@@ -1501,7 +1504,13 @@ namespace hgraph
                                              ReduceNodeStorage &, DateTime evaluation_time,
                                              bool)
         {
-            bind_reduce_output(std::move(output), source, evaluation_time);
+            // The published root follows the endpoint it is given -- the zero,
+            // a leaf element, or a combiner output -- never a producer resolved
+            // now. A designation that moves between outputs that have not
+            // published then reaches the output through the endpoint (P3,
+            // R4-F2, TS-17, REF-WITHDRAWAL).
+            bind_reduce_output(std::move(output), source, evaluation_time,
+                               ForwardingSourceMode::PreserveEndpoint);
         }
 
         void begin_keyed_reduce_publication(TSOutputView output, const TSOutputView &source,

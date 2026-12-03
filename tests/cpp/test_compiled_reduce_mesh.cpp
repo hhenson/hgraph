@@ -1804,6 +1804,55 @@ TEST_CASE("compiled ordered reduce follows a zero designation that moves between
     }
 }
 
+TEST_CASE("compiled associative reduce follows a zero designation that moves between unpublished outputs",
+          "[associative-reduce-1974]") {
+    stdlib::register_standard_operators();
+    const auto empty = values<Value>(dict_delta<Int, N>({}));
+    const auto live = values<Value>(dict_delta<Int, N>({{0, 1}}));
+    constexpr auto associative = compiled::ReduceOrder::Associative;
+    // Neither target has published when it is designated, withdrawn or left.
+    // Their later publications are not the zero's (R4-F2, TS-17, REF-WITHDRAWAL).
+    const auto choice = values<Int>(0, 1, none, 2, none, none);
+    const auto left = values<Int>(none, none, 7, none, none, none);
+    const auto right = values<Int>(none, none, none, 8, 9, none);
+    const auto published_choice = values<Int>(0, 1, 2, 0);
+    const auto published_left = values<Int>(5, none, 6, none);
+    const auto published_right = values<Int>(none, none, 8, none);
+
+    // An empty reduction publishes the zero itself, so a designation that
+    // leaves an unpublished target must not show that target's later value.
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassLeft<N>, TSD<Int, N>, associative>>(
+                     empty, choice, left, right)),
+                 values<Int>(none, none, none, none, none, none));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassLeft<N>, TSD<Int, N>, associative>>(
+                     empty, published_choice, published_left, published_right)),
+                 values<Int>(5, none, none, 6));
+    // PassMember keeps the zero operand of the singleton combination, so it
+    // reads the same designation on a live collection.
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassMember, TSD<Int, N>, associative>>(
+                     empty, choice, left, right)),
+                 values<Int>(none, none, none, none, none, none));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassMember, TSD<Int, N>, associative>>(
+                     empty, published_choice, published_left, published_right)),
+                 values<Int>(5, none, none, 6));
+
+    // A live collection adds one singleton combination, func(value, zero):
+    // PassLeft keeps the live element even while the zero is invalid, and
+    // PassMember keeps the zero, which must follow the designation.
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassLeft<N>, TSD<Int, N>, associative>>(
+                     live, choice, left, right)),
+                 values<Int>(1, none, none, none, none, none));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassLeft<N>, TSD<Int, N>, associative>>(
+                     live, published_choice, published_left, published_right)),
+                 values<Int>(1, none, none, none));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassMember, TSD<Int, N>, associative>>(
+                     live, choice, left, right)),
+                 values<Int>(none, none, none, none, none, none));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassMember, TSD<Int, N>, associative>>(
+                     live, published_choice, published_left, published_right)),
+                 values<Int>(5, none, none, 6));
+}
+
 namespace {
 struct Issue1926SetChanges {
     static void eval(In<"step", N> step, Out<TSS<Int>> out) {
