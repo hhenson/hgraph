@@ -756,6 +756,27 @@ namespace
             return stdlib::component<ForwardRefToSetReduceStrategy>(w, "strategy", input);
         }
     };
+
+    struct SetPassLeft
+    {
+        static Port<TS<Int>> compose(Wiring &, Port<TS<Int>> left, Port<TS<Int>>) { return left; }
+    };
+
+    struct PassLeftSetStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, NamedPort<"values", TSS<Int>> input)
+        {
+            return {w, compiled::reduce_(w, input.erased(), compile_subgraph<SetPassLeft>(w))};
+        }
+    };
+
+    struct PassLeftSetComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TSS<Int>> input)
+        {
+            return stdlib::component<PassLeftSetStrategy>(w, "strategy", input);
+        }
+    };
 }  // namespace
 
 TEST_CASE("reduce checkpoint preserves TSS stateful combiners, leaf times, and policies across every cut",
@@ -829,4 +850,20 @@ TEST_CASE("reduce checkpoint preserves TSS stateful combiners, leaf times, and p
                                                              values<Value>(set_delta<Int>({7}, {})),
                                                              values<Int>(none)),
                       Catch::Matchers::ContainsSubstring("reduce checkpoint set leaf time is invalid"));
+}
+
+TEST_CASE("reduce checkpoint preserves TSS pass-through leaf identity without spurious re-ticks across every cut",
+          "[checkpoint][reduce][associative-reduce-1926]")
+{
+    stdlib::register_standard_operators();
+    // hgraph#1977 regression: on the pre-#1978 worktree the pass-left TSS
+    // shape nondeterministically re-published the unchanged aggregate when a
+    // second key arrived (actual [99, 2, none, 7] vs expected [99, 2, 2, 7]).
+    // The forwarded root resolves to the same leaf source across the add, so
+    // the add-7 cycle publishes none -- through every checkpoint cut as well,
+    // where the restored no-combiner set leaves keep their source identity.
+    const auto events = values<Value>(set_delta<Int>({}, {}), set_delta<Int>({2}, {}),
+                                      set_delta<Int>({7}, {}), set_delta<Int>({}, {2}));
+    CHECK_OUTPUT(eval_node<PassLeftSetComponent>(events), values<Int>(none, 2, none, 7));
+    compare_every_cut<PassLeftSetComponent>(events);
 }
