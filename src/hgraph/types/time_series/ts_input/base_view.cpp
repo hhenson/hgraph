@@ -182,9 +182,16 @@ namespace hgraph
         // Stage 6: a trusted native route answers from the observed output's
         // tracking (plus the link's own stamp at the target root, the
         // sampled-rebind contract). A native atomic target has no structural
-        // transition, so the structural sample time cannot apply.
+        // transition, so the structural sample time cannot apply. A SIGNAL at
+        // the target root reads the endpoint it observes (TS-18): the general
+        // path below owns its answer, so the producer-tracking shortcut does
+        // not apply to it.
+        const auto *declared_schema = schema();
+        const bool signal_root = is_target_root() && declared_schema != nullptr &&
+                                 declared_schema->kind == TSTypeKind::SIGNAL;
         if (route_node != nullptr && route_node->resolved.native() && route_node->locally_active &&
-            route_node->observation_kind == detail::TSInputObservationKind::Value && route_node->observed.bound())
+            route_node->observation_kind == detail::TSInputObservationKind::Value && route_node->observed.bound() &&
+            !signal_root)
         {
             if (route_node->resolved.tracking->last_modified_time == evaluation_time) { return true; }
             if (!is_target_root() || !raw_data.modified(evaluation_time)) { return false; }
@@ -219,7 +226,6 @@ namespace hgraph
                 link->structural_transition_active() &&
                 link->structural_transition_time() == evaluation_time &&
                 !link->sampled_structural_transition();
-            const auto *declared_schema = schema();
             const auto *forwarding_link = data.valid() ? detail::target_link_storage(data) : nullptr;
             // A forwarding output shows no value when its link is unbound or
             // follows an output that has no value: one that has not published
@@ -264,6 +270,24 @@ namespace hgraph
             {
                 if (withdrawn_move) { return false; }
                 return raw_data.modified(evaluation_time);
+            }
+            if (is_target_root() && declared_schema != nullptr && declared_schema->kind == TSTypeKind::SIGNAL &&
+                link != nullptr && !link->tracks_keyed_producer() &&
+                !link->target_output().same_as(link->producer_output()) && !data.has_current_value())
+            {
+                // hgraph#1936: the resolved observation of a non-keyed link is
+                // its ultimate producer (P1), so the producer's own stamp is
+                // what the reads below see. A SIGNAL bound to a forwarding
+                // output observes that output (TS-18): the endpoint link's
+                // own stamp, which re-tracks the producer's ticks (P10), is
+                // its modification. Only an in-place window clear keeps
+                // reporting through the hops (the window's own stamp does not
+                // record the clear); every other loss of value — an
+                // invalidation, a withdrawal — reads unmodified.
+                return data.valid() && data.ops().kind == TSTypeKind::TSW &&
+                               data.tracking().cleared_at(evaluation_time)
+                           ? raw_data.modified(evaluation_time)
+                           : false;
             }
             if (data.modified(evaluation_time)) { return true; }
             if (withdrawn_move && !data.has_current_value()) { return false; }
