@@ -194,7 +194,10 @@ invalidated dictionary, and the in-place invalidation of the selected owner
 therefore read alike. Only a window cleared in place in this cycle keeps
 reporting that clear (TS-7). The Python ``delta_value`` of a
 ``SIGNAL`` is ``None`` whenever it reads unmodified, so the removals the link
-keeps for followers do not reach it (``delta_value_to_python``). The same read serves a
+keeps for followers do not reach it (``delta_value_to_python``). A ``SIGNAL``
+that a sampled bind modifies (a new ``switch_`` branch, a reload, a new
+``map_`` key) on a forwarding link that did not tick reads the followed
+output's current value as its delta, as a plain input does. The same read serves a
 ``SIGNAL`` bound straight to the forwarding output of a graph parameter and
 one bound to a ``REF`` alternative. A Python ``SIGNAL`` parameter is packed
 into the node's argument bundle as a ``SIGNAL`` field when its source is

@@ -206,6 +206,16 @@ namespace hgraph::python_bridge
         {
             return value_as_delta_to_python(data);
         }
+        // A SIGNAL bound to a forwarding link that did not tick in this cycle
+        // is modified by a sampled bind (a new switch_ branch, a reload, a new
+        // map_ key): its delta is the followed output's current value, as for
+        // a plain input. It is read after the link's own delta so a same-cycle
+        // move keeps that transition, and a cleared window still has none.
+        if (view_schema != nullptr && view_schema->kind == TSTypeKind::SIGNAL && view.modified() &&
+            view.delta_is_sampled_rebind())
+        {
+            return value_as_delta_to_python(data);
+        }
         return nb::none();
     }
 }  // namespace hgraph::python_bridge

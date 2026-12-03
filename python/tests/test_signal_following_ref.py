@@ -9,8 +9,8 @@ withdrawal as a modification and reports the removals; the SIGNAL does not.
 """
 import pytest
 
-from hgraph import (REF, SIGNAL, TS, TSD, TSL, TSS, TS_OUT, Size, TimeSeriesReference, compute_node, const,
-                    graph, switch_)
+from hgraph import (REF, SIGNAL, TS, TSD, TSL, TSS, TSW, TS_OUT, Null, Size, TimeSeriesReference, compute_node, const,
+                    graph, map_, pass_through, switch_)
 from hgraph.test import eval_node
 
 Book = TSD[int, TS[int]]
@@ -221,6 +221,83 @@ def test_signal_moved_onto_a_concurrently_invalidated_keyed_owner_reads_unmodifi
     app = _keyed_apps(schema)[route]
     assert eval_node(app, [0, 1, None, 0], [1, None, None, None], [5, -1]) == [
         (True, True, True), (False, False, False), None, (True, True, True)]
+
+
+_SAMPLED_CASES = [
+    (TS[int], [42, None]),
+    (TS[int | None], [Null, None]),
+    (TSD[int, TS[int]], [{1: 7}, None]),
+    (TSS[int], [{1}, None]),
+    (TSW[int, Size[2]], [10, None]),
+]
+_SAMPLED_IDS = ["scalar", "null", "dictionary", "set", "window"]
+
+
+def _sampled_observers(schema):
+    def canonical(item):
+        # Key order and the container type are not part of what is compared.
+        if isinstance(item, dict):
+            return tuple(sorted((key, canonical(value)) for key, value in item.items()))
+        if isinstance(item, (set, frozenset)):
+            return tuple(sorted(item))
+        return item.tolist() if hasattr(item, "tolist") else item
+
+    @compute_node(valid=())
+    def observe(value: SIGNAL) -> TS[object]:
+        return value.valid, value.modified, repr(canonical(value.delta_value)), repr(canonical(value.value))
+
+    @graph
+    def first(value: schema) -> TS[object]:
+        return observe(value)
+
+    @graph
+    def second(value: schema) -> TS[object]:
+        return observe(value)
+
+    @compute_node
+    def publish(value: REF[schema]) -> REF[schema]:
+        return value.value
+
+    return observe, first, second, publish
+
+
+@pytest.mark.parametrize("schema,values", _SAMPLED_CASES, ids=_SAMPLED_IDS)
+@pytest.mark.parametrize("bind", ["switch", "reload", "map"])
+def test_signal_keeps_the_delta_of_a_sampled_bind_through_a_reference(schema, values, bind):
+    # A new switch_ branch, a reload and a new map_ key bind the SIGNAL to an
+    # output that is valid and idle: it reads modified with the output's
+    # current value as its delta, through a REF exactly as without one.
+    _, first, second, publish = _sampled_observers(schema)
+
+    @graph
+    def per_key(key: TS[int], value: schema) -> TS[object]:
+        return first(value)
+
+    def app_for(through_reference):
+        if bind == "map":
+            @graph
+            def app(keys: TSS[int], source: schema) -> TSD[int, TS[object]]:
+                value = publish(source) if through_reference else source
+                return map_(per_key, __keys__=keys, value=pass_through(value))
+        else:
+            @graph
+            def app(key: TS[int], source: schema) -> TS[object]:
+                value = publish(source) if through_reference else source
+                return switch_(key, {0: first, 1: second}, value, reload_on_ticked=bind == "reload")
+
+        return app
+
+    inputs = {"switch": [0, 1], "reload": [0, 0], "map": [{1}, {2}]}[bind]
+    plain = eval_node(app_for(False), inputs, values)
+    referenced = eval_node(app_for(True), inputs, values)
+    # Only the sampled cycle is compared: the first publication reaches a
+    # REF-fed SIGNAL in the alternative output's own delta form.
+    if bind == "map":
+        sampled, expected = referenced[1][2], plain[1][2]
+    else:
+        sampled, expected = referenced[1], plain[1]
+    assert sampled == expected
+    assert sampled[:2] == (True, True) and sampled[2] != "None"
 
 
 Refs = TSD[int, REF[TS[int]]]
