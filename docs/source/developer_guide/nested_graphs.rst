@@ -93,14 +93,19 @@ than rebound into switch-owned storage.
 
 An associative reduction combines live dictionary or list elements. An omitted
 zero leaves an empty reduction invalid. A supplied zero is the empty result
-and participates in the singleton combination. An ordered reduction takes a
-zero and a child with accumulator and element inputs. Integer-keyed
-dictionaries and growing lists start with that zero. A fixed list folds its
-positions from left to right, using the zero for each invalid position.
-Both orders pass the combiner's captured ports after its two explicit inputs.
-All live combiners share those ports. A captured input tick schedules the
-combiners that read it, including when the collection and zero stay unchanged.
-An associative reduction without zero still forwards a singleton directly.
+and, under the default ``ReduceZeroPolicy::CombineSingleton``, participates in
+the singleton combination; passing ``ReduceZeroPolicy::EmptyOnly`` to
+``compiled::reduce_`` (``ReduceNodeSpec::combine_singleton_with_zero = false``)
+uses a supplied zero only when no element is valid and forwards a singleton
+directly without invoking the combiner or waiting for the zero to become valid.
+An ordered reduction takes a zero and a child with accumulator and element
+inputs. Integer-keyed dictionaries and growing lists start with that zero. A
+fixed list folds its positions from left to right, using the zero for each
+invalid position. Both orders pass the combiner's captured ports after its two
+explicit inputs. All live combiners share those ports. A captured input tick
+schedules the combiners that read it, including when the collection and zero
+stay unchanged. An associative reduction without zero, or with
+``ReduceZeroPolicy::EmptyOnly``, forwards a singleton directly.
 
 A compiled mesh takes a dictionary, optional broadcasts and an optional key
 set with the same input order as a compiled map. In the child, use
@@ -493,10 +498,13 @@ slots: compacting the leaves is what keeps the live combiner count at ``n-1``.
   normally cost at most ``n - 1`` live combiners.
 - **``zero`` is only an empty/singleton input, never tree padding.** With no
   live values the output forwards to a supplied zero or remains unbound. With
-  exactly one value and a supplied zero, the root owns one combiner bound as
-  ``func(value, zero)``; when zero is omitted the output aliases the value and
-  no combiner exists. With two or more values the zero is completely excluded
-  from the tree. A zero tick therefore schedules work only in the singleton
+  exactly one value and a supplied zero, the default policy
+  (``combine_singleton_with_zero = true``) owns one root combiner bound as
+  ``func(value, zero)``; when zero is omitted or empty-only
+  (``ReduceZeroPolicy::EmptyOnly``), the output aliases the value directly and
+  no combiner exists, so a late or invalid identity does not stall a valid
+  singleton. With two or more values the zero is completely excluded from the
+  tree. A zero tick therefore schedules work only in the combined-singleton
   state, with one exception: while the collection is empty the output *is*
   the zero, so a tick of the zero re-resolves the published output.
   A bundle or fixed-list zero behind a ``REF`` reaches the node as the from-``REF``

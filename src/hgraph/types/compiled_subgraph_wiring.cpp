@@ -469,7 +469,8 @@ namespace {
 }
 
 WiringPortRef compiled::reduce_(Wiring &w, WiringPortRef collection, CompiledSubGraph child,
-                                std::optional<WiringPortRef> zero, ReduceOrder order)
+                                std::optional<WiringPortRef> zero, ReduceOrder order,
+                                ReduceZeroPolicy zero_policy)
 {
     auto &registry = TypeRegistry::instance();
     const auto *schema = registry.dereference(collection.schema);
@@ -482,6 +483,9 @@ WiringPortRef compiled::reduce_(Wiring &w, WiringPortRef collection, CompiledSub
     }
     const bool ordered = order == ReduceOrder::Ordered;
     if (ordered && !zero) { throw std::invalid_argument("reduce_: an ordered fold requires zero"); }
+    if (ordered && zero_policy != ReduceZeroPolicy::CombineSingleton) {
+        throw std::invalid_argument("reduce_: empty-only zero applies only to associative reductions");
+    }
     if (ordered && schema->kind == TSTypeKind::TSD && schema->key_type() != scalar_descriptor<Int>::value_meta()) {
         throw std::invalid_argument("reduce_: an ordered dictionary requires contiguous integer keys");
     }
@@ -525,7 +529,11 @@ WiringPortRef compiled::reduce_(Wiring &w, WiringPortRef collection, CompiledSub
     if (inputs.size() != first_capture) { configure_passive_transport_inputs(meta, inputs); }
     NodeBuilder builder = ordered
         ? ordered_reduce_node(std::move(meta), OrderedReduceNodeSpec{.child = reduce_child(std::move(child))})
-        : reduce_node(std::move(meta), ReduceNodeSpec{.child = reduce_child(std::move(child)), .has_zero = zero.has_value()});
+        : reduce_node(std::move(meta),
+                      ReduceNodeSpec{.child = reduce_child(std::move(child)),
+                                     .has_zero = zero.has_value(),
+                                     .combine_singleton_with_zero =
+                                         zero_policy == ReduceZeroPolicy::CombineSingleton});
     builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(input_schema, inputs));
     if (inputs.size() == first_capture) {
         return w.add_unique_node(typeid(CompiledReduceSite), std::move(builder), inputs, {});
