@@ -838,3 +838,62 @@ def test_ordered_reduce_follows_a_nested_dictionary_reduce_zero_between_unpublis
         fold, [set(), {0}, None, None], [{}] + [None] * 3, [None, None, {1: 999}, None],
         [None, None, None, {1: 7}],
     ) == [None, None, None, {1: 7}]
+
+
+# hgraph#1929: associative reduce with dictionary union must sample freshly
+# created combiners when a withdrawn REF selects a previously published
+# dictionary with live inner dictionaries.
+
+
+def test_associative_reduce_dict_union_samples_first_live_tick_after_ref_withdrawal():
+    inner = TSD[int, TS[int]]
+    outer = TSD[int, inner]
+
+    @hg.compute_node(active=("choice",), valid=("choice",))
+    def select_outer(
+        choice: TS[int], left: hg.REF[outer], right: hg.REF[outer]
+    ) -> hg.REF[outer]:
+        if choice.value == 0:
+            return left.value
+        if choice.value == 1:
+            return right.value
+        return hg.TimeSeriesReference.make()
+
+    @graph
+    def union_selected(
+        choice: TS[int], left: outer, right: outer, zero: inner
+    ) -> inner:
+        return hg.reduce(lambda lhs, rhs: hg.union(lhs, rhs), select_outer(choice, left, right), zero)
+
+    @graph
+    def bit_or_selected(
+        choice: TS[int], left: outer, right: outer, zero: inner
+    ) -> inner:
+        return hg.reduce(hg.bit_or, select_outer(choice, left, right), zero)
+
+    inputs = (
+        [2, 0, None, 2, None, 0, None],
+        [
+            {0: {1: 1}, 1: {3: 3}},
+            None,
+            {0: {1: 11, 2: 2}},
+            None,
+            {1: {3: 33, 4: 4}},
+            None,
+            {1: {3: hg.REMOVE}},
+        ],
+        [{0: {10: 10}, 1: {20: 20}}] + [None] * 6,
+        [{}] + [None] * 6,
+    )
+    expected = [
+        {},
+        {1: 1, 3: 3},
+        {1: 11, 2: 2},
+        {1: hg.REMOVE, 2: hg.REMOVE, 3: hg.REMOVE},
+        None,
+        {1: 11, 2: 2, 3: 33, 4: 4},
+        {3: hg.REMOVE},
+    ]
+    assert eval_node(union_selected, *inputs) == expected
+    assert eval_node(bit_or_selected, *inputs) == expected
+

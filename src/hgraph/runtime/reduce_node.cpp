@@ -1341,6 +1341,20 @@ namespace hgraph
             reconcile_current_state(
                 snapshot_view, previous_view.data_view(),
                 TSCurrentReconcileOptions{TSCurrentReconcileScope::Full, false});
+            // A valid empty keyed source (for example an empty zero dictionary
+            // from a withdrawn cycle) has no entries for reconcile_current_state
+            // to copy; touch at snapshot_time so the equal snapshot stays valid.
+            if (!snapshot_view.valid())
+            {
+                if (schema->kind == TSTypeKind::TSD)
+                {
+                    snapshot_view.as_dict().begin_mutation(snapshot_time).touch();
+                }
+                else if (schema->kind == TSTypeKind::TSS)
+                {
+                    snapshot_view.as_set().begin_mutation(snapshot_time).touch();
+                }
+            }
 
             // First move the forwarding endpoint to an equal, stable snapshot
             // without publishing a second transition. The snapshot is updated
@@ -1615,25 +1629,21 @@ namespace hgraph
             // Phase 2 — bind every live combiner's child-graph inputs and
             // start the fresh graphs. (A lifted kernel never reaches this
             // function: its combiners are cells, see rebuild_lifted_structure.)
+            // Sample freshly created combiners too: a live element or zero
+            // published in an earlier cycle (for example after REF withdrawal
+            // or capacity growth) must present its current value as a sampled
+            // delta to delta-driven combiners such as dictionary union (TS-14).
             {
-                // Phase 1 appended to ``created`` while walking the same
-                // positions in the other direction, so it is an ordered
-                // subsequence of this walk and one cursor answers "created this
-                // cycle?". Searching it per position made a bulk add, and every
-                // capacity crossing, quadratic in the combiners created.
-                auto created_cursor = created.rbegin();
                 for (auto position_it = storage.structural_positions.rbegin();
                      position_it != storage.structural_positions.rend(); ++position_it)
                 {
                     const std::size_t position = *position_it;
-                    const bool created_now = created_cursor != created.rend() && *created_cursor == position;
-                    if (created_now) { ++created_cursor; }
                     auto &entry = storage.combiners[position];
                     if (entry == nullptr) { continue; }
                     const Aggregate left  = resolve_aggregate(storage, 2 * position + 1);
                     const Aggregate right = resolve_aggregate(storage, 2 * position + 2);
                     bind_combiner_inputs(view, context, storage, *entry, left, right, evaluation_time,
-                                         !created_now);
+                                         true);
                 }
                 for (auto it = created.rbegin(); it != created.rend(); ++it)
                 {
