@@ -9,6 +9,7 @@
 // (graphs, nodes, or operators) and may take the key when their first parameter
 // is named "key". See the developer guide *Nested Graphs*.
 
+#include <hgraph/lib/std/component.h>
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/std/std_nodes.h>
 #include <hgraph/lib/std/value_util.h>
@@ -18,6 +19,7 @@
 #include <hgraph/lib/testing/record_replay.h>
 #include <hgraph/lib/testing/runtime_support.h>
 #include <hgraph/runtime/checkpoint_codec.h>
+#include <hgraph/runtime/component_checkpoint.h>
 #include <hgraph/runtime/nested_bindings.h>
 #include <hgraph/types/graph_wiring.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
@@ -32,6 +34,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_template_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <array>
 #include <cstdint>
@@ -1352,6 +1355,327 @@ namespace
             return wire<stdlib::sample>(w, trigger, next).as<TS<Int>>();
         }
     };
+
+    template <Int Extra>
+    struct AddConfigured
+    {
+        static void eval(In<"pulse", TS<Int>> pulse, Out<TS<Int>> out) { out.set(pulse.value() + Extra); }
+    };
+
+    struct ConfiguredChoice
+    {
+        static constexpr auto name = "configured_choice";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pulse)
+        {
+            const Int visits = w.global_state().get_as<Int>("visits");
+            w.global_state().set("visits", Value{visits + 1});
+            if (visits == 0) { return wire<AddConfigured<100>>(w, pulse); }
+            return wire<AddConfigured<200>>(w, pulse);
+        }
+    };
+
+    struct ReadVisitsBranch
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>)
+        {
+            return wire<stdlib::const_, TS<Int>>(w, w.global_state().get_as<Int>("visits"));
+        }
+    };
+
+    Port<TS<Int>> compose_configured_switch(Wiring &w, Port<TS<Bool>> enabled, Port<TS<Int>> pulse)
+    {
+        if (!w.global_state().contains("visits")) { w.global_state().set("visits", Value{Int{0}}); }
+        SwitchBranchGraph configured;
+        configured.key = Value{Bool{true}};
+        configured.boundary = boundary_of<ConfiguredChoice>();
+        configured.compose = [](Wiring &live) { return compile_subgraph<ConfiguredChoice>(live); };
+        configured.checkpoint_signature = "configured-choice-v1";
+        std::vector<SwitchBranchGraph> branches;
+        branches.push_back(std::move(configured));
+        SwitchBranchGraph sampled;
+        sampled.boundary = boundary_of<ReadVisitsBranch>();
+        sampled.compose = [](Wiring &live) { return compile_subgraph<ReadVisitsBranch>(live); };
+        sampled.checkpoint_signature = "read-visits-v1";
+        return Port<void>{w, compiled::switch_(w, enabled.erased(), std::array{pulse.erased()}, std::move(branches),
+            std::move(sampled))}.as<TS<Int>>();
+    }
+
+    struct ConfiguredSwitchGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> enabled, Port<TS<Int>> pulse)
+        {
+            return compose_configured_switch(w, enabled, pulse);
+        }
+    };
+
+    struct ConfiguredSwitchStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> enabled, Port<TS<Int>> pulse)
+        {
+            return compose_configured_switch(w, enabled, pulse);
+        }
+    };
+
+    struct ConfiguredSwitchComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> enabled, Port<TS<Int>> pulse)
+        {
+            return stdlib::component<ConfiguredSwitchStrategy>(w, "configured-switch", enabled, pulse);
+        }
+    };
+
+    template <int Mode>
+    struct AggregateReadChoice
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pulse)
+        {
+            const std::size_t entries = [&] {
+                if constexpr (Mode == 0) { return w.global_state().size(); }
+                else if constexpr (Mode == 1) { return w.global_state().as_value().view().as_map().size(); }
+                else if constexpr (Mode == 2) { return w.global_state().is_prepared("visits") ? std::size_t{1} : std::size_t{0}; }
+                else {
+                    GlobalState empty;
+                    w.global_state().copy_from(empty.view());
+                    return w.global_state().size();
+                }
+            }();
+            if (entries != 0) { return wire<AddConfigured<100>>(w, pulse); }
+            return wire<AddConfigured<200>>(w, pulse);
+        }
+    };
+
+    template <int Mode>
+    struct AggregateReadSwitchGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> enabled, Port<TS<Int>> pulse)
+        {
+            w.global_state().set("visits", Value{Int{0}});
+            SwitchBranchGraph branch;
+            branch.key = Value{Bool{true}};
+            branch.boundary = boundary_of<AggregateReadChoice<Mode>>();
+            branch.compose = [](Wiring &live) { return compile_subgraph<AggregateReadChoice<Mode>>(live); };
+            branch.checkpoint_signature = "aggregate-read-v1";
+            std::vector<SwitchBranchGraph> branches;
+            branches.push_back(std::move(branch));
+            return Port<void>{w, compiled::switch_(w, enabled.erased(), std::array{pulse.erased()},
+                std::move(branches))}.as<TS<Int>>();
+        }
+    };
+
+    template <typename G>
+    SwitchBranchGraph deferred_test_branch(Value key, std::string signature)
+    {
+        SwitchBranchGraph branch;
+        branch.key = std::move(key);
+        branch.boundary = boundary_of<G>();
+        branch.compose = [](Wiring &live) { return compile_subgraph<G>(live); };
+        branch.checkpoint_signature = std::move(signature);
+        return branch;
+    }
+
+    template <Int Extra>
+    struct AddConfiguredBranch
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pulse)
+        {
+            return wire<AddConfigured<Extra>>(w, pulse);
+        }
+    };
+
+    template <bool Deferred>
+    struct RecoveryLocalStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key, Port<TS<Int>> pulse, Port<TS<Int>> other)
+        {
+            std::vector<SwitchBranchGraph> branches;
+            if constexpr (Deferred) { branches.push_back(deferred_test_branch<AddConfiguredBranch<100>>(Value{Bool{true}}, "local-v1")); }
+            else { branches.push_back({Value{Bool{true}}, compile_subgraph<AddConfiguredBranch<100>>(w)}); }
+            auto selected = compiled::switch_(w, key.erased(), std::array{pulse.erased()}, std::move(branches));
+            return wire<stdlib::add_>(w, Port<void>{w, std::move(selected)}.as<TS<Int>>(), other).as<TS<Int>>();
+        }
+    };
+
+    template <bool Deferred>
+    struct RecoveryLocalComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key, Port<TS<Int>> pulse, Port<TS<Int>> other)
+        {
+            return stdlib::component<RecoveryLocalStrategy<Deferred>>(w, "local-recovery", key, pulse, other);
+        }
+    };
+
+    template <bool Deferred>
+    struct RecoveryRefComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Str>> key)
+        {
+            std::vector<SwitchBranchGraph> branches{
+                {Value{Str{"ref"}}, compile_subgraph<ConstOneRef>(w)}};
+            if constexpr (Deferred) { branches.push_back(deferred_test_branch<ConstTwo>(Value{Str{"value"}}, "ref-value-v1")); }
+            else { branches.push_back({Value{Str{"value"}}, compile_subgraph<ConstTwo>(w)}); }
+            return Port<void>{w, compiled::switch_(w, key.erased(), {}, std::move(branches))}.as<TS<Int>>();
+        }
+    };
+
+    template <bool Deferred>
+    struct RecoveryRefRoot
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Str>> key)
+        {
+            return stdlib::component<RecoveryRefComponent<Deferred>>(w, "ref-recovery", key);
+        }
+    };
+
+    using RecoveryDict = TSD<Str, TS<Int>>;
+
+    struct MappedForwardingBranch
+    {
+        static Port<RecoveryDict> compose(Wiring &w, Port<RecoveryDict> values)
+        {
+            return wire<stdlib::map_>(w, fn<AddConfiguredBranch<0>>(), values).as<RecoveryDict>();
+        }
+    };
+
+    struct ReadMappedPlusOther
+    {
+        static void eval(In<"values", RecoveryDict> values, In<"other", TS<Int>> other, Out<TS<Int>> out)
+        {
+            out.set(values.at(Str{"a"}).value() + other.value());
+        }
+    };
+
+    template <bool Preserve>
+    struct DeferredForwardingStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key, Port<RecoveryDict> values, Port<TS<Int>> other)
+        {
+            auto branch = deferred_test_branch<MappedForwardingBranch>(Value{Bool{true}}, "forwarding-v1");
+            branch.boundary.preserve_terminal = Preserve;
+            std::vector<SwitchBranchGraph> branches;
+            branches.push_back(std::move(branch));
+            auto selected = compiled::switch_(w, key.erased(), std::array{values.erased()}, std::move(branches));
+            return wire<ReadMappedPlusOther>(w, Port<void>{w, std::move(selected)}.as<RecoveryDict>(), other);
+        }
+    };
+
+    template <bool Preserve>
+    struct DeferredForwardingComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key, Port<RecoveryDict> values, Port<TS<Int>> other)
+        {
+            return stdlib::component<DeferredForwardingStrategy<Preserve>>(w, "forwarding-recovery", key, values, other);
+        }
+    };
+
+    struct RejectedForwardingStrategy
+    {
+        static Port<SwitchSignalBundle> compose(Wiring &w, Port<TS<Bool>> key,
+                                                Port<TS<Int>> p1, Port<TS<Str>> p2)
+        {
+            auto branch = deferred_test_branch<ForwardingBundleBranch>(Value{Bool{true}}, "forwarding-rejection-v1");
+            std::vector<SwitchBranchGraph> branches;
+            branches.push_back(std::move(branch));
+            return Port<void>{w, compiled::switch_(w, key.erased(),
+                std::array{p1.erased(), p2.erased()}, std::move(branches))}.as<SwitchSignalBundle>();
+        }
+    };
+
+    struct RejectedForwardingComponent
+    {
+        static Port<SwitchSignalBundle> compose(Wiring &w, Port<TS<Bool>> key,
+                                                Port<TS<Int>> p1, Port<TS<Str>> p2)
+        {
+            return stdlib::component<RejectedForwardingStrategy>(w, "forwarding-rejection", key, p1, p2);
+        }
+    };
+
+    struct PrecompiledPassThroughStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key, Port<TS<Int>> pulse, Port<TS<Int>> other)
+        {
+            std::vector<SwitchBranchGraph> branches{{Value{Bool{true}}, compile_subgraph<PassThrough>(w)}};
+            auto selected = compiled::switch_(w, key.erased(), std::array{pulse.erased()}, std::move(branches));
+            return wire<stdlib::add_>(w, Port<void>{w, std::move(selected)}.as<TS<Int>>(), other).as<TS<Int>>();
+        }
+    };
+
+    struct PrecompiledPassThroughComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key, Port<TS<Int>> pulse, Port<TS<Int>> other)
+        {
+            return stdlib::component<PrecompiledPassThroughStrategy>(w, "pass-through-recovery", key, pulse, other);
+        }
+    };
+
+    struct PreparedEntryChoice
+    {
+        static Port<TS<Int>> compose(Wiring &w)
+        {
+            w.prepare_global_entry("prep_key", value_type_for_wiring(scalar_descriptor<Int>::value_meta()));
+            return wire<stdlib::const_, TS<Int>>(w, Int{7});
+        }
+    };
+
+    struct PreparedEntryStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key)
+        {
+            std::vector<SwitchBranchGraph> branches;
+            branches.push_back(deferred_test_branch<PreparedEntryChoice>(Value{Bool{true}}, "prepared-entry-v1"));
+            return Port<void>{w, compiled::switch_(w, key.erased(), {}, std::move(branches))}.as<TS<Int>>();
+        }
+    };
+
+    struct PreparedEntryComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key)
+        {
+            return stdlib::component<PreparedEntryStrategy>(w, "prepared-entry-recovery", key);
+        }
+    };
+
+    CompiledSubGraph compose_checkpoint_a(Wiring &w) { return compile_subgraph<ConstOne>(w); }
+    CompiledSubGraph compose_checkpoint_b(Wiring &w) { return compile_subgraph<ConstTwo>(w); }
+
+    template <bool UseB>
+    struct FunctionPointerStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key)
+        {
+            SwitchBranchGraph branch;
+            branch.key = Value{Bool{true}};
+            branch.boundary = boundary_of<ConstOne>();
+            branch.compose = UseB ? &compose_checkpoint_b : &compose_checkpoint_a;
+            branch.checkpoint_signature = UseB ? "function-b-v1" : "function-a-v1";
+            std::vector<SwitchBranchGraph> branches;
+            branches.push_back(std::move(branch));
+            return Port<void>{w, compiled::switch_(w, key.erased(), {}, std::move(branches))}.as<TS<Int>>();
+        }
+    };
+
+    template <bool UseB>
+    struct FunctionPointerComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key)
+        {
+            return stdlib::component<FunctionPointerStrategy<UseB>>(w, "function-pointer-recovery", key);
+        }
+    };
+
+    EvalNodeRunOptions switch_run_window(std::size_t begin, std::size_t end)
+    {
+        return {.start_time = MIN_ST + MIN_TD * static_cast<Int>(begin),
+                .end_time = MIN_ST + MIN_TD * static_cast<Int>(end)};
+    }
+
+    template <typename T>
+    std::vector<std::optional<T>> switch_input_slice(const std::vector<std::optional<T>> &input,
+                                                     std::size_t begin, std::size_t end)
+    {
+        return {input.begin() + static_cast<std::ptrdiff_t>(begin),
+                input.begin() + static_cast<std::ptrdiff_t>(end)};
+    }
 }  // namespace
 
 TEST_CASE("switch_: the key selects the branch and a swap samples the held input")
@@ -1986,4 +2310,291 @@ TEST_CASE("compiled switch: sink case and fallback can take the selector")
     const auto keys = values<Str>(Str{"one"}, Str{"two"});
     CHECK_OUTPUT(eval_node<CompiledSinkSwitch>(keys), keys);
     CHECK(switch_sink_values == std::vector<Str>{"one", "two"});
+}
+
+TEST_CASE("compiled switch: deferred branches compose against live global state on each activation")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    CHECK_OUTPUT(eval_node<ConfiguredSwitchGraph>(
+                     values<Bool>(false, true, true, false, true),
+                     values<Int>(0, 0, 0, 0, 0)),
+                 values<Int>(0, 100, 100, 1, 200));
+}
+
+TEST_CASE("compiled switch: deferred branches reject aggregate global-state reads")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    SECTION("size")
+    {
+        CHECK_THROWS_WITH(eval_node<AggregateReadSwitchGraph<0>>(values<Bool>(true), values<Int>(0)),
+                          Catch::Matchers::ContainsSubstring("aggregate GlobalState"));
+    }
+    SECTION("as_value")
+    {
+        CHECK_THROWS_WITH(eval_node<AggregateReadSwitchGraph<1>>(values<Bool>(true), values<Int>(0)),
+                          Catch::Matchers::ContainsSubstring("aggregate GlobalState"));
+    }
+    SECTION("is_prepared")
+    {
+        CHECK_THROWS_WITH(eval_node<AggregateReadSwitchGraph<2>>(values<Bool>(true), values<Int>(0)),
+                          Catch::Matchers::ContainsSubstring("aggregate GlobalState"));
+    }
+    SECTION("copy_from")
+    {
+        CHECK_THROWS_WITH(eval_node<AggregateReadSwitchGraph<3>>(values<Bool>(true), values<Int>(0)),
+                          Catch::Matchers::ContainsSubstring("aggregate GlobalState"));
+    }
+}
+
+TEST_CASE("compiled switch: deferred branch checkpoints recover every activation cut", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const auto enabled = values<Bool>(false, true, true, false, true);
+    const auto pulses = values<Int>(0, 0, 0, 0, 0);
+    const auto expected = values<Int>(0, 100, 100, 1, 200);
+
+    for (std::size_t cut = 1; cut < enabled.size(); ++cut)
+    {
+        INFO("checkpoint after input index " << cut - 1);
+        GlobalContext context;
+        std::optional<ComponentCheckpoint> completed;
+        std::size_t commits = 0;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "configured-switch",
+            .load = [&] { return completed; },
+            .commit = [&](const auto &image) {
+                std::string bytes;
+                encode_component_checkpoint(image, bytes);
+                completed = decode_component_checkpoint(bytes);
+                ++commits;
+            }});
+
+        CHECK_OUTPUT(eval_node_with_options<ConfiguredSwitchComponent>(
+                         switch_run_window(0, cut),
+                         switch_input_slice(enabled, 0, cut),
+                         switch_input_slice(pulses, 0, cut)),
+                     switch_input_slice(expected, 0, cut));
+        REQUIRE(completed);
+        CHECK_OUTPUT(eval_node_with_options<ConfiguredSwitchComponent>(
+                         switch_run_window(cut, enabled.size()),
+                         switch_input_slice(enabled, cut, enabled.size()),
+                         switch_input_slice(pulses, cut, pulses.size())),
+                     switch_input_slice(expected, cut, expected.size()));
+        CHECK(commits == 2);
+    }
+}
+
+TEST_CASE("compiled switch: Local recovery preserves the owned value for downstream consumers", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const auto check = []<bool Deferred> {
+        GlobalContext context;
+        std::optional<ComponentCheckpoint> completed;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "local-recovery", .load = [&] { return completed; },
+            .commit = [&](const auto &image) { completed = image; }});
+        CHECK_OUTPUT(eval_node_with_options<RecoveryLocalComponent<Deferred>>(
+                         switch_run_window(0, 1), values<Bool>(true), values<Int>(10), values<Int>(0)),
+                     values<Int>(110));
+        REQUIRE(completed);
+        CHECK_OUTPUT(eval_node_with_options<RecoveryLocalComponent<Deferred>>(
+                         switch_run_window(1, 2), values<Bool>(none), values<Int>(none), values<Int>(5)),
+                     values<Int>(115));
+    };
+    SECTION("precompiled") { check.operator()<false>(); }
+    SECTION("deferred") { check.operator()<true>(); }
+}
+
+TEST_CASE("compiled switch: RefCopy recovery restores tokens without rebinding or ticking", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const auto check = []<bool Deferred>(Str key, Int expected) {
+        GlobalContext context;
+        std::optional<ComponentCheckpoint> completed;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "ref-recovery", .load = [&] { return completed; },
+            .commit = [&](const auto &image) { completed = image; }});
+        CHECK_OUTPUT(eval_node_with_options<RecoveryRefRoot<Deferred>>(
+                         switch_run_window(0, 1), values<Str>(key)), values<Int>(expected));
+        REQUIRE(completed);
+        CHECK_OUTPUT(eval_node_with_options<RecoveryRefRoot<Deferred>>(
+                         switch_run_window(1, 2), values<Str>(none)), values<Int>(none));
+    };
+    SECTION("active REF") { check.operator()<true>(Str{"ref"}, Int{1}); }
+    SECTION("deferred plain value") { check.operator()<true>(Str{"value"}, Int{2}); }
+    SECTION("precompiled plain value") { check.operator()<false>(Str{"value"}, Int{2}); }
+}
+
+TEST_CASE("compiled switch: deferred forwarding terminals require preservation and recover downstream", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    SECTION("missing declaration is rejected")
+    {
+        GlobalContext context;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "forwarding-rejection", .commit = [](const auto &) {}});
+        CHECK_THROWS_WITH(eval_node_with_options<RejectedForwardingComponent>(
+                              switch_run_window(0, 1), values<Bool>(true), values<Int>(25), values<Str>("x")),
+                          Catch::Matchers::ContainsSubstring("preserve_terminal"));
+    }
+    SECTION("preserved terminal restores downstream output")
+    {
+        GlobalContext context;
+        std::optional<ComponentCheckpoint> completed;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "forwarding-recovery", .load = [&] { return completed; },
+            .commit = [&](const auto &image) { completed = image; }});
+        CHECK_OUTPUT(eval_node_with_options<DeferredForwardingComponent<true>>(
+                         switch_run_window(0, 1), values<Bool>(true),
+                         values<Value>(dict_delta<Str, TS<Int>>({{"a", 25}})), values<Int>(0)),
+                     values<Int>(25));
+        REQUIRE(completed);
+        CHECK_OUTPUT(eval_node_with_options<DeferredForwardingComponent<true>>(
+                         switch_run_window(1, 2), values<Bool>(none), values<Value>(none), values<Int>(5)),
+                     values<Int>(30));
+    }
+}
+
+TEST_CASE("compiled switch: precompiled pass-through recovery has a managed terminal identity", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    GlobalContext context;
+    std::optional<ComponentCheckpoint> completed;
+    configure_component_recovery(context.state().view(), {
+        .component_id = "pass-through-recovery", .load = [&] { return completed; },
+        .commit = [&](const auto &image) { completed = image; }});
+    CHECK_OUTPUT(eval_node_with_options<PrecompiledPassThroughComponent>(
+                     switch_run_window(0, 1), values<Bool>(true), values<Int>(10), values<Int>(0)),
+                 values<Int>(10));
+    REQUIRE(completed);
+    CHECK_OUTPUT(eval_node_with_options<PrecompiledPassThroughComponent>(
+                     switch_run_window(1, 2), values<Bool>(none), values<Int>(none), values<Int>(5)),
+                 values<Int>(15));
+}
+
+TEST_CASE("compiled switch: prepared entries replay onto a fresh recovery context", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const auto run = [](std::size_t begin, const std::vector<std::optional<Bool>> &keys) {
+        Wiring w;
+        auto key = wire<stdlib::replay_impl, TS<Bool>>(w, Str{"key"});
+        auto output = PreparedEntryComponent::compose(w, key);
+        wire<stdlib::null_sink>(w, output);
+        GraphBuilder builder = std::move(w).finish();
+        set_replay_values(builder.global_state(), "key", keys);
+        GraphExecutorBuilder executor_builder;
+        executor_builder.graph_builder(std::move(builder))
+            .start_time(MIN_ST + MIN_TD * static_cast<Int>(begin))
+            .end_time(MIN_ST + MIN_TD * static_cast<Int>(begin + keys.size()));
+        auto executor = executor_builder.make_executor();
+        executor.view().run();
+        CHECK(executor.view().graph().global_state().is_prepared("prep_key"));
+    };
+    std::optional<ComponentCheckpoint> completed;
+    {
+        GlobalContext context;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "prepared-entry-recovery", .load = [&] { return completed; },
+            .commit = [&](const auto &image) { completed = image; }});
+        run(0, values<Bool>(true));
+    }
+    REQUIRE(completed);
+    {
+        GlobalContext context;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "prepared-entry-recovery", .load = [&] { return completed; },
+            .commit = [&](const auto &image) { completed = image; }});
+        run(1, values<Bool>(none));
+    }
+}
+
+TEST_CASE("compiled switch: deferred function identity is stable for plain function pointers", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    std::optional<ComponentCheckpoint> completed;
+    {
+        GlobalContext context;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "function-pointer-recovery", .load = [&] { return completed; },
+            .commit = [&](const auto &image) { completed = image; }});
+        CHECK_OUTPUT(eval_node_with_options<FunctionPointerComponent<false>>(
+                         switch_run_window(0, 1), values<Bool>(true)), values<Int>(1));
+    }
+    REQUIRE(completed);
+    {
+        GlobalContext context;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "function-pointer-recovery", .load = [&] { return completed; },
+            .commit = [](const auto &) {}});
+        CHECK_THROWS_WITH(eval_node_with_options<FunctionPointerComponent<true>>(
+                              switch_run_window(1, 2), values<Bool>(none)),
+                          Catch::Matchers::ContainsSubstring("incompatible component"));
+    }
+}
+
+TEST_CASE("compiled switch: custom checkpoint state is validated", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const auto capture = []<bool Deferred> {
+        GlobalContext context;
+        std::optional<ComponentCheckpoint> completed;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "local-recovery", .load = [&] { return completed; },
+            .commit = [&](const auto &image) { completed = image; }});
+        CHECK_OUTPUT(eval_node_with_options<RecoveryLocalComponent<Deferred>>(
+                         switch_run_window(0, 1), values<Bool>(true), values<Int>(10), values<Int>(0)),
+                     values<Int>(110));
+        REQUIRE(completed);
+        return completed;
+    };
+    const auto restore = []<bool Deferred>(const std::optional<ComponentCheckpoint> &completed,
+                                           std::string_view expected) {
+        GlobalContext context;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "local-recovery", .load = [&] { return completed; },
+            .commit = [](const auto &) {}});
+        CHECK_THROWS_WITH(eval_node_with_options<RecoveryLocalComponent<Deferred>>(
+                              switch_run_window(1, 2), values<Bool>(none), values<Int>(none), values<Int>(5)),
+                          Catch::Matchers::ContainsSubstring(std::string{expected}));
+    };
+    const auto mutate_switch = [](ComponentCheckpoint &checkpoint, auto &&mutation) {
+        for (auto &node : checkpoint.graph.nodes) {
+            if (!node.custom.children.empty()) {
+                mutation(node.custom);
+                return;
+            }
+        }
+        FAIL("switch checkpoint child not found");
+    };
+
+    SECTION("precompiled branch rejects composition state")
+    {
+        auto completed = capture.operator()<false>();
+        mutate_switch(*completed, [](NodeCheckpointState &state) { state.payload = Value{Int{1}}; });
+        restore.operator()<false>(completed, "precompiled switch child has unexpected composition state");
+    }
+    SECTION("deferred branch rejects non-map state")
+    {
+        auto completed = capture.operator()<true>();
+        mutate_switch(*completed, [](NodeCheckpointState &state) { state.payload = Value{Int{1}}; });
+        restore.operator()<true>(completed, "deferred switch child requires a composition-state map");
+    }
+    SECTION("unexpected endpoints are rejected")
+    {
+        auto completed = capture.operator()<false>();
+        mutate_switch(*completed, [](NodeCheckpointState &state) { state.endpoints.emplace_back(); });
+        restore.operator()<false>(completed, "switch image has unexpected endpoints");
+    }
 }

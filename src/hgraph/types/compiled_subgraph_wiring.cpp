@@ -60,22 +60,108 @@ namespace {
         const TSValueTypeMetaData *output = nullptr;
         std::optional<bool> has_output;
         auto bind = [&](SwitchBranchGraph &entry) {
+            SwitchBranch result{.key = std::move(entry.key)};
+            if (entry.compose) {
+                const auto declared = std::span{schemas}.subspan(entry.takes_key ? 0 : 1);
+                if (entry.boundary.input_schemas.size() != declared.size()) {
+                    throw std::invalid_argument("switch_: deferred child has a different number of inputs");
+                }
+                for (std::size_t index = 0; index < declared.size(); ++index) {
+                    if (!graph_wiring_detail::input_binds_output_schema(
+                            entry.boundary.input_schemas[index], declared[index])) {
+                        throw std::invalid_argument("switch_: deferred child input " + std::to_string(index) +
+                                                    " cannot bind the supplied source schema");
+                    }
+                }
+                const bool branch_has_output = entry.boundary.output_schema != nullptr;
+                if (!has_output.has_value()) { has_output = branch_has_output; }
+                else if (*has_output != branch_has_output) {
+                    throw std::invalid_argument("switch_: branches must either all produce an output or all be sinks");
+                }
+                if (branch_has_output && output == nullptr) { output = entry.boundary.output_schema; }
+                else if (branch_has_output &&
+                         !time_series_schema_equivalent(output, entry.boundary.output_schema)) {
+                    if (time_series_value_equivalent(output, entry.boundary.output_schema)) {
+                        if (entry.boundary.output_schema->kind == TSTypeKind::REF) {
+                            output = entry.boundary.output_schema;
+                        }
+                    } else {
+                        throw std::invalid_argument("switch_: all branches must produce the same output schema");
+                    }
+                }
+                if (entry.checkpoint_signature.empty()) {
+                    throw std::invalid_argument(
+                        "switch_: a deferred branch requires a stable checkpoint_signature");
+                }
+                result.deferred = true;
+                result.takes_key = entry.takes_key;
+                result.deferred_input_schemas = entry.boundary.input_schemas;
+                result.deferred_output_schema = entry.boundary.output_schema;
+                result.preserve_terminal = entry.boundary.preserve_terminal;
+                result.checkpoint_signature = entry.checkpoint_signature;
+                return result;
+            }
             check_child_inputs(entry.graph, std::span{schemas}.subspan(entry.takes_key ? 0 : 1));
-            return bind_switch_branch(std::move(entry.graph), entry.takes_key, positions, key_boundary, slots,
-                                      output, has_output, services);
+            result.spec = bind_switch_branch(std::move(entry.graph), entry.takes_key, positions, key_boundary, slots,
+                                             output, has_output, services, w.checkpoint_component());
+            return result;
         };
         SwitchNodeSpec spec;
         spec.reload_on_ticked = reload;
         spec.branches.reserve(branches.size());
+        std::vector<std::pair<SwitchBranch *, SwitchBranchGraph *>> deferred;
         for (auto &entry : branches) {
             if (entry.key.schema() != key_schema->value_schema) {
                 throw std::invalid_argument("switch_: case key must match the selector scalar type");
             }
-            spec.branches.push_back(SwitchBranch{.key = std::move(entry.key), .spec = bind(entry)});
+            const bool is_deferred = static_cast<bool>(entry.compose);
+            spec.branches.push_back(bind(entry));
+            if (is_deferred) { deferred.emplace_back(&spec.branches.back(), &entry); }
         }
-        if (fallback) { spec.default_branch = bind(*fallback); }
+        if (fallback) {
+            const bool is_deferred = static_cast<bool>(fallback->compose);
+            spec.default_branch = bind(*fallback);
+            if (is_deferred) { deferred.emplace_back(&*spec.default_branch, &*fallback); }
+        }
         materialize_external_service_slots(w, std::move(services), slots);
         configure_switch_outputs(spec, output, has_output, returns_value);
+        for (auto [branch, entry] : deferred) {
+            branch->compose = [compose = std::move(entry->compose), takes_key = entry->takes_key, positions, schemas,
+                               declared_output = branch->deferred_output_schema,
+                               expected_output = output, output_mode = spec.output_mode, options = w.options(),
+                               component = std::string{w.checkpoint_component()}](GlobalStateView state) mutable {
+                Wiring live = Wiring::live_subgraph(state, options);
+                static_cast<void>(live.checkpoint_component(component));
+                CompiledSubGraph compiled = compose(live);
+                if (!compiled.captured_inputs.empty() || !compiled.external_service_inputs.empty()) {
+                    throw std::invalid_argument("switch_: deferred branches cannot capture outer ports or services");
+                }
+                if (compiled.output_binding.has_value() &&
+                    compiled.output_binding->kind == NestedGraphOutputBinding::Kind::ParentInput) {
+                    throw std::invalid_argument("switch_: deferred branches must terminate at a child output");
+                }
+                check_child_inputs(compiled, std::span{schemas}.subspan(takes_key ? 0 : 1));
+                if (!time_series_schema_equivalent(declared_output, switch_branch_published_schema(compiled))) {
+                    throw std::invalid_argument("switch_: deferred branch output differs from its declared boundary");
+                }
+                const TSValueTypeMetaData *actual_output = expected_output;
+                std::optional<bool> actual_has_output = expected_output != nullptr;
+                WiringPortRef empty_key;
+                std::vector<WiringPortRef> empty_slots;
+                std::vector<ExternalServiceSlot> empty_services;
+                auto result = bind_switch_branch(std::move(compiled), takes_key, positions, empty_key, empty_slots,
+                                                 actual_output, actual_has_output, empty_services, component);
+                if (expected_output != nullptr) {
+                    if (output_mode == SwitchOutputMode::Local &&
+                        switch_branch_requires_preserved_terminal(result, expected_output)) {
+                        throw std::invalid_argument(
+                            "switch_: deferred branch requires preserve_terminal for its forwarding output");
+                    }
+                    configure_switch_branch_output(result, expected_output, output_mode);
+                }
+                return result;
+            };
+        }
         return add_compiled_switch(w, std::move(key), std::move(slots), std::move(spec), output,
                                    std::nullopt, typeid(CompiledSwitchSite), "switch_");
     }

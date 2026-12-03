@@ -72,6 +72,25 @@ splits by position and takes its size from the lists. Captures bind as whole por
 owns its compiled graphs. The registered operators continue to intern calls
 using their callable identity and arguments.
 
+A switch branch may instead declare a ``SubGraphBoundary`` and a ``compose``
+callback. ``boundary_of<G>()`` supplies the boundary for an ordinary concrete
+graph signature. A deferred branch also requires an application-owned stable
+``checkpoint_signature``; function-pointer or C++ type names are not recovery
+identities. The callback runs only when that branch is selected, receiving
+a ``Wiring`` whose ``global_state()`` is the running root graph's live store.
+Its reads and writes therefore occur once in source order before the new child
+starts, and may select different nodes on each activation. An unselected branch
+does not compose. Every activation must still match the declared input and
+output schemas. Deferred children cannot capture outer ports or external
+services, and must terminate at a child output rather than passing a boundary
+input straight through; those cases retain the precompiled path. Aggregate
+``GlobalState`` reads through ``size()``, ``as_value()``, ``is_prepared()`` or
+``copy_from()`` are rejected during composition because recovery cannot capture
+their arbitrary dependencies; use keyed reads instead. Set
+``preserve_terminal`` when a value-output branch requires forwarding terminal
+topology. A forwarding terminal without that declaration is rejected rather
+than rebound into switch-owned storage.
+
 An associative reduction combines live dictionary or list elements. An omitted
 zero leaves an empty reduction invalid. A supplied zero is the empty result
 and participates in the singleton combination. An ordered reduction takes a
@@ -136,7 +155,11 @@ key count at wiring time, but it knows the exact cost of each instance and
 allocates capacity in blocks rather than once per entry and once per graph.
 Vectors and hash indexes still grow dynamically; the pre-allocation guarantee
 covers graph/node payloads and stable key slots, not an unbounded key set's
-bookkeeping.
+bookkeeping. A deferred switch branch is the explicit exception: its node and
+endpoint layout is unknown until activation, so its ``GraphValue`` owns that
+activation's storage. The switch still alternates active and retired children
+through two slots and stops a child before destroying or replacing it.
+Precompiled switch branches retain their fixed in-place regions.
 
 Logical removal and physical erase are deliberately separate. Logical removal
 clears forwarding/output bindings and stops the child while all producers are
@@ -327,9 +350,12 @@ Rejected explicitly at compilation, with a clear error:
 
 - error / recordable-state roots as the sub-graph output;
 - structural (non-port) sub-graph *outputs*;
-- seeding ``GlobalState`` inside a sub-graph ``compose`` — nested graphs
-  delegate global state to the **root** graph at runtime, so a sub-graph-seeded
-  store would be silently discarded; seed it on the outer wiring instead.
+- seeding ``GlobalState`` inside an isolated sub-graph ``compose`` — nested
+  graphs delegate global state to the **root** graph at runtime, so a private
+  sub-graph-seeded store would be silently discarded; seed it on the outer
+  wiring instead. The explicit deferred-switch ``Wiring::live_subgraph`` path
+  instead borrows the root's live store and permits those operations at
+  activation.
 
 
 ``nested_<G>`` — the wiring entry
@@ -958,6 +984,22 @@ ts…)``).
   resolver. It still owns and switches the active child graph with the same
   sampled-input and lifecycle rules. This outputless path is covered alongside
   value-producing switches in ``tests/cpp/test_switch.cpp``.
+- **Checkpoint and recovery**: a switch image contains only its active child
+  and selector key; a stopped previous child has no future semantic state.
+  Restore selects and constructs that child, recursively imports its image,
+  and starts it without sampling fresh inputs. ``Local`` and ``RefCopy``
+  outputs use the coordinator's ordinary owned-endpoint capture. ``RefCopy``
+  does not rebind during prepare or finalization; reference fixup restores its
+  saved token and timestamp. ``Forwarding`` retains alias-based restoration.
+  For a deferred branch, the image also contains the pre-composition value of
+  every ``GlobalState`` key the branch read or wrote. Recovery composes against
+  a temporary copy of those values, reproducing the activation's shape without
+  counting as a new activation or applying its writes to the run's current
+  store. Prepared-entry declarations are replayed onto the recovered live
+  store. Ordinary re-entry after leaving a branch still composes against the
+  live store. The image does not persist the run's whole ``GlobalState``;
+  callers that restart in a fresh context must supply any live values needed
+  after recovery separately.
 
 Tests: ``tests/cpp/test_switch.cpp``, ``python/tests/test_switch_reference_identity.py``.
 

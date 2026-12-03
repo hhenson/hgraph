@@ -3,6 +3,7 @@
 #include <hgraph/util/scope.h>
 
 #include "../types/time_series/ts_data/ownership.h"
+#include "checkpoint_signature.h"
 #include "nested_output_writer.h"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -23,6 +25,8 @@ constexpr std::string_view switch_graph_memory_field_name{
 
 struct SwitchNodeStorage {
   std::array<GraphValue, 2> graphs{};
+  std::array<SingleNestedGraphNodeSpec, 2> specs{};
+  std::array<Value, 2> composition_states{};
   std::optional<std::size_t> active_slot{};
   std::optional<std::size_t> previous_slot{};
   Value active_key{};
@@ -55,10 +59,12 @@ switch_graph_slot_layout(const SwitchNodeSpec &spec) {
     layout.alignment = std::max(layout.alignment, branch_layout.alignment);
   };
   for (const SwitchBranch &branch : spec.branches) {
-    include_layout(branch.spec);
+    if (!branch.compose) {
+      include_layout(branch.spec);
+    }
   }
-  if (spec.default_branch.has_value()) {
-    include_layout(*spec.default_branch);
+  if (spec.default_branch.has_value() && !spec.default_branch->compose) {
+    include_layout(spec.default_branch->spec);
   }
   return layout;
 }
@@ -111,19 +117,21 @@ void visit_switch_children(const void *raw_context, const NodeBuilder &,
                            void *visitor_context, ChildGraphVisitor visitor) {
   const auto &context = *static_cast<const SwitchNodeContext *>(raw_context);
   for (const SwitchBranch &branch : context.spec.branches) {
+    if (!branch.compose) {
+      visitor(visitor_context, ChildGraphInspectionView{
+                                   .graph = &branch.spec.graph_builder,
+                                   .output_binding = branch.spec.output_binding
+                                                         ? &*branch.spec.output_binding
+                                                         : nullptr,
+                               });
+    }
+  }
+  if (context.spec.default_branch.has_value() && !context.spec.default_branch->compose) {
+    const auto &branch = *context.spec.default_branch;
     visitor(visitor_context, ChildGraphInspectionView{
                                  .graph = &branch.spec.graph_builder,
                                  .output_binding = branch.spec.output_binding
                                                        ? &*branch.spec.output_binding
-                                                       : nullptr,
-                             });
-  }
-  if (context.spec.default_branch.has_value()) {
-    const auto &branch = *context.spec.default_branch;
-    visitor(visitor_context, ChildGraphInspectionView{
-                                 .graph = &branch.graph_builder,
-                                 .output_binding = branch.output_binding
-                                                       ? &*branch.output_binding
                                                        : nullptr,
                              });
   }
@@ -302,11 +310,11 @@ void reset_switch_output(const NodeView &view, const SwitchNodeContext &context,
   }
 }
 
-[[nodiscard]] const SingleNestedGraphNodeSpec *
+[[nodiscard]] const SwitchBranch *
 select_branch(const SwitchNodeContext &context, const Value &key) {
   for (const SwitchBranch &branch : context.spec.branches) {
     if (branch.key.equals(key)) {
-      return &branch.spec;
+      return &branch;
     }
   }
   if (context.spec.default_branch.has_value()) {
@@ -335,9 +343,74 @@ void switch_teardown(const NodeView &view, const SwitchNodeContext &context,
   storage.active_spec = nullptr;
 }
 
+struct SwitchCompositionCapture {
+  GlobalState state{};
+  GlobalStateView source{};
+  std::unordered_set<std::string> accessed{};
+};
+
+void capture_switch_composition_access(void *raw, std::string_view key) {
+  auto &capture = *static_cast<SwitchCompositionCapture *>(raw);
+  if (!capture.accessed.emplace(key).second) {
+    return;
+  }
+  const auto original = capture.source.get(key);
+  if (original.has_value()) {
+    capture.state.view().set(key, original);
+  }
+}
+
+void reject_switch_composition_aggregate(void *) {
+  throw std::invalid_argument(
+      "deferred switch composition: aggregate GlobalState reads "
+      "(size/as_value/is_prepared/copy_from) cannot be checkpointed; "
+      "use keyed reads so recovery can capture them");
+}
+
+[[nodiscard]] SingleNestedGraphNodeSpec compose_switch_branch(
+    const NodeView &view, const SwitchBranch &branch, SwitchNodeStorage &storage,
+    std::size_t slot, const Value *restored_state = nullptr) {
+  if (!branch.compose) {
+    if (restored_state != nullptr && restored_state->has_value()) {
+      throw std::invalid_argument(
+          "component checkpoint: precompiled switch child has unexpected composition state");
+    }
+    storage.composition_states[slot] = Value{};
+    return branch.spec;
+  }
+  if (restored_state != nullptr) {
+    if (!restored_state->has_value() || !restored_state->view().is_map()) {
+      throw std::invalid_argument(
+          "component checkpoint: deferred switch child requires a composition-state map");
+    }
+    Value saved{restored_state->view()};
+    GlobalState state;
+    const auto saved_map = saved.view().as_map();
+    for (const auto [key, boxed] : saved_map) {
+      state.view().set(key.checked_as<Str>(), boxed.as_any().get());
+    }
+    storage.composition_states[slot] = Value{state.as_value()};
+    auto spec = branch.compose(state.view());
+    for (const auto &[key, binding] : spec.prepared_global_entries) {
+      static_cast<void>(view.graph().global_state().prepare(key, binding));
+    }
+    return spec;
+  }
+
+  SwitchCompositionCapture capture{.source = view.graph().global_state()};
+  GlobalStateAccessObserver observer{
+      .context = &capture,
+      .on_access = &capture_switch_composition_access,
+      .on_aggregate = &reject_switch_composition_aggregate,
+  };
+  auto spec = branch.compose(capture.source.with_access_observer(&observer));
+  storage.composition_states[slot] = Value{capture.state.as_value()};
+  return spec;
+}
+
 void activate_branch(const NodeView &view, const SwitchNodeContext &context,
                      SwitchNodeStorage &storage,
-                     const SingleNestedGraphNodeSpec &spec, Value key,
+                     const SwitchBranch &branch, Value key,
                      DateTime evaluation_time) {
   const std::size_t next_slot =
       storage.active_slot.has_value() ? 1U - *storage.active_slot : 0U;
@@ -352,9 +425,13 @@ void activate_branch(const NodeView &view, const SwitchNodeContext &context,
   }
   storage.graphs[next_slot] = GraphValue{};
   storage.previous_slot.reset();
-  storage.graphs[next_slot] = spec.graph_builder.make_nested_graph(
-      view.pointer(), switch_graph_memory(view, context, next_slot),
-      context.graph_slot_layout);
+  storage.specs[next_slot] = compose_switch_branch(view, branch, storage, next_slot);
+  const auto &spec = storage.specs[next_slot];
+  storage.graphs[next_slot] = branch.compose
+      ? spec.graph_builder.make_nested_graph(view.pointer())
+      : spec.graph_builder.make_nested_graph(
+            view.pointer(), switch_graph_memory(view, context, next_slot),
+            context.graph_slot_layout);
 
   auto next = storage.graphs[next_slot].view();
   auto construction_rollback =
@@ -426,14 +503,14 @@ bool switch_evaluate(const NodeView &view, DateTime evaluation_time) {
 
     if (!storage.active_slot.has_value() || context.spec.reload_on_ticked ||
         !same_key) {
-      const SingleNestedGraphNodeSpec *spec = select_branch(context, key_value);
-      if (spec == nullptr) {
+      const SwitchBranch *branch = select_branch(context, key_value);
+      if (branch == nullptr) {
         throw std::runtime_error(
             "switch_: no branch is registered for key " +
             key_value.to_string() + " (and no default branch)");
       }
 
-      activate_branch(view, context, storage, *spec, std::move(key_value),
+      activate_branch(view, context, storage, *branch, std::move(key_value),
                       evaluation_time);
     }
   }
@@ -479,6 +556,193 @@ void switch_node_stop(const NodeView &view, DateTime evaluation_time) {
   auto &storage =
       *MemoryUtils::cast<SwitchNodeStorage>(switch_view.internal_storage());
   switch_teardown(view, context, storage, evaluation_time, false);
+}
+
+[[nodiscard]] NodeCheckpointState capture_switch_checkpoint(
+    const NodeView &view, const CaptureGraphCheckpoint &capture_graph) {
+  auto typed = view.as<SwitchNodeView>();
+  auto &storage = *MemoryUtils::cast<SwitchNodeStorage>(typed.internal_storage());
+  NodeCheckpointState image;
+  if (!storage.active_slot.has_value()) {
+    return image;
+  }
+  const std::size_t slot = *storage.active_slot;
+  const auto &graph = storage.graphs[slot];
+  if (!graph.has_value() || !graph.view().started()) {
+    throw std::logic_error("component checkpoint: switch active child is not started");
+  }
+  if (graph.view().failed_node().valid()) {
+    throw std::logic_error("component checkpoint: switch child has a failed evaluation");
+  }
+  if (!capture_graph) {
+    throw std::logic_error("component checkpoint: switch requires a child capture callback");
+  }
+  ChildGraphCheckpoint child;
+  child.slot = slot;
+  child.key = Value{storage.active_key.view()};
+  child.key_last_modified_time =
+      view.input(view.graph().evaluation_time()).indexed_child_at(0).last_modified_time();
+  child.graph = capture_graph(graph.view());
+  if (!child.graph) {
+    throw std::logic_error("component checkpoint: switch child capture returned an empty image");
+  }
+  image.children.push_back(std::move(child));
+  const auto &context = *static_cast<const SwitchNodeContext *>(typed.internal_context());
+  if (context.spec.output_mode == SwitchOutputMode::Forwarding) {
+    image.endpoints.push_back(view.output(view.graph().evaluation_time()).checkpoint_forwarding());
+  }
+  if (storage.composition_states[slot].has_value()) {
+    image.payload = Value{storage.composition_states[slot].view()};
+  }
+  return image;
+}
+
+void prepare_switch_checkpoint(const NodeView &view, const NodeCheckpointState &image,
+                               DateTime time, const PrepareGraphCheckpoint &prepare_graph) {
+  auto typed = view.as<SwitchNodeView>();
+  const auto &context =
+      *static_cast<const SwitchNodeContext *>(typed.internal_context());
+  auto &storage = *MemoryUtils::cast<SwitchNodeStorage>(typed.internal_storage());
+  if (storage.active_slot.has_value() || storage.graphs[0].has_value() ||
+      storage.graphs[1].has_value()) {
+    throw std::logic_error("component checkpoint: switch restore requires a fresh instance");
+  }
+  const std::size_t expected_endpoints =
+      !image.children.empty() && context.spec.output_mode == SwitchOutputMode::Forwarding ? 1U : 0U;
+  if (image.endpoints.size() != expected_endpoints) {
+    throw std::invalid_argument("component checkpoint: switch image has unexpected endpoints");
+  }
+  if (image.children.size() > 1) {
+    throw std::invalid_argument("component checkpoint: switch image has multiple active children");
+  }
+  if (image.children.empty()) {
+    if (image.payload.has_value()) {
+      throw std::invalid_argument("component checkpoint: switch state has no active child");
+    }
+    return;
+  }
+  if (!prepare_graph) {
+    throw std::logic_error("component checkpoint: switch requires child preparation");
+  }
+  const auto &saved = image.children.front();
+  if (saved.slot >= storage.graphs.size() || !saved.key.has_value() || !saved.graph) {
+    throw std::invalid_argument("component checkpoint: switch child slot or key is inconsistent");
+  }
+  const SwitchBranch *branch = select_branch(context, saved.key);
+  if (branch == nullptr) {
+    throw std::invalid_argument("component checkpoint: switch saved key has no registered branch");
+  }
+  storage.specs[saved.slot] =
+      compose_switch_branch(view, *branch, storage, saved.slot, &image.payload);
+  const auto &spec = storage.specs[saved.slot];
+  storage.graphs[saved.slot] = branch->compose
+      ? spec.graph_builder.make_nested_graph(view.pointer())
+      : spec.graph_builder.make_nested_graph(
+            view.pointer(), switch_graph_memory(view, context, saved.slot),
+            context.graph_slot_layout);
+  storage.active_slot = saved.slot;
+  storage.active_key = Value{saved.key.view()};
+  storage.active_spec = &spec;
+  storage.output_token_pending = false;
+  prepare_graph(storage.graphs[saved.slot].view(), *saved.graph, time);
+}
+
+void restore_switch_checkpoint(const NodeView &view, const NodeCheckpointState &image,
+                               DateTime time, const RestoreGraphCheckpoint &restore_graph) {
+  if (image.children.empty()) {
+    return;
+  }
+  auto typed = view.as<SwitchNodeView>();
+  const auto &context =
+      *static_cast<const SwitchNodeContext *>(typed.internal_context());
+  auto &storage = *MemoryUtils::cast<SwitchNodeStorage>(typed.internal_storage());
+  const auto &saved = image.children.front();
+  auto &graph = storage.graphs[saved.slot];
+  bind_branch_inputs(view, *storage.active_spec, graph.view(), time);
+  restore_graph(graph.view(), *saved.graph, time);
+  if (context.spec.output_mode == SwitchOutputMode::Forwarding) {
+    const auto &binding = *storage.active_spec->output_binding;
+    auto terminal = walk_ts_path(
+        graph.view().node_at(binding.source.node).output(time), binding.source.path);
+    auto output = walk_ts_path(view.output(time), binding.target_path);
+    output.restore_checkpoint_forwarding(terminal, image.endpoints.front());
+  } else if (context.spec.output_mode != SwitchOutputMode::RefCopy) {
+    static_cast<void>(bind_branch_output(view, context, *storage.active_spec, graph.view(), time));
+  }
+}
+
+void start_restored_switch(const NodeView &view, DateTime time) {
+  auto &storage = *MemoryUtils::cast<SwitchNodeStorage>(
+      view.as<SwitchNodeView>().internal_storage());
+  if (GraphValue *active = storage.active_graph(); active != nullptr && active->has_value()) {
+    active->view().start(time);
+  }
+}
+
+[[nodiscard]] DateTime live_switch_schedule(const NodeView &view) {
+  auto &storage = *MemoryUtils::cast<SwitchNodeStorage>(
+      view.as<SwitchNodeView>().internal_storage());
+  const GraphValue *active = storage.active_graph();
+  return active != nullptr && active->has_value()
+             ? active->view().next_scheduled_time()
+             : MAX_DT;
+}
+
+[[nodiscard]] std::string switch_checkpoint_signature(const NodeBuilder &builder) {
+  const auto &context = *static_cast<const SwitchNodeContext *>(
+      builder.type().ops_ref().extended_view_context);
+  manifest::CanonicalWriter signature;
+  signature.varint(2);
+  signature.varint(static_cast<std::uint8_t>(context.spec.output_mode));
+  signature.varint(context.spec.reload_on_ticked);
+  signature.varint(context.spec.branches.size());
+  const auto append = [&](const SwitchBranch &branch, bool is_default) {
+    signature.varint(is_default);
+    if (!is_default) { signature.string_field(branch.key.to_string()); }
+    signature.varint(static_cast<bool>(branch.compose));
+    if (branch.compose) {
+      signature.string_field(branch.checkpoint_signature);
+      signature.varint(branch.takes_key);
+      signature.varint(branch.deferred_input_schemas.size());
+      for (const auto *schema : branch.deferred_input_schemas) {
+        manifest::append_ts_descriptor(signature, schema);
+      }
+      manifest::append_ts_descriptor(signature, branch.deferred_output_schema);
+      signature.varint(branch.preserve_terminal);
+      return;
+    }
+    node_checkpoint_detail::append_input_bindings(
+        signature, branch.spec.graph_builder, branch.spec.input_bindings);
+    if (branch.spec.output_binding) {
+      node_checkpoint_detail::append_output_binding(
+          signature, branch.spec.graph_builder, *branch.spec.output_binding);
+    }
+  };
+  for (const auto &branch : context.spec.branches) { append(branch, false); }
+  if (context.spec.default_branch) { append(*context.spec.default_branch, true); }
+  const auto &bytes = signature.bytes();
+  return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+}
+
+[[nodiscard]] bool switch_captures_output(const NodeView &view) {
+  const auto &context = *static_cast<const SwitchNodeContext *>(
+      view.as<SwitchNodeView>().internal_context());
+  return context.spec.output_mode != SwitchOutputMode::Forwarding;
+}
+
+[[nodiscard]] const NodeCheckpointOps &switch_checkpoint_ops() noexcept {
+  static const NodeCheckpointOps ops{
+      .supported = true,
+      .captures_output = false,
+      .captures_output_impl = &switch_captures_output,
+      .capture_impl = &capture_switch_checkpoint,
+      .prepare_restore_impl = &prepare_switch_checkpoint,
+      .restore_impl = &restore_switch_checkpoint,
+      .start_restored_impl = &start_restored_switch,
+      .live_schedule_impl = &live_switch_schedule,
+      .signature_impl = &switch_checkpoint_signature,
+  };
+  return ops;
 }
 } // namespace
 
@@ -538,20 +802,23 @@ NodeBuilder switch_node(NodeTypeMetaData meta, SwitchNodeSpec spec) {
     throw std::invalid_argument("switch_node requires at least one branch");
   }
 
-  const auto validate_branch = [&](const SingleNestedGraphNodeSpec &branch) {
-    if (branch.output_binding.has_value() != (meta.output_schema != nullptr)) {
+  const auto validate_branch = [&](const SwitchBranch &branch) {
+    const bool has_output = branch.compose
+        ? branch.deferred_output_schema != nullptr
+        : branch.spec.output_binding.has_value();
+    if (has_output != (meta.output_schema != nullptr)) {
       throw std::invalid_argument(
           "switch_node branches must all produce an output exactly when the "
           "node has an output schema");
     }
-    if (branch.output_binding.has_value() &&
-        !branch.output_binding->target_path.empty()) {
+    if (!branch.compose && branch.spec.output_binding.has_value() &&
+        !branch.spec.output_binding->target_path.empty()) {
       throw std::invalid_argument(
           "switch_node currently supports forwarding only at the output root");
     }
   };
   for (const SwitchBranch &branch : spec.branches) {
-    validate_branch(branch.spec);
+    validate_branch(branch);
   }
   if (spec.default_branch.has_value()) {
     validate_branch(*spec.default_branch);
@@ -560,10 +827,11 @@ NodeBuilder switch_node(NodeTypeMetaData meta, SwitchNodeSpec spec) {
   meta.requires_phase_runner =
       meta.requires_phase_runner ||
       std::ranges::any_of(spec.branches, [](const SwitchBranch &branch) {
-        return branch.spec.graph_builder.requires_phase_runner();
+        return branch.compose || branch.spec.graph_builder.requires_phase_runner();
       }) ||
       (spec.default_branch.has_value() &&
-       spec.default_branch->graph_builder.requires_phase_runner());
+       (spec.default_branch->compose ||
+        spec.default_branch->spec.graph_builder.requires_phase_runner()));
   meta.node_kind = NodeKind::Nested;
   if (meta.output_schema != nullptr) {
     const bool forwards_output =
@@ -593,19 +861,22 @@ NodeBuilder switch_node(NodeTypeMetaData meta, SwitchNodeSpec spec) {
       },
   };
   descriptor.storage_plan = &node_storage_plan_for(descriptor.schema, fields);
+  SwitchNodeStorage debug_exemplar;
+  const std::size_t debug_graphs_offset = static_cast<std::size_t>(
+      reinterpret_cast<const std::byte *>(&debug_exemplar.graphs) -
+      reinterpret_cast<const std::byte *>(&debug_exemplar));
   descriptor.debug_fields.push_back(DebugField{
       .name = "graph[0]",
       .offset =
           descriptor.storage_plan->component(switch_storage_field_name).offset +
-          offsetof(SwitchNodeStorage, graphs) +
-          GraphValue::debug_pointer_offset(),
+          debug_graphs_offset + GraphValue::debug_pointer_offset(),
       .flags = DebugFieldFlags::EmbeddedPointer,
   });
   descriptor.debug_fields.push_back(DebugField{
       .name = "graph[1]",
       .offset =
           descriptor.storage_plan->component(switch_storage_field_name).offset +
-          offsetof(SwitchNodeStorage, graphs) + sizeof(GraphValue) +
+          debug_graphs_offset + sizeof(GraphValue) +
           GraphValue::debug_pointer_offset(),
       .flags = DebugFieldFlags::EmbeddedPointer,
   });
@@ -613,6 +884,7 @@ NodeBuilder switch_node(NodeTypeMetaData meta, SwitchNodeSpec spec) {
   descriptor.callbacks.stop = &switch_node_stop;
   descriptor.ops.evaluate_impl = &switch_evaluate_impl;
   descriptor.ops.storage_metrics_impl = &switch_storage_metrics;
+  descriptor.ops.checkpoint_ops = &switch_checkpoint_ops();
   descriptor.ops.extended_view_type_id = SwitchNodeView::node_view_type_id();
   const auto *context = register_switch_node_context(
       std::move(spec),
