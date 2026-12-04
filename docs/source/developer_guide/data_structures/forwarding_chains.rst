@@ -374,10 +374,13 @@ endpoints and activates the stable ``publication_snapshot``, the snapshot
 records that root endpoint rather than its resolved producer and resolves
 through it on demand (triggering a full reconcile when the resolved producer
 changes), so post-snapshot quiet moves never read a stale withdrawn producer
-either (hgraph#1986). If an inner endpoint moved earlier in the same cycle
-before the snapshot activates, the snapshot captures the link's cycle-start
-prior producer and round-trips through it (P6) before binding timelessly to
-the snapshot so followers drop the transient move cleanly.
+either (hgraph#1986). If an inner endpoint moved earlier in the same cycle before the snapshot
+activates, the snapshot seeds the prior producer's cycle-start membership
+(live keys not added this cycle plus keys removed this cycle, stamped before
+``evaluation_time``) and round-trips through that producer (P6) before
+binding timelessly to the snapshot so followers drop the transient move
+cleanly and the subsequent reconciliation emits exact cycle-boundary
+removals.
 The lifted snapshot's reconciliation compares the producer identity, not the
 endpoint: a from-``REF`` zero keeps its root handle across designation
 moves, so resolving through it is what lets the lifted root see a re-point

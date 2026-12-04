@@ -1223,3 +1223,77 @@ def test_associative_keyed_reduce_post_snapshot_quiet_zero_move():
     ) == [{1: 1, 2: 2}, {1: hg.REMOVE, 2: hg.REMOVE}, None, None, {9: 9}]
 
 
+def test_associative_keyed_reduce_same_cycle_zero_erase_move_and_member_arrival():
+    book = TSD[int, TS[int]]
+    shelf = TSD[int, book]
+    set_t = TSS[int]
+    set_shelf = TSD[int, set_t]
+
+    @hg.compute_node(active=("choice",), valid=("choice",))
+    def select_book(choice: TS[int], left: hg.REF[book], right: hg.REF[book]) -> hg.REF[book]:
+        if choice.value == 0:
+            return left.value
+        if choice.value == 1:
+            return right.value
+        return hg.TimeSeriesReference.make()
+
+    @hg.compute_node(active=("choice",), valid=("choice",))
+    def select_set(choice: TS[int], left: hg.REF[set_t], right: hg.REF[set_t]) -> hg.REF[set_t]:
+        if choice.value == 0:
+            return left.value
+        if choice.value == 1:
+            return right.value
+        return hg.TimeSeriesReference.make()
+
+    @graph
+    def pass_left_book(lhs: book, rhs: book) -> book:
+        return lhs
+
+    @graph
+    def pass_left_set(lhs: set_t, rhs: set_t) -> set_t:
+        return lhs
+
+    @graph
+    def reduce_book(values: shelf, choice: TS[int], left: book, right: book) -> book:
+        return hg.reduce(pass_left_book, values, select_book(choice, left, right), is_associative=True)
+
+    @graph
+    def reduce_set(values: set_shelf, choice: TS[int], left: set_t, right: set_t) -> set_t:
+        return hg.reduce(pass_left_set, values, select_set(choice, left, right), is_associative=True)
+
+    tsd_out = eval_node(
+        reduce_book,
+        [{}, {0: {9: 90}}],
+        [0, 1],
+        [{1: 10, 2: 20}, {2: hg.REMOVE}],
+        [{3: 300}, None],
+    )
+    assert tsd_out == [{1: 10, 2: 20}, {1: hg.REMOVE, 2: hg.REMOVE, 9: 90}]
+    tsd_state = {}
+    for delta in tsd_out:
+        for k, v in delta.items():
+            if v is hg.REMOVE:
+                tsd_state.pop(k, None)
+            else:
+                tsd_state[k] = v
+    assert tsd_state == {9: 90}
+
+    tss_out = eval_node(
+        reduce_set,
+        [{}, {0: {9}}],
+        [0, 1],
+        [{1, 2}, {hg.Removed(2)}],
+        [{3}, None],
+    )
+    assert tss_out == [{1, 2}, {hg.Removed(1), hg.Removed(2), 9}]
+    tss_state = set()
+    for delta in tss_out:
+        for item in delta:
+            if isinstance(item, hg.Removed):
+                tss_state.discard(item.item)
+            else:
+                tss_state.add(item)
+    assert tss_state == {9}
+
+
+

@@ -1555,6 +1555,110 @@ namespace hgraph
             return endpoint;
         }
 
+        /**
+         * Seed a fresh keyed publication snapshot with the cycle-start state
+         * of ``source`` at ``seed_time`` (< ``evaluation_time``).
+         *
+         * When ``source`` already mutated earlier in ``evaluation_time`` (for
+         * example, erasing a key or modifying a child value in place on the
+         * same cycle that the reduce root moves), copying its current state
+         * would drop same-cycle removals, include same-cycle additions, or
+         * hide in-place value mutations. Reconstruct cycle-start membership
+         * using the same rule as keyed forwarding transitions
+         * (``target_link_ops.cpp``): live keys not added this cycle plus keys
+         * removed this cycle. Sets ``requires_sample_all`` when a retained
+         * cycle-start child was modified in place at ``evaluation_time``.
+         */
+        void seed_keyed_cycle_start_state(const TSOutputView &target, const TSDataView &source,
+                                          DateTime seed_time, DateTime evaluation_time,
+                                          bool &requires_sample_all)
+        {
+            if (!source.valid()) { return; }
+            if (!source.modified(evaluation_time))
+            {
+                reconcile_current_state(
+                    target, source.borrowed_ref(),
+                    TSCurrentReconcileOptions{TSCurrentReconcileScope::Full, false});
+                return;
+            }
+
+            const auto *schema = target.schema();
+            if (schema == nullptr) { return; }
+
+            if (schema->kind == TSTypeKind::TSS)
+            {
+                auto prior_set = source.as_set();
+                auto mutation = target.as_set().begin_mutation(seed_time);
+                for (std::size_t slot = 0; slot < prior_set.slot_capacity(); ++slot)
+                {
+                    if (!prior_set.slot_occupied(slot) || prior_set.slot_added(slot)) { continue; }
+                    if (prior_set.slot_live(slot) || prior_set.slot_removed(slot))
+                    {
+                        static_cast<void>(mutation.add(prior_set.at_slot(slot)));
+                    }
+                }
+                if (!target.valid()) { mutation.touch(); }
+                return;
+            }
+
+            if (schema->kind == TSTypeKind::TSD)
+            {
+                auto prior_dict = source.as_dict();
+                const bool delta_current = prior_dict.structural_delta_current(evaluation_time);
+                auto mutation = target.as_dict().begin_mutation(seed_time);
+                const auto seed_child = [&](const ValueView &key, const TSDataView &child, bool live_modified) {
+                    auto target_child_data = mutation.at(key);
+                    TSOutputView target_child{target.output(), target_child_data, seed_time};
+                    if (child.valid() && child.has_current_value())
+                    {
+                        const auto *child_schema = target_child.schema();
+                        if (child_schema != nullptr &&
+                            (child_schema->kind == TSTypeKind::TSD || child_schema->kind == TSTypeKind::TSS))
+                        {
+                            seed_keyed_cycle_start_state(
+                                target_child, child, seed_time, evaluation_time, requires_sample_all);
+                        }
+                        else
+                        {
+                            reconcile_current_state(
+                                target_child, child.borrowed_ref(),
+                                TSCurrentReconcileOptions{TSCurrentReconcileScope::Full, false});
+                            if (live_modified) { requires_sample_all = true; }
+                        }
+                    }
+                    else
+                    {
+                        auto child_mutation = target_child_data.begin_mutation(seed_time);
+                        child_mutation.mark_modified();
+                        requires_sample_all = true;
+                    }
+                };
+
+                for (std::size_t slot = 0; slot < prior_dict.slot_capacity(); ++slot)
+                {
+                    if (!prior_dict.slot_occupied(slot)) { continue; }
+                    if (delta_current && prior_dict.slot_added(slot)) { continue; }
+                    if (delta_current && prior_dict.slot_removed(slot))
+                    {
+                        seed_child(prior_dict.removed_key_at_slot(slot), prior_dict.at_slot(slot), false);
+                        continue;
+                    }
+                    if (prior_dict.slot_live(slot))
+                    {
+                        const TSDataView child = prior_dict.at_slot(slot);
+                        if (!child.valid() || !child.has_current_value()) { continue; }
+                        seed_child(prior_dict.key_at_slot(slot), child, child.modified(evaluation_time));
+                    }
+                }
+                if (!target.valid()) { mutation.touch(); }
+                return;
+            }
+
+            reconcile_current_state(
+                target, source.borrowed_ref(),
+                TSCurrentReconcileOptions{TSCurrentReconcileScope::Full, false});
+        }
+
         void begin_keyed_reduce_publication(TSOutputView output, const TSOutputView &source,
                                             ReduceNodeStorage &storage, DateTime evaluation_time,
                                             bool sample_all)
@@ -1622,7 +1726,8 @@ namespace hgraph
                            ? output_link->previous_target_output().view(evaluation_time)
                            : TSOutputView{})
                     : resolve_forwarding_source(previous.view(evaluation_time));
-            if (!prior_view.valid())
+            if (!prior_view.valid() ||
+                !detail::has_published_structural_state(prior_view.data_view(), evaluation_time))
             {
                 bind_reduce_output(std::move(output), endpoint, evaluation_time,
                                    ForwardingSourceMode::PreserveEndpoint);
@@ -1633,11 +1738,15 @@ namespace hgraph
             const auto *schema = output.schema();
             snapshot.emplace(schema);
             DateTime snapshot_time = prior_view.last_modified_time();
-            if (snapshot_time == MIN_DT) { snapshot_time = evaluation_time; }
+            if (snapshot_time == MIN_DT || snapshot_time >= evaluation_time)
+            {
+                snapshot_time = evaluation_time > MIN_ST ? evaluation_time - MIN_TD : evaluation_time;
+            }
             auto snapshot_view = snapshot->view(snapshot_time);
-            reconcile_current_state(
-                snapshot_view, prior_view.data_view(),
-                TSCurrentReconcileOptions{TSCurrentReconcileScope::Full, false});
+            bool requires_sample_all = false;
+            seed_keyed_cycle_start_state(
+                snapshot_view, prior_view.data_view(), snapshot_time, evaluation_time,
+                requires_sample_all);
 
             // If ``output`` (and its followers) already moved transiently in
             // this cycle, round-trip back to the recorded cycle-start producer
@@ -1648,17 +1757,17 @@ namespace hgraph
                 output.bind_forwarding_target_sampled(prior_view);
             }
 
-            // Move the forwarding endpoint to the equal, stable snapshot
-            // without publishing a second transition. The snapshot is updated
+            // Move the forwarding endpoint timelessly to the equal, stable
+            // snapshot without publishing a transition. The snapshot is updated
             // after the new combiner root evaluates, producing a minimal delta
             // while the retired source is free to stop immediately.
             auto timeless_output = output.handle().view(MIN_DT);
-            timeless_output.bind_forwarding_target(snapshot_view);
+            timeless_output.bind_forwarding_target(snapshot->view(MIN_DT));
             storage.pending_publication_source = endpoint.handle();
             storage.pending_publication_producer = next_producer;
             storage.publication_snapshot_active = true;
             storage.publication_full_reconcile = true;
-            storage.publication_sample_all = sample_all;
+            storage.publication_sample_all = sample_all || requires_sample_all;
         }
 
         [[nodiscard]] const ReducePublicationOps &reduce_publication_ops_for(

@@ -2314,6 +2314,19 @@ TEST_CASE("compiled associative lifted reduce follows a zero designation that mo
                  values<Int>(5, 8, 5));
 }
 
+struct StrictBookLeftNode {
+    static void eval(In<"lhs", Book> lhs, In<"rhs", Book>, Out<Book> out) {
+        auto mut = out.begin_mutation(out.evaluation_time());
+        static_cast<void>(mut.copy_value_from(lhs.base().value()));
+    }
+};
+
+struct StrictBookLeft {
+    static Port<Book> compose(Wiring &w, Port<Book> lhs, Port<Book> rhs) {
+        return wire<StrictBookLeftNode>(w, lhs, rhs);
+    }
+};
+
 struct SetUnion {
     static Port<TSS<Int>> compose(Wiring &w, Port<TSS<Int>> lhs, Port<TSS<Int>> rhs) {
         return wire<stdlib::bit_or>(w, lhs, rhs).as<TSS<Int>>();
@@ -2629,6 +2642,111 @@ TEST_CASE("compiled associative keyed reduce follows a zero designation that mov
     CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
                      empty_to_member, values<Int>(0, 1), values<Value>(none, none), right_other)),
                  values<Value>(none, dict_delta<Int, N>({{9, 90}})));
+
+    // R6 P1 (hgraph#1993): simultaneous erase on left zero, designation move, and PassLeft member arrival.
+    // Seeding the publication snapshot must preserve cycle-start membership ({1, 2}) — not left's post-erase
+    // state ({1}) — and must not include keys added on left in the same cycle.
+    const auto apply_book_delta = [](std::map<Int, Int> state, const std::optional<Value> &delta) {
+        if (!delta.has_value()) { return state; }
+        const auto bundle = delta->view().as_bundle();
+        const auto removed = bundle.at(0).as_set();
+        for (const auto key : removed) { state.erase(key.checked_as<Int>()); }
+        const auto modified = bundle.at(1).as_map();
+        for (const auto [key, val] : modified) {
+            state[key.checked_as<Int>()] = val.checked_as<Int>();
+        }
+        return state;
+    };
+    const auto apply_set_delta = [](std::set<Int> state, const std::optional<Value> &delta) {
+        if (!delta.has_value()) { return state; }
+        const auto bundle = delta->view().as_bundle();
+        const auto removed = bundle.at(1).as_set();
+        for (const auto key : removed) { state.erase(key.checked_as<Int>()); }
+        const auto added = bundle.at(0).as_set();
+        for (const auto key : added) { state.insert(key.checked_as<Int>()); }
+        return state;
+    };
+
+    {
+        const auto left_erase_2 = values<Value>(dict_delta<Int, N>({{1, 10}, {2, 20}}), dict_delta<Int, N>({}, {2}));
+        const auto left_erase_2_add_3 =
+            values<Value>(dict_delta<Int, N>({{1, 10}, {2, 20}}), dict_delta<Int, N>({{3, 30}}, {2}));
+        const auto expected_tsd =
+            values<Value>(dict_delta<Int, N>({{1, 10}, {2, 20}}), dict_delta<Int, N>({{9, 90}}, {1, 2}));
+        for (const auto &left_seq : {left_erase_2, left_erase_2_add_3}) {
+            for (const auto &choice_seq : {values<Int>(0, 1), values<Int>(0, 2), values<Int>(0, none)}) {
+                const auto out = eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+                    empty_to_member, choice_seq, left_seq, right_other);
+                CHECK_OUTPUT(out, expected_tsd);
+                REQUIRE(out.size() == 2);
+                const auto after_cycle_0 = apply_book_delta({}, out[0]);
+                CHECK(after_cycle_0 == (std::map<Int, Int>{{1, 10}, {2, 20}}));
+                CHECK(apply_book_delta(after_cycle_0, out[1]) == (std::map<Int, Int>{{9, 90}}));
+            }
+        }
+
+        // Simultaneous erase of 2 on left + designation move + PassLeft member {1: 10}:
+        // minimal delta must remove only 2 without spuriously re-modifying unchanged key 1.
+        const auto empty_to_1_only = values<Value>(
+            dict_delta<Int, Book>({}),
+            dict_delta<Int, Book>({{0, dict_delta<Int, N>({{1, 10}})}}));
+        const auto out_min = eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+            empty_to_1_only, values<Int>(0, 1), left_erase_2, right_other);
+        CHECK_OUTPUT(out_min, values<Value>(dict_delta<Int, N>({{1, 10}, {2, 20}}), dict_delta<Int, N>({}, {2})));
+        REQUIRE(out_min.size() == 2);
+        CHECK(apply_book_delta(apply_book_delta({}, out_min[0]), out_min[1]) == (std::map<Int, Int>{{1, 10}}));
+
+        // Simultaneous erase of 2 on left + move to unpublished right + Union / strict combiner:
+        // Union publishes {9: 90} while removing both cycle-start keys {1, 2}; a strict combiner
+        // stays invalid so detaching from the seeded snapshot reports removal of both {1, 2}.
+        const auto out_unpub_union = eval_node<ReduceFromSelectedZero<Book, Union, Shelf, associative>>(
+            empty_to_member, values<Int>(0, 1), left_erase_2, values<Value>(none, none));
+        CHECK_OUTPUT(out_unpub_union, expected_tsd);
+        REQUIRE(out_unpub_union.size() == 2);
+        CHECK(apply_book_delta(apply_book_delta({}, out_unpub_union[0]), out_unpub_union[1]) ==
+              (std::map<Int, Int>{{9, 90}}));
+        const auto out_unpub_strict = eval_node<ReduceFromSelectedZero<Book, StrictBookLeft, Shelf, associative>>(
+            empty_to_member, values<Int>(0, 1), left_erase_2, values<Value>(none, none));
+        CHECK_OUTPUT(out_unpub_strict,
+                     values<Value>(dict_delta<Int, N>({{1, 10}, {2, 20}}), dict_delta<Int, N>({}, {1, 2})));
+        REQUIRE(out_unpub_strict.size() == 2);
+        CHECK(apply_book_delta(apply_book_delta({}, out_unpub_strict[0]), out_unpub_strict[1]).empty());
+
+        // Simultaneous erase of 2 + in-place update of 1 (10 -> 99) on left while member carries {1: 99, 9: 90}:
+        // downstream holding {1: 10, 2: 20} must still receive the updated value for key 1 and removal of key 2.
+        const auto empty_to_1_and_9 = values<Value>(
+            dict_delta<Int, Book>({}),
+            dict_delta<Int, Book>({{0, dict_delta<Int, N>({{1, 99}, {9, 90}})}}));
+        const auto left_mod_1_erase_2 =
+            values<Value>(dict_delta<Int, N>({{1, 10}, {2, 20}}), dict_delta<Int, N>({{1, 99}}, {2}));
+        const auto out_mod = eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+            empty_to_1_and_9, values<Int>(0, 1), left_mod_1_erase_2, right_other);
+        REQUIRE(out_mod.size() == 2);
+        const auto mod_cycle_0 = apply_book_delta({}, out_mod[0]);
+        CHECK(mod_cycle_0 == (std::map<Int, Int>{{1, 10}, {2, 20}}));
+        CHECK(apply_book_delta(mod_cycle_0, out_mod[1]) == (std::map<Int, Int>{{1, 99}, {9, 90}}));
+
+        // TSS equivalent: cycle 0 {1, 2}; cycle 1 left removes 2 (and optionally adds 3),
+        // choice moves to right / withdraws / stays, and PassLeft member {9} arrives.
+        const auto empty_to_set_member = values<Value>(
+            dict_delta<Int, Set>({}),
+            dict_delta<Int, Set>({{0, set_delta<Int>({9}, {})}}));
+        const auto right_set_other = values<Value>(set_delta<Int>({3}, {}), none);
+        const auto left_set_erase_2 = values<Value>(set_delta<Int>({1, 2}, {}), set_delta<Int>({}, {2}));
+        const auto left_set_erase_2_add_3 = values<Value>(set_delta<Int>({1, 2}, {}), set_delta<Int>({3}, {2}));
+        const auto expected_tss = values<Value>(set_delta<Int>({1, 2}, {}), set_delta<Int>({9}, {1, 2}));
+        for (const auto &left_seq : {left_set_erase_2, left_set_erase_2_add_3}) {
+            for (const auto &choice_seq : {values<Int>(0, 1), values<Int>(0, 2), values<Int>(0, none)}) {
+                const auto out = eval_node<ReduceFromSelectedZero<Set, PassLeft<Set>, SetShelf, associative>>(
+                    empty_to_set_member, choice_seq, left_seq, right_set_other);
+                CHECK_OUTPUT(out, expected_tss);
+                REQUIRE(out.size() == 2);
+                const auto after_cycle_0 = apply_set_delta({}, out[0]);
+                CHECK(after_cycle_0 == (std::set<Int>{1, 2}));
+                CHECK(apply_set_delta(after_cycle_0, out[1]) == (std::set<Int>{9}));
+            }
+        }
+    }
 
     // Multi-hop (2-hop) forwarding reference chain and nested keyed associative reduce as zero.
     CHECK_OUTPUT((eval_node<ReduceFromChainedSelectedZero<Book, PassLeft<Book>, Shelf>>(
