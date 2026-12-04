@@ -134,3 +134,93 @@ def test_sampling_a_switch_that_returns_an_input_keeps_that_upstream_reference()
 
     assert eval_node(run, [False, True, None, None, False], [7, None, 8], [4, None, None, 5],
                      [True], list(range(5))) == [(7, 7), (4, 7), (4, 8), (5, 8), (8, 8)]
+
+
+def test_switch_window_dict_delta_replay_survives_silent_selection():
+    from hgraph import (
+        GlobalState,
+        IN_MEMORY,
+        TSW,
+        WindowSize,
+        record,
+        replay,
+        set_record_replay_config,
+    )
+
+    book_type = TSD[int, TSW[int, WindowSize[2], WindowSize[1]]]
+
+    @compute_node
+    def write_branch(entry_key: TS[int], value: TS[int], offset: int = 0) -> book_type:
+        if entry_key.value >= 0 and value.value >= 0:
+            return {entry_key.value: value.value + offset}
+
+    @compute_node(active=("clock",), valid=("clock",))
+    def snapshot_dict(clock: TS[int], live: book_type) -> TS[object]:
+        if not live.valid:
+            return "invalid tick" if live.modified else "invalid held"
+        return {k: tuple(v.value) for k, v in live.items()}
+
+    @graph
+    def record_graph(branch: TS[int], entry_key: TS[int], value: TS[int], clock: TS[int]) -> TS[object]:
+        live = switch_(
+            branch,
+            {
+                1: lambda ek, v: write_branch(ek, v, offset=0),
+                2: lambda ek, v: write_branch(ek, v, offset=100),
+            },
+            entry_key,
+            value,
+        )
+        record(live, "rows", recordable_id="switched_book")
+        return snapshot_dict(clock, live)
+
+    @graph
+    def replay_graph(clock: TS[int]) -> TS[object]:
+        replayed = replay("rows", book_type, recordable_id="switched_book")
+        return snapshot_dict(clock, replayed)
+
+    @graph
+    def sampled_graph(branch: TS[int], entry_key: TS[int], value: TS[int], clock: TS[int]) -> TS[object]:
+        live = switch_(
+            branch,
+            {
+                1: lambda ek, v: write_branch(ek, v, offset=0),
+                2: lambda ek, v: write_branch(ek, v, offset=100),
+            },
+            entry_key,
+            value,
+        )
+        return snapshot_dict(clock, sample(clock, live))
+
+    branches = [1, None, None, 2, None, None]
+    entry_keys = [1, 2, 1, -1, 1, 2]
+    values = [1, 20, 2, -1, 4, 5]
+    clock = list(range(6))
+    expected_live = [
+        {1: (1,)},
+        {1: (1,), 2: (20,)},
+        {1: (1, 2), 2: (20,)},
+        "invalid held",
+        {1: (104,)},
+        {1: (104,), 2: (105,)},
+    ]
+
+    with GlobalState():
+        set_record_replay_config(IN_MEMORY)
+        assert eval_node(record_graph, branches, entry_keys, values, clock) == expected_live
+        replayed = eval_node(replay_graph, clock)
+        assert replayed[0] == expected_live[0]
+        assert replayed[1] == expected_live[1]
+        assert replayed[2] == expected_live[2]
+        assert replayed[4] == expected_live[4]
+        assert replayed[5] == expected_live[5]
+
+    sampled = eval_node(sampled_graph, branches, entry_keys, values, clock)
+    assert sampled == [
+        {1: (1,)},
+        {1: (1,), 2: (20,)},
+        {1: (1, 2), 2: (20,)},
+        {1: (1, 2), 2: (20,)},
+        {1: (104,)},
+        {1: (104,), 2: (105,)},
+    ]

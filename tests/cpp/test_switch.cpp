@@ -562,6 +562,10 @@ namespace
     using SwitchWindowBundle = UnNamedTSB<Field<"window", CountSwitchWindow>, Field<"number", TS<Int>>>;
     using SwitchWindowList = TSL<CountSwitchWindow, 2>;
     using SwitchWindowDict = TSD<Int, CountSwitchWindow>;
+    using DurationSwitchWindowDict = TSD<Int, DurationSwitchWindow>;
+    using SwitchWindowBundleDict = TSD<Int, SwitchWindowBundle>;
+    using SwitchWindowListDict = TSD<Int, SwitchWindowList>;
+    using NestedSwitchWindowDict = TSD<Int, SwitchWindowDict>;
 
     template <typename Window>
     void publish_switch_window(Out<Window> &out, Int value)
@@ -584,6 +588,28 @@ namespace
     void publish_switch_window(Out<SwitchWindowDict> &out, Int value)
     {
         out[Int{1}].push(value);
+    }
+
+    void publish_switch_window(Out<DurationSwitchWindowDict> &out, Int value)
+    {
+        out[Int{1}].push(value);
+    }
+
+    void publish_switch_window(Out<SwitchWindowBundleDict> &out, Int value)
+    {
+        out[Int{1}].field<"window">().push(value);
+        out[Int{1}].field<"number">().set(value);
+    }
+
+    void publish_switch_window(Out<SwitchWindowListDict> &out, Int value)
+    {
+        out[Int{1}][0].push(value);
+        out[Int{1}][1].push(value + 1000);
+    }
+
+    void publish_switch_window(Out<NestedSwitchWindowDict> &out, Int value)
+    {
+        out[Int{1}][Int{10}].push(value);
     }
 
     template <typename Result, Int Offset>
@@ -722,9 +748,30 @@ namespace
         {
             return window_samples(value[0]) + "|" + window_samples(value[1]);
         }
-        else if constexpr (std::is_same_v<Result, SwitchWindowDict>)
+        else if constexpr (std::is_same_v<Result, SwitchWindowDict> ||
+                           std::is_same_v<Result, DurationSwitchWindowDict>)
         {
             return value.contains(Int{1}) ? window_samples(value[Int{1}]) : Str{"empty"};
+        }
+        else if constexpr (std::is_same_v<Result, SwitchWindowBundleDict>)
+        {
+            if (!value.contains(Int{1})) { return "empty"; }
+            const auto entry = value[Int{1}];
+            const auto number = entry.template field<"number">();
+            return window_samples(entry.template field<"window">()) + "|" +
+                   (number.valid() ? std::to_string(number.value()) : Str{"invalid"});
+        }
+        else if constexpr (std::is_same_v<Result, SwitchWindowListDict>)
+        {
+            if (!value.contains(Int{1})) { return "empty"; }
+            const auto entry = value[Int{1}];
+            return window_samples(entry[0]) + "|" + window_samples(entry[1]);
+        }
+        else if constexpr (std::is_same_v<Result, NestedSwitchWindowDict>)
+        {
+            if (!value.contains(Int{1})) { return "empty"; }
+            const auto inner = value[Int{1}];
+            return inner.contains(Int{10}) ? window_samples(inner[Int{10}]) : Str{"empty-inner"};
         }
         else { return window_samples(value); }
     }
@@ -752,6 +799,309 @@ namespace
             const auto selected = select_switch_window<Result>(w, key, sample);
             const auto replayed = wire<ReplaySwitchDelta<Result>>(w, selected);
             return wire<CompareSwitchReplay<Result>>(w, clock, selected, replayed);
+        }
+    };
+
+    template <typename Result>
+    struct ReplaySwitchDeltaOnly
+    {
+        static void eval(In<"live", Result, InputActivity::Active, InputValidity::Unchecked> live, Out<Result> replayed)
+        {
+            if (live.valid() && live.modified())
+            {
+                apply_delta(replayed.base(), capture_delta(live.base()).view());
+            }
+        }
+    };
+
+    template <typename Result>
+    struct ForwardSwitchDeltaOnly
+    {
+        static void eval(In<"live", Result, InputActivity::Active, InputValidity::Unchecked> live, Out<Result> replayed)
+        {
+            if (live.valid() && live.modified())
+            {
+                forward_delta(replayed.base(), live.base());
+            }
+        }
+    };
+
+    struct ReadReplayedSwitchWindowDict
+    {
+        static void eval(In<"book", SwitchWindowDict> book, Out<TS<Str>> out)
+        {
+            out.set(window_samples(book[Int{1}]));
+        }
+    };
+
+    struct SwitchBookDeltaReplay
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> sample)
+        {
+            const auto live = select_switch_window<SwitchWindowDict>(w, key, sample);
+            return wire<ReadReplayedSwitchWindowDict>(w, wire<ReplaySwitchDeltaOnly<SwitchWindowDict>>(w, live));
+        }
+    };
+
+    template <typename Result>
+    struct CompareValidSwitchDeltaOnly
+    {
+        static void eval(In<"clock", TS<Int>, InputActivity::Passive> clock,
+                         In<"live", Result, InputActivity::Active, InputValidity::Unchecked> live,
+                         In<"replayed", Result, InputActivity::Passive, InputValidity::Unchecked> replayed,
+                         Out<TS<Str>> out)
+        {
+            if (!clock.modified()) { return; }
+            if (!live.valid())
+            {
+                out.set(live.modified() ? "invalid tick" : "invalid held");
+                return;
+            }
+            const auto live_text = replayed_switch_window_samples<Result>(live);
+            const auto copy_text = replayed_switch_window_samples<Result>(replayed);
+            out.set(live_text == copy_text ? live_text : (live_text + "!=" + copy_text));
+        }
+    };
+
+    template <typename Result, bool Chained = false>
+    struct CompiledSwitchDictDeltaOnly
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> sample, Port<TS<Int>> clock)
+        {
+            auto selected = compiled::switch_(w, key.erased(), std::array{sample.erased()},
+                {{Value{Int{1}}, compile_subgraph<SwitchWindowBranch<Result, 0>>(w)},
+                 {Value{Int{2}}, compile_subgraph<SwitchWindowBranch<Result, 100>>(w)},
+                 {Value{Int{3}}, compile_subgraph<SwitchWindowBranch<Result, 200>>(w)}});
+            const auto live = Port<void>{w, std::move(selected)}.template as<Result>();
+            auto copy = wire<ReplaySwitchDeltaOnly<Result>>(w, live);
+            if constexpr (Chained) { copy = wire<ReplaySwitchDeltaOnly<Result>>(w, copy); }
+            return wire<CompareValidSwitchDeltaOnly<Result>>(w, clock, live, copy);
+        }
+    };
+
+    template <Int Offset>
+    struct WriteMultiKeyBook
+    {
+        static void eval(In<"entry_key", TS<Int>> entry_key, In<"sample", TS<Int>> sample, Out<SwitchWindowDict> out)
+        {
+            const auto k = entry_key.value();
+            const auto s = sample.value();
+            if (k == 0)
+            {
+                out.base().as_dict().begin_mutation(out.evaluation_time()).touch();
+                return;
+            }
+            if (k < 0) { return; }
+            if (s < 0) { static_cast<void>(out.erase(k)); return; }
+            out[k].push(s + Offset);
+        }
+    };
+
+    template <Int Offset>
+    struct MultiKeyBookBranch
+    {
+        static Port<SwitchWindowDict> compose(Wiring &w, Port<TS<Int>> entry_key, Port<TS<Int>> sample)
+        {
+            return wire<WriteMultiKeyBook<Offset>>(w, entry_key, sample);
+        }
+    };
+
+    template <typename Dict>
+    Str format_window_dict(const Dict &dict)
+    {
+        if (!dict.valid()) { return dict.modified() ? "invalid tick" : "invalid held"; }
+        std::vector<Int> keys;
+        for (const auto &key : dict.keys()) { keys.push_back(key.template checked_as<Int>()); }
+        std::sort(keys.begin(), keys.end());
+        Str result = "{";
+        for (std::size_t i = 0; i < keys.size(); ++i)
+        {
+            if (i != 0) { result += ';'; }
+            result += std::to_string(keys[i]) + ":" + window_samples(dict[keys[i]]);
+        }
+        result += '}';
+        return result;
+    }
+
+    struct CompareMultiKeyBookReplay
+    {
+        static void eval(In<"clock", TS<Int>, InputActivity::Passive> clock,
+                         In<"live", SwitchWindowDict, InputActivity::Active, InputValidity::Unchecked> live,
+                         In<"replayed", SwitchWindowDict, InputActivity::Passive, InputValidity::Unchecked> replayed,
+                         Out<TS<Str>> out)
+        {
+            if (!clock.modified()) { return; }
+            if (!live.valid())
+            {
+                out.set(live.modified() ? "invalid tick" : "invalid held");
+                return;
+            }
+            const auto live_text = format_window_dict(live);
+            const auto copy_text = format_window_dict(replayed);
+            out.set(live_text == copy_text ? live_text : (live_text + "!=" + copy_text));
+        }
+    };
+
+    template <template <typename> class Copier = ReplaySwitchDeltaOnly>
+    struct SwitchMultiKeyBookReplay
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> entry_key,
+                                     Port<TS<Int>> sample, Port<TS<Int>> clock)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{entry_key.erased(), sample.erased()},
+                {{Value{Int{1}}, compile_subgraph<MultiKeyBookBranch<0>>(w)},
+                 {Value{Int{2}}, compile_subgraph<MultiKeyBookBranch<100>>(w)}});
+            const auto live = Port<void>{w, std::move(selected)}.as<SwitchWindowDict>();
+            const auto copy = wire<Copier<SwitchWindowDict>>(w, live);
+            return wire<CompareMultiKeyBookReplay>(w, clock, live, copy);
+        }
+    };
+
+    struct ReadFirstSwitchDictDelta
+    {
+        static void eval(In<"live", SwitchWindowDict> live, Out<TS<Bool>> out)
+        {
+            const auto delta = capture_delta(live.base());
+            const auto bundle = delta.view().as_bundle();
+            const auto removed = bundle.at("removed").as_set();
+            const auto modified = bundle.at("modified").as_map();
+            if (!removed.empty() || modified.size() != 1 || !modified.contains(Value{Int{1}}.view()))
+            {
+                out.set(false);
+                return;
+            }
+            const auto child_fields = modified.at(Value{Int{1}}.view()).as_bundle();
+            out.set(!child_fields.at("replacement").has_value() &&
+                    child_fields.at("added").as_indexed_view().size() == 1);
+        }
+    };
+
+    struct SwitchMultiKeyFirstDelta
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> entry_key, Port<TS<Int>> sample)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{entry_key.erased(), sample.erased()},
+                {{Value{Int{1}}, compile_subgraph<MultiKeyBookBranch<0>>(w)},
+                 {Value{Int{2}}, compile_subgraph<MultiKeyBookBranch<100>>(w)}});
+            return wire<ReadFirstSwitchDictDelta>(w, Port<void>{w, std::move(selected)}.as<SwitchWindowDict>());
+        }
+    };
+
+    struct MapWindowSamples
+    {
+        static void eval(In<"window", CountSwitchWindow> window, Out<TS<Str>> out)
+        {
+            out.set(window_samples(window));
+        }
+    };
+
+    struct SwitchBookMapped
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> entry_key,
+                                     Port<TS<Int>> sample, Port<TS<Int>> clock)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{entry_key.erased(), sample.erased()},
+                {{Value{Int{1}}, compile_subgraph<MultiKeyBookBranch<0>>(w)},
+                 {Value{Int{2}}, compile_subgraph<MultiKeyBookBranch<100>>(w)}});
+            const auto live = Port<void>{w, std::move(selected)}.as<SwitchWindowDict>();
+            const auto mapped = wire<stdlib::map_>(w, fn<MapWindowSamples>(), live).as<TSD<Int, TS<Str>>>();
+            return wire<CompareMappedBook>(w, clock, mapped);
+        }
+
+        struct CompareMappedBook
+        {
+            static void eval(In<"clock", TS<Int>, InputActivity::Passive> clock,
+                             In<"mapped", TSD<Int, TS<Str>>, InputActivity::Active, InputValidity::Unchecked> mapped,
+                             Out<TS<Str>> out)
+            {
+                if (!clock.modified()) { return; }
+                if (!mapped.valid()) { out.set("invalid"); return; }
+                std::vector<Int> keys;
+                for (const auto &key : mapped.keys()) { keys.push_back(key.checked_as<Int>()); }
+                std::sort(keys.begin(), keys.end());
+                Str result = "{";
+                for (std::size_t i = 0; i < keys.size(); ++i)
+                {
+                    if (i != 0) { result += ';'; }
+                    const auto child = mapped[keys[i]];
+                    result += std::to_string(keys[i]) + ":" + (child.valid() ? child.value() : Str{"invalid"});
+                }
+                result += '}';
+                out.set(result);
+            }
+        };
+    };
+
+    struct CheckpointWithdrawnDict
+    {
+        static void eval(In<"live", SwitchWindowDict, InputActivity::Active, InputValidity::Unchecked> live,
+                         Out<TS<Bool>> out)
+        {
+            if (live.valid()) { return; }
+            const auto now = live.evaluation_time();
+            const auto source = live.base().bound_output();
+            GraphCheckpointImage graph;
+            NodeCheckpointImage node;
+            node.id = "saved-dict";
+            node.signature = "dict";
+            node.output = capture_ts_checkpoint(source.data_view());
+            REQUIRE(node.output->payload.has_value());
+            graph.nodes.push_back(std::move(node));
+            std::string bytes;
+            encode_graph_checkpoint(graph, bytes, now);
+
+            TSOutput restored{source.schema()};
+            const auto image = decode_graph_checkpoint(bytes);
+            auto restored_data = restored.data_view();
+            restore_ts_checkpoint(restored_data, *image.nodes.front().output);
+            CHECK_FALSE(restored_data.has_current_value());
+            CHECK(restored_data.as_dict().size() == 0);
+
+            const auto next = now + MIN_TD;
+            {
+                auto restored_dict = restored_data.as_dict();
+                auto child = restored_dict.begin_mutation(next).at(Value{Int{1}}.view());
+                child.as_window().begin_mutation(next).push(Value{Int{104}}.view());
+            }
+
+            TSInput restored_input{TSInputBuilderFactory::checked_builder_for(
+                *source.schema(), TSEndpointSchema::peered(source.schema()))};
+            restored_input.view(nullptr, next).bind_output(restored.view(next));
+            const auto delta = capture_delta(restored_input.view(nullptr, next));
+
+            TSOutput replica{source.schema()};
+            auto replica_data = replica.data_view();
+            {
+                auto replica_dict = replica_data.as_dict();
+                auto m0 = replica_dict.begin_mutation(now - 2 * MIN_TD);
+                auto c1 = m0.at(Value{Int{1}}.view());
+                c1.as_window().begin_mutation(now - 2 * MIN_TD).push(Value{Int{1}}.view());
+                auto c2 = m0.at(Value{Int{2}}.view());
+                c2.as_window().begin_mutation(now - 2 * MIN_TD).push(Value{Int{20}}.view());
+                auto m1 = replica_dict.begin_mutation(now - MIN_TD);
+                auto c1b = m1.at(Value{Int{1}}.view());
+                c1b.as_window().begin_mutation(now - MIN_TD).push(Value{Int{2}}.view());
+            }
+            apply_delta(replica.view(next), delta.view());
+            auto final_dict = replica_data.as_dict();
+            const auto entry_1 = final_dict.contains(Value{Int{1}}.view())
+                                     ? final_dict.at(Value{Int{1}}.view())
+                                     : TSDataView{};
+            const bool ok = final_dict.size() == 1 && !final_dict.contains(Value{Int{2}}.view()) &&
+                            entry_1.valid() && entry_1.as_window().size() == 1 &&
+                            entry_1.as_window().front().checked_as<Int>() == Int{104};
+            out.set(ok);
+        }
+    };
+
+    struct SwitchMultiKeyCheckpoint
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> entry_key, Port<TS<Int>> sample)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{entry_key.erased(), sample.erased()},
+                {{Value{Int{1}}, compile_subgraph<MultiKeyBookBranch<0>>(w)},
+                 {Value{Int{2}}, compile_subgraph<MultiKeyBookBranch<100>>(w)}});
+            return wire<CheckpointWithdrawnDict>(w, Port<void>{w, std::move(selected)}.as<SwitchWindowDict>());
         }
     };
 
@@ -2262,7 +2612,8 @@ TEST_CASE("compiled switch: a dictionary replaces its branch's window entries")
 }
 
 TEMPLATE_TEST_CASE("compiled switch: window deltas replay across branch changes", "[switch]",
-                   CountSwitchWindow, DurationSwitchWindow, SwitchWindowBundle, SwitchWindowList)
+                   CountSwitchWindow, DurationSwitchWindow, SwitchWindowBundle, SwitchWindowList,
+                   SwitchWindowDict, DurationSwitchWindowDict)
 {
     using namespace hgraph;
     using Graph = CompiledSwitchReplay<TestType>;
@@ -2287,6 +2638,209 @@ TEST_CASE("compiled switch: dictionary window deltas replay on same-cycle key re
     CHECK_OUTPUT(eval_node<Graph>(values<Int>(1, none, 2, none, 1, none), values<Int>(1, 2, 3, 4, 5, 6),
                                   values<Int>(0, 1, 2, 3, 4, 5)),
                  values<Bool>(true, true, true, true, true, true));
+}
+
+TEST_CASE("compiled switch: a delta copy of a dictionary of windows survives a silent selection")
+{
+    using namespace hgraph;
+    CHECK_OUTPUT(eval_node<SwitchBookDeltaReplay>(values<Int>(1, none, 2, none), values<Int>(1, 2, -1, 4)),
+                 values<Str>("1", "1,2", none, "104"));
+}
+
+TEMPLATE_TEST_CASE("compiled switch: delta-only copies of window dictionaries match live across silent selections",
+                   "[switch]", SwitchWindowDict, DurationSwitchWindowDict, SwitchWindowBundleDict,
+                   SwitchWindowListDict, NestedSwitchWindowDict)
+{
+    using namespace hgraph;
+    using Graph = CompiledSwitchDictDeltaOnly<TestType>;
+    using ChainedGraph = CompiledSwitchDictDeltaOnly<TestType, true>;
+    const auto clock = values<Int>(0, 1, 2, 3, 4, 5, 6);
+    const auto expected_single = [](Str s) -> Str {
+        if constexpr (std::is_same_v<TestType, SwitchWindowBundleDict>) { return s + "|" + s; }
+        else if constexpr (std::is_same_v<TestType, SwitchWindowListDict>)
+        {
+            const auto n = std::stoi(s);
+            return s + "|" + std::to_string(n + 1000);
+        }
+        else { return s; }
+    };
+    const auto expected_pair = [](Str a, Str b) -> Str {
+        if constexpr (std::is_same_v<TestType, SwitchWindowBundleDict>) { return a + "," + b + "|" + b; }
+        else if constexpr (std::is_same_v<TestType, SwitchWindowListDict>)
+        {
+            const auto na = std::stoi(a), nb = std::stoi(b);
+            return a + "," + b + "|" + std::to_string(na + 1000) + "," + std::to_string(nb + 1000);
+        }
+        else { return a + "," + b; }
+    };
+
+    SECTION("full window, silent switch, rewrite, and reselect")
+    {
+        const auto keys = values<Int>(1, none, 2, none, none, 1, none);
+        const auto samples = values<Int>(1, 2, -1, 4, 5, -1, 6);
+        const auto expected = values<Str>(expected_single("1"), expected_pair("1", "2"), "invalid held",
+                                          expected_single("104"), expected_pair("104", "105"), "invalid held",
+                                          expected_single("6"));
+        CHECK_OUTPUT(eval_node<Graph>(keys, samples, clock), expected);
+        CHECK_OUTPUT(eval_node<ChainedGraph>(keys, samples, clock), expected);
+    }
+    SECTION("incomplete window and consecutive silent selections")
+    {
+        const auto keys = values<Int>(1, 2, 3, none, none, 1, none);
+        const auto samples = values<Int>(1, -1, -1, 4, 5, -1, 6);
+        const auto expected = values<Str>(expected_single("1"), "invalid held", none,
+                                          expected_single("204"), expected_pair("204", "205"), "invalid held",
+                                          expected_single("6"));
+        CHECK_OUTPUT(eval_node<Graph>(keys, samples, clock), expected);
+    }
+}
+
+TEST_CASE("compiled switch: a delta copy of a multi-key window dictionary drops retired keys on next publication")
+{
+    using namespace hgraph;
+    const auto clock = values<Int>(0, 1, 2, 3, 4, 5);
+
+    SECTION("rewriting one key drops unrewritten retired keys before later reuse")
+    {
+        const auto branches = values<Int>(1, none, none, 2, none, none);
+        const auto keys = values<Int>(1, 2, 1, -1, 1, 2);
+        const auto samples = values<Int>(1, 20, 2, -1, 4, 5);
+        const auto expected = values<Str>("{1:1}", "{1:1;2:20}", "{1:1,2;2:20}", "invalid held",
+                                          "{1:104}", "{1:104;2:105}");
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ReplaySwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ForwardSwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+    }
+    SECTION("writing a new key drops all retired keys and subsequent reuse starts fresh")
+    {
+        const auto branches = values<Int>(1, none, none, 2, none, none);
+        const auto keys = values<Int>(1, 2, 1, -1, 3, 1);
+        const auto samples = values<Int>(1, 20, 2, -1, 4, 5);
+        const auto expected = values<Str>("{1:1}", "{1:1;2:20}", "{1:1,2;2:20}", "invalid held",
+                                          "{3:104}", "{1:105;3:104}");
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ReplaySwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ForwardSwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+    }
+    SECTION("publishing an empty dictionary drops all retired keys")
+    {
+        const auto branches = values<Int>(1, none, 2, none, none, none);
+        const auto keys = values<Int>(1, 2, -1, 0, 1, 2);
+        const auto samples = values<Int>(1, 20, -1, 0, 4, 5);
+        const auto expected = values<Str>("{1:1}", "{1:1;2:20}", "invalid held", "{}",
+                                          "{1:104}", "{1:104;2:105}");
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ReplaySwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ForwardSwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+    }
+    SECTION("map_ over a switched dictionary rebuilds cleanly after a silent selection")
+    {
+        stdlib::register_standard_operators();
+        const auto branches = values<Int>(1, none, none, 2, none, none);
+        const auto keys = values<Int>(1, 2, 1, -1, 1, 2);
+        const auto samples = values<Int>(1, 20, 2, -1, 4, 5);
+        CHECK_OUTPUT(eval_node<SwitchBookMapped>(branches, keys, samples, clock),
+                     values<Str>("{1:1}", "{1:1;2:20}", "{1:1,2;2:20}", "{}", "{1:104}", "{1:104;2:105}"));
+    }
+}
+
+TEST_CASE("compiled switch: a dictionary with no prior published entries publishes an ordinary first arrival")
+{
+    using namespace hgraph;
+    SECTION("previous branch never published")
+    {
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyFirstDelta>(values<Int>(1, 2), values<Int>(-1, 1), values<Int>(-1, 3)),
+                     values<Bool>(none, true));
+    }
+    SECTION("previous branch removed its own entry before the switch")
+    {
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyFirstDelta>(
+                         values<Int>(1, none, 2, none), values<Int>(1, 1, -1, 1), values<Int>(1, -1, -1, 4)),
+                     values<Bool>(true, false, none, true));
+    }
+}
+
+TEST_CASE("compiled switch: a checkpointed dictionary owes its replacement after a silent selection",
+          "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    CHECK_OUTPUT(eval_node<SwitchMultiKeyCheckpoint>(
+                     values<Int>(1, none, none, 2), values<Int>(1, 2, 1, -1), values<Int>(1, 20, 2, -1)),
+                 values<Bool>(none, none, none, true));
+}
+
+TEST_CASE("TSD checkpoint: malformed pending-replacement images are refused before mutation", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    const auto *schema = schema_descriptor<SwitchWindowDict>::ts_meta();
+    TSOutput source{schema};
+    auto source_data = source.data_view();
+    {
+        auto dict = source_data.as_dict();
+        auto child = dict.begin_mutation(MIN_ST).at(Value{Int{1}}.view());
+        child.as_window().begin_mutation(MIN_ST).push(Value{Int{1}}.view());
+    }
+    const auto withdraw = MIN_ST + MIN_TD;
+    {
+        auto base = capture_ts_checkpoint(source_data);
+        CHECK_FALSE(base.payload.has_value());
+    }
+    // Capture a valid pending-replacement image by driving a real silent switch.
+    TSCheckpointImage valid_pending;
+    {
+        TSOutput target{schema};
+        auto tdata = target.data_view();
+        auto child = tdata.as_dict().begin_mutation(MIN_ST).at(Value{Int{1}}.view());
+        child.as_window().begin_mutation(MIN_ST).push(Value{Int{1}}.view());
+        // Ordinary invalidate must NOT produce a pending-replacement payload.
+        REQUIRE(tdata.begin_mutation(withdraw).invalidate());
+        const auto ordinary = capture_ts_checkpoint(tdata);
+        CHECK_FALSE(ordinary.payload.has_value());
+        CHECK(ordinary.keys.empty());
+    }
+    // Craft pending-replacement image from scratch and mutate each invariant.
+    valid_pending.schema = schema;
+    valid_pending.last_modified_time = MIN_DT;
+    valid_pending.key_set_last_modified_time = MIN_DT;
+    valid_pending.payload = Value{true};
+    valid_pending.slot_capacity = 1;
+    valid_pending.slots = {0};
+    valid_pending.keys = {Value{Int{1}}};
+    valid_pending.published = {true};
+    TSCheckpointImage child_image;
+    child_image.schema = schema->element_ts();
+    child_image.last_modified_time = MIN_DT;
+    valid_pending.children = {std::move(child_image)};
+
+    {
+        TSOutput ok_target{schema};
+        auto ok_data = ok_target.data_view();
+        restore_ts_checkpoint(ok_data, valid_pending);
+        CHECK_FALSE(ok_data.has_current_value());
+        CHECK(ok_data.as_dict().size() == 0);
+    }
+
+    for (int error = 0; error <= 6; ++error)
+    {
+        auto broken = valid_pending;
+        if (error == 0) { broken.payload = Value{Int{1}}; }
+        if (error == 1) { broken.payload = Value{false}; }
+        if (error == 2) { broken.last_modified_time = withdraw; }
+        if (error == 3) { broken.key_set_last_modified_time = withdraw; }
+        if (error == 4)
+        {
+            broken.slots.clear();
+            broken.keys.clear();
+            broken.children.clear();
+            broken.published.clear();
+            broken.free_slots = {0};
+        }
+        if (error == 5) { broken.published[0] = false; }
+        if (error == 6) { broken.children[0].last_modified_time = withdraw; }
+
+        TSOutput target{schema};
+        auto target_data = target.data_view();
+        CHECK_THROWS_AS(restore_ts_checkpoint(target_data, broken), std::invalid_argument);
+        CHECK_FALSE(target_data.has_current_value());
+        CHECK(target_data.as_dict().size() == 0);
+    }
 }
 
 TEST_CASE("compiled switch: a checkpointed window owes its replacement after a silent selection")

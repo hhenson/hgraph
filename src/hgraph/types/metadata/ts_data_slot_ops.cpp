@@ -401,6 +401,12 @@ namespace hgraph::ts_data_plan_factory_detail
 
             [[nodiscard]] ValueTypeRef key_binding() const { return key_binding_; }
             [[nodiscard]] TSRoleTypeRef element_type() const noexcept { return element_type_; }
+            [[nodiscard]] bool replacement_pending() const noexcept { return replacement_pending_; }
+            void set_replacement_pending(bool pending) noexcept { replacement_pending_ = pending; }
+            [[nodiscard]] bool has_pending_replacement() const noexcept
+            {
+                return replacement_pending_ && tracking_.last_modified_time == MIN_DT;
+            }
             [[nodiscard]] const TSDataTracking &tracking() const noexcept { return tracking_; }
             [[nodiscard]] TSDataTracking &mutable_tracking() noexcept { return tracking_; }
             /**
@@ -514,6 +520,12 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 ensure_delta_capacity();
                 value_published_.set(slot, published);
+            }
+            /** Restore pending-replacement removal mask without opening a delta window. */
+            void restore_slot_removed(std::size_t slot, bool removed)
+            {
+                ensure_delta_capacity();
+                removed_.set(slot, removed);
             }
             [[nodiscard]] const void *key_at_slot(std::size_t slot) const { return keys_[slot]; }
             [[nodiscard]] std::size_t find_slot(const ValueView &key) const
@@ -693,7 +705,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 modified_.set(slot);
             }
 
-            void discard_contents(DateTime now)
+            void discard_contents(DateTime now, bool publish_replacement = false)
             {
                 // Keep removal-cycle cursors alive. If the output is written
                 // again in this cycle, its published delta must also withdraw
@@ -705,6 +717,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 }
                 for (std::size_t slot = 0; slot < slot_capacity(); ++slot)
                     if (slot_live(slot)) { static_cast<void>(remove_slot(slot, now)); }
+                if (publish_replacement && removed_.any()) { set_replacement_pending(true); }
                 key_set_tracking_.last_modified_time = MIN_DT;
                 key_set_tracking_.observers.notify_keys(now);
                 key_set_tracking_.observers.notify(now);
@@ -717,6 +730,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 modified_.reset();
                 membership_added_.reset();
                 membership_removed_.reset();
+                set_replacement_pending(false);
                 delta_time_ = MIN_DT;
             }
 
@@ -779,7 +793,8 @@ namespace hgraph::ts_data_plan_factory_detail
                 // An ordinary remove clears the published bit. On a retained
                 // slot the bit therefore distinguishes a removal that preceded
                 // a whole-owner reset. The old child stays readable up to here.
-                detail::invalidate_replaced_value(TSDataView{element_type_, values_.value_memory(slot)}, now);
+                detail::invalidate_replaced_value(
+                    TSDataView{element_type_, values_.value_memory(slot)}, now, replacement_pending());
                 value_published_.reset(slot);
             }
 
@@ -788,6 +803,29 @@ namespace hgraph::ts_data_plan_factory_detail
                 // Monotonic delta window — see the slot-set variant above.
                 if (modified_time <= delta_time_)
                 {
+                    ensure_delta_capacity();
+                    return;
+                }
+
+                if (has_pending_replacement())
+                {
+                    // Withdrawn by a replacement without publishing a delta:
+                    // carry the retired slots and removal mask into the first
+                    // publication cycle so reused keys replace child history
+                    // and unrewritten keys are removed from delta-carried copies.
+                    for (const std::size_t slot : keys_.pending_erase_slots())
+                    {
+                        if (!keys_.slot_pending_erase(slot) || !slot_value_published(slot)) { continue; }
+                        detail::invalidate_replaced_value(
+                            TSDataView{element_type_, values_.value_memory(slot)},
+                            modified_time, /*publish_replacement=*/true);
+                        value_published_.reset(slot);
+                    }
+                    added_.reset();
+                    modified_.reset();
+                    membership_added_.reset();
+                    membership_removed_.reset();
+                    delta_time_ = modified_time;
                     ensure_delta_capacity();
                     return;
                 }
@@ -836,6 +874,7 @@ namespace hgraph::ts_data_plan_factory_detail
             sul::dynamic_bitset<>       membership_removed_{};
             sul::dynamic_bitset<>       value_published_{};
             DateTime               delta_time_{MIN_DT};
+            bool                   replacement_pending_{false};
         };
 
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -1796,10 +1835,12 @@ namespace hgraph::ts_data_plan_factory_detail
             }
 
             static void validate_keys(const TSDataView &view, const TSCheckpointImage &image,
-                                      const KeySlotStore &keys, ValueTypeRef key_binding)
+                                      const KeySlotStore &keys, ValueTypeRef key_binding,
+                                      bool allow_payload = false)
             {
                 ts_checkpoint_detail::validate_header(view, image);
-                if (keys.size() != 0 || keys.pending_erase_count() != 0 || image.payload.has_value() ||
+                if (keys.size() != 0 || keys.pending_erase_count() != 0 ||
+                    (!allow_payload && image.payload.has_value()) ||
                     keys.slot_capacity() > image.slot_capacity ||
                     image.keys.size() != image.slots.size() ||
                     image.free_slots.size() + image.slots.size() != image.slot_capacity)
@@ -1885,7 +1926,7 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 initialise_tss_common(schema, plan, key_binding, true);
                 static const detail::TSDataOwnershipOps ownership{
-                    .discard_contents = [](const void *, void *memory, DateTime now) {
+                    .discard_contents = [](const void *, void *memory, DateTime now, bool) {
                         storage<TSSSlotStorage>(memory).discard_contents(now);
                     },
                 };
@@ -1971,10 +2012,11 @@ namespace hgraph::ts_data_plan_factory_detail
                     .child_alive_at = [](const void *, const void *memory, std::size_t slot, DateTime time) noexcept {
                         const auto &store = storage<TSDSlotStorage>(memory);
                         return store.slot_live(slot) ||
-                               (store.slot_occupied(slot) && store.structural_delta_current(time));
+                               (store.slot_occupied(slot) && store.structural_delta_current(time) &&
+                                !(store.slot_removed(slot) && !store.membership_slot_removed(slot)));
                     },
-                    .discard_contents = [](const void *, void *memory, DateTime now) {
-                        storage<TSDSlotStorage>(memory).discard_contents(now);
+                    .discard_contents = [](const void *, void *memory, DateTime now, bool publish_replacement) {
+                        storage<TSDSlotStorage>(memory).discard_contents(now, publish_replacement);
                     },
                 };
                 return ops;
@@ -1988,6 +2030,61 @@ namespace hgraph::ts_data_plan_factory_detail
                 return ts_checkpoint_eligible(prototype.view(), context);
             }
 
+            static void normalize_retired_child_checkpoint(TSCheckpointImage &image)
+            {
+                image.last_modified_time = MIN_DT;
+                image.key_set_last_modified_time = MIN_DT;
+                if (image.schema == nullptr) { return; }
+                switch (image.schema->kind)
+                {
+                case TSTypeKind::TS:
+                case TSTypeKind::SIGNAL:
+                    image.payload = Value{};
+                    return;
+                case TSTypeKind::TSW:
+                    if (!image.window_times.empty())
+                    {
+                        image.payload = Value{};
+                        image.window_times.clear();
+                    }
+                    return;
+                case TSTypeKind::TSS:
+                    image.free_slots.insert(image.free_slots.end(), image.slots.begin(), image.slots.end());
+                    image.slots.clear();
+                    image.keys.clear();
+                    return;
+                case TSTypeKind::TSD:
+                    for (auto &child : image.children) { normalize_retired_child_checkpoint(child); }
+                    if (std::any_of(image.published.begin(), image.published.end(), [](bool v) { return v; }))
+                    {
+                        image.payload = Value{true};
+                    }
+                    else
+                    {
+                        image.payload = Value{};
+                        image.free_slots.insert(image.free_slots.end(), image.slots.begin(), image.slots.end());
+                        image.slots.clear();
+                        image.keys.clear();
+                        image.children.clear();
+                        image.published.clear();
+                    }
+                    return;
+                case TSTypeKind::TSL:
+                    if (image.schema->is_unbounded_tsl()) { image.children.clear(); }
+                    else
+                    {
+                        for (auto &child : image.children) { normalize_retired_child_checkpoint(child); }
+                    }
+                    return;
+                case TSTypeKind::TSB:
+                    for (auto &child : image.children) { normalize_retired_child_checkpoint(child); }
+                    return;
+                case TSTypeKind::REF:
+                    image.reference.reset();
+                    return;
+                }
+            }
+
             [[nodiscard]] static TSCheckpointImage checkpoint_capture(const TSDataView &view, const TSCheckpointContext *context)
             {
                 const auto &self = *static_cast<const TSDContext *>(view.ops().context);
@@ -1997,6 +2094,29 @@ namespace hgraph::ts_data_plan_factory_detail
                 image.last_modified_time = view.last_modified_time();
                 image.key_set_last_modified_time = store.key_set_tracking().last_modified_time;
                 image.slot_capacity = store.slot_capacity();
+                if (store.has_pending_replacement() && store.keys().has_pending_erase())
+                {
+                    image.payload = Value{true};
+                    const auto free = store.keys().free_slots();
+                    image.free_slots.assign(free.begin(), free.end());
+                    const auto count = store.keys().pending_erase_count();
+                    image.slots.reserve(count);
+                    image.keys.reserve(count);
+                    image.children.reserve(count);
+                    image.published.reserve(count);
+                    for (std::size_t slot = 0; slot < store.slot_capacity(); ++slot)
+                    {
+                        if (!store.keys().slot_pending_erase(slot)) { continue; }
+                        image.slots.push_back(slot);
+                        image.keys.emplace_back(store.key_binding(), store.key_at_slot(slot));
+                        auto child = capture_ts_checkpoint(
+                            TSDataView{self.dict_layout.element_type, store.child_at_slot(slot)}, context);
+                        if (store.slot_value_published(slot)) { normalize_retired_child_checkpoint(child); }
+                        image.children.push_back(std::move(child));
+                        image.published.push_back(store.slot_removed(slot));
+                    }
+                    return image;
+                }
                 image.free_slots = store.keys().checkpoint_free_slots();
                 image.slots.reserve(store.size());
                 image.keys.reserve(store.size());
@@ -2017,11 +2137,24 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 const auto &self = *static_cast<const TSDContext *>(view.ops().context);
                 const auto &store = storage<TSDSlotStorage>(view.data());
-                TSSContext::validate_keys(view, image, store.keys(), store.key_binding());
+                const bool pending_replacement = image.payload.has_value();
+                if (pending_replacement)
+                {
+                    const auto *marker = image.payload.view().try_as<Bool>();
+                    if (marker == nullptr || !*marker ||
+                        image.last_modified_time != MIN_DT ||
+                        image.key_set_last_modified_time != MIN_DT ||
+                        image.keys.empty())
+                        throw std::invalid_argument("dictionary checkpoint pending-replacement metadata is invalid");
+                }
+                TSSContext::validate_keys(view, image, store.keys(), store.key_binding(), pending_replacement);
                 if (image.children.size() != image.keys.size() || image.published.size() != image.keys.size() ||
                     (image.last_modified_time != MIN_DT &&
                      image.key_set_last_modified_time > image.last_modified_time))
                     throw std::invalid_argument("dictionary checkpoint shape or timestamp mismatch");
+                if (pending_replacement &&
+                    std::none_of(image.published.begin(), image.published.end(), [](bool v) { return v; }))
+                    throw std::invalid_argument("dictionary checkpoint pending-replacement requires a retired published key");
                 // Validation never writes, so one fresh element stands in for
                 // every child.
                 TSData prototype{self.dict_layout.element_type};
@@ -2040,6 +2173,7 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 const auto &self = *static_cast<const TSDContext *>(view.ops().context);
                 auto &store = storage<TSDSlotStorage>(view.mutable_data());
+                const bool pending_replacement = image.payload.has_value();
                 store.reserve(image.slot_capacity);
                 store.keys().prepare_checkpoint_restore(image.slots, image.free_slots);
                 for (std::size_t i = 0; i < image.keys.size(); ++i)
@@ -2049,12 +2183,22 @@ namespace hgraph::ts_data_plan_factory_detail
                     TSDataView child{self.dict_layout.element_type, store.child_memory_for_write(slot)};
                     detail::attach_owned_ts_data_parent(child.borrowed_ref(), view, slot);
                     ts_checkpoint_detail::restore_validated(child, image.children[i], context);
-                    store.restore_slot_published(slot, image.published[i]);
+                    if (!pending_replacement) { store.restore_slot_published(slot, image.published[i]); }
                 }
                 store.keys().restore_free_slots(image.free_slots);
                 store.mutable_tracking().last_modified_time = image.last_modified_time;
                 store.mutable_key_set_tracking().last_modified_time = image.key_set_last_modified_time;
                 store.reset_delta();
+                if (pending_replacement)
+                {
+                    for (std::size_t i = 0; i < image.keys.size(); ++i)
+                    {
+                        const auto slot = image.slots[i];
+                        static_cast<void>(store.keys().remove_slot(slot));
+                        store.restore_slot_removed(slot, image.published[i]);
+                    }
+                    store.set_replacement_pending(true);
+                }
             }
 
             [[nodiscard]] static const TSCheckpointOps &checkpoint_ops() noexcept
