@@ -154,7 +154,7 @@ def test_whole_invalidation_suppresses_modification_on_a_passive_direct_peer(sch
     @compute_node(active=("clock",), valid=("clock",))
     def inspect(items: schema, clock: TS[int]) -> TS[int]:
         seen.append((items.valid, items.modified, items.last_modified_time,
-                     items.output.modified, len(items)))
+                     items.output.modified, len(items), tuple(items.removed_keys())))
         return clock.value
 
     @graph
@@ -163,26 +163,27 @@ def test_whole_invalidation_suppresses_modification_on_a_passive_direct_peer(sch
 
     eval_node(run, [0, 1, 2])
     empty_extent = 0 if schema is Growing else 2
-    assert seen == [(True, True, MIN_ST, True, 2),
-                    (False, False, MIN_DT, False, empty_extent),
-                    (False, False, MIN_DT, False, empty_extent)]
+    assert seen == [(True, True, MIN_ST, True, 2, ()),
+                    (False, False, MIN_DT, False, empty_extent, ()),
+                    (False, False, MIN_DT, False, empty_extent, ())]
 
 
-def test_withdrawing_a_list_reference_reports_the_detached_route_once():
+@pytest.mark.parametrize("schema", [Growing, Fixed], ids=["growing", "fixed"])
+def test_withdrawing_a_list_reference_reports_the_detached_route_once(schema):
     @compute_node(active=("selected",), valid=("selected",))
-    def choose(selected: TS[bool], source: REF[Growing]) -> REF[Growing]:
+    def choose(selected: TS[bool], source: REF[schema]) -> REF[schema]:
         return source.value if selected.value else TimeSeriesReference.make()
 
     @compute_node(active=("clock",), valid=("clock",))
-    def inspect(clock: TS[int], items: Growing) -> TS[tuple[bool, bool]]:
-        return items.valid, items.modified
+    def inspect(clock: TS[int], items: schema) -> TS[tuple[bool, bool, tuple[int, ...]]]:
+        return items.valid, items.modified, tuple(items.removed_keys())
 
     @graph
-    def run(clock: TS[int], selected: TS[bool], source: Growing) -> TS[tuple[bool, bool]]:
+    def run(clock: TS[int], selected: TS[bool], source: schema) -> TS[tuple[bool, bool, tuple[int, ...]]]:
         return inspect(clock, choose(selected, source))
 
     assert eval_node(run, [0, 1, 2, 3], [True, False, None, True], [(1, 2)]) == [
-        (True, True), (False, False), (False, False), (True, True),
+        (True, True, ()), (False, False, ()), (False, False, ()), (True, True, ()),
     ]
 
 
