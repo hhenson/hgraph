@@ -995,6 +995,21 @@ namespace hgraph::stdlib
                     }
                 }
             }
+            // A selector publication coincident with the chosen owner's clear
+            // is the designation's own event (TS-18, hgraph#1936): the SIGNAL
+            // reads the ultimate producer directly, whose clear would
+            // otherwise mask the publication. The designation's own stamp is
+            // the timestamp.
+            if (designation.valid() && designation.modified()) {
+                if constexpr (std::is_same_v<Timestamp, last_modified_wall_clock_time_impl>) {
+                    out.set(clock.now());
+                } else if constexpr (std::is_same_v<Timestamp, last_modified_date_impl>) {
+                    out.set(Date{std::chrono::floor<std::chrono::days>(designation.last_modified_time())});
+                } else {
+                    out.set(designation.last_modified_time());
+                }
+                return;
+            }
             if constexpr (std::is_same_v<Timestamp, last_modified_wall_clock_time_impl>) {
                 Timestamp::eval(std::move(ts), clock, std::move(out));
             } else {

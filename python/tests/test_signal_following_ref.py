@@ -92,6 +92,83 @@ def test_signal_on_a_dictionary_reference_reads_the_withdrawal_as_unmodified(rou
     assert eval_node(_ROUTES[route], _CHOICE, _A, _B) == _SIGNAL
 
 
+@pytest.mark.parametrize("route", list(_ROUTES))
+def test_signal_re_point_keeps_a_shared_key_out_of_removed(route):
+    # The follower's removed set is prior \ current: a key both owners show
+    # belongs only in modified, never in removed (hgraph#1964).
+    assert eval_node(_ROUTES[route], [0, None, 1, None],
+                     [{1: 10}, None, None, None], [{1: 20}, None, None, None]) == [
+        (True, True, {"removed": set(), "modified": {1: 10}}),
+        None,
+        (True, True, {"removed": set(), "modified": {1: 20}}),
+        None,
+    ]
+
+
+@compute_node
+def _publish_then_invalidate(tick: TS[int], _output: TS_OUT[Book] = None) -> Book:
+    if tick.value == 1:
+        _output.get_or_create(1).value = 10
+    elif tick.value == 2:
+        _output[1].invalidate()
+
+
+@compute_node(active=("clock",), valid=())
+def _observe_signal_clocked(value: SIGNAL, clock: TS[bool]) -> TS[object]:
+    return value.valid, value.modified, value.delta_value
+
+
+@graph
+def _signal_parameter_clocked(book: Book, clock: TS[bool]) -> TS[object]:
+    return _observe_signal_clocked(book, clock)
+
+
+@graph
+def _signal_branch_clocked(book: Book, clock: TS[bool]) -> TS[object]:
+    return _observe_signal_clocked(book, clock)
+
+
+@graph
+def _unused_branch_clocked(book: Book, clock: TS[bool]) -> TS[object]:
+    return _observe_signal_clocked(book, clock)
+
+
+@pytest.mark.parametrize("route", list(_ROUTES))
+def test_signal_re_point_removes_a_published_but_valueless_key(route):
+    # Key 1 was published in A while the SIGNAL followed it and then
+    # invalidated: it holds no value at the re-point, yet the follower still
+    # reports it removed when the new owner does not show it (hgraph#1964).
+    def routes():
+        @graph
+        def direct(choice: TS[int], tick: TS[int], clock: TS[bool], b: Book) -> TS[object]:
+            return _observe_signal_clocked(_choose(choice, _publish_then_invalidate(tick), b), clock)
+
+        @graph
+        def parameter(choice: TS[int], tick: TS[int], clock: TS[bool], b: Book) -> TS[object]:
+            return _signal_parameter_clocked(_choose(choice, _publish_then_invalidate(tick), b), clock)
+
+        @graph
+        def nested(choice: TS[int], tick: TS[int], clock: TS[bool], b: Book) -> TS[object]:
+            return switch_(const(True), {True: _signal_branch_clocked, False: _unused_branch_clocked},
+                           _choose(choice, _publish_then_invalidate(tick), b), clock)
+
+        return {"direct": direct, "parameter": parameter, "nested": nested}
+
+    # The switch_ branch bind wakes its branch once at the first cycle, so
+    # the nested route also records the still-unpublished designation there.
+    assert eval_node(routes()[route], [0, None, None, None, 1, None],
+                     [None, 1, 2, None, None, None],
+                     [None, True, None, None, True, None],
+                     [{5: 50}, None, None, None, None, None]) == [
+        (False, False, None) if route == "nested" else None,
+        (True, True, {"removed": set(), "modified": {1: 10}}),
+        None,
+        None,
+        (True, True, {"removed": {1}, "modified": {5: 50}}),
+        None,
+    ]
+
+
 def test_dictionary_follower_reports_the_withdrawal_the_signal_does_not():
     @graph
     def app(choice: TS[int], a: Book, b: Book) -> TS[object]:

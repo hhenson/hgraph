@@ -192,7 +192,10 @@ that has not published or that was invalidated, a dictionary or set included.
 An empty or invalid ``REF``, a move to an unpublished or concurrently
 invalidated dictionary, and the in-place invalidation of the selected owner
 therefore read alike. Only a window cleared in place in this cycle keeps
-reporting that clear (TS-7). The output examined is the one the whole chain of
+reporting that clear (TS-7); the dereferenced value consumer of the same
+chain reads it the same way — ``modified()`` lets the link's re-tracked
+stamp through for a ``TSW`` cleared in place — while a direct peer reads
+the output's own stamp, which a window's clear does not record. The output examined is the one the whole chain of
 forwarding links ends at (nested ``switch_`` outputs, graph parameters, a
 ``REF`` alternative), not the first link's target: a link's own tracking
 never records the clear, so stopping after one hop read a window cleared behind
@@ -204,7 +207,19 @@ window that shows a value answers there too. The Python ``delta_value`` of a
 keeps for followers do not reach it (``delta_value_to_python``). A ``SIGNAL``
 that a sampled bind modifies (a new ``switch_`` branch, a reload, a new
 ``map_`` key) on a forwarding link that did not tick reads the followed
-output's current value as its delta, as a plain input does. The same read serves a
+output's current value as its delta, as a plain input does. A sampled
+re-point from one keyed owner to another carries the transition's removals
+in that delta: the previous owner's key set minus the new owner's is
+``removed`` — a shared key appears only in ``modified``, and a previously
+published key whose value is gone still counts as removed — and the newly
+sampled contents are ``modified`` (``target_link_delta_to_python`` applies
+the dictionary follower's own removed-key reconciliation,
+``TSDInputView::removed_keys``, to the transition record), exactly the
+dictionary follower's delta. The modification-time operators over a
+``REF`` read the designation's own stamp when the selector published this
+cycle (``timestamp_ref_compute``), so a publication coincident with the
+chosen owner's clear keeps its timestamp instead of reading the owner's
+clear. The same read serves a
 ``SIGNAL`` bound straight to the forwarding output of a graph parameter and
 one bound to a ``REF`` alternative. A Python ``SIGNAL`` parameter is packed
 into the node's argument bundle as a ``SIGNAL`` field when its source is
@@ -388,8 +403,14 @@ Implementation notes on the round that applied T1 to T6 (hgraph#1927):
   ``TSInputView::InputDataCursor::modified``, which ignores the link's own
   tick there (hgraph#1934, folded into hgraph#1927).
 
-T1 and T3 are interim. When non-keyed links follow the same model (step 4
-below) the tail simply follows the zero endpoint and both rules go.
+T1 and T3 are interim. Non-keyed links now follow the same model
+(hgraph#1936, below), so the tail simply follows the zero endpoint and both
+rules are gone: ``bind_tail`` follows whatever endpoint it is given, the
+``follows_endpoint`` flag and the zero observer are deleted, and the
+``designation_moved`` channel is removed from the observer API. A later move
+of a zero, a bundle leaf, or a two-hop forwarding endpoint reaches the output
+through the link itself (P3), including a designation that moves between
+outputs that have not published (R3-7a, R3-7b).
 
 Ruling: window and list withdrawal
 ----------------------------------
@@ -508,8 +529,167 @@ Each step lands green on its own.
    Add r4's matrix, the tail-moves-while-an-endpoint-moves case and R3-7 as
    C++ and Python regression tests.
 4. **Non-keyed links follow the same model** (scalar, window, reference,
-   signal, dynamic list), hgraph#1936. It removes the remaining per-hop reads
-   and the scalar forwarding special cases, and lets the reduce drop T1 and
-   T3. Not needed by step 3: those chains exist on ``main`` today and
-   hgraph#1927 does not lengthen them. It moves the producer handle onto
-   every link, 24 bytes per input, and measures that before widening.
+   signal, dynamic list, and the bundle/fixed-list kinds), hgraph#1936.
+   Landed. It removes the remaining per-hop reads and the scalar forwarding
+   special cases, and lets the reduce drop T1 and T3.
+
+   What it adds:
+
+   - A ``TSInputTargetLinkForwardingStorage`` selected by the plan for every
+     non-keyed kind, holding the producer handle, the followed endpoint, the
+     follower list (one tagged pointer, the slot-observer protocol) and the
+     cycle-boundary move record (P4). The record subscribes to the recorded
+     prior producer for its lifetime, exactly like the keyed transition, and
+     is cleared when the link's own unbind completes.
+   - The shared ``TSInputTargetLinkFollower`` registration, so a keyed link
+     re-points non-keyed followers and the reverse, through the passive ops
+     table (``adopt_producer``, ``followed_endpoint``, ``followers_list``).
+   - The scalar special cases are gone: ``scalar_target_link``,
+     ``empty_scalar_route`` and the withdrawal branches of the input cursor
+     that carried a scalar withdrawal through a chain. The producer model
+     makes them unnecessary: a link with no producer does not tick at all.
+   - A runtime rebind of a non-keyed forwarding output goes through the
+     sampled path (``bind_target_link``), so a placeholder that acquires its
+     source re-points its followers with the sample; a running
+     ``clear_forwarding_target`` goes through the move record and re-points
+     followers too.
+   - Withdrawal readings (TS-17, TS-18, hgraph#1934): a follower that loses
+     its value through its endpoint wakes an active consumer once and reads
+     invalid and unmodified, with no delta, for scalar, window and
+     dynamic-list alike; a fixed-list or bundle field withdrawn through its
+     reference reports no public delta. The link's own stamp is still kept
+     where the owner's explicit clear requires it. The keyed kinds keep
+     their removal deltas unchanged.
+   - A SIGNAL at the target root keeps the hgraph#1964 contract with the
+     producer-direct observation: the stage-6 native route no longer answers
+     for it, and when its producer shows no value through a forwarding hop
+     the SIGNAL reads the endpoint link's own stamp (P10) only for an
+     in-place window clear — the window's own stamp does not record the
+     clear — while an invalidation or a withdrawal reads unmodified (TS-18).
+   - ``ts_data_alive_at``, ``resolve_forwarding_source`` and the input
+     cursor's sample-time helpers jump to the recorded producer in one step;
+     the per-hop chain walks in ``structural_sample_time`` and
+     ``sampled_through_chain`` are gone (every link records its own moves,
+     P3). The one-hop unwrap in ``ts_input.cpp`` inherits the fix: the
+     producer is the final output at any depth.
+   - A non-keyed sampled re-offer of the endpoint it already follows still
+     samples (a wiring-time bind never sampled, and a re-selected branch
+     samples again); the P6 round-trip cancellation fires only when the
+     cycle record pre-dated the bind. ``resample_current`` now serves every
+     link kind (T6).
+   - ``delta_value`` answers with a typed null delta for a withdrawn window
+     or dynamic list and a null view for the other kinds, and reads the
+     producer's delta at the link's own stamp; ``input_data_view`` keeps the
+     declared layout when the producer's layout differs (downcast,
+     storage-category bindings).
+
+   Growth: the non-keyed link storage gains the producer handle, the followed
+   pointer, the follower list and the follower registration (the shared
+   follower is 16 bytes with its vtable pointer; the list is one word), about
+   48 bytes per non-keyed input child; ``dynamic_storage_metrics`` reports
+   the record. The doubling benchmark (P10) is extended to the scalar and
+   dynamic-list chains below.
+
+   The doubling benchmark (``tests/cpp/test_non_keyed_forwarding.cpp``,
+   tagged ``[.][non-keyed-forwarding-scaling]``, 100 to 1,600 links, Linux,
+   GCC, Release; before = ``main`` at ``02cbb41f7``, after = this change):
+
+   .. list-table:: Scalar switch chain (growth µs per link; tick and move ns per link)
+      :header-rows: 1
+
+      * - links
+        - growth before
+        - growth after
+        - tick before
+        - tick after
+        - move before
+        - move after
+      * - 100
+        - 58.5
+        - 40.4
+        - 2,145
+        - 377
+        - 3,043
+        - 1,263
+      * - 200
+        - 66.7
+        - 43.3
+        - 3,543
+        - 449
+        - 3,068
+        - 1,252
+      * - 400
+        - 61.9
+        - 52.3
+        - 5,967
+        - 528
+        - 5,862
+        - 1,439
+      * - 800
+        - 92.6
+        - 47.2
+        - 13,322
+        - 512
+        - 14,089
+        - 1,472
+      * - 1,600
+        - 167.7
+        - 63.2
+        - 23,969
+        - 477
+        - 23,679
+        - 1,962
+
+   The tick cost is flat at about half a microsecond per link (main grew
+   linearly with depth — the hop-by-hop read, O(n²) in the chain); the move
+   cost is flat at about one and a half microseconds per link (main grew
+   from 3.0 to 23.7 µs). Growth is flat and a little lower.
+
+   .. list-table:: Ordered dynamic-list chain (growth µs per link; tick and move ns per link)
+      :header-rows: 1
+
+      * - links
+        - growth before
+        - growth after
+        - tick after
+        - move after
+      * - 100
+        - 166.6
+        - 29.1
+        - 41
+        - 142
+      * - 200
+        - 27.8
+        - 26.0
+        - ~0
+        - 138
+      * - 400
+        - 37.5
+        - 39.2
+        - 6
+        - 140
+      * - 800
+        - 58.9
+        - 62.3
+        - 3
+        - 141
+      * - 1,600
+        - 103.2
+        - 105.0
+        - 5
+        - 152
+
+   On ``main`` the pass-through chain did not re-evaluate at all (tick and
+   move below the noise floor); after the change a tick of the zero and a
+   move of its reference reach every link at a flat per-link cost — O(n)
+   total, one notification per link (P10, P3) — which is the behaviour the
+   specification reads, and the tests pin the recorded traces: the move
+   alternation per cycle, and the TS-16 pattern for growth (the tail
+   re-points each cycle but shows the same output, so only the initial
+   publication records).
+
+   Two known-open cases remain and are reported as validation limits: a
+   component reference recovery on a moving list (``test_reference_checkpoint.cpp:173``)
+   and a service-wiring request/reply switch flip (``test_service_wiring.cpp:3115``);
+   the suite is otherwise green including the merged hgraph#1964 SIGNAL
+   cases.
