@@ -1565,10 +1565,34 @@ namespace hgraph
          * would drop same-cycle removals, include same-cycle additions, or
          * hide in-place value mutations. Reconstruct cycle-start membership
          * using the same rule as keyed forwarding transitions
-         * (``target_link_ops.cpp``): live keys not added this cycle plus keys
-         * removed this cycle. Sets ``requires_sample_all`` when a retained
-         * cycle-start child was modified in place at ``evaluation_time``.
+         * (``target_link_ops.cpp``): live keys not added this cycle (including
+         * children invalidated in place at ``evaluation_time``) plus keys
+         * removed this cycle. Sets ``requires_sample_all`` when any retained
+         * cycle-start child (live or removed) was modified or invalidated at
+         * ``evaluation_time``.
          */
+        [[nodiscard]] bool has_keyed_cycle_start_state(const TSDataView &source, DateTime evaluation_time)
+        {
+            if (detail::has_published_structural_state(source, evaluation_time)) { return true; }
+            if (!source.valid() || !source.modified(evaluation_time)) { return false; }
+            const auto *schema = source.schema();
+            if (schema == nullptr || schema->kind != TSTypeKind::TSD) { return false; }
+            auto dict = source.as_dict();
+            const bool delta_current = dict.structural_delta_current(evaluation_time);
+            for (std::size_t slot = 0; slot < dict.slot_capacity(); ++slot)
+            {
+                if (!dict.slot_occupied(slot) || (delta_current && dict.slot_added(slot))) { continue; }
+                if (!dict.slot_live(slot)) { continue; }
+                const TSDataView child = dict.at_slot(slot);
+                if (child.valid() && !child.has_current_value() &&
+                    child.tracking().last_empty_delta_time == evaluation_time)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         void seed_keyed_cycle_start_state(const TSOutputView &target, const TSDataView &source,
                                           DateTime seed_time, DateTime evaluation_time,
                                           bool &requires_sample_all)
@@ -1606,7 +1630,7 @@ namespace hgraph
                 auto prior_dict = source.as_dict();
                 const bool delta_current = prior_dict.structural_delta_current(evaluation_time);
                 auto mutation = target.as_dict().begin_mutation(seed_time);
-                const auto seed_child = [&](const ValueView &key, const TSDataView &child, bool live_modified) {
+                const auto seed_child = [&](const ValueView &key, const TSDataView &child) {
                     auto target_child_data = mutation.at(key);
                     TSOutputView target_child{target.output(), target_child_data, seed_time};
                     if (child.valid() && child.has_current_value())
@@ -1623,7 +1647,7 @@ namespace hgraph
                             reconcile_current_state(
                                 target_child, child.borrowed_ref(),
                                 TSCurrentReconcileOptions{TSCurrentReconcileScope::Full, false});
-                            if (live_modified) { requires_sample_all = true; }
+                            if (child.modified(evaluation_time)) { requires_sample_all = true; }
                         }
                     }
                     else
@@ -1640,14 +1664,18 @@ namespace hgraph
                     if (delta_current && prior_dict.slot_added(slot)) { continue; }
                     if (delta_current && prior_dict.slot_removed(slot))
                     {
-                        seed_child(prior_dict.removed_key_at_slot(slot), prior_dict.at_slot(slot), false);
+                        seed_child(prior_dict.removed_key_at_slot(slot), prior_dict.at_slot(slot));
                         continue;
                     }
                     if (prior_dict.slot_live(slot))
                     {
                         const TSDataView child = prior_dict.at_slot(slot);
-                        if (!child.valid() || !child.has_current_value()) { continue; }
-                        seed_child(prior_dict.key_at_slot(slot), child, child.modified(evaluation_time));
+                        const bool has_value = child.valid() && child.has_current_value();
+                        const bool invalidated_this_cycle =
+                            child.valid() && !has_value &&
+                            child.tracking().last_empty_delta_time == evaluation_time;
+                        if (!has_value && !invalidated_this_cycle) { continue; }
+                        seed_child(prior_dict.key_at_slot(slot), child);
                     }
                 }
                 if (!target.valid()) { mutation.touch(); }
@@ -1727,7 +1755,7 @@ namespace hgraph
                            : TSOutputView{})
                     : resolve_forwarding_source(previous.view(evaluation_time));
             if (!prior_view.valid() ||
-                !detail::has_published_structural_state(prior_view.data_view(), evaluation_time))
+                !has_keyed_cycle_start_state(prior_view.data_view(), evaluation_time))
             {
                 bind_reduce_output(std::move(output), endpoint, evaluation_time,
                                    ForwardingSourceMode::PreserveEndpoint);

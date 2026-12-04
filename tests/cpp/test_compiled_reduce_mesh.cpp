@@ -8,6 +8,7 @@
 #include <hgraph/lib/testing/runtime_support.h>
 #include <hgraph/types/context_wiring.h>
 #include <hgraph/types/generated.h>
+#include <hgraph/types/time_series/output_mutation.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -2382,6 +2383,33 @@ template <typename Zero, typename Combiner, typename Collection> struct ObserveS
     }
 };
 
+struct UpdateThenEraseBookProducer {
+    static void eval(In<"step", N> step, Out<Book> out) {
+        if (step.value() == 0) {
+            upsert(out, Int{1}, Int{10});
+            upsert(out, Int{2}, Int{20});
+        } else if (step.value() == 1) {
+            // Mutate child 2 to 99 and erase key 2 in the same evaluation.
+            // TSDSlotStorage::remove_key retains child storage with value 99
+            // and last_modified_time == evaluation_time.
+            update(out, Int{2}, Int{99});
+            hgraph::remove(out, Int{2});
+        } else if (step.value() == 2) {
+            // Invalidate child 2 in place (clears child validity and records
+            // last_empty_delta_time == evaluation_time while keeping the slot live).
+            invalidate(out, Int{2});
+        }
+    }
+};
+
+template <typename Combiner> struct ReduceFromNativeLeftSelectedZero {
+    static Port<Book> compose(Wiring &w, Port<Shelf> collection, Port<N> choice, Port<N> left_step, Port<Book> right) {
+        const auto left = wire<UpdateThenEraseBookProducer>(w, left_step);
+        return ReduceFromSelectedZero<Book, Combiner, Shelf, compiled::ReduceOrder::Associative>::compose(
+            w, collection, choice, left, right);
+    }
+};
+
 TEST_CASE("compiled associative keyed reduce follows a zero designation that moves between unpublished outputs",
           "[associative-reduce-1986]") {
     stdlib::register_standard_operators();
@@ -2725,6 +2753,41 @@ TEST_CASE("compiled associative keyed reduce follows a zero designation that mov
         const auto mod_cycle_0 = apply_book_delta({}, out_mod[0]);
         CHECK(mod_cycle_0 == (std::map<Int, Int>{{1, 10}, {2, 20}}));
         CHECK(apply_book_delta(mod_cycle_0, out_mod[1]) == (std::map<Int, Int>{{1, 99}, {9, 90}}));
+
+        // R6 P1 (hgraph#1993): native producer updates child 2 (20 -> 99) and erases key 2 in the
+        // same evaluation while designation moves/withdraws/stays and PassLeft member {2: 99} arrives.
+        // Because the removed slot retains value 99 with last_modified_time == evaluation_time,
+        // snapshot seeding must treat the removed child's modification as requiring sampling so
+        // reconciliation emits {2: 99} (and removes 1) rather than skipping equal 99 and leaving {2: 20}.
+        const auto empty_to_2_as_99 = values<Value>(
+            dict_delta<Int, Book>({}),
+            dict_delta<Int, Book>({{0, dict_delta<Int, N>({{2, 99}})}}));
+        for (const auto &choice_seq : {values<Int>(0, 1), values<Int>(0, 2), values<Int>(0, none)}) {
+            const auto out_same_key = eval_node<ReduceFromNativeLeftSelectedZero<PassLeft<Book>>>(
+                empty_to_2_as_99, choice_seq, values<Int>(0, 1), right_other);
+            REQUIRE(out_same_key.size() == 2);
+            const auto cycle_0 = apply_book_delta({}, out_same_key[0]);
+            CHECK(cycle_0 == (std::map<Int, Int>{{1, 10}, {2, 20}}));
+            CHECK(apply_book_delta(cycle_0, out_same_key[1]) == (std::map<Int, Int>{{2, 99}}));
+        }
+        // Same native update-then-erase when PassLeft member carries {9: 90} (both 1 and 2 must be removed),
+        // and when child 2 is invalidated in place while member {2: 99} or {9: 90} arrives.
+        const auto out_same_key_other = eval_node<ReduceFromNativeLeftSelectedZero<PassLeft<Book>>>(
+            empty_to_member, values<Int>(0, 1), values<Int>(0, 1), right_other);
+        REQUIRE(out_same_key_other.size() == 2);
+        CHECK(apply_book_delta(apply_book_delta({}, out_same_key_other[0]), out_same_key_other[1]) ==
+              (std::map<Int, Int>{{9, 90}}));
+        const auto out_invalidate_same = eval_node<ReduceFromNativeLeftSelectedZero<PassLeft<Book>>>(
+            empty_to_2_as_99, values<Int>(0, 1), values<Int>(0, 2), right_other);
+        REQUIRE(out_invalidate_same.size() == 2);
+        CHECK(apply_book_delta(apply_book_delta({}, out_invalidate_same[0]), out_invalidate_same[1]) ==
+              (std::map<Int, Int>{{2, 99}}));
+        const auto out_invalidate_other = eval_node<ReduceFromNativeLeftSelectedZero<PassLeft<Book>>>(
+            empty_to_member, values<Int>(0, 1), values<Int>(0, 2), right_other);
+        CHECK_OUTPUT(out_invalidate_other, expected_tsd);
+        REQUIRE(out_invalidate_other.size() == 2);
+        CHECK(apply_book_delta(apply_book_delta({}, out_invalidate_other[0]), out_invalidate_other[1]) ==
+              (std::map<Int, Int>{{9, 90}}));
 
         // TSS equivalent: cycle 0 {1, 2}; cycle 1 left removes 2 (and optionally adds 3),
         // choice moves to right / withdraws / stays, and PassLeft member {9} arrives.
