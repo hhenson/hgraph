@@ -977,9 +977,14 @@ ts…)``).
      history in that storage. If the new branch is silent, readers are
      notified and see an invalid, unmodified output until it publishes.
      A retained window's next publication carries a replacement delta.
-     A withdrawn dictionary similarly retains its retired slots and removal
-     mask while invalid so its next publication replaces reused children and
-     withdraws unrewritten keys.
+     A withdrawn set retains its retired slots and removal mask while invalid
+     so its next publication removes dropped members and omits surviving ones
+     from additions. A withdrawn dictionary similarly retains its retired
+     slots and removal mask while invalid so its next publication withdraws
+     unrewritten keys and propagates replacement state to reused window, set,
+     and dictionary children. Fixed bundle fields and list positions that the
+     new branch leaves unwritten do not carry field or position invalidations
+     across a silent cycle in delta-carried copies.
      An active branch can also withdraw its own value and publish again.
 
   A ``RefCopy`` switch publishes **one token transition per cycle**. On a
