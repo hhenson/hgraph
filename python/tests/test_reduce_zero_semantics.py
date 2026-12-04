@@ -477,8 +477,9 @@ def test_ordered_reduce_compares_first_member_to_previously_published_zero(choic
     ]
 
 
+@pytest.mark.parametrize("binding", ["plain", "reference", "reduce"])
 @pytest.mark.parametrize("members", [{}, {0: 1}])
-def test_ordered_reduce_preserves_fixed_list_position_removals_through_reference_zero(members):
+def test_fixed_list_final_clear_exposes_its_removed_position_on_every_binding(binding, members):
     book = TSD[int, TS[int]]
     fixed = hg.TSL[TS[int], hg.Size[2]]
 
@@ -486,9 +487,8 @@ def test_ordered_reduce_preserves_fixed_list_position_removals_through_reference
     def source(step: TS[int], _output: hg.TS_OUT[fixed] = None) -> fixed:
         if step.value == 0:
             return (10, 20)
-        if step.value == 3:
-            return {0: 30}
-        _output[step.value - 1].invalidate()
+        if step.value in (1, 2):
+            _output[step.value - 1].invalidate()
 
     @hg.compute_node
     def select(zero: hg.REF[fixed]) -> hg.REF[fixed]:
@@ -500,11 +500,15 @@ def test_ordered_reduce_preserves_fixed_list_position_removals_through_reference
 
     @hg.compute_node(valid=("step",), active=("step",))
     def observe(step: TS[int], zero: fixed) -> TS[int]:
-        if step.value == 1:
-            assert list(zero.removed_keys()) == [0]
+        expected_valid = step.value < 2
+        assert zero.valid is expected_valid
+        assert zero.modified is expected_valid
+        assert list(zero.removed_keys()) == ([step.value - 1] if step.value in (1, 2) else [])
+        if step.value == 0:
+            assert zero.delta_value == {0: 10, 1: 20}
+        elif step.value == 1:
             assert zero.delta_value == {0: hg.REMOVE}
-        elif step.value == 2:
-            assert not zero.valid
+        else:
             assert zero.delta_value is None
         return step.value
 
@@ -513,11 +517,20 @@ def test_ordered_reduce_preserves_fixed_list_position_removals_through_reference
         return hg.reduce(pass_zero, values, select(source(step)), is_associative=False, output_type=fixed)
 
     @graph
-    def read_fold(values: book, step: TS[int]) -> TS[int]:
-        return observe(step, fold(values, step))
+    def selected(values: book, step: TS[int]) -> fixed:
+        if binding == "plain":
+            return source(step)
+        if binding == "reference":
+            return select(source(step))
+        return fold(values, step)
 
-    assert eval_node(read_fold, [members], [0, 1, 2, 3]) == [0, 1, 2, 3]
-    assert eval_node(fold, [members], [0, 1, 2, 3]) == [{0: 10, 1: 20}, {0: hg.REMOVE}, None, {0: 30}]
+    @graph
+    def read(values: book, step: TS[int]) -> TS[int]:
+        return observe(step, selected(values, step))
+
+    assert eval_node(read, [members], [0, 1, 2, 3]) == [0, 1, 2, 3]
+    if binding == "reduce":
+        assert eval_node(fold, [members], [0, 1, 2, 3]) == [{0: 10, 1: 20}, {0: hg.REMOVE}, None, None]
 
 
 def test_ordered_reduce_resolves_selected_reference_zero():

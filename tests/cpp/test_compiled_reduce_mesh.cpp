@@ -576,6 +576,53 @@ struct ReduceFixedZeroListDelta {
     }
 };
 
+struct ObserveFixedZeroListRemovedPositions {
+    static void eval(In<"clock", N> clock,
+                     In<"value", FixedZeroList, InputActivity::Passive, InputValidity::Unchecked> value, Out<N> out) {
+        const auto cycle = clock.value();
+        const bool valid = cycle < 2;
+        CHECK(value.valid() == valid);
+        CHECK(value.modified() == valid);
+
+        const auto list = value.base().as_list();
+        const auto positions = list.removed_positions();
+        if (cycle == 1 || cycle == 2) {
+            REQUIRE(std::ranges::distance(positions) == 1);
+            CHECK(*positions.begin() == static_cast<std::size_t>(cycle - 1));
+        } else {
+            CHECK(positions.begin() == positions.end());
+        }
+
+        if (cycle == 0) {
+            CHECK(Value{value.delta_value()}.view().equals(list_delta<N>({10, 20}).view()));
+        } else if (cycle == 1) {
+            CHECK(Value{value.delta_value()}.view().equals(list_delta<N>({}, {0}).view()));
+        } else {
+            CHECK_FALSE(value.delta_value().has_value());
+        }
+        out.set(cycle);
+    }
+};
+
+enum class FixedZeroListBinding { Plain, Reference, Reduce };
+
+template <FixedZeroListBinding binding> struct ObserveFixedZeroListBinding {
+    static Port<N> compose(Wiring &w, Port<N> clock, Port<Book> collection, Port<N> choice,
+                           Port<N> first, Port<N> second) {
+        const auto zero = wire<WriteOrClearZero<FixedZeroList>>(w, first, second).as<FixedZeroList>();
+        if constexpr (binding == FixedZeroListBinding::Plain) {
+            return wire<ObserveFixedZeroListRemovedPositions>(w, clock, zero);
+        } else if constexpr (binding == FixedZeroListBinding::Reference) {
+            const auto selected = wire<SelectTarget<FixedZeroList>>(w, choice, zero, zero);
+            return wire<ObserveFixedZeroListRemovedPositions>(w, clock, selected);
+        } else {
+            const auto reduced = ReduceFromSelectedZero<FixedZeroList, PassAccumulator<FixedZeroList>>::compose(
+                w, collection, choice, zero, zero);
+            return wire<ObserveFixedZeroListRemovedPositions>(w, clock, reduced);
+        }
+    }
+};
+
 struct PositiveShiftAdd {
     static void eval(In<"accumulator", N> accumulator, In<"member", N> member, Out<N> out) {
         if (member.value() > 0) { out.set(accumulator.value() * 10 + member.value()); }
@@ -1405,6 +1452,22 @@ TEST_CASE("compiled ordered reduce preserves fixed-list position removals throug
         CHECK_OUTPUT(eval_node<ReduceFixedZeroListWithClears>(book, values<Int>(0), first, second),
                      values<Value>(list_delta<N>({10, 20}), list_delta<N>({}, {0}), none, list_delta<N>({{0, 30}})));
     }
+}
+
+TEST_CASE("fixed-list final clear exposes its removed position on every binding",
+          "[ordered-reduce-direct-output]") {
+    stdlib::register_standard_operators();
+    const auto book = values<Value>(dict_delta<Int, N>({}));
+    const auto clock = values<Int>(0, 1, 2, 3);
+    const auto choice = values<Int>(0);
+    const auto first = values<Int>(10, -1);
+    const auto second = values<Int>(20, none, -1);
+    CHECK_OUTPUT((eval_node<ObserveFixedZeroListBinding<FixedZeroListBinding::Plain>>(
+                     clock, book, choice, first, second)), clock);
+    CHECK_OUTPUT((eval_node<ObserveFixedZeroListBinding<FixedZeroListBinding::Reference>>(
+                     clock, book, choice, first, second)), clock);
+    CHECK_OUTPUT((eval_node<ObserveFixedZeroListBinding<FixedZeroListBinding::Reduce>>(
+                     clock, book, choice, first, second)), clock);
 }
 
 TEST_CASE("compiled ordered reduce keeps a captured input across collection re-points") {
