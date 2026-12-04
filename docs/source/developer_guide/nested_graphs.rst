@@ -519,7 +519,11 @@ slots: compacting the leaves is what keeps the live combiner count at ``n-1``.
   shows, so a designation that moves between outputs that have not published
   reaches the output through the link without a node tick, and the withdrawn
   target's later publication is not reachable (hgraph#1974;
-  ``forwarding_chains.rst``, T3, R4-F2, TS-17, REF-WITHDRAWAL).
+  ``forwarding_chains.rst``, T3, R4-F2, TS-17, REF-WITHDRAWAL). A keyed
+  (TSD/TSS) output still publishes through the stable snapshot path, so the
+  same quiet move at a keyed zero root can still leak the withdrawn target's
+  later publication; that residual is tracked, not covered here
+  (hgraph#1986).
 - **Dense leaves over a power-of-two capacity.** ``key ↔ dense leaf``
   mappings; erasing a key moves the **last** live leaf into the vacated
   position (bounded rebalancing). Internal nodes are heap-indexed

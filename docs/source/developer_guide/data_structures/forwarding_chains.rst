@@ -368,7 +368,14 @@ chain's depth is fixed at wiring time, and a move rebinds the tail.
 a non-keyed output whose root is the zero binds the zero endpoint itself,
 never the producer the endpoint currently shows, so the published leaf
 follows the designation through the link chain and the withdrawn target's
-later publication is not reachable (hgraph#1974, P3).
+later publication is not reachable (hgraph#1974, P3). A keyed (TSD/TSS)
+output still publishes through the stable snapshot path, so a quiet
+designation move at a keyed zero root can still leak the withdrawn target's
+later publication; tracked as the hgraph#1974 residual (hgraph#1986).
+The lifted snapshot's reconciliation compares the producer identity, not the
+endpoint: a from-``REF`` zero keeps its root handle across designation
+moves, so resolving through it is what lets the lifted root see a re-point
+(R4-F2; hgraph#1985 review).
 
 **T4. Withdrawal of a zero tail reads as a direct REF does**, for every
 leaf kind (R4-F3). See the ruling below.
