@@ -794,7 +794,8 @@ namespace hgraph::ts_data_plan_factory_detail
                 // slot the bit therefore distinguishes a removal that preceded
                 // a whole-owner reset. The old child stays readable up to here.
                 detail::invalidate_replaced_value(
-                    TSDataView{element_type_, values_.value_memory(slot)}, now, replacement_pending());
+                    TSDataView{element_type_, values_.value_memory(slot)}, now,
+                    replacement_pending() && slot_removed(slot));
                 value_published_.reset(slot);
             }
 
@@ -818,7 +819,7 @@ namespace hgraph::ts_data_plan_factory_detail
                         if (!keys_.slot_pending_erase(slot) || !slot_value_published(slot)) { continue; }
                         detail::invalidate_replaced_value(
                             TSDataView{element_type_, values_.value_memory(slot)},
-                            modified_time, /*publish_replacement=*/true);
+                            modified_time, /*publish_replacement=*/slot_removed(slot));
                         value_published_.reset(slot);
                     }
                     added_.reset();
@@ -2030,59 +2031,21 @@ namespace hgraph::ts_data_plan_factory_detail
                 return ts_checkpoint_eligible(prototype.view(), context);
             }
 
-            static void normalize_retired_child_checkpoint(TSCheckpointImage &image)
+            [[nodiscard]] static TSCheckpointImage capture_retired_child_checkpoint(
+                const TSDataView &child_view, bool publish_replacement)
             {
-                image.last_modified_time = MIN_DT;
-                image.key_set_last_modified_time = MIN_DT;
-                if (image.schema == nullptr) { return; }
-                switch (image.schema->kind)
-                {
-                case TSTypeKind::TS:
-                case TSTypeKind::SIGNAL:
-                    image.payload = Value{};
-                    return;
-                case TSTypeKind::TSW:
-                    if (!image.window_times.empty())
-                    {
-                        image.payload = Value{};
-                        image.window_times.clear();
-                    }
-                    return;
-                case TSTypeKind::TSS:
-                    image.free_slots.insert(image.free_slots.end(), image.slots.begin(), image.slots.end());
-                    image.slots.clear();
-                    image.keys.clear();
-                    return;
-                case TSTypeKind::TSD:
-                    for (auto &child : image.children) { normalize_retired_child_checkpoint(child); }
-                    if (std::any_of(image.published.begin(), image.published.end(), [](bool v) { return v; }))
-                    {
-                        image.payload = Value{true};
-                    }
-                    else
-                    {
-                        image.payload = Value{};
-                        image.free_slots.insert(image.free_slots.end(), image.slots.begin(), image.slots.end());
-                        image.slots.clear();
-                        image.keys.clear();
-                        image.children.clear();
-                        image.published.clear();
-                    }
-                    return;
-                case TSTypeKind::TSL:
-                    if (image.schema->is_unbounded_tsl()) { image.children.clear(); }
-                    else
-                    {
-                        for (auto &child : image.children) { normalize_retired_child_checkpoint(child); }
-                    }
-                    return;
-                case TSTypeKind::TSB:
-                    for (auto &child : image.children) { normalize_retired_child_checkpoint(child); }
-                    return;
-                case TSTypeKind::REF:
-                    image.reference.reset();
-                    return;
-                }
+                TSCheckpointContext scratch_context{
+                    .capture_reference = [](const TimeSeriesReference &) -> TSReferenceCheckpointImage {
+                        return TSReferenceCheckpointImage{.kind = TSReferenceCheckpointKind::Empty};
+                    },
+                    .restore_reference = [](const TSDataView &, const TSReferenceCheckpointImage &) {},
+                };
+                const auto raw = capture_ts_checkpoint(child_view, &scratch_context);
+                TSData scratch{child_view.type_ref()};
+                ts_checkpoint_detail::restore_validated(scratch.view(), raw, &scratch_context);
+                const auto now = raw.last_modified_time != MIN_DT ? raw.last_modified_time : MIN_ST;
+                detail::invalidate_replaced_value(scratch.view(), now, publish_replacement);
+                return capture_ts_checkpoint(scratch.view(), &scratch_context);
             }
 
             [[nodiscard]] static TSCheckpointImage checkpoint_capture(const TSDataView &view, const TSCheckpointContext *context)
@@ -2109,9 +2072,10 @@ namespace hgraph::ts_data_plan_factory_detail
                         if (!store.keys().slot_pending_erase(slot)) { continue; }
                         image.slots.push_back(slot);
                         image.keys.emplace_back(store.key_binding(), store.key_at_slot(slot));
-                        auto child = capture_ts_checkpoint(
-                            TSDataView{self.dict_layout.element_type, store.child_at_slot(slot)}, context);
-                        if (store.slot_value_published(slot)) { normalize_retired_child_checkpoint(child); }
+                        const TSDataView child_view{self.dict_layout.element_type, store.child_at_slot(slot)};
+                        auto child = store.slot_value_published(slot)
+                                         ? capture_retired_child_checkpoint(child_view, store.slot_removed(slot))
+                                         : capture_ts_checkpoint(child_view, context);
                         image.children.push_back(std::move(child));
                         image.published.push_back(store.slot_removed(slot));
                     }

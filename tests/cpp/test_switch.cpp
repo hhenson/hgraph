@@ -10,6 +10,7 @@
 // is named "key". See the developer guide *Nested Graphs*.
 
 #include <hgraph/lib/std/component.h>
+#include <hgraph/lib/std/operators/impl/higher_order_impl.h>
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/std/std_nodes.h>
 #include <hgraph/lib/std/value_util.h>
@@ -1102,6 +1103,303 @@ namespace
                 {{Value{Int{1}}, compile_subgraph<MultiKeyBookBranch<0>>(w)},
                  {Value{Int{2}}, compile_subgraph<MultiKeyBookBranch<100>>(w)}});
             return wire<CheckpointWithdrawnDict>(w, Port<void>{w, std::move(selected)}.as<SwitchWindowDict>());
+        }
+    };
+
+    template <typename Dict>
+    void write_same_cycle_entry(Out<Dict> &out, Int outer_key, Int sample)
+    {
+        if constexpr (std::is_same_v<Dict, SwitchWindowDict>)
+        {
+            out[outer_key].push(sample);
+        }
+        else
+        {
+            out[outer_key][outer_key * Int{10}].push(sample);
+        }
+    }
+
+    template <typename Dict>
+    void write_same_cycle_entry_data(const TSDataView &data, DateTime now, Int outer_key, Int sample)
+    {
+        auto outer = data.as_dict();
+        auto slot = outer.begin_mutation(now).at(Value{outer_key}.view());
+        if constexpr (std::is_same_v<Dict, SwitchWindowDict>)
+        {
+            slot.as_window().begin_mutation(now).push(Value{sample}.view());
+        }
+        else
+        {
+            auto inner = slot.as_dict();
+            auto child = inner.begin_mutation(now).at(Value{outer_key * Int{10}}.view());
+            child.as_window().begin_mutation(now).push(Value{sample}.view());
+        }
+    }
+
+    template <typename Dict>
+    Str format_same_cycle_dict(const TSDataView &data)
+    {
+        if (!data.has_current_value()) { return "invalid"; }
+        auto outer = data.as_dict();
+        std::vector<Int> keys;
+        for (const auto &key : outer.keys()) { keys.push_back(key.checked_as<Int>()); }
+        std::sort(keys.begin(), keys.end());
+        Str out = "{";
+        for (std::size_t i = 0; i < keys.size(); ++i)
+        {
+            if (i != 0) { out += ';'; }
+            out += std::to_string(keys[i]) + ":";
+            const auto child = outer.at(Value{keys[i]}.view());
+            if constexpr (std::is_same_v<Dict, SwitchWindowDict>)
+            {
+                const auto win = child.as_window();
+                out += "[";
+                for (std::size_t j = 0; j < win.size(); ++j)
+                {
+                    if (j != 0) { out += ','; }
+                    out += std::to_string(win.at(j).checked_as<Int>());
+                }
+                out += "]";
+            }
+            else
+            {
+                out += format_same_cycle_dict<SwitchWindowDict>(child);
+            }
+        }
+        out += "}";
+        return out;
+    }
+
+    template <typename Dict>
+    void seed_same_cycle_replica(const TSDataView &replica_data, DateTime t0, DateTime t1)
+    {
+        write_same_cycle_entry_data<Dict>(replica_data, t0, Int{1}, Int{1});
+        write_same_cycle_entry_data<Dict>(replica_data, t1, Int{1}, Int{2});
+        write_same_cycle_entry_data<Dict>(replica_data, t1, Int{2}, Int{20});
+    }
+
+    template <typename Dict>
+    bool delta_carries_window_replacement(const Value &delta, Int outer_key)
+    {
+        const auto fields = delta.view().as_bundle();
+        const auto modified = fields.at("modified").as_map();
+        const auto entry = modified.at(Value{outer_key}.view());
+        if constexpr (std::is_same_v<Dict, SwitchWindowDict>)
+        {
+            return entry.as_bundle().at("replacement").has_value();
+        }
+        else
+        {
+            const auto inner_modified = entry.as_bundle().at("modified").as_map();
+            const auto inner_entry = inner_modified.at(Value{outer_key * Int{10}}.view());
+            return inner_entry.as_bundle().at("replacement").has_value();
+        }
+    }
+
+    template <typename Dict>
+    struct WriteAndEraseInWithdrawalCycle
+    {
+        static constexpr auto name = "write_and_erase_in_withdrawal_cycle";
+
+        static void eval(In<"step", TS<Int>> step, GlobalStateView gs, Out<Dict> out)
+        {
+            switch (step.value())
+            {
+            case 0:
+                write_same_cycle_entry(out, Int{1}, Int{1});
+                return;
+            case 1:
+                write_same_cycle_entry(out, Int{1}, Int{2});
+                write_same_cycle_entry(out, Int{2}, Int{20});
+                return;
+            case 2:
+                if (!gs.contains("same_cycle_pass1_done"))
+                {
+                    gs.set("same_cycle_pass1_done", Value{true});
+                    // Publish and immediately remove key 1 in the withdrawal cycle
+                    // before the switch reloads and withdraws the dictionary.
+                    write_same_cycle_entry(out, Int{1}, Int{99});
+                    static_cast<void>(out.erase(Int{1}));
+                }
+                return;
+            case 3:
+                write_same_cycle_entry(out, Int{1}, Int{104});
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    template <typename Dict>
+    struct EmitPeerKeyAfterRemoval
+    {
+        static constexpr auto name = "emit_peer_key_after_removal";
+
+        static void eval(In<"book", Dict, InputActivity::Active, InputValidity::Unchecked> /*book*/,
+                         In<"step", TS<Int>> step, GlobalStateView gs, Out<TS<Int>> out)
+        {
+            if (step.value() == 2 && !gs.contains("same_cycle_paused_once"))
+            {
+                gs.set("same_cycle_paused_once", Value{true});
+                out.set(Int{1});
+            }
+        }
+    };
+
+    template <typename Dict>
+    struct SameCycleWithdrawalBranch
+    {
+        static Port<Dict> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            auto book = wire<WriteAndEraseInWithdrawalCycle<Dict>>(w, step);
+            auto peer_key = wire<EmitPeerKeyAfterRemoval<Dict>>(w, book, step);
+            auto peer = stdlib::mesh_ref<TS<Bool>>(w, peer_key);
+            wire<stdlib::null_sink>(w, peer);
+            return book;
+        }
+    };
+
+    template <typename Dict>
+    struct CompareSameCycleWithdrawalCheckpoint
+    {
+        static constexpr auto name = "compare_same_cycle_withdrawal_checkpoint";
+
+        static void eval(In<"live", Dict, InputActivity::Active, InputValidity::Unchecked> live,
+                         In<"step", TS<Int>> step, GlobalStateView gs, Out<TS<Bool>> out)
+        {
+            const auto now = step.evaluation_time();
+            if (step.value() == 2)
+            {
+                REQUIRE_FALSE(live.valid());
+                const auto source = live.base().bound_output();
+                GraphCheckpointImage graph;
+                NodeCheckpointImage node;
+                node.id = "same-cycle-dict";
+                node.signature = "dict";
+                node.output = capture_ts_checkpoint(source.data_view());
+                REQUIRE(node.output->payload.has_value());
+                REQUIRE(node.output->last_modified_time == MIN_DT);
+                REQUIRE(node.output->keys.size() == 2);
+                graph.nodes.push_back(std::move(node));
+                std::string bytes;
+                encode_graph_checkpoint(graph, bytes, now);
+                gs.set("same_cycle_checkpoint_bytes", Value{Str{bytes}});
+                return;
+            }
+            if (step.value() != 3) { return; }
+
+            REQUIRE(live.valid());
+            REQUIRE(gs.contains("same_cycle_checkpoint_bytes"));
+            const auto source = live.base().bound_output();
+            const auto continuous_history = format_same_cycle_dict<Dict>(source.data_view());
+            const auto continuous_delta = capture_delta(live.base());
+
+            TSOutput continuous_replica{source.schema()};
+            seed_same_cycle_replica<Dict>(continuous_replica.data_view(), now - 3 * MIN_TD, now - 2 * MIN_TD);
+            apply_delta(continuous_replica.view(now), continuous_delta.view());
+            const auto continuous_replica_state = format_same_cycle_dict<Dict>(continuous_replica.data_view());
+
+            const auto saved = gs.get("same_cycle_checkpoint_bytes").checked_as<Str>();
+            const auto image = decode_graph_checkpoint(saved);
+            TSOutput restored{source.schema()};
+            auto restored_data = restored.data_view();
+            restore_ts_checkpoint(restored_data, *image.nodes.front().output);
+            CHECK_FALSE(restored_data.has_current_value());
+            CHECK(restored_data.as_dict().size() == 0);
+
+            write_same_cycle_entry_data<Dict>(restored_data, now, Int{1}, Int{104});
+            const auto restored_history = format_same_cycle_dict<Dict>(restored_data);
+
+            TSInput restored_input{TSInputBuilderFactory::checked_builder_for(
+                *source.schema(), TSEndpointSchema::peered(source.schema()))};
+            restored_input.view(nullptr, now).bind_output(restored.view(now));
+            const auto restored_delta = capture_delta(restored_input.view(nullptr, now));
+
+            TSOutput restored_replica{source.schema()};
+            seed_same_cycle_replica<Dict>(restored_replica.data_view(), now - 3 * MIN_TD, now - 2 * MIN_TD);
+            apply_delta(restored_replica.view(now), restored_delta.view());
+            const auto restored_replica_state = format_same_cycle_dict<Dict>(restored_replica.data_view());
+
+            const Str expected_state =
+                std::is_same_v<Dict, SwitchWindowDict> ? Str{"{1:[104]}"} : Str{"{1:{10:[104]}}"};
+            CHECK(continuous_history == expected_state);
+            CHECK(restored_history == continuous_history);
+            CHECK(delta_carries_window_replacement<Dict>(continuous_delta, Int{1}));
+            CHECK(delta_carries_window_replacement<Dict>(restored_delta, Int{1}));
+            CHECK(continuous_delta.view().as_bundle().at("removed").as_set().contains(Value{Int{2}}.view()));
+            CHECK(restored_delta.view().equals(continuous_delta.view()));
+            CHECK(continuous_replica_state == expected_state);
+            CHECK(restored_replica_state == continuous_replica_state);
+
+            const bool ok = restored_history == continuous_history &&
+                            restored_delta.view().equals(continuous_delta.view()) &&
+                            restored_replica_state == expected_state &&
+                            delta_carries_window_replacement<Dict>(restored_delta, Int{1});
+            out.set(ok);
+        }
+    };
+
+    template <typename Dict>
+    struct SameCycleCellZero
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto selected = compiled::switch_(
+                w, reload_key.erased(), std::array{step.erased()},
+                {{Value{Int{1}}, compile_subgraph<SameCycleWithdrawalBranch<Dict>>(w)}},
+                std::nullopt, /*reload_on_ticked=*/true);
+            return wire<CompareSameCycleWithdrawalCheckpoint<Dict>>(
+                w, Port<void>{w, std::move(selected)}.as<Dict>(), step);
+        }
+    };
+
+    struct SameCyclePeerCell
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> /*reload_key*/, Port<TS<Int>> /*step*/)
+        {
+            return wire<stdlib::const_, TS<Bool>>(w, true);
+        }
+    };
+
+    template <typename Dict>
+    struct SameCycleMeshCell
+    {
+        static constexpr auto name = "same_cycle_mesh_cell";
+
+        static Port<TS<Bool>> compose(Wiring &w, NamedPort<"key", TS<Int>> cell_key,
+                                      Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto out = compiled::switch_(
+                w, cell_key.erased(), std::array{reload_key.erased(), step.erased()},
+                {{Value{Int{0}}, compile_subgraph<SameCycleCellZero<Dict>>(w)},
+                 {Value{Int{1}}, compile_subgraph<SameCyclePeerCell>(w)}});
+            return Port<void>{w, std::move(out)}.as<TS<Bool>>();
+        }
+    };
+
+    struct ReadMeshCellZeroResult
+    {
+        static constexpr auto name = "read_mesh_cell_zero_result";
+
+        static void eval(In<"cells", TSD<Int, TS<Bool>>> cells, Out<TS<Bool>> out)
+        {
+            if (cells.contains(Int{0}) && cells[Int{0}].valid() && cells[Int{0}].modified())
+            {
+                out.set(cells[Int{0}].value());
+            }
+        }
+    };
+
+    template <typename Dict>
+    struct SwitchSameCycleRemovalCheckpoint
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TSS<Int>> keys, Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto meshed = wire<stdlib::mesh_>(
+                              w, fn<SameCycleMeshCell<Dict>>(), reload_key, step, arg<"__keys__">(keys))
+                              .template as<TSD<Int, TS<Bool>>>();
+            return wire<ReadMeshCellZeroResult>(w, meshed);
         }
     };
 
@@ -2763,6 +3061,19 @@ TEST_CASE("compiled switch: a checkpointed dictionary owes its replacement after
     using namespace hgraph;
     CHECK_OUTPUT(eval_node<SwitchMultiKeyCheckpoint>(
                      values<Int>(1, none, none, 2), values<Int>(1, 2, 1, -1), values<Int>(1, 20, 2, -1)),
+                 values<Bool>(none, none, none, true));
+}
+
+TEMPLATE_TEST_CASE(
+    "compiled switch: a key removed in the withdrawal cycle normalizes across checkpoint to match continuous execution",
+    "[checkpoint][switch]", SwitchWindowDict, NestedSwitchWindowDict)
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(eval_node<SwitchSameCycleRemovalCheckpoint<TestType>>(
+                     values<Value>(set_delta<Int>({Int{0}}, {}), none, none, none),
+                     values<Int>(1, none, 1, none),
+                     values<Int>(0, 1, 2, 3)),
                  values<Bool>(none, none, none, true));
 }
 
