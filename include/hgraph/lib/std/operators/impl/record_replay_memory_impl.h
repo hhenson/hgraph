@@ -110,6 +110,11 @@ namespace hgraph::stdlib
             if (captured_removals.as_set().empty() && membership_removals.begin() == membership_removals.end()) { return changes; }
             SetBuilder removed{key_type};
             for (const auto &key : membership_removals) { static_cast<void>(removed.insert(key)); }
+            for (const auto &key : captured_removals.as_set()) {
+                // Silent replacement withdrawals carry removed publication keys without
+                // membership-removal marks; keep any retired key absent from the dict.
+                if (!dict.contains(key)) { static_cast<void>(removed.insert(key)); }
+            }
             Value actual = removed.build();
             if (!actual.view().equals(captured_removals)) { changes.removed = std::move(actual); }
             return changes;

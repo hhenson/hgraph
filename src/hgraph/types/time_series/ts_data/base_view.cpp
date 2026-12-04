@@ -646,6 +646,28 @@ void detail::invalidate_replaced_value(const TSDataView &view, DateTime now, boo
       publish_replacement ? RetainedHistory::PublishReplacement : RetainedHistory::Discard));
 }
 
+void detail::prepare_retired_clone(const TSDataView &source, const TSDataView &scratch, DateTime cycle_time) {
+  const auto &table = source.ops();
+  const auto *ownership = table.ownership_ops;
+  if (ownership == nullptr) { return; }
+  if (ownership->prepare_retired_clone != nullptr) {
+    ownership->prepare_retired_clone(table.context, source.data(), scratch.mutable_data(), cycle_time);
+    return;
+  }
+  const std::size_t children = ownership->child_count(table.context, source.data());
+  for (std::size_t index = 0; index < children; ++index) {
+    const auto src_child = ownership->child_at(table.context, const_cast<void *>(source.data()), index);
+    if (!src_child.type || src_child.data == nullptr || src_child.retained_after_removal ||
+        !has_capability(src_child.type.capabilities(), TypeCapabilities::Mutable)) {
+      continue;
+    }
+    const auto dst_child = ownership->child_at(table.context, scratch.mutable_data(), index);
+    if (!dst_child.type || dst_child.data == nullptr) { continue; }
+    prepare_retired_clone(TSDataView{src_child.type, src_child.data},
+                          TSDataView{dst_child.type, dst_child.data}, cycle_time);
+  }
+}
+
 
 void TSDataMutationView::record_reported_modification() {
   require_active_mutation();

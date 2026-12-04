@@ -162,6 +162,14 @@ namespace hgraph::ts_data_plan_factory_detail
             ~TSSSlotStorage() = default;
 
             [[nodiscard]] ValueTypeRef key_binding() const { return key_binding_; }
+            [[nodiscard]] bool replacement_pending() const noexcept { return replacement_pending_; }
+            void set_replacement_pending(bool pending) noexcept { replacement_pending_ = pending; }
+            [[nodiscard]] bool has_pending_replacement() const noexcept
+            {
+                return replacement_pending_ && tracking_.last_modified_time == MIN_DT;
+            }
+            [[nodiscard]] bool has_removed_slots() const noexcept { return removed_.any(); }
+            [[nodiscard]] DateTime delta_time() const noexcept { return delta_time_; }
             [[nodiscard]] const TSDataTracking &tracking() const noexcept { return tracking_; }
             [[nodiscard]] TSDataTracking &mutable_tracking() noexcept { return tracking_; }
             [[nodiscard]] const KeySlotStore &keys() const noexcept { return keys_; }
@@ -192,6 +200,12 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] bool slot_removed(std::size_t slot) const noexcept
             {
                 return slot < removed_.size() && removed_.test(slot);
+            }
+            /** Restore pending-replacement removal mask without opening a delta window. */
+            void restore_slot_removed(std::size_t slot, bool removed)
+            {
+                ensure_delta_capacity();
+                removed_.set(slot, removed);
             }
             [[nodiscard]] std::size_t next_added_slot(std::size_t previous) const noexcept
             {
@@ -296,11 +310,12 @@ namespace hgraph::ts_data_plan_factory_detail
                 return mutation_result(slot);
             }
 
-            void discard_contents(DateTime now)
+            void discard_contents(DateTime now, bool publish_replacement = false)
             {
                 prepare_delta(now);
                 for (std::size_t slot = 0; slot < slot_capacity(); ++slot)
                     if (slot_live(slot)) { static_cast<void>(remove_slot(slot, now)); }
+                if (publish_replacement && removed_.any()) { set_replacement_pending(true); }
                 tracking_.observers.notify_keys(now);
             }
 
@@ -308,7 +323,56 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 added_.reset();
                 removed_.reset();
+                set_replacement_pending(false);
                 delta_time_ = MIN_DT;
+            }
+
+            void reset_for_retired_clone(const TSSSlotStorage &source, DateTime cycle_time)
+            {
+                if (cycle_time == MIN_DT || source.delta_time_ != cycle_time) { return; }
+                for (std::size_t slot = 0; slot < slot_capacity(); ++slot)
+                    if (slot_live(slot)) { static_cast<void>(keys_.remove_slot(slot)); }
+                keys_.erase_pending();
+                reset_delta();
+
+                const auto capacity = source.slot_capacity();
+                std::vector<std::size_t> pre_slots;
+                std::vector<std::uint8_t> in_pre(capacity, 0);
+                for (std::size_t slot = 0; slot < capacity; ++slot)
+                {
+                    if ((source.slot_live(slot) && !source.slot_added(slot)) || source.slot_removed(slot))
+                    {
+                        pre_slots.push_back(slot);
+                        in_pre[slot] = 1;
+                    }
+                }
+                std::vector<std::size_t> pre_free;
+                pre_free.reserve(capacity - pre_slots.size());
+                std::vector<std::uint8_t> listed(capacity, 0);
+                for (const auto slot : source.keys().free_slots())
+                {
+                    if (slot < capacity && !in_pre[slot] && !listed[slot])
+                    {
+                        pre_free.push_back(slot);
+                        listed[slot] = 1;
+                    }
+                }
+                for (std::size_t slot = 0; slot < capacity; ++slot)
+                {
+                    if (!in_pre[slot] && !listed[slot])
+                    {
+                        pre_free.push_back(slot);
+                        listed[slot] = 1;
+                    }
+                }
+                reserve(capacity);
+                keys_.prepare_checkpoint_restore(pre_slots, pre_free);
+                for (const auto slot : pre_slots)
+                {
+                    keys_.restore_key_at_slot(slot, ValueView{source.key_binding(), source.key_at_slot(slot)});
+                }
+                keys_.restore_free_slots(pre_free);
+                tracking_.last_modified_time = pre_slots.empty() ? MIN_DT : cycle_time;
             }
 
             void add_slot_observer(SlotObserver *observer)
@@ -352,6 +416,18 @@ namespace hgraph::ts_data_plan_factory_detail
                     return;
                 }
 
+                if (has_pending_replacement())
+                {
+                    // Withdrawn by a replacement without publishing a delta:
+                    // carry the retired slots and removal mask into the first
+                    // publication cycle so delta-carried copies drop retired
+                    // members and resurrect surviving ones.
+                    added_.reset();
+                    delta_time_ = modified_time;
+                    ensure_delta_capacity();
+                    return;
+                }
+
                 keys_.erase_pending();
                 reset_delta();
                 delta_time_ = modified_time;
@@ -378,6 +454,7 @@ namespace hgraph::ts_data_plan_factory_detail
             sul::dynamic_bitset<>  added_{};
             sul::dynamic_bitset<>  removed_{};
             DateTime          delta_time_{MIN_DT};
+            bool              replacement_pending_{false};
         };
 
         class TSDSlotStorage
@@ -407,6 +484,7 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 return replacement_pending_ && tracking_.last_modified_time == MIN_DT;
             }
+            [[nodiscard]] DateTime delta_time() const noexcept { return delta_time_; }
             [[nodiscard]] const TSDataTracking &tracking() const noexcept { return tracking_; }
             [[nodiscard]] TSDataTracking &mutable_tracking() noexcept { return tracking_; }
             /**
@@ -814,12 +892,13 @@ namespace hgraph::ts_data_plan_factory_detail
                     // carry the retired slots and removal mask into the first
                     // publication cycle so reused keys replace child history
                     // and unrewritten keys are removed from delta-carried copies.
+                    const auto retired_time = delta_time_ != MIN_DT ? delta_time_ : modified_time;
                     for (const std::size_t slot : keys_.pending_erase_slots())
                     {
                         if (!keys_.slot_pending_erase(slot) || !slot_value_published(slot)) { continue; }
                         detail::invalidate_replaced_value(
                             TSDataView{element_type_, values_.value_memory(slot)},
-                            modified_time, /*publish_replacement=*/slot_removed(slot));
+                            retired_time, /*publish_replacement=*/slot_removed(slot));
                         value_published_.reset(slot);
                     }
                     added_.reset();
@@ -1823,6 +1902,26 @@ namespace hgraph::ts_data_plan_factory_detail
                 image.schema = view.schema();
                 image.last_modified_time = view.last_modified_time();
                 image.slot_capacity = store.slot_capacity();
+                if (store.has_pending_replacement() && store.keys().has_pending_erase() && store.has_removed_slots())
+                {
+                    image.payload = Value{true};
+                    const auto free = store.keys().free_slots();
+                    image.free_slots.assign(free.begin(), free.end());
+                    for (std::size_t slot = 0; slot < store.slot_capacity(); ++slot)
+                    {
+                        if (!store.keys().slot_pending_erase(slot)) { continue; }
+                        if (store.slot_removed(slot))
+                        {
+                            image.slots.push_back(slot);
+                            image.keys.emplace_back(store.key_binding(), store.key_at_slot(slot));
+                        }
+                        else
+                        {
+                            image.free_slots.push_back(slot);
+                        }
+                    }
+                    return image;
+                }
                 image.free_slots = store.keys().checkpoint_free_slots();
                 image.slots.reserve(store.size());
                 image.keys.reserve(store.size());
@@ -1892,7 +1991,16 @@ namespace hgraph::ts_data_plan_factory_detail
             static void checkpoint_validate(const TSDataView &view, const TSCheckpointImage &image, const TSCheckpointContext *)
             {
                 const auto &store = storage<TSSSlotStorage>(view.data());
-                validate_keys(view, image, store.keys(), store.key_binding());
+                const bool pending_replacement = image.payload.has_value();
+                if (pending_replacement)
+                {
+                    const auto *marker = image.payload.view().try_as<Bool>();
+                    if (marker == nullptr || !*marker ||
+                        image.last_modified_time != MIN_DT ||
+                        image.keys.empty())
+                        throw std::invalid_argument("set checkpoint pending-replacement metadata is invalid");
+                }
+                validate_keys(view, image, store.keys(), store.key_binding(), pending_replacement);
                 if (!image.children.empty() || !image.published.empty() ||
                     image.key_set_last_modified_time != MIN_DT)
                     throw std::invalid_argument("set checkpoint contains dictionary metadata");
@@ -1901,6 +2009,7 @@ namespace hgraph::ts_data_plan_factory_detail
             static void checkpoint_restore(const TSDataView &view, const TSCheckpointImage &image, const TSCheckpointContext *)
             {
                 auto &store = storage<TSSSlotStorage>(view.mutable_data());
+                const bool pending_replacement = image.payload.has_value();
                 store.reserve(image.slot_capacity);
                 store.keys().prepare_checkpoint_restore(image.slots, image.free_slots);
                 for (std::size_t i = 0; i < image.keys.size(); ++i)
@@ -1908,6 +2017,15 @@ namespace hgraph::ts_data_plan_factory_detail
                 store.keys().restore_free_slots(image.free_slots);
                 store.mutable_tracking().last_modified_time = image.last_modified_time;
                 store.reset_delta();
+                if (pending_replacement)
+                {
+                    for (const auto slot : image.slots)
+                    {
+                        static_cast<void>(store.keys().remove_slot(slot));
+                        store.restore_slot_removed(slot, true);
+                    }
+                    store.set_replacement_pending(true);
+                }
             }
 
             [[nodiscard]] static const TSCheckpointOps &checkpoint_ops() noexcept
@@ -1927,8 +2045,12 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 initialise_tss_common(schema, plan, key_binding, true);
                 static const detail::TSDataOwnershipOps ownership{
-                    .discard_contents = [](const void *, void *memory, DateTime now, bool) {
-                        storage<TSSSlotStorage>(memory).discard_contents(now);
+                    .discard_contents = [](const void *, void *memory, DateTime now, bool publish_replacement) {
+                        storage<TSSSlotStorage>(memory).discard_contents(now, publish_replacement);
+                    },
+                    .prepare_retired_clone = [](const void *, const void *src, void *dst, DateTime cycle_time) {
+                        storage<TSSSlotStorage>(dst).reset_for_retired_clone(
+                            storage<TSSSlotStorage>(src), cycle_time);
                     },
                 };
                 set_ops.ownership_ops = &ownership;
@@ -2032,7 +2154,7 @@ namespace hgraph::ts_data_plan_factory_detail
             }
 
             [[nodiscard]] static TSCheckpointImage capture_retired_child_checkpoint(
-                const TSDataView &child_view, bool publish_replacement)
+                const TSDataView &child_view, DateTime retired_time, bool publish_replacement)
             {
                 TSCheckpointContext scratch_context{
                     .capture_reference = [](const TimeSeriesReference &) -> TSReferenceCheckpointImage {
@@ -2043,7 +2165,10 @@ namespace hgraph::ts_data_plan_factory_detail
                 const auto raw = capture_ts_checkpoint(child_view, &scratch_context);
                 TSData scratch{child_view.type_ref()};
                 ts_checkpoint_detail::restore_validated(scratch.view(), raw, &scratch_context);
-                const auto now = raw.last_modified_time != MIN_DT ? raw.last_modified_time : MIN_ST;
+                const auto now = retired_time != MIN_DT
+                                     ? retired_time
+                                     : (raw.last_modified_time != MIN_DT ? raw.last_modified_time : MIN_ST);
+                detail::prepare_retired_clone(child_view, scratch.view(), now);
                 detail::invalidate_replaced_value(scratch.view(), now, publish_replacement);
                 return capture_ts_checkpoint(scratch.view(), &scratch_context);
             }
@@ -2074,7 +2199,7 @@ namespace hgraph::ts_data_plan_factory_detail
                         image.keys.emplace_back(store.key_binding(), store.key_at_slot(slot));
                         const TSDataView child_view{self.dict_layout.element_type, store.child_at_slot(slot)};
                         auto child = store.slot_value_published(slot)
-                                         ? capture_retired_child_checkpoint(child_view, store.slot_removed(slot))
+                                         ? capture_retired_child_checkpoint(child_view, store.delta_time(), store.slot_removed(slot))
                                          : capture_ts_checkpoint(child_view, context);
                         image.children.push_back(std::move(child));
                         image.published.push_back(store.slot_removed(slot));
