@@ -1784,6 +1784,335 @@ TEST_CASE("a withdrawn window or dynamic list reads invalid and unmodified with 
     }
 }
 
+template <typename T> struct UnionCollection {
+    static Port<T> compose(Wiring &w, Port<T> lhs, Port<T> rhs) {
+        return wire<stdlib::union_>(w, lhs, rhs).template as<T>();
+    }
+};
+
+using UnionBooks = UnionCollection<Book>;
+
+template <typename Collection, typename Result, bool direct, bool has_zero = true> struct ReduceSelectedUnion {
+    static Port<Result> compose(Wiring &w, Port<N> choice, Port<Collection> left, Port<Collection> right,
+                                Port<Result> zero) {
+        const auto selected = wire<SelectOrInvalidate<Collection>>(w, choice, left, right).template as<REF<Collection>>();
+        if constexpr (direct) {
+            return {w, compiled::reduce_(w, selected.erased(), compile_subgraph<UnionCollection<Result>>(w),
+                                         has_zero ? std::optional<WiringPortRef>{zero.erased()} : std::nullopt,
+                                         compiled::ReduceOrder::Associative)};
+        } else if constexpr (has_zero) {
+            return wire<stdlib::reduce_>(w, fn<UnionCollection<Result>>(), selected, zero).template as<Result>();
+        } else {
+            return wire<stdlib::reduce_>(w, fn<UnionCollection<Result>>(), selected).template as<Result>();
+        }
+    }
+};
+
+template <typename Collection, bool direct, bool has_zero = true>
+using ReduceSelectedBookUnion = ReduceSelectedUnion<Collection, Book, direct, has_zero>;
+
+struct ObserveBookValidity {
+    static void eval(In<"step", N> step,
+                     In<"book", Book, InputActivity::Passive, InputValidity::Unchecked> book,
+                     Out<TS<Str>> out) {
+        static_cast<void>(step);
+        out.set(std::string{book.valid() ? "valid" : "invalid"} + ":" +
+                (book.modified() ? "mod" : "unmod") + ":" +
+                std::to_string(book.valid() ? book.size() : std::size_t{0}));
+    }
+};
+
+struct ObserveSetValidity {
+    static void eval(In<"step", N> step,
+                     In<"items", TSS<Int>, InputActivity::Passive, InputValidity::Unchecked> items,
+                     Out<TS<Str>> out) {
+        static_cast<void>(step);
+        out.set(std::string{items.valid() ? "valid" : "invalid"} + ":" +
+                (items.modified() ? "mod" : "unmod") + ":" +
+                std::to_string(items.valid() ? items.size() : std::size_t{0}));
+    }
+};
+
+struct ObserveNestedBookChildren {
+    static void eval(In<"step", N> step,
+                     In<"books", TSD<Int, Book>, InputActivity::Passive, InputValidity::Unchecked> books,
+                     Out<TS<Str>> out) {
+        static_cast<void>(step);
+        if (!books.valid()) {
+            out.set(std::string{"invalid:"} + (books.modified() ? "mod" : "unmod"));
+            return;
+        }
+        std::string summary = std::string{"valid:"} + (books.modified() ? "mod:" : "unmod:") +
+                              std::to_string(books.size());
+        for (const Int key : {Int{7}, Int{8}}) {
+            if (books.contains(key)) {
+                const auto child = books.at(key);
+                summary += "|" + std::to_string(key) + "=" +
+                           (child.valid() ? ("valid:" + std::to_string(child.size())) : "invalid");
+            }
+        }
+        out.set(std::move(summary));
+    }
+};
+
+template <bool direct, bool has_zero = true> struct ObserveSelectedBookUnionValidity {
+    static Port<TS<Str>> compose(Wiring &w, Port<N> step, Port<N> choice, Port<TSD<Int, Book>> left,
+                                 Port<TSD<Int, Book>> right, Port<Book> zero) {
+        auto reduced = ReduceSelectedBookUnion<TSD<Int, Book>, direct, has_zero>::compose(w, choice, left, right, zero);
+        return wire<ObserveBookValidity>(w, step, reduced).template as<TS<Str>>();
+    }
+};
+
+template <bool direct> struct ObserveSelectedSetUnionOmittedZero {
+    static Port<TS<Str>> compose(Wiring &w, Port<N> step, Port<N> choice, Port<TSD<Int, TSS<Int>>> left,
+                                 Port<TSD<Int, TSS<Int>>> right, Port<TSS<Int>> zero) {
+        auto reduced = ReduceSelectedUnion<TSD<Int, TSS<Int>>, TSS<Int>, direct, false>::compose(
+            w, choice, left, right, zero);
+        return wire<ObserveSetValidity>(w, step, reduced).template as<TS<Str>>();
+    }
+};
+
+template <bool direct> struct ObserveSelectedNestedBookUnion {
+    static Port<TS<Str>> compose(Wiring &w, Port<N> step, Port<N> choice, Port<TSD<Int, TSD<Int, Book>>> left,
+                                 Port<TSD<Int, TSD<Int, Book>>> right, Port<TSD<Int, Book>> zero) {
+        auto reduced = ReduceSelectedUnion<TSD<Int, TSD<Int, Book>>, TSD<Int, Book>, direct, true>::compose(
+            w, choice, left, right, zero);
+        return wire<ObserveNestedBookChildren>(w, step, reduced).template as<TS<Str>>();
+    }
+};
+
+TEST_CASE("compiled associative reduce with dictionary union samples the first live tick after REF withdrawal",
+          "[associative-reduce-1929]") {
+    stdlib::register_standard_operators();
+    using Outer = TSD<Int, Book>;
+    const auto empty_book = dict_delta<Int, N>({});
+    const auto zero = values<Value>(empty_book);
+
+    // Cycle 0: withdrawn (empty REF), while ``left`` publishes ``{0: {1: 1}, 1: {3: 3}}``.
+    // Cycle 1: select ``left`` -> samples both live inner dictionaries -> ``{1: 1, 3: 3}``.
+    // Cycle 2: inner dictionary 0 updates key 1 -> 11 and adds key 2 -> 2.
+    // Cycle 3: withdraw again (empty REF) -> returns to empty zero (removes 1, 2, 3).
+    // Cycle 4: while withdrawn, inner dictionary 1 updates -> must not leak.
+    // Cycle 5: re-select ``left`` -> samples live ``{1: 11, 2: 2, 3: 33, 4: 4}``.
+    // Cycle 6: inner dictionary 1 removes key 3.
+    const auto left = values<Value>(
+        dict_delta<Int, Book>({{0, dict_delta<Int, N>({{1, 1}})}, {1, dict_delta<Int, N>({{3, 3}})}}),
+        none,
+        dict_delta<Int, Book>({{0, dict_delta<Int, N>({{1, 11}, {2, 2}})}}),
+        none,
+        dict_delta<Int, Book>({{1, dict_delta<Int, N>({{3, 33}, {4, 4}})}}),
+        none,
+        dict_delta<Int, Book>({{1, dict_delta<Int, N>({}, {3})}}));
+    const auto right = values<Value>(
+        dict_delta<Int, Book>({{0, dict_delta<Int, N>({{10, 10}})}, {1, dict_delta<Int, N>({{20, 20}})}}),
+        none, none, none, none, none,
+        dict_delta<Int, Book>({{0, dict_delta<Int, N>({{10, 100}})}}));
+    const auto choice = values<Int>(2, 0, none, 2, none, 0, none);
+    const auto expected = values<Value>(
+        empty_book,
+        dict_delta<Int, N>({{1, 1}, {3, 3}}),
+        dict_delta<Int, N>({{1, 11}, {2, 2}}),
+        dict_delta<Int, N>({}, {1, 2, 3}),
+        none,
+        dict_delta<Int, N>({{1, 11}, {2, 2}, {3, 33}, {4, 4}}),
+        dict_delta<Int, N>({}, {3}));
+
+    CHECK_OUTPUT((eval_node<ReduceSelectedBookUnion<Outer, true>>(choice, left, right, zero)), expected);
+    CHECK_OUTPUT((eval_node<ReduceSelectedBookUnion<Outer, false>>(choice, left, right, zero)), expected);
+
+    // Selector invalidation (choice == 3) withdraws the same way as an empty REF.
+    CHECK_OUTPUT((eval_node<ReduceSelectedBookUnion<Outer, false>>(
+                     values<Int>(3, 0, none, 3, none, 0, none), left, right, zero)),
+                 expected);
+
+    // Live -> withdraw -> select a different previously published dictionary -> live tick.
+    CHECK_OUTPUT((eval_node<ReduceSelectedBookUnion<Outer, false>>(
+                     values<Int>(0, 2, 1, none, none, none, none), left, right, zero)),
+                 values<Value>(
+                     dict_delta<Int, N>({{1, 1}, {3, 3}}),
+                     dict_delta<Int, N>({}, {1, 3}),
+                     dict_delta<Int, N>({{10, 10}, {20, 20}}),
+                     none, none, none,
+                     dict_delta<Int, N>({{10, 100}})));
+
+    // Singleton dictionary after withdrawal with both empty and non-empty explicit zero.
+    const auto right_short = values<Value>(
+        dict_delta<Int, Book>({{0, dict_delta<Int, N>({{10, 10}})}, {1, dict_delta<Int, N>({{20, 20}})}}));
+    const auto singleton = values<Value>(
+        dict_delta<Int, Book>({{0, dict_delta<Int, N>({{1, 1}})}}),
+        none,
+        dict_delta<Int, Book>({{0, dict_delta<Int, N>({{1, 2}, {5, 5}})}}));
+    CHECK_OUTPUT((eval_node<ReduceSelectedBookUnion<Outer, false>>(
+                     values<Int>(2, 0, none), singleton, right_short, zero)),
+                 values<Value>(
+                     empty_book,
+                     dict_delta<Int, N>({{1, 1}}),
+                     dict_delta<Int, N>({{1, 2}, {5, 5}})));
+    CHECK_OUTPUT((eval_node<ReduceSelectedBookUnion<Outer, false>>(
+                     values<Int>(2, 0, none), singleton, right_short,
+                     values<Value>(dict_delta<Int, N>({{9, 9}})))),
+                 values<Value>(
+                     dict_delta<Int, N>({{9, 9}}),
+                     dict_delta<Int, N>({{1, 1}}),
+                     dict_delta<Int, N>({{1, 2}, {5, 5}})));
+
+    // Capacity growth (2 -> 3 keys), shrink (3 -> 2), re-grow (2 -> 3), withdraw, and re-select.
+    const auto growing = values<Value>(
+        dict_delta<Int, Book>({{0, dict_delta<Int, N>({{1, 1}})}, {1, dict_delta<Int, N>({{2, 2}})}}),
+        dict_delta<Int, Book>({{2, dict_delta<Int, N>({{3, 3}})}}),
+        dict_delta<Int, Book>({}, {2}),
+        dict_delta<Int, Book>({{2, dict_delta<Int, N>({{4, 4}})}}),
+        none,
+        none,
+        dict_delta<Int, Book>({{1, dict_delta<Int, N>({{2, 22}})}}));
+    CHECK_OUTPUT((eval_node<ReduceSelectedBookUnion<Outer, false>>(
+                     values<Int>(0, none, none, none, 2, 0, none), growing, right, zero)),
+                 values<Value>(
+                     dict_delta<Int, N>({{1, 1}, {2, 2}}),
+                     dict_delta<Int, N>({{1, 1}, {2, 2}, {3, 3}}),
+                     dict_delta<Int, N>({}, {3}),
+                     dict_delta<Int, N>({{4, 4}}),
+                     dict_delta<Int, N>({}, {1, 2, 4}),
+                     dict_delta<Int, N>({{1, 1}, {2, 2}, {4, 4}}),
+                     dict_delta<Int, N>({{2, 22}})));
+
+    // Omitted zero: withdrawn stays invalid, first live selection publishes union, withdraw clears.
+    CHECK_OUTPUT((eval_node<ReduceSelectedBookUnion<Outer, false, false>>(
+                     values<Int>(2, 0, none, 2, none, 0, none), left, right, zero)),
+                 values<Value>(
+                     none,
+                     dict_delta<Int, N>({{1, 1}, {3, 3}}),
+                     dict_delta<Int, N>({{1, 11}, {2, 2}}),
+                     dict_delta<Int, N>({}, {1, 2, 3}),
+                     none,
+                     dict_delta<Int, N>({{1, 11}, {2, 2}, {3, 33}, {4, 4}}),
+                     dict_delta<Int, N>({}, {3})));
+
+    // Dynamic TSL of dictionaries through a REF selector after withdrawal.
+    const auto list_left = values<Value>(
+        dynamic_list_delta<Book>({{0, dict_delta<Int, N>({{1, 1}})}, {1, dict_delta<Int, N>({{3, 3}})}}, {}, 2),
+        none,
+        dynamic_list_delta<Book>({{0, dict_delta<Int, N>({{1, 11}, {2, 2}})}}, {}, 2));
+    const auto list_right = values<Value>(
+        dynamic_list_delta<Book>({{0, dict_delta<Int, N>({{10, 10}})}}, {}, 1));
+    CHECK_OUTPUT((eval_node<ReduceSelectedBookUnion<TSL<Book>, false>>(
+                     values<Int>(2, 0, none), list_left, list_right, zero)),
+                 values<Value>(
+                     empty_book,
+                     dict_delta<Int, N>({{1, 1}, {3, 3}}),
+                     dict_delta<Int, N>({{1, 11}, {2, 2}})));
+
+    // Empty-zero to empty-union transition must preserve validity of the keyed publication snapshot.
+    const auto empty_inner_outer = values<Value>(
+        dict_delta<Int, Book>({{0, empty_book}, {1, empty_book}}),
+        none,
+        dict_delta<Int, Book>({{0, dict_delta<Int, N>({{7, 7}})}}));
+    CHECK_OUTPUT((eval_node<ObserveSelectedBookUnionValidity<false, true>>(
+                     values<Int>(0, 1, 2), values<Int>(2, 0, none), empty_inner_outer, right_short, zero)),
+                 values<Str>("valid:mod:0", "valid:unmod:0", "valid:mod:1"));
+
+    // P1: Omitted zero over a valid empty dictionary result must become invalid
+    // while withdrawn (both cycles) and publish the first live sample on re-selection.
+    const auto empty_pair = values<Value>(dict_delta<Int, Book>({{0, empty_book}, {1, empty_book}}));
+    const auto p1_choice = values<Int>(0, 2, none, 0);
+    const auto p1_steps = values<Int>(0, 1, 2, 3);
+    const auto p1_expected_obs = values<Str>("valid:mod:0", "invalid:mod:0", "invalid:unmod:0", "valid:mod:0");
+    const auto p1_expected_ticks = values<Value>(empty_book, none, none, empty_book);
+    CHECK_OUTPUT((eval_node<ObserveSelectedBookUnionValidity<true, false>>(
+                     p1_steps, p1_choice, empty_pair, right_short, zero)),
+                 p1_expected_obs);
+    CHECK_OUTPUT((eval_node<ObserveSelectedBookUnionValidity<false, false>>(
+                     p1_steps, p1_choice, empty_pair, right_short, zero)),
+                 p1_expected_obs);
+    CHECK_OUTPUT((eval_node<ReduceSelectedBookUnion<Outer, true, false>>(p1_choice, empty_pair, right_short, zero)),
+                 p1_expected_ticks);
+    CHECK_OUTPUT((eval_node<ReduceSelectedBookUnion<Outer, false, false>>(p1_choice, empty_pair, right_short, zero)),
+                 p1_expected_ticks);
+
+    // P1 through an already-active publication snapshot (2 -> 1 activates snapshot, then withdraw -> hold -> re-select).
+    const auto shrink_then_withdraw = values<Value>(
+        dict_delta<Int, Book>({{0, empty_book}, {1, empty_book}}),
+        dict_delta<Int, Book>({}, {1}),
+        none, none,
+        dict_delta<Int, Book>({{1, empty_book}}));
+    CHECK_OUTPUT((eval_node<ObserveSelectedBookUnionValidity<false, false>>(
+                     values<Int>(0, 1, 2, 3, 4), values<Int>(0, none, 2, none, 0),
+                     shrink_then_withdraw, right_short, zero)),
+                 values<Str>("valid:mod:0", "valid:unmod:0", "invalid:mod:0", "invalid:unmod:0", "valid:mod:0"));
+
+    // P1 with omitted zero and non-empty result: preserves withdrawal delta and exposes invalidity while withdrawn.
+    const auto non_empty_pair = values<Value>(
+        dict_delta<Int, Book>({{0, dict_delta<Int, N>({{1, 1}})}, {1, dict_delta<Int, N>({{3, 3}})}}));
+    CHECK_OUTPUT((eval_node<ObserveSelectedBookUnionValidity<true, false>>(
+                     p1_steps, p1_choice, non_empty_pair, right_short, zero)),
+                 values<Str>("valid:mod:2", "invalid:mod:0", "invalid:unmod:0", "valid:mod:2"));
+    CHECK_OUTPUT((eval_node<ObserveSelectedBookUnionValidity<false, false>>(
+                     p1_steps, p1_choice, non_empty_pair, right_short, zero)),
+                 values<Str>("valid:mod:2", "invalid:mod:0", "invalid:unmod:0", "valid:mod:2"));
+    CHECK_OUTPUT((eval_node<ReduceSelectedBookUnion<Outer, false, false>>(
+                     p1_choice, non_empty_pair, right_short, zero)),
+                 values<Value>(
+                     dict_delta<Int, N>({{1, 1}, {3, 3}}),
+                     dict_delta<Int, N>({}, {1, 3}),
+                     none,
+                     dict_delta<Int, N>({{1, 1}, {3, 3}})));
+
+    // P1 for set outputs (TSS) with omitted zero: both empty and non-empty sets.
+    const auto empty_set = set_delta<Int>({}, {});
+    const auto empty_set_pair = values<Value>(dict_delta<Int, TSS<Int>>({{0, empty_set}, {1, empty_set}}));
+    const auto set_zero = values<Value>(empty_set);
+    CHECK_OUTPUT((eval_node<ObserveSelectedSetUnionOmittedZero<true>>(
+                     p1_steps, p1_choice, empty_set_pair, empty_set_pair, set_zero)),
+                 p1_expected_obs);
+    CHECK_OUTPUT((eval_node<ObserveSelectedSetUnionOmittedZero<false>>(
+                     p1_steps, p1_choice, empty_set_pair, empty_set_pair, set_zero)),
+                 p1_expected_obs);
+    CHECK_OUTPUT((eval_node<ReduceSelectedUnion<TSD<Int, TSS<Int>>, TSS<Int>, false, false>>(
+                     p1_choice, empty_set_pair, empty_set_pair, set_zero)),
+                 values<Value>(empty_set, none, none, empty_set));
+    const auto live_set_pair = values<Value>(
+        dict_delta<Int, TSS<Int>>({{0, set_delta<Int>({1}, {})}, {1, set_delta<Int>({3}, {})}}));
+    CHECK_OUTPUT((eval_node<ReduceSelectedUnion<TSD<Int, TSS<Int>>, TSS<Int>, false, false>>(
+                     p1_choice, live_set_pair, empty_set_pair, set_zero)),
+                 values<Value>(set_delta<Int>({1, 3}, {}), set_delta<Int>({}, {1, 3}), none,
+                               set_delta<Int>({1, 3}, {})));
+
+    // P2: Explicit zero {} with nested empty dictionaries {0: {7: {}}, 1: {8: {}}}.
+    // Re-selection must preserve both children at keys 7 and 8 as valid empty dictionaries.
+    using NestedBook = TSD<Int, Book>;
+    const auto empty_nested = dict_delta<Int, Book>({});
+    const auto nested_zero = values<Value>(empty_nested);
+    const auto nested_left = values<Value>(
+        dict_delta<Int, NestedBook>({
+            {0, dict_delta<Int, Book>({{7, empty_book}})},
+            {1, dict_delta<Int, Book>({{8, empty_book}})},
+        }),
+        none, none,
+        dict_delta<Int, NestedBook>({
+            {0, dict_delta<Int, Book>({{7, dict_delta<Int, N>({{1, 10}})}})},
+        }));
+    const auto nested_right = values<Value>(empty_nested);
+    const auto p2_choice = values<Int>(0, 2, 0, none);
+    const auto p2_expected_obs = values<Str>(
+        "valid:mod:2|7=valid:0|8=valid:0",
+        "valid:mod:0",
+        "valid:mod:2|7=valid:0|8=valid:0",
+        "valid:mod:2|7=valid:1|8=valid:0");
+    CHECK_OUTPUT((eval_node<ObserveSelectedNestedBookUnion<true>>(
+                     p1_steps, p2_choice, nested_left, nested_right, nested_zero)),
+                 p2_expected_obs);
+    CHECK_OUTPUT((eval_node<ObserveSelectedNestedBookUnion<false>>(
+                     p1_steps, p2_choice, nested_left, nested_right, nested_zero)),
+                 p2_expected_obs);
+    CHECK_OUTPUT((eval_node<ReduceSelectedUnion<TSD<Int, NestedBook>, NestedBook, false, true>>(
+                     p2_choice, nested_left, nested_right, nested_zero)),
+                 values<Value>(
+                     dict_delta<Int, Book>({{7, empty_book}, {8, empty_book}}),
+                     dict_delta<Int, Book>({}, {7, 8}),
+                     dict_delta<Int, Book>({{7, empty_book}, {8, empty_book}}),
+                     dict_delta<Int, Book>({{7, dict_delta<Int, N>({{1, 10}})}})));
+}
+
 TEST_CASE("compiled ordered reduce follows a zero designation that moves between unpublished outputs",
           "[ordered-reduce-review-r5]") {
     stdlib::register_standard_operators();
