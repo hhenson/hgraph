@@ -143,6 +143,33 @@ namespace hgraph::ts_data_plan_factory_detail
             };
         }
 
+        [[nodiscard]] std::vector<std::size_t> complement_free_slots(
+            std::size_t capacity, const KeySlotStore &source_keys, const std::vector<std::uint8_t> &claimed)
+        {
+            std::vector<std::size_t> free_slots;
+            std::size_t claimed_count = 0;
+            for (const auto c : claimed) { claimed_count += c; }
+            free_slots.reserve(capacity - claimed_count);
+            std::vector<std::uint8_t> listed(capacity, 0);
+            for (const auto slot : source_keys.free_slots())
+            {
+                if (slot < capacity && !claimed[slot] && !listed[slot])
+                {
+                    free_slots.push_back(slot);
+                    listed[slot] = 1;
+                }
+            }
+            for (std::size_t slot = 0; slot < capacity; ++slot)
+            {
+                if (!claimed[slot] && !listed[slot])
+                {
+                    free_slots.push_back(slot);
+                    listed[slot] = 1;
+                }
+            }
+            return free_slots;
+        }
+
         class TSSSlotStorage
         {
           public:
@@ -329,7 +356,11 @@ namespace hgraph::ts_data_plan_factory_detail
 
             void reset_for_retired_clone(const TSSSlotStorage &source, DateTime cycle_time)
             {
-                if (cycle_time == MIN_DT || source.delta_time_ != cycle_time) { return; }
+                if (cycle_time == MIN_DT || source.delta_time_ != cycle_time ||
+                    source.tracking_.last_modified_time == MIN_DT)
+                {
+                    return;
+                }
                 for (std::size_t slot = 0; slot < slot_capacity(); ++slot)
                     if (slot_live(slot)) { static_cast<void>(keys_.remove_slot(slot)); }
                 keys_.erase_pending();
@@ -340,31 +371,14 @@ namespace hgraph::ts_data_plan_factory_detail
                 std::vector<std::uint8_t> in_pre(capacity, 0);
                 for (std::size_t slot = 0; slot < capacity; ++slot)
                 {
-                    if ((source.slot_live(slot) && !source.slot_added(slot)) || source.slot_removed(slot))
+                    if (source.slot_occupied(slot) &&
+                        ((source.slot_live(slot) && !source.slot_added(slot)) || source.slot_removed(slot)))
                     {
                         pre_slots.push_back(slot);
                         in_pre[slot] = 1;
                     }
                 }
-                std::vector<std::size_t> pre_free;
-                pre_free.reserve(capacity - pre_slots.size());
-                std::vector<std::uint8_t> listed(capacity, 0);
-                for (const auto slot : source.keys().free_slots())
-                {
-                    if (slot < capacity && !in_pre[slot] && !listed[slot])
-                    {
-                        pre_free.push_back(slot);
-                        listed[slot] = 1;
-                    }
-                }
-                for (std::size_t slot = 0; slot < capacity; ++slot)
-                {
-                    if (!in_pre[slot] && !listed[slot])
-                    {
-                        pre_free.push_back(slot);
-                        listed[slot] = 1;
-                    }
-                }
+                const auto pre_free = complement_free_slots(capacity, source.keys(), in_pre);
                 reserve(capacity);
                 keys_.prepare_checkpoint_restore(pre_slots, pre_free);
                 for (const auto slot : pre_slots)
@@ -810,6 +824,24 @@ namespace hgraph::ts_data_plan_factory_detail
                 membership_removed_.reset();
                 set_replacement_pending(false);
                 delta_time_ = MIN_DT;
+            }
+
+            void clear_for_retired_clone() noexcept
+            {
+                for (std::size_t slot = 0; slot < slot_capacity(); ++slot)
+                {
+                    if (!slot_live(slot)) { continue; }
+                    detail::stop_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
+                    static_cast<void>(keys_.remove_slot(slot));
+                }
+                for (const std::size_t slot : keys_.pending_erase_slots())
+                {
+                    if (!keys_.slot_pending_erase(slot)) { continue; }
+                    detail::invalidate_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
+                }
+                keys_.erase_pending();
+                value_published_.reset();
+                reset_delta();
             }
 
             void add_slot_observer(SlotObserver *observer)
@@ -2141,11 +2173,71 @@ namespace hgraph::ts_data_plan_factory_detail
                     .discard_contents = [](const void *, void *memory, DateTime now, bool publish_replacement) {
                         storage<TSDSlotStorage>(memory).discard_contents(now, publish_replacement);
                     },
+                    .prepare_retired_clone = &prepare_retired_clone,
                 };
                 return ops;
             }
 
           private:
+            [[nodiscard]] static TSCheckpointContext make_scratch_checkpoint_context() noexcept
+            {
+                return TSCheckpointContext{
+                    .capture_reference = [](const TimeSeriesReference &) -> TSReferenceCheckpointImage {
+                        return TSReferenceCheckpointImage{.kind = TSReferenceCheckpointKind::Empty};
+                    },
+                    .restore_reference = [](const TSDataView &, const TSReferenceCheckpointImage &) {},
+                };
+            }
+
+            static void prepare_retired_clone(const void *context, const void *src_memory,
+                                              void *dst_memory, DateTime cycle_time)
+            {
+                const auto &self = *static_cast<const TSDContext *>(context);
+                const auto &src = storage<TSDSlotStorage>(src_memory);
+                auto &dst = storage<TSDSlotStorage>(dst_memory);
+                if (cycle_time == MIN_DT || src.delta_time() != cycle_time ||
+                    src.tracking().last_modified_time == MIN_DT)
+                {
+                    return;
+                }
+                dst.clear_for_retired_clone();
+
+                const auto capacity = src.slot_capacity();
+                std::vector<std::size_t> pre_slots;
+                std::vector<std::uint8_t> in_pre(capacity, 0);
+                for (std::size_t slot = 0; slot < capacity; ++slot)
+                {
+                    if (src.slot_occupied(slot) &&
+                        ((src.slot_live(slot) && src.slot_value_published(slot) && !src.slot_added(slot)) ||
+                         src.slot_removed(slot)))
+                    {
+                        pre_slots.push_back(slot);
+                        in_pre[slot] = 1;
+                    }
+                }
+                const auto pre_free = complement_free_slots(capacity, src.keys(), in_pre);
+                dst.reserve(capacity);
+                dst.keys().prepare_checkpoint_restore(pre_slots, pre_free);
+                auto scratch_context = make_scratch_checkpoint_context();
+                for (const auto slot : pre_slots)
+                {
+                    dst.keys().restore_key_at_slot(slot, ValueView{src.key_binding(), src.key_at_slot(slot)});
+                    const TSDataView src_child{self.dict_layout.element_type, src.child_at_slot(slot)};
+                    TSDataView dst_child{self.dict_layout.element_type, dst.child_memory_for_write(slot)};
+                    detail::attach_owned_ts_data_parent(
+                        dst_child.borrowed_ref(), TSDataView{self.root_type, dst_memory}, slot);
+                    const auto child_raw = capture_ts_checkpoint(src_child, &scratch_context);
+                    ts_checkpoint_detail::restore_validated(dst_child, child_raw, &scratch_context);
+                    detail::prepare_retired_clone(src_child, dst_child, cycle_time);
+                    dst.restore_slot_published(slot, true);
+                }
+                dst.keys().restore_free_slots(pre_free);
+                const auto stamp = pre_slots.empty() ? MIN_DT : cycle_time;
+                dst.mutable_tracking().last_modified_time = stamp;
+                dst.mutable_key_set_tracking().last_modified_time = stamp;
+                dst.reset_delta();
+            }
+
             [[nodiscard]] static bool checkpoint_eligible(const TSDataView &view, const TSCheckpointContext *context)
             {
                 const auto &self = *static_cast<const TSDContext *>(view.ops().context);
@@ -2156,12 +2248,7 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] static TSCheckpointImage capture_retired_child_checkpoint(
                 const TSDataView &child_view, DateTime retired_time, bool publish_replacement)
             {
-                TSCheckpointContext scratch_context{
-                    .capture_reference = [](const TimeSeriesReference &) -> TSReferenceCheckpointImage {
-                        return TSReferenceCheckpointImage{.kind = TSReferenceCheckpointKind::Empty};
-                    },
-                    .restore_reference = [](const TSDataView &, const TSReferenceCheckpointImage &) {},
-                };
+                auto scratch_context = make_scratch_checkpoint_context();
                 const auto raw = capture_ts_checkpoint(child_view, &scratch_context);
                 TSData scratch{child_view.type_ref()};
                 ts_checkpoint_detail::restore_validated(scratch.view(), raw, &scratch_context);

@@ -1778,6 +1778,245 @@ namespace
         }
     };
 
+    Str format_nested_set_dict_all_keys(const TSDataView &data)
+    {
+        auto outer = data.as_dict();
+        std::vector<Int> outer_keys;
+        for (const auto &k : outer.keys()) { outer_keys.push_back(k.checked_as<Int>()); }
+        std::sort(outer_keys.begin(), outer_keys.end());
+        Str result = "{";
+        for (std::size_t i = 0; i < outer_keys.size(); ++i)
+        {
+            if (i != 0) { result += ';'; }
+            result += std::to_string(outer_keys[i]) + ":{";
+            const auto inner_view = outer.at(Value{outer_keys[i]}.view());
+            auto inner = inner_view.as_dict();
+            std::vector<Int> inner_keys;
+            for (const auto &ik : inner.keys()) { inner_keys.push_back(ik.checked_as<Int>()); }
+            std::sort(inner_keys.begin(), inner_keys.end());
+            for (std::size_t j = 0; j < inner_keys.size(); ++j)
+            {
+                if (j != 0) { result += ';'; }
+                const auto leaf_view = inner.at(Value{inner_keys[j]}.view());
+                result += std::to_string(inner_keys[j]) + ":" + format_int_set(leaf_view.as_set());
+            }
+            result += '}';
+        }
+        result += '}';
+        return result;
+    }
+
+    void write_nested_set_entry_data(const TSDataView &data, DateTime now, Int outer_key, Int inner_key,
+                                     std::initializer_list<Int> items)
+    {
+        Value target = make_int_set_value(items);
+        auto inner = data.as_dict().begin_mutation(now).at(Value{outer_key}.view());
+        auto leaf = inner.as_dict().begin_mutation(now).at(Value{inner_key}.view());
+        static_cast<void>(leaf.begin_mutation(now).copy_value_from(target.view()));
+    }
+
+    struct WriteAndEraseInnerAndOuterSetInWithdrawalCycle
+    {
+        static constexpr auto name = "write_and_erase_inner_and_outer_set_in_withdrawal_cycle";
+
+        static void eval(In<"step", TS<Int>> step, GlobalStateView gs, Out<NestedSwitchSetDict> out)
+        {
+            switch (step.value())
+            {
+            case 0:
+                static_cast<void>(out[Int{1}][Int{10}].add(Int{1}));
+                return;
+            case 1:
+                static_cast<void>(out[Int{1}][Int{10}].add(Int{2}));
+                static_cast<void>(out[Int{2}][Int{20}].add(Int{20}));
+                return;
+            case 2:
+                if (!gs.contains("nested_inner_erase_pass1_done"))
+                {
+                    gs.set("nested_inner_erase_pass1_done", Value{true});
+                    // Modify published inner key 10 (remove 1, add 99), erase inner key 10,
+                    // then erase outer key 1 — all in the withdrawal cycle before reload.
+                    static_cast<void>(out[Int{1}][Int{10}].remove(Int{1}));
+                    static_cast<void>(out[Int{1}][Int{10}].add(Int{99}));
+                    static_cast<void>(out[Int{1}].erase(Int{10}));
+                    static_cast<void>(out.erase(Int{1}));
+                }
+                return;
+            case 3:
+                static_cast<void>(out[Int{1}][Int{20}].add(Int{200}));
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    struct EmitPeerKeyAfterInnerErase
+    {
+        static constexpr auto name = "emit_peer_key_after_inner_erase";
+
+        static void eval(In<"book", NestedSwitchSetDict, InputActivity::Active, InputValidity::Unchecked> /*book*/,
+                         In<"step", TS<Int>> step, GlobalStateView gs, Out<TS<Int>> out)
+        {
+            if (step.value() == 2 && !gs.contains("nested_inner_erase_paused_once"))
+            {
+                gs.set("nested_inner_erase_paused_once", Value{true});
+                out.set(Int{1});
+            }
+        }
+    };
+
+    struct NestedInnerEraseWithdrawalBranch
+    {
+        static Port<NestedSwitchSetDict> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            auto book = wire<WriteAndEraseInnerAndOuterSetInWithdrawalCycle>(w, step);
+            auto peer_key = wire<EmitPeerKeyAfterInnerErase>(w, book, step);
+            auto peer = stdlib::mesh_ref<TS<Bool>>(w, peer_key);
+            wire<stdlib::null_sink>(w, peer);
+            return book;
+        }
+    };
+
+    struct CompareNestedInnerEraseWithdrawalCheckpoint
+    {
+        static constexpr auto name = "compare_nested_inner_erase_withdrawal_checkpoint";
+
+        static void eval(In<"live", NestedSwitchSetDict, InputActivity::Active, InputValidity::Unchecked> live,
+                         In<"step", TS<Int>> step, GlobalStateView gs, Out<TS<Bool>> out)
+        {
+            const auto now = step.evaluation_time();
+            if (step.value() == 2)
+            {
+                REQUIRE_FALSE(live.valid());
+                const auto source = live.base().bound_output();
+                GraphCheckpointImage graph;
+                NodeCheckpointImage node;
+                node.id = "nested-inner-erase-dict";
+                node.signature = "nested-set-dict";
+                node.output = capture_ts_checkpoint(source.data_view());
+                REQUIRE(node.output->payload.has_value());
+                REQUIRE(node.output->last_modified_time == MIN_DT);
+                REQUIRE(node.output->keys.size() == 2);
+                graph.nodes.push_back(std::move(node));
+                std::string bytes;
+                encode_graph_checkpoint(graph, bytes, now);
+                gs.set("nested_inner_erase_checkpoint_bytes", Value{Str{bytes}});
+                return;
+            }
+            if (step.value() != 3) { return; }
+
+            REQUIRE(live.valid());
+            REQUIRE(gs.contains("nested_inner_erase_checkpoint_bytes"));
+            const auto source = live.base().bound_output();
+            const auto continuous_state = format_nested_set_dict_all_keys(source.data_view());
+            const auto continuous_delta = capture_delta(live.base());
+
+            auto seed_replica = [&](const TSDataView &data) {
+                write_nested_set_entry_data(data, now - 3 * MIN_TD, Int{1}, Int{10}, {Int{1}, Int{2}});
+                write_nested_set_entry_data(data, now - 2 * MIN_TD, Int{2}, Int{20}, {Int{20}});
+            };
+
+            TSOutput continuous_replica{source.schema()};
+            seed_replica(continuous_replica.data_view());
+            apply_delta(continuous_replica.view(now), continuous_delta.view());
+            const auto continuous_replica_state = format_nested_set_dict_all_keys(continuous_replica.data_view());
+
+            const auto saved = gs.get("nested_inner_erase_checkpoint_bytes").checked_as<Str>();
+            const auto image = decode_graph_checkpoint(saved);
+
+            // Case A: republish outer key 1 with ONLY inner key 20 -> inner key 10 must be dropped.
+            TSOutput restored{source.schema()};
+            auto restored_data = restored.data_view();
+            restore_ts_checkpoint(restored_data, *image.nodes.front().output);
+            CHECK_FALSE(restored_data.has_current_value());
+            CHECK(restored_data.as_dict().size() == 0);
+
+            write_nested_set_entry_data(restored_data, now, Int{1}, Int{20}, {Int{200}});
+            const auto restored_state = format_nested_set_dict_all_keys(restored_data);
+
+            TSInput restored_input{TSInputBuilderFactory::checked_builder_for(
+                *source.schema(), TSEndpointSchema::peered(source.schema()))};
+            restored_input.view(nullptr, now).bind_output(restored.view(now));
+            const auto restored_delta = capture_delta(restored_input.view(nullptr, now));
+
+            TSOutput restored_replica{source.schema()};
+            seed_replica(restored_replica.data_view());
+            apply_delta(restored_replica.view(now), restored_delta.view());
+            const auto restored_replica_state = format_nested_set_dict_all_keys(restored_replica.data_view());
+
+            const Str expected_state = "{1:{20:{200}}}";
+            CHECK(continuous_state == expected_state);
+            CHECK(restored_state == continuous_state);
+            CHECK(continuous_replica_state == expected_state);
+            CHECK(restored_replica_state == expected_state);
+            CHECK(restored_delta.view().equals(continuous_delta.view()));
+
+            // Case B: republish outer key 1 with inner key 10 ({99, 104}) and inner key 20 ({200}) ->
+            // inner key 10's pre-withdrawal set {1, 2} must be replaced rather than merged.
+            TSOutput restored_rewrite{source.schema()};
+            auto restored_rewrite_data = restored_rewrite.data_view();
+            restore_ts_checkpoint(restored_rewrite_data, *image.nodes.front().output);
+            write_nested_set_entry_data(restored_rewrite_data, now, Int{1}, Int{10}, {Int{99}, Int{104}});
+            write_nested_set_entry_data(restored_rewrite_data, now, Int{1}, Int{20}, {Int{200}});
+            TSInput restored_rewrite_input{TSInputBuilderFactory::checked_builder_for(
+                *source.schema(), TSEndpointSchema::peered(source.schema()))};
+            restored_rewrite_input.view(nullptr, now).bind_output(restored_rewrite.view(now));
+            const auto rewrite_delta = capture_delta(restored_rewrite_input.view(nullptr, now));
+            TSOutput rewrite_replica{source.schema()};
+            seed_replica(rewrite_replica.data_view());
+            apply_delta(rewrite_replica.view(now), rewrite_delta.view());
+            const auto rewrite_replica_state = format_nested_set_dict_all_keys(rewrite_replica.data_view());
+            CHECK(rewrite_replica_state == "{1:{10:{99,104};20:{200}}}");
+
+            out.set(continuous_state == expected_state &&
+                    restored_state == continuous_state &&
+                    continuous_replica_state == expected_state &&
+                    restored_replica_state == expected_state &&
+                    restored_delta.view().equals(continuous_delta.view()) &&
+                    rewrite_replica_state == "{1:{10:{99,104};20:{200}}}");
+        }
+    };
+
+    struct NestedInnerEraseCellZero
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto selected = compiled::switch_(
+                w, reload_key.erased(), std::array{step.erased()},
+                {{Value{Int{1}}, compile_subgraph<NestedInnerEraseWithdrawalBranch>(w)}},
+                std::nullopt, /*reload_on_ticked=*/true);
+            return wire<CompareNestedInnerEraseWithdrawalCheckpoint>(
+                w, Port<void>{w, std::move(selected)}.as<NestedSwitchSetDict>(), step);
+        }
+    };
+
+    struct NestedInnerEraseMeshCell
+    {
+        static constexpr auto name = "nested_inner_erase_mesh_cell";
+
+        static Port<TS<Bool>> compose(Wiring &w, NamedPort<"key", TS<Int>> cell_key,
+                                      Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto out = compiled::switch_(
+                w, cell_key.erased(), std::array{reload_key.erased(), step.erased()},
+                {{Value{Int{0}}, compile_subgraph<NestedInnerEraseCellZero>(w)},
+                 {Value{Int{1}}, compile_subgraph<SameCycleSetPeerCell>(w)}});
+            return Port<void>{w, std::move(out)}.as<TS<Bool>>();
+        }
+    };
+
+    struct SwitchNestedInnerEraseCheckpoint
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TSS<Int>> keys, Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto meshed = wire<stdlib::mesh_>(
+                              w, fn<NestedInnerEraseMeshCell>(), reload_key, step, arg<"__keys__">(keys))
+                              .template as<TSD<Int, TS<Bool>>>();
+            return wire<ReadSetMeshCellZeroResult>(w, meshed);
+        }
+    };
+
     struct MapWindowSamples
     {
         static void eval(In<"window", CountSwitchWindow> window, Out<TS<Str>> out)
@@ -4143,6 +4382,19 @@ TEMPLATE_TEST_CASE(
     using namespace hgraph;
     stdlib::register_standard_operators();
     CHECK_OUTPUT(eval_node<SwitchSetSameCycleRemovalCheckpoint<TestType>>(
+                     values<Value>(set_delta<Int>({Int{0}}, {}), none, none, none),
+                     values<Int>(1, none, 1, none),
+                     values<Int>(0, 1, 2, 3)),
+                 values<Bool>(none, none, none, true));
+}
+
+TEST_CASE(
+    "compiled switch: a nested dictionary key erased with its outer key in the withdrawal cycle normalizes across checkpoint",
+    "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(eval_node<SwitchNestedInnerEraseCheckpoint>(
                      values<Value>(set_delta<Int>({Int{0}}, {}), none, none, none),
                      values<Int>(1, none, 1, none),
                      values<Int>(0, 1, 2, 3)),
