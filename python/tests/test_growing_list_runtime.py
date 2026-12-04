@@ -83,6 +83,34 @@ def test_sparse_recording_replays_initial_empty_and_truncation_at_their_original
     assert observed == [(MIN_ST, 0), (MIN_ST + 3 * MIN_TD, 1), (MIN_ST + 4 * MIN_TD, 0)]
 
 
+def test_growing_list_sequential_final_clear_exposes_only_the_current_removal():
+    expected = [
+        (True, True, (), TSLDelta({0: 10, 1: 20}, size_modified=2)),
+        (True, True, (0,), TSLDelta(removed={0})),
+        (False, False, (1,), None),
+        (False, False, (), None),
+    ]
+
+    @compute_node
+    def publish(step: TS[int]) -> Growing:
+        return [(10, 20), {0: REMOVE}, {1: REMOVE}, None][step.value]
+
+    @compute_node(valid=("step",), active=("step",))
+    def inspect(items: Growing, step: TS[int]) -> TS[int]:
+        valid, modified, removed, delta = expected[step.value]
+        assert items.valid is valid
+        assert items.modified is modified
+        assert tuple(items.removed_keys()) == removed
+        assert items.delta_value == delta
+        return step.value
+
+    @graph
+    def run(step: TS[int]) -> TS[int]:
+        return inspect(publish(step), step)
+
+    assert eval_node(run, [0, 1, 2, 3]) == [0, 1, 2, 3]
+
+
 def test_clearing_the_final_fixed_position_keeps_the_extent_and_loses_the_value():
     @compute_node
     def publish(step: TS[int]) -> Fixed:
