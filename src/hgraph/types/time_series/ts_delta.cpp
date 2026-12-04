@@ -938,7 +938,7 @@ namespace hgraph
                 {
                     if (!target_set.contains(key)) { static_cast<void>(mutation.add(key)); }
                 }
-                if (options.sample_all) { mutation.touch(); }
+                if (options.sample_all || !target.valid()) { mutation.touch(); }
                 return;
             }
 
@@ -950,7 +950,7 @@ namespace hgraph
             {
                 if (!target_set.contains(key)) { static_cast<void>(mutation.add(key)); }
             }
-            if (options.sample_all) { mutation.touch(); }
+            if (options.sample_all || !target.valid()) { mutation.touch(); }
         }
 
         template <typename Source>
@@ -1001,6 +1001,7 @@ namespace hgraph
                         }
                         else { invalidate_target(target_child); }
                     }
+                    if (!target.valid() || (options.sample_all && !target.modified())) { mutation.touch(); }
                     return;
                 }
                 for (auto &&[key, source_child] : source_dict.valid_items())
@@ -1010,6 +1011,10 @@ namespace hgraph
                         TSOutputView{target.output(), target_child, target.evaluation_time()},
                         source_child,
                         child_options);
+                }
+                if (source_dict.size() == 0 && (!target.valid() || (options.sample_all && !target.modified())))
+                {
+                    mutation.touch();
                 }
                 return;
             }
@@ -1066,6 +1071,11 @@ namespace hgraph
                     TSOutputView{target.output(), target_child, target.evaluation_time()},
                     source_child,
                     child_options);
+            }
+            if ((options.membership || source_dict.size() == 0) &&
+                (!target.valid() || (options.sample_all && !target.modified())))
+            {
+                mutation.touch();
             }
         }
 

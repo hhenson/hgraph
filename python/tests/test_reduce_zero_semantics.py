@@ -882,3 +882,169 @@ def test_ordered_reduce_follows_a_nested_dictionary_reduce_zero_between_unpublis
         fold, [set(), {0}, None, None], [{}] + [None] * 3, [None, None, {1: 999}, None],
         [None, None, None, {1: 7}],
     ) == [None, None, None, {1: 7}]
+
+
+# hgraph#1929: associative reduce with dictionary union must sample freshly
+# created combiners when a withdrawn REF selects a previously published
+# dictionary with live inner dictionaries.
+
+
+def test_associative_reduce_dict_union_samples_first_live_tick_after_ref_withdrawal():
+    inner = TSD[int, TS[int]]
+    outer = TSD[int, inner]
+
+    @hg.compute_node(active=("choice",), valid=("choice",))
+    def select_outer(
+        choice: TS[int], left: hg.REF[outer], right: hg.REF[outer]
+    ) -> hg.REF[outer]:
+        if choice.value == 0:
+            return left.value
+        if choice.value == 1:
+            return right.value
+        return hg.TimeSeriesReference.make()
+
+    @graph
+    def union_selected(
+        choice: TS[int], left: outer, right: outer, zero: inner
+    ) -> inner:
+        return hg.reduce(lambda lhs, rhs: hg.union(lhs, rhs), select_outer(choice, left, right), zero)
+
+    @graph
+    def bit_or_selected(
+        choice: TS[int], left: outer, right: outer, zero: inner
+    ) -> inner:
+        return hg.reduce(hg.bit_or, select_outer(choice, left, right), zero)
+
+    inputs = (
+        [2, 0, None, 2, None, 0, None],
+        [
+            {0: {1: 1}, 1: {3: 3}},
+            None,
+            {0: {1: 11, 2: 2}},
+            None,
+            {1: {3: 33, 4: 4}},
+            None,
+            {1: {3: hg.REMOVE}},
+        ],
+        [{0: {10: 10}, 1: {20: 20}}] + [None] * 6,
+        [{}] + [None] * 6,
+    )
+    expected = [
+        {},
+        {1: 1, 3: 3},
+        {1: 11, 2: 2},
+        {1: hg.REMOVE, 2: hg.REMOVE, 3: hg.REMOVE},
+        None,
+        {1: 11, 2: 2, 3: 33, 4: 4},
+        {3: hg.REMOVE},
+    ]
+    assert eval_node(union_selected, *inputs) == expected
+    assert eval_node(bit_or_selected, *inputs) == expected
+
+
+def test_associative_reduce_omitted_zero_empty_keyed_withdraws_to_invalid():
+    inner_dict = TSD[int, TS[int]]
+    outer_dict = TSD[int, inner_dict]
+    outer_set = TSD[int, TSS[int]]
+
+    @hg.compute_node(active=("choice",), valid=("choice",))
+    def select_dict(choice: TS[int], target: hg.REF[outer_dict]) -> hg.REF[outer_dict]:
+        return target.value if choice.value == 0 else hg.TimeSeriesReference.make()
+
+    @hg.compute_node(active=("choice",), valid=("choice",))
+    def select_set(choice: TS[int], target: hg.REF[outer_set]) -> hg.REF[outer_set]:
+        return target.value if choice.value == 0 else hg.TimeSeriesReference.make()
+
+    @hg.compute_node(active=("step",), valid=("step",))
+    def probe_dict(step: TS[int], result: inner_dict) -> TS[str]:
+        return f"{'valid' if result.valid else 'invalid'}:{'mod' if result.modified else 'unmod'}:{len(result.value) if result.valid else 0}"
+
+    @hg.compute_node(active=("step",), valid=("step",))
+    def probe_set(step: TS[int], result: TSS[int]) -> TS[str]:
+        return f"{'valid' if result.valid else 'invalid'}:{'mod' if result.modified else 'unmod'}:{len(result.value) if result.valid else 0}"
+
+    @graph
+    def reduce_dict_no_zero(choice: TS[int], target: outer_dict) -> inner_dict:
+        return hg.reduce(hg.bit_or, select_dict(choice, target))
+
+    @graph
+    def observe_dict_no_zero(step: TS[int], choice: TS[int], target: outer_dict) -> TS[str]:
+        return probe_dict(step, hg.reduce(hg.bit_or, select_dict(choice, target)))
+
+    @graph
+    def reduce_set_no_zero(choice: TS[int], target: outer_set) -> TSS[int]:
+        return hg.reduce(hg.bit_or, select_set(choice, target))
+
+    @graph
+    def observe_set_no_zero(step: TS[int], choice: TS[int], target: outer_set) -> TS[str]:
+        return probe_set(step, hg.reduce(hg.bit_or, select_set(choice, target)))
+
+    choices = [0, 2, None, 0]
+    steps = [0, 1, 2, 3]
+    expected_obs = ["valid:mod:0", "invalid:mod:0", "invalid:unmod:0", "valid:mod:0"]
+
+    assert eval_node(observe_dict_no_zero, steps, choices, [{0: {}, 1: {}}]) == expected_obs
+    assert eval_node(reduce_dict_no_zero, choices, [{0: {}, 1: {}}]) == [{}, None, None, {}]
+    assert eval_node(reduce_dict_no_zero, choices, [{0: {1: 1}, 1: {3: 3}}]) == [
+        {1: 1, 3: 3},
+        {1: hg.REMOVE, 3: hg.REMOVE},
+        None,
+        {1: 1, 3: 3},
+    ]
+
+    assert eval_node(observe_set_no_zero, steps, choices, [{0: set(), 1: set()}]) == expected_obs
+    assert eval_node(reduce_set_no_zero, choices, [{0: set(), 1: set()}]) == [set(), None, None, set()]
+    assert eval_node(reduce_set_no_zero, choices, [{0: {1}, 1: {3}}]) == [
+        {1, 3},
+        {hg.Removed(1), hg.Removed(3)},
+        None,
+        {1, 3},
+    ]
+
+
+def test_associative_reduce_reselection_preserves_valid_empty_nested_dict_children():
+    leaf = TSD[int, TS[int]]
+    nested = TSD[int, leaf]
+    outer = TSD[int, nested]
+
+    @hg.compute_node(active=("choice",), valid=("choice",))
+    def select_outer(choice: TS[int], target: hg.REF[outer]) -> hg.REF[outer]:
+        return target.value if choice.value == 0 else hg.TimeSeriesReference.make()
+
+    @hg.compute_node(active=("step",), valid=("step",))
+    def probe_children(step: TS[int], result: nested) -> TS[str]:
+        if not result.valid:
+            return "invalid"
+        parts = [f"valid:{'mod' if result.modified else 'unmod'}"]
+        for key in (7, 8):
+            if key in result:
+                child = result[key]
+                parts.append(f"{key}={'valid' if child.valid else 'invalid'}:{len(child.value) if child.valid else 0}")
+        return "|".join(parts)
+
+    @graph
+    def reduce_nested(choice: TS[int], target: outer, zero: nested) -> nested:
+        return hg.reduce(hg.bit_or, select_outer(choice, target), zero)
+
+    @graph
+    def observe_nested(step: TS[int], choice: TS[int], target: outer, zero: nested) -> TS[str]:
+        return probe_children(step, hg.reduce(hg.bit_or, select_outer(choice, target), zero))
+
+    choices = [0, 2, 0, None]
+    steps = [0, 1, 2, 3]
+    target = [{0: {7: {}}, 1: {8: {}}}, None, None, {0: {7: {1: 10}}}]
+    zero = [{}] + [None] * 3
+
+    assert eval_node(observe_nested, steps, choices, target, zero) == [
+        "valid:mod|7=valid:0|8=valid:0",
+        "valid:mod",
+        "valid:mod|7=valid:0|8=valid:0",
+        "valid:mod|7=valid:1|8=valid:0",
+    ]
+    assert eval_node(reduce_nested, choices, target, zero) == [
+        {7: {}, 8: {}},
+        {7: hg.REMOVE, 8: hg.REMOVE},
+        {7: {}, 8: {}},
+        {7: {1: 10}},
+    ]
+
