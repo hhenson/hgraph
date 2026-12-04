@@ -1702,7 +1702,11 @@ namespace hgraph::detail
         {
             structural_ops_->publish_sampled_transition(*this, modified_time, false);
             if (tracks_keyed_producer()) { record_target_modified(modified_time); }
-            else if (active(nullptr)) { state_.scheduling_notifier.notify(modified_time); }
+            else
+            {
+                tracking.observers.notify(modified_time);
+                if (active(nullptr)) { state_.scheduling_notifier.notify(modified_time); }
+            }
         }
         else if (!cancelled) { suppress_unpublished_withdrawal(*this, modified_time); }
         // A non-keyed withdrawal is complete: the record served the cycle

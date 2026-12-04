@@ -149,10 +149,7 @@ namespace hgraph
             const auto &data = view_.data_view();
             if (detail::has_input_children(data))
             {
-                // A from-REF alternative behind the position: project like an
-                // input so the per-child LINK tracking (sampled rebinds)
-                // reaches modified()/delta reads.
-                return view_.child_from_resolved_input(data, index);
+                return view_.child_from_target(detail::target_child_from_input_storage(data, index), index);
             }
             auto bundle = data.as_bundle();
             return view_.child_from_target(bundle.at(index), index);

@@ -6,6 +6,7 @@
 #include <hgraph/runtime/node.h>
 #include <hgraph/types/time_series/ts_input/view_common.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -35,6 +36,76 @@ namespace hgraph
         {
             static detail::TSInputTargetActiveNode marker{};
             return &marker;
+        }
+
+        /** Sampled transition time from the root link and any interior
+            forwarding links strictly above ``node`` (e.g. a keyed child of a
+            from-REF bundle). */
+        [[nodiscard]] DateTime ancestor_structural_sample_time(
+            const TSDataView &raw_data,
+            const detail::TSInputTargetLinkStorage *root_link,
+            const detail::TSInputTargetActiveNode *node) noexcept
+        {
+            DateTime best = structural_sample_time(root_link);
+            if (node == nullptr || node->parent == nullptr || root_link == nullptr) { return best; }
+            const auto root_producer = root_link->producer_view();
+            if (!detail::has_input_children(root_producer)) { return best; }
+            const auto *root_schema = detail::target_link_schema(raw_data);
+            if (root_schema == nullptr) { return best; }
+            return fallback_on_exception(best, [&] {
+                std::vector<std::size_t> slots;
+                for (const auto *cur = node->parent; cur != nullptr && cur->parent != nullptr; cur = cur->parent)
+                {
+                    slots.push_back(cur->slot);
+                }
+                if (slots.empty()) { return best; }
+                TSDataView current = root_producer.borrowed_ref();
+                const auto *current_schema = root_schema;
+                for (auto it = slots.rbegin(); it != slots.rend(); ++it)
+                {
+                    const auto &ops = detail::input_endpoint_ops_for(current_schema);
+                    if (ops.target_child == nullptr || ops.child_schema == nullptr) { break; }
+                    current = ops.target_child(current, *it);
+                    current_schema = ops.child_schema(current_schema, *it);
+                    if (!current.valid() || current_schema == nullptr) { break; }
+                    if (const auto *inner = detail::target_link_storage(current); inner != nullptr)
+                    {
+                        best = std::max(best, structural_sample_time(inner));
+                    }
+                }
+                return best;
+            });
+        }
+
+        /** Walk a non-keyed target link's bound endpoint along ``node``'s path,
+            preserving interior forwarding endpoints (P1). */
+        [[nodiscard]] TSOutputHandle endpoint_at_target_path(
+            const detail::TSInputTargetLinkStorage &link,
+            const TSValueTypeMetaData &root_schema,
+            const detail::TSInputTargetActiveNode *node)
+        {
+            const TSOutput *owner = link.target_output().output();
+            TSDataView current = link.target_view();
+            const auto *current_schema = &root_schema;
+            std::vector<std::size_t> slots;
+            for (const auto *cur = node; cur != nullptr && cur->parent != nullptr; cur = cur->parent)
+            {
+                slots.push_back(cur->slot);
+            }
+            for (auto it = slots.rbegin(); it != slots.rend(); ++it)
+            {
+                if (!current.valid() || current_schema == nullptr) { return {}; }
+                if (const auto *inner = detail::target_link_storage(current); inner != nullptr)
+                {
+                    owner = inner->producer_output().output();
+                }
+                const auto &ops = detail::input_endpoint_ops_for(current_schema);
+                if (ops.target_child == nullptr || ops.child_schema == nullptr) { return {}; }
+                current = ops.target_child(current, *it);
+                current_schema = ops.child_schema(current_schema, *it);
+            }
+            if (!current.valid()) { return {}; }
+            return TSOutputHandle{owner, current};
         }
     }
 
@@ -113,6 +184,26 @@ namespace hgraph
         return detail::target_path_schema(raw_data, target_path_node());
     }
 
+    TSDataView TSInputView::InputDataCursor::resolved_endpoint_data(DateTime evaluation_time) const noexcept
+    {
+        if (route_node != nullptr && route_node->locally_active &&
+            route_node->observation_kind == detail::TSInputObservationKind::Value &&
+            route_node->observed.bound())
+        {
+            auto endpoint = route_node->observed.data_view();
+            if (!route_node->resolved.walk_free() &&
+                !detail::ts_data_alive_at(endpoint.borrowed_ref(), evaluation_time))
+            {
+                return {};
+            }
+            return endpoint;
+        }
+        TSDataView endpoint = is_target_position() ? detail::target_link_resolve(raw_data, target_path_node())
+                                                   : value_data.borrowed_ref();
+        if (!detail::ts_data_alive_at(endpoint.borrowed_ref(), evaluation_time)) { return {}; }
+        return endpoint;
+    }
+
     const TSDataView &TSInputView::InputDataCursor::resolved_value_data(DateTime evaluation_time) const noexcept
     {
         // Prepared route (RFC 0008 stage 5): the trie node's handle is
@@ -138,7 +229,14 @@ namespace hgraph
             }
             return value_data;
         }
-        if (is_target_position()) { value_data = detail::target_link_resolve(raw_data, target_path_node()); }
+        if (is_target_position())
+        {
+            value_data = detail::target_link_resolve(raw_data, target_path_node());
+            if (const auto *fl = detail::target_link_storage(value_data); fl != nullptr)
+            {
+                value_data = fl->producer_view();
+            }
+        }
         if (!detail::ts_data_alive_at(value_data.borrowed_ref(), evaluation_time)) { value_data = {}; }
         return value_data;
     }
@@ -172,7 +270,19 @@ namespace hgraph
                 }
                 return std::max(raw_data.last_modified_time(), data.last_modified_time());
             }
-            return std::max(data.last_modified_time(), structural_sample_time(link_storage()));
+            const DateTime ancestor_sample =
+                ancestor_structural_sample_time(raw_data, link_storage(), target_path_node());
+            const auto endpoint = resolved_endpoint_data(evaluation_time);
+            if (const auto *fl = detail::target_link_storage(endpoint); fl != nullptr)
+            {
+                if (!fl->tracks_keyed_producer() && fl->structural_transition_active() &&
+                    fl->structural_transition_time() == evaluation_time && !fl->sampled_structural_transition())
+                {
+                    return data.last_modified_time();
+                }
+                return std::max({endpoint.last_modified_time(), data.last_modified_time(), ancestor_sample});
+            }
+            return std::max(data.last_modified_time(), ancestor_sample);
         }
         return data.last_modified_time();
     }
@@ -274,6 +384,58 @@ namespace hgraph
                 // its own reading.
                 return false;
             }
+            if (!is_target_root())
+            {
+                const auto endpoint = resolved_endpoint_data(evaluation_time);
+                if (const auto *fl = detail::target_link_storage(endpoint); fl != nullptr)
+                {
+                    const DateTime ancestor_sample =
+                        ancestor_structural_sample_time(raw_data, link, target_path_node());
+                    const bool fl_withdrawn =
+                        !fl->tracks_keyed_producer() &&
+                        fl->structural_transition_active() &&
+                        fl->structural_transition_time() == evaluation_time &&
+                        !fl->sampled_structural_transition();
+                    if (!data.valid())
+                    {
+                        if (fl_withdrawn) { return false; }
+                        return endpoint.modified(evaluation_time);
+                    }
+                    if (data.modified(evaluation_time)) { return true; }
+                    if (fl_withdrawn && !data.has_current_value()) { return false; }
+                    if (endpoint.modified(evaluation_time) || structural_sample_time(fl) == evaluation_time ||
+                        ancestor_sample == evaluation_time)
+                    {
+                        const auto &ops = data.ops();
+                        const bool moved = fl->structural_transition_active() &&
+                                           fl->structural_transition_time() == evaluation_time;
+                        const bool forwarding_observation =
+                            !fl->tracks_keyed_producer() &&
+                            !fl->target_output().same_as(fl->producer_output());
+                        const bool in_place_window_clear =
+                            forwarding_observation && ops.kind == TSTypeKind::TSW &&
+                            data.tracking().cleared_at(evaluation_time);
+                        if (!ops.is_target_link && !in_place_window_clear &&
+                            (ops.kind == TSTypeKind::TSS || ops.kind == TSTypeKind::TSD ||
+                             ops.kind == TSTypeKind::TSB) &&
+                            data.tracking().cleared_at(evaluation_time) && !moved)
+                        {
+                            return false;
+                        }
+                        const auto *declared = schema();
+                        const bool window_or_dynamic_list =
+                            ops.kind == TSTypeKind::TSW ||
+                            (ops.kind == TSTypeKind::TSL && declared != nullptr && declared->is_unbounded_tsl());
+                        if (window_or_dynamic_list && !data.has_current_value() && !in_place_window_clear)
+                        {
+                            return false;
+                        }
+                        return !data.invalidated(evaluation_time) &&
+                               (!detail::has_input_children(data) || data.has_current_value());
+                    }
+                    return false;
+                }
+            }
             if (!data.valid())
             {
                 if (withdrawn_move) { return false; }
@@ -299,7 +461,7 @@ namespace hgraph
             if (data.modified(evaluation_time)) { return true; }
             if (withdrawn_move && !data.has_current_value()) { return false; }
             if ((is_target_root() && raw_data.modified(evaluation_time)) ||
-                structural_sample_time(link) == evaluation_time)
+                ancestor_structural_sample_time(raw_data, link, target_path_node()) == evaluation_time)
             {
                 // A link can carry the producer's invalidation notification
                 // or a sampled rebind. Only the former suppresses modification,
@@ -385,9 +547,10 @@ namespace hgraph
     {
         if (is_target_position())
         {
+            auto observed = resolved_endpoint_data();
             detail::make_target_link_active(raw_data,
                                             target_path_node(),
-                                            value_live() ? value_data.borrowed_ref() : TSDataView{},
+                                            observed.valid() ? observed.borrowed_ref() : TSDataView{},
                                             detail::TSInputObservationKind::Value,
                                             scheduling_notifier);
         }
@@ -402,9 +565,10 @@ namespace hgraph
         TSInput *input, Notifiable *scheduling_notifier) const
     {
         TSDataView observed{};
-        if (value_live())
+        auto endpoint = is_target_position() ? resolved_endpoint_data() : value_data.borrowed_ref();
+        if (endpoint.valid())
         {
-            observed = detail::structural_observation_for(value_data);
+            observed = detail::structural_observation_for(endpoint);
         }
         else
         {
@@ -585,19 +749,7 @@ namespace hgraph
         // their keyed-producer observation.
         if (!link->tracks_keyed_producer())
         {
-            auto view = link->target_output().view(evaluation_time_);
-            std::vector<std::size_t> slots;
-            for (const auto *node = data_.target_path_node(); node != nullptr && node->parent != nullptr;
-                 node = node->parent)
-            {
-                slots.push_back(node->slot);
-            }
-            for (auto position = slots.rbegin(); position != slots.rend(); ++position)
-            {
-                if (!view.bound()) { return {}; }
-                view = view.indexed_child_at(*position);
-            }
-            return view;
+            return endpoint_at_target_path(*link, *schema, data_.target_path_node()).view(evaluation_time_);
         }
         return link->resolved_target_at_path(*schema, data_.target_path_node()).view(evaluation_time_);
     }
@@ -754,6 +906,25 @@ namespace hgraph
         const auto &data = data_view();
         if (!data.valid())
         {
+            if (is_target_position() && !data_.is_target_root())
+            {
+                const auto endpoint = data_.resolved_endpoint_data(evaluation_time_);
+                if (const auto *fl = detail::target_link_storage(endpoint); fl != nullptr)
+                {
+                    if (!fl->tracks_keyed_producer())
+                    {
+                        const auto *declared = schema();
+                        if (declared != nullptr &&
+                            (declared->kind == TSTypeKind::TSW ||
+                             (declared->kind == TSTypeKind::TSL && declared->is_unbounded_tsl())))
+                        {
+                            return ValueView{endpoint.layout().delta_binding, nullptr};
+                        }
+                        return {};
+                    }
+                    return endpoint.delta_value(fl->tracking.last_modified_time);
+                }
+            }
             // A follower with nothing to show has no delta (a withdrawal per
             // TS-17/hgraph#1934, or a value that never arrived): a recorder
             // publishes nothing. A window or dynamic list answers with its
@@ -774,22 +945,54 @@ namespace hgraph
         }
         if (data.valid())
         {
-            // Sampled rebind (the sampled-runtime contract): when the input's
-            // LINK was modified after the target's own last tick (a from-REF
-            // retarget bound an already-valid output), the delta IS the
-            // current value - the target's delta storage belongs to an older
-            // cycle.
             if (is_target_position())
             {
+                if (!data_.is_target_root())
+                {
+                    const auto endpoint = data_.resolved_endpoint_data(evaluation_time_);
+                    if (const auto *fl = detail::target_link_storage(endpoint); fl != nullptr)
+                    {
+                        if ((data.ops().kind == TSTypeKind::TSL || data.ops().kind == TSTypeKind::TSW) &&
+                            !data.has_current_value())
+                        {
+                            return ValueView{data.layout().delta_binding, nullptr};
+                        }
+                        const DateTime ancestor_sample =
+                            ancestor_structural_sample_time(data_.raw_data, data_.link_storage(),
+                                                            data_.target_path_node());
+                        if ((fl->tracking.last_modified_time > data.last_modified_time() ||
+                             (ancestor_sample != MIN_DT && ancestor_sample > data.last_modified_time())) &&
+                            data.has_current_value() &&
+                            data.ops().kind != TSTypeKind::TSW &&
+                            !(data.ops().kind == TSTypeKind::TSL && schema() != nullptr &&
+                              schema()->is_unbounded_tsl()))
+                        {
+                            return data.value();
+                        }
+                        ValueView delta = endpoint.delta_value(fl->tracking.last_modified_time);
+                        if (delta.has_value()) { return delta; }
+                        const auto *view_schema = schema();
+                        if (view_schema != nullptr && view_schema->kind == TSTypeKind::TS && modified() &&
+                            data.has_current_value())
+                        {
+                            return data.value();
+                        }
+                        return delta;
+                    }
+                }
                 if ((data.ops().kind == TSTypeKind::TSL || data.ops().kind == TSTypeKind::TSW) && !data.has_current_value()) {
                     return ValueView{data.layout().delta_binding, nullptr};
                 }
                 const auto *link = data_.link_storage();
+                const DateTime ancestor_sample =
+                    ancestor_structural_sample_time(data_.raw_data, link, data_.target_path_node());
                 // A window or dynamic list never publishes its value as a
                 // rebind delta (hgraph#1934): the re-selection reads valid and
                 // modified with no delta. Scalars, bundles and fixed lists
                 // keep the sampled-rebind value delta.
-                if (link != nullptr && link->tracking.last_modified_time > data.last_modified_time() &&
+                if (link != nullptr &&
+                    (link->tracking.last_modified_time > data.last_modified_time() ||
+                     (ancestor_sample != MIN_DT && ancestor_sample > data.last_modified_time())) &&
                     data.has_current_value() &&
                     data.ops().kind != TSTypeKind::TSW &&
                     !(data.ops().kind == TSTypeKind::TSL && schema() != nullptr &&
@@ -831,12 +1034,26 @@ namespace hgraph
         const auto &data = data_view();
         if (!data.valid() || !is_target_position()) { return false; }
         const auto *link = data_.link_storage();
+        if (!data_.is_target_root())
+        {
+            const auto endpoint = data_.resolved_endpoint_data(evaluation_time_);
+            if (const auto *fl = detail::target_link_storage(endpoint); fl != nullptr)
+            {
+                if ((evaluation_time_ != MIN_DT && sampled_through_chain(fl, evaluation_time_)) ||
+                    fl->tracking.last_modified_time > data.last_modified_time() ||
+                    (evaluation_time_ != MIN_DT && structural_sample_time(fl) == evaluation_time_))
+                {
+                    return true;
+                }
+            }
+        }
         // Sampling is an explicit input event even when a child notification
         // stamped the producer at the same evaluation time.
         return link != nullptr &&
                ((evaluation_time_ != MIN_DT && sampled_through_chain(link, evaluation_time_)) ||
                 link->tracking.last_modified_time > data.last_modified_time() ||
-                (evaluation_time_ != MIN_DT && structural_sample_time(link) == evaluation_time_));
+                (evaluation_time_ != MIN_DT &&
+                 ancestor_structural_sample_time(data_.raw_data, link, data_.target_path_node()) == evaluation_time_));
     }
 
     DynamicStorageMetrics TSInputView::dynamic_storage_metrics() const noexcept
@@ -880,19 +1097,13 @@ namespace hgraph
                 // keyed-producer observation.
                 if (!link->tracks_keyed_producer())
                 {
-                    auto view = link->target_output().view(evaluation_time_);
-                    std::vector<std::size_t> slots;
-                    for (const auto *node = data_.target_path_node(); node != nullptr && node->parent != nullptr;
-                         node = node->parent)
+                    auto target = endpoint_at_target_path(*link, *target_schema, data_.target_path_node());
+                    if (const auto *inner = target.bound() ? detail::target_link_storage(target.data_view()) : nullptr;
+                        inner != nullptr)
                     {
-                        slots.push_back(node->slot);
+                        return inner->target_output();
                     }
-                    for (auto position = slots.rbegin(); position != slots.rend(); ++position)
-                    {
-                        if (!view.bound()) { return TSOutputHandle{}; }
-                        view = view.indexed_child_at(*position);
-                    }
-                    return view.handle();
+                    return target;
                 }
                 return link->resolved_target_at_path(*target_schema, data_.target_path_node());
             }();
@@ -985,12 +1196,19 @@ namespace hgraph
         // storage and the restore's from-REF projection would re-parent it.
         // Keyed links keep their keyed-producer observation.
         const bool keyed = link_->tracks_keyed_producer();
+        const TSOutput *owner = keyed ? link_->producer_output().output() : link_->target_output().output();
         TSDataView current = keyed ? link_->producer_view() : link_->target_view();
         for (const auto &step : path_) {
+            if (const auto *inner = detail::target_link_storage(current); inner != nullptr) {
+                owner = inner->producer_output().output();
+            }
             current = step.project(current, step.index);
             if (!current.valid()) { return {}; }
         }
-        return TSOutputHandle{keyed ? link_->producer_output().output() : link_->target_output().output(), current};
+        if (const auto *inner = detail::target_link_storage(current); inner != nullptr) {
+            return inner->target_output();
+        }
+        return TSOutputHandle{owner, current};
     }
 
     PreparedInputReferenceRoute::PreparedInputReferenceRoute(PreparedInputReferenceRoute &&other) noexcept
@@ -1374,7 +1592,8 @@ namespace hgraph
             !TypeRegistry::instance().value_is_a(key.schema(), schema()->key_type()))
             throw std::invalid_argument("Key activity requires a dictionary and a matching key");
         TSDataView observed{};
-        if (data_.value_live()) { observed = detail::structural_observation_for(data_.value_data); }
+        auto endpoint = data_.is_target_position() ? data_.resolved_endpoint_data() : data_.value_data.borrowed_ref();
+        if (endpoint.valid()) { observed = detail::structural_observation_for(endpoint); }
         if (data_.is_target_position())
         {
             auto *link = detail::mutable_target_link_storage(data_.raw_data);
@@ -1402,10 +1621,9 @@ namespace hgraph
         if (is_target_position())
         {
             const auto &parent = data_view();
-            // Match typed bundle/list access so a fixed forwarding leaf keeps
-            // its own sampled-binding observation when indexed generically.
-            if (detail::has_input_children(parent)) { return child_from_resolved_input(parent, index); }
-            auto child = parent.indexed_child_at(index);
+            auto child = detail::has_input_children(parent)
+                             ? detail::target_child_from_input_storage(parent, index)
+                             : parent.indexed_child_at(index);
             return child_from_target(std::move(child), index);
         }
         return child_from_input(index);
@@ -1468,13 +1686,26 @@ namespace hgraph
 
     bool TSInputView::inherited_sampled_transition() const noexcept
     {
-        return !data_.is_target_root() && sampled_structural_transition();
+        if (!data_.is_target_position() || data_.is_target_root() || evaluation_time_ == MIN_DT) { return false; }
+        return ancestor_structural_sample_time(data_.raw_data, data_.link_storage(), data_.target_path_node()) ==
+               evaluation_time_;
     }
 
     bool TSInputView::sampled_structural_transition() const noexcept
     {
         if (!data_.is_target_position() || evaluation_time_ == MIN_DT) { return false; }
-        return structural_sample_time(data_.link_storage()) == evaluation_time_;
+        if (ancestor_structural_sample_time(data_.raw_data, data_.link_storage(), data_.target_path_node()) ==
+            evaluation_time_)
+        {
+            return true;
+        }
+        if (!data_.is_target_root())
+        {
+            const auto endpoint = data_.resolved_endpoint_data(evaluation_time_);
+            const auto *fl = detail::target_link_storage(endpoint);
+            return fl != nullptr && structural_sample_time(fl) == evaluation_time_;
+        }
+        return false;
     }
 
     const TSValueTypeMetaData *TSInputView::target_path_schema() const noexcept
@@ -1493,6 +1724,17 @@ namespace hgraph
             if (link != nullptr && link->structural_transition_time() == evaluation_time_)
             {
                 return data_.raw_data.borrowed_ref();
+            }
+        }
+        else if (data_.is_target_position())
+        {
+            auto endpoint = data_.resolved_endpoint_data(evaluation_time_);
+            if (const auto *fl = detail::target_link_storage(endpoint); fl != nullptr)
+            {
+                if (fl->structural_transition_time() == evaluation_time_ || !fl->producer_view().valid())
+                {
+                    return endpoint;
+                }
             }
         }
         const auto &resolved = data_.resolved_value_data(evaluation_time_);
@@ -1549,12 +1791,6 @@ namespace hgraph
     {
         auto parent = data_.value_data.borrowed_ref();
         if (is_retained_position()) { return child_from_retained(parent.indexed_child_at(index)); }
-        auto projection = detail::input_child_projection(parent, index);
-        return child_from_projection(std::move(projection), index);
-    }
-
-    TSInputView TSInputView::child_from_resolved_input(const TSDataView &parent, std::size_t index) const
-    {
         auto projection = detail::input_child_projection(parent, index);
         return child_from_projection(std::move(projection), index);
     }

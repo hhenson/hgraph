@@ -336,6 +336,7 @@ namespace hgraph
             [[nodiscard]] TSRoleTypeRef storage_type() const noexcept;
             [[nodiscard]] const TSValueTypeMetaData *schema() const noexcept;
             [[nodiscard]] const TSValueTypeMetaData *target_path_schema() const noexcept;
+            [[nodiscard]] TSDataView resolved_endpoint_data(DateTime evaluation_time = MIN_DT) const noexcept;
             [[nodiscard]] const TSDataView &resolved_value_data(DateTime evaluation_time = MIN_DT) const noexcept;
             [[nodiscard]] bool value_live() const noexcept;
             [[nodiscard]] DateTime last_modified_time(DateTime evaluation_time) const;
@@ -404,10 +405,6 @@ namespace hgraph
          */
         [[nodiscard]] TSInputView child_from_retained(TSDataView child) const;
         [[nodiscard]] TSInputView child_from_input(std::size_t index) const;
-        /** Child projection over RESOLVED input-shaped data (a from-REF
-            alternative behind a target position): the projection carries the
-            per-child link tracking (sampled rebinds). */
-        [[nodiscard]] TSInputView child_from_resolved_input(const TSDataView &parent, std::size_t index) const;
         [[nodiscard]] TSInputView child_from_projection(detail::TSInputChildProjection projection,
                                                         std::size_t index) const noexcept;
 
