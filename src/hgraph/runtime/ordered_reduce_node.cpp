@@ -50,111 +50,9 @@ namespace hgraph
             // its arguments -- the accumulator or element it passes through.
             // Cached so that binding link n never walks links 0..n-1.
             TSOutputHandle output{};
-            // True when ``output`` is a combiner's own endpoint (T2), which the
-            // tail follows unresolved. False for the zero, or an argument the
-            // combiner passes through, which the tail resolves (T1).
-            bool follows_endpoint{false};
         };
 
-        /** A fixed from-REF zero can lose a leaf without ticking its root.
-            Watch its forwarding topology separately from the published data. */
-        struct OrderedReduceZeroObserver final : Notifiable
-        {
-            ~OrderedReduceZeroObserver() override { clear(); }
-
-            void notify(DateTime time) override
-            {
-                changed = true;
-                const NodeView owner{node};
-                if (owner.valid()) { owner.graph().schedule_node(owner.node_index(), time); }
-            }
-
-            /** A zero that is another reduce's output moved between outputs
-                that have not published: no data ticked, but the designation did. */
-            void designation_moved(DateTime time) override { notify(time); }
-
-            void source_invalidated(const TSDataTracking *tracking) noexcept override
-            {
-                std::erase_if(leaves, [tracking](const auto &leaf) { return leaf.first == tracking; });
-                source = {};
-            }
-
-            void clear() noexcept
-            {
-                for (const auto &[tracking, handle] : leaves)
-                {
-                    static_cast<void>(fallback_on_exception(false, [&] {
-                        if (tracking->observers.contains(this)) { handle.data_view().unsubscribe(this); }
-                        return true;
-                    }));
-                }
-                leaves.clear();
-                source = {};
-                node = {};
-            }
-
-            void refresh(const NodeView &owner, const TSOutputView &zero)
-            {
-                // A move of any hop re-reads the chain, so a new hop is watched too.
-                if (!changed && source.same_as(zero.handle())) { return; }
-                clear();
-                node = owner.pointer();
-                watch(zero);
-                source = zero.handle();
-            }
-
-            /** A from-REF endpoint follows the reference that owns it. A move of
-                the designation between outputs that have not published ticks
-                that reference only, so it is watched as well as the leaf (T3). */
-            void watch_designation(const TSOutputView &leaf)
-            {
-                const TSOutput *owner = leaf.handle().output();
-                if (owner == nullptr) { return; }
-                const TSOutputView root = owner->view(leaf.evaluation_time());
-                if (!root.bound()) { return; }
-                const auto *tracking = &root.data_view().tracking();
-                if (std::ranges::any_of(leaves, [tracking](const auto &known) { return known.first == tracking; }))
-                {
-                    return;
-                }
-                leaves.emplace_back(tracking, root.handle());
-                root.subscribe(this);
-            }
-
-            void watch(const TSOutputView &output)
-            {
-                if (!output.bound()) { return; }
-                if (output.forwarding())
-                {
-                    const auto *tracking = &output.data_view().tracking();
-                    if (std::ranges::none_of(leaves, [tracking](const auto &leaf) { return leaf.first == tracking; }))
-                    {
-                        leaves.emplace_back(tracking, output.handle());
-                        output.subscribe(this);
-                        watch_designation(output);
-                        // The next hop of the alias chain can move on its own.
-                        const TSOutputHandle next = output.forwarding_target();
-                        if (next.bound()) { watch(next.view(output.evaluation_time())); }
-                    }
-                    return;
-                }
-                const auto *schema = output.schema();
-                if (schema->kind == TSTypeKind::TSB || (schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl()))
-                {
-                    for (std::size_t slot = 0; slot < output.data_view().indexed_child_count(); ++slot)
-                    {
-                        watch(output.indexed_child_at(slot));
-                    }
-                }
-            }
-
-            NodePtr node{};
-            TSOutputHandle source{};
-            std::vector<std::pair<const TSDataTracking *, TSOutputHandle>> leaves{};
-            bool changed{false};
-        };
-
-        /**
+            /**
          * The chain: link ``i`` combines the output of link ``i - 1`` (the zero
          * for link 0) with element ``i``, so the input is an ordered list and
          * only its TAIL can change. Growing constructs and starts the new links
@@ -289,7 +187,6 @@ namespace hgraph
             // forwarding endpoint.
             TSOutputHandle collection_source{};
             TSOutputHandle zero_source{};
-            OrderedReduceZeroObserver zero_observer{};
             std::vector<TSOutputHandle> capture_sources{};
             bool primed{false};
             bool published{false};
@@ -548,15 +445,6 @@ namespace hgraph
                                          : walk_ts_path(child.node_at(output.source.node).output(evaluation_time),
                                                         output.source.path);
             entry->output = published.bound() ? published.handle() : TSOutputHandle{};
-            // Only a combiner that returns its accumulator shows what the link
-            // before it shows (the zero for link 0), so it follows an endpoint
-            // only if that one does. Any other output, including a returned
-            // member, is the combiner's own endpoint (T2).
-            const auto *previous = index == 0 ? nullptr : storage.entries.entry_at(index - 1);
-            const bool returns_accumulator = output.kind == NestedGraphOutputBinding::Kind::ParentInput &&
-                                             output.parent_source_path[0] == 0;
-            entry->follows_endpoint = !returns_accumulator ||
-                                      (previous != nullptr && previous->follows_endpoint);
         }
 
         [[nodiscard]] TSOutputView tail_source(const NodeView &view, const OrderedReduceStorage &storage,
@@ -566,22 +454,14 @@ namespace hgraph
                                            : link_output(storage, storage.live_count - 1, evaluation_time);
         }
 
-        /** Whether the tail is a zero or an argument passed through (T1), which is
-            resolved to its producer, or a combiner's own endpoint (T2), which the
-            output follows as it is. */
-        [[nodiscard]] bool tail_resolves(const OrderedReduceStorage &storage)
-        {
-            if (storage.live_count == 0) { return true; }
-            const auto *entry = storage.entries.entry_at(storage.live_count - 1);
-            return entry == nullptr || !entry->follows_endpoint;
-        }
-
         /** Bind each leaf afresh. The output still holds its last published
             producer until this bind, so keyed transitions see both producers.
-            A resolved source binds to its producer, leaf by leaf; an
-            unresolved one is followed as the endpoint it is, so a later move
-            of that endpoint reaches the output (TS-17, REF-WITHDRAWAL). */
-        void bind_tail(TSOutputView target, TSOutputView source, bool resolve,
+            The tail follows the endpoint it is given, whatever it is: a zero,
+            an argument the combiner passes through, or the combiner's own
+            output (P3, TS-17, REF-WITHDRAWAL). Its later moves reach the
+            output through the link itself; the reduce watches no hop (T1 and
+            T3 are gone). */
+        void bind_tail(TSOutputView target, TSOutputView source,
                        const TSCheckpointImage *image = nullptr)
         {
             if (source.bound() &&
@@ -589,17 +469,12 @@ namespace hgraph
             {
                 source = source.binding_for(*target.schema()).view(source.evaluation_time());
             }
-            if (resolve)
-            {
-                source = resolve_forwarding_source(std::move(source));
-                if (source.forwarding()) { source = {}; }  // Terminal forwarding storage with no selected producer.
-            }
             if (!target.forwarding())
             {
                 for (std::size_t slot = 0; slot < target.data_view().indexed_child_count(); ++slot)
                 {
                     bind_tail(target.indexed_child_at(slot), source.bound() ? source.indexed_child_at(slot) : TSOutputView{},
-                              resolve, image != nullptr ? &image->children[slot] : nullptr);
+                              image != nullptr ? &image->children[slot] : nullptr);
                 }
                 if (image != nullptr)
                 {
@@ -616,40 +491,8 @@ namespace hgraph
                 return;
             }
             if (target.forwarding_target().same_as(source.handle())) { return; }
-            auto &link = *detail::mutable_target_link_storage(target.data_view());
-            // A move between outputs that have not published carries no data
-            // tick and is no modification, so no consumer wakes for it. A reduce
-            // that took this output as its own zero watches the designation
-            // (T3) and is told through the separate designation_moved channel.
-            const bool quiet = !target.valid() && !source.valid();
-            const auto announce_quiet_move = [&] {
-                if (quiet && !target.modified()) { link.tracking.observers.notify_designation_moved(target.evaluation_time()); }
-            };
-            if (!resolve)
-            {
-                if (source.bound()) { target.bind_forwarding_target_sampled(source); }
-                else if (target.forwarding_bound()) { target.clear_forwarding_target_sampled(); }
-                announce_quiet_move();
-                return;
-            }
-
-            const auto kind = target.schema()->kind;
-            if (source.valid() || kind == TSTypeKind::TSD || kind == TSTypeKind::TSS)
-            {
-                if (source.bound()) { target.bind_forwarding_target_sampled(source); }
-                else { target.clear_forwarding_target_sampled(); }
-            }
-            else if (source.bound()) { link.bind_current_value(*target.schema(), source, target.evaluation_time()); }
-            else
-            {
-                const bool had_value = target.valid();
-                link.unbind();
-                // The notification a direct REF withdrawal sends, for every
-                // leaf kind (T4). What a window or dynamic list then reads is
-                // hgraph#1934's to settle, for the direct REF and this alike.
-                if (had_value) { link.tracking.observers.notify(target.evaluation_time()); }
-            }
-            announce_quiet_move();
+            if (source.bound()) { target.bind_forwarding_target_sampled(source); }
+            else if (target.forwarding_bound()) { target.clear_forwarding_target_sampled(); }
         }
 
         void sample_published_tail(const TSOutputView &output)
@@ -659,11 +502,9 @@ namespace hgraph
                 if (output.modified()) { return; }
                 const auto source = output.forwarding_target().view(output.evaluation_time());
                 if (!source.valid()) { return; }
-                // A keyed endpoint that already follows this producer treats a
-                // rebind to it as no move (P6), so it is sampled in place.
-                const auto kind = output.schema()->kind;
-                if (kind == TSTypeKind::TSD || kind == TSTypeKind::TSS) { output.resample_forwarding_target(); }
-                else { output.bind_forwarding_target_sampled(source); }
+                // A link that already follows this producer treats a rebind to
+                // it as no move (P6), so it is sampled in place (T6).
+                output.resample_forwarding_target();
                 return;
             }
             for (std::size_t index = 0; index < output.data_view().indexed_child_count(); ++index)
@@ -756,8 +597,6 @@ namespace hgraph
             const bool captures_changed = runtime_detail::refresh_reduce_captures(root, 2, storage.capture_sources);
             const TSOutputHandle collection = effective_output_handle(ts.bound_output());
             auto zero_view = zero_output(view, evaluation_time);
-            storage.zero_observer.refresh(view, zero_view);
-            const bool zero_leaf_changed = std::exchange(storage.zero_observer.changed, false);
             const TSOutputHandle zero = effective_output_handle(std::move(zero_view));
             const bool collection_repointed = !collection.same_as(storage.collection_source);
             const bool zero_repointed = !zero.same_as(storage.zero_source);
@@ -809,9 +648,9 @@ namespace hgraph
                 extend_chain(view, context, storage, next_count, evaluation_time, collection_repointed);
             }
 
-            if (next_count != old_count || rebind_from < kept || zero_repointed || zero_leaf_changed || !storage.published)
+            if (next_count != old_count || rebind_from < kept || zero_repointed || !storage.published)
             {
-                bind_tail(view.output(evaluation_time), tail_source(view, storage, evaluation_time), tail_resolves(storage));
+                bind_tail(view.output(evaluation_time), tail_source(view, storage, evaluation_time));
                 storage.published = true;
             }
             storage.primed = ts.valid();
@@ -890,7 +729,6 @@ namespace hgraph
         {
             auto typed = view.as<OrderedReduceNodeView>();
             auto &storage = *MemoryUtils::cast<OrderedReduceStorage>(typed.internal_storage());
-            storage.zero_observer.clear();
             storage.stop_links(0, storage.live_count);
         }
 
@@ -1029,14 +867,12 @@ namespace hgraph
             }
             (void)runtime_detail::refresh_reduce_captures(inputs, 2, storage.capture_sources);
             bind_tail(view.output(time), published != 0 ? tail_source(view, storage, time) : TSOutputView{},
-                      published == 0 || tail_resolves(storage),
                       &image.endpoints[0]);
         }
 
         void start_restored_ordered_reduce(const NodeView &view, DateTime time)
         {
             auto &storage = *MemoryUtils::cast<OrderedReduceStorage>(view.as<OrderedReduceNodeView>().internal_storage());
-            storage.zero_observer.refresh(view, zero_output(view, time));
             storage.evaluating_time = time;
             storage.due.clear();
             storage.future.clear();

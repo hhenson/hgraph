@@ -12,6 +12,7 @@
 #include <hgraph/types/value/value_hash.h>
 #include <hgraph/util/scope.h>
 
+#include "mapped_key_source.h"
 #include "reduce_capture_bindings.h"
 #include "reduce_output_binding.h"
 
@@ -47,6 +48,17 @@ namespace hgraph
             std::size_t        position{0};
             GraphValue         graph{};
             TSOutputHandle     output{};
+        };
+
+        /**
+         * Pointer-stable synthetic ``TS<K>`` leaf source for a live ``TSS<K>``
+         * element. ``key`` precedes ``source`` so ``source`` invalidates its
+         * observers before the key value destroys.
+         */
+        struct SetLeafSource
+        {
+            Value                           key{};
+            runtime_detail::MappedKeySource source{};
         };
 
         /** Where an aggregate currently comes from, without materialising it. */
@@ -93,9 +105,12 @@ namespace hgraph
                 // A stopped retired parent may still retain a target handle to
                 // a surviving current combiner output. Destroy retired
                 // subscribers before current producers; each generation is
-                // still destroyed root-first internally.
-                destroy_previous_generation();
+                // still destroyed root-first internally. Synthetic TSS leaf
+                // sources stay alive until every combiner has detached.
+                destroy_previous_generation_combiners();
                 destroy_combiners();
+                retired_set_leaves.clear();
+                dense_to_set_leaf.clear();
             }
 
             void initialise(MemoryUtils::StorageLayout graph_layout, bool lifted_kernel,
@@ -149,19 +164,26 @@ namespace hgraph
                 }
             }
 
-            void destroy_previous_generation() noexcept
+            void destroy_previous_generation_combiners() noexcept
             {
                 for (const auto &combiner : previous_generation)
                 {
                     combiner_banks[combiner.bank].destroy_at(combiner.position);
                 }
                 previous_generation.clear();
+            }
+
+            void destroy_previous_generation() noexcept
+            {
+                destroy_previous_generation_combiners();
+                retired_set_leaves.clear();
                 previous_generation_time = MIN_DT;
             }
 
             void destroy_previous_generation_before(DateTime evaluation_time) noexcept
             {
-                if (!previous_generation.empty() && previous_generation_time < evaluation_time)
+                if ((!previous_generation.empty() || !retired_set_leaves.empty()) &&
+                    previous_generation_time < evaluation_time)
                 {
                     destroy_previous_generation();
                 }
@@ -183,6 +205,12 @@ namespace hgraph
             bool modified_leaves_from_reconcile{false};
             /** TSL dense leaf -> effective child source, detecting same-slot re-points. */
             std::vector<TSOutputHandle> dense_to_source_handle{};
+            /** TSS dense leaf -> pointer-stable synthetic ``TS<K>`` output (empty for TSD/TSL).
+                Declared before ``combiner_banks`` so leaf sources outlive combiners on teardown. */
+            std::vector<std::unique_ptr<SetLeafSource>> dense_to_set_leaf{};
+            /** Removed TSS leaf sources kept alive through the retirement cycle alongside
+                ``previous_generation`` so retired combiners and dynamic links stay valid. */
+            std::vector<std::unique_ptr<SetLeafSource>> retired_set_leaves{};
             /** dense leaf -> prepared operand route (parallel to ``dense_to_key``
                 for a lifted reduce; empty for a graph-combiner reduce, which
                 never reads one). */
@@ -263,15 +291,19 @@ namespace hgraph
             std::size_t               lifted_root_index{0};
         };
 
+        struct ReduceNodeContext;
+
         struct ReduceCollectionOps
         {
             bool (*available)(const TSInputView &input);
-            bool (*reconcile)(ReduceNodeStorage &storage, TSInputView &input, bool full);
+            bool (*reconcile)(const ReduceNodeContext &context, ReduceNodeStorage &storage,
+                              TSInputView &input, bool full);
             bool (*structure_modified)(const TSInputView &input, DateTime evaluation_time);
             void (*append_modified_leaves)(const ReduceNodeStorage &storage,
                                            TSInputView &input,
                                            std::vector<std::size_t> &leaves);
-            TSOutputView (*leaf_output)(TSInputView &input, TSOutputView source,
+            TSOutputView (*leaf_output)(const ReduceNodeStorage &storage,
+                                        TSInputView &input, TSOutputView source,
                                         std::size_t leaf, const Value &key,
                                         std::size_t source_slot);
             std::size_t (*valid_leaf_count)(TSInputView &input, TSOutputView source);
@@ -284,18 +316,30 @@ namespace hgraph
                           bool sample_all);
         };
 
-        [[nodiscard]] bool reconcile_dict_collection(ReduceNodeStorage &storage, TSInputView &input, bool full);
-        [[nodiscard]] bool reconcile_list_collection(ReduceNodeStorage &storage, TSInputView &input, bool full);
+        [[nodiscard]] bool reconcile_dict_collection(const ReduceNodeContext &context, ReduceNodeStorage &storage,
+                                                     TSInputView &input, bool full);
+        [[nodiscard]] bool reconcile_list_collection(const ReduceNodeContext &context, ReduceNodeStorage &storage,
+                                                     TSInputView &input, bool full);
+        [[nodiscard]] bool reconcile_set_collection(const ReduceNodeContext &context, ReduceNodeStorage &storage,
+                                                    TSInputView &input, bool full);
         void append_modified_dict_leaves(const ReduceNodeStorage &storage, TSInputView &input,
                                          std::vector<std::size_t> &leaves);
         void append_modified_list_leaves(const ReduceNodeStorage &storage, TSInputView &input,
                                          std::vector<std::size_t> &leaves);
-        [[nodiscard]] TSOutputView dict_leaf_output(TSInputView &input, TSOutputView source,
+        void append_modified_set_leaves(const ReduceNodeStorage &storage, TSInputView &input,
+                                        std::vector<std::size_t> &leaves);
+        [[nodiscard]] TSOutputView dict_leaf_output(const ReduceNodeStorage &storage,
+                                                    TSInputView &input, TSOutputView source,
                                                     std::size_t leaf, const Value &key,
                                                     std::size_t source_slot);
-        [[nodiscard]] TSOutputView list_leaf_output(TSInputView &input, TSOutputView source,
+        [[nodiscard]] TSOutputView list_leaf_output(const ReduceNodeStorage &storage,
+                                                    TSInputView &input, TSOutputView source,
                                                     std::size_t leaf, const Value &key,
                                                     std::size_t source_slot);
+        [[nodiscard]] TSOutputView set_leaf_output(const ReduceNodeStorage &storage,
+                                                   TSInputView &input, TSOutputView source,
+                                                   std::size_t leaf, const Value &key,
+                                                   std::size_t source_slot);
 
         struct ReduceNodeContext
         {
@@ -306,6 +350,8 @@ namespace hgraph
             const ReducePublicationOps *publication_ops{nullptr};
             /** The lifted kernel's result value type: what each partial-sum cell holds (RFC 0047). */
             ValueTypeRef cell_binding{};
+            /** For a ``TSS<K>`` collection, the synthetic leaf schema ``TS<K>``; null otherwise. */
+            const TSValueTypeMetaData *set_element_schema{nullptr};
         };
 
         using ReduceNodeContextPtr = std::shared_ptr<const ReduceNodeContext>;
@@ -313,15 +359,16 @@ namespace hgraph
         [[nodiscard]] ReduceNodeContextPtr make_reduce_node_context(
             ReduceNodeSpec spec, std::size_t storage_offset, MemoryUtils::StorageLayout graph_layout,
             const ReduceCollectionOps &collection_ops, const ReducePublicationOps &publication_ops,
-            ValueTypeRef cell_binding)
+            ValueTypeRef cell_binding, const TSValueTypeMetaData *set_element_schema)
         {
             return std::make_shared<ReduceNodeContext>(ReduceNodeContext{
-                .spec           = std::move(spec),
-                .storage_offset = storage_offset,
-                .graph_layout   = graph_layout,
-                .collection_ops = &collection_ops,
-                .publication_ops = &publication_ops,
-                .cell_binding   = cell_binding,
+                .spec               = std::move(spec),
+                .storage_offset     = storage_offset,
+                .graph_layout       = graph_layout,
+                .collection_ops     = &collection_ops,
+                .publication_ops    = &publication_ops,
+                .cell_binding       = cell_binding,
+                .set_element_schema = set_element_schema,
             });
         }
 
@@ -356,9 +403,16 @@ namespace hgraph
             }
             // A lifted reduce's partial-sum cells and inventory bytes (RFC 0047).
             result.dynamic_live_bytes += storage.lifted_cells.size() * sizeof(Value) +
-                                         storage.lifted_live.size() + storage.lifted_valid.size();
-            result.dynamic_reserved_bytes += storage.lifted_cells.capacity() * sizeof(Value) +
-                                             storage.lifted_live.capacity() + storage.lifted_valid.capacity();
+                                         storage.lifted_live.size() + storage.lifted_valid.size() +
+                                         storage.dense_to_set_leaf.size() * sizeof(SetLeafSource) +
+                                         storage.retired_set_leaves.size() * sizeof(SetLeafSource);
+            result.dynamic_reserved_bytes +=
+                storage.lifted_cells.capacity() * sizeof(Value) +
+                storage.lifted_live.capacity() + storage.lifted_valid.capacity() +
+                storage.dense_to_set_leaf.capacity() * sizeof(std::unique_ptr<SetLeafSource>) +
+                storage.dense_to_set_leaf.size() * sizeof(SetLeafSource) +
+                storage.retired_set_leaves.capacity() * sizeof(std::unique_ptr<SetLeafSource>) +
+                storage.retired_set_leaves.size() * sizeof(SetLeafSource);
             return result;
         }
 
@@ -425,12 +479,17 @@ namespace hgraph
             return {Aggregate::Kind::Node, aggregate_position};
         }
 
+        [[nodiscard]] bool uses_singleton_combiner(const ReduceNodeSpec &spec) noexcept
+        {
+            return spec.has_zero && spec.combine_singleton_with_zero;
+        }
+
         [[nodiscard]] Aggregate root_aggregate(const ReduceNodeContext &context,
                                                const ReduceNodeStorage &storage)
         {
             const std::size_t live = storage.dense_to_key.size();
             if (live == 0) { return {Aggregate::Kind::Empty, 0}; }
-            if (context.spec.has_zero && live == 1 && !storage.combiners.empty())
+            if (uses_singleton_combiner(context.spec) && live == 1 && !storage.combiners.empty())
             {
                 return {Aggregate::Kind::Node, 0};
             }
@@ -466,10 +525,19 @@ namespace hgraph
             return view.input(evaluation_time).indexed_child_at(first_capture + argument - 2).bound_output();
         }
 
-        /** Resolve an aggregate to the output it aliases. */
+        /** Resolve an aggregate to the output it aliases. ``source_mode``
+            picks the identity an empty aggregate names: the zero endpoint
+            (``PreserveEndpoint``, what a consumer binds so it follows a
+            designation move through the link chain, T3) or the producer the
+            zero currently shows (``ResolveCurrentTarget``, what the lifted
+            publication compares so a re-point is seen and the snapshot
+            reconciled, R4-F2). A from-REF zero keeps its root handle while
+            its designation moves, so the endpoint is deliberately stable:
+            the lifted identity must resolve, or a quiet move hides the root
+            change (hgraph#1985 review). */
         [[nodiscard]] TSOutputView aggregate_output(const NodeView &view, const ReduceNodeContext &context,
                                                     const ReduceNodeStorage &storage, const Aggregate &aggregate,
-                                                    DateTime evaluation_time)
+                                                    DateTime evaluation_time, ForwardingSourceMode source_mode)
         {
             switch (aggregate.kind)
             {
@@ -481,7 +549,7 @@ namespace hgraph
                                                   : TSOutputView{};
                     const Value &key = storage.dense_to_key[aggregate.index];
                     return context.collection_ops->leaf_output(
-                        collection_input, std::move(collection), aggregate.index, key,
+                        storage, collection_input, std::move(collection), aggregate.index, key,
                         storage.dense_to_source_slot[aggregate.index]);
                 }
                 case Aggregate::Kind::Node:
@@ -492,7 +560,8 @@ namespace hgraph
                         const std::size_t argument = output_binding->parent_source_path[0];
                         auto output = argument < 2
                             ? aggregate_output(view, context, storage,
-                                  resolve_aggregate(storage, 2 * aggregate.index + 1 + argument), evaluation_time)
+                                  resolve_aggregate(storage, 2 * aggregate.index + 1 + argument), evaluation_time,
+                                  ForwardingSourceMode::PreserveEndpoint)
                             : capture_output(view, context.spec, argument, evaluation_time);
                         if (output.bound() && output_binding->parent_source_path.size() > 1)
                         {
@@ -511,6 +580,16 @@ namespace hgraph
                 }
                 case Aggregate::Kind::Empty:
                 {
+                    if (!context.spec.has_zero) { return TSOutputView{}; }
+                    if (source_mode == ForwardingSourceMode::PreserveEndpoint)
+                    {
+                        // The zero endpoint itself, not the producer it
+                        // currently shows: a from-REF zero keeps its root
+                        // handle while its designation moves, so a consumer
+                        // bound through it follows a move between outputs
+                        // that have not published (T3, hgraph#1974).
+                        return view.input(evaluation_time).indexed_child_at(1).bound_output();
+                    }
                     return storage.zero_source.bound()
                                ? storage.zero_source.view(evaluation_time)
                                : TSOutputView{};
@@ -528,7 +607,8 @@ namespace hgraph
             {
                 const std::size_t argument = binding.source_path[0];
                 auto source = argument < 2
-                    ? aggregate_output(view, context, storage, argument == 0 ? left : right, evaluation_time)
+                    ? aggregate_output(view, context, storage, argument == 0 ? left : right, evaluation_time,
+                                       ForwardingSourceMode::PreserveEndpoint)
                     : capture_output(view, context.spec, argument, evaluation_time);
                 if (!binding.source_path.empty() && binding.source_path.size() > 1 && source.bound())
                 {
@@ -602,7 +682,7 @@ namespace hgraph
                         return route.valid() ? ValueView{context.cell_binding, route.native_value} : ValueView{};
                     }
                     TSOutputView leaf = context.collection_ops->leaf_output(
-                        operands.collection_input, operands.collection.borrowed_ref(), aggregate.index,
+                        storage, operands.collection_input, operands.collection.borrowed_ref(), aggregate.index,
                         storage.dense_to_key[aggregate.index], storage.dense_to_source_slot[aggregate.index]);
                     return leaf.valid() ? leaf.value() : ValueView{};
                 }
@@ -716,8 +796,19 @@ namespace hgraph
             TSOutputHandle source{};
             if (root.kind != Aggregate::Kind::Node)
             {
-                TSOutputView resolved = aggregate_output(view, context, storage, root, evaluation_time);
-                if (resolved.bound()) { source = resolved.handle(); }
+                // The identity the snapshot reconciles against: the producer
+                // the root currently shows, resolved through the whole
+                // chain. The zero endpoint is stable across designation
+                // moves (and the effective one-hop handle only follows the
+                // first hop), so a quiet multi-hop move must resolve here to
+                // be seen (T3, R4-F2, hgraph#1985 review).
+                TSOutputView resolved = aggregate_output(view, context, storage, root, evaluation_time,
+                                                         ForwardingSourceMode::ResolveCurrentTarget);
+                if (resolved.bound())
+                {
+                    resolved = resolve_forwarding_source(resolved.borrowed_ref());
+                    if (resolved.bound()) { source = resolved.handle(); }
+                }
             }
             const bool same_root = storage.lifted_root_recorded && storage.lifted_root_kind == root.kind &&
                                    (root.kind == Aggregate::Kind::Node
@@ -835,6 +926,18 @@ namespace hgraph
             {
                 storage.source_slot_to_leaf[removed_slot] = no_leaf;
             }
+            if (!storage.dense_to_set_leaf.empty())
+            {
+                if (storage.dense_to_set_leaf[leaf])
+                {
+                    storage.retired_set_leaves.push_back(std::move(storage.dense_to_set_leaf[leaf]));
+                }
+                if (leaf != last)
+                {
+                    storage.dense_to_set_leaf[leaf] = std::move(storage.dense_to_set_leaf[last]);
+                }
+                storage.dense_to_set_leaf.pop_back();
+            }
             if (leaf != last)
             {
                 storage.dense_to_key[leaf]                      = std::move(storage.dense_to_key[last]);
@@ -852,6 +955,11 @@ namespace hgraph
 
         void clear_leaf_state(ReduceNodeStorage &storage)
         {
+            for (auto &leaf : storage.dense_to_set_leaf)
+            {
+                if (leaf) { storage.retired_set_leaves.push_back(std::move(leaf)); }
+            }
+            storage.dense_to_set_leaf.clear();
             storage.dense_to_key.clear();
             storage.dense_to_source_slot.clear();
             storage.dense_to_source_handle.clear();
@@ -1134,7 +1242,8 @@ namespace hgraph
             return structural;
         }
 
-        [[nodiscard]] bool reconcile_dict_collection(ReduceNodeStorage &storage, TSInputView &input, bool full)
+        [[nodiscard]] bool reconcile_dict_collection(const ReduceNodeContext &, ReduceNodeStorage &storage,
+                                                     TSInputView &input, bool full)
         {
             auto root = storage.collection_source.view(input.evaluation_time());
             auto output = root.as_dict();
@@ -1151,11 +1260,93 @@ namespace hgraph
                    tracking.last_empty_delta_time == input.evaluation_time();
         }
 
-        [[nodiscard]] bool reconcile_list_collection(ReduceNodeStorage &storage, TSInputView &input, bool full)
+        [[nodiscard]] bool reconcile_list_collection(const ReduceNodeContext &, ReduceNodeStorage &storage,
+                                                     TSInputView &input, bool full)
         {
             // A whole-owner withdrawal has no positional delta. Its old child
             // routes must retire before a newly populated list can reuse a slot.
             return reconcile_leaf_state(storage, input.as_list(), full || list_owner_withdrawn(input));
+        }
+
+        [[nodiscard]] bool reconcile_set_collection(const ReduceNodeContext &context, ReduceNodeStorage &storage,
+                                                    TSInputView &input, bool full)
+        {
+            const DateTime evaluation_time = input.evaluation_time();
+            auto root = storage.collection_source.view(evaluation_time);
+            auto output = root.as_set();
+            auto set = output.data_view();
+
+            auto append_set_leaf = [&](std::size_t slot, Value typed_key) {
+                auto leaf_entry = std::make_unique<SetLeafSource>();
+                leaf_entry->key = std::move(typed_key);
+                leaf_entry->source.bind(*context.set_element_schema, leaf_entry->key, evaluation_time);
+                TSOutputView leaf_view = leaf_entry->source.view(evaluation_time);
+                const std::size_t leaf = storage.dense_to_key.size();
+                storage.key_to_leaf.emplace(leaf_entry->key, leaf);
+                storage.dense_to_key.push_back(leaf_entry->key);
+                storage.dense_to_source_slot.push_back(slot);
+                map_source_slot(storage, slot, leaf);
+                storage.dense_to_set_leaf.push_back(std::move(leaf_entry));
+                append_leaf_source(storage, leaf_view, true);
+            };
+
+            if (full)
+            {
+                clear_leaf_state(storage);
+                storage.dense_to_key.reserve(set.size());
+                storage.dense_to_source_slot.reserve(set.size());
+                storage.dense_to_source_handle.reserve(set.size());
+                storage.dense_to_set_leaf.reserve(set.size());
+                if (storage.keeps_leaf_routes()) { storage.leaf_routes.reserve(set.size()); }
+                storage.key_to_leaf.reserve(set.size());
+                for (std::size_t slot = 0; slot < set.slot_capacity(); ++slot)
+                {
+                    if (!set.slot_live(slot)) { continue; }
+                    append_set_leaf(slot, value_impl::graph_local_value(set.at_slot(slot)));
+                }
+                return true;
+            }
+
+            bool structural = false;
+            const std::size_t first_removed_slot = set.next_removed_slot();
+            if (first_removed_slot != TS_DATA_NO_CHILD_ID && set.slot_removed(first_removed_slot) &&
+                set.slot_occupied(first_removed_slot))
+            {
+                for (std::size_t slot = first_removed_slot; slot != TS_DATA_NO_CHILD_ID;
+                     slot = set.next_removed_slot(slot))
+                {
+                    const ValueView removed_key = set.at_slot(slot);
+                    const auto found = storage.key_to_leaf.find(removed_key);
+                    if (found == storage.key_to_leaf.end()) { continue; }
+                    record_removed_leaf_paths(storage, found->second);
+                    remove_leaf_at(storage, found->second);
+                    structural = true;
+                }
+            }
+            else if (first_removed_slot != TS_DATA_NO_CHILD_ID)
+            {
+                for (const ValueView &removed_key : set.removed())
+                {
+                    const auto found = storage.key_to_leaf.find(removed_key);
+                    if (found == storage.key_to_leaf.end()) { continue; }
+                    record_removed_leaf_paths(storage, found->second);
+                    remove_leaf_at(storage, found->second);
+                    structural = true;
+                }
+            }
+
+            for (std::size_t slot = set.next_added_slot(); slot != TS_DATA_NO_CHILD_ID;
+                 slot = set.next_added_slot(slot))
+            {
+                if (!set.slot_live(slot)) { continue; }
+                Value typed_key = value_impl::graph_local_value(set.at_slot(slot));
+                if (storage.key_to_leaf.find(typed_key) != storage.key_to_leaf.end()) { continue; }
+                storage.structural_leaves.push_back(storage.dense_to_key.size());
+                append_set_leaf(slot, std::move(typed_key));
+                structural = true;
+            }
+
+            return structural;
         }
 
         [[nodiscard]] bool dict_structure_modified(const TSInputView &input, DateTime evaluation_time)
@@ -1166,6 +1357,12 @@ namespace hgraph
             // every dictionary tick needs the sparse add/remove/modified
             // reconciliation below; ordinary value updates return
             // ``structural == false`` and do not rebuild the combiner tree.
+            return input.modified();
+        }
+
+        [[nodiscard]] bool set_structure_modified(const TSInputView &input, DateTime evaluation_time)
+        {
+            static_cast<void>(evaluation_time);
             return input.modified();
         }
 
@@ -1215,7 +1412,15 @@ namespace hgraph
             }
         }
 
-        [[nodiscard]] TSOutputView dict_leaf_output(TSInputView &, TSOutputView source, std::size_t,
+        void append_modified_set_leaves(const ReduceNodeStorage &, TSInputView &,
+                                        std::vector<std::size_t> &)
+        {
+            // Set elements are immutable scalar keys; every change is an add or
+            // remove handled structurally by ``reconcile_set_collection``.
+        }
+
+        [[nodiscard]] TSOutputView dict_leaf_output(const ReduceNodeStorage &,
+                                                    TSInputView &, TSOutputView source, std::size_t,
                                                     const Value &, std::size_t source_slot)
         {
             auto dict = source.as_dict();
@@ -1224,7 +1429,8 @@ namespace hgraph
                        : TSOutputView{};
         }
 
-        [[nodiscard]] TSOutputView list_leaf_output(TSInputView &input, TSOutputView,
+        [[nodiscard]] TSOutputView list_leaf_output(const ReduceNodeStorage &,
+                                                    TSInputView &input, TSOutputView,
                                                     std::size_t, const Value &,
                                                     std::size_t source_slot)
         {
@@ -1232,6 +1438,18 @@ namespace hgraph
             if (source_slot >= list.size()) { return TSOutputView{}; }
             TSOutputHandle source = effective_output_handle(list[source_slot].bound_output());
             return source.bound() ? source.view(input.evaluation_time()) : TSOutputView{};
+        }
+
+        [[nodiscard]] TSOutputView set_leaf_output(const ReduceNodeStorage &storage,
+                                                   TSInputView &input, TSOutputView,
+                                                   std::size_t leaf, const Value &,
+                                                   std::size_t)
+        {
+            if (leaf >= storage.dense_to_set_leaf.size() || !storage.dense_to_set_leaf[leaf])
+            {
+                return TSOutputView{};
+            }
+            return storage.dense_to_set_leaf[leaf]->source.view(input.evaluation_time());
         }
 
         [[nodiscard]] bool dict_collection_available(const TSInputView &input)
@@ -1242,6 +1460,11 @@ namespace hgraph
         [[nodiscard]] bool list_collection_available(const TSInputView &input)
         {
             return input.bound();
+        }
+
+        [[nodiscard]] bool set_collection_available(const TSInputView &input)
+        {
+            return input.valid();
         }
 
         [[nodiscard]] std::size_t dict_valid_leaf_count(TSInputView &, TSOutputView source)
@@ -1268,6 +1491,12 @@ namespace hgraph
             return count;
         }
 
+        [[nodiscard]] std::size_t set_valid_leaf_count(TSInputView &input, TSOutputView source)
+        {
+            if (!input.valid() || !source.bound()) { return 0; }
+            return source.as_set().size();
+        }
+
         [[nodiscard]] const ReduceCollectionOps &reduce_collection_ops_for(
             const TSValueTypeMetaData &schema)
         {
@@ -1287,14 +1516,30 @@ namespace hgraph
                 .leaf_output = &list_leaf_output,
                 .valid_leaf_count = &list_valid_leaf_count,
             };
-            return schema.kind == TSTypeKind::TSD ? dict_ops : list_ops;
+            static const ReduceCollectionOps set_ops{
+                .available = &set_collection_available,
+                .reconcile = &reconcile_set_collection,
+                .structure_modified = &set_structure_modified,
+                .append_modified_leaves = &append_modified_set_leaves,
+                .leaf_output = &set_leaf_output,
+                .valid_leaf_count = &set_valid_leaf_count,
+            };
+            if (schema.kind == TSTypeKind::TSD) { return dict_ops; }
+            if (schema.kind == TSTypeKind::TSS) { return set_ops; }
+            return list_ops;
         }
 
         void begin_direct_reduce_publication(TSOutputView output, const TSOutputView &source,
                                              ReduceNodeStorage &, DateTime evaluation_time,
                                              bool)
         {
-            bind_reduce_output(std::move(output), source, evaluation_time);
+            // The published root follows the endpoint it is given -- the zero,
+            // a leaf element, or a combiner output -- never a producer resolved
+            // now. A designation that moves between outputs that have not
+            // published then reaches the output through the endpoint (P3,
+            // R4-F2, TS-17, REF-WITHDRAWAL).
+            bind_reduce_output(std::move(output), source, evaluation_time,
+                               ForwardingSourceMode::PreserveEndpoint);
         }
 
         void begin_keyed_reduce_publication(TSOutputView output, const TSOutputView &source,
@@ -1508,7 +1753,7 @@ namespace hgraph
             {
                 const Aggregate left   = resolve_aggregate(storage, 2 * position + 1);
                 const Aggregate right  = resolve_aggregate(storage, 2 * position + 2);
-                const bool      needed = (position == 0 && context.spec.has_zero && live == 1) ||
+                const bool      needed = (position == 0 && uses_singleton_combiner(context.spec) && live == 1) ||
                                          (left.kind != Aggregate::Kind::Empty &&
                                           right.kind != Aggregate::Kind::Empty);
                 auto &live_flag = storage.lifted_live[position];
@@ -1522,6 +1767,7 @@ namespace hgraph
             }
             begin_lifted_reduce_publication(view, context, storage, root_aggregate(context, storage),
                                             evaluation_time, capacity_changed);
+            if (!storage.retired_set_leaves.empty()) { storage.previous_generation_time = evaluation_time; }
             storage.published = true;
         }
 
@@ -1531,10 +1777,11 @@ namespace hgraph
             const std::size_t old_capacity = storage.leaf_capacity;
             const std::size_t live = storage.dense_to_key.size();
             std::size_t       capacity = storage.leaf_capacity;
-            // Only the explicit-zero form needs a singleton root combiner.
-            // The no-zero form keeps cardinality zero/one free of combiner
-            // slots and grows to the ordinary tree when a second value arrives.
-            const std::size_t minimum_capacity = context.spec.has_zero ? 2U : 0U;
+            // Only the explicit-zero form that combines singletons with zero
+            // needs a singleton root combiner. Otherwise cardinality zero/one
+            // stays free of combiner slots and grows to the ordinary tree when
+            // a second value arrives.
+            const std::size_t minimum_capacity = uses_singleton_combiner(context.spec) ? 2U : 0U;
             capacity = std::max(
                 {capacity, minimum_capacity, live > 0 ? std::bit_ceil(live) : std::size_t{0}});
 
@@ -1612,7 +1859,7 @@ namespace hgraph
             {
                 const Aggregate left   = resolve_aggregate(storage, 2 * position + 1);
                 const Aggregate right  = resolve_aggregate(storage, 2 * position + 2);
-                const bool      needed = (position == 0 && context.spec.has_zero && live == 1) ||
+                const bool      needed = (position == 0 && uses_singleton_combiner(context.spec) && live == 1) ||
                                          (left.kind != Aggregate::Kind::Empty &&
                                           right.kind != Aggregate::Kind::Empty);
                 auto &entry = storage.combiners[position];
@@ -1674,8 +1921,11 @@ namespace hgraph
             // re-point to an already-valid source is a tick of this output at
             // the publication time (the sampled contract): the aliased VALUE
             // changed even though the new target did not write this cycle.
+            // The direct bind keeps the zero endpoint (T3); the keyed begin
+            // resolves the source it is handed itself.
             const Aggregate root   = root_aggregate(context, storage);
-            TSOutputView    source = aggregate_output(view, context, storage, root, evaluation_time);
+            TSOutputView    source = aggregate_output(view, context, storage, root, evaluation_time,
+                                                      ForwardingSourceMode::PreserveEndpoint);
             context.publication_ops->begin(view.output(evaluation_time), source, storage,
                                            evaluation_time, bank_changed);
             storage.published = true;
@@ -1700,7 +1950,10 @@ namespace hgraph
                 stop_errors.capture([&] { stop_combiner(entry); });
                 if (entry != nullptr) { storage.previous_generation.push_back({old_bank, position}); }
             }
-            if (!storage.previous_generation.empty()) { storage.previous_generation_time = evaluation_time; }
+            if (!storage.previous_generation.empty() || !storage.retired_set_leaves.empty())
+            {
+                storage.previous_generation_time = evaluation_time;
+            }
             rollback.release();
             stop_errors.rethrow_if_any();
         }
@@ -1741,7 +1994,7 @@ namespace hgraph
                     context.collection_ops->structure_modified(collection_input, evaluation_time))
                 {
                     structural = context.collection_ops->reconcile(
-                                     storage, collection_input, !storage.primed || collection_repointed) ||
+                                     context, storage, collection_input, !storage.primed || collection_repointed) ||
                                  structural;
                     full_structure = full_structure || !storage.primed;
                     storage.primed  = true;
@@ -1755,10 +2008,23 @@ namespace hgraph
                 storage.primed = false;
             }
 
+            // An empty collection publishes the zero itself. A structural zero
+            // behind a reference (a bundle or fixed list) reaches the node as
+            // the from-REF alternative: its root handle stays put while its
+            // fields follow the reference, so the root comparison above never
+            // sees a move. A tick of the zero re-resolves the published output
+            // leaf by leaf, as the ordered reduce does (hgraph#1928); a bind to
+            // the producer it already follows is a no-op, so a data tick of
+            // the zero publishes nothing extra.
+            const bool zero_fields_may_have_moved =
+                context.spec.has_zero && storage.dense_to_key.empty() && storage.published &&
+                root_input.indexed_child_at(1).modified();
+            const bool singleton_combines_zero = uses_singleton_combiner(context.spec);
             const bool zero_affects_structure =
-                zero_repointed && storage.dense_to_key.size() <= 1;
+                (zero_repointed && storage.dense_to_key.size() <= (singleton_combines_zero ? 1U : 0U)) ||
+                zero_fields_may_have_moved;
             const bool captures_affect_combiners =
-                captures_changed && storage.dense_to_key.size() >= (context.spec.has_zero ? 1U : 2U);
+                captures_changed && storage.dense_to_key.size() >= (singleton_combines_zero ? 1U : 2U);
             full_structure = full_structure || zero_affects_structure || captures_affect_combiners;
             if (structural || collection_repointed || zero_affects_structure || captures_affect_combiners ||
                 !storage.published)
@@ -1859,10 +2125,12 @@ namespace hgraph
                 }
             }
 
-            // The explicit zero is an operand only for a singleton. It must
-            // neither schedule nor perturb a reduction containing 2+ values.
-            if (!full_scan && zero_event && storage.dense_to_key.size() == 1 &&
-                !storage.combiners.empty() && combiner_live(storage, 0))
+            // The explicit zero is an operand only for a singleton when
+            // singleton-zero combination is enabled. It must neither schedule
+            // nor perturb a reduction containing 2+ values or an empty-only
+            // singleton.
+            if (!full_scan && zero_event && uses_singleton_combiner(context.spec) &&
+                storage.dense_to_key.size() == 1 && !storage.combiners.empty() && combiner_live(storage, 0))
             {
                 storage.evaluation_candidates.set(0);
             }
@@ -2042,7 +2310,9 @@ namespace hgraph
             const auto &context = *scalar.checked_as<ReduceNodeContextPtr>();
             manifest::CanonicalWriter signature;
             signature.varint(1);
-            signature.varint(context.spec.has_zero);
+            signature.varint(context.spec.has_zero
+                                 ? (uses_singleton_combiner(context.spec) ? 1U : 2U)
+                                 : 0U);
             const auto *kernel = context.spec.lifted_kernel;
             signature.varint(kernel != nullptr);
             if (kernel != nullptr)
@@ -2063,8 +2333,9 @@ namespace hgraph
         [[nodiscard]] const ValueTypeMetaData *reduce_checkpoint_key_schema(const NodeView &view)
         {
             const auto *collection = view.schema()->input_schema->fields()[0].type;
-            return collection->kind == TSTypeKind::TSD ? collection->key_type()
-                                                       : scalar_descriptor<Int>::value_meta();
+            if (collection->kind == TSTypeKind::TSD) { return collection->key_type(); }
+            if (collection->kind == TSTypeKind::TSS) { return collection->value_type->element_type; }
+            return scalar_descriptor<Int>::value_meta();
         }
 
         [[nodiscard]] NodeCheckpointState capture_reduce_checkpoint(
@@ -2129,6 +2400,23 @@ namespace hgraph
                 child.graph = capture_graph(entry->graph.view());
                 image.children.push_back(std::move(child));
             }
+            if (context.set_element_schema != nullptr)
+            {
+                if (storage.dense_to_set_leaf.size() != storage.dense_to_key.size())
+                {
+                    throw std::logic_error("reduce checkpoint set leaf inventory is inconsistent");
+                }
+                const DateTime eval_time = view.graph().evaluation_time();
+                for (const auto &leaf_entry : storage.dense_to_set_leaf)
+                {
+                    if (!leaf_entry || !leaf_entry->source.bound())
+                    {
+                        throw std::logic_error("reduce checkpoint set leaf source is unbound");
+                    }
+                    const DateTime lmt = leaf_entry->source.view(eval_time).last_modified_time();
+                    metadata.push_back(static_cast<Int>(lmt.time_since_epoch().count()));
+                }
+            }
             auto key_values = keys.build();
             auto meta_values = metadata.build();
             auto *schema = TypeRegistry::instance().tuple({key_values.schema(), meta_values.schema()});
@@ -2185,12 +2473,17 @@ namespace hgraph
             {
                 throw std::invalid_argument("reduce checkpoint image version is unknown");
             }
+            const bool is_set = context.set_element_schema != nullptr;
             const bool primed = flag_at(1), published = flag_at(2), handles = flag_at(3), snapshot = flag_at(4);
             const auto capacity = size_at(5), leaf_count = size_at(6);
             const auto internals = capacity > 1 ? capacity - 1 : 0;
+            const auto set_time_count = is_set ? leaf_count : std::size_t{0};
+            const auto remaining_metadata = metadata.size() - 7;
             if (leaf_count != keys.size() || leaf_count > capacity ||
                 (capacity != 0 && !std::has_single_bit(capacity)) ||
-                leaf_count > metadata.size() - 7 || internals != metadata.size() - 7 - leaf_count ||
+                leaf_count > remaining_metadata ||
+                set_time_count > remaining_metadata - leaf_count ||
+                internals != remaining_metadata - leaf_count - set_time_count ||
                 (!primed && leaf_count != 0) || (!published && (capacity != 0 || leaf_count != 0)) ||
                 (!handles && (published || primed)) || (snapshot && !published) ||
                 (lifted && published && !snapshot) || image.endpoints.size() < (snapshot ? 2U : 1U))
@@ -2203,6 +2496,7 @@ namespace hgraph
             storage.dense_to_key.reserve(leaf_count);
             storage.dense_to_source_slot.reserve(leaf_count);
             storage.dense_to_source_handle.reserve(leaf_count);
+            if (is_set) { storage.dense_to_set_leaf.reserve(leaf_count); }
             if (lifted) { storage.leaf_routes.reserve(leaf_count); }
             for (std::size_t leaf = 0; leaf < leaf_count; ++leaf)
             {
@@ -2215,6 +2509,19 @@ namespace hgraph
                 map_source_slot(storage, source_slot, storage.dense_to_source_slot.size() - 1);
                 storage.dense_to_source_handle.emplace_back();
                 if (lifted) { storage.leaf_routes.emplace_back(); }
+                if (is_set)
+                {
+                    const Int raw_time = metadata.at(7 + leaf_count + internals + leaf).checked_as<Int>();
+                    const DateTime lmt{TimeDelta{raw_time}};
+                    if (lmt <= MIN_DT || lmt > time)
+                    {
+                        throw std::invalid_argument("reduce checkpoint set leaf time is invalid");
+                    }
+                    auto leaf_entry = std::make_unique<SetLeafSource>();
+                    leaf_entry->key = storage.dense_to_key.back();
+                    leaf_entry->source.bind(*context.set_element_schema, leaf_entry->key, lmt);
+                    storage.dense_to_set_leaf.push_back(std::move(leaf_entry));
+                }
             }
             std::vector<std::size_t> positions;
             for (std::size_t position = 0; position < internals; ++position)
@@ -2222,7 +2529,7 @@ namespace hgraph
                 const bool live = flag_at(7 + leaf_count + position);
                 const auto left = resolve_aggregate(storage, 2 * position + 1);
                 const auto right = resolve_aggregate(storage, 2 * position + 2);
-                const bool needed = (position == 0 && context.spec.has_zero && leaf_count == 1) ||
+                const bool needed = (position == 0 && uses_singleton_combiner(context.spec) && leaf_count == 1) ||
                     (left.kind != Aggregate::Kind::Empty && right.kind != Aggregate::Kind::Empty);
                 if (live != needed) { throw std::invalid_argument("reduce checkpoint combiner topology differs"); }
                 if (live) { positions.push_back(position); }
@@ -2340,6 +2647,15 @@ namespace hgraph
                         throw std::invalid_argument("reduce checkpoint leaf key and source slot disagree");
                     direct = !dict.at_slot(source_slot).forwarding();
                 }
+                else if (collection_schema->kind == TSTypeKind::TSS)
+                {
+                    auto source = storage.collection_source.view(time);
+                    auto set = source.as_set();
+                    if (source_slot >= set.slot_capacity() || !set.slot_live(source_slot) ||
+                        !key.equals(set.at_slot(source_slot)))
+                        throw std::invalid_argument("reduce checkpoint leaf key and source slot disagree");
+                    direct = true;
+                }
                 else
                 {
                     if (key.checked_as<Int>() != static_cast<Int>(source_slot))
@@ -2347,7 +2663,7 @@ namespace hgraph
                     auto list = collection_input.as_list();
                     direct    = !list[source_slot].bound_output().forwarding();
                 }
-                auto source = context.collection_ops->leaf_output(collection_input,
+                auto source = context.collection_ops->leaf_output(storage, collection_input,
                     storage.collection_source.view(time), leaf, Value{key}, source_slot);
                 if (!source.valid())
                     throw std::invalid_argument("reduce checkpoint leaf is missing");
@@ -2362,8 +2678,13 @@ namespace hgraph
                 TSOutputHandle  source{};
                 if (storage.published && root.kind != Aggregate::Kind::Node)
                 {
-                    TSOutputView resolved = aggregate_output(view, context, storage, root, time);
-                    if (resolved.bound()) { source = resolved.handle(); }
+                    TSOutputView resolved = aggregate_output(view, context, storage, root, time,
+                                                             ForwardingSourceMode::ResolveCurrentTarget);
+                    if (resolved.bound())
+                    {
+                        resolved = resolve_forwarding_source(resolved.borrowed_ref());
+                        if (resolved.bound()) { source = resolved.handle(); }
+                    }
                 }
                 storage.lifted_root_kind           = root.kind;
                 storage.lifted_root_index          = root.index;
@@ -2384,11 +2705,17 @@ namespace hgraph
                     resolve_aggregate(storage, 2 * child.slot + 2), time, false);
                 restore_graph(entry.graph.view(), *child.graph, time);
             }
+            // The keyed snapshot path compares resolved producer identities;
+            // a direct forwarding restore keeps the zero endpoint (T3).
             TSOutputView source = storage.published
-                ? aggregate_output(view, context, storage, root_aggregate(context, storage), time)
+                ? aggregate_output(view, context, storage, root_aggregate(context, storage), time,
+                                   storage.publication_snapshot_active
+                                       ? ForwardingSourceMode::ResolveCurrentTarget
+                                       : ForwardingSourceMode::PreserveEndpoint)
                 : TSOutputView{};
             if (storage.publication_snapshot_active)
             {
+                if (source.bound()) { source = resolve_forwarding_source(source.borrowed_ref()); }
                 storage.pending_publication_source = source.bound() ? source.handle() : TSOutputHandle{};
                 source = (source.bound() && source.valid())
                              ? storage.publication_snapshot->view(time)
@@ -2455,10 +2782,18 @@ namespace hgraph
         {
             const auto typed = view.as<ReduceNodeView>();
             const auto &storage = *MemoryUtils::cast<ReduceNodeStorage>(typed.internal_storage());
-            // The snapshot is the one hidden endpoint: a lifted reduce's
-            // partial sums are cells, not outputs (RFC 0047), so nothing
-            // below the root carries a reference identity.
+            // Index 0 is the publication snapshot; indices 1..n are synthetic
+            // TSS leaf sources (if any). A lifted reduce's partial sums are
+            // cells, not outputs (RFC 0047), so nothing below the root carries
+            // a reference identity.
             if (storage.publication_snapshot) { visit(0, storage.publication_snapshot->view(MIN_DT).handle()); }
+            for (std::size_t leaf = 0; leaf < storage.dense_to_set_leaf.size(); ++leaf)
+            {
+                if (const auto &entry = storage.dense_to_set_leaf[leaf]; entry && entry->source.bound())
+                {
+                    visit(leaf + 1, entry->source.view(MIN_DT).handle());
+                }
+            }
         }
 
         [[nodiscard]] const NodeCheckpointOps &reduce_checkpoint_ops() noexcept
@@ -2498,9 +2833,15 @@ namespace hgraph
             const auto *fields = meta.input_schema->fields();
             if (fields[0].type == nullptr ||
                 (fields[0].type->kind != TSTypeKind::TSD &&
-                 fields[0].type->kind != TSTypeKind::TSL))
+                 fields[0].type->kind != TSTypeKind::TSL &&
+                 fields[0].type->kind != TSTypeKind::TSS))
             {
-                throw std::invalid_argument("reduce_node first input must be a TSD or TSL");
+                throw std::invalid_argument("reduce_node first input must be a TSD, TSL, or TSS");
+            }
+            if (fields[0].type->kind == TSTypeKind::TSS &&
+                (fields[0].type->value_type == nullptr || fields[0].type->value_type->element_type == nullptr))
+            {
+                throw std::invalid_argument("reduce_node TSS input requires a concrete element type");
             }
             if (meta.output_schema == nullptr)
             {
@@ -2623,10 +2964,14 @@ namespace hgraph
         descriptor.storage_plan = &node_storage_plan_for(descriptor.schema, fields);
 
         const MemoryUtils::StorageLayout graph_layout = spec.child.graph_builder.nested_storage_layout();
-        const ReduceCollectionOps &collection_ops =
-            reduce_collection_ops_for(*descriptor.schema.input_schema->fields()[0].type);
+        const auto *collection_schema = descriptor.schema.input_schema->fields()[0].type;
+        const ReduceCollectionOps &collection_ops = reduce_collection_ops_for(*collection_schema);
         const ReducePublicationOps &publication_ops =
             reduce_publication_ops_for(*descriptor.schema.output_schema);
+        const TSValueTypeMetaData *set_element_schema =
+            collection_schema->kind == TSTypeKind::TSS
+                ? TypeRegistry::instance().ts(collection_schema->value_type->element_type)
+                : nullptr;
         // RFC 0047: the partial-sum cells hold the kernel's result value
         // type, planned once per node type.
         ValueTypeRef cell_binding{};
@@ -2657,7 +3002,7 @@ namespace hgraph
         descriptor.ops.checkpoint_ops = &reduce_checkpoint_ops();
         ReduceNodeContextPtr context = make_reduce_node_context(
             std::move(spec), descriptor.storage_plan->component(reduce_storage_field_name).offset,
-            graph_layout, collection_ops, publication_ops, cell_binding);
+            graph_layout, collection_ops, publication_ops, cell_binding, set_element_schema);
         descriptor.ops.extended_view_context = descriptor.storage_plan;
         descriptor.ops.child_graph_inspection = ChildGraphInspectionOps{
             .visit_impl = &visit_reduce_child,

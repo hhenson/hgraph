@@ -91,16 +91,23 @@ their arbitrary dependencies; use keyed reads instead. Set
 topology. A forwarding terminal without that declaration is rejected rather
 than rebound into switch-owned storage.
 
-An associative reduction combines live dictionary or list elements. An omitted
+An associative reduction combines live dictionary, list, or set elements (for
+``TSS<K>``, each live element is exposed to the combiner as ``TS<K>``). An omitted
 zero leaves an empty reduction invalid. A supplied zero is the empty result
-and participates in the singleton combination. An ordered reduction takes a
-zero and a child with accumulator and element inputs. Integer-keyed
-dictionaries and growing lists start with that zero. A fixed list folds its
-positions from left to right, using the zero for each invalid position.
-Both orders pass the combiner's captured ports after its two explicit inputs.
-All live combiners share those ports. A captured input tick schedules the
-combiners that read it, including when the collection and zero stay unchanged.
-An associative reduction without zero still forwards a singleton directly.
+and, under the default ``ReduceZeroPolicy::CombineSingleton``, participates in
+the singleton combination; passing ``ReduceZeroPolicy::EmptyOnly`` to
+``compiled::reduce_`` (``ReduceNodeSpec::combine_singleton_with_zero = false``)
+uses a supplied zero only when no element is valid and forwards a singleton
+directly without invoking the combiner or waiting for the zero to become valid.
+An ordered reduction takes a zero and a child with accumulator and element
+inputs; it supports integer-keyed dictionaries and lists (not sets). Integer-keyed
+dictionaries and growing lists start with that zero. A
+fixed list folds its positions from left to right, using the zero for each
+invalid position. Both orders pass the combiner's captured ports after its two
+explicit inputs. All live combiners share those ports. A captured input tick
+schedules the combiners that read it, including when the collection and zero
+stay unchanged. An associative reduction without zero, or with
+``ReduceZeroPolicy::EmptyOnly``, forwards a singleton directly.
 
 A compiled mesh takes a dictionary, optional broadcasts and an optional key
 set with the same input order as a compiled map. In the child, use
@@ -493,11 +500,30 @@ slots: compacting the leaves is what keeps the live combiner count at ``n-1``.
   normally cost at most ``n - 1`` live combiners.
 - **``zero`` is only an empty/singleton input, never tree padding.** With no
   live values the output forwards to a supplied zero or remains unbound. With
-  exactly one value and a supplied zero, the root owns one combiner bound as
-  ``func(value, zero)``; when zero is omitted the output aliases the value and
-  no combiner exists. With two or more values the zero is completely excluded
-  from the tree. A zero tick therefore schedules work only in the singleton
-  state.
+  exactly one value and a supplied zero, the default policy
+  (``combine_singleton_with_zero = true``) owns one root combiner bound as
+  ``func(value, zero)``; when zero is omitted or empty-only
+  (``ReduceZeroPolicy::EmptyOnly``), the output aliases the value directly and
+  no combiner exists, so a late or invalid identity does not stall a valid
+  singleton. With two or more values the zero is completely excluded from the
+  tree. A zero tick therefore schedules work only in the combined-singleton
+  state, with one exception: while the collection is empty the output *is*
+  the zero, so a tick of the zero re-resolves the published output.
+  A bundle or fixed-list zero behind a ``REF`` reaches the node as the from-``REF``
+  alternative, whose root handle stays put while its fields follow the
+  reference; the node therefore cannot tell a move from the root and re-binds
+  the output leaf by leaf on every zero tick (hgraph#1928, the ordered form's
+  rule in hgraph#1927). A bind to the producer a leaf already follows is a
+  no-op, so a data tick of the zero publishes nothing extra. For a non-keyed
+  output the published root is that endpoint, not the producer it currently
+  shows, so a designation that moves between outputs that have not published
+  reaches the output through the link without a node tick, and the withdrawn
+  target's later publication is not reachable (hgraph#1974;
+  ``forwarding_chains.rst``, T3, R4-F2, TS-17, REF-WITHDRAWAL). A keyed
+  (TSD/TSS) output still publishes through the stable snapshot path, so the
+  same quiet move at a keyed zero root can still leak the withdrawn target's
+  later publication; that residual is tracked, not covered here
+  (hgraph#1986).
 - **Dense leaves over a power-of-two capacity.** ``key ↔ dense leaf``
   mappings; erasing a key moves the **last** live leaf into the vacated
   position (bounded rebalancing). Internal nodes are heap-indexed
@@ -641,10 +667,22 @@ subscription or forwarding output is left pointing at dead child storage. Future
 optimisations to the rebuild path must keep that stop-after-failure safety
 property even if they make the key/combiner update more transactional.
 
-**Deferred:** ``TSS`` reduction.
+**``TSS`` leaves:** a ``TSS<K>`` collection has no per-element child outputs, so
+each live dense leaf owns a pointer-stable ``MappedKeySource`` presenting its
+scalar key as ``TS<K>`` (bound at the cycle the element joined the set). When a
+set element is removed or the set re-points/withdraws, its synthetic leaf source
+moves into ``retired_set_leaves`` and stays alive through the retirement cycle
+alongside ``previous_generation`` before being destroyed after retired combiners
+unbind; on node teardown, all combiners destroy before live or retired set leaf
+sources. Component checkpoints persist each set leaf's ``last_modified_time`` and
+expose the synthetic leaf sources through ``visit_reduce_checkpoint_endpoints``
+so restored singletons and combiners keep their exact modification history and
+reference locators.
 
-Runtime: ``runtime/reduce_node.{h,cpp}``. Tests: ``tests/cpp/test_reduce.cpp``
-(fixed/dynamic ``TSL`` and ``TSD`` cases, including every zero cardinality).
+Runtime: ``runtime/reduce_node.{h,cpp}``. Tests: ``tests/cpp/test_reduce.cpp``,
+``tests/cpp/test_compiled_reduce_mesh.cpp``, and
+``tests/cpp/test_reduce_checkpoint.cpp`` (fixed/dynamic ``TSL``, ``TSD``, and
+``TSS`` cases, including every zero cardinality and policy).
 
 
 Ordered ``reduce`` over contiguous ``TSD[int, E]``
@@ -939,6 +977,14 @@ ts…)``).
      history in that storage. If the new branch is silent, readers are
      notified and see an invalid, unmodified output until it publishes.
      A retained window's next publication carries a replacement delta.
+     A withdrawn set retains its retired slots and removal mask while invalid
+     so its next publication removes dropped members and omits surviving ones
+     from additions. A withdrawn dictionary similarly retains its retired
+     slots and removal mask while invalid so its next publication withdraws
+     unrewritten keys and propagates replacement state to reused window, set,
+     and dictionary children. Fixed bundle fields and list positions that the
+     new branch leaves unwritten do not carry field or position invalidations
+     across a silent cycle in delta-carried copies.
      An active branch can also withdraw its own value and publish again.
 
   A ``RefCopy`` switch publishes **one token transition per cycle**. On a

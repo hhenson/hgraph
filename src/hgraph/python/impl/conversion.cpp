@@ -183,6 +183,15 @@ namespace hgraph::python_bridge
         const auto data = view.input_data_view();
         if (!data.valid()) { return nb::none(); }
 
+        // A SIGNAL is the output it observes (TS-18): when that output reads
+        // unmodified there is no delta, whatever removals a keyed forwarding
+        // link still holds for its followers.
+        if (const auto *signal_schema = view.schema();
+            signal_schema != nullptr && signal_schema->kind == TSTypeKind::SIGNAL && !view.modified())
+        {
+            return nb::none();
+        }
+
         // Sampled target rebinds carry the modification on the input link,
         // not on the already-valid target. In that case the input delta is
         // the target's current value, exported by the target TSData strategy
@@ -194,6 +203,16 @@ namespace hgraph::python_bridge
 
         const auto *view_schema = view.schema();
         if (view_schema != nullptr && view_schema->kind == TSTypeKind::TS && view.modified())
+        {
+            return value_as_delta_to_python(data);
+        }
+        // A SIGNAL bound to a forwarding link that did not tick in this cycle
+        // is modified by a sampled bind (a new switch_ branch, a reload, a new
+        // map_ key): its delta is the followed output's current value, as for
+        // a plain input. It is read after the link's own delta so a same-cycle
+        // move keeps that transition, and a cleared window still has none.
+        if (view_schema != nullptr && view_schema->kind == TSTypeKind::SIGNAL && view.modified() &&
+            view.delta_is_sampled_rebind())
         {
             return value_as_delta_to_python(data);
         }

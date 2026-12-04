@@ -337,6 +337,7 @@ hgraph_add_test_objects(hgraph_stdlib_test_objects
     test_saved_reference_expiry.cpp
     test_switch.cpp
     test_keyed_forwarding.cpp
+    test_non_keyed_forwarding.cpp
     test_switch_arguments.cpp
     test_temporal_operators.cpp
     test_tsl_nodes.cpp

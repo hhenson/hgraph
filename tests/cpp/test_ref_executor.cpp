@@ -856,3 +856,284 @@ TEST_CASE("REF rebinding: a position reader observes designation changes through
     CHECK_OUTPUT(eval_node<CountPositionChanges<false>>(right, a, b), expected);
     CHECK_OUTPUT(eval_node<CountPositionChanges<true>>(right, a, b), expected);
 }
+
+namespace
+{
+    using Book = TSD<Int, TS<Int>>;
+    using BookRef = REF<Book>;
+
+    struct SelectBook
+    {
+        static void eval(In<"command", TS<Str>> command,
+                         In<"a", BookRef, InputActivity::Passive, InputValidity::Unchecked> a,
+                         In<"b", BookRef, InputActivity::Passive, InputValidity::Unchecked> b,
+                         Out<BookRef> out)
+        {
+            const auto &action = command.value();
+            if (action == "empty") { out.set(TimeSeriesReference{}); }
+            else { out.set(action == "a" ? a.value() : b.value()); }
+        }
+    };
+
+    struct ObserveBookSignal
+    {
+        static void eval(In<"signal", SIGNAL, InputValidity::Unchecked> signal, Out<TS<Str>> out)
+        {
+            out.set(Str{signal.valid() ? "valid" : "invalid"} + (signal.modified() ? " modified" : " unmodified"));
+        }
+    };
+
+    struct ObserveBookAlternative
+    {
+        static void eval(In<"book", Book, InputValidity::Unchecked> book, Out<TS<Str>> out)
+        {
+            out.set(Str{book.valid() ? "valid" : "invalid"} + (book.modified() ? " modified" : " unmodified"));
+        }
+    };
+
+    struct ObserveBookParameter
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<Book> book) { return wire<ObserveBookSignal>(w, book); }
+    };
+
+    enum class BookObserver { Direct, Parameter, Alternative };
+
+    template<BookObserver Observer>
+    struct ObserveSelectedBook
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Str>> command, Port<Book> a, Port<Book> b)
+        {
+            auto selected = wire<SelectBook>(w, command, a, b);
+            if constexpr (Observer == BookObserver::Direct) { return wire<ObserveBookSignal>(w, selected); }
+            else if constexpr (Observer == BookObserver::Parameter) { return wire<ObserveBookParameter>(w, selected); }
+            else { return wire<ObserveBookAlternative>(w, selected); }
+        }
+    };
+}
+
+// TS-18, REF-WITHDRAWAL: a SIGNAL offered a REF stays bound to its alternative
+// output and is modified exactly when that output is, a re-point's sample
+// included. On withdrawal it reads invalid and unmodified (the output shows no
+// value; removals belong to a dictionary follower) and wakes once.
+TEST_CASE("REF rebinding: a SIGNAL on a dictionary reference reads the alternative output on withdrawal")
+{
+    stdlib::register_standard_operators();
+    const auto command = values<Str>("a", none, "b", none, "empty", none, "a", "empty");
+    const auto a = values<Value>(dict_delta<Int, TS<Int>>({{1, 10}}), dict_delta<Int, TS<Int>>({{1, 11}}));
+    const auto b = values<Value>(dict_delta<Int, TS<Int>>({{5, 50}}), none, none, dict_delta<Int, TS<Int>>({{5, 51}}));
+    const auto signal = values<Str>("valid modified", "valid modified", "valid modified", "valid modified",
+                                    "invalid unmodified", none, "valid modified", "invalid unmodified");
+    CHECK_OUTPUT(eval_node<ObserveSelectedBook<BookObserver::Direct>>(command, a, b), signal);
+    CHECK_OUTPUT(eval_node<ObserveSelectedBook<BookObserver::Parameter>>(command, a, b), signal);
+}
+
+// The third withdrawal action: moving to a dictionary that has not published
+// shows no value, so a SIGNAL reads it as it reads an empty or invalid REF.
+TEST_CASE("REF rebinding: a SIGNAL moved to an unpublished dictionary wakes once and reads unmodified")
+{
+    stdlib::register_standard_operators();
+    const auto command = values<Str>("a", none, "b", "b", none, "a", "b");
+    const auto a = values<Value>(dict_delta<Int, TS<Int>>({{1, 10}}));
+    const auto b = values<Value>();
+    const auto signal = values<Str>("valid modified", none, "invalid unmodified", none, none,
+                                    "valid modified", "invalid unmodified");
+    CHECK_OUTPUT(eval_node<ObserveSelectedBook<BookObserver::Direct>>(command, a, b), signal);
+    CHECK_OUTPUT(eval_node<ObserveSelectedBook<BookObserver::Parameter>>(command, a, b), signal);
+}
+
+namespace
+{
+    // A negative action invalidates the owning output in place.
+    struct OwnBook
+    {
+        static void eval(In<"action", TS<Int>> action, Out<Book> out)
+        {
+            if (action.value() < 0) { static_cast<void>(out.TSOutputTypedView<TSDOutputView>::begin_mutation(out.evaluation_time()).invalidate()); }
+            else { out.at(action.value()).set(Int{7}); }
+        }
+    };
+
+    struct OwnKeys
+    {
+        static void eval(In<"action", TS<Int>> action, Out<TSS<Int>> out)
+        {
+            if (action.value() < 0) { static_cast<void>(out.TSOutputTypedView<TSSOutputView>::begin_mutation(out.evaluation_time()).invalidate()); }
+            else { out.add(action.value()); }
+        }
+    };
+
+    template<typename Keyed>
+    struct SelectKeyedOwner
+    {
+        static void eval(In<"command", TS<Str>> command,
+                         In<"a", REF<Keyed>, InputActivity::Passive, InputValidity::Unchecked> a,
+                         In<"b", REF<Keyed>, InputActivity::Passive, InputValidity::Unchecked> b,
+                         Out<REF<Keyed>> out)
+        {
+            out.set(command.value() == "a" ? a.value() : b.value());
+        }
+    };
+
+    template<typename Keyed>
+    struct ObserveKeyedParameter
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<Keyed> keyed) { return wire<ObserveBookSignal>(w, keyed); }
+    };
+
+    template<typename Owner, typename Keyed, bool Parameter>
+    struct ObserveOwnedSignal
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Str>> command, Port<TS<Int>> a, Port<TS<Int>> b)
+        {
+            auto selected = wire<SelectKeyedOwner<Keyed>>(w, command, wire<Owner>(w, a), wire<Owner>(w, b));
+            if constexpr (Parameter) { return wire<ObserveKeyedParameter<Keyed>>(w, selected); }
+            else { return wire<ObserveBookSignal>(w, selected); }
+        }
+    };
+}
+
+TEST_CASE("REF rebinding: a SIGNAL reads a keyed owner's in-place invalidation as unmodified")
+{
+    stdlib::register_standard_operators();
+    const auto command = values<Str>("a");
+    const auto a = values<Int>(1, none, -1, -1, 2);
+    const auto b = values<Int>(5);
+    const auto expected = values<Str>("valid modified", none, "invalid unmodified", none, "valid modified");
+    CHECK_OUTPUT((eval_node<ObserveOwnedSignal<OwnBook, Book, false>>(command, a, b)), expected);
+    CHECK_OUTPUT((eval_node<ObserveOwnedSignal<OwnBook, Book, true>>(command, a, b)), expected);
+    CHECK_OUTPUT((eval_node<ObserveOwnedSignal<OwnKeys, TSS<Int>, false>>(command, a, b)), expected);
+    CHECK_OUTPUT((eval_node<ObserveOwnedSignal<OwnKeys, TSS<Int>, true>>(command, a, b)), expected);
+}
+
+TEST_CASE("REF rebinding: a SIGNAL moved onto a concurrently invalidated keyed owner reads unmodified")
+{
+    stdlib::register_standard_operators();
+    const auto command = values<Str>("a", "b", none, "a");
+    const auto a = values<Int>(1);
+    const auto b = values<Int>(5, -1);
+    const auto expected = values<Str>("valid modified", "invalid unmodified", none, "valid modified");
+    CHECK_OUTPUT((eval_node<ObserveOwnedSignal<OwnBook, Book, false>>(command, a, b)), expected);
+    CHECK_OUTPUT((eval_node<ObserveOwnedSignal<OwnBook, Book, true>>(command, a, b)), expected);
+    CHECK_OUTPUT((eval_node<ObserveOwnedSignal<OwnKeys, TSS<Int>, false>>(command, a, b)), expected);
+    CHECK_OUTPUT((eval_node<ObserveOwnedSignal<OwnKeys, TSS<Int>, true>>(command, a, b)), expected);
+}
+
+namespace
+{
+    using ChildRefs = TSD<Int, REF<TS<Int>>>;
+
+    struct PublishChildRefs
+    {
+        static void eval(In<"child", REF<TS<Int>>> child, Out<ChildRefs> out) { out.at(Int{1}).set(child.value()); }
+    };
+
+    struct WithdrawChildRefs
+    {
+        static void eval(In<"present", TS<Bool>> present,
+                         In<"refs", REF<ChildRefs>, InputActivity::Passive, InputValidity::Unchecked> refs,
+                         Out<REF<ChildRefs>> out)
+        {
+            out.set(present.value() ? refs.value() : TimeSeriesReference{});
+        }
+    };
+
+    struct ObserveChildRefs
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Bool>> present, Port<TS<Int>> child)
+        {
+            return wire<ObserveBookSignal>(w, wire<WithdrawChildRefs>(w, present, wire<PublishChildRefs>(w, child)));
+        }
+    };
+}
+
+TEST_CASE("REF rebinding: a SIGNAL on a reference to a dictionary of references follows child ticks and withdrawal")
+{
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(eval_node<ObserveChildRefs>(values<Bool>(true, none, false, none, none, true),
+                                             values<Int>(7, 8, none, none, 9)),
+                 values<Str>("valid modified", "valid modified", "invalid unmodified", none, none,
+                             "valid modified"));
+}
+
+TEST_CASE("REF rebinding: a dictionary follower reports a withdrawal as a modification")
+{
+    stdlib::register_standard_operators();
+    const auto command = values<Str>("a", none, "b", none, "empty", none, "a", "empty");
+    const auto a = values<Value>(dict_delta<Int, TS<Int>>({{1, 10}}), dict_delta<Int, TS<Int>>({{1, 11}}));
+    const auto b = values<Value>(dict_delta<Int, TS<Int>>({{5, 50}}), none, none, dict_delta<Int, TS<Int>>({{5, 51}}));
+    CHECK_OUTPUT(eval_node<ObserveSelectedBook<BookObserver::Alternative>>(command, a, b),
+                 values<Str>("valid modified", "valid modified", "valid modified", "valid modified",
+                             "invalid modified", none, "valid modified", "invalid modified"));
+}
+
+namespace
+{
+    using ClearedWindow = TSW<Int, 3, 1>;
+
+    // A negative action clears the owning window in place.
+    struct OwnClearedWindow
+    {
+        static void eval(In<"action", TS<Int>> action, Out<ClearedWindow> out)
+        {
+            if (action.value() < 0)
+            {
+                static_cast<void>(out.TSOutputTypedView<TSWOutputView>::begin_mutation(out.evaluation_time()).invalidate());
+            }
+            else { out.push(action.value()); }
+        }
+    };
+
+    struct PublishClearedWindow
+    {
+        static void eval(In<"window", REF<ClearedWindow>> window, Out<REF<ClearedWindow>> out)
+        {
+            if (window.modified()) { out.set(window.value()); }
+        }
+    };
+
+    struct ForwardClearedWindow
+    {
+        static Port<ClearedWindow> compose(Wiring &, Port<ClearedWindow> window) { return window; }
+    };
+
+    // The window reaches the SIGNAL through an optional REF and Hops nested
+    // switch_ outputs, each a forwarding link of its own.
+    template<int Hops, bool Reference>
+    struct ObserveClearedWindow
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> action)
+        {
+            auto window = wire<OwnClearedWindow>(w, action);
+            if constexpr (Reference) {
+                window = wire<PublishClearedWindow>(w, window.as<REF<ClearedWindow>>()).as<ClearedWindow>();
+            }
+            for (int hop = 0; hop < Hops; ++hop) {
+                window = wire<stdlib::switch_>(
+                             w, wire<stdlib::const_, TS<Int>>(w, Int{0}),
+                             stdlib::switch_cases({{Value{Int{0}}, fn<ForwardClearedWindow>()}}), window)
+                             .as<ClearedWindow>();
+            }
+            return wire<ObserveBookSignal>(w, window);
+        }
+    };
+}
+
+// TS-7: a window cleared in place keeps reporting that clear to a SIGNAL,
+// however many forwarding outputs lie between them; a link's own tracking
+// never records the clear, so the read ends at the output the chain ends at.
+TEST_CASE("REF rebinding: a SIGNAL reads a window cleared in place through every forwarding hop")
+{
+    stdlib::register_standard_operators();
+    const auto actions = values<Int>(1, 2, -1, 3, -1);
+    const auto expected = values<Str>("valid modified", "valid modified", "invalid modified", "valid modified",
+                                      "invalid modified");
+    // An owning output that is cleared keeps its own reading (TS-18).
+    CHECK_OUTPUT((eval_node<ObserveClearedWindow<0, false>>(actions)),
+                 values<Str>("valid modified", "valid modified", "invalid unmodified", "valid modified",
+                             "invalid unmodified"));
+    CHECK_OUTPUT((eval_node<ObserveClearedWindow<1, false>>(actions)), expected);
+    CHECK_OUTPUT((eval_node<ObserveClearedWindow<2, false>>(actions)), expected);
+    CHECK_OUTPUT((eval_node<ObserveClearedWindow<0, true>>(actions)), expected);
+    CHECK_OUTPUT((eval_node<ObserveClearedWindow<1, true>>(actions)), expected);
+    CHECK_OUTPUT((eval_node<ObserveClearedWindow<2, true>>(actions)), expected);
+}

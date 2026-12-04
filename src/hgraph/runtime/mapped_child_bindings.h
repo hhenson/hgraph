@@ -2,6 +2,7 @@
 #define HGRAPH_RUNTIME_MAPPED_CHILD_BINDINGS_H
 
 #include <hgraph/runtime/map_node.h>
+#include <hgraph/types/time_series/ts_input/target_link.h>
 #include <hgraph/runtime/nested_bindings.h>
 #include <hgraph/types/graph_wiring.h>
 #include <hgraph/types/primitive_types.h>
@@ -238,7 +239,19 @@ namespace hgraph::runtime_detail
         const TSDataView &data,
         DateTime evaluation_time)
     {
-        return data.valid() && data.modified(evaluation_time);
+        if (!data.valid()) { return false; }
+        // hgraph#1936: a withdrawal (a move to nothing) reads invalid and
+        // unmodified with no delta (TS-17, hgraph#1934), so the link's stamp
+        // stays quiet — but the owning dictionary still removes the key: the
+        // element's link records the move, and this check sees the event.
+        if (const auto *link = detail::target_link_storage(data);
+            link != nullptr && !link->tracks_keyed_producer() &&
+            link->structural_transition_time() == evaluation_time &&
+            !link->sampled_structural_transition())
+        {
+            return true;
+        }
+        return data.modified(evaluation_time);
     }
 
     [[nodiscard]] inline bool mapped_output_indexed_tree_modified(

@@ -49,10 +49,13 @@ namespace hgraph::detail
             [](const void *, const void *, std::size_t, DateTime) noexcept { return true; };
         /** Discard this owner's dynamic membership after invalidating its children.
             Fixed shapes and borrowed projections keep their storage topology. */
-        void (*discard_contents)(const void *, void *, DateTime) = nullptr;
+        void (*discard_contents)(const void *, void *, DateTime, bool publish_replacement) = nullptr;
         /** Some leaves retain private history across standalone invalidation.
             A replacement may require their next delta to start a new history. */
         void (*discard_child_history)(const void *, void *, DateTime now, bool publish_replacement) noexcept = nullptr;
+        /** Reconstruct pre-cycle published membership on a restored scratch clone
+            before running ``invalidate_replaced_value`` for a retired child checkpoint. */
+        void (*prepare_retired_clone)(const void *, const void *source, void *scratch, DateTime cycle_time) = nullptr;
     };
 
     /** Observe the live child positions of an owned growing list. Callbacks see
@@ -63,6 +66,9 @@ namespace hgraph::detail
     void unsubscribe_dynamic_list_slots(const TSDataView &list, SlotObserver *observer) noexcept;
     /** Withdraw a replaced value and discard the history its owned leaves retain. */
     void invalidate_replaced_value(const TSDataView &view, DateTime now, bool publish_replacement = false);
+    /** Align a restored scratch clone with ``source``'s pre-cycle published state for
+        same-cycle retired-child checkpoint normalization without mutating ``source``. */
+    void prepare_retired_clone(const TSDataView &source, const TSDataView &scratch, DateTime cycle_time);
     [[nodiscard]] bool ts_data_alive_at(TSDataView endpoint, DateTime time) noexcept;
     void attach_owned_ts_data_parents(TSDataView root);
     void attach_owned_ts_data_parent(TSDataView child, const TSDataView &parent, std::size_t child_id);

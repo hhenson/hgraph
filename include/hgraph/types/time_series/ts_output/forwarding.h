@@ -31,9 +31,12 @@ namespace hgraph
         while (source.bound() && source.forwarding())
         {
             const auto &data = source.data_view();
-            if (source.schema()->kind == TSTypeKind::TSS || source.schema()->kind == TSTypeKind::TSD)
+            // Every link that records a producer resolves in one step (P2);
+            // only links without one (none in a live graph) hop.
+            if (const auto *link = detail::target_link_storage(data); link != nullptr && link->tracks_producer())
             {
-                const auto producer = detail::keyed_link_producer(data);
+                const auto producer = link->tracks_keyed_producer() ? detail::keyed_link_producer(data)
+                                                                    : link->producer_output();
                 if (producer.bound()) { return producer.view(evaluation_time); }
                 break;
             }

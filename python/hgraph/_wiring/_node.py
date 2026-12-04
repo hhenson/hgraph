@@ -10,7 +10,7 @@ from functools import lru_cache
 
 import _hgraph
 
-from .._types import (AUTO_RESOLVE, TS,
+from .._types import (AUTO_RESOLVE, SIGNAL, TS,
                       default_type_var_of as _default_type_var_of,
                       wiring_signature_of as _wiring_signature_of,
                       _ContextExpr, _GenericTsExpr, _Required, _TsExpr,
@@ -1221,8 +1221,11 @@ class _PyNode:
                 # A SIGNAL dereferences like every input that does not declare
                 # REF (TS-18): an assembled source's REF children are followed,
                 # not observed as designations.
+                # A peered, reference-free source is packed as a SIGNAL field
+                # (bundle_port decides), so the input is the output it observes.
                 reference_shapes.append(
-                    requested if requested is not None and _contains_ref(requested)
+                    requested if requested is not None and (
+                        _contains_ref(requested) or plan.annotation is SIGNAL)
                     else False)
             else:
                 layout.append("s")

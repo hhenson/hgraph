@@ -10,6 +10,7 @@
 // is named "key". See the developer guide *Nested Graphs*.
 
 #include <hgraph/lib/std/component.h>
+#include <hgraph/lib/std/operators/impl/higher_order_impl.h>
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/std/std_nodes.h>
 #include <hgraph/lib/std/value_util.h>
@@ -562,6 +563,10 @@ namespace
     using SwitchWindowBundle = UnNamedTSB<Field<"window", CountSwitchWindow>, Field<"number", TS<Int>>>;
     using SwitchWindowList = TSL<CountSwitchWindow, 2>;
     using SwitchWindowDict = TSD<Int, CountSwitchWindow>;
+    using DurationSwitchWindowDict = TSD<Int, DurationSwitchWindow>;
+    using SwitchWindowBundleDict = TSD<Int, SwitchWindowBundle>;
+    using SwitchWindowListDict = TSD<Int, SwitchWindowList>;
+    using NestedSwitchWindowDict = TSD<Int, SwitchWindowDict>;
 
     template <typename Window>
     void publish_switch_window(Out<Window> &out, Int value)
@@ -584,6 +589,28 @@ namespace
     void publish_switch_window(Out<SwitchWindowDict> &out, Int value)
     {
         out[Int{1}].push(value);
+    }
+
+    void publish_switch_window(Out<DurationSwitchWindowDict> &out, Int value)
+    {
+        out[Int{1}].push(value);
+    }
+
+    void publish_switch_window(Out<SwitchWindowBundleDict> &out, Int value)
+    {
+        out[Int{1}].field<"window">().push(value);
+        out[Int{1}].field<"number">().set(value);
+    }
+
+    void publish_switch_window(Out<SwitchWindowListDict> &out, Int value)
+    {
+        out[Int{1}][0].push(value);
+        out[Int{1}][1].push(value + 1000);
+    }
+
+    void publish_switch_window(Out<NestedSwitchWindowDict> &out, Int value)
+    {
+        out[Int{1}][Int{10}].push(value);
     }
 
     template <typename Result, Int Offset>
@@ -722,9 +749,30 @@ namespace
         {
             return window_samples(value[0]) + "|" + window_samples(value[1]);
         }
-        else if constexpr (std::is_same_v<Result, SwitchWindowDict>)
+        else if constexpr (std::is_same_v<Result, SwitchWindowDict> ||
+                           std::is_same_v<Result, DurationSwitchWindowDict>)
         {
             return value.contains(Int{1}) ? window_samples(value[Int{1}]) : Str{"empty"};
+        }
+        else if constexpr (std::is_same_v<Result, SwitchWindowBundleDict>)
+        {
+            if (!value.contains(Int{1})) { return "empty"; }
+            const auto entry = value[Int{1}];
+            const auto number = entry.template field<"number">();
+            return window_samples(entry.template field<"window">()) + "|" +
+                   (number.valid() ? std::to_string(number.value()) : Str{"invalid"});
+        }
+        else if constexpr (std::is_same_v<Result, SwitchWindowListDict>)
+        {
+            if (!value.contains(Int{1})) { return "empty"; }
+            const auto entry = value[Int{1}];
+            return window_samples(entry[0]) + "|" + window_samples(entry[1]);
+        }
+        else if constexpr (std::is_same_v<Result, NestedSwitchWindowDict>)
+        {
+            if (!value.contains(Int{1})) { return "empty"; }
+            const auto inner = value[Int{1}];
+            return inner.contains(Int{10}) ? window_samples(inner[Int{10}]) : Str{"empty-inner"};
         }
         else { return window_samples(value); }
     }
@@ -752,6 +800,1635 @@ namespace
             const auto selected = select_switch_window<Result>(w, key, sample);
             const auto replayed = wire<ReplaySwitchDelta<Result>>(w, selected);
             return wire<CompareSwitchReplay<Result>>(w, clock, selected, replayed);
+        }
+    };
+
+    template <typename Result>
+    struct ReplaySwitchDeltaOnly
+    {
+        static void eval(In<"live", Result, InputActivity::Active, InputValidity::Unchecked> live, Out<Result> replayed)
+        {
+            if (live.valid() && live.modified())
+            {
+                apply_delta(replayed.base(), capture_delta(live.base()).view());
+            }
+        }
+    };
+
+    template <typename Result>
+    struct ForwardSwitchDeltaOnly
+    {
+        static void eval(In<"live", Result, InputActivity::Active, InputValidity::Unchecked> live, Out<Result> replayed)
+        {
+            if (live.valid() && live.modified())
+            {
+                forward_delta(replayed.base(), live.base());
+            }
+        }
+    };
+
+    struct ReadReplayedSwitchWindowDict
+    {
+        static void eval(In<"book", SwitchWindowDict> book, Out<TS<Str>> out)
+        {
+            out.set(window_samples(book[Int{1}]));
+        }
+    };
+
+    struct SwitchBookDeltaReplay
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> sample)
+        {
+            const auto live = select_switch_window<SwitchWindowDict>(w, key, sample);
+            return wire<ReadReplayedSwitchWindowDict>(w, wire<ReplaySwitchDeltaOnly<SwitchWindowDict>>(w, live));
+        }
+    };
+
+    template <typename Result>
+    struct CompareValidSwitchDeltaOnly
+    {
+        static void eval(In<"clock", TS<Int>, InputActivity::Passive> clock,
+                         In<"live", Result, InputActivity::Active, InputValidity::Unchecked> live,
+                         In<"replayed", Result, InputActivity::Passive, InputValidity::Unchecked> replayed,
+                         Out<TS<Str>> out)
+        {
+            if (!clock.modified()) { return; }
+            if (!live.valid())
+            {
+                out.set(live.modified() ? "invalid tick" : "invalid held");
+                return;
+            }
+            const auto live_text = replayed_switch_window_samples<Result>(live);
+            const auto copy_text = replayed_switch_window_samples<Result>(replayed);
+            out.set(live_text == copy_text ? live_text : (live_text + "!=" + copy_text));
+        }
+    };
+
+    template <typename Result, bool Chained = false>
+    struct CompiledSwitchDictDeltaOnly
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> sample, Port<TS<Int>> clock)
+        {
+            auto selected = compiled::switch_(w, key.erased(), std::array{sample.erased()},
+                {{Value{Int{1}}, compile_subgraph<SwitchWindowBranch<Result, 0>>(w)},
+                 {Value{Int{2}}, compile_subgraph<SwitchWindowBranch<Result, 100>>(w)},
+                 {Value{Int{3}}, compile_subgraph<SwitchWindowBranch<Result, 200>>(w)}});
+            const auto live = Port<void>{w, std::move(selected)}.template as<Result>();
+            auto copy = wire<ReplaySwitchDeltaOnly<Result>>(w, live);
+            if constexpr (Chained) { copy = wire<ReplaySwitchDeltaOnly<Result>>(w, copy); }
+            return wire<CompareValidSwitchDeltaOnly<Result>>(w, clock, live, copy);
+        }
+    };
+
+    template <Int Offset>
+    struct WriteMultiKeyBook
+    {
+        static void eval(In<"entry_key", TS<Int>> entry_key, In<"sample", TS<Int>> sample, Out<SwitchWindowDict> out)
+        {
+            const auto k = entry_key.value();
+            const auto s = sample.value();
+            if (k == 0)
+            {
+                out.base().as_dict().begin_mutation(out.evaluation_time()).touch();
+                return;
+            }
+            if (k < 0) { return; }
+            if (s < 0) { static_cast<void>(out.erase(k)); return; }
+            out[k].push(s + Offset);
+        }
+    };
+
+    template <Int Offset>
+    struct MultiKeyBookBranch
+    {
+        static Port<SwitchWindowDict> compose(Wiring &w, Port<TS<Int>> entry_key, Port<TS<Int>> sample)
+        {
+            return wire<WriteMultiKeyBook<Offset>>(w, entry_key, sample);
+        }
+    };
+
+    template <typename Dict>
+    Str format_window_dict(const Dict &dict)
+    {
+        if (!dict.valid()) { return dict.modified() ? "invalid tick" : "invalid held"; }
+        std::vector<Int> keys;
+        for (const auto &key : dict.keys()) { keys.push_back(key.template checked_as<Int>()); }
+        std::sort(keys.begin(), keys.end());
+        Str result = "{";
+        for (std::size_t i = 0; i < keys.size(); ++i)
+        {
+            if (i != 0) { result += ';'; }
+            result += std::to_string(keys[i]) + ":" + window_samples(dict[keys[i]]);
+        }
+        result += '}';
+        return result;
+    }
+
+    struct CompareMultiKeyBookReplay
+    {
+        static void eval(In<"clock", TS<Int>, InputActivity::Passive> clock,
+                         In<"live", SwitchWindowDict, InputActivity::Active, InputValidity::Unchecked> live,
+                         In<"replayed", SwitchWindowDict, InputActivity::Passive, InputValidity::Unchecked> replayed,
+                         Out<TS<Str>> out)
+        {
+            if (!clock.modified()) { return; }
+            if (!live.valid())
+            {
+                out.set(live.modified() ? "invalid tick" : "invalid held");
+                return;
+            }
+            const auto live_text = format_window_dict(live);
+            const auto copy_text = format_window_dict(replayed);
+            out.set(live_text == copy_text ? live_text : (live_text + "!=" + copy_text));
+        }
+    };
+
+    template <template <typename> class Copier = ReplaySwitchDeltaOnly>
+    struct SwitchMultiKeyBookReplay
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> entry_key,
+                                     Port<TS<Int>> sample, Port<TS<Int>> clock)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{entry_key.erased(), sample.erased()},
+                {{Value{Int{1}}, compile_subgraph<MultiKeyBookBranch<0>>(w)},
+                 {Value{Int{2}}, compile_subgraph<MultiKeyBookBranch<100>>(w)}});
+            const auto live = Port<void>{w, std::move(selected)}.as<SwitchWindowDict>();
+            const auto copy = wire<Copier<SwitchWindowDict>>(w, live);
+            return wire<CompareMultiKeyBookReplay>(w, clock, live, copy);
+        }
+    };
+
+    struct ReadFirstSwitchDictDelta
+    {
+        static void eval(In<"live", SwitchWindowDict> live, Out<TS<Bool>> out)
+        {
+            const auto delta = capture_delta(live.base());
+            const auto bundle = delta.view().as_bundle();
+            const auto removed = bundle.at("removed").as_set();
+            const auto modified = bundle.at("modified").as_map();
+            if (!removed.empty() || modified.size() != 1 || !modified.contains(Value{Int{1}}.view()))
+            {
+                out.set(false);
+                return;
+            }
+            const auto child_fields = modified.at(Value{Int{1}}.view()).as_bundle();
+            out.set(!child_fields.at("replacement").has_value() &&
+                    child_fields.at("added").as_indexed_view().size() == 1);
+        }
+    };
+
+    struct SwitchMultiKeyFirstDelta
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> entry_key, Port<TS<Int>> sample)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{entry_key.erased(), sample.erased()},
+                {{Value{Int{1}}, compile_subgraph<MultiKeyBookBranch<0>>(w)},
+                 {Value{Int{2}}, compile_subgraph<MultiKeyBookBranch<100>>(w)}});
+            return wire<ReadFirstSwitchDictDelta>(w, Port<void>{w, std::move(selected)}.as<SwitchWindowDict>());
+        }
+    };
+
+    using SwitchSet = TSS<Int>;
+    using SwitchSetDict = TSD<Int, TSS<Int>>;
+    using SwitchSetBundle = UnNamedTSB<Field<"s", TSS<Int>>>;
+    using SwitchSetBundleDict = TSD<Int, SwitchSetBundle>;
+    using NestedSwitchSetDict = TSD<Int, TSD<Int, TSS<Int>>>;
+
+    [[nodiscard]] Value make_int_set_value(std::initializer_list<Int> items)
+    {
+        const auto *int_meta = scalar_descriptor<Int>::value_meta();
+        SetBuilder builder{value_type_for_wiring(int_meta)};
+        for (const Int v : items) { static_cast<void>(builder.insert_copy(&v)); }
+        return builder.build();
+    }
+
+    template <typename SetView>
+    Str format_int_set(const SetView &set)
+    {
+        std::vector<Int> items;
+        for (const auto &v : set.values())
+        {
+            if constexpr (std::is_same_v<std::decay_t<decltype(v)>, Int>) { items.push_back(v); }
+            else { items.push_back(v.template checked_as<Int>()); }
+        }
+        std::sort(items.begin(), items.end());
+        Str result = "{";
+        for (std::size_t i = 0; i < items.size(); ++i)
+        {
+            if (i != 0) { result += ','; }
+            result += std::to_string(items[i]);
+        }
+        result += '}';
+        return result;
+    }
+
+    template <typename SetInput>
+    Str format_switch_set(const SetInput &set)
+    {
+        if (!set.valid()) { return set.modified() ? "invalid tick" : "invalid held"; }
+        return format_int_set(set);
+    }
+
+    template <typename DictInput>
+    Str format_switch_set_dict(const DictInput &dict)
+    {
+        if (!dict.valid()) { return dict.modified() ? "invalid tick" : "invalid held"; }
+        std::vector<Int> keys;
+        for (const auto &key : dict.keys()) { keys.push_back(key.template checked_as<Int>()); }
+        std::sort(keys.begin(), keys.end());
+        Str result = "{";
+        for (std::size_t i = 0; i < keys.size(); ++i)
+        {
+            if (i != 0) { result += ';'; }
+            result += std::to_string(keys[i]) + ":";
+            const auto &child = dict[keys[i]];
+            if constexpr (std::is_same_v<DictInput, In<"live", SwitchSetDict, InputActivity::Active, InputValidity::Unchecked>> ||
+                          std::is_same_v<DictInput, In<"replayed", SwitchSetDict, InputActivity::Passive, InputValidity::Unchecked>>)
+            {
+                result += format_int_set(child);
+            }
+            else if constexpr (std::is_same_v<DictInput, In<"live", SwitchSetBundleDict, InputActivity::Active, InputValidity::Unchecked>> ||
+                               std::is_same_v<DictInput, In<"replayed", SwitchSetBundleDict, InputActivity::Passive, InputValidity::Unchecked>>)
+            {
+                result += format_int_set(child.template field<"s">());
+            }
+            else
+            {
+                result += format_int_set(child[keys[i] * Int{10}]);
+            }
+        }
+        result += '}';
+        return result;
+    }
+
+    // Encodes a set write command in a single Int:
+    //   cmd < 0 : silent (no write)
+    //   cmd == 0: publish empty set (touch)
+    //   cmd == 1..99: add cmd
+    //   cmd == 100..199: remove (cmd - 100)
+    //   cmd == 200..299: replace whole set with {(cmd - 200), (cmd - 200) + 1}
+    //   cmd == 300: clear set via copy_value_from({})
+    struct WriteSwitchSet
+    {
+        static void eval(In<"cmd", TS<Int>> cmd, Out<SwitchSet> out)
+        {
+            const auto c = cmd.value();
+            if (c < 0) { return; }
+            if (c == 0)
+            {
+                out.base().as_set().begin_mutation(out.evaluation_time()).touch();
+                return;
+            }
+            if (c < 100)
+            {
+                static_cast<void>(out.add(c));
+                return;
+            }
+            if (c < 200)
+            {
+                static_cast<void>(out.remove(c - Int{100}));
+                return;
+            }
+            if (c < 300)
+            {
+                const auto base = c - Int{200};
+                Value target = make_int_set_value({base, base + Int{1}});
+                static_cast<void>(out.base().begin_mutation(out.evaluation_time()).copy_value_from(target.view()));
+                return;
+            }
+            if (c == 300)
+            {
+                Value target = make_int_set_value({});
+                static_cast<void>(out.base().begin_mutation(out.evaluation_time()).copy_value_from(target.view()));
+            }
+        }
+    };
+
+    struct SwitchSetBranch
+    {
+        static Port<SwitchSet> compose(Wiring &w, Port<TS<Int>> cmd)
+        {
+            return wire<WriteSwitchSet>(w, cmd);
+        }
+    };
+
+    struct CompareSwitchSetReplay
+    {
+        static void eval(In<"clock", TS<Int>, InputActivity::Passive> clock,
+                         In<"live", SwitchSet, InputActivity::Active, InputValidity::Unchecked> live,
+                         In<"replayed", SwitchSet, InputActivity::Passive, InputValidity::Unchecked> replayed,
+                         Out<TS<Str>> out)
+        {
+            if (!clock.modified()) { return; }
+            if (!live.valid())
+            {
+                out.set(live.modified() ? "invalid tick" : "invalid held");
+                return;
+            }
+            const auto live_text = format_switch_set(live);
+            const auto copy_text = format_switch_set(replayed);
+            out.set(live_text == copy_text ? live_text : (live_text + "!=" + copy_text));
+        }
+    };
+
+    template <template <typename> class Copier = ReplaySwitchDeltaOnly, bool Chained = false>
+    struct CompiledSwitchSetReplay
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> cmd, Port<TS<Int>> clock)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{cmd.erased()},
+                {{Value{Int{1}}, compile_subgraph<SwitchSetBranch>(w)},
+                 {Value{Int{2}}, compile_subgraph<SwitchSetBranch>(w)},
+                 {Value{Int{3}}, compile_subgraph<SwitchSetBranch>(w)}});
+            const auto live = Port<void>{w, std::move(selected)}.as<SwitchSet>();
+            auto copy = wire<Copier<SwitchSet>>(w, live);
+            if constexpr (Chained) { copy = wire<Copier<SwitchSet>>(w, copy); }
+            return wire<CompareSwitchSetReplay>(w, clock, live, copy);
+        }
+    };
+
+    template <typename Dict>
+    struct WriteSwitchSetDict
+    {
+        static void eval(In<"entry_key", TS<Int>> entry_key, In<"cmd", TS<Int>> cmd, Out<Dict> out)
+        {
+            const auto k = entry_key.value();
+            const auto c = cmd.value();
+            if (k == 0)
+            {
+                out.base().as_dict().begin_mutation(out.evaluation_time()).touch();
+                return;
+            }
+            if (k < 0) { return; }
+            if (c < 0) { static_cast<void>(out.erase(k)); return; }
+            auto mutate_set = [&](auto &&set_out) {
+                if (c == 0)
+                {
+                    set_out.base().as_set().begin_mutation(out.evaluation_time()).touch();
+                }
+                else if (c < 100)
+                {
+                    static_cast<void>(set_out.add(c));
+                }
+                else if (c < 200)
+                {
+                    static_cast<void>(set_out.remove(c - Int{100}));
+                }
+                else if (c < 300)
+                {
+                    const auto base = c - Int{200};
+                    Value target = make_int_set_value({base, base + Int{1}});
+                    static_cast<void>(
+                        set_out.base().begin_mutation(out.evaluation_time()).copy_value_from(target.view()));
+                }
+            };
+            if constexpr (std::is_same_v<Dict, SwitchSetDict>) { mutate_set(out[k]); }
+            else if constexpr (std::is_same_v<Dict, SwitchSetBundleDict>) { mutate_set(out[k].template field<"s">()); }
+            else { mutate_set(out[k][k * Int{10}]); }
+        }
+    };
+
+    template <typename Dict>
+    struct SwitchSetDictBranch
+    {
+        static Port<Dict> compose(Wiring &w, Port<TS<Int>> entry_key, Port<TS<Int>> cmd)
+        {
+            return wire<WriteSwitchSetDict<Dict>>(w, entry_key, cmd);
+        }
+    };
+
+    template <typename Dict>
+    struct CompareSwitchSetDictReplay
+    {
+        static void eval(In<"clock", TS<Int>, InputActivity::Passive> clock,
+                         In<"live", Dict, InputActivity::Active, InputValidity::Unchecked> live,
+                         In<"replayed", Dict, InputActivity::Passive, InputValidity::Unchecked> replayed,
+                         Out<TS<Str>> out)
+        {
+            if (!clock.modified()) { return; }
+            if (!live.valid())
+            {
+                out.set(live.modified() ? "invalid tick" : "invalid held");
+                return;
+            }
+            const auto live_text = format_switch_set_dict(live);
+            const auto copy_text = format_switch_set_dict(replayed);
+            out.set(live_text == copy_text ? live_text : (live_text + "!=" + copy_text));
+        }
+    };
+
+    template <typename Dict, template <typename> class Copier = ReplaySwitchDeltaOnly, bool Chained = false>
+    struct CompiledSwitchSetDictReplay
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> entry_key,
+                                     Port<TS<Int>> cmd, Port<TS<Int>> clock)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{entry_key.erased(), cmd.erased()},
+                {{Value{Int{1}}, compile_subgraph<SwitchSetDictBranch<Dict>>(w)},
+                 {Value{Int{2}}, compile_subgraph<SwitchSetDictBranch<Dict>>(w)},
+                 {Value{Int{3}}, compile_subgraph<SwitchSetDictBranch<Dict>>(w)}});
+            const auto live = Port<void>{w, std::move(selected)}.template as<Dict>();
+            auto copy = wire<Copier<Dict>>(w, live);
+            if constexpr (Chained) { copy = wire<Copier<Dict>>(w, copy); }
+            return wire<CompareSwitchSetDictReplay<Dict>>(w, clock, live, copy);
+        }
+    };
+
+    struct CompiledSwitchSetDedup
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> cmd, Port<TS<Int>> clock)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{cmd.erased()},
+                {{Value{Int{1}}, compile_subgraph<SwitchSetBranch>(w)},
+                 {Value{Int{2}}, compile_subgraph<SwitchSetBranch>(w)}});
+            const auto live = Port<void>{w, std::move(selected)}.as<SwitchSet>();
+            const auto deduped = wire<stdlib::dedup>(w, live).as<SwitchSet>();
+            return wire<CompareSwitchSetReplay>(w, clock, live, deduped);
+        }
+    };
+
+    struct SumTwoInts
+    {
+        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs, Out<TS<Int>> out)
+        {
+            out.set(lhs.value() + rhs.value());
+        }
+    };
+
+    struct SumTwoIntsGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> lhs, Port<TS<Int>> rhs)
+        {
+            return wire<SumTwoInts>(w, lhs, rhs);
+        }
+    };
+
+    struct CompiledSwitchSetReduced
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> cmd)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{cmd.erased()},
+                {{Value{Int{1}}, compile_subgraph<SwitchSetBranch>(w)},
+                 {Value{Int{2}}, compile_subgraph<SwitchSetBranch>(w)}});
+            const auto live = Port<void>{w, std::move(selected)}.as<SwitchSet>();
+            auto zero = wire<stdlib::const_, TS<Int>>(w, Int{0});
+            return {w, compiled::reduce_(w, live.erased(), compile_subgraph<SumTwoIntsGraph>(w),
+                                         zero.erased(), compiled::ReduceOrder::Associative)};
+        }
+    };
+
+    struct DoubleMappedKey
+    {
+        static void eval(In<"key", TS<Int>> key, Out<TS<Int>> out)
+        {
+            out.set(key.value() * Int{10});
+        }
+    };
+
+    struct FormatIntDict
+    {
+        static void eval(In<"clock", TS<Int>, InputActivity::Passive> clock,
+                         In<"mapped", TSD<Int, TS<Int>>, InputActivity::Active, InputValidity::Unchecked> mapped,
+                         Out<TS<Str>> out)
+        {
+            if (!clock.modified()) { return; }
+            if (!mapped.valid()) { out.set("invalid"); return; }
+            std::vector<Int> keys;
+            for (const auto &k : mapped.keys()) { keys.push_back(k.checked_as<Int>()); }
+            std::sort(keys.begin(), keys.end());
+            Str result = "{";
+            for (std::size_t i = 0; i < keys.size(); ++i)
+            {
+                if (i != 0) { result += ';'; }
+                result += std::to_string(keys[i]) + ":" + std::to_string(mapped[keys[i]].value());
+            }
+            result += '}';
+            out.set(result);
+        }
+    };
+
+    struct CompiledSwitchSetMapped
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> cmd, Port<TS<Int>> clock)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{cmd.erased()},
+                {{Value{Int{1}}, compile_subgraph<SwitchSetBranch>(w)},
+                 {Value{Int{2}}, compile_subgraph<SwitchSetBranch>(w)}});
+            const auto live = Port<void>{w, std::move(selected)}.as<SwitchSet>();
+            const auto mapped = wire<stdlib::map_>(w, fn<DoubleMappedKey>(), arg<"__keys__">(live))
+                                    .as<TSD<Int, TS<Int>>>();
+            return wire<FormatIntDict>(w, clock, mapped);
+        }
+    };
+
+    struct SnapshotSwitchSet
+    {
+        static void eval(In<"clock", TS<Int>, InputActivity::Passive> clock,
+                         In<"live", SwitchSet, InputActivity::Active, InputValidity::Unchecked> live,
+                         Out<TS<Str>> out)
+        {
+            if (!clock.modified()) { return; }
+            out.set(format_switch_set(live));
+        }
+    };
+
+    struct RecordSwitchSetGraph
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> cmd, Port<TS<Int>> clock)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{cmd.erased()},
+                {{Value{Int{1}}, compile_subgraph<SwitchSetBranch>(w)},
+                 {Value{Int{2}}, compile_subgraph<SwitchSetBranch>(w)},
+                 {Value{Int{3}}, compile_subgraph<SwitchSetBranch>(w)}});
+            const auto live = Port<void>{w, std::move(selected)}.as<SwitchSet>();
+            wire<stdlib::record>(w, live, Str{"members"}, arg<"recordable_id">(Str{"switched_set_cpp"}));
+            return wire<SnapshotSwitchSet>(w, clock, live);
+        }
+    };
+
+    struct ReplaySwitchSetGraph
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> clock)
+        {
+            const auto replayed = wire<stdlib::replay, SwitchSet>(
+                w, Str{"members"}, arg<"recordable_id">(Str{"switched_set_cpp"}));
+            return wire<SnapshotSwitchSet>(w, clock, replayed);
+        }
+    };
+
+    struct SnapshotSwitchSetDict
+    {
+        static void eval(In<"clock", TS<Int>, InputActivity::Passive> clock,
+                         In<"live", SwitchSetDict, InputActivity::Active, InputValidity::Unchecked> live,
+                         Out<TS<Str>> out)
+        {
+            if (!clock.modified()) { return; }
+            out.set(format_switch_set_dict(live));
+        }
+    };
+
+    struct RecordSwitchSetDictGraph
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> entry_key,
+                                     Port<TS<Int>> cmd, Port<TS<Int>> clock)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{entry_key.erased(), cmd.erased()},
+                {{Value{Int{1}}, compile_subgraph<SwitchSetDictBranch<SwitchSetDict>>(w)},
+                 {Value{Int{2}}, compile_subgraph<SwitchSetDictBranch<SwitchSetDict>>(w)}});
+            const auto live = Port<void>{w, std::move(selected)}.as<SwitchSetDict>();
+            wire<stdlib::record>(w, live, Str{"sets"}, arg<"recordable_id">(Str{"switched_set_dict_cpp"}));
+            return wire<SnapshotSwitchSetDict>(w, clock, live);
+        }
+    };
+
+    struct ReplaySwitchSetDictGraph
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> clock)
+        {
+            const auto replayed = wire<stdlib::replay, SwitchSetDict>(
+                w, Str{"sets"}, arg<"recordable_id">(Str{"switched_set_dict_cpp"}));
+            return wire<SnapshotSwitchSetDict>(w, clock, replayed);
+        }
+    };
+
+    struct ReadSwitchSetDeltaSummary
+    {
+        static void eval(In<"live", SwitchSet> live, Out<TS<Str>> out)
+        {
+            const auto delta = capture_delta(live.base());
+            const auto bundle = delta.view().as_bundle();
+            auto fmt_set = [](const SetView &s) {
+                std::vector<Int> vals;
+                for (const auto &v : s) { vals.push_back(v.checked_as<Int>()); }
+                std::sort(vals.begin(), vals.end());
+                Str r = "{";
+                for (std::size_t i = 0; i < vals.size(); ++i)
+                {
+                    if (i != 0) { r += ','; }
+                    r += std::to_string(vals[i]);
+                }
+                r += '}';
+                return r;
+            };
+            out.set("+" + fmt_set(bundle.at("added").as_set()) + "-" + fmt_set(bundle.at("removed").as_set()));
+        }
+    };
+
+    struct CompiledSwitchSetDeltaSummary
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> cmd)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{cmd.erased()},
+                {{Value{Int{1}}, compile_subgraph<SwitchSetBranch>(w)},
+                 {Value{Int{2}}, compile_subgraph<SwitchSetBranch>(w)}});
+            return wire<ReadSwitchSetDeltaSummary>(w, Port<void>{w, std::move(selected)}.as<SwitchSet>());
+        }
+    };
+
+    struct CheckpointWithdrawnSwitchSet
+    {
+        static void eval(In<"live", SwitchSet, InputActivity::Active, InputValidity::Unchecked> live,
+                         Out<TS<Bool>> out)
+        {
+            if (live.valid()) { return; }
+            const auto now = live.evaluation_time();
+            const auto source = live.base().bound_output();
+            GraphCheckpointImage graph;
+            NodeCheckpointImage node;
+            node.id = "saved-set";
+            node.signature = "set";
+            node.output = capture_ts_checkpoint(source.data_view());
+            REQUIRE(node.output->payload.has_value());
+            REQUIRE(node.output->last_modified_time == MIN_DT);
+            REQUIRE(node.output->keys.size() == 2);
+            graph.nodes.push_back(std::move(node));
+            std::string bytes;
+            encode_graph_checkpoint(graph, bytes, now);
+
+            const auto image = decode_graph_checkpoint(bytes);
+            const auto next = now + MIN_TD;
+            auto verify_case = [&](std::initializer_list<Int> rewrite, Str expected_set, Str expected_delta_text) {
+                TSOutput restored{source.schema()};
+                auto restored_data = restored.data_view();
+                restore_ts_checkpoint(restored_data, *image.nodes.front().output);
+                CHECK_FALSE(restored_data.has_current_value());
+                CHECK(restored_data.as_set().size() == 0);
+
+                Value target = make_int_set_value(rewrite);
+                static_cast<void>(restored_data.begin_mutation(next).copy_value_from(target.view()));
+                CHECK(format_int_set(restored_data.as_set()) == expected_set);
+
+                TSInput restored_input{TSInputBuilderFactory::checked_builder_for(
+                    *source.schema(), TSEndpointSchema::peered(source.schema()))};
+                restored_input.view(nullptr, next).bind_output(restored.view(next));
+                const auto delta = capture_delta(restored_input.view(nullptr, next));
+                const auto fields = delta.view().as_bundle();
+                auto fmt_set = [](const SetView &s) {
+                    std::vector<Int> vals;
+                    for (const auto &v : s) { vals.push_back(v.checked_as<Int>()); }
+                    std::sort(vals.begin(), vals.end());
+                    Str r = "{";
+                    for (std::size_t i = 0; i < vals.size(); ++i)
+                    {
+                        if (i != 0) { r += ','; }
+                        r += std::to_string(vals[i]);
+                    }
+                    r += '}';
+                    return r;
+                };
+                CHECK(("+" + fmt_set(fields.at("added").as_set()) + "-" + fmt_set(fields.at("removed").as_set())) ==
+                      expected_delta_text);
+
+                TSOutput replica{source.schema()};
+                auto replica_data = replica.data_view();
+                Value seed = make_int_set_value({Int{1}, Int{2}});
+                static_cast<void>(replica_data.begin_mutation(now - MIN_TD).copy_value_from(seed.view()));
+                apply_delta(replica.view(next), delta.view());
+                CHECK(format_int_set(replica_data.as_set()) == expected_set);
+                return format_int_set(replica_data.as_set()) == expected_set;
+            };
+
+            const bool ok = verify_case({Int{3}, Int{4}}, "{3,4}", "+{3,4}-{1,2}") &&
+                            verify_case({Int{2}, Int{3}}, "{2,3}", "+{3}-{1}") &&
+                            verify_case({Int{1}, Int{2}}, "{1,2}", "+{}-{}") &&
+                            verify_case({}, "{}", "+{}-{1,2}");
+            out.set(ok);
+        }
+    };
+
+    struct SwitchSetCheckpointGraph
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> cmd)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{cmd.erased()},
+                {{Value{Int{1}}, compile_subgraph<SwitchSetBranch>(w)},
+                 {Value{Int{2}}, compile_subgraph<SwitchSetBranch>(w)}});
+            return wire<CheckpointWithdrawnSwitchSet>(w, Port<void>{w, std::move(selected)}.as<SwitchSet>());
+        }
+    };
+
+    template <typename Dict>
+    void mutate_same_cycle_set_dict(Out<Dict> &out, Int outer_key, std::initializer_list<Int> to_add,
+                                    std::initializer_list<Int> to_remove = {})
+    {
+        auto apply_ops = [&](auto &&set_out) {
+            for (const Int v : to_remove) { static_cast<void>(set_out.remove(v)); }
+            for (const Int v : to_add) { static_cast<void>(set_out.add(v)); }
+        };
+        if constexpr (std::is_same_v<Dict, SwitchSetDict>) { apply_ops(out[outer_key]); }
+        else { apply_ops(out[outer_key][outer_key * Int{10}]); }
+    }
+
+    template <typename Dict>
+    void write_same_cycle_set_dict_data(const TSDataView &data, DateTime now, Int outer_key,
+                                        std::initializer_list<Int> items)
+    {
+        Value target = make_int_set_value(items);
+        auto child = data.as_dict().begin_mutation(now).at(Value{outer_key}.view());
+        if constexpr (std::is_same_v<Dict, SwitchSetDict>)
+        {
+            static_cast<void>(child.begin_mutation(now).copy_value_from(target.view()));
+        }
+        else
+        {
+            auto leaf = child.as_dict().begin_mutation(now).at(Value{outer_key * Int{10}}.view());
+            static_cast<void>(leaf.begin_mutation(now).copy_value_from(target.view()));
+        }
+    }
+
+    template <typename Dict>
+    Str format_same_cycle_set_dict_data(const TSDataView &data)
+    {
+        auto dict = data.as_dict();
+        std::vector<Int> keys;
+        for (const auto &k : dict.keys()) { keys.push_back(k.checked_as<Int>()); }
+        std::sort(keys.begin(), keys.end());
+        Str result = "{";
+        for (std::size_t i = 0; i < keys.size(); ++i)
+        {
+            if (i != 0) { result += ';'; }
+            result += std::to_string(keys[i]) + ":";
+            const auto child = dict.at(Value{keys[i]}.view());
+            if constexpr (std::is_same_v<Dict, SwitchSetDict>)
+            {
+                result += format_int_set(child.as_set());
+            }
+            else
+            {
+                const auto inner = child.as_dict().at(Value{keys[i] * Int{10}}.view());
+                result += "{" + std::to_string(keys[i] * Int{10}) + ":" + format_int_set(inner.as_set()) + "}";
+            }
+        }
+        result += '}';
+        return result;
+    }
+
+    template <typename Dict>
+    struct WriteAndEraseSetInWithdrawalCycle
+    {
+        static constexpr auto name = "write_and_erase_set_in_withdrawal_cycle";
+
+        static void eval(In<"step", TS<Int>> step, GlobalStateView gs, Out<Dict> out)
+        {
+            switch (step.value())
+            {
+            case 0:
+                mutate_same_cycle_set_dict(out, Int{1}, {Int{1}});
+                return;
+            case 1:
+                mutate_same_cycle_set_dict(out, Int{1}, {Int{2}});
+                mutate_same_cycle_set_dict(out, Int{2}, {Int{20}});
+                return;
+            case 2:
+                if (!gs.contains("same_cycle_set_pass1_done"))
+                {
+                    gs.set("same_cycle_set_pass1_done", Value{true});
+                    // Modify published key 1 (remove 1, add 99) and immediately erase it,
+                    // plus add and immediately erase an unpublished key 3, all before reload.
+                    mutate_same_cycle_set_dict(out, Int{1}, {Int{99}}, {Int{1}});
+                    static_cast<void>(out.erase(Int{1}));
+                    mutate_same_cycle_set_dict(out, Int{3}, {Int{77}});
+                    static_cast<void>(out.erase(Int{3}));
+                }
+                return;
+            case 3:
+                mutate_same_cycle_set_dict(out, Int{1}, {Int{99}, Int{104}});
+                mutate_same_cycle_set_dict(out, Int{3}, {Int{77}, Int{88}});
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    template <typename Dict>
+    struct EmitPeerKeyAfterSetRemoval
+    {
+        static constexpr auto name = "emit_peer_key_after_set_removal";
+
+        static void eval(In<"book", Dict, InputActivity::Active, InputValidity::Unchecked> /*book*/,
+                         In<"step", TS<Int>> step, GlobalStateView gs, Out<TS<Int>> out)
+        {
+            if (step.value() == 2 && !gs.contains("same_cycle_set_paused_once"))
+            {
+                gs.set("same_cycle_set_paused_once", Value{true});
+                out.set(Int{1});
+            }
+        }
+    };
+
+    template <typename Dict>
+    struct SameCycleSetWithdrawalBranch
+    {
+        static Port<Dict> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            auto book = wire<WriteAndEraseSetInWithdrawalCycle<Dict>>(w, step);
+            auto peer_key = wire<EmitPeerKeyAfterSetRemoval<Dict>>(w, book, step);
+            auto peer = stdlib::mesh_ref<TS<Bool>>(w, peer_key);
+            wire<stdlib::null_sink>(w, peer);
+            return book;
+        }
+    };
+
+    template <typename Dict>
+    struct CompareSameCycleSetWithdrawalCheckpoint
+    {
+        static constexpr auto name = "compare_same_cycle_set_withdrawal_checkpoint";
+
+        static void eval(In<"live", Dict, InputActivity::Active, InputValidity::Unchecked> live,
+                         In<"step", TS<Int>> step, GlobalStateView gs, Out<TS<Bool>> out)
+        {
+            const auto now = step.evaluation_time();
+            if (step.value() == 2)
+            {
+                REQUIRE_FALSE(live.valid());
+                const auto source = live.base().bound_output();
+                GraphCheckpointImage graph;
+                NodeCheckpointImage node;
+                node.id = "same-cycle-set-dict";
+                node.signature = "set-dict";
+                node.output = capture_ts_checkpoint(source.data_view());
+                REQUIRE(node.output->payload.has_value());
+                REQUIRE(node.output->last_modified_time == MIN_DT);
+                REQUIRE(node.output->keys.size() == 3);
+                graph.nodes.push_back(std::move(node));
+                std::string bytes;
+                encode_graph_checkpoint(graph, bytes, now);
+                gs.set("same_cycle_set_checkpoint_bytes", Value{Str{bytes}});
+                return;
+            }
+            if (step.value() != 3) { return; }
+
+            REQUIRE(live.valid());
+            REQUIRE(gs.contains("same_cycle_set_checkpoint_bytes"));
+            const auto source = live.base().bound_output();
+            const auto continuous_state = format_same_cycle_set_dict_data<Dict>(source.data_view());
+            const auto continuous_delta = capture_delta(live.base());
+
+            auto seed_replica = [&](const TSDataView &data) {
+                write_same_cycle_set_dict_data<Dict>(data, now - 3 * MIN_TD, Int{1}, {Int{1}, Int{2}});
+                write_same_cycle_set_dict_data<Dict>(data, now - 2 * MIN_TD, Int{2}, {Int{20}});
+            };
+
+            TSOutput continuous_replica{source.schema()};
+            seed_replica(continuous_replica.data_view());
+            apply_delta(continuous_replica.view(now), continuous_delta.view());
+            const auto continuous_replica_state = format_same_cycle_set_dict_data<Dict>(continuous_replica.data_view());
+
+            const auto saved = gs.get("same_cycle_set_checkpoint_bytes").checked_as<Str>();
+            const auto image = decode_graph_checkpoint(saved);
+            TSOutput restored{source.schema()};
+            auto restored_data = restored.data_view();
+            restore_ts_checkpoint(restored_data, *image.nodes.front().output);
+            CHECK_FALSE(restored_data.has_current_value());
+            CHECK(restored_data.as_dict().size() == 0);
+
+            write_same_cycle_set_dict_data<Dict>(restored_data, now, Int{1}, {Int{99}, Int{104}});
+            write_same_cycle_set_dict_data<Dict>(restored_data, now, Int{3}, {Int{77}, Int{88}});
+            const auto restored_state = format_same_cycle_set_dict_data<Dict>(restored_data);
+
+            TSInput restored_input{TSInputBuilderFactory::checked_builder_for(
+                *source.schema(), TSEndpointSchema::peered(source.schema()))};
+            restored_input.view(nullptr, now).bind_output(restored.view(now));
+            const auto restored_delta = capture_delta(restored_input.view(nullptr, now));
+
+            TSOutput restored_replica{source.schema()};
+            seed_replica(restored_replica.data_view());
+            apply_delta(restored_replica.view(now), restored_delta.view());
+            const auto restored_replica_state = format_same_cycle_set_dict_data<Dict>(restored_replica.data_view());
+
+            const Str expected_state = std::is_same_v<Dict, SwitchSetDict>
+                                           ? Str{"{1:{99,104};3:{77,88}}"}
+                                           : Str{"{1:{10:{99,104}};3:{30:{77,88}}}"};
+            CHECK(continuous_state == expected_state);
+            CHECK(restored_state == continuous_state);
+            CHECK(continuous_replica_state == expected_state);
+            CHECK(restored_replica_state == expected_state);
+            CHECK(continuous_delta.view().as_bundle().at("removed").as_set().contains(Value{Int{2}}.view()));
+            CHECK(restored_delta.view().equals(continuous_delta.view()));
+
+            out.set(continuous_state == expected_state &&
+                    restored_state == continuous_state &&
+                    continuous_replica_state == expected_state &&
+                    restored_replica_state == expected_state &&
+                    restored_delta.view().equals(continuous_delta.view()));
+        }
+    };
+
+    template <typename Dict>
+    struct SameCycleSetCellZero
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto selected = compiled::switch_(
+                w, reload_key.erased(), std::array{step.erased()},
+                {{Value{Int{1}}, compile_subgraph<SameCycleSetWithdrawalBranch<Dict>>(w)}},
+                std::nullopt, /*reload_on_ticked=*/true);
+            return wire<CompareSameCycleSetWithdrawalCheckpoint<Dict>>(
+                w, Port<void>{w, std::move(selected)}.as<Dict>(), step);
+        }
+    };
+
+    struct SameCycleSetPeerCell
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> /*reload_key*/, Port<TS<Int>> /*step*/)
+        {
+            return wire<stdlib::const_, TS<Bool>>(w, true);
+        }
+    };
+
+    template <typename Dict>
+    struct SameCycleSetMeshCell
+    {
+        static constexpr auto name = "same_cycle_set_mesh_cell";
+
+        static Port<TS<Bool>> compose(Wiring &w, NamedPort<"key", TS<Int>> cell_key,
+                                      Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto out = compiled::switch_(
+                w, cell_key.erased(), std::array{reload_key.erased(), step.erased()},
+                {{Value{Int{0}}, compile_subgraph<SameCycleSetCellZero<Dict>>(w)},
+                 {Value{Int{1}}, compile_subgraph<SameCycleSetPeerCell>(w)}});
+            return Port<void>{w, std::move(out)}.as<TS<Bool>>();
+        }
+    };
+
+    struct ReadSetMeshCellZeroResult
+    {
+        static constexpr auto name = "read_set_mesh_cell_zero_result";
+
+        static void eval(In<"cells", TSD<Int, TS<Bool>>> cells, Out<TS<Bool>> out)
+        {
+            if (cells.contains(Int{0}) && cells[Int{0}].valid() && cells[Int{0}].modified())
+            {
+                out.set(cells[Int{0}].value());
+            }
+        }
+    };
+
+    template <typename Dict>
+    struct SwitchSetSameCycleRemovalCheckpoint
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TSS<Int>> keys, Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto meshed = wire<stdlib::mesh_>(
+                              w, fn<SameCycleSetMeshCell<Dict>>(), reload_key, step, arg<"__keys__">(keys))
+                              .template as<TSD<Int, TS<Bool>>>();
+            return wire<ReadSetMeshCellZeroResult>(w, meshed);
+        }
+    };
+
+    Str format_nested_set_dict_all_keys(const TSDataView &data)
+    {
+        auto outer = data.as_dict();
+        std::vector<Int> outer_keys;
+        for (const auto &k : outer.keys()) { outer_keys.push_back(k.checked_as<Int>()); }
+        std::sort(outer_keys.begin(), outer_keys.end());
+        Str result = "{";
+        for (std::size_t i = 0; i < outer_keys.size(); ++i)
+        {
+            if (i != 0) { result += ';'; }
+            result += std::to_string(outer_keys[i]) + ":{";
+            const auto inner_view = outer.at(Value{outer_keys[i]}.view());
+            auto inner = inner_view.as_dict();
+            std::vector<Int> inner_keys;
+            for (const auto &ik : inner.keys()) { inner_keys.push_back(ik.checked_as<Int>()); }
+            std::sort(inner_keys.begin(), inner_keys.end());
+            for (std::size_t j = 0; j < inner_keys.size(); ++j)
+            {
+                if (j != 0) { result += ';'; }
+                const auto leaf_view = inner.at(Value{inner_keys[j]}.view());
+                result += std::to_string(inner_keys[j]) + ":" + format_int_set(leaf_view.as_set());
+            }
+            result += '}';
+        }
+        result += '}';
+        return result;
+    }
+
+    void write_nested_set_entry_data(const TSDataView &data, DateTime now, Int outer_key, Int inner_key,
+                                     std::initializer_list<Int> items)
+    {
+        Value target = make_int_set_value(items);
+        auto inner = data.as_dict().begin_mutation(now).at(Value{outer_key}.view());
+        auto leaf = inner.as_dict().begin_mutation(now).at(Value{inner_key}.view());
+        static_cast<void>(leaf.begin_mutation(now).copy_value_from(target.view()));
+    }
+
+    struct WriteAndEraseInnerAndOuterSetInWithdrawalCycle
+    {
+        static constexpr auto name = "write_and_erase_inner_and_outer_set_in_withdrawal_cycle";
+
+        static void eval(In<"step", TS<Int>> step, GlobalStateView gs, Out<NestedSwitchSetDict> out)
+        {
+            switch (step.value())
+            {
+            case 0:
+                static_cast<void>(out[Int{1}][Int{10}].add(Int{1}));
+                return;
+            case 1:
+                static_cast<void>(out[Int{1}][Int{10}].add(Int{2}));
+                static_cast<void>(out[Int{2}][Int{20}].add(Int{20}));
+                return;
+            case 2:
+                if (!gs.contains("nested_inner_erase_pass1_done"))
+                {
+                    gs.set("nested_inner_erase_pass1_done", Value{true});
+                    // Modify published inner key 10 (remove 1, add 99), erase inner key 10,
+                    // then erase outer key 1 — all in the withdrawal cycle before reload.
+                    static_cast<void>(out[Int{1}][Int{10}].remove(Int{1}));
+                    static_cast<void>(out[Int{1}][Int{10}].add(Int{99}));
+                    static_cast<void>(out[Int{1}].erase(Int{10}));
+                    static_cast<void>(out.erase(Int{1}));
+                }
+                return;
+            case 3:
+                static_cast<void>(out[Int{1}][Int{20}].add(Int{200}));
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    struct EmitPeerKeyAfterInnerErase
+    {
+        static constexpr auto name = "emit_peer_key_after_inner_erase";
+
+        static void eval(In<"book", NestedSwitchSetDict, InputActivity::Active, InputValidity::Unchecked> /*book*/,
+                         In<"step", TS<Int>> step, GlobalStateView gs, Out<TS<Int>> out)
+        {
+            if (step.value() == 2 && !gs.contains("nested_inner_erase_paused_once"))
+            {
+                gs.set("nested_inner_erase_paused_once", Value{true});
+                out.set(Int{1});
+            }
+        }
+    };
+
+    struct NestedInnerEraseWithdrawalBranch
+    {
+        static Port<NestedSwitchSetDict> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            auto book = wire<WriteAndEraseInnerAndOuterSetInWithdrawalCycle>(w, step);
+            auto peer_key = wire<EmitPeerKeyAfterInnerErase>(w, book, step);
+            auto peer = stdlib::mesh_ref<TS<Bool>>(w, peer_key);
+            wire<stdlib::null_sink>(w, peer);
+            return book;
+        }
+    };
+
+    struct CompareNestedInnerEraseWithdrawalCheckpoint
+    {
+        static constexpr auto name = "compare_nested_inner_erase_withdrawal_checkpoint";
+
+        static void eval(In<"live", NestedSwitchSetDict, InputActivity::Active, InputValidity::Unchecked> live,
+                         In<"step", TS<Int>> step, GlobalStateView gs, Out<TS<Bool>> out)
+        {
+            const auto now = step.evaluation_time();
+            if (step.value() == 2)
+            {
+                REQUIRE_FALSE(live.valid());
+                const auto source = live.base().bound_output();
+                GraphCheckpointImage graph;
+                NodeCheckpointImage node;
+                node.id = "nested-inner-erase-dict";
+                node.signature = "nested-set-dict";
+                node.output = capture_ts_checkpoint(source.data_view());
+                REQUIRE(node.output->payload.has_value());
+                REQUIRE(node.output->last_modified_time == MIN_DT);
+                REQUIRE(node.output->keys.size() == 2);
+                graph.nodes.push_back(std::move(node));
+                std::string bytes;
+                encode_graph_checkpoint(graph, bytes, now);
+                gs.set("nested_inner_erase_checkpoint_bytes", Value{Str{bytes}});
+                return;
+            }
+            if (step.value() != 3) { return; }
+
+            REQUIRE(live.valid());
+            REQUIRE(gs.contains("nested_inner_erase_checkpoint_bytes"));
+            const auto source = live.base().bound_output();
+            const auto continuous_state = format_nested_set_dict_all_keys(source.data_view());
+            const auto continuous_delta = capture_delta(live.base());
+
+            auto seed_replica = [&](const TSDataView &data) {
+                write_nested_set_entry_data(data, now - 3 * MIN_TD, Int{1}, Int{10}, {Int{1}, Int{2}});
+                write_nested_set_entry_data(data, now - 2 * MIN_TD, Int{2}, Int{20}, {Int{20}});
+            };
+
+            TSOutput continuous_replica{source.schema()};
+            seed_replica(continuous_replica.data_view());
+            apply_delta(continuous_replica.view(now), continuous_delta.view());
+            const auto continuous_replica_state = format_nested_set_dict_all_keys(continuous_replica.data_view());
+
+            const auto saved = gs.get("nested_inner_erase_checkpoint_bytes").checked_as<Str>();
+            const auto image = decode_graph_checkpoint(saved);
+
+            // Case A: republish outer key 1 with ONLY inner key 20 -> inner key 10 must be dropped.
+            TSOutput restored{source.schema()};
+            auto restored_data = restored.data_view();
+            restore_ts_checkpoint(restored_data, *image.nodes.front().output);
+            CHECK_FALSE(restored_data.has_current_value());
+            CHECK(restored_data.as_dict().size() == 0);
+
+            write_nested_set_entry_data(restored_data, now, Int{1}, Int{20}, {Int{200}});
+            const auto restored_state = format_nested_set_dict_all_keys(restored_data);
+
+            TSInput restored_input{TSInputBuilderFactory::checked_builder_for(
+                *source.schema(), TSEndpointSchema::peered(source.schema()))};
+            restored_input.view(nullptr, now).bind_output(restored.view(now));
+            const auto restored_delta = capture_delta(restored_input.view(nullptr, now));
+
+            TSOutput restored_replica{source.schema()};
+            seed_replica(restored_replica.data_view());
+            apply_delta(restored_replica.view(now), restored_delta.view());
+            const auto restored_replica_state = format_nested_set_dict_all_keys(restored_replica.data_view());
+
+            const Str expected_state = "{1:{20:{200}}}";
+            CHECK(continuous_state == expected_state);
+            CHECK(restored_state == continuous_state);
+            CHECK(continuous_replica_state == expected_state);
+            CHECK(restored_replica_state == expected_state);
+            CHECK(restored_delta.view().equals(continuous_delta.view()));
+
+            // Case B: republish outer key 1 with inner key 10 ({99, 104}) and inner key 20 ({200}) ->
+            // inner key 10's pre-withdrawal set {1, 2} must be replaced rather than merged.
+            TSOutput restored_rewrite{source.schema()};
+            auto restored_rewrite_data = restored_rewrite.data_view();
+            restore_ts_checkpoint(restored_rewrite_data, *image.nodes.front().output);
+            write_nested_set_entry_data(restored_rewrite_data, now, Int{1}, Int{10}, {Int{99}, Int{104}});
+            write_nested_set_entry_data(restored_rewrite_data, now, Int{1}, Int{20}, {Int{200}});
+            TSInput restored_rewrite_input{TSInputBuilderFactory::checked_builder_for(
+                *source.schema(), TSEndpointSchema::peered(source.schema()))};
+            restored_rewrite_input.view(nullptr, now).bind_output(restored_rewrite.view(now));
+            const auto rewrite_delta = capture_delta(restored_rewrite_input.view(nullptr, now));
+            TSOutput rewrite_replica{source.schema()};
+            seed_replica(rewrite_replica.data_view());
+            apply_delta(rewrite_replica.view(now), rewrite_delta.view());
+            const auto rewrite_replica_state = format_nested_set_dict_all_keys(rewrite_replica.data_view());
+            CHECK(rewrite_replica_state == "{1:{10:{99,104};20:{200}}}");
+
+            out.set(continuous_state == expected_state &&
+                    restored_state == continuous_state &&
+                    continuous_replica_state == expected_state &&
+                    restored_replica_state == expected_state &&
+                    restored_delta.view().equals(continuous_delta.view()) &&
+                    rewrite_replica_state == "{1:{10:{99,104};20:{200}}}");
+        }
+    };
+
+    struct NestedInnerEraseCellZero
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto selected = compiled::switch_(
+                w, reload_key.erased(), std::array{step.erased()},
+                {{Value{Int{1}}, compile_subgraph<NestedInnerEraseWithdrawalBranch>(w)}},
+                std::nullopt, /*reload_on_ticked=*/true);
+            return wire<CompareNestedInnerEraseWithdrawalCheckpoint>(
+                w, Port<void>{w, std::move(selected)}.as<NestedSwitchSetDict>(), step);
+        }
+    };
+
+    struct NestedInnerEraseMeshCell
+    {
+        static constexpr auto name = "nested_inner_erase_mesh_cell";
+
+        static Port<TS<Bool>> compose(Wiring &w, NamedPort<"key", TS<Int>> cell_key,
+                                      Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto out = compiled::switch_(
+                w, cell_key.erased(), std::array{reload_key.erased(), step.erased()},
+                {{Value{Int{0}}, compile_subgraph<NestedInnerEraseCellZero>(w)},
+                 {Value{Int{1}}, compile_subgraph<SameCycleSetPeerCell>(w)}});
+            return Port<void>{w, std::move(out)}.as<TS<Bool>>();
+        }
+    };
+
+    struct SwitchNestedInnerEraseCheckpoint
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TSS<Int>> keys, Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto meshed = wire<stdlib::mesh_>(
+                              w, fn<NestedInnerEraseMeshCell>(), reload_key, step, arg<"__keys__">(keys))
+                              .template as<TSD<Int, TS<Bool>>>();
+            return wire<ReadSetMeshCellZeroResult>(w, meshed);
+        }
+    };
+
+    struct MapWindowSamples
+    {
+        static void eval(In<"window", CountSwitchWindow> window, Out<TS<Str>> out)
+        {
+            out.set(window_samples(window));
+        }
+    };
+
+    struct SwitchBookMapped
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> entry_key,
+                                     Port<TS<Int>> sample, Port<TS<Int>> clock)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{entry_key.erased(), sample.erased()},
+                {{Value{Int{1}}, compile_subgraph<MultiKeyBookBranch<0>>(w)},
+                 {Value{Int{2}}, compile_subgraph<MultiKeyBookBranch<100>>(w)}});
+            const auto live = Port<void>{w, std::move(selected)}.as<SwitchWindowDict>();
+            const auto mapped = wire<stdlib::map_>(w, fn<MapWindowSamples>(), live).as<TSD<Int, TS<Str>>>();
+            return wire<CompareMappedBook>(w, clock, mapped);
+        }
+
+        struct CompareMappedBook
+        {
+            static void eval(In<"clock", TS<Int>, InputActivity::Passive> clock,
+                             In<"mapped", TSD<Int, TS<Str>>, InputActivity::Active, InputValidity::Unchecked> mapped,
+                             Out<TS<Str>> out)
+            {
+                if (!clock.modified()) { return; }
+                if (!mapped.valid()) { out.set("invalid"); return; }
+                std::vector<Int> keys;
+                for (const auto &key : mapped.keys()) { keys.push_back(key.checked_as<Int>()); }
+                std::sort(keys.begin(), keys.end());
+                Str result = "{";
+                for (std::size_t i = 0; i < keys.size(); ++i)
+                {
+                    if (i != 0) { result += ';'; }
+                    const auto child = mapped[keys[i]];
+                    result += std::to_string(keys[i]) + ":" + (child.valid() ? child.value() : Str{"invalid"});
+                }
+                result += '}';
+                out.set(result);
+            }
+        };
+    };
+
+    struct CheckpointWithdrawnDict
+    {
+        static void eval(In<"live", SwitchWindowDict, InputActivity::Active, InputValidity::Unchecked> live,
+                         Out<TS<Bool>> out)
+        {
+            if (live.valid()) { return; }
+            const auto now = live.evaluation_time();
+            const auto source = live.base().bound_output();
+            GraphCheckpointImage graph;
+            NodeCheckpointImage node;
+            node.id = "saved-dict";
+            node.signature = "dict";
+            node.output = capture_ts_checkpoint(source.data_view());
+            REQUIRE(node.output->payload.has_value());
+            graph.nodes.push_back(std::move(node));
+            std::string bytes;
+            encode_graph_checkpoint(graph, bytes, now);
+
+            TSOutput restored{source.schema()};
+            const auto image = decode_graph_checkpoint(bytes);
+            auto restored_data = restored.data_view();
+            restore_ts_checkpoint(restored_data, *image.nodes.front().output);
+            CHECK_FALSE(restored_data.has_current_value());
+            CHECK(restored_data.as_dict().size() == 0);
+
+            const auto next = now + MIN_TD;
+            {
+                auto restored_dict = restored_data.as_dict();
+                auto child = restored_dict.begin_mutation(next).at(Value{Int{1}}.view());
+                child.as_window().begin_mutation(next).push(Value{Int{104}}.view());
+            }
+
+            TSInput restored_input{TSInputBuilderFactory::checked_builder_for(
+                *source.schema(), TSEndpointSchema::peered(source.schema()))};
+            restored_input.view(nullptr, next).bind_output(restored.view(next));
+            const auto delta = capture_delta(restored_input.view(nullptr, next));
+
+            TSOutput replica{source.schema()};
+            auto replica_data = replica.data_view();
+            {
+                auto replica_dict = replica_data.as_dict();
+                auto m0 = replica_dict.begin_mutation(now - 2 * MIN_TD);
+                auto c1 = m0.at(Value{Int{1}}.view());
+                c1.as_window().begin_mutation(now - 2 * MIN_TD).push(Value{Int{1}}.view());
+                auto c2 = m0.at(Value{Int{2}}.view());
+                c2.as_window().begin_mutation(now - 2 * MIN_TD).push(Value{Int{20}}.view());
+                auto m1 = replica_dict.begin_mutation(now - MIN_TD);
+                auto c1b = m1.at(Value{Int{1}}.view());
+                c1b.as_window().begin_mutation(now - MIN_TD).push(Value{Int{2}}.view());
+            }
+            apply_delta(replica.view(next), delta.view());
+            auto final_dict = replica_data.as_dict();
+            const auto entry_1 = final_dict.contains(Value{Int{1}}.view())
+                                     ? final_dict.at(Value{Int{1}}.view())
+                                     : TSDataView{};
+            const bool ok = final_dict.size() == 1 && !final_dict.contains(Value{Int{2}}.view()) &&
+                            entry_1.valid() && entry_1.as_window().size() == 1 &&
+                            entry_1.as_window().front().checked_as<Int>() == Int{104};
+            out.set(ok);
+        }
+    };
+
+    struct SwitchMultiKeyCheckpoint
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> entry_key, Port<TS<Int>> sample)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{entry_key.erased(), sample.erased()},
+                {{Value{Int{1}}, compile_subgraph<MultiKeyBookBranch<0>>(w)},
+                 {Value{Int{2}}, compile_subgraph<MultiKeyBookBranch<100>>(w)}});
+            return wire<CheckpointWithdrawnDict>(w, Port<void>{w, std::move(selected)}.as<SwitchWindowDict>());
+        }
+    };
+
+    template <typename Dict>
+    void write_same_cycle_entry(Out<Dict> &out, Int outer_key, Int sample)
+    {
+        if constexpr (std::is_same_v<Dict, SwitchWindowDict>)
+        {
+            out[outer_key].push(sample);
+        }
+        else
+        {
+            out[outer_key][outer_key * Int{10}].push(sample);
+        }
+    }
+
+    template <typename Dict>
+    void write_same_cycle_entry_data(const TSDataView &data, DateTime now, Int outer_key, Int sample)
+    {
+        auto outer = data.as_dict();
+        auto slot = outer.begin_mutation(now).at(Value{outer_key}.view());
+        if constexpr (std::is_same_v<Dict, SwitchWindowDict>)
+        {
+            slot.as_window().begin_mutation(now).push(Value{sample}.view());
+        }
+        else
+        {
+            auto inner = slot.as_dict();
+            auto child = inner.begin_mutation(now).at(Value{outer_key * Int{10}}.view());
+            child.as_window().begin_mutation(now).push(Value{sample}.view());
+        }
+    }
+
+    template <typename Dict>
+    Str format_same_cycle_dict(const TSDataView &data)
+    {
+        if (!data.has_current_value()) { return "invalid"; }
+        auto outer = data.as_dict();
+        std::vector<Int> keys;
+        for (const auto &key : outer.keys()) { keys.push_back(key.checked_as<Int>()); }
+        std::sort(keys.begin(), keys.end());
+        Str out = "{";
+        for (std::size_t i = 0; i < keys.size(); ++i)
+        {
+            if (i != 0) { out += ';'; }
+            out += std::to_string(keys[i]) + ":";
+            const auto child = outer.at(Value{keys[i]}.view());
+            if constexpr (std::is_same_v<Dict, SwitchWindowDict>)
+            {
+                const auto win = child.as_window();
+                out += "[";
+                for (std::size_t j = 0; j < win.size(); ++j)
+                {
+                    if (j != 0) { out += ','; }
+                    out += std::to_string(win.at(j).checked_as<Int>());
+                }
+                out += "]";
+            }
+            else
+            {
+                out += format_same_cycle_dict<SwitchWindowDict>(child);
+            }
+        }
+        out += "}";
+        return out;
+    }
+
+    template <typename Dict>
+    void seed_same_cycle_replica(const TSDataView &replica_data, DateTime t0, DateTime t1)
+    {
+        write_same_cycle_entry_data<Dict>(replica_data, t0, Int{1}, Int{1});
+        write_same_cycle_entry_data<Dict>(replica_data, t1, Int{1}, Int{2});
+        write_same_cycle_entry_data<Dict>(replica_data, t1, Int{2}, Int{20});
+    }
+
+    template <typename Dict>
+    bool delta_carries_window_replacement(const Value &delta, Int outer_key)
+    {
+        const auto fields = delta.view().as_bundle();
+        const auto modified = fields.at("modified").as_map();
+        const auto entry = modified.at(Value{outer_key}.view());
+        if constexpr (std::is_same_v<Dict, SwitchWindowDict>)
+        {
+            return entry.as_bundle().at("replacement").has_value();
+        }
+        else
+        {
+            const auto inner_modified = entry.as_bundle().at("modified").as_map();
+            const auto inner_entry = inner_modified.at(Value{outer_key * Int{10}}.view());
+            return inner_entry.as_bundle().at("replacement").has_value();
+        }
+    }
+
+    template <typename Dict>
+    struct WriteAndEraseInWithdrawalCycle
+    {
+        static constexpr auto name = "write_and_erase_in_withdrawal_cycle";
+
+        static void eval(In<"step", TS<Int>> step, GlobalStateView gs, Out<Dict> out)
+        {
+            switch (step.value())
+            {
+            case 0:
+                write_same_cycle_entry(out, Int{1}, Int{1});
+                return;
+            case 1:
+                write_same_cycle_entry(out, Int{1}, Int{2});
+                write_same_cycle_entry(out, Int{2}, Int{20});
+                return;
+            case 2:
+                if (!gs.contains("same_cycle_pass1_done"))
+                {
+                    gs.set("same_cycle_pass1_done", Value{true});
+                    // Publish and immediately remove key 1 in the withdrawal cycle
+                    // before the switch reloads and withdraws the dictionary.
+                    write_same_cycle_entry(out, Int{1}, Int{99});
+                    static_cast<void>(out.erase(Int{1}));
+                }
+                return;
+            case 3:
+                write_same_cycle_entry(out, Int{1}, Int{104});
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    template <typename Dict>
+    struct EmitPeerKeyAfterRemoval
+    {
+        static constexpr auto name = "emit_peer_key_after_removal";
+
+        static void eval(In<"book", Dict, InputActivity::Active, InputValidity::Unchecked> /*book*/,
+                         In<"step", TS<Int>> step, GlobalStateView gs, Out<TS<Int>> out)
+        {
+            if (step.value() == 2 && !gs.contains("same_cycle_paused_once"))
+            {
+                gs.set("same_cycle_paused_once", Value{true});
+                out.set(Int{1});
+            }
+        }
+    };
+
+    template <typename Dict>
+    struct SameCycleWithdrawalBranch
+    {
+        static Port<Dict> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            auto book = wire<WriteAndEraseInWithdrawalCycle<Dict>>(w, step);
+            auto peer_key = wire<EmitPeerKeyAfterRemoval<Dict>>(w, book, step);
+            auto peer = stdlib::mesh_ref<TS<Bool>>(w, peer_key);
+            wire<stdlib::null_sink>(w, peer);
+            return book;
+        }
+    };
+
+    template <typename Dict>
+    struct CompareSameCycleWithdrawalCheckpoint
+    {
+        static constexpr auto name = "compare_same_cycle_withdrawal_checkpoint";
+
+        static void eval(In<"live", Dict, InputActivity::Active, InputValidity::Unchecked> live,
+                         In<"step", TS<Int>> step, GlobalStateView gs, Out<TS<Bool>> out)
+        {
+            const auto now = step.evaluation_time();
+            if (step.value() == 2)
+            {
+                REQUIRE_FALSE(live.valid());
+                const auto source = live.base().bound_output();
+                GraphCheckpointImage graph;
+                NodeCheckpointImage node;
+                node.id = "same-cycle-dict";
+                node.signature = "dict";
+                node.output = capture_ts_checkpoint(source.data_view());
+                REQUIRE(node.output->payload.has_value());
+                REQUIRE(node.output->last_modified_time == MIN_DT);
+                REQUIRE(node.output->keys.size() == 2);
+                graph.nodes.push_back(std::move(node));
+                std::string bytes;
+                encode_graph_checkpoint(graph, bytes, now);
+                gs.set("same_cycle_checkpoint_bytes", Value{Str{bytes}});
+                return;
+            }
+            if (step.value() != 3) { return; }
+
+            REQUIRE(live.valid());
+            REQUIRE(gs.contains("same_cycle_checkpoint_bytes"));
+            const auto source = live.base().bound_output();
+            const auto continuous_history = format_same_cycle_dict<Dict>(source.data_view());
+            const auto continuous_delta = capture_delta(live.base());
+
+            TSOutput continuous_replica{source.schema()};
+            seed_same_cycle_replica<Dict>(continuous_replica.data_view(), now - 3 * MIN_TD, now - 2 * MIN_TD);
+            apply_delta(continuous_replica.view(now), continuous_delta.view());
+            const auto continuous_replica_state = format_same_cycle_dict<Dict>(continuous_replica.data_view());
+
+            const auto saved = gs.get("same_cycle_checkpoint_bytes").checked_as<Str>();
+            const auto image = decode_graph_checkpoint(saved);
+            TSOutput restored{source.schema()};
+            auto restored_data = restored.data_view();
+            restore_ts_checkpoint(restored_data, *image.nodes.front().output);
+            CHECK_FALSE(restored_data.has_current_value());
+            CHECK(restored_data.as_dict().size() == 0);
+
+            write_same_cycle_entry_data<Dict>(restored_data, now, Int{1}, Int{104});
+            const auto restored_history = format_same_cycle_dict<Dict>(restored_data);
+
+            TSInput restored_input{TSInputBuilderFactory::checked_builder_for(
+                *source.schema(), TSEndpointSchema::peered(source.schema()))};
+            restored_input.view(nullptr, now).bind_output(restored.view(now));
+            const auto restored_delta = capture_delta(restored_input.view(nullptr, now));
+
+            TSOutput restored_replica{source.schema()};
+            seed_same_cycle_replica<Dict>(restored_replica.data_view(), now - 3 * MIN_TD, now - 2 * MIN_TD);
+            apply_delta(restored_replica.view(now), restored_delta.view());
+            const auto restored_replica_state = format_same_cycle_dict<Dict>(restored_replica.data_view());
+
+            const Str expected_state =
+                std::is_same_v<Dict, SwitchWindowDict> ? Str{"{1:[104]}"} : Str{"{1:{10:[104]}}"};
+            CHECK(continuous_history == expected_state);
+            CHECK(restored_history == continuous_history);
+            CHECK(delta_carries_window_replacement<Dict>(continuous_delta, Int{1}));
+            CHECK(delta_carries_window_replacement<Dict>(restored_delta, Int{1}));
+            CHECK(continuous_delta.view().as_bundle().at("removed").as_set().contains(Value{Int{2}}.view()));
+            CHECK(restored_delta.view().equals(continuous_delta.view()));
+            CHECK(continuous_replica_state == expected_state);
+            CHECK(restored_replica_state == continuous_replica_state);
+
+            const bool ok = restored_history == continuous_history &&
+                            restored_delta.view().equals(continuous_delta.view()) &&
+                            restored_replica_state == expected_state &&
+                            delta_carries_window_replacement<Dict>(restored_delta, Int{1});
+            out.set(ok);
+        }
+    };
+
+    template <typename Dict>
+    struct SameCycleCellZero
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto selected = compiled::switch_(
+                w, reload_key.erased(), std::array{step.erased()},
+                {{Value{Int{1}}, compile_subgraph<SameCycleWithdrawalBranch<Dict>>(w)}},
+                std::nullopt, /*reload_on_ticked=*/true);
+            return wire<CompareSameCycleWithdrawalCheckpoint<Dict>>(
+                w, Port<void>{w, std::move(selected)}.as<Dict>(), step);
+        }
+    };
+
+    struct SameCyclePeerCell
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> /*reload_key*/, Port<TS<Int>> /*step*/)
+        {
+            return wire<stdlib::const_, TS<Bool>>(w, true);
+        }
+    };
+
+    template <typename Dict>
+    struct SameCycleMeshCell
+    {
+        static constexpr auto name = "same_cycle_mesh_cell";
+
+        static Port<TS<Bool>> compose(Wiring &w, NamedPort<"key", TS<Int>> cell_key,
+                                      Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto out = compiled::switch_(
+                w, cell_key.erased(), std::array{reload_key.erased(), step.erased()},
+                {{Value{Int{0}}, compile_subgraph<SameCycleCellZero<Dict>>(w)},
+                 {Value{Int{1}}, compile_subgraph<SameCyclePeerCell>(w)}});
+            return Port<void>{w, std::move(out)}.as<TS<Bool>>();
+        }
+    };
+
+    struct ReadMeshCellZeroResult
+    {
+        static constexpr auto name = "read_mesh_cell_zero_result";
+
+        static void eval(In<"cells", TSD<Int, TS<Bool>>> cells, Out<TS<Bool>> out)
+        {
+            if (cells.contains(Int{0}) && cells[Int{0}].valid() && cells[Int{0}].modified())
+            {
+                out.set(cells[Int{0}].value());
+            }
+        }
+    };
+
+    template <typename Dict>
+    struct SwitchSameCycleRemovalCheckpoint
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TSS<Int>> keys, Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto meshed = wire<stdlib::mesh_>(
+                              w, fn<SameCycleMeshCell<Dict>>(), reload_key, step, arg<"__keys__">(keys))
+                              .template as<TSD<Int, TS<Bool>>>();
+            return wire<ReadMeshCellZeroResult>(w, meshed);
         }
     };
 
@@ -2262,7 +3939,8 @@ TEST_CASE("compiled switch: a dictionary replaces its branch's window entries")
 }
 
 TEMPLATE_TEST_CASE("compiled switch: window deltas replay across branch changes", "[switch]",
-                   CountSwitchWindow, DurationSwitchWindow, SwitchWindowBundle, SwitchWindowList)
+                   CountSwitchWindow, DurationSwitchWindow, SwitchWindowBundle, SwitchWindowList,
+                   SwitchWindowDict, DurationSwitchWindowDict)
 {
     using namespace hgraph;
     using Graph = CompiledSwitchReplay<TestType>;
@@ -2287,6 +3965,491 @@ TEST_CASE("compiled switch: dictionary window deltas replay on same-cycle key re
     CHECK_OUTPUT(eval_node<Graph>(values<Int>(1, none, 2, none, 1, none), values<Int>(1, 2, 3, 4, 5, 6),
                                   values<Int>(0, 1, 2, 3, 4, 5)),
                  values<Bool>(true, true, true, true, true, true));
+}
+
+TEST_CASE("compiled switch: a delta copy of a dictionary of windows survives a silent selection")
+{
+    using namespace hgraph;
+    CHECK_OUTPUT(eval_node<SwitchBookDeltaReplay>(values<Int>(1, none, 2, none), values<Int>(1, 2, -1, 4)),
+                 values<Str>("1", "1,2", none, "104"));
+}
+
+TEMPLATE_TEST_CASE("compiled switch: delta-only copies of window dictionaries match live across silent selections",
+                   "[switch]", SwitchWindowDict, DurationSwitchWindowDict, SwitchWindowBundleDict,
+                   SwitchWindowListDict, NestedSwitchWindowDict)
+{
+    using namespace hgraph;
+    using Graph = CompiledSwitchDictDeltaOnly<TestType>;
+    using ChainedGraph = CompiledSwitchDictDeltaOnly<TestType, true>;
+    const auto clock = values<Int>(0, 1, 2, 3, 4, 5, 6);
+    const auto expected_single = [](Str s) -> Str {
+        if constexpr (std::is_same_v<TestType, SwitchWindowBundleDict>) { return s + "|" + s; }
+        else if constexpr (std::is_same_v<TestType, SwitchWindowListDict>)
+        {
+            const auto n = std::stoi(s);
+            return s + "|" + std::to_string(n + 1000);
+        }
+        else { return s; }
+    };
+    const auto expected_pair = [](Str a, Str b) -> Str {
+        if constexpr (std::is_same_v<TestType, SwitchWindowBundleDict>) { return a + "," + b + "|" + b; }
+        else if constexpr (std::is_same_v<TestType, SwitchWindowListDict>)
+        {
+            const auto na = std::stoi(a), nb = std::stoi(b);
+            return a + "," + b + "|" + std::to_string(na + 1000) + "," + std::to_string(nb + 1000);
+        }
+        else { return a + "," + b; }
+    };
+
+    SECTION("full window, silent switch, rewrite, and reselect")
+    {
+        const auto keys = values<Int>(1, none, 2, none, none, 1, none);
+        const auto samples = values<Int>(1, 2, -1, 4, 5, -1, 6);
+        const auto expected = values<Str>(expected_single("1"), expected_pair("1", "2"), "invalid held",
+                                          expected_single("104"), expected_pair("104", "105"), "invalid held",
+                                          expected_single("6"));
+        CHECK_OUTPUT(eval_node<Graph>(keys, samples, clock), expected);
+        CHECK_OUTPUT(eval_node<ChainedGraph>(keys, samples, clock), expected);
+    }
+    SECTION("incomplete window and consecutive silent selections")
+    {
+        const auto keys = values<Int>(1, 2, 3, none, none, 1, none);
+        const auto samples = values<Int>(1, -1, -1, 4, 5, -1, 6);
+        const auto expected = values<Str>(expected_single("1"), "invalid held", none,
+                                          expected_single("204"), expected_pair("204", "205"), "invalid held",
+                                          expected_single("6"));
+        CHECK_OUTPUT(eval_node<Graph>(keys, samples, clock), expected);
+    }
+}
+
+TEST_CASE("compiled switch: a delta copy of a multi-key window dictionary drops retired keys on next publication")
+{
+    using namespace hgraph;
+    const auto clock = values<Int>(0, 1, 2, 3, 4, 5);
+
+    SECTION("rewriting one key drops unrewritten retired keys before later reuse")
+    {
+        const auto branches = values<Int>(1, none, none, 2, none, none);
+        const auto keys = values<Int>(1, 2, 1, -1, 1, 2);
+        const auto samples = values<Int>(1, 20, 2, -1, 4, 5);
+        const auto expected = values<Str>("{1:1}", "{1:1;2:20}", "{1:1,2;2:20}", "invalid held",
+                                          "{1:104}", "{1:104;2:105}");
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ReplaySwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ForwardSwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+    }
+    SECTION("writing a new key drops all retired keys and subsequent reuse starts fresh")
+    {
+        const auto branches = values<Int>(1, none, none, 2, none, none);
+        const auto keys = values<Int>(1, 2, 1, -1, 3, 1);
+        const auto samples = values<Int>(1, 20, 2, -1, 4, 5);
+        const auto expected = values<Str>("{1:1}", "{1:1;2:20}", "{1:1,2;2:20}", "invalid held",
+                                          "{3:104}", "{1:105;3:104}");
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ReplaySwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ForwardSwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+    }
+    SECTION("publishing an empty dictionary drops all retired keys")
+    {
+        const auto branches = values<Int>(1, none, 2, none, none, none);
+        const auto keys = values<Int>(1, 2, -1, 0, 1, 2);
+        const auto samples = values<Int>(1, 20, -1, 0, 4, 5);
+        const auto expected = values<Str>("{1:1}", "{1:1;2:20}", "invalid held", "{}",
+                                          "{1:104}", "{1:104;2:105}");
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ReplaySwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ForwardSwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+    }
+    SECTION("map_ over a switched dictionary rebuilds cleanly after a silent selection")
+    {
+        stdlib::register_standard_operators();
+        const auto branches = values<Int>(1, none, none, 2, none, none);
+        const auto keys = values<Int>(1, 2, 1, -1, 1, 2);
+        const auto samples = values<Int>(1, 20, 2, -1, 4, 5);
+        CHECK_OUTPUT(eval_node<SwitchBookMapped>(branches, keys, samples, clock),
+                     values<Str>("{1:1}", "{1:1;2:20}", "{1:1,2;2:20}", "{}", "{1:104}", "{1:104;2:105}"));
+    }
+}
+
+TEST_CASE("compiled switch: a dictionary with no prior published entries publishes an ordinary first arrival")
+{
+    using namespace hgraph;
+    SECTION("previous branch never published")
+    {
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyFirstDelta>(values<Int>(1, 2), values<Int>(-1, 1), values<Int>(-1, 3)),
+                     values<Bool>(none, true));
+    }
+    SECTION("previous branch removed its own entry before the switch")
+    {
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyFirstDelta>(
+                         values<Int>(1, none, 2, none), values<Int>(1, 1, -1, 1), values<Int>(1, -1, -1, 4)),
+                     values<Bool>(true, false, none, true));
+    }
+}
+
+TEST_CASE("compiled switch: a checkpointed dictionary owes its replacement after a silent selection",
+          "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    CHECK_OUTPUT(eval_node<SwitchMultiKeyCheckpoint>(
+                     values<Int>(1, none, none, 2), values<Int>(1, 2, 1, -1), values<Int>(1, 20, 2, -1)),
+                 values<Bool>(none, none, none, true));
+}
+
+TEMPLATE_TEST_CASE(
+    "compiled switch: a key removed in the withdrawal cycle normalizes across checkpoint to match continuous execution",
+    "[checkpoint][switch]", SwitchWindowDict, NestedSwitchWindowDict)
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(eval_node<SwitchSameCycleRemovalCheckpoint<TestType>>(
+                     values<Value>(set_delta<Int>({Int{0}}, {}), none, none, none),
+                     values<Int>(1, none, 1, none),
+                     values<Int>(0, 1, 2, 3)),
+                 values<Bool>(none, none, none, true));
+}
+
+TEST_CASE("TSD checkpoint: malformed pending-replacement images are refused before mutation", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    const auto *schema = schema_descriptor<SwitchWindowDict>::ts_meta();
+    TSOutput source{schema};
+    auto source_data = source.data_view();
+    {
+        auto dict = source_data.as_dict();
+        auto child = dict.begin_mutation(MIN_ST).at(Value{Int{1}}.view());
+        child.as_window().begin_mutation(MIN_ST).push(Value{Int{1}}.view());
+    }
+    const auto withdraw = MIN_ST + MIN_TD;
+    {
+        auto base = capture_ts_checkpoint(source_data);
+        CHECK_FALSE(base.payload.has_value());
+    }
+    // Capture a valid pending-replacement image by driving a real silent switch.
+    TSCheckpointImage valid_pending;
+    {
+        TSOutput target{schema};
+        auto tdata = target.data_view();
+        auto child = tdata.as_dict().begin_mutation(MIN_ST).at(Value{Int{1}}.view());
+        child.as_window().begin_mutation(MIN_ST).push(Value{Int{1}}.view());
+        // Ordinary invalidate must NOT produce a pending-replacement payload.
+        REQUIRE(tdata.begin_mutation(withdraw).invalidate());
+        const auto ordinary = capture_ts_checkpoint(tdata);
+        CHECK_FALSE(ordinary.payload.has_value());
+        CHECK(ordinary.keys.empty());
+    }
+    // Craft pending-replacement image from scratch and mutate each invariant.
+    valid_pending.schema = schema;
+    valid_pending.last_modified_time = MIN_DT;
+    valid_pending.key_set_last_modified_time = MIN_DT;
+    valid_pending.payload = Value{true};
+    valid_pending.slot_capacity = 1;
+    valid_pending.slots = {0};
+    valid_pending.keys = {Value{Int{1}}};
+    valid_pending.published = {true};
+    TSCheckpointImage child_image;
+    child_image.schema = schema->element_ts();
+    child_image.last_modified_time = MIN_DT;
+    valid_pending.children = {std::move(child_image)};
+
+    {
+        TSOutput ok_target{schema};
+        auto ok_data = ok_target.data_view();
+        restore_ts_checkpoint(ok_data, valid_pending);
+        CHECK_FALSE(ok_data.has_current_value());
+        CHECK(ok_data.as_dict().size() == 0);
+    }
+
+    for (int error = 0; error <= 6; ++error)
+    {
+        auto broken = valid_pending;
+        if (error == 0) { broken.payload = Value{Int{1}}; }
+        if (error == 1) { broken.payload = Value{false}; }
+        if (error == 2) { broken.last_modified_time = withdraw; }
+        if (error == 3) { broken.key_set_last_modified_time = withdraw; }
+        if (error == 4)
+        {
+            broken.slots.clear();
+            broken.keys.clear();
+            broken.children.clear();
+            broken.published.clear();
+            broken.free_slots = {0};
+        }
+        if (error == 5) { broken.published[0] = false; }
+        if (error == 6) { broken.children[0].last_modified_time = withdraw; }
+
+        TSOutput target{schema};
+        auto target_data = target.data_view();
+        CHECK_THROWS_AS(restore_ts_checkpoint(target_data, broken), std::invalid_argument);
+        CHECK_FALSE(target_data.has_current_value());
+        CHECK(target_data.as_dict().size() == 0);
+    }
+}
+
+TEST_CASE("compiled switch: a delta copy of a plain switched set drops retired members after silent withdrawal")
+{
+    using namespace hgraph;
+    using ReplayGraph = CompiledSwitchSetReplay<ReplaySwitchDeltaOnly>;
+    using ForwardGraph = CompiledSwitchSetReplay<ForwardSwitchDeltaOnly>;
+    using ChainedGraph = CompiledSwitchSetReplay<ReplaySwitchDeltaOnly, true>;
+    const auto clock = values<Int>(0, 1, 2, 3, 4, 5);
+
+    SECTION("disjoint set after silent selection")
+    {
+        const auto branches = values<Int>(1, none, 2, none, none, 1);
+        const auto cmds = values<Int>(1, 2, -1, 203, 5, -1);
+        const auto expected = values<Str>("{1}", "{1,2}", "invalid held", "{3,4}", "{3,4,5}", "invalid held");
+        CHECK_OUTPUT(eval_node<ReplayGraph>(branches, cmds, clock), expected);
+        CHECK_OUTPUT(eval_node<ForwardGraph>(branches, cmds, clock), expected);
+        CHECK_OUTPUT(eval_node<ChainedGraph>(branches, cmds, clock), expected);
+    }
+    SECTION("overlapping set after silent selection")
+    {
+        const auto branches = values<Int>(1, none, 2, none, none, none);
+        const auto cmds = values<Int>(1, 2, -1, 202, 5, 103);
+        const auto expected = values<Str>("{1}", "{1,2}", "invalid held", "{2,3}", "{2,3,5}", "{2,5}");
+        CHECK_OUTPUT(eval_node<ReplayGraph>(branches, cmds, clock), expected);
+        CHECK_OUTPUT(eval_node<ForwardGraph>(branches, cmds, clock), expected);
+    }
+    SECTION("empty set after silent selection drops all retired members")
+    {
+        const auto branches = values<Int>(1, none, 2, none, none, none);
+        const auto cmds = values<Int>(1, 2, -1, 0, 3, 1);
+        const auto expected = values<Str>("{1}", "{1,2}", "invalid held", "{}", "{3}", "{1,3}");
+        CHECK_OUTPUT(eval_node<ReplayGraph>(branches, cmds, clock), expected);
+        CHECK_OUTPUT(eval_node<ForwardGraph>(branches, cmds, clock), expected);
+    }
+    SECTION("identical set and consecutive silent selections")
+    {
+        const auto branches = values<Int>(1, none, 2, 3, none, none);
+        const auto cmds = values<Int>(1, 2, -1, -1, 201, 5);
+        const auto expected = values<Str>("{1}", "{1,2}", "invalid held", none, "{1,2}", "{1,2,5}");
+        CHECK_OUTPUT(eval_node<ReplayGraph>(branches, cmds, clock), expected);
+        CHECK_OUTPUT(eval_node<ForwardGraph>(branches, cmds, clock), expected);
+    }
+    SECTION("dedup, reduce, and map_ over a switched set stay consistent across silent withdrawal")
+    {
+        stdlib::register_standard_operators();
+        const auto branches = values<Int>(1, none, 2, none, none, none);
+        const auto cmds = values<Int>(1, 2, -1, 203, 5, 104);
+        CHECK_OUTPUT(eval_node<CompiledSwitchSetDedup>(branches, cmds, clock),
+                     values<Str>("{1}", "{1,2}", "invalid held", "{3,4}", "{3,4,5}", "{3,5}"));
+        CHECK_OUTPUT(eval_node<CompiledSwitchSetReduced>(branches, cmds),
+                     values<Int>(1, 3, 0, 7, 12, 8));
+        CHECK_OUTPUT(eval_node<CompiledSwitchSetMapped>(branches, cmds, clock),
+                     values<Str>("{1:10}", "{1:10;2:20}", "{}", "{3:30;4:40}", "{3:30;4:40;5:50}", "{3:30;5:50}"));
+    }
+}
+
+TEST_CASE("compiled switch: a set with no prior published members emits no spurious removals")
+{
+    using namespace hgraph;
+    SECTION("previous branch never published")
+    {
+        CHECK_OUTPUT(eval_node<CompiledSwitchSetDeltaSummary>(values<Int>(1, 2), values<Int>(-1, 3)),
+                     values<Str>(none, "+{3}-{}"));
+    }
+    SECTION("previous branch published empty set")
+    {
+        CHECK_OUTPUT(eval_node<CompiledSwitchSetDeltaSummary>(values<Int>(1, 2, none), values<Int>(0, -1, 3)),
+                     values<Str>("+{}-{}", none, "+{3}-{}"));
+    }
+    SECTION("previous branch removed its own members before the switch")
+    {
+        CHECK_OUTPUT(eval_node<CompiledSwitchSetDeltaSummary>(
+                         values<Int>(1, none, 2, none), values<Int>(1, 101, -1, 3)),
+                     values<Str>("+{1}-{}", "+{}-{1}", none, "+{3}-{}"));
+    }
+    SECTION("non-switch invalidate does not carry retired members across cycles")
+    {
+        const auto *schema = schema_descriptor<SwitchSet>::ts_meta();
+        TSOutput out{schema};
+        auto data = out.data_view();
+        const auto t1 = MIN_ST;
+        const auto t2 = t1 + MIN_TD;
+        const auto t3 = t2 + MIN_TD;
+        Value init = make_int_set_value({Int{1}, Int{2}});
+        static_cast<void>(data.begin_mutation(t1).copy_value_from(init.view()));
+        REQUIRE(data.begin_mutation(t2).invalidate());
+        const auto ordinary = capture_ts_checkpoint(data);
+        CHECK_FALSE(ordinary.payload.has_value());
+        CHECK(ordinary.keys.empty());
+
+        Value next = make_int_set_value({Int{3}});
+        static_cast<void>(data.begin_mutation(t3).copy_value_from(next.view()));
+        TSInput in{TSInputBuilderFactory::checked_builder_for(*schema, TSEndpointSchema::peered(schema))};
+        in.view(nullptr, t3).bind_output(out.view(t3));
+        const auto delta = capture_delta(in.view(nullptr, t3));
+        const auto fields = delta.view().as_bundle();
+        CHECK(fields.at("added").as_set().size() == 1);
+        CHECK(fields.at("added").as_set().contains(Value{Int{3}}.view()));
+        CHECK(fields.at("removed").as_set().empty());
+    }
+}
+
+TEMPLATE_TEST_CASE(
+    "compiled switch: a delta copy of a dictionary of sets drops retired members after silent withdrawal",
+    "[switch]", SwitchSetDict, SwitchSetBundleDict, NestedSwitchSetDict)
+{
+    using namespace hgraph;
+    using ReplayGraph = CompiledSwitchSetDictReplay<TestType, ReplaySwitchDeltaOnly>;
+    using ForwardGraph = CompiledSwitchSetDictReplay<TestType, ForwardSwitchDeltaOnly>;
+    using ChainedGraph = CompiledSwitchSetDictReplay<TestType, ReplaySwitchDeltaOnly, true>;
+    const auto clock = values<Int>(0, 1, 2, 3, 4, 5);
+
+    SECTION("rewriting the same key with a disjoint set after silent selection")
+    {
+        const auto branches = values<Int>(1, none, none, 2, none, none);
+        const auto keys = values<Int>(1, 2, 1, -1, 1, 2);
+        const auto cmds = values<Int>(1, 20, 2, -1, 203, 5);
+        const auto expected = values<Str>("{1:{1}}", "{1:{1};2:{20}}", "{1:{1,2};2:{20}}", "invalid held",
+                                          "{1:{3,4}}", "{1:{3,4};2:{5}}");
+        CHECK_OUTPUT(eval_node<ReplayGraph>(branches, keys, cmds, clock), expected);
+        CHECK_OUTPUT(eval_node<ForwardGraph>(branches, keys, cmds, clock), expected);
+        CHECK_OUTPUT(eval_node<ChainedGraph>(branches, keys, cmds, clock), expected);
+    }
+    SECTION("rewriting the same key with an overlapping or empty set after silent selection")
+    {
+        const auto branches = values<Int>(1, none, 2, none, 3, none);
+        const auto keys = values<Int>(1, 1, -1, 1, -1, 1);
+        const auto cmds = values<Int>(1, 2, -1, 202, -1, 0);
+        const auto expected = values<Str>("{1:{1}}", "{1:{1,2}}", "invalid held", "{1:{2,3}}", "invalid held", "{1:{}}");
+        CHECK_OUTPUT(eval_node<ReplayGraph>(branches, keys, cmds, clock), expected);
+        CHECK_OUTPUT(eval_node<ForwardGraph>(branches, keys, cmds, clock), expected);
+    }
+    SECTION("publishing a new key or empty dictionary drops retired set keys")
+    {
+        const auto branches = values<Int>(1, none, 2, none, 3, none);
+        const auto keys = values<Int>(1, 2, -1, 3, -1, 0);
+        const auto cmds = values<Int>(201, 20, -1, 205, -1, 0);
+        const auto expected = values<Str>("{1:{1,2}}", "{1:{1,2};2:{20}}", "invalid held", "{3:{5,6}}",
+                                          "invalid held", "{}");
+        CHECK_OUTPUT(eval_node<ReplayGraph>(branches, keys, cmds, clock), expected);
+        CHECK_OUTPUT(eval_node<ForwardGraph>(branches, keys, cmds, clock), expected);
+    }
+}
+
+TEST_CASE("compiled switch: in-memory record and replay match live set and set-dict outputs after silent withdrawal")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const auto clock = values<Int>(0, 1, 2, 3, 4, 5);
+
+    SECTION("plain switched set")
+    {
+        GlobalContext context;
+        record_replay::set_config(context.state().view(), {.backend = std::string{record_replay::MEMORY}});
+        const auto branches = values<Int>(1, none, 2, none, 3, none);
+        const auto cmds = values<Int>(1, 2, -1, 203, -1, 0);
+        const auto expected_live = values<Str>("{1}", "{1,2}", "invalid held", "{3,4}", "invalid held", "{}");
+        CHECK_OUTPUT(eval_node<RecordSwitchSetGraph>(branches, cmds, clock), expected_live);
+        const auto replayed = eval_node<ReplaySwitchSetGraph>(clock);
+        REQUIRE(replayed.size() == 6);
+        CHECK(replayed[0] == Str{"{1}"});
+        CHECK(replayed[1] == Str{"{1,2}"});
+        CHECK(replayed[3] == Str{"{3,4}"});
+        CHECK(replayed[5] == Str{"{}"});
+    }
+    SECTION("dictionary of sets")
+    {
+        GlobalContext context;
+        record_replay::set_config(context.state().view(), {.backend = std::string{record_replay::MEMORY}});
+        const auto branches = values<Int>(1, none, none, 2, none, none);
+        const auto keys = values<Int>(1, 2, 1, -1, 1, 2);
+        const auto cmds = values<Int>(1, 20, 2, -1, 203, 5);
+        const auto expected_live = values<Str>("{1:{1}}", "{1:{1};2:{20}}", "{1:{1,2};2:{20}}", "invalid held",
+                                               "{1:{3,4}}", "{1:{3,4};2:{5}}");
+        CHECK_OUTPUT(eval_node<RecordSwitchSetDictGraph>(branches, keys, cmds, clock), expected_live);
+        const auto replayed = eval_node<ReplaySwitchSetDictGraph>(clock);
+        REQUIRE(replayed.size() == 6);
+        CHECK(replayed[0] == Str{"{1:{1}}"});
+        CHECK(replayed[1] == Str{"{1:{1};2:{20}}"});
+        CHECK(replayed[2] == Str{"{1:{1,2};2:{20}}"});
+        CHECK(replayed[4] == Str{"{1:{3,4}}"});
+        CHECK(replayed[5] == Str{"{1:{3,4};2:{5}}"});
+    }
+}
+
+TEST_CASE("compiled switch: a checkpointed set owes its replacement after a silent selection",
+          "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    CHECK_OUTPUT(eval_node<SwitchSetCheckpointGraph>(values<Int>(1, none, 2), values<Int>(1, 2, -1)),
+                 values<Bool>(none, none, true));
+}
+
+TEMPLATE_TEST_CASE(
+    "compiled switch: a set-valued key modified and removed in the withdrawal cycle normalizes across checkpoint",
+    "[checkpoint][switch]", SwitchSetDict, NestedSwitchSetDict)
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(eval_node<SwitchSetSameCycleRemovalCheckpoint<TestType>>(
+                     values<Value>(set_delta<Int>({Int{0}}, {}), none, none, none),
+                     values<Int>(1, none, 1, none),
+                     values<Int>(0, 1, 2, 3)),
+                 values<Bool>(none, none, none, true));
+}
+
+TEST_CASE(
+    "compiled switch: a nested dictionary key erased with its outer key in the withdrawal cycle normalizes across checkpoint",
+    "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(eval_node<SwitchNestedInnerEraseCheckpoint>(
+                     values<Value>(set_delta<Int>({Int{0}}, {}), none, none, none),
+                     values<Int>(1, none, 1, none),
+                     values<Int>(0, 1, 2, 3)),
+                 values<Bool>(none, none, none, true));
+}
+
+TEST_CASE("TSS checkpoint: malformed pending-replacement images are refused before mutation", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    const auto *schema = schema_descriptor<SwitchSet>::ts_meta();
+    const auto withdraw = MIN_ST + MIN_TD;
+
+    TSCheckpointImage valid_pending;
+    valid_pending.schema = schema;
+    valid_pending.last_modified_time = MIN_DT;
+    valid_pending.payload = Value{true};
+    valid_pending.slot_capacity = 1;
+    valid_pending.slots = {0};
+    valid_pending.keys = {Value{Int{1}}};
+
+    {
+        TSOutput ok_target{schema};
+        auto ok_data = ok_target.data_view();
+        restore_ts_checkpoint(ok_data, valid_pending);
+        CHECK_FALSE(ok_data.has_current_value());
+        CHECK(ok_data.as_set().size() == 0);
+    }
+
+    for (int error = 0; error <= 6; ++error)
+    {
+        auto broken = valid_pending;
+        if (error == 0) { broken.payload = Value{Int{1}}; }
+        if (error == 1) { broken.payload = Value{false}; }
+        if (error == 2) { broken.last_modified_time = withdraw; }
+        if (error == 3)
+        {
+            broken.slots.clear();
+            broken.keys.clear();
+            broken.free_slots = {0};
+        }
+        if (error == 4) { broken.key_set_last_modified_time = withdraw; }
+        if (error == 5) { broken.published = {true}; }
+        if (error == 6)
+        {
+            TSCheckpointImage child;
+            child.schema = schema_descriptor<TS<Int>>::ts_meta();
+            broken.children = {std::move(child)};
+        }
+
+        TSOutput target{schema};
+        auto target_data = target.data_view();
+        CHECK_THROWS_AS(restore_ts_checkpoint(target_data, broken), std::invalid_argument);
+        CHECK_FALSE(target_data.has_current_value());
+        CHECK(target_data.as_set().size() == 0);
+    }
 }
 
 TEST_CASE("compiled switch: a checkpointed window owes its replacement after a silent selection")

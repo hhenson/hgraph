@@ -1,9 +1,11 @@
 #include <hgraph/lib/std/component.h>
 #include <hgraph/lib/std/operators/impl/higher_order_impl.h>
 #include <hgraph/runtime/component_checkpoint.h>
+#include <hgraph/runtime/reduce_node.h>
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
+#include <hgraph/lib/testing/runtime_support.h>
 #include <hgraph/types/context_wiring.h>
 #include <hgraph/types/generated.h>
 
@@ -350,15 +352,21 @@ template <typename Collection> void check_repointed_collection(const auto &a, co
     CHECK_OUTPUT((eval_node<SumSelected<Collection, false>>(choice, a, b)), sums);
 }
 
-template <typename Zero, typename Combiner, typename Collection = Book> struct ReduceFromSelectedZero {
+template <typename Zero, typename Combiner, typename Collection = Book,
+          compiled::ReduceOrder order = compiled::ReduceOrder::Ordered>
+struct ReduceFromSelectedZero {
     static Port<Zero> compose(Wiring &w, Port<Collection> collection, Port<N> choice, Port<Zero> left, Port<Zero> right) {
         const auto zero = wire<SelectTarget<Zero>>(w, choice, left, right).template as<REF<Zero>>();
-        return {w, compiled::reduce_(w, collection.erased(), compile_subgraph<Combiner>(w), zero.erased(),
-                                     compiled::ReduceOrder::Ordered)};
+        return {w, compiled::reduce_(w, collection.erased(), compile_subgraph<Combiner>(w), zero.erased(), order)};
     }
 };
 
 using Seed = UnNamedTSB<Field<"v", N>>;
+
+/** A combiner over two operands of one type that keeps its left operand. */
+template <typename T> struct PassLeft {
+    static Port<T> compose(Wiring &, Port<T> left, Port<T>) { return left; }
+};
 using SeedPair = UnNamedTSB<Field<"a", N>, Field<"b", N>>;
 using FixedZeroList = TSL<N, 2>;
 
@@ -900,6 +908,388 @@ TEST_CASE("compiled ordered reduce folds from a re-pointed zero") {
     CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Seed, PassAccumulator<Seed>>>(book, choice, first_seed,
                                                                                   second_seed)),
                  values<Value>(tsb_delta<Seed>(Int{100}), tsb_delta<Seed>(Int{200}), tsb_delta<Seed>(Int{100})));
+}
+
+// hgraph#1928: the associative reduce decides whether the zero moved from its root handle,
+// but a bundle zero behind a reference arrives as the from-REF alternative whose root stays put.
+TEST_CASE("compiled associative reduce publishes a re-pointed bundle zero on an empty collection",
+          "[associative-reduce-1928]") {
+    stdlib::register_standard_operators();
+    using SeedBook = TSD<Int, Seed>;
+    const auto empty = values<Value>(dict_delta<Int, Seed>({}));
+    const auto first_seed = values<Value>(tsb_delta<Seed>(Int{100}));
+    const auto second_seed = values<Value>(tsb_delta<Seed>(Int{200}));
+    constexpr auto associative = compiled::ReduceOrder::Associative;
+    constexpr auto ordered = compiled::ReduceOrder::Ordered;
+    const auto expected = values<Value>(tsb_delta<Seed>(Int{100}), tsb_delta<Seed>(Int{200}),
+                                        tsb_delta<Seed>(Int{100}));
+
+    // The ordered reduce is the control (hgraph#1927).
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Seed, PassLeft<Seed>, SeedBook, ordered>>(
+                     empty, values<Int>(0, 1, 0), first_seed, second_seed)),
+                 expected);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Seed, PassLeft<Seed>, SeedBook, associative>>(
+                     empty, values<Int>(0, 1, 0), first_seed, second_seed)),
+                 expected);
+
+    // A tick of the selected zero is one tick, not a tick and a republication.
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Seed, PassLeft<Seed>, SeedBook, associative>>(
+                     empty, values<Int>(0, none, 1, none),
+                     values<Value>(tsb_delta<Seed>(Int{100}), tsb_delta<Seed>(Int{101})), second_seed)),
+                 values<Value>(tsb_delta<Seed>(Int{100}), tsb_delta<Seed>(Int{101}), tsb_delta<Seed>(Int{200}),
+                               none));
+
+    // The move samples a field the new target did not tick in that cycle.
+    using PairBook = TSD<Int, SeedPair>;
+    const auto empty_pairs = values<Value>(dict_delta<Int, SeedPair>({}));
+    const auto left_pair = values<Value>(tsb_delta<SeedPair>(Int{10}, Int{20}), tsb_delta<SeedPair>(Int{11}, none));
+    const auto right_pair = values<Value>(tsb_delta<SeedPair>(Int{30}, Int{40}));
+    const auto expected_pairs = values<Value>(tsb_delta<SeedPair>(Int{10}, Int{20}),
+                                              tsb_delta<SeedPair>(Int{30}, Int{40}),
+                                              tsb_delta<SeedPair>(Int{11}, Int{20}));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<SeedPair, PassLeft<SeedPair>, PairBook, ordered>>(
+                     empty_pairs, values<Int>(0, 1, 0), left_pair, right_pair)),
+                 expected_pairs);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<SeedPair, PassLeft<SeedPair>, PairBook, associative>>(
+                     empty_pairs, values<Int>(0, 1, 0), left_pair, right_pair)),
+                 expected_pairs);
+}
+
+namespace {
+struct Issue1925ListChanges {
+    static void eval(In<"step", N> step, Out<TSL<N>> out) {
+        switch (step.value()) {
+        case 0: out.resize(2); break;
+        case 1: out[0].set(2); break;
+        case 2: out[1].set(7); break;
+        case 3: static_cast<void>(out[1].begin_mutation(out.evaluation_time()).invalidate()); break;
+        case 4: static_cast<void>(out[0].begin_mutation(out.evaluation_time()).invalidate()); break;
+        case 5: out[1].set(5); break;
+        }
+    }
+};
+
+struct Issue1925DictChanges {
+    static void eval(In<"step", N> step, Out<Book> out) {
+        switch (step.value()) {
+        case 0: static_cast<void>(out[0]); static_cast<void>(out[1]); break;
+        case 1: out[0].set(2); break;
+        case 2: out[1].set(7); break;
+        case 3: static_cast<void>(out[1].begin_mutation(out.evaluation_time()).invalidate()); break;
+        case 4: static_cast<void>(out[0].begin_mutation(out.evaluation_time()).invalidate()); break;
+        case 5: out[1].set(5); break;
+        }
+    }
+};
+
+struct Issue1925FixedListChanges {
+    static void eval(In<"step", N> step, Out<TSL<N, 2>> out) {
+        switch (step.value()) {
+        case 1: out[0].set(2); break;
+        case 2: out[1].set(7); break;
+        case 3: static_cast<void>(out[1].begin_mutation(out.evaluation_time()).invalidate()); break;
+        case 4: static_cast<void>(out[0].begin_mutation(out.evaluation_time()).invalidate()); break;
+        case 5: out[1].set(5); break;
+        }
+    }
+};
+
+struct Issue1925LateZero {
+    static void eval(In<"step", N> step, Out<N> out) {
+        if (step.value() == 2) { out.set(Int{0}); }
+    }
+};
+
+template <int Variant> struct Issue1925CountingAdd {
+    static inline std::vector<std::array<Int, 3>> zero_calls;
+    static void eval(DateTime now, In<"left", N> left, In<"right", N> right, Out<N> out) {
+        if (left.value() == 0 || right.value() == 0) {
+            zero_calls.push_back({static_cast<Int>((now - MIN_ST).count()), left.value(), right.value()});
+        }
+        out.set(left.value() + right.value());
+    }
+};
+
+template <int Variant> struct Issue1925Combiner {
+    static Port<N> compose(Wiring &w, Port<N> left, Port<N> right) {
+        return wire<Issue1925CountingAdd<Variant>>(w, left, right);
+    }
+};
+
+template <fixed_string Name, typename S>
+using Issue1925Passive = In<Name, S, InputActivity::Passive, InputValidity::Unchecked>;
+
+struct Issue1925Observe {
+    using Maybe = std::optional<Int>;
+    using Row = std::array<Maybe, 8>;
+    static inline std::vector<Row> rows;
+    static inline std::vector<std::array<bool, 2>> present_invalid;
+
+    static void eval(In<"step", N> step,
+                     Issue1925Passive<"list_ready", N> list_ready,
+                     Issue1925Passive<"dict_ready", N> dict_ready,
+                     Issue1925Passive<"list_omitted", N> list_omitted,
+                     Issue1925Passive<"dict_omitted", N> dict_omitted,
+                     Issue1925Passive<"list_late_empty_only", N> list_late_empty_only,
+                     Issue1925Passive<"dict_late_empty_only", N> dict_late_empty_only,
+                     Issue1925Passive<"list_late_default", N> list_late_default,
+                     Issue1925Passive<"dict_late_default", N> dict_late_default,
+                     Issue1925Passive<"list", TSL<N>> list,
+                     Issue1925Passive<"dict", Book> dict,
+                     Out<N> out) {
+        const auto read = [](auto &port) -> Maybe {
+            if (port.valid()) { return port.value(); }
+            return {};
+        };
+        rows.push_back({read(list_ready), read(dict_ready), read(list_omitted), read(dict_omitted),
+                        read(list_late_empty_only), read(dict_late_empty_only), read(list_late_default),
+                        read(dict_late_default)});
+        present_invalid.push_back(
+            {list.size() == 2 && !list[1].valid(), dict.contains(Int{1}) && !dict.at(Int{1}).valid()});
+        out.set(step.value());
+    }
+};
+
+struct Issue1925ProbeGraph {
+    static Port<N> compose(Wiring &w, Port<N> step) {
+        auto list = wire<Issue1925ListChanges>(w, step).as<TSL<N>>();
+        auto dict = wire<Issue1925DictChanges>(w, step).as<Book>();
+        auto zero = wire<stdlib::const_, N>(w, Int{0});
+        auto late_zero = wire<Issue1925LateZero>(w, step).as<N>();
+        constexpr auto assoc = compiled::ReduceOrder::Associative;
+        constexpr auto empty_only = compiled::ReduceZeroPolicy::EmptyOnly;
+        auto ready = [&](auto collection) {
+            return Port<N>{w, compiled::reduce_(w, collection.erased(), compile_subgraph<Issue1925Combiner<0>>(w),
+                                                zero.erased(), assoc, empty_only)};
+        };
+        auto omitted = [&](auto collection) {
+            return Port<N>{w, compiled::reduce_(w, collection.erased(), compile_subgraph<Issue1925Combiner<1>>(w),
+                                                std::nullopt, assoc, empty_only)};
+        };
+        auto late_empty_only = [&](auto collection) {
+            return Port<N>{w, compiled::reduce_(w, collection.erased(), compile_subgraph<Issue1925Combiner<2>>(w),
+                                                late_zero.erased(), assoc, empty_only)};
+        };
+        auto late_default = [&](auto collection) {
+            return Port<N>{w, compiled::reduce_(w, collection.erased(), compile_subgraph<Issue1925Combiner<3>>(w),
+                                                late_zero.erased(), assoc)};
+        };
+        return wire<Issue1925Observe>(w, step, ready(list), ready(dict), omitted(list), omitted(dict),
+                                      late_empty_only(list), late_empty_only(dict), late_default(list),
+                                      late_default(dict), list, dict);
+    }
+};
+
+template <typename Collection, compiled::ReduceZeroPolicy policy = compiled::ReduceZeroPolicy::EmptyOnly>
+struct EmptyOnlyReduction {
+    static Port<N> compose(Wiring &w, Port<Collection> collection, Port<N> zero) {
+        return {w, compiled::reduce_(w, collection.erased(), compile_subgraph<Binary<stdlib::add_>>(w), zero.erased(),
+                                     compiled::ReduceOrder::Associative, policy)};
+    }
+};
+
+struct EmptyOnlyFixedListLateZeroGraph {
+    static Port<N> compose(Wiring &w, Port<N> step) {
+        auto fixed = wire<Issue1925FixedListChanges>(w, step).as<TSL<N, 2>>();
+        auto late_zero = wire<Issue1925LateZero>(w, step).as<N>();
+        return {w, compiled::reduce_(w, fixed.erased(), compile_subgraph<Binary<stdlib::add_>>(w), late_zero.erased(),
+                                     compiled::ReduceOrder::Associative, compiled::ReduceZeroPolicy::EmptyOnly)};
+    }
+};
+
+struct EmptyOnlyCapturedReduction {
+    static Port<N> compose(Wiring &w, Port<Book> collection, Port<N> bias, Port<N> zero) {
+        context::scope<"reduce_bias"> capture{w, bias};
+        context::scope<"reduce_offset"> offset{w, wire<stdlib::const_, N>(w, Int{0})};
+        return {w, compiled::reduce_(w, collection.erased(),
+                                     compile_subgraph<CapturedCombiner<compiled::ReduceOrder::Associative>>(w),
+                                     zero.erased(), compiled::ReduceOrder::Associative,
+                                     compiled::ReduceZeroPolicy::EmptyOnly)};
+    }
+};
+
+template <typename Zero> struct EmptyOnlySelectedZero {
+    static Port<Zero> compose(Wiring &w, Port<TSD<Int, Zero>> collection, Port<N> choice, Port<Zero> left,
+                              Port<Zero> right) {
+        const auto zero = wire<SelectTarget<Zero>>(w, choice, left, right).template as<REF<Zero>>();
+        return {w, compiled::reduce_(w, collection.erased(), compile_subgraph<PassLeft<Zero>>(w), zero.erased(),
+                                     compiled::ReduceOrder::Associative, compiled::ReduceZeroPolicy::EmptyOnly)};
+    }
+};
+
+struct EmptyOnlySelectedCollection {
+    static Port<N> compose(Wiring &w, Port<N> choice, Port<Book> left, Port<Book> right, Port<N> zero) {
+        const auto selected = wire<SelectTarget<Book>>(w, choice, left, right).as<REF<Book>>();
+        return {w, compiled::reduce_(w, selected.erased(), compile_subgraph<Binary<stdlib::add_>>(w), zero.erased(),
+                                     compiled::ReduceOrder::Associative, compiled::ReduceZeroPolicy::EmptyOnly)};
+    }
+};
+
+struct EmptyOnlyLiftedReduceNodeGraph {
+    static Port<N> compose(Wiring &w, Port<Book> collection, Port<N> zero) {
+        auto &registry = TypeRegistry::instance();
+        const auto *collection_schema = schema_descriptor<Book>::ts_meta();
+        const auto *element_schema = schema_descriptor<N>::ts_meta();
+        auto combiner = fn<stdlib::add_>();
+        const std::array<const TSValueTypeMetaData *, 2> schemas{element_schema, element_schema};
+        CompiledSubGraph child = combiner.compile(w, schemas);
+
+        ReduceNodeSpec spec;
+        spec.child.graph_builder = std::move(child.graph_builder);
+        spec.child.input_bindings = std::move(child.input_bindings);
+        spec.child.output_binding = child.output_binding;
+        spec.lifted_kernel = lift<stdlib::scalar_add<Int>>().lifted;
+        spec.has_zero = true;
+        spec.combine_singleton_with_zero = false;
+
+        std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields{
+            {"ts", collection_schema}, {"zero", element_schema}};
+        NodeTypeMetaData meta;
+        meta.display_name = "reduce_empty_only_lifted";
+        meta.input_schema = registry.un_named_tsb(fields);
+        meta.output_schema = element_schema;
+        const std::array inputs{collection.erased(), zero.erased()};
+        NodeBuilder builder = reduce_node(std::move(meta), std::move(spec));
+        builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(meta.input_schema, inputs));
+        return {w, w.add_unique_node(typeid(EmptyOnlyLiftedReduceNodeGraph), std::move(builder), inputs, {})};
+    }
+};
+}  // namespace
+
+// hgraph#1925: ReduceZeroPolicy::EmptyOnly forwards a valid singleton directly even while a
+// supplied identity is still invalid, while preserving the ready-identity and empty-input cases.
+TEST_CASE("compiled associative reduce supports empty-only zero for TSL and TSD with a late identity",
+          "[associative-reduce-1925]") {
+    stdlib::register_standard_operators();
+    Issue1925Observe::rows.clear();
+    Issue1925Observe::present_invalid.clear();
+    Issue1925CountingAdd<0>::zero_calls.clear();
+    Issue1925CountingAdd<1>::zero_calls.clear();
+    Issue1925CountingAdd<2>::zero_calls.clear();
+    Issue1925CountingAdd<3>::zero_calls.clear();
+
+    const auto steps = values<Int>(0, 1, 2, 3, 4, 5);
+    CHECK_OUTPUT(eval_node<Issue1925ProbeGraph>(steps), steps);
+
+    // Columns: [ready list, ready dict, omitted list, omitted dict,
+    //           late EmptyOnly list, late EmptyOnly dict, late default list, late default dict].
+    using Row = Issue1925Observe::Row;
+    const std::vector<Row> expected_rows{
+        {0, 0, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt},
+        {2, 2, 2, 2, 2, 2, std::nullopt, std::nullopt},
+        {9, 9, 9, 9, 9, 9, 9, 9},
+        {2, 2, 2, 2, 2, 2, 2, 2},
+        {0, 0, std::nullopt, std::nullopt, 0, 0, 0, 0},
+        {5, 5, 5, 5, 5, 5, 5, 5},
+    };
+    const std::vector<std::array<bool, 2>> expected_presence{
+        {true, true}, {true, true}, {false, false}, {true, true}, {true, true}, {false, false}};
+    CHECK(Issue1925Observe::rows == expected_rows);
+    CHECK(Issue1925Observe::present_invalid == expected_presence);
+
+    // EmptyOnly never feeds zero into the combiner on singletons; default CombineSingleton still does.
+    CHECK(Issue1925CountingAdd<0>::zero_calls.empty());
+    CHECK(Issue1925CountingAdd<1>::zero_calls.empty());
+    CHECK(Issue1925CountingAdd<2>::zero_calls.empty());
+    CHECK(Issue1925CountingAdd<3>::zero_calls ==
+          std::vector<std::array<Int, 3>>{{3, 2, 0}, {3, 2, 0}, {5, 5, 0}, {5, 5, 0}});
+
+    // Fixed-size TSL follows the same empty-only late-identity timeline.
+    CHECK_OUTPUT(eval_node<EmptyOnlyFixedListLateZeroGraph>(steps), values<Int>(none, 2, 9, 2, 0, 5));
+}
+
+TEST_CASE("compiled associative reduce with empty-only zero ignores zero ticks on singletons and preserves controls",
+          "[associative-reduce-1925]") {
+    stdlib::register_standard_operators();
+
+    // Non-identity zero (10) separates EmptyOnly from CombineSingleton on singletons while matching on empty.
+    const auto dict_ticks = values<Value>(dict_delta<Int, N>({}), dict_delta<Int, N>({{0, 4}}),
+                                          dict_delta<Int, N>({{1, 7}}), none, dict_delta<Int, N>({}, {1}),
+                                          dict_delta<Int, N>({}, {0}), dict_delta<Int, N>({{0, 2}}));
+    const auto zeros = values<Int>(10, none, none, 20, none, none, none);
+    CHECK_OUTPUT((eval_node<EmptyOnlyReduction<Book, compiled::ReduceZeroPolicy::CombineSingleton>>(dict_ticks, zeros)),
+                 values<Int>(10, 14, 11, none, 24, 20, 22));
+    CHECK_OUTPUT((eval_node<EmptyOnlyReduction<Book, compiled::ReduceZeroPolicy::EmptyOnly>>(dict_ticks, zeros)),
+                 values<Int>(10, 4, 11, none, 4, 20, 2));
+
+    // Zero becoming valid or changing while a singleton stays live emits no spurious tick; emptying publishes it.
+    const auto singleton_hold_dict = values<Value>(dict_delta<Int, N>({}), dict_delta<Int, N>({{0, 2}}), none, none,
+                                                   dict_delta<Int, N>({}, {0}), none);
+    const auto singleton_hold_list =
+        values<Value>(dynamic_list_delta<N>({}, {}, 2), dynamic_list_delta<N>({{0, 2}}, {}, 2), none, none,
+                      dynamic_list_delta<N>({}, {0}, 2), none);
+    const auto late_moving_zero = values<Int>(none, none, 0, 10, none, 15);
+    const auto expected_hold = values<Int>(none, 2, none, none, 10, 15);
+    CHECK_OUTPUT((eval_node<EmptyOnlyReduction<Book>>(singleton_hold_dict, late_moving_zero)), expected_hold);
+    CHECK_OUTPUT((eval_node<EmptyOnlyReduction<TSL<N>>>(singleton_hold_list, late_moving_zero)), expected_hold);
+    CHECK_OUTPUT((eval_node<EmptyOnlyLiftedReduceNodeGraph>(singleton_hold_dict, late_moving_zero)), expected_hold);
+
+    // Singleton -> empty while zero is still invalid -> zero arrives later while empty.
+    const auto empty_before_zero_dict =
+        values<Value>(dict_delta<Int, N>({{0, 2}}), dict_delta<Int, N>({}, {0}), none, dict_delta<Int, N>({{0, 6}}));
+    const auto empty_before_zero_list =
+        values<Value>(dynamic_list_delta<N>({{0, 2}}, {}, 1), dynamic_list_delta<N>({}, {0}, 1), none,
+                      dynamic_list_delta<N>({{0, 6}}, {}, 1));
+    const auto very_late_zero = values<Int>(none, none, 0, none);
+    const auto expected_late_empty = values<Int>(2, none, 0, 6);
+    CHECK_OUTPUT((eval_node<EmptyOnlyReduction<Book>>(empty_before_zero_dict, very_late_zero)), expected_late_empty);
+    CHECK_OUTPUT((eval_node<EmptyOnlyReduction<TSL<N>>>(empty_before_zero_list, very_late_zero)), expected_late_empty);
+    CHECK_OUTPUT((eval_node<EmptyOnlyLiftedReduceNodeGraph>(empty_before_zero_dict, very_late_zero)),
+                 expected_late_empty);
+
+    // Captured combiner: capture ticks do not perturb a singleton under EmptyOnly.
+    const auto cap_book = values<Value>(dict_delta<Int, N>({}), dict_delta<Int, N>({{0, 4}}), none,
+                                        dict_delta<Int, N>({{1, 7}}), dict_delta<Int, N>({}, {1}),
+                                        dict_delta<Int, N>({}, {0}), none);
+    const auto bias = values<Int>(10, none, 20, none, none, none, 30);
+    CHECK_OUTPUT(eval_node<EmptyOnlyCapturedReduction>(cap_book, bias, values<Int>(100, none, none, none, none, none, none)),
+                 values<Int>(100, 4, none, 31, 4, 100, none));
+
+    // REF-backed bundle zero: re-points publish while empty, stay quiet on singleton, and publish on re-empty.
+    const auto seed_book = values<Value>(dict_delta<Int, Seed>({}), dict_delta<Int, Seed>({{0, tsb_delta<Seed>(Int{7})}}),
+                                         none, dict_delta<Int, Seed>({}, {0}));
+    CHECK_OUTPUT(eval_node<EmptyOnlySelectedZero<Seed>>(seed_book, values<Int>(0, none, 1, none),
+                                                        values<Value>(tsb_delta<Seed>(Int{100})),
+                                                        values<Value>(tsb_delta<Seed>(Int{200}))),
+                 values<Value>(tsb_delta<Seed>(Int{100}), tsb_delta<Seed>(Int{7}), none, tsb_delta<Seed>(Int{200})));
+
+    // REF-backed collection: withdrawn -> singleton with invalid zero -> late zero arrives -> withdrawn again.
+    CHECK_OUTPUT(eval_node<EmptyOnlySelectedCollection>(
+                     values<Int>(2, 0, none, 2, 1),
+                     values<Value>(dict_delta<Int, N>({{0, 2}})),
+                     values<Value>(dict_delta<Int, N>({{0, 3}, {1, 4}})),
+                     values<Int>(none, none, 0, none, none)),
+                 values<Int>(none, 2, none, 0, 7));
+
+    // Ordered reduction rejects EmptyOnly.
+    Wiring w;
+    const auto book = WiringPortRef::null_source(schema_descriptor<Book>::ts_meta());
+    const auto zero = WiringPortRef::null_source(schema_descriptor<N>::ts_meta());
+    CHECK_THROWS_WITH(
+        compiled::reduce_(w, book, compile_subgraph<Binary<stdlib::add_>>(w), zero, compiled::ReduceOrder::Ordered,
+                          compiled::ReduceZeroPolicy::EmptyOnly),
+        "reduce_: empty-only zero applies only to associative reductions");
+
+    // Combiner count stays zero for empty and singleton under EmptyOnly.
+    Wiring count_w;
+    auto count_book = wire<stdlib::const_, Book>(count_w, stdlib::make_map<Int, Int>({{Int{0}, Int{2}}}));
+    auto count_zero = wire<stdlib::const_, N>(count_w, Int{0});
+    auto count_out = compiled::reduce_(count_w, count_book.erased(), compile_subgraph<Binary<stdlib::add_>>(count_w),
+                                       count_zero.erased(), compiled::ReduceOrder::Associative,
+                                       compiled::ReduceZeroPolicy::EmptyOnly);
+    wire<stdlib::null_sink>(count_w, Port<N>{count_w, std::move(count_out)});
+    auto executor = run_graph(std::move(count_w).finish());
+    auto graph = executor.view().graph();
+    bool saw_reduce = false;
+    for (std::size_t index = 0; index < graph.node_count(); ++index) {
+        auto node = graph.node_at(index);
+        if (!node.is<ReduceNodeView>()) { continue; }
+        auto reduce = node.as<ReduceNodeView>();
+        CHECK(reduce.leaf_count() == 1);
+        CHECK(reduce.combiner_count() == 0);
+        saw_reduce = true;
+    }
+    CHECK(saw_reduce);
 }
 
 TEST_CASE("compiled ordered reduce follows withdrawal of a structural reference zero", "[ordered-reduce-review]") {
@@ -1741,4 +2131,397 @@ TEST_CASE("compiled ordered reduce follows a zero designation that moves between
                          values<Int>(none, none, 8, none))),
                      values<Int>(5, none, none, 6));
     }
+}
+
+TEST_CASE("compiled associative reduce follows a zero designation that moves between unpublished outputs",
+          "[associative-reduce-1974]") {
+    stdlib::register_standard_operators();
+    const auto empty = values<Value>(dict_delta<Int, N>({}));
+    const auto live = values<Value>(dict_delta<Int, N>({{0, 1}}));
+    constexpr auto associative = compiled::ReduceOrder::Associative;
+    // Neither target has published when it is designated, withdrawn or left.
+    // Their later publications are not the zero's (R4-F2, TS-17, REF-WITHDRAWAL).
+    const auto choice = values<Int>(0, 1, none, 2, none, none);
+    const auto left = values<Int>(none, none, 7, none, none, none);
+    const auto right = values<Int>(none, none, none, 8, 9, none);
+    const auto published_choice = values<Int>(0, 1, 2, 0);
+    const auto published_left = values<Int>(5, none, 6, none);
+    const auto published_right = values<Int>(none, none, 8, none);
+
+    // An empty reduction publishes the zero itself, so a designation that
+    // leaves an unpublished target must not show that target's later value.
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassLeft<N>, TSD<Int, N>, associative>>(
+                     empty, choice, left, right)),
+                 values<Int>(none, none, none, none, none, none));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassLeft<N>, TSD<Int, N>, associative>>(
+                     empty, published_choice, published_left, published_right)),
+                 values<Int>(5, none, none, 6));
+    // PassMember keeps the zero operand of the singleton combination, so it
+    // reads the same designation on a live collection.
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassMember, TSD<Int, N>, associative>>(
+                     empty, choice, left, right)),
+                 values<Int>(none, none, none, none, none, none));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassMember, TSD<Int, N>, associative>>(
+                     empty, published_choice, published_left, published_right)),
+                 values<Int>(5, none, none, 6));
+
+    // A live collection adds one singleton combination, func(value, zero):
+    // PassLeft keeps the live element even while the zero is invalid, and
+    // PassMember keeps the zero, which must follow the designation.
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassLeft<N>, TSD<Int, N>, associative>>(
+                     live, choice, left, right)),
+                 values<Int>(1, none, none, none, none, none));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassLeft<N>, TSD<Int, N>, associative>>(
+                     live, published_choice, published_left, published_right)),
+                 values<Int>(1, none, none, none));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassMember, TSD<Int, N>, associative>>(
+                     live, choice, left, right)),
+                 values<Int>(none, none, none, none, none, none));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassMember, TSD<Int, N>, associative>>(
+                     live, published_choice, published_left, published_right)),
+                 values<Int>(5, none, none, 6));
+}
+
+/** A lifted associative reduce over an empty book whose zero is a REF
+    selected between two outputs: the lifted snapshot must reconcile on the
+    producer identity it resolves through the chain, not on the stable
+    from-REF endpoint or its tick (T3, R4-F2, hgraph#1985 review). */
+struct LiftedReduceFromSelectedZero {
+    static Port<N> compose(Wiring &w, Port<Book> collection, Port<N> choice, Port<N> left, Port<N> right) {
+        const auto zero = wire<SelectTarget<N>>(w, choice, left, right).template as<REF<N>>();
+        auto &registry = TypeRegistry::instance();
+        const auto *collection_schema = schema_descriptor<Book>::ts_meta();
+        const auto *element_schema = schema_descriptor<N>::ts_meta();
+        auto combiner = fn<stdlib::add_>();
+        const std::array<const TSValueTypeMetaData *, 2> schemas{element_schema, element_schema};
+        CompiledSubGraph child = combiner.compile(w, schemas);
+
+        ReduceNodeSpec spec;
+        spec.child.graph_builder = std::move(child.graph_builder);
+        spec.child.input_bindings = std::move(child.input_bindings);
+        spec.child.output_binding = child.output_binding;
+        spec.lifted_kernel = lift<stdlib::scalar_add<Int>>().lifted;
+        spec.has_zero = true;
+        spec.combine_singleton_with_zero = false;
+
+        std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields{
+            {"ts", collection_schema}, {"zero", element_schema}};
+        NodeTypeMetaData meta;
+        meta.display_name = "reduce_lifted_selected_zero";
+        meta.input_schema = registry.un_named_tsb(fields);
+        meta.output_schema = element_schema;
+        const std::array inputs{collection.erased(), zero.erased()};
+        NodeBuilder builder = reduce_node(std::move(meta), std::move(spec));
+        builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(meta.input_schema, inputs));
+        return {w, w.add_unique_node(typeid(LiftedReduceFromSelectedZero), std::move(builder), inputs, {})};
+    }
+};
+
+TEST_CASE("compiled associative lifted reduce follows a zero designation that moves between unpublished outputs",
+          "[associative-reduce-1974-lifted]") {
+    stdlib::register_standard_operators();
+    const auto empty = values<Value>(dict_delta<Int, N>({}));
+    // LiftedReduceFromSelectedZero carries a binary lifted kernel
+    // (lift<stdlib::scalar_add<Int>>): the root publishes through the
+    // snapshot (RFC 0047), whose reconciliation must compare the producer
+    // identity — the stable from-REF zero endpoint would hide the move.
+    // Neither target has published when it is designated, withdrawn or left;
+    // their later publications are not the zero's (R4-F2, TS-17,
+    // REF-WITHDRAWAL).
+    const auto choice = values<Int>(0, 1, none, 2, none, none);
+    const auto left = values<Int>(none, none, 7, none, none, none);
+    const auto right = values<Int>(none, none, none, 8, 9, none);
+    CHECK_OUTPUT((eval_node<LiftedReduceFromSelectedZero>(empty, choice, left, right)),
+                 values<Int>(none, none, none, none, none, none));
+    const auto published_choice = values<Int>(0, 1, 2, 0);
+    const auto published_left = values<Int>(5, none, 6, none);
+    const auto published_right = values<Int>(none, none, 8, none);
+    CHECK_OUTPUT((eval_node<LiftedReduceFromSelectedZero>(empty, published_choice, published_left, published_right)),
+                 values<Int>(5, none, none, 6));
+    // A re-point to an already-valid source publishes its current value on
+    // the sampled re-point contract even though it does not tick.
+    const auto valid_choice = values<Int>(0, 1, 0);
+    const auto valid_left = values<Int>(5, none, none);
+    const auto valid_right = values<Int>(none, 8, none);
+    CHECK_OUTPUT((eval_node<LiftedReduceFromSelectedZero>(empty, valid_choice, valid_left, valid_right)),
+                 values<Int>(5, 8, 5));
+}
+
+namespace {
+struct Issue1926SetChanges {
+    static void eval(In<"step", N> step, Out<TSS<Int>> out) {
+        static_cast<void>(out.add(step.value()));
+    }
+};
+
+struct Issue1926Add {
+    static inline std::vector<std::array<Int, 3>> zero_calls;
+    static void eval(DateTime now, In<"left", N> left, In<"right", N> right, Out<N> out) {
+        if (left.value() == 0 || right.value() == 0) {
+            zero_calls.push_back({static_cast<Int>((now - MIN_ST).count()), left.value(), right.value()});
+        }
+        out.set(left.value() + right.value());
+    }
+};
+
+struct Issue1926AddCombiner {
+    static Port<N> compose(Wiring &w, Port<N> left, Port<N> right) { return wire<Issue1926Add>(w, left, right); }
+};
+
+struct Issue1926GrowingSetGraph {
+    static Port<N> compose(Wiring &w, Port<N> step, Port<N> zero) {
+        auto set = wire<Issue1926SetChanges>(w, step).as<TSS<Int>>();
+        return {w, compiled::reduce_(w, set.erased(), compile_subgraph<Issue1926AddCombiner>(w), zero.erased())};
+    }
+};
+
+template <typename K, typename Op, compiled::ReduceZeroPolicy Policy = compiled::ReduceZeroPolicy::CombineSingleton>
+struct SetReduction {
+    static Port<TS<K>> compose(Wiring &w, Port<TSS<K>> set, Port<TS<K>> zero) {
+        struct Combiner {
+            static Port<TS<K>> compose(Wiring &cw, Port<TS<K>> lhs, Port<TS<K>> rhs) {
+                return wire<Op>(cw, lhs, rhs).template as<TS<K>>();
+            }
+        };
+        return {w, compiled::reduce_(w, set.erased(), compile_subgraph<Combiner>(w), zero.erased(),
+                                     compiled::ReduceOrder::Associative, Policy)};
+    }
+};
+
+template <typename K, typename Op>
+struct UnseededSetReduction {
+    static Port<TS<K>> compose(Wiring &w, Port<TSS<K>> set) {
+        struct Combiner {
+            static Port<TS<K>> compose(Wiring &cw, Port<TS<K>> lhs, Port<TS<K>> rhs) {
+                return wire<Op>(cw, lhs, rhs).template as<TS<K>>();
+            }
+        };
+        return {w, compiled::reduce_(w, set.erased(), compile_subgraph<Combiner>(w))};
+    }
+};
+
+struct MinStr {
+    static void eval(In<"lhs", TS<Str>> lhs, In<"rhs", TS<Str>> rhs, Out<TS<Str>> out) {
+        out.set(lhs.value() < rhs.value() ? lhs.value() : rhs.value());
+    }
+};
+
+struct SelectedSetReduction {
+    static Port<N> compose(Wiring &w, Port<N> choice, Port<TSS<Int>> left, Port<TSS<Int>> right, Port<N> zero) {
+        const auto selected = wire<SelectTarget<TSS<Int>>>(w, choice, left, right).as<REF<TSS<Int>>>();
+        return {w, compiled::reduce_(w, selected.erased(), compile_subgraph<Binary<stdlib::add_>>(w), zero.erased(),
+                                     compiled::ReduceOrder::Associative, compiled::ReduceZeroPolicy::EmptyOnly)};
+    }
+};
+
+struct UnseededSelectedSetReduction {
+    static Port<N> compose(Wiring &w, Port<N> choice, Port<TSS<Int>> left, Port<TSS<Int>> right) {
+        const auto selected = wire<SelectOrInvalidate<TSS<Int>>>(w, choice, left, right).as<REF<TSS<Int>>>();
+        return {w, compiled::reduce_(w, selected.erased(), compile_subgraph<Binary<stdlib::add_>>(w))};
+    }
+};
+
+struct KeySetProjectionReduction {
+    static Port<N> compose(Wiring &w, Port<Book> book, Port<N> zero) {
+        auto keys = wire<stdlib::keys_>(w, book).as<TSS<Int>>();
+        return {w, compiled::reduce_(w, keys.erased(), compile_subgraph<Binary<stdlib::add_>>(w), zero.erased())};
+    }
+};
+
+template <compiled::ReduceZeroPolicy Policy>
+struct LiftedSetReduceNodeGraph {
+    static Port<N> compose(Wiring &w, Port<TSS<Int>> collection, Port<N> zero) {
+        auto &registry = TypeRegistry::instance();
+        const auto *collection_schema = schema_descriptor<TSS<Int>>::ts_meta();
+        const auto *element_schema = schema_descriptor<N>::ts_meta();
+        auto combiner = fn<stdlib::add_>();
+        const std::array<const TSValueTypeMetaData *, 2> schemas{element_schema, element_schema};
+        CompiledSubGraph child = combiner.compile(w, schemas);
+
+        ReduceNodeSpec spec;
+        spec.child.graph_builder = std::move(child.graph_builder);
+        spec.child.input_bindings = std::move(child.input_bindings);
+        spec.child.output_binding = child.output_binding;
+        spec.lifted_kernel = lift<stdlib::scalar_add<Int>>().lifted;
+        spec.has_zero = true;
+        spec.combine_singleton_with_zero = Policy == compiled::ReduceZeroPolicy::CombineSingleton;
+
+        std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields{
+            {"ts", collection_schema}, {"zero", element_schema}};
+        NodeTypeMetaData meta;
+        meta.display_name = "reduce_set_lifted";
+        meta.input_schema = registry.un_named_tsb(fields);
+        meta.output_schema = element_schema;
+        const std::array inputs{collection.erased(), zero.erased()};
+        NodeBuilder builder = reduce_node(std::move(meta), std::move(spec));
+        builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(meta.input_schema, inputs));
+        return {w, w.add_unique_node(typeid(LiftedSetReduceNodeGraph<Policy>), std::move(builder), inputs, {})};
+    }
+};
+
+struct PassLeftSetReduction {
+    static Port<N> compose(Wiring &w, Port<TSS<Int>> set, Port<N> zero) {
+        return {w, compiled::reduce_(w, set.erased(), compile_subgraph<PassLeft<N>>(w), zero.erased())};
+    }
+};
+}  // namespace
+
+// hgraph#1926: Associative compiled::reduce_ supports TSS collections (including the supplied-zero
+// integer sum case, singleton/empty policies, growth/shrink, REF re-points, captures, and validation).
+TEST_CASE("compiled associative reduce supports TSS with supplied zero, empty-only, and omitted zero",
+          "[associative-reduce-1926]") {
+    stdlib::register_standard_operators();
+
+    // Direct #1926 probe: growing TSS<Int> with supplied zero 0 across capacity growth (1 -> 2 -> 4 -> 8).
+    Issue1926Add::zero_calls.clear();
+    CHECK_OUTPUT(eval_node<Issue1926GrowingSetGraph>(values<Int>(0, 1, 2, 3, 4, 5), values<Int>(0)),
+                 values<Int>(0, 1, 3, 6, 10, 15));
+
+    // Singleton {2} with ready identity 0 -> 2, grow to {2, 7} -> 9, shrink to {2} -> 2, empty -> 0, re-add {5} -> 5.
+    const auto timeline = values<Value>(set_delta<Int>({}, {}), set_delta<Int>({2}, {}), set_delta<Int>({7}, {}),
+                                        set_delta<Int>({}, {7}), set_delta<Int>({}, {2}), set_delta<Int>({5}, {}));
+    const auto ready_zero = values<Int>(0, none, none, none, none, none);
+    const auto late_zero = values<Int>(none, none, 0, none, none, none);
+
+    CHECK_OUTPUT((eval_node<SetReduction<Int, stdlib::add_, compiled::ReduceZeroPolicy::CombineSingleton>>(
+                     timeline, ready_zero)),
+                 values<Int>(0, 2, 9, 2, 0, 5));
+    CHECK_OUTPUT((eval_node<SetReduction<Int, stdlib::add_, compiled::ReduceZeroPolicy::EmptyOnly>>(
+                     timeline, ready_zero)),
+                 values<Int>(0, 2, 9, 2, 0, 5));
+    CHECK_OUTPUT((eval_node<SetReduction<Int, stdlib::add_, compiled::ReduceZeroPolicy::CombineSingleton>>(
+                     timeline, late_zero)),
+                 values<Int>(none, none, 9, 2, 0, 5));
+    CHECK_OUTPUT((eval_node<SetReduction<Int, stdlib::add_, compiled::ReduceZeroPolicy::EmptyOnly>>(
+                     timeline, late_zero)),
+                 values<Int>(none, 2, 9, 2, 0, 5));
+    CHECK_OUTPUT((eval_node<UnseededSetReduction<Int, stdlib::add_>>(timeline)),
+                 values<Int>(none, 2, 9, 2, none, 5));
+
+    // Lifted reduce_node path over TSS<Int> matches both policies.
+    CHECK_OUTPUT((eval_node<LiftedSetReduceNodeGraph<compiled::ReduceZeroPolicy::CombineSingleton>>(
+                     timeline, late_zero)),
+                 values<Int>(none, none, 9, 2, 0, 5));
+    CHECK_OUTPUT((eval_node<LiftedSetReduceNodeGraph<compiled::ReduceZeroPolicy::EmptyOnly>>(
+                     timeline, late_zero)),
+                 values<Int>(none, 2, 9, 2, 0, 5));
+
+    // Non-identity zero distinguishes CombineSingleton from EmptyOnly on singletons and zero ticks.
+    const auto set_ticks = values<Value>(set_delta<Int>({}, {}), set_delta<Int>({4}, {}), set_delta<Int>({7}, {}),
+                                         none, set_delta<Int>({}, {7}), set_delta<Int>({}, {4}),
+                                         set_delta<Int>({2}, {}), set_delta<Int>({}, {}));
+    const auto moving_zero = values<Int>(10, none, none, 20, none, none, none, none);
+    CHECK_OUTPUT((eval_node<SetReduction<Int, stdlib::add_, compiled::ReduceZeroPolicy::CombineSingleton>>(
+                     set_ticks, moving_zero)),
+                 values<Int>(10, 14, 11, none, 24, 20, 22, none));
+    CHECK_OUTPUT((eval_node<SetReduction<Int, stdlib::add_, compiled::ReduceZeroPolicy::EmptyOnly>>(
+                     set_ticks, moving_zero)),
+                 values<Int>(10, 4, 11, none, 4, 20, 2, none));
+
+    // Same-cycle remove + add (including singleton replacement and multi-element replacement) and never-ticking TSS.
+    const auto swap_ticks = values<Value>(set_delta<Int>({2}, {}), set_delta<Int>({5}, {2}),
+                                          set_delta<Int>({1, 3}, {}), set_delta<Int>({4, 6}, {3, 5}),
+                                          set_delta<Int>({}, {1, 4, 6}), set_delta<Int>({9}, {}));
+    CHECK_OUTPUT((eval_node<SetReduction<Int, stdlib::add_, compiled::ReduceZeroPolicy::EmptyOnly>>(
+                     swap_ticks, values<Int>(0))),
+                 values<Int>(2, 5, 9, 11, 0, 9));
+    CHECK_OUTPUT((eval_node<UnseededSetReduction<Int, stdlib::add_>>(swap_ticks)),
+                 values<Int>(2, 5, 9, 11, none, 9));
+    CHECK_OUTPUT((eval_node<SetReduction<Int, stdlib::add_, compiled::ReduceZeroPolicy::CombineSingleton>>(
+                     values<Value>(none, none, none), values<Int>(42, none, none))),
+                 values<Int>(42, none, none));
+}
+
+TEST_CASE("compiled associative reduce supports TSS of strings, REF re-points, key sets, captures, and validation",
+          "[associative-reduce-1926]") {
+    stdlib::register_standard_operators();
+
+    // Non-Int scalar set: TSS<Str> with associative min.
+    CHECK_OUTPUT((eval_node<SetReduction<Str, MinStr, compiled::ReduceZeroPolicy::EmptyOnly>>(
+                     values<Value>(set_delta<Str>({}, {}), set_delta<Str>({"pear"}, {}),
+                                   set_delta<Str>({"apple", "plum"}, {}), set_delta<Str>({}, {"apple"}),
+                                   set_delta<Str>({}, {"pear", "plum"})),
+                     values<Str>("empty"))),
+                 values<Str>("empty", "pear", "apple", "pear", "empty"));
+
+    // REF<TSS<Int>> re-pointing, withdrawal, updates while unselected, and same-singleton re-point.
+    const auto left = values<Value>(set_delta<Int>({2}, {}), none, none, none, none, none);
+    const auto right = values<Value>(set_delta<Int>({10, 20, 30}, {}), none, set_delta<Int>({}, {30}),
+                                     none, none, set_delta<Int>({5}, {}));
+    CHECK_OUTPUT(eval_node<SelectedSetReduction>(values<Int>(0, 1, none, 2, 0, 1), left, right, values<Int>(0)),
+                 values<Int>(2, 60, 30, 0, 2, 35));
+    CHECK_OUTPUT(eval_node<UnseededSelectedSetReduction>(values<Int>(0, 2, 3, 0, 1),
+                                                         values<Value>(set_delta<Int>({2}, {})),
+                                                         values<Value>(set_delta<Int>({2}, {}))),
+                 values<Int>(2, none, none, 2, 2));
+
+    // TSD key_set projection reduced as TSS<Int> (value-only updates do not re-trigger the set).
+    CHECK_OUTPUT(eval_node<KeySetProjectionReduction>(
+                     values<Value>(dict_delta<Int, N>({{2, 100}}), dict_delta<Int, N>({{2, 999}}),
+                                   dict_delta<Int, N>({{5, 1}}), dict_delta<Int, N>({}, {2}),
+                                   dict_delta<Int, N>({}, {5})),
+                     values<Int>(0)),
+                 values<Int>(2, none, 7, 5, 0));
+
+    // Captured outer ports broadcast to TSS combiners and keep empty/singleton rules.
+    const auto cap_set = values<Value>(set_delta<Int>({}, {}), set_delta<Int>({4}, {}), none,
+                                       set_delta<Int>({7}, {}), set_delta<Int>({}, {7}),
+                                       set_delta<Int>({}, {4}), none);
+    const auto bias = values<Int>(10, none, 20, none, none, none, 30);
+    const auto zero = values<Int>(100, none, none, none, none, none, none);
+    CHECK_OUTPUT((eval_node<CapturedReduction<TSS<Int>, compiled::ReduceOrder::Associative>>(cap_set, bias)),
+                 values<Int>(none, 4, none, 31, 4, none, none));
+    CHECK_OUTPUT((eval_node<SeededCapturedReduction<TSS<Int>, compiled::ReduceOrder::Associative>>(
+                     cap_set, bias, zero)),
+                 values<Int>(100, 114, 124, 31, 124, 100, none));
+
+    // ParentInput pass-through combiner works over TSS<Int>: adding 7 keeps Leaf(0) = 2
+    // pointer-stable without a spurious re-tick; removing 2 switches Leaf(0) to 7.
+    CHECK_OUTPUT(eval_node<PassLeftSetReduction>(
+                     values<Value>(set_delta<Int>({}, {}), set_delta<Int>({2}, {}), set_delta<Int>({7}, {}),
+                                   set_delta<Int>({}, {2})),
+                     values<Int>(99)),
+                 values<Int>(99, 2, none, 7));
+
+    // Singleton TSS with EmptyOnly keeps combiner_count == 0 and leaf_count == 1;
+    // CombineSingleton keeps combiner_count == 1.
+    const auto check_counts = [](compiled::ReduceZeroPolicy policy, std::size_t expected_combiners) {
+        Wiring count_w;
+        auto count_set = wire<stdlib::const_, TSS<Int>>(count_w, stdlib::make_set<Int>({Int{2}}));
+        auto count_zero = wire<stdlib::const_, N>(count_w, Int{0});
+        auto count_out = compiled::reduce_(count_w, count_set.erased(), compile_subgraph<Binary<stdlib::add_>>(count_w),
+                                           count_zero.erased(), compiled::ReduceOrder::Associative, policy);
+        wire<stdlib::null_sink>(count_w, Port<N>{count_w, std::move(count_out)});
+        auto executor = run_graph(std::move(count_w).finish());
+        auto graph = executor.view().graph();
+        bool saw_reduce = false;
+        for (std::size_t index = 0; index < graph.node_count(); ++index) {
+            auto node = graph.node_at(index);
+            if (node.is<ReduceNodeView>()) {
+                auto rv = node.as<ReduceNodeView>();
+                CHECK(rv.leaf_count() == 1);
+                CHECK(rv.combiner_count() == expected_combiners);
+                saw_reduce = true;
+            }
+        }
+        CHECK(saw_reduce);
+    };
+    check_counts(compiled::ReduceZeroPolicy::EmptyOnly, 0);
+    check_counts(compiled::ReduceZeroPolicy::CombineSingleton, 1);
+
+    // Schema and policy validation errors for TSS.
+    Wiring w;
+    const auto set_port = WiringPortRef::null_source(schema_descriptor<TSS<Int>>::ts_meta());
+    const auto int_port = WiringPortRef::null_source(schema_descriptor<N>::ts_meta());
+    const auto str_port = WiringPortRef::null_source(schema_descriptor<TS<Str>>::ts_meta());
+    const auto add_child = compile_subgraph<Binary<stdlib::add_>>(w);
+    CHECK_THROWS_WITH(
+        compiled::reduce_(w, set_port, add_child, int_port, compiled::ReduceOrder::Ordered),
+        "reduce_: ordered reduction is not supported for sets");
+    CHECK_THROWS_WITH(
+        compiled::reduce_(w, set_port, add_child, str_port),
+        "reduce_: zero must match the collection element");
+    CHECK_THROWS_WITH(
+        compiled::reduce_(w, int_port, add_child, int_port),
+        "reduce_: requires a dictionary, list, or set");
 }

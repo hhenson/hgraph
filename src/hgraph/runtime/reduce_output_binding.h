@@ -17,11 +17,13 @@ inline void clear_reduce_output(TSOutputView target) {
   static_cast<void>(clear_forwarding_output_tree(std::move(target), true));
 }
 
-inline void bind_reduce_output(TSOutputView target, const TSOutputView &source,
-                               DateTime evaluation_time) {
+inline void bind_reduce_output(
+    TSOutputView target, const TSOutputView &source, DateTime evaluation_time,
+    ForwardingSourceMode source_mode =
+        ForwardingSourceMode::ResolveCurrentTarget) {
   static_cast<void>(evaluation_time);
-  static_cast<void>(
-      bind_forwarding_output_tree_to_source(std::move(target), source, true));
+  static_cast<void>(bind_forwarding_output_tree_to_source(
+      std::move(target), source, true, source_mode));
 }
 } // namespace hgraph::runtime_detail
 

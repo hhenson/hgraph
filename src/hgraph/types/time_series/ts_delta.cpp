@@ -2107,6 +2107,11 @@ namespace hgraph
                         // A reopened filter can already have discarded this key.
                         if (dest.contains(key) && !dict.contains(key)) { static_cast<void>(mutation.erase(key)); }
                     }
+                    const auto data = dict.data_view();
+                    for (auto key : data.removed_keys())
+                    {
+                        if (dest.contains(key) && !dict.contains(key)) { static_cast<void>(mutation.erase(key)); }
+                    }
                     for (auto key : dict.added_keys()) { static_cast<void>(mutation.at(key)); }
                 }
                 for (const auto &[key, child] : dict.modified_items())
