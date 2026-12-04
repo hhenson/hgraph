@@ -973,6 +973,9 @@ ts…)``).
      history in that storage. If the new branch is silent, readers are
      notified and see an invalid, unmodified output until it publishes.
      A retained window's next publication carries a replacement delta.
+     A withdrawn dictionary similarly retains its retired slots and removal
+     mask while invalid so its next publication replaces reused children and
+     withdraws unrewritten keys.
      An active branch can also withdraw its own value and publish again.
 
   A ``RefCopy`` switch publishes **one token transition per cycle**. On a

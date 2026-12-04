@@ -121,21 +121,25 @@ TEST_CASE("TSInput target-link plans allocate structural state only for keyed sl
     using namespace hgraph;
     using namespace hgraph::detail;
 
-    const auto &common_plan = target_link_storage_plan_for(TSTypeKind::TS);
+    // hgraph#1936: every non-keyed kind records a producer and its followers
+    // (P1), so the scalar plan is the forwarding plan, not the bare storage.
+    const auto &forwarding_plan = target_link_storage_plan_for(TSTypeKind::TS);
     const auto &set_plan = target_link_storage_plan_for(TSTypeKind::TSS);
     const auto &dict_plan = target_link_storage_plan_for(TSTypeKind::TSD);
 
-    REQUIRE(&common_plan == &target_link_storage_plan_for(TSTypeKind::TSL));
-    REQUIRE(&common_plan == &target_link_storage_plan_for(TSTypeKind::TSW));
-    REQUIRE(&common_plan == &target_link_storage_plan_for(TSTypeKind::TSB));
-    REQUIRE(&common_plan == &target_link_storage_plan_for(TSTypeKind::REF));
-    REQUIRE(&common_plan == &target_link_storage_plan_for(TSTypeKind::SIGNAL));
+    REQUIRE(&forwarding_plan == &target_link_storage_plan_for(TSTypeKind::TSL));
+    REQUIRE(&forwarding_plan == &target_link_storage_plan_for(TSTypeKind::TSW));
+    REQUIRE(&forwarding_plan == &target_link_storage_plan_for(TSTypeKind::TSB));
+    REQUIRE(&forwarding_plan == &target_link_storage_plan_for(TSTypeKind::REF));
+    REQUIRE(&forwarding_plan == &target_link_storage_plan_for(TSTypeKind::SIGNAL));
     REQUIRE(&set_plan == &dict_plan);
-    REQUIRE(&common_plan != &set_plan);
-    REQUIRE(common_plan.layout.size == sizeof(TSInputTargetLinkStorage));
-    REQUIRE(set_plan.layout.size > common_plan.layout.size);
+    REQUIRE(&forwarding_plan != &set_plan);
+    // P11: the non-keyed plan adds the producer handle, the follower list and
+    // the follower registration beside the base storage.
+    REQUIRE(forwarding_plan.layout.size > sizeof(TSInputTargetLinkStorage));
+    REQUIRE(set_plan.layout.size > sizeof(TSInputTargetLinkStorage));
 
-    MemoryUtils::ErasedOwner<> common_storage{common_plan};
+    MemoryUtils::ErasedOwner<> common_storage{forwarding_plan};
     MemoryUtils::ErasedOwner<> structural_storage{set_plan};
     const auto *common_link =
         target_link_storage_access_for(TSTypeKind::TS).get_const(common_storage.data());

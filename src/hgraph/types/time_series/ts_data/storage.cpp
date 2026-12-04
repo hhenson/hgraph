@@ -43,6 +43,12 @@ namespace hgraph
                         }
                         endpoint = keyed_link_producer(endpoint).data_view();
                     }
+                    else if (link->tracks_producer())
+                    {
+                        // Non-keyed links jump to the recorded producer in one
+                        // step (P2, P10), the same as keyed links.
+                        endpoint = link->producer_view();
+                    }
                     else { endpoint = link->target_view(); }
                     // An unbound adapter remains a live endpoint: its input-side
                     // withdrawal delta is still observable while its value is invalid.

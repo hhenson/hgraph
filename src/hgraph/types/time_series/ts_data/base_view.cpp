@@ -395,8 +395,13 @@ void TSDataView::bind_parent(const TSDataView &parent,
   // stores run destroy-only lifecycles, so a reused slot's tracking bytes
   // are not safe to probe before the re-stamp. The unconditional store is
   // load-bearing; do not "optimise" it again without a failing test first.
-  mutable_tracking().parent =
-      TSParentLink{parent.storage_type(), parent.data(), child_id};
+  auto &mutable_parent = mutable_tracking().parent;
+  // hgraph#1936: a storage a node or endpoint owns keeps that identity —
+  // the checkpoint ingress walks the parent chain to the node, and a
+  // from-REF child view (the restore's read-only projection) must not
+  // re-parent it away. The tag test never dereferences the stored link.
+  if (mutable_parent.has_endpoint_parent()) { return; }
+  mutable_parent = TSParentLink{parent.storage_type(), parent.data(), child_id};
 }
 
 void TSDataView::bind_parent(const NodeView &parent,
@@ -596,7 +601,7 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history) {
       ownership->discard_child_history(table.context, memory, now, history == RetainedHistory::PublishReplacement);
     }
     if ((was_valid || drop_extent) && ownership->discard_contents != nullptr) {
-      ownership->discard_contents(table.context, memory, now);
+      ownership->discard_contents(table.context, memory, now, history == RetainedHistory::PublishReplacement);
     }
   }
 

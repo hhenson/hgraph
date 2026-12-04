@@ -14,37 +14,21 @@ namespace hgraph
 {
     namespace
     {
+        /** The link's own sampled transition. Every link records its own
+            moves (P3, P4): an upstream retarget (a from-REF alternative that
+            moved) re-points this link, which records the sample itself. */
         [[nodiscard]] DateTime structural_sample_time(const detail::TSInputTargetLinkStorage *link) noexcept
         {
-            DateTime sampled = MIN_DT;
-            while (link != nullptr)
-            {
-                if (link->sampled_structural_transition())
-                {
-                    sampled = std::max(sampled, link->structural_transition_time());
-                }
-                if (link->tracks_keyed_producer()) { break; }
-                auto target = link->target_view();
-                link = detail::target_link_storage(target);
-            }
-            return sampled;
+            return link != nullptr && link->sampled_structural_transition()
+                       ? link->structural_transition_time()
+                       : MIN_DT;
         }
 
-        /** True when this link, or a link it forwards through (a from-REF
-            alternative that retargeted), sampled its source at ``time``. A
-            REF retarget of a list records on the alternative's own link, not
-            on the consumer's, so the consumer's link alone never sees it. */
+        /** True when this link sampled its source at ``time``. */
         [[nodiscard]] bool sampled_through_chain(const detail::TSInputTargetLinkStorage *link,
                                                  DateTime time) noexcept
         {
-            while (link != nullptr)
-            {
-                if (link->last_sample_time == time) { return true; }
-                if (link->tracks_keyed_producer()) { break; }
-                auto target = link->target_view();
-                link = detail::target_link_storage(target);
-            }
-            return false;
+            return link != nullptr && link->last_sample_time == time;
         }
 
         [[nodiscard]] detail::TSInputTargetActiveNode *target_root_marker() noexcept
@@ -178,6 +162,14 @@ namespace hgraph
             // which must not leak into per-child modified state.
             if (is_target_root())
             {
+                const auto *link = link_storage();
+                if (link != nullptr && !link->tracks_keyed_producer() &&
+                    link->structural_transition_active() &&
+                    link->structural_transition_time() == evaluation_time &&
+                    !link->sampled_structural_transition())
+                {
+                    return data.last_modified_time();
+                }
                 return std::max(raw_data.last_modified_time(), data.last_modified_time());
             }
             return std::max(data.last_modified_time(), structural_sample_time(link_storage()));
@@ -198,34 +190,50 @@ namespace hgraph
         // Stage 6: a trusted native route answers from the observed output's
         // tracking (plus the link's own stamp at the target root, the
         // sampled-rebind contract). A native atomic target has no structural
-        // transition, so the structural sample time cannot apply.
+        // transition, so the structural sample time cannot apply. A SIGNAL at
+        // the target root reads the endpoint it observes (TS-18): the general
+        // path below owns its answer, so the producer-tracking shortcut does
+        // not apply to it.
+        const auto *declared_schema = schema();
+        const bool signal_root = is_target_root() && declared_schema != nullptr &&
+                                 declared_schema->kind == TSTypeKind::SIGNAL;
         if (route_node != nullptr && route_node->resolved.native() && route_node->locally_active &&
-            route_node->observation_kind == detail::TSInputObservationKind::Value && route_node->observed.bound())
+            route_node->observation_kind == detail::TSInputObservationKind::Value && route_node->observed.bound() &&
+            !signal_root)
         {
             if (route_node->resolved.tracking->last_modified_time == evaluation_time) { return true; }
             if (!is_target_root() || !raw_data.modified(evaluation_time)) { return false; }
             const auto &source = route_node->observed.data_view();
             if (source.has_current_value()) { return true; }
+            // A withdrawal (a move to an unpublished producer) is a wake, not
+            // a modification (TS-17, hgraph#1934); only the producer's own
+            // invalidation is an event.
             const auto *link = link_storage();
-            return link != nullptr && !link->empty_scalar_route() && !source.invalidated(evaluation_time);
+            if (link != nullptr && !link->tracks_keyed_producer() &&
+                link->structural_transition_active() &&
+                link->structural_transition_time() == evaluation_time &&
+                !link->sampled_structural_transition())
+            {
+                return false;
+            }
+            return !source.invalidated(evaluation_time);
         }
         const auto &data = resolved_value_data(evaluation_time);
         if (is_target_position())
         {
-            // A target can tick before its REF route becomes empty in this
-            // cycle. The link's scheduling stamp is still real, but REF-SAMPLE
-            // gives the followed scalar no event. Select this policy at bind
-            // time, preserving structural withdrawals and designation ticks.
+            // Binding to a vacant owner gives no list publication.
             const auto *link = link_storage();
-            if (is_target_root() && link != nullptr && link->state()->scalar_target_link != nullptr &&
-                (!data.valid() || !data.has_current_value()) && link->empty_scalar_route()) { return false; }
-            if (data.valid() && data.ops().kind == TSTypeKind::TSL && !data.has_current_value()) {
-                // Binding to a vacant owner gives no list publication. A
-                // withdrawn REF route retains the structural link's own tick.
-                const auto *forward = detail::target_link_storage(data);
-                if (forward == nullptr || forward->bound()) { return false; }
-            }
-            const auto *declared_schema = schema();
+            if (data.valid() && data.ops().kind == TSTypeKind::TSL && !data.has_current_value()) { return false; }
+            // A withdrawal — a move to nothing, or to a producer that has not
+            // published — is a wake, not a modification, for every non-keyed
+            // kind (TS-17, hgraph#1934): the link's stamp still carries the
+            // removal to an assembled parent, but this position reads invalid
+            // and unmodified.
+            const bool withdrawn_move =
+                link != nullptr && !link->tracks_keyed_producer() &&
+                link->structural_transition_active() &&
+                link->structural_transition_time() == evaluation_time &&
+                !link->sampled_structural_transition();
             const auto *forwarding_link = data.valid() ? detail::target_link_storage(data) : nullptr;
             // A forwarding output shows no value when its link is unbound or
             // follows an output that has no value: one that has not published
@@ -266,30 +274,66 @@ namespace hgraph
                 // its own reading.
                 return false;
             }
-            if (!data.valid()) { return raw_data.modified(evaluation_time); }
+            if (!data.valid())
+            {
+                if (withdrawn_move) { return false; }
+                return raw_data.modified(evaluation_time);
+            }
+            if (is_target_root() && declared_schema != nullptr && declared_schema->kind == TSTypeKind::SIGNAL &&
+                link != nullptr && !link->tracks_keyed_producer() &&
+                !link->target_output().same_as(link->producer_output()) && !data.has_current_value())
+            {
+                // hgraph#1936: the resolved observation of a non-keyed link is
+                // its ultimate producer (P1), so the producer's own stamp is
+                // what the reads below see. A SIGNAL bound to a forwarding
+                // output observes that output (TS-18): the endpoint link's
+                // own stamp, which re-tracks the producer's ticks (P10), is
+                // its modification. Only an in-place window clear keeps
+                // reporting through the hops (the window's own stamp does not
+                // record the clear); every other loss of value — an
+                // invalidation, a withdrawal — reads unmodified.
+                const bool in_place_clear = data.valid() && data.ops().kind == TSTypeKind::TSW &&
+                                            data.tracking().cleared_at(evaluation_time);
+                return in_place_clear ? raw_data.modified(evaluation_time) : false;
+            }
             if (data.modified(evaluation_time)) { return true; }
+            if (withdrawn_move && !data.has_current_value()) { return false; }
             if ((is_target_root() && raw_data.modified(evaluation_time)) ||
                 structural_sample_time(link) == evaluation_time)
             {
                 // A link can carry the producer's invalidation notification
-                // or a sampled rebind. Only the former suppresses modification.
+                // or a sampled rebind. Only the former suppresses modification,
+                // and a window is the exception: its invalidation is an
+                // in-place clear, which keeps its reading (TS-18, hgraph#1934
+                // — only the withdrawal shape reads unmodified).
                 const auto &ops = data.ops();
-                const bool collection = ops.kind == TSTypeKind::TSS || ops.kind == TSTypeKind::TSD ||
-                                        ops.kind == TSTypeKind::TSB || ops.kind == TSTypeKind::TSW;
                 const bool moved = link != nullptr && link->structural_transition_active() &&
                                    link->structural_transition_time() == evaluation_time;
-                if (!ops.is_target_link && collection && data.tracking().cleared_at(evaluation_time) && !moved) {
+                // Only a forwarding observation (the link shows another
+                // output than its target) reports an in-place window clear;
+                // a direct peer reads the output's own modification, which a
+                // window's clear does not record.
+                const bool forwarding_observation = link != nullptr && !link->tracks_keyed_producer() &&
+                                                    !link->target_output().same_as(link->producer_output());
+                const bool in_place_window_clear = forwarding_observation && ops.kind == TSTypeKind::TSW &&
+                                                   data.tracking().cleared_at(evaluation_time);
+                if (!ops.is_target_link && !in_place_window_clear &&
+                    (ops.kind == TSTypeKind::TSS || ops.kind == TSTypeKind::TSD ||
+                     ops.kind == TSTypeKind::TSB) &&
+                    data.tracking().cleared_at(evaluation_time) && !moved)
+                {
                     return false;
                 }
                 // The link's tick on a window or dynamic list with nothing to
                 // read is a wake, not a modification: it reads invalid and
                 // unmodified (TS-2, TS-7, TS-32; hgraph#1934). Scalars, bundles
-                // and fixed lists keep the link's tick as their own.
+                // and fixed lists keep the link's tick as their own. A window
+                // cleared in place in this cycle still reports that clear.
                 const auto *declared = schema();
                 const bool window_or_dynamic_list =
                     ops.kind == TSTypeKind::TSW ||
                     (ops.kind == TSTypeKind::TSL && declared != nullptr && declared->is_unbounded_tsl());
-                if (window_or_dynamic_list && !data.has_current_value()) { return false; }
+                if (window_or_dynamic_list && !data.has_current_value() && !in_place_window_clear) { return false; }
                 return !data.invalidated(evaluation_time) &&
                        (!detail::has_input_children(data) || data.has_current_value());
             }
@@ -529,7 +573,32 @@ namespace hgraph
         const auto *schema = detail::target_link_schema(data_.raw_data);
         const auto *link = data_.link_storage();
         if (schema == nullptr || link == nullptr) { return {}; }
-        if (data_.is_target_root()) { return link->target_output().view(evaluation_time_); }
+        if (data_.is_target_root())
+        {
+            return link->target_output().view(evaluation_time_);
+        }
+        // hgraph#1936: the BOUND output names the endpoint this link is
+        // bound to, not the producer it shows (P1): the producer is a
+        // reading shortcut, and a checkpoint ingress or reference captured
+        // from it would resolve back to the producer's storage, which the
+        // restore's from-REF projection then re-parents. Keyed links keep
+        // their keyed-producer observation.
+        if (!link->tracks_keyed_producer())
+        {
+            auto view = link->target_output().view(evaluation_time_);
+            std::vector<std::size_t> slots;
+            for (const auto *node = data_.target_path_node(); node != nullptr && node->parent != nullptr;
+                 node = node->parent)
+            {
+                slots.push_back(node->slot);
+            }
+            for (auto position = slots.rbegin(); position != slots.rend(); ++position)
+            {
+                if (!view.bound()) { return {}; }
+                view = view.indexed_child_at(*position);
+            }
+            return view;
+        }
         return link->resolved_target_at_path(*schema, data_.target_path_node()).view(evaluation_time_);
     }
 
@@ -683,6 +752,26 @@ namespace hgraph
     ValueView TSInputView::delta_value() const
     {
         const auto &data = data_view();
+        if (!data.valid())
+        {
+            // A follower with nothing to show has no delta (a withdrawal per
+            // TS-17/hgraph#1934, or a value that never arrived): a recorder
+            // publishes nothing. A window or dynamic list answers with its
+            // typed empty delta; every other kind answers with a null view.
+            const auto *link = data_.link_storage();
+            if (link != nullptr && !link->tracks_keyed_producer())
+            {
+                const auto *declared = schema();
+                if (declared != nullptr &&
+                    (declared->kind == TSTypeKind::TSW ||
+                     (declared->kind == TSTypeKind::TSL && declared->is_unbounded_tsl())))
+                {
+                    return ValueView{data_.raw_data.layout().delta_binding, nullptr};
+                }
+                return {};
+            }
+            throw std::logic_error("TSInputView::delta_value requires a live input view");
+        }
         if (data.valid())
         {
             // Sampled rebind (the sampled-runtime contract): when the input's
@@ -696,12 +785,28 @@ namespace hgraph
                     return ValueView{data.layout().delta_binding, nullptr};
                 }
                 const auto *link = data_.link_storage();
-                if (link != nullptr && link->tracking.last_modified_time > data.last_modified_time())
+                // A window or dynamic list never publishes its value as a
+                // rebind delta (hgraph#1934): the re-selection reads valid and
+                // modified with no delta. Scalars, bundles and fixed lists
+                // keep the sampled-rebind value delta.
+                if (link != nullptr && link->tracking.last_modified_time > data.last_modified_time() &&
+                    data.has_current_value() &&
+                    data.ops().kind != TSTypeKind::TSW &&
+                    !(data.ops().kind == TSTypeKind::TSL && schema() != nullptr &&
+                      schema()->is_unbounded_tsl()))
                 {
                     return data.value();
                 }
             }
-            ValueView delta = data.delta_value(evaluation_time_);
+            // The producer's delta at the link's own stamp: the input's
+            // observation time is its own clock, not the evaluation time, so
+            // a value that was removed or never sampled reads no delta.
+            const auto *stamp_link = data_.link_storage();
+            const DateTime delta_time =
+                is_target_position() && stamp_link != nullptr
+                    ? stamp_link->tracking.last_modified_time
+                    : evaluation_time_;
+            ValueView delta = data.delta_value(delta_time);
             if (delta.has_value()) { return delta; }
 
             // A migrated from-REF alternative can carry the sampled
@@ -710,7 +815,8 @@ namespace hgraph
             // current value, so preserve the same sampled-rebind contract as
             // a direct TargetLink instead of exposing an empty target delta.
             const auto *view_schema = schema();
-            if (view_schema != nullptr && view_schema->kind == TSTypeKind::TS && modified())
+            if (view_schema != nullptr && view_schema->kind == TSTypeKind::TS && modified() &&
+                data.has_current_value())
             {
                 return data.value();
             }
@@ -764,8 +870,32 @@ namespace hgraph
                 throw std::logic_error("TSInputView::reference requires target-link storage");
             }
 
-            auto target = data_.is_target_root() ? link->target_output()
-                                                  : link->resolved_target_at_path(*target_schema, data_.target_path_node());
+            auto target = [&]() -> TSOutputHandle {
+                if (data_.is_target_root()) { return link->target_output(); }
+                // hgraph#1936: a reference names the ENDPOINT this link is
+                // bound to, not the producer it shows (P1): the producer is a
+                // reading shortcut, and a checkpoint captured from it would
+                // resolve back to the producer's storage, which the restore's
+                // from-REF projection then re-parents. Keyed links keep their
+                // keyed-producer observation.
+                if (!link->tracks_keyed_producer())
+                {
+                    auto view = link->target_output().view(evaluation_time_);
+                    std::vector<std::size_t> slots;
+                    for (const auto *node = data_.target_path_node(); node != nullptr && node->parent != nullptr;
+                         node = node->parent)
+                    {
+                        slots.push_back(node->slot);
+                    }
+                    for (auto position = slots.rbegin(); position != slots.rend(); ++position)
+                    {
+                        if (!view.bound()) { return TSOutputHandle{}; }
+                        view = view.indexed_child_at(*position);
+                    }
+                    return view.handle();
+                }
+                return link->resolved_target_at_path(*target_schema, data_.target_path_node());
+            }();
             if (!target.bound()) { return TimeSeriesReference::empty(view_schema); }
             // A target landing on a from-ref ALTERNATIVE position stays a
             // reference TO that position while the alternative is BOUND (the
@@ -849,12 +979,18 @@ namespace hgraph
     TSOutputHandle PreparedInputReferenceRoute::target() const
     {
         if (path_.empty()) { return link_->target_output(); }
-        auto current = link_->producer_view();
+        // hgraph#1936: a reference names the ENDPOINT this link is bound to,
+        // not the producer it shows (P1). The producer is a reading shortcut;
+        // a checkpoint captured from it would resolve back to the producer's
+        // storage and the restore's from-REF projection would re-parent it.
+        // Keyed links keep their keyed-producer observation.
+        const bool keyed = link_->tracks_keyed_producer();
+        TSDataView current = keyed ? link_->producer_view() : link_->target_view();
         for (const auto &step : path_) {
             current = step.project(current, step.index);
             if (!current.valid()) { return {}; }
         }
-        return TSOutputHandle{link_->producer_output().output(), current};
+        return TSOutputHandle{keyed ? link_->producer_output().output() : link_->target_output().output(), current};
     }
 
     PreparedInputReferenceRoute::PreparedInputReferenceRoute(PreparedInputReferenceRoute &&other) noexcept
@@ -1360,7 +1496,22 @@ namespace hgraph
             }
         }
         const auto &resolved = data_.resolved_value_data(evaluation_time_);
-        if (resolved.valid()) { return resolved.borrowed_ref(); }
+        if (!resolved.valid()) { return data_.raw_data.borrowed_ref(); }
+        // The resolved view is the producer's own storage. When it is not
+        // laid out as this input declared it (a downcast reference, a
+        // differing storage category), the link facade carries the declared
+        // layout and its canonical delta binding, which the delta capture
+        // validates against.
+        // The input's declared schema (its own target-path schema; for a
+        // descendant the raw link view is its parent's).
+        const auto *raw = schema();
+        const auto *seen = resolved.schema();
+        if (raw == seen ||
+            (raw != nullptr && seen != nullptr &&
+             fallback_on_exception(false, [&] { return time_series_schema_equivalent(seen, raw); })))
+        {
+            return resolved.borrowed_ref();
+        }
         return data_.raw_data.borrowed_ref();
     }
 

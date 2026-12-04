@@ -256,6 +256,11 @@ namespace hgraph
         {
             return m_pending_erase_slots;
         }
+        /** Currently free slots (excluding slots awaiting physical erase). */
+        [[nodiscard]] std::span<const size_t> free_slots() const noexcept
+        {
+            return m_free_slots;
+        }
 
         /** Exact occupied/retained heap bytes owned by keys, indices, state, and bookkeeping. */
         [[nodiscard]] DynamicStorageMetrics dynamic_storage_metrics() const noexcept
