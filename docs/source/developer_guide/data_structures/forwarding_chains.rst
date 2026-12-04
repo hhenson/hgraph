@@ -264,6 +264,7 @@ counted in ``dynamic_storage_metrics``.
 .. _TS-35: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/time_series.md#L883-L888
 .. _GRF-25: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/graph.md#L522-L527
 .. _GRF-27: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/graph.md#L528-L532
+.. _R4-F2: https://github.com/hhenson/hgraph_spec/issues/183
 .. _REF-DICTIONARY-RETARGET: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/cases_references.md#ref-dictionary-retarget--ts-14-and-ts-17
 .. _REF-EXPIRES: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/cases_references.md#ref-expires--ts-11-and-ts-23
 .. _REF-WITHDRAWAL: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/cases_references.md#ref-withdrawal--ts-8-ts-16-ts-17-and-ts-18
@@ -357,10 +358,24 @@ today because non-keyed links still read one hop (H5, F2, TS-32).
 resolved by the reduce, whether the endpoint is forwarding, a ``REF`` or
 unbound. P3 carries the endpoint's later moves to the output (R4-F1).
 
-**T3. The zero's designation is observed at every hop.** The node watches
-each ``REF`` designation and each forwarding leaf on the zero's alias chain,
-not only the first. The chain's depth is fixed at wiring time. A designation
-that moves between unpublished outputs must still rebind the tail (R4-F2).
+**T3. The zero's designation reaches the output at every hop.** A designation
+that moves between outputs that have not published must still reach the
+consumer, even though it sends no data tick (`R4-F2`_, `TS-17`_,
+`REF-WITHDRAWAL`_). ``ordered_reduce`` watches each ``REF`` designation and
+each forwarding leaf on the zero's alias chain, not only the first; the
+chain's depth is fixed at wiring time, and a move rebinds the tail.
+``reduce`` (associative) applies the same rule through the endpoint instead:
+a non-keyed output whose root is the zero binds the zero endpoint itself,
+never the producer the endpoint currently shows, so the published leaf
+follows the designation through the link chain and the withdrawn target's
+later publication is not reachable (hgraph#1974, P3). A keyed (TSD/TSS)
+output still publishes through the stable snapshot path, so a quiet
+designation move at a keyed zero root can still leak the withdrawn target's
+later publication; tracked as the hgraph#1974 residual (hgraph#1986).
+The lifted snapshot's reconciliation compares the producer identity, not the
+endpoint: a from-``REF`` zero keeps its root handle across designation
+moves, so resolving through it is what lets the lifted root see a re-point
+(R4-F2; hgraph#1985 review).
 
 **T4. Withdrawal of a zero tail reads as a direct REF does**, for every
 leaf kind (R4-F3). See the ruling below.
@@ -398,6 +413,10 @@ Implementation notes on the round that applied T1 to T6 (hgraph#1927):
 - T3 walks the alias chain from the zero and, for each forwarding leaf, also
   subscribes the output that owns it, which is the ``REF`` of a from-``REF``
   alternative. A tick of that owner wakes the node, which re-reads the chain.
+- The associative ``reduce`` takes T3 without an observer: its empty-root
+  publication binds the zero endpoint as it is, and a from-``REF``
+  alternative keeps its root handle while its designation moves, so the
+  published leaf follows the move through the link chain (hgraph#1974).
 - T4 sends the direct-``REF`` notification for every leaf kind. The wake is
   that notification; the unmodified read of a window or dynamic list is
   ``TSInputView::InputDataCursor::modified``, which ignores the link's own

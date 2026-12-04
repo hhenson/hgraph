@@ -514,10 +514,16 @@ slots: compacting the leaves is what keeps the live combiner count at ``n-1``.
   reference; the node therefore cannot tell a move from the root and re-binds
   the output leaf by leaf on every zero tick (hgraph#1928, the ordered form's
   rule in hgraph#1927). A bind to the producer a leaf already follows is a
-  no-op, so a data tick of the zero publishes nothing extra. A move between
-  outputs that have not published sends the node no tick and is not seen here;
-  the ordered form watches those (``forwarding_chains.rst``, T3), and the
-  associative form does not yet (hgraph#1974).
+  no-op, so a data tick of the zero publishes nothing extra. For a non-keyed
+  output the published root is that endpoint, not the producer it currently
+  shows, so a designation that moves between outputs that have not published
+  reaches the output through the link without a node tick, and the withdrawn
+  target's later publication is not reachable (hgraph#1974;
+  ``forwarding_chains.rst``, T3, R4-F2, TS-17, REF-WITHDRAWAL). A keyed
+  (TSD/TSS) output still publishes through the stable snapshot path, so the
+  same quiet move at a keyed zero root can still leak the withdrawn target's
+  later publication; that residual is tracked, not covered here
+  (hgraph#1986).
 - **Dense leaves over a power-of-two capacity.** ``key ↔ dense leaf``
   mappings; erasing a key moves the **last** live leaf into the vacated
   position (bounded rebalancing). Internal nodes are heap-indexed

@@ -525,10 +525,19 @@ namespace hgraph
             return view.input(evaluation_time).indexed_child_at(first_capture + argument - 2).bound_output();
         }
 
-        /** Resolve an aggregate to the output it aliases. */
+        /** Resolve an aggregate to the output it aliases. ``source_mode``
+            picks the identity an empty aggregate names: the zero endpoint
+            (``PreserveEndpoint``, what a consumer binds so it follows a
+            designation move through the link chain, T3) or the producer the
+            zero currently shows (``ResolveCurrentTarget``, what the lifted
+            publication compares so a re-point is seen and the snapshot
+            reconciled, R4-F2). A from-REF zero keeps its root handle while
+            its designation moves, so the endpoint is deliberately stable:
+            the lifted identity must resolve, or a quiet move hides the root
+            change (hgraph#1985 review). */
         [[nodiscard]] TSOutputView aggregate_output(const NodeView &view, const ReduceNodeContext &context,
                                                     const ReduceNodeStorage &storage, const Aggregate &aggregate,
-                                                    DateTime evaluation_time)
+                                                    DateTime evaluation_time, ForwardingSourceMode source_mode)
         {
             switch (aggregate.kind)
             {
@@ -551,7 +560,8 @@ namespace hgraph
                         const std::size_t argument = output_binding->parent_source_path[0];
                         auto output = argument < 2
                             ? aggregate_output(view, context, storage,
-                                  resolve_aggregate(storage, 2 * aggregate.index + 1 + argument), evaluation_time)
+                                  resolve_aggregate(storage, 2 * aggregate.index + 1 + argument), evaluation_time,
+                                  ForwardingSourceMode::PreserveEndpoint)
                             : capture_output(view, context.spec, argument, evaluation_time);
                         if (output.bound() && output_binding->parent_source_path.size() > 1)
                         {
@@ -570,6 +580,16 @@ namespace hgraph
                 }
                 case Aggregate::Kind::Empty:
                 {
+                    if (!context.spec.has_zero) { return TSOutputView{}; }
+                    if (source_mode == ForwardingSourceMode::PreserveEndpoint)
+                    {
+                        // The zero endpoint itself, not the producer it
+                        // currently shows: a from-REF zero keeps its root
+                        // handle while its designation moves, so a consumer
+                        // bound through it follows a move between outputs
+                        // that have not published (T3, hgraph#1974).
+                        return view.input(evaluation_time).indexed_child_at(1).bound_output();
+                    }
                     return storage.zero_source.bound()
                                ? storage.zero_source.view(evaluation_time)
                                : TSOutputView{};
@@ -587,7 +607,8 @@ namespace hgraph
             {
                 const std::size_t argument = binding.source_path[0];
                 auto source = argument < 2
-                    ? aggregate_output(view, context, storage, argument == 0 ? left : right, evaluation_time)
+                    ? aggregate_output(view, context, storage, argument == 0 ? left : right, evaluation_time,
+                                       ForwardingSourceMode::PreserveEndpoint)
                     : capture_output(view, context.spec, argument, evaluation_time);
                 if (!binding.source_path.empty() && binding.source_path.size() > 1 && source.bound())
                 {
@@ -775,8 +796,19 @@ namespace hgraph
             TSOutputHandle source{};
             if (root.kind != Aggregate::Kind::Node)
             {
-                TSOutputView resolved = aggregate_output(view, context, storage, root, evaluation_time);
-                if (resolved.bound()) { source = resolved.handle(); }
+                // The identity the snapshot reconciles against: the producer
+                // the root currently shows, resolved through the whole
+                // chain. The zero endpoint is stable across designation
+                // moves (and the effective one-hop handle only follows the
+                // first hop), so a quiet multi-hop move must resolve here to
+                // be seen (T3, R4-F2, hgraph#1985 review).
+                TSOutputView resolved = aggregate_output(view, context, storage, root, evaluation_time,
+                                                         ForwardingSourceMode::ResolveCurrentTarget);
+                if (resolved.bound())
+                {
+                    resolved = resolve_forwarding_source(resolved.borrowed_ref());
+                    if (resolved.bound()) { source = resolved.handle(); }
+                }
             }
             const bool same_root = storage.lifted_root_recorded && storage.lifted_root_kind == root.kind &&
                                    (root.kind == Aggregate::Kind::Node
@@ -1501,7 +1533,13 @@ namespace hgraph
                                              ReduceNodeStorage &, DateTime evaluation_time,
                                              bool)
         {
-            bind_reduce_output(std::move(output), source, evaluation_time);
+            // The published root follows the endpoint it is given -- the zero,
+            // a leaf element, or a combiner output -- never a producer resolved
+            // now. A designation that moves between outputs that have not
+            // published then reaches the output through the endpoint (P3,
+            // R4-F2, TS-17, REF-WITHDRAWAL).
+            bind_reduce_output(std::move(output), source, evaluation_time,
+                               ForwardingSourceMode::PreserveEndpoint);
         }
 
         void begin_keyed_reduce_publication(TSOutputView output, const TSOutputView &source,
@@ -1858,8 +1896,11 @@ namespace hgraph
             // re-point to an already-valid source is a tick of this output at
             // the publication time (the sampled contract): the aliased VALUE
             // changed even though the new target did not write this cycle.
+            // The direct bind keeps the zero endpoint (T3); the keyed begin
+            // resolves the source it is handed itself.
             const Aggregate root   = root_aggregate(context, storage);
-            TSOutputView    source = aggregate_output(view, context, storage, root, evaluation_time);
+            TSOutputView    source = aggregate_output(view, context, storage, root, evaluation_time,
+                                                      ForwardingSourceMode::PreserveEndpoint);
             context.publication_ops->begin(view.output(evaluation_time), source, storage,
                                            evaluation_time, bank_changed);
             storage.published = true;
@@ -2612,8 +2653,13 @@ namespace hgraph
                 TSOutputHandle  source{};
                 if (storage.published && root.kind != Aggregate::Kind::Node)
                 {
-                    TSOutputView resolved = aggregate_output(view, context, storage, root, time);
-                    if (resolved.bound()) { source = resolved.handle(); }
+                    TSOutputView resolved = aggregate_output(view, context, storage, root, time,
+                                                             ForwardingSourceMode::ResolveCurrentTarget);
+                    if (resolved.bound())
+                    {
+                        resolved = resolve_forwarding_source(resolved.borrowed_ref());
+                        if (resolved.bound()) { source = resolved.handle(); }
+                    }
                 }
                 storage.lifted_root_kind           = root.kind;
                 storage.lifted_root_index          = root.index;
@@ -2634,11 +2680,17 @@ namespace hgraph
                     resolve_aggregate(storage, 2 * child.slot + 2), time, false);
                 restore_graph(entry.graph.view(), *child.graph, time);
             }
+            // The keyed snapshot path compares resolved producer identities;
+            // a direct forwarding restore keeps the zero endpoint (T3).
             TSOutputView source = storage.published
-                ? aggregate_output(view, context, storage, root_aggregate(context, storage), time)
+                ? aggregate_output(view, context, storage, root_aggregate(context, storage), time,
+                                   storage.publication_snapshot_active
+                                       ? ForwardingSourceMode::ResolveCurrentTarget
+                                       : ForwardingSourceMode::PreserveEndpoint)
                 : TSOutputView{};
             if (storage.publication_snapshot_active)
             {
+                if (source.bound()) { source = resolve_forwarding_source(source.borrowed_ref()); }
                 storage.pending_publication_source = source.bound() ? source.handle() : TSOutputHandle{};
                 source = storage.publication_snapshot->view(time);
             }

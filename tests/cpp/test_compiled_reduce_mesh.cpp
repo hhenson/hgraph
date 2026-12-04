@@ -1804,6 +1804,120 @@ TEST_CASE("compiled ordered reduce follows a zero designation that moves between
     }
 }
 
+TEST_CASE("compiled associative reduce follows a zero designation that moves between unpublished outputs",
+          "[associative-reduce-1974]") {
+    stdlib::register_standard_operators();
+    const auto empty = values<Value>(dict_delta<Int, N>({}));
+    const auto live = values<Value>(dict_delta<Int, N>({{0, 1}}));
+    constexpr auto associative = compiled::ReduceOrder::Associative;
+    // Neither target has published when it is designated, withdrawn or left.
+    // Their later publications are not the zero's (R4-F2, TS-17, REF-WITHDRAWAL).
+    const auto choice = values<Int>(0, 1, none, 2, none, none);
+    const auto left = values<Int>(none, none, 7, none, none, none);
+    const auto right = values<Int>(none, none, none, 8, 9, none);
+    const auto published_choice = values<Int>(0, 1, 2, 0);
+    const auto published_left = values<Int>(5, none, 6, none);
+    const auto published_right = values<Int>(none, none, 8, none);
+
+    // An empty reduction publishes the zero itself, so a designation that
+    // leaves an unpublished target must not show that target's later value.
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassLeft<N>, TSD<Int, N>, associative>>(
+                     empty, choice, left, right)),
+                 values<Int>(none, none, none, none, none, none));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassLeft<N>, TSD<Int, N>, associative>>(
+                     empty, published_choice, published_left, published_right)),
+                 values<Int>(5, none, none, 6));
+    // PassMember keeps the zero operand of the singleton combination, so it
+    // reads the same designation on a live collection.
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassMember, TSD<Int, N>, associative>>(
+                     empty, choice, left, right)),
+                 values<Int>(none, none, none, none, none, none));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassMember, TSD<Int, N>, associative>>(
+                     empty, published_choice, published_left, published_right)),
+                 values<Int>(5, none, none, 6));
+
+    // A live collection adds one singleton combination, func(value, zero):
+    // PassLeft keeps the live element even while the zero is invalid, and
+    // PassMember keeps the zero, which must follow the designation.
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassLeft<N>, TSD<Int, N>, associative>>(
+                     live, choice, left, right)),
+                 values<Int>(1, none, none, none, none, none));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassLeft<N>, TSD<Int, N>, associative>>(
+                     live, published_choice, published_left, published_right)),
+                 values<Int>(1, none, none, none));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassMember, TSD<Int, N>, associative>>(
+                     live, choice, left, right)),
+                 values<Int>(none, none, none, none, none, none));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<N, PassMember, TSD<Int, N>, associative>>(
+                     live, published_choice, published_left, published_right)),
+                 values<Int>(5, none, none, 6));
+}
+
+/** A lifted associative reduce over an empty book whose zero is a REF
+    selected between two outputs: the lifted snapshot must reconcile on the
+    producer identity it resolves through the chain, not on the stable
+    from-REF endpoint or its tick (T3, R4-F2, hgraph#1985 review). */
+struct LiftedReduceFromSelectedZero {
+    static Port<N> compose(Wiring &w, Port<Book> collection, Port<N> choice, Port<N> left, Port<N> right) {
+        const auto zero = wire<SelectTarget<N>>(w, choice, left, right).template as<REF<N>>();
+        auto &registry = TypeRegistry::instance();
+        const auto *collection_schema = schema_descriptor<Book>::ts_meta();
+        const auto *element_schema = schema_descriptor<N>::ts_meta();
+        auto combiner = fn<stdlib::add_>();
+        const std::array<const TSValueTypeMetaData *, 2> schemas{element_schema, element_schema};
+        CompiledSubGraph child = combiner.compile(w, schemas);
+
+        ReduceNodeSpec spec;
+        spec.child.graph_builder = std::move(child.graph_builder);
+        spec.child.input_bindings = std::move(child.input_bindings);
+        spec.child.output_binding = child.output_binding;
+        spec.lifted_kernel = lift<stdlib::scalar_add<Int>>().lifted;
+        spec.has_zero = true;
+        spec.combine_singleton_with_zero = false;
+
+        std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields{
+            {"ts", collection_schema}, {"zero", element_schema}};
+        NodeTypeMetaData meta;
+        meta.display_name = "reduce_lifted_selected_zero";
+        meta.input_schema = registry.un_named_tsb(fields);
+        meta.output_schema = element_schema;
+        const std::array inputs{collection.erased(), zero.erased()};
+        NodeBuilder builder = reduce_node(std::move(meta), std::move(spec));
+        builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(meta.input_schema, inputs));
+        return {w, w.add_unique_node(typeid(LiftedReduceFromSelectedZero), std::move(builder), inputs, {})};
+    }
+};
+
+TEST_CASE("compiled associative lifted reduce follows a zero designation that moves between unpublished outputs",
+          "[associative-reduce-1974-lifted]") {
+    stdlib::register_standard_operators();
+    const auto empty = values<Value>(dict_delta<Int, N>({}));
+    // LiftedReduceFromSelectedZero carries a binary lifted kernel
+    // (lift<stdlib::scalar_add<Int>>): the root publishes through the
+    // snapshot (RFC 0047), whose reconciliation must compare the producer
+    // identity — the stable from-REF zero endpoint would hide the move.
+    // Neither target has published when it is designated, withdrawn or left;
+    // their later publications are not the zero's (R4-F2, TS-17,
+    // REF-WITHDRAWAL).
+    const auto choice = values<Int>(0, 1, none, 2, none, none);
+    const auto left = values<Int>(none, none, 7, none, none, none);
+    const auto right = values<Int>(none, none, none, 8, 9, none);
+    CHECK_OUTPUT((eval_node<LiftedReduceFromSelectedZero>(empty, choice, left, right)),
+                 values<Int>(none, none, none, none, none, none));
+    const auto published_choice = values<Int>(0, 1, 2, 0);
+    const auto published_left = values<Int>(5, none, 6, none);
+    const auto published_right = values<Int>(none, none, 8, none);
+    CHECK_OUTPUT((eval_node<LiftedReduceFromSelectedZero>(empty, published_choice, published_left, published_right)),
+                 values<Int>(5, none, none, 6));
+    // A re-point to an already-valid source publishes its current value on
+    // the sampled re-point contract even though it does not tick.
+    const auto valid_choice = values<Int>(0, 1, 0);
+    const auto valid_left = values<Int>(5, none, none);
+    const auto valid_right = values<Int>(none, 8, none);
+    CHECK_OUTPUT((eval_node<LiftedReduceFromSelectedZero>(empty, valid_choice, valid_left, valid_right)),
+                 values<Int>(5, 8, 5));
+}
+
 namespace {
 struct Issue1926SetChanges {
     static void eval(In<"step", N> step, Out<TSS<Int>> out) {
