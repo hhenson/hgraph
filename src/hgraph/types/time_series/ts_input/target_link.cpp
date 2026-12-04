@@ -575,6 +575,18 @@ namespace hgraph::detail
             return structural_mutable_key_set_tracking(owner);
         }
 
+        const TSOutputHandle &empty_previous_target_output() noexcept
+        {
+            static const TSOutputHandle empty{};
+            return empty;
+        }
+
+        const TSOutputHandle &structural_previous_target_output(const TSInputTargetLinkStorage &owner) noexcept
+        {
+            const auto &transition = structural_storage(owner).structural_transition;
+            return transition ? transition->previous_target : empty_previous_target_output();
+        }
+
         TSDataView structural_previous_target_view(const TSInputTargetLinkStorage &owner) noexcept
         {
             const auto &transition = structural_storage(owner).structural_transition;
@@ -708,6 +720,7 @@ namespace hgraph::detail
                 .mutable_key_set_tracking = &structural_mutable_key_set_tracking,
                 .record_key_set_modified = &structural_record_key_set_modified,
                 .key_set_source_invalidated = &structural_key_set_source_invalidated,
+                .previous_target_output = &structural_previous_target_output,
                 .previous_target_view = &structural_previous_target_view,
                 .transition_active = &structural_transition_active,
                 .sampled_transition = &structural_sampled_transition,
@@ -851,6 +864,9 @@ namespace hgraph::detail
             .mutable_key_set_tracking = &no_structural_mutable_key_tracking,
             .record_key_set_modified = &no_structural_action_at,
             .key_set_source_invalidated = &no_structural_key_source_invalidated,
+            .previous_target_output = [](const TSInputTargetLinkStorage &) noexcept -> const TSOutputHandle & {
+                return empty_previous_target_output();
+            },
             .previous_target_view = &no_structural_previous_target,
             .transition_active = &no_structural_flag,
             .sampled_transition = &no_structural_flag,
@@ -1942,6 +1958,11 @@ namespace hgraph::detail
             return {producer.output(), data.as_dict().key_set().base()};
         }
         return producer;
+    }
+
+    const TSOutputHandle &TSInputTargetLinkStorage::previous_target_output() const noexcept
+    {
+        return structural_ops_->previous_target_output(*this);
     }
 
     TSDataView TSInputTargetLinkStorage::previous_target_view() const noexcept

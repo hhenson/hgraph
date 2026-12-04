@@ -867,3 +867,80 @@ TEST_CASE("reduce checkpoint preserves TSS pass-through leaf identity without sp
     CHECK_OUTPUT(eval_node<PassLeftSetComponent>(events), values<Int>(none, 2, none, 7));
     compare_every_cut<PassLeftSetComponent>(events);
 }
+
+namespace
+{
+    struct CheckpointSelectBook
+    {
+        static void eval(In<"choice", TS<Int>> choice,
+                         In<"left", REF<Dictionary>, InputActivity::Passive, InputValidity::Unchecked> left,
+                         In<"right", REF<Dictionary>, InputActivity::Passive, InputValidity::Unchecked> right,
+                         Out<REF<Dictionary>> out)
+        {
+            switch (choice.value())
+            {
+            case 0: out.set(left.value()); break;
+            case 1: out.set(right.value()); break;
+            default: out.set(TimeSeriesReference::empty()); break;
+            }
+        }
+    };
+
+    struct CheckpointUnionBook
+    {
+        static Port<Dictionary> compose(Wiring &w, Port<Dictionary> lhs, Port<Dictionary> rhs)
+        {
+            return wire<stdlib::bit_or>(w, lhs, rhs).as<Dictionary>();
+        }
+    };
+
+    struct KeyedSelectedZeroStrategy
+    {
+        static Port<Dictionary> compose(Wiring &w, NamedPort<"values", TSD<Int, Dictionary>> values,
+                                        NamedPort<"choice", TS<Int>> choice,
+                                        NamedPort<"left", Dictionary> left,
+                                        NamedPort<"right", Dictionary> right)
+        {
+            const auto zero = wire<CheckpointSelectBook>(w, choice, left, right).as<REF<Dictionary>>();
+            return {w, compiled::reduce_(w, values.erased(), compile_subgraph<CheckpointUnionBook>(w),
+                                         zero.erased(), compiled::ReduceOrder::Associative)};
+        }
+    };
+
+    struct KeyedSelectedZeroComponent
+    {
+        static Port<Dictionary> compose(Wiring &w, Port<TSD<Int, Dictionary>> values, Port<TS<Int>> choice,
+                                        Port<Dictionary> left, Port<Dictionary> right)
+        {
+            return stdlib::component<KeyedSelectedZeroStrategy>(w, "strategy", values, choice, left, right);
+        }
+    };
+}  // namespace
+
+TEST_CASE("reduce checkpoint preserves endpoint-following keyed zero roots across quiet moves and snapshot cuts",
+          "[checkpoint][reduce][associative-reduce-1986]")
+{
+    stdlib::register_standard_operators();
+    const auto empty_shelf = values<Value>(dict_delta<Int, Dictionary>({}), none, none, none);
+    // Pre-snapshot quiet move: choice 0 -> 1 before either target publishes; left publishes at 2 (must not leak),
+    // right publishes at 3.
+    compare_every_cut<KeyedSelectedZeroComponent>(
+        empty_shelf,
+        values<Int>(0, 1, none, none),
+        values<Value>(none, none, dict_delta<Int, TS<Int>>({{7, 7}}), none),
+        values<Value>(none, none, none, dict_delta<Int, TS<Int>>({{9, 9}})));
+
+    // Post-snapshot quiet move: live 2-key collection -> empty (activates snapshot) -> quiet move ->
+    // left publishes with collection tick -> right publishes.
+    compare_every_cut<KeyedSelectedZeroComponent>(
+        values<Value>(
+            dict_delta<Int, Dictionary>({{0, dict_delta<Int, TS<Int>>({{1, 1}})},
+                                         {1, dict_delta<Int, TS<Int>>({{2, 2}})}}),
+            dict_delta<Int, Dictionary>({}, {0, 1}),
+            none,
+            dict_delta<Int, Dictionary>({}),
+            none),
+        values<Int>(0, none, 1, none, none),
+        values<Value>(none, none, none, dict_delta<Int, TS<Int>>({{7, 7}}), none),
+        values<Value>(none, none, none, none, dict_delta<Int, TS<Int>>({{9, 9}})));
+}

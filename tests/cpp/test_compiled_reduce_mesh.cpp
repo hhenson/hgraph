@@ -8,6 +8,7 @@
 #include <hgraph/lib/testing/runtime_support.h>
 #include <hgraph/types/context_wiring.h>
 #include <hgraph/types/generated.h>
+#include <hgraph/types/time_series/output_mutation.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -366,6 +367,10 @@ using Seed = UnNamedTSB<Field<"v", N>>;
 /** A combiner over two operands of one type that keeps its left operand. */
 template <typename T> struct PassLeft {
     static Port<T> compose(Wiring &, Port<T> left, Port<T>) { return left; }
+};
+/** A combiner over two operands of one type that keeps its right operand (the zero in a singleton). */
+template <typename T> struct PassRight {
+    static Port<T> compose(Wiring &, Port<T>, Port<T> right) { return right; }
 };
 using SeedPair = UnNamedTSB<Field<"a", N>, Field<"b", N>>;
 using FixedZeroList = TSL<N, 2>;
@@ -2308,6 +2313,527 @@ TEST_CASE("compiled associative lifted reduce follows a zero designation that mo
     const auto valid_right = values<Int>(none, 8, none);
     CHECK_OUTPUT((eval_node<LiftedReduceFromSelectedZero>(empty, valid_choice, valid_left, valid_right)),
                  values<Int>(5, 8, 5));
+}
+
+struct StrictBookLeftNode {
+    static void eval(In<"lhs", Book> lhs, In<"rhs", Book>, Out<Book> out) {
+        auto mut = out.begin_mutation(out.evaluation_time());
+        static_cast<void>(mut.copy_value_from(lhs.base().value()));
+    }
+};
+
+struct StrictBookLeft {
+    static Port<Book> compose(Wiring &w, Port<Book> lhs, Port<Book> rhs) {
+        return wire<StrictBookLeftNode>(w, lhs, rhs);
+    }
+};
+
+struct SetUnion {
+    static Port<TSS<Int>> compose(Wiring &w, Port<TSS<Int>> lhs, Port<TSS<Int>> rhs) {
+        return wire<stdlib::bit_or>(w, lhs, rhs).as<TSS<Int>>();
+    }
+};
+
+template <typename Zero> struct DirectSelectedZero {
+    static Port<Zero> compose(Wiring &w, Port<N> choice, Port<Zero> left, Port<Zero> right) {
+        return wire<SelectTarget<Zero>>(w, choice, left, right).template as<Zero>();
+    }
+};
+
+template <typename Zero, typename Combiner, typename Collection> struct ReduceFromChainedSelectedZero {
+    static Port<Zero> compose(Wiring &w, Port<Collection> collection, Port<N> inner_choice, Port<N> outer_choice,
+                              Port<Zero> left, Port<Zero> right, Port<Zero> other) {
+        // ``inner`` is materialized as a forwarding endpoint through
+        // ``pass_through_node`` so ``outer`` holds a reference to that
+        // endpoint; the designation then crosses two live forwarding hops
+        // even while ``outer_choice`` stays quiet.
+        const auto inner = wire<stdlib::pass_through_node>(
+                               w, wire<SelectTarget<Zero>>(w, inner_choice, left, right).template as<Zero>())
+                               .template as<Zero>();
+        const auto zero = wire<SelectTarget<Zero>>(w, outer_choice, inner, other).template as<REF<Zero>>();
+        return {w, compiled::reduce_(w, collection.erased(), compile_subgraph<Combiner>(w), zero.erased(),
+                                     compiled::ReduceOrder::Associative)};
+    }
+};
+
+template <typename Zero, typename Combiner, typename Collection> struct ReduceFromNestedKeyedReduceZero {
+    static Port<Zero> compose(Wiring &w, Port<Collection> outer_collection, Port<Collection> inner_collection,
+                              Port<N> choice, Port<Zero> left, Port<Zero> right) {
+        const auto inner_zero = wire<SelectTarget<Zero>>(w, choice, left, right).template as<REF<Zero>>();
+        const Port<Zero> inner{w, compiled::reduce_(w, inner_collection.erased(), compile_subgraph<Combiner>(w),
+                                                    inner_zero.erased(), compiled::ReduceOrder::Associative)};
+        return {w, compiled::reduce_(w, outer_collection.erased(), compile_subgraph<Combiner>(w), inner.erased(),
+                                     compiled::ReduceOrder::Associative)};
+    }
+};
+
+struct SignalWakeProbe {
+    static void eval(In<"sig", SIGNAL, InputActivity::Active, InputValidity::Unchecked>, Out<TS<Str>> out) {
+        out.set("woke");
+    }
+};
+
+template <typename Zero, typename Combiner, typename Collection> struct ObserveSelectedZeroWake {
+    static Port<TS<Str>> compose(Wiring &w, Port<Collection> collection, Port<N> choice, Port<Zero> left,
+                                 Port<Zero> right) {
+        const auto reduced =
+            ReduceFromSelectedZero<Zero, Combiner, Collection, compiled::ReduceOrder::Associative>::compose(
+                w, collection, choice, left, right);
+        return wire<SignalWakeProbe>(w, reduced);
+    }
+};
+
+struct UpdateThenEraseBookProducer {
+    static void eval(In<"step", N> step, Out<Book> out) {
+        if (step.value() == 0) {
+            upsert(out, Int{1}, Int{10});
+            upsert(out, Int{2}, Int{20});
+        } else if (step.value() == 1) {
+            // Mutate child 2 to 99 and erase key 2 in the same evaluation.
+            // TSDSlotStorage::remove_key retains child storage with value 99
+            // and last_modified_time == evaluation_time.
+            update(out, Int{2}, Int{99});
+            hgraph::remove(out, Int{2});
+        } else if (step.value() == 2) {
+            // Invalidate child 2 in place (clears child validity and records
+            // last_empty_delta_time == evaluation_time while keeping the slot live).
+            invalidate(out, Int{2});
+        }
+    }
+};
+
+template <typename Combiner> struct ReduceFromNativeLeftSelectedZero {
+    static Port<Book> compose(Wiring &w, Port<Shelf> collection, Port<N> choice, Port<N> left_step, Port<Book> right) {
+        const auto left = wire<UpdateThenEraseBookProducer>(w, left_step);
+        return ReduceFromSelectedZero<Book, Combiner, Shelf, compiled::ReduceOrder::Associative>::compose(
+            w, collection, choice, left, right);
+    }
+};
+
+TEST_CASE("compiled associative keyed reduce follows a zero designation that moves between unpublished outputs",
+          "[associative-reduce-1986]") {
+    stdlib::register_standard_operators();
+    constexpr auto associative = compiled::ReduceOrder::Associative;
+    constexpr auto ordered = compiled::ReduceOrder::Ordered;
+    using Set = TSS<Int>;
+    using SetShelf = TSD<Int, Set>;
+
+    // Sequence A: quiet designation move between unpublished targets, then withdraw.
+    const auto choice_a = values<Int>(0, 1, none, 2, none, none);
+    // Sequence B: first target publishes, then designation moves to unpublished, withdraws, returns.
+    const auto choice_b = values<Int>(0, 1, 2, 0);
+    // Sequence C: quiet move to an unpublished target and stay (no withdrawal cycle).
+    const auto choice_stay = values<Int>(0, 1, none, none, none);
+    const auto choice_stay_pub = values<Int>(0, 1, none, none);
+
+    // --- Keyed TSD (Book = TSD<Int, TS<Int>>) ---
+    const auto empty_shelf = values<Value>(dict_delta<Int, Book>({}));
+    const auto live_shelf = values<Value>(dict_delta<Int, Book>({{0, dict_delta<Int, N>({{1, 1}})}}));
+    const auto left_book_a = values<Value>(none, none, dict_delta<Int, N>({{7, 7}}), none, none, none);
+    const auto right_book_a =
+        values<Value>(none, none, none, dict_delta<Int, N>({{8, 8}}), dict_delta<Int, N>({{9, 9}}), none);
+    const auto left_book_b =
+        values<Value>(dict_delta<Int, N>({{5, 5}}), none, dict_delta<Int, N>({{6, 6}}), none);
+    const auto right_book_b = values<Value>(none, none, dict_delta<Int, N>({{8, 8}}), none);
+    const auto left_book_stay =
+        values<Value>(none, none, dict_delta<Int, N>({{7, 7}}), dict_delta<Int, N>({{8, 8}}), none);
+    const auto right_book_stay = values<Value>(none, none, none, none, none);
+    const auto left_book_stay_pub = values<Value>(none, none, dict_delta<Int, N>({{7, 7}}), none);
+    const auto right_book_stay_pub = values<Value>(none, none, none, dict_delta<Int, N>({{9, 9}}));
+
+    const auto no_book_6 = values<Value>(none, none, none, none, none, none);
+    const auto no_book_5 = values<Value>(none, none, none, none, none);
+    const auto expected_book_b = values<Value>(dict_delta<Int, N>({{5, 5}}), dict_delta<Int, N>({}, {5}), none,
+                                               dict_delta<Int, N>({{5, 5}, {6, 6}}));
+    const auto expected_book_stay_pub = values<Value>(none, none, none, dict_delta<Int, N>({{9, 9}}));
+    const auto live_book_6 = values<Value>(dict_delta<Int, N>({{1, 1}}), none, none, none, none, none);
+    const auto live_book_4 = values<Value>(dict_delta<Int, N>({{1, 1}}), none, none, none);
+    const auto live_book_5 = values<Value>(dict_delta<Int, N>({{1, 1}}), none, none, none, none);
+
+    // Direct REF and ordered reduce controls for TSD confirm the keyed withdrawal / re-select contract.
+    CHECK_OUTPUT((eval_node<DirectSelectedZero<Book>>(choice_a, left_book_a, right_book_a)), no_book_6);
+    CHECK_OUTPUT((eval_node<DirectSelectedZero<Book>>(choice_b, left_book_b, right_book_b)), expected_book_b);
+    CHECK_OUTPUT((eval_node<DirectSelectedZero<Book>>(choice_stay, left_book_stay, right_book_stay)), no_book_5);
+    CHECK_OUTPUT((eval_node<DirectSelectedZero<Book>>(choice_stay_pub, left_book_stay_pub, right_book_stay_pub)),
+                 expected_book_stay_pub);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, ordered>>(
+                     empty_shelf, choice_b, left_book_b, right_book_b)),
+                 expected_book_b);
+
+    // Empty book: both PassLeft and PassRight publish the zero root.
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+                     empty_shelf, choice_a, left_book_a, right_book_a)),
+                 no_book_6);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+                     empty_shelf, choice_b, left_book_b, right_book_b)),
+                 expected_book_b);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+                     empty_shelf, choice_stay, left_book_stay, right_book_stay)),
+                 no_book_5);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+                     empty_shelf, choice_stay_pub, left_book_stay_pub, right_book_stay_pub)),
+                 expected_book_stay_pub);
+
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassRight<Book>, Shelf, associative>>(
+                     empty_shelf, choice_a, left_book_a, right_book_a)),
+                 no_book_6);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassRight<Book>, Shelf, associative>>(
+                     empty_shelf, choice_b, left_book_b, right_book_b)),
+                 expected_book_b);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassRight<Book>, Shelf, associative>>(
+                     empty_shelf, choice_stay, left_book_stay, right_book_stay)),
+                 no_book_5);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassRight<Book>, Shelf, associative>>(
+                     empty_shelf, choice_stay_pub, left_book_stay_pub, right_book_stay_pub)),
+                 expected_book_stay_pub);
+
+    // Live singleton book: PassLeft keeps the element; PassRight keeps the zero operand.
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+                     live_shelf, choice_a, left_book_a, right_book_a)),
+                 live_book_6);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+                     live_shelf, choice_b, left_book_b, right_book_b)),
+                 live_book_4);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+                     live_shelf, choice_stay, left_book_stay, right_book_stay)),
+                 live_book_5);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassRight<Book>, Shelf, associative>>(
+                     live_shelf, choice_a, left_book_a, right_book_a)),
+                 no_book_6);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassRight<Book>, Shelf, associative>>(
+                     live_shelf, choice_b, left_book_b, right_book_b)),
+                 expected_book_b);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassRight<Book>, Shelf, associative>>(
+                     live_shelf, choice_stay, left_book_stay, right_book_stay)),
+                 no_book_5);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassRight<Book>, Shelf, associative>>(
+                     live_shelf, choice_stay_pub, left_book_stay_pub, right_book_stay_pub)),
+                 expected_book_stay_pub);
+
+    // --- Keyed TSS (TSS<Int>) ---
+    const auto empty_set_shelf = values<Value>(dict_delta<Int, Set>({}));
+    const auto live_set_shelf = values<Value>(dict_delta<Int, Set>({{0, set_delta<Int>({1}, {})}}));
+    const auto left_set_a = values<Value>(none, none, set_delta<Int>({7}, {}), none, none, none);
+    const auto right_set_a =
+        values<Value>(none, none, none, set_delta<Int>({8}, {}), set_delta<Int>({9}, {}), none);
+    const auto left_set_b = values<Value>(set_delta<Int>({5}, {}), none, set_delta<Int>({6}, {}), none);
+    const auto right_set_b = values<Value>(none, none, set_delta<Int>({8}, {}), none);
+    const auto left_set_stay =
+        values<Value>(none, none, set_delta<Int>({7}, {}), set_delta<Int>({8}, {}), none);
+    const auto right_set_stay = values<Value>(none, none, none, none, none);
+    const auto left_set_stay_pub = values<Value>(none, none, set_delta<Int>({7}, {}), none);
+    const auto right_set_stay_pub = values<Value>(none, none, none, set_delta<Int>({9}, {}));
+
+    const auto expected_set_b = values<Value>(set_delta<Int>({5}, {}), set_delta<Int>({}, {5}), none,
+                                              set_delta<Int>({5, 6}, {}));
+    const auto expected_set_stay_pub = values<Value>(none, none, none, set_delta<Int>({9}, {}));
+    const auto live_set_6 = values<Value>(set_delta<Int>({1}, {}), none, none, none, none, none);
+    const auto live_set_4 = values<Value>(set_delta<Int>({1}, {}), none, none, none);
+    const auto live_set_5 = values<Value>(set_delta<Int>({1}, {}), none, none, none, none);
+
+    CHECK_OUTPUT((eval_node<DirectSelectedZero<Set>>(choice_a, left_set_a, right_set_a)), no_book_6);
+    CHECK_OUTPUT((eval_node<DirectSelectedZero<Set>>(choice_b, left_set_b, right_set_b)), expected_set_b);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, PassLeft<Set>, SetShelf, ordered>>(
+                     empty_set_shelf, choice_b, left_set_b, right_set_b)),
+                 expected_set_b);
+
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, PassLeft<Set>, SetShelf, associative>>(
+                     empty_set_shelf, choice_a, left_set_a, right_set_a)),
+                 no_book_6);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, PassLeft<Set>, SetShelf, associative>>(
+                     empty_set_shelf, choice_b, left_set_b, right_set_b)),
+                 expected_set_b);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, PassLeft<Set>, SetShelf, associative>>(
+                     empty_set_shelf, choice_stay, left_set_stay, right_set_stay)),
+                 no_book_5);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, PassLeft<Set>, SetShelf, associative>>(
+                     empty_set_shelf, choice_stay_pub, left_set_stay_pub, right_set_stay_pub)),
+                 expected_set_stay_pub);
+
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, PassRight<Set>, SetShelf, associative>>(
+                     empty_set_shelf, choice_a, left_set_a, right_set_a)),
+                 no_book_6);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, PassRight<Set>, SetShelf, associative>>(
+                     empty_set_shelf, choice_b, left_set_b, right_set_b)),
+                 expected_set_b);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, PassRight<Set>, SetShelf, associative>>(
+                     empty_set_shelf, choice_stay, left_set_stay, right_set_stay)),
+                 no_book_5);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, PassRight<Set>, SetShelf, associative>>(
+                     empty_set_shelf, choice_stay_pub, left_set_stay_pub, right_set_stay_pub)),
+                 expected_set_stay_pub);
+
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, PassLeft<Set>, SetShelf, associative>>(
+                     live_set_shelf, choice_a, left_set_a, right_set_a)),
+                 live_set_6);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, PassLeft<Set>, SetShelf, associative>>(
+                     live_set_shelf, choice_b, left_set_b, right_set_b)),
+                 live_set_4);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, PassLeft<Set>, SetShelf, associative>>(
+                     live_set_shelf, choice_stay, left_set_stay, right_set_stay)),
+                 live_set_5);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, PassRight<Set>, SetShelf, associative>>(
+                     live_set_shelf, choice_a, left_set_a, right_set_a)),
+                 no_book_6);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, PassRight<Set>, SetShelf, associative>>(
+                     live_set_shelf, choice_b, left_set_b, right_set_b)),
+                 expected_set_b);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, PassRight<Set>, SetShelf, associative>>(
+                     live_set_shelf, choice_stay, left_set_stay, right_set_stay)),
+                 no_book_5);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, PassRight<Set>, SetShelf, associative>>(
+                     live_set_shelf, choice_stay_pub, left_set_stay_pub, right_set_stay_pub)),
+                 expected_set_stay_pub);
+
+    // --- Post-snapshot (active publication_snapshot) quiet designation moves ---
+    // Cycle 0: live 2-key collection publishes {1:1, 2:2}; Cycle 1: empties to {}, activating
+    // the stable publication snapshot with the zero root; Cycle 2: quiet move 0 -> 1;
+    // Cycle 3: withdrawn left publishes {7:7} while the empty book also ticks {} to wake reduce;
+    // Cycle 4: right publishes {9:9}.
+    const auto snapshot_book_coll = values<Value>(
+        dict_delta<Int, Book>({{0, dict_delta<Int, N>({{1, 1}})}, {1, dict_delta<Int, N>({{2, 2}})}}),
+        dict_delta<Int, Book>({}, {0, 1}),
+        none,
+        dict_delta<Int, Book>({}),
+        none);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, Union, Shelf, associative>>(
+                     snapshot_book_coll, values<Int>(0, none, 1, none, none),
+                     values<Value>(none, none, none, dict_delta<Int, N>({{7, 7}}), none),
+                     values<Value>(none, none, none, none, dict_delta<Int, N>({{9, 9}})))),
+                 values<Value>(dict_delta<Int, N>({{1, 1}, {2, 2}}), dict_delta<Int, N>({}, {1, 2}), none, none,
+                               dict_delta<Int, N>({{9, 9}})));
+
+    // Post-snapshot: re-point from valid left {5:5} to already-valid right {8:8} must reconcile fully.
+    const auto snapshot_repoint_coll = values<Value>(
+        dict_delta<Int, Book>({{0, dict_delta<Int, N>({{1, 1}})}, {1, dict_delta<Int, N>({{2, 2}})}}),
+        dict_delta<Int, Book>({}, {0, 1}),
+        none);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, Union, Shelf, associative>>(
+                     snapshot_repoint_coll, values<Int>(0, none, 1),
+                     values<Value>(dict_delta<Int, N>({{5, 5}}), none, none),
+                     values<Value>(dict_delta<Int, N>({{8, 8}}), none, none))),
+                 values<Value>(dict_delta<Int, N>({{1, 1}, {2, 2}}),
+                               dict_delta<Int, N>({{5, 5}}, {1, 2}),
+                               dict_delta<Int, N>({{8, 8}}, {5})));
+
+    // Post-snapshot TSS: live 2-key set collection -> empty -> quiet move -> left must not leak, right publishes.
+    const auto snapshot_set_coll = values<Value>(
+        dict_delta<Int, Set>({{0, set_delta<Int>({1}, {})}, {1, set_delta<Int>({2}, {})}}),
+        dict_delta<Int, Set>({}, {0, 1}),
+        none,
+        dict_delta<Int, Set>({}),
+        none);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Set, SetUnion, SetShelf, associative>>(
+                     snapshot_set_coll, values<Int>(0, none, 1, none, none),
+                     values<Value>(none, none, none, set_delta<Int>({7}, {}), none),
+                     values<Value>(none, none, none, none, set_delta<Int>({9}, {})))),
+                 values<Value>(set_delta<Int>({1, 2}, {}), set_delta<Int>({}, {1, 2}), none, none,
+                               set_delta<Int>({9}, {})));
+
+    // Post-snapshot live singleton book with PassRight (keeps zero operand):
+    // 2 keys -> shrink to 1 key activates snapshot with zero root -> quiet move -> left must not leak.
+    const auto snapshot_singleton_coll = values<Value>(
+        dict_delta<Int, Book>({{0, dict_delta<Int, N>({{1, 1}})}, {1, dict_delta<Int, N>({{2, 2}})}}),
+        dict_delta<Int, Book>({}, {1}),
+        none,
+        none,
+        none);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassRight<Book>, Shelf, associative>>(
+                     snapshot_singleton_coll, values<Int>(0, none, 1, none, none),
+                     values<Value>(none, none, none, dict_delta<Int, N>({{7, 7}}), none),
+                     values<Value>(none, none, none, none, dict_delta<Int, N>({{9, 9}})))),
+                 values<Value>(dict_delta<Int, N>({{2, 2}}), dict_delta<Int, N>({}, {2}), none, none,
+                               dict_delta<Int, N>({{9, 9}})));
+
+    // Same-cycle zero move + collection becomes live: delta must compare against the cycle-start prior state.
+    const auto empty_to_member = values<Value>(
+        dict_delta<Int, Book>({}),
+        dict_delta<Int, Book>({{0, dict_delta<Int, N>({{9, 90}})}}));
+    const auto left_prior = values<Value>(dict_delta<Int, N>({{1, 10}, {2, 20}}), none);
+    const auto right_other = values<Value>(dict_delta<Int, N>({{3, 300}}), none);
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+                     empty_to_member, values<Int>(0, 1), left_prior, right_other)),
+                 values<Value>(dict_delta<Int, N>({{1, 10}, {2, 20}}),
+                               dict_delta<Int, N>({{9, 90}}, {1, 2})));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+                     empty_to_member, values<Int>(0, 2), left_prior, right_other)),
+                 values<Value>(dict_delta<Int, N>({{1, 10}, {2, 20}}),
+                               dict_delta<Int, N>({{9, 90}}, {1, 2})));
+    // Same when the arriving member equals the cycle-start prior state: no spurious delta.
+    const auto empty_to_same = values<Value>(
+        dict_delta<Int, Book>({}),
+        dict_delta<Int, Book>({{0, dict_delta<Int, N>({{1, 10}, {2, 20}})}}));
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+                     empty_to_same, values<Int>(0, 1), left_prior, right_other)),
+                 values<Value>(dict_delta<Int, N>({{1, 10}, {2, 20}}), none));
+    // Same when prior zero was unpublished and choice moves to valid right in the same cycle the member arrives.
+    CHECK_OUTPUT((eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+                     empty_to_member, values<Int>(0, 1), values<Value>(none, none), right_other)),
+                 values<Value>(none, dict_delta<Int, N>({{9, 90}})));
+
+    // R6 P1 (hgraph#1993): simultaneous erase on left zero, designation move, and PassLeft member arrival.
+    // Seeding the publication snapshot must preserve cycle-start membership ({1, 2}) — not left's post-erase
+    // state ({1}) — and must not include keys added on left in the same cycle.
+    const auto apply_book_delta = [](std::map<Int, Int> state, const std::optional<Value> &delta) {
+        if (!delta.has_value()) { return state; }
+        const auto bundle = delta->view().as_bundle();
+        const auto removed = bundle.at(0).as_set();
+        for (const auto key : removed) { state.erase(key.checked_as<Int>()); }
+        const auto modified = bundle.at(1).as_map();
+        for (const auto [key, val] : modified) {
+            state[key.checked_as<Int>()] = val.checked_as<Int>();
+        }
+        return state;
+    };
+    const auto apply_set_delta = [](std::set<Int> state, const std::optional<Value> &delta) {
+        if (!delta.has_value()) { return state; }
+        const auto bundle = delta->view().as_bundle();
+        const auto removed = bundle.at(1).as_set();
+        for (const auto key : removed) { state.erase(key.checked_as<Int>()); }
+        const auto added = bundle.at(0).as_set();
+        for (const auto key : added) { state.insert(key.checked_as<Int>()); }
+        return state;
+    };
+
+    {
+        const auto left_erase_2 = values<Value>(dict_delta<Int, N>({{1, 10}, {2, 20}}), dict_delta<Int, N>({}, {2}));
+        const auto left_erase_2_add_3 =
+            values<Value>(dict_delta<Int, N>({{1, 10}, {2, 20}}), dict_delta<Int, N>({{3, 30}}, {2}));
+        const auto expected_tsd =
+            values<Value>(dict_delta<Int, N>({{1, 10}, {2, 20}}), dict_delta<Int, N>({{9, 90}}, {1, 2}));
+        for (const auto &left_seq : {left_erase_2, left_erase_2_add_3}) {
+            for (const auto &choice_seq : {values<Int>(0, 1), values<Int>(0, 2), values<Int>(0, none)}) {
+                const auto out = eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+                    empty_to_member, choice_seq, left_seq, right_other);
+                CHECK_OUTPUT(out, expected_tsd);
+                REQUIRE(out.size() == 2);
+                const auto after_cycle_0 = apply_book_delta({}, out[0]);
+                CHECK(after_cycle_0 == (std::map<Int, Int>{{1, 10}, {2, 20}}));
+                CHECK(apply_book_delta(after_cycle_0, out[1]) == (std::map<Int, Int>{{9, 90}}));
+            }
+        }
+
+        // Simultaneous erase of 2 on left + designation move + PassLeft member {1: 10}:
+        // minimal delta must remove only 2 without spuriously re-modifying unchanged key 1.
+        const auto empty_to_1_only = values<Value>(
+            dict_delta<Int, Book>({}),
+            dict_delta<Int, Book>({{0, dict_delta<Int, N>({{1, 10}})}}));
+        const auto out_min = eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+            empty_to_1_only, values<Int>(0, 1), left_erase_2, right_other);
+        CHECK_OUTPUT(out_min, values<Value>(dict_delta<Int, N>({{1, 10}, {2, 20}}), dict_delta<Int, N>({}, {2})));
+        REQUIRE(out_min.size() == 2);
+        CHECK(apply_book_delta(apply_book_delta({}, out_min[0]), out_min[1]) == (std::map<Int, Int>{{1, 10}}));
+
+        // Simultaneous erase of 2 on left + move to unpublished right + Union / strict combiner:
+        // Union publishes {9: 90} while removing both cycle-start keys {1, 2}; a strict combiner
+        // stays invalid so detaching from the seeded snapshot reports removal of both {1, 2}.
+        const auto out_unpub_union = eval_node<ReduceFromSelectedZero<Book, Union, Shelf, associative>>(
+            empty_to_member, values<Int>(0, 1), left_erase_2, values<Value>(none, none));
+        CHECK_OUTPUT(out_unpub_union, expected_tsd);
+        REQUIRE(out_unpub_union.size() == 2);
+        CHECK(apply_book_delta(apply_book_delta({}, out_unpub_union[0]), out_unpub_union[1]) ==
+              (std::map<Int, Int>{{9, 90}}));
+        const auto out_unpub_strict = eval_node<ReduceFromSelectedZero<Book, StrictBookLeft, Shelf, associative>>(
+            empty_to_member, values<Int>(0, 1), left_erase_2, values<Value>(none, none));
+        CHECK_OUTPUT(out_unpub_strict,
+                     values<Value>(dict_delta<Int, N>({{1, 10}, {2, 20}}), dict_delta<Int, N>({}, {1, 2})));
+        REQUIRE(out_unpub_strict.size() == 2);
+        CHECK(apply_book_delta(apply_book_delta({}, out_unpub_strict[0]), out_unpub_strict[1]).empty());
+
+        // Simultaneous erase of 2 + in-place update of 1 (10 -> 99) on left while member carries {1: 99, 9: 90}:
+        // downstream holding {1: 10, 2: 20} must still receive the updated value for key 1 and removal of key 2.
+        const auto empty_to_1_and_9 = values<Value>(
+            dict_delta<Int, Book>({}),
+            dict_delta<Int, Book>({{0, dict_delta<Int, N>({{1, 99}, {9, 90}})}}));
+        const auto left_mod_1_erase_2 =
+            values<Value>(dict_delta<Int, N>({{1, 10}, {2, 20}}), dict_delta<Int, N>({{1, 99}}, {2}));
+        const auto out_mod = eval_node<ReduceFromSelectedZero<Book, PassLeft<Book>, Shelf, associative>>(
+            empty_to_1_and_9, values<Int>(0, 1), left_mod_1_erase_2, right_other);
+        REQUIRE(out_mod.size() == 2);
+        const auto mod_cycle_0 = apply_book_delta({}, out_mod[0]);
+        CHECK(mod_cycle_0 == (std::map<Int, Int>{{1, 10}, {2, 20}}));
+        CHECK(apply_book_delta(mod_cycle_0, out_mod[1]) == (std::map<Int, Int>{{1, 99}, {9, 90}}));
+
+        // R6 P1 (hgraph#1993): native producer updates child 2 (20 -> 99) and erases key 2 in the
+        // same evaluation while designation moves/withdraws/stays and PassLeft member {2: 99} arrives.
+        // Because the removed slot retains value 99 with last_modified_time == evaluation_time,
+        // snapshot seeding must treat the removed child's modification as requiring sampling so
+        // reconciliation emits {2: 99} (and removes 1) rather than skipping equal 99 and leaving {2: 20}.
+        const auto empty_to_2_as_99 = values<Value>(
+            dict_delta<Int, Book>({}),
+            dict_delta<Int, Book>({{0, dict_delta<Int, N>({{2, 99}})}}));
+        for (const auto &choice_seq : {values<Int>(0, 1), values<Int>(0, 2), values<Int>(0, none)}) {
+            const auto out_same_key = eval_node<ReduceFromNativeLeftSelectedZero<PassLeft<Book>>>(
+                empty_to_2_as_99, choice_seq, values<Int>(0, 1), right_other);
+            REQUIRE(out_same_key.size() == 2);
+            const auto cycle_0 = apply_book_delta({}, out_same_key[0]);
+            CHECK(cycle_0 == (std::map<Int, Int>{{1, 10}, {2, 20}}));
+            CHECK(apply_book_delta(cycle_0, out_same_key[1]) == (std::map<Int, Int>{{2, 99}}));
+        }
+        // Same native update-then-erase when PassLeft member carries {9: 90} (both 1 and 2 must be removed),
+        // and when child 2 is invalidated in place while member {2: 99} or {9: 90} arrives.
+        const auto out_same_key_other = eval_node<ReduceFromNativeLeftSelectedZero<PassLeft<Book>>>(
+            empty_to_member, values<Int>(0, 1), values<Int>(0, 1), right_other);
+        REQUIRE(out_same_key_other.size() == 2);
+        CHECK(apply_book_delta(apply_book_delta({}, out_same_key_other[0]), out_same_key_other[1]) ==
+              (std::map<Int, Int>{{9, 90}}));
+        const auto out_invalidate_same = eval_node<ReduceFromNativeLeftSelectedZero<PassLeft<Book>>>(
+            empty_to_2_as_99, values<Int>(0, 1), values<Int>(0, 2), right_other);
+        REQUIRE(out_invalidate_same.size() == 2);
+        CHECK(apply_book_delta(apply_book_delta({}, out_invalidate_same[0]), out_invalidate_same[1]) ==
+              (std::map<Int, Int>{{2, 99}}));
+        const auto out_invalidate_other = eval_node<ReduceFromNativeLeftSelectedZero<PassLeft<Book>>>(
+            empty_to_member, values<Int>(0, 1), values<Int>(0, 2), right_other);
+        CHECK_OUTPUT(out_invalidate_other, expected_tsd);
+        REQUIRE(out_invalidate_other.size() == 2);
+        CHECK(apply_book_delta(apply_book_delta({}, out_invalidate_other[0]), out_invalidate_other[1]) ==
+              (std::map<Int, Int>{{9, 90}}));
+
+        // TSS equivalent: cycle 0 {1, 2}; cycle 1 left removes 2 (and optionally adds 3),
+        // choice moves to right / withdraws / stays, and PassLeft member {9} arrives.
+        const auto empty_to_set_member = values<Value>(
+            dict_delta<Int, Set>({}),
+            dict_delta<Int, Set>({{0, set_delta<Int>({9}, {})}}));
+        const auto right_set_other = values<Value>(set_delta<Int>({3}, {}), none);
+        const auto left_set_erase_2 = values<Value>(set_delta<Int>({1, 2}, {}), set_delta<Int>({}, {2}));
+        const auto left_set_erase_2_add_3 = values<Value>(set_delta<Int>({1, 2}, {}), set_delta<Int>({3}, {2}));
+        const auto expected_tss = values<Value>(set_delta<Int>({1, 2}, {}), set_delta<Int>({9}, {1, 2}));
+        for (const auto &left_seq : {left_set_erase_2, left_set_erase_2_add_3}) {
+            for (const auto &choice_seq : {values<Int>(0, 1), values<Int>(0, 2), values<Int>(0, none)}) {
+                const auto out = eval_node<ReduceFromSelectedZero<Set, PassLeft<Set>, SetShelf, associative>>(
+                    empty_to_set_member, choice_seq, left_seq, right_set_other);
+                CHECK_OUTPUT(out, expected_tss);
+                REQUIRE(out.size() == 2);
+                const auto after_cycle_0 = apply_set_delta({}, out[0]);
+                CHECK(after_cycle_0 == (std::set<Int>{1, 2}));
+                CHECK(apply_set_delta(after_cycle_0, out[1]) == (std::set<Int>{9}));
+            }
+        }
+    }
+
+    // Multi-hop (2-hop) forwarding reference chain and nested keyed associative reduce as zero.
+    CHECK_OUTPUT((eval_node<ReduceFromChainedSelectedZero<Book, PassLeft<Book>, Shelf>>(
+                     empty_shelf, choice_a, values<Int>(0, none, none, none, none, none), left_book_a, right_book_a,
+                     no_book_6)),
+                 no_book_6);
+    CHECK_OUTPUT((eval_node<ReduceFromChainedSelectedZero<Book, PassLeft<Book>, Shelf>>(
+                     empty_shelf, choice_stay_pub, values<Int>(0, none, none, none), left_book_stay_pub,
+                     right_book_stay_pub, values<Value>(none, none, none, none))),
+                 expected_book_stay_pub);
+    CHECK_OUTPUT((eval_node<ReduceFromNestedKeyedReduceZero<Book, PassLeft<Book>, Shelf>>(
+                     empty_shelf, empty_shelf, choice_a, left_book_a, right_book_a)),
+                 no_book_6);
+    CHECK_OUTPUT((eval_node<ReduceFromNestedKeyedReduceZero<Book, PassLeft<Book>, Shelf>>(
+                     empty_shelf, empty_shelf, choice_stay_pub, left_book_stay_pub, right_book_stay_pub)),
+                 expected_book_stay_pub);
+
+    // Quiet move between unpublished keyed targets must wake no active SIGNAL consumer (TS-17, TS-18).
+    CHECK_OUTPUT((eval_node<ObserveSelectedZeroWake<Book, PassLeft<Book>, Shelf>>(
+                     empty_shelf, choice_stay_pub, left_book_stay_pub, right_book_stay_pub)),
+                 values<Str>(none, none, none, "woke"));
+    CHECK_OUTPUT((eval_node<ObserveSelectedZeroWake<Set, PassLeft<Set>, SetShelf>>(
+                     empty_set_shelf, choice_stay_pub, left_set_stay_pub, right_set_stay_pub)),
+                 values<Str>(none, none, none, "woke"));
 }
 
 namespace {

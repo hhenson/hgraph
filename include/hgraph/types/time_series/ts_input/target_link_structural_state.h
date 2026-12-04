@@ -99,6 +99,7 @@ namespace hgraph::detail
         void (*key_set_source_invalidated)(TSInputTargetLinkStorage &owner,
                                            const TSDataTracking *source) noexcept;
 
+        const TSOutputHandle &(*previous_target_output)(const TSInputTargetLinkStorage &owner) noexcept;
         TSDataView (*previous_target_view)(const TSInputTargetLinkStorage &owner) noexcept;
         bool (*transition_active)(const TSInputTargetLinkStorage &owner) noexcept;
         bool (*sampled_transition)(const TSInputTargetLinkStorage &owner) noexcept;
