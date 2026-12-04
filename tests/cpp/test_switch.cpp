@@ -9,6 +9,8 @@
 // (graphs, nodes, or operators) and may take the key when their first parameter
 // is named "key". See the developer guide *Nested Graphs*.
 
+#include <hgraph/lib/std/component.h>
+#include <hgraph/lib/std/operators/impl/higher_order_impl.h>
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/std/std_nodes.h>
 #include <hgraph/lib/std/value_util.h>
@@ -18,6 +20,7 @@
 #include <hgraph/lib/testing/record_replay.h>
 #include <hgraph/lib/testing/runtime_support.h>
 #include <hgraph/runtime/checkpoint_codec.h>
+#include <hgraph/runtime/component_checkpoint.h>
 #include <hgraph/runtime/nested_bindings.h>
 #include <hgraph/types/graph_wiring.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
@@ -32,6 +35,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_template_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <array>
 #include <cstdint>
@@ -559,6 +563,10 @@ namespace
     using SwitchWindowBundle = UnNamedTSB<Field<"window", CountSwitchWindow>, Field<"number", TS<Int>>>;
     using SwitchWindowList = TSL<CountSwitchWindow, 2>;
     using SwitchWindowDict = TSD<Int, CountSwitchWindow>;
+    using DurationSwitchWindowDict = TSD<Int, DurationSwitchWindow>;
+    using SwitchWindowBundleDict = TSD<Int, SwitchWindowBundle>;
+    using SwitchWindowListDict = TSD<Int, SwitchWindowList>;
+    using NestedSwitchWindowDict = TSD<Int, SwitchWindowDict>;
 
     template <typename Window>
     void publish_switch_window(Out<Window> &out, Int value)
@@ -581,6 +589,28 @@ namespace
     void publish_switch_window(Out<SwitchWindowDict> &out, Int value)
     {
         out[Int{1}].push(value);
+    }
+
+    void publish_switch_window(Out<DurationSwitchWindowDict> &out, Int value)
+    {
+        out[Int{1}].push(value);
+    }
+
+    void publish_switch_window(Out<SwitchWindowBundleDict> &out, Int value)
+    {
+        out[Int{1}].field<"window">().push(value);
+        out[Int{1}].field<"number">().set(value);
+    }
+
+    void publish_switch_window(Out<SwitchWindowListDict> &out, Int value)
+    {
+        out[Int{1}][0].push(value);
+        out[Int{1}][1].push(value + 1000);
+    }
+
+    void publish_switch_window(Out<NestedSwitchWindowDict> &out, Int value)
+    {
+        out[Int{1}][Int{10}].push(value);
     }
 
     template <typename Result, Int Offset>
@@ -719,9 +749,30 @@ namespace
         {
             return window_samples(value[0]) + "|" + window_samples(value[1]);
         }
-        else if constexpr (std::is_same_v<Result, SwitchWindowDict>)
+        else if constexpr (std::is_same_v<Result, SwitchWindowDict> ||
+                           std::is_same_v<Result, DurationSwitchWindowDict>)
         {
             return value.contains(Int{1}) ? window_samples(value[Int{1}]) : Str{"empty"};
+        }
+        else if constexpr (std::is_same_v<Result, SwitchWindowBundleDict>)
+        {
+            if (!value.contains(Int{1})) { return "empty"; }
+            const auto entry = value[Int{1}];
+            const auto number = entry.template field<"number">();
+            return window_samples(entry.template field<"window">()) + "|" +
+                   (number.valid() ? std::to_string(number.value()) : Str{"invalid"});
+        }
+        else if constexpr (std::is_same_v<Result, SwitchWindowListDict>)
+        {
+            if (!value.contains(Int{1})) { return "empty"; }
+            const auto entry = value[Int{1}];
+            return window_samples(entry[0]) + "|" + window_samples(entry[1]);
+        }
+        else if constexpr (std::is_same_v<Result, NestedSwitchWindowDict>)
+        {
+            if (!value.contains(Int{1})) { return "empty"; }
+            const auto inner = value[Int{1}];
+            return inner.contains(Int{10}) ? window_samples(inner[Int{10}]) : Str{"empty-inner"};
         }
         else { return window_samples(value); }
     }
@@ -749,6 +800,606 @@ namespace
             const auto selected = select_switch_window<Result>(w, key, sample);
             const auto replayed = wire<ReplaySwitchDelta<Result>>(w, selected);
             return wire<CompareSwitchReplay<Result>>(w, clock, selected, replayed);
+        }
+    };
+
+    template <typename Result>
+    struct ReplaySwitchDeltaOnly
+    {
+        static void eval(In<"live", Result, InputActivity::Active, InputValidity::Unchecked> live, Out<Result> replayed)
+        {
+            if (live.valid() && live.modified())
+            {
+                apply_delta(replayed.base(), capture_delta(live.base()).view());
+            }
+        }
+    };
+
+    template <typename Result>
+    struct ForwardSwitchDeltaOnly
+    {
+        static void eval(In<"live", Result, InputActivity::Active, InputValidity::Unchecked> live, Out<Result> replayed)
+        {
+            if (live.valid() && live.modified())
+            {
+                forward_delta(replayed.base(), live.base());
+            }
+        }
+    };
+
+    struct ReadReplayedSwitchWindowDict
+    {
+        static void eval(In<"book", SwitchWindowDict> book, Out<TS<Str>> out)
+        {
+            out.set(window_samples(book[Int{1}]));
+        }
+    };
+
+    struct SwitchBookDeltaReplay
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> sample)
+        {
+            const auto live = select_switch_window<SwitchWindowDict>(w, key, sample);
+            return wire<ReadReplayedSwitchWindowDict>(w, wire<ReplaySwitchDeltaOnly<SwitchWindowDict>>(w, live));
+        }
+    };
+
+    template <typename Result>
+    struct CompareValidSwitchDeltaOnly
+    {
+        static void eval(In<"clock", TS<Int>, InputActivity::Passive> clock,
+                         In<"live", Result, InputActivity::Active, InputValidity::Unchecked> live,
+                         In<"replayed", Result, InputActivity::Passive, InputValidity::Unchecked> replayed,
+                         Out<TS<Str>> out)
+        {
+            if (!clock.modified()) { return; }
+            if (!live.valid())
+            {
+                out.set(live.modified() ? "invalid tick" : "invalid held");
+                return;
+            }
+            const auto live_text = replayed_switch_window_samples<Result>(live);
+            const auto copy_text = replayed_switch_window_samples<Result>(replayed);
+            out.set(live_text == copy_text ? live_text : (live_text + "!=" + copy_text));
+        }
+    };
+
+    template <typename Result, bool Chained = false>
+    struct CompiledSwitchDictDeltaOnly
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> sample, Port<TS<Int>> clock)
+        {
+            auto selected = compiled::switch_(w, key.erased(), std::array{sample.erased()},
+                {{Value{Int{1}}, compile_subgraph<SwitchWindowBranch<Result, 0>>(w)},
+                 {Value{Int{2}}, compile_subgraph<SwitchWindowBranch<Result, 100>>(w)},
+                 {Value{Int{3}}, compile_subgraph<SwitchWindowBranch<Result, 200>>(w)}});
+            const auto live = Port<void>{w, std::move(selected)}.template as<Result>();
+            auto copy = wire<ReplaySwitchDeltaOnly<Result>>(w, live);
+            if constexpr (Chained) { copy = wire<ReplaySwitchDeltaOnly<Result>>(w, copy); }
+            return wire<CompareValidSwitchDeltaOnly<Result>>(w, clock, live, copy);
+        }
+    };
+
+    template <Int Offset>
+    struct WriteMultiKeyBook
+    {
+        static void eval(In<"entry_key", TS<Int>> entry_key, In<"sample", TS<Int>> sample, Out<SwitchWindowDict> out)
+        {
+            const auto k = entry_key.value();
+            const auto s = sample.value();
+            if (k == 0)
+            {
+                out.base().as_dict().begin_mutation(out.evaluation_time()).touch();
+                return;
+            }
+            if (k < 0) { return; }
+            if (s < 0) { static_cast<void>(out.erase(k)); return; }
+            out[k].push(s + Offset);
+        }
+    };
+
+    template <Int Offset>
+    struct MultiKeyBookBranch
+    {
+        static Port<SwitchWindowDict> compose(Wiring &w, Port<TS<Int>> entry_key, Port<TS<Int>> sample)
+        {
+            return wire<WriteMultiKeyBook<Offset>>(w, entry_key, sample);
+        }
+    };
+
+    template <typename Dict>
+    Str format_window_dict(const Dict &dict)
+    {
+        if (!dict.valid()) { return dict.modified() ? "invalid tick" : "invalid held"; }
+        std::vector<Int> keys;
+        for (const auto &key : dict.keys()) { keys.push_back(key.template checked_as<Int>()); }
+        std::sort(keys.begin(), keys.end());
+        Str result = "{";
+        for (std::size_t i = 0; i < keys.size(); ++i)
+        {
+            if (i != 0) { result += ';'; }
+            result += std::to_string(keys[i]) + ":" + window_samples(dict[keys[i]]);
+        }
+        result += '}';
+        return result;
+    }
+
+    struct CompareMultiKeyBookReplay
+    {
+        static void eval(In<"clock", TS<Int>, InputActivity::Passive> clock,
+                         In<"live", SwitchWindowDict, InputActivity::Active, InputValidity::Unchecked> live,
+                         In<"replayed", SwitchWindowDict, InputActivity::Passive, InputValidity::Unchecked> replayed,
+                         Out<TS<Str>> out)
+        {
+            if (!clock.modified()) { return; }
+            if (!live.valid())
+            {
+                out.set(live.modified() ? "invalid tick" : "invalid held");
+                return;
+            }
+            const auto live_text = format_window_dict(live);
+            const auto copy_text = format_window_dict(replayed);
+            out.set(live_text == copy_text ? live_text : (live_text + "!=" + copy_text));
+        }
+    };
+
+    template <template <typename> class Copier = ReplaySwitchDeltaOnly>
+    struct SwitchMultiKeyBookReplay
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> entry_key,
+                                     Port<TS<Int>> sample, Port<TS<Int>> clock)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{entry_key.erased(), sample.erased()},
+                {{Value{Int{1}}, compile_subgraph<MultiKeyBookBranch<0>>(w)},
+                 {Value{Int{2}}, compile_subgraph<MultiKeyBookBranch<100>>(w)}});
+            const auto live = Port<void>{w, std::move(selected)}.as<SwitchWindowDict>();
+            const auto copy = wire<Copier<SwitchWindowDict>>(w, live);
+            return wire<CompareMultiKeyBookReplay>(w, clock, live, copy);
+        }
+    };
+
+    struct ReadFirstSwitchDictDelta
+    {
+        static void eval(In<"live", SwitchWindowDict> live, Out<TS<Bool>> out)
+        {
+            const auto delta = capture_delta(live.base());
+            const auto bundle = delta.view().as_bundle();
+            const auto removed = bundle.at("removed").as_set();
+            const auto modified = bundle.at("modified").as_map();
+            if (!removed.empty() || modified.size() != 1 || !modified.contains(Value{Int{1}}.view()))
+            {
+                out.set(false);
+                return;
+            }
+            const auto child_fields = modified.at(Value{Int{1}}.view()).as_bundle();
+            out.set(!child_fields.at("replacement").has_value() &&
+                    child_fields.at("added").as_indexed_view().size() == 1);
+        }
+    };
+
+    struct SwitchMultiKeyFirstDelta
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> entry_key, Port<TS<Int>> sample)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{entry_key.erased(), sample.erased()},
+                {{Value{Int{1}}, compile_subgraph<MultiKeyBookBranch<0>>(w)},
+                 {Value{Int{2}}, compile_subgraph<MultiKeyBookBranch<100>>(w)}});
+            return wire<ReadFirstSwitchDictDelta>(w, Port<void>{w, std::move(selected)}.as<SwitchWindowDict>());
+        }
+    };
+
+    struct MapWindowSamples
+    {
+        static void eval(In<"window", CountSwitchWindow> window, Out<TS<Str>> out)
+        {
+            out.set(window_samples(window));
+        }
+    };
+
+    struct SwitchBookMapped
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> entry_key,
+                                     Port<TS<Int>> sample, Port<TS<Int>> clock)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{entry_key.erased(), sample.erased()},
+                {{Value{Int{1}}, compile_subgraph<MultiKeyBookBranch<0>>(w)},
+                 {Value{Int{2}}, compile_subgraph<MultiKeyBookBranch<100>>(w)}});
+            const auto live = Port<void>{w, std::move(selected)}.as<SwitchWindowDict>();
+            const auto mapped = wire<stdlib::map_>(w, fn<MapWindowSamples>(), live).as<TSD<Int, TS<Str>>>();
+            return wire<CompareMappedBook>(w, clock, mapped);
+        }
+
+        struct CompareMappedBook
+        {
+            static void eval(In<"clock", TS<Int>, InputActivity::Passive> clock,
+                             In<"mapped", TSD<Int, TS<Str>>, InputActivity::Active, InputValidity::Unchecked> mapped,
+                             Out<TS<Str>> out)
+            {
+                if (!clock.modified()) { return; }
+                if (!mapped.valid()) { out.set("invalid"); return; }
+                std::vector<Int> keys;
+                for (const auto &key : mapped.keys()) { keys.push_back(key.checked_as<Int>()); }
+                std::sort(keys.begin(), keys.end());
+                Str result = "{";
+                for (std::size_t i = 0; i < keys.size(); ++i)
+                {
+                    if (i != 0) { result += ';'; }
+                    const auto child = mapped[keys[i]];
+                    result += std::to_string(keys[i]) + ":" + (child.valid() ? child.value() : Str{"invalid"});
+                }
+                result += '}';
+                out.set(result);
+            }
+        };
+    };
+
+    struct CheckpointWithdrawnDict
+    {
+        static void eval(In<"live", SwitchWindowDict, InputActivity::Active, InputValidity::Unchecked> live,
+                         Out<TS<Bool>> out)
+        {
+            if (live.valid()) { return; }
+            const auto now = live.evaluation_time();
+            const auto source = live.base().bound_output();
+            GraphCheckpointImage graph;
+            NodeCheckpointImage node;
+            node.id = "saved-dict";
+            node.signature = "dict";
+            node.output = capture_ts_checkpoint(source.data_view());
+            REQUIRE(node.output->payload.has_value());
+            graph.nodes.push_back(std::move(node));
+            std::string bytes;
+            encode_graph_checkpoint(graph, bytes, now);
+
+            TSOutput restored{source.schema()};
+            const auto image = decode_graph_checkpoint(bytes);
+            auto restored_data = restored.data_view();
+            restore_ts_checkpoint(restored_data, *image.nodes.front().output);
+            CHECK_FALSE(restored_data.has_current_value());
+            CHECK(restored_data.as_dict().size() == 0);
+
+            const auto next = now + MIN_TD;
+            {
+                auto restored_dict = restored_data.as_dict();
+                auto child = restored_dict.begin_mutation(next).at(Value{Int{1}}.view());
+                child.as_window().begin_mutation(next).push(Value{Int{104}}.view());
+            }
+
+            TSInput restored_input{TSInputBuilderFactory::checked_builder_for(
+                *source.schema(), TSEndpointSchema::peered(source.schema()))};
+            restored_input.view(nullptr, next).bind_output(restored.view(next));
+            const auto delta = capture_delta(restored_input.view(nullptr, next));
+
+            TSOutput replica{source.schema()};
+            auto replica_data = replica.data_view();
+            {
+                auto replica_dict = replica_data.as_dict();
+                auto m0 = replica_dict.begin_mutation(now - 2 * MIN_TD);
+                auto c1 = m0.at(Value{Int{1}}.view());
+                c1.as_window().begin_mutation(now - 2 * MIN_TD).push(Value{Int{1}}.view());
+                auto c2 = m0.at(Value{Int{2}}.view());
+                c2.as_window().begin_mutation(now - 2 * MIN_TD).push(Value{Int{20}}.view());
+                auto m1 = replica_dict.begin_mutation(now - MIN_TD);
+                auto c1b = m1.at(Value{Int{1}}.view());
+                c1b.as_window().begin_mutation(now - MIN_TD).push(Value{Int{2}}.view());
+            }
+            apply_delta(replica.view(next), delta.view());
+            auto final_dict = replica_data.as_dict();
+            const auto entry_1 = final_dict.contains(Value{Int{1}}.view())
+                                     ? final_dict.at(Value{Int{1}}.view())
+                                     : TSDataView{};
+            const bool ok = final_dict.size() == 1 && !final_dict.contains(Value{Int{2}}.view()) &&
+                            entry_1.valid() && entry_1.as_window().size() == 1 &&
+                            entry_1.as_window().front().checked_as<Int>() == Int{104};
+            out.set(ok);
+        }
+    };
+
+    struct SwitchMultiKeyCheckpoint
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> entry_key, Port<TS<Int>> sample)
+        {
+            auto selected = compiled::switch_(w, branch.erased(), std::array{entry_key.erased(), sample.erased()},
+                {{Value{Int{1}}, compile_subgraph<MultiKeyBookBranch<0>>(w)},
+                 {Value{Int{2}}, compile_subgraph<MultiKeyBookBranch<100>>(w)}});
+            return wire<CheckpointWithdrawnDict>(w, Port<void>{w, std::move(selected)}.as<SwitchWindowDict>());
+        }
+    };
+
+    template <typename Dict>
+    void write_same_cycle_entry(Out<Dict> &out, Int outer_key, Int sample)
+    {
+        if constexpr (std::is_same_v<Dict, SwitchWindowDict>)
+        {
+            out[outer_key].push(sample);
+        }
+        else
+        {
+            out[outer_key][outer_key * Int{10}].push(sample);
+        }
+    }
+
+    template <typename Dict>
+    void write_same_cycle_entry_data(const TSDataView &data, DateTime now, Int outer_key, Int sample)
+    {
+        auto outer = data.as_dict();
+        auto slot = outer.begin_mutation(now).at(Value{outer_key}.view());
+        if constexpr (std::is_same_v<Dict, SwitchWindowDict>)
+        {
+            slot.as_window().begin_mutation(now).push(Value{sample}.view());
+        }
+        else
+        {
+            auto inner = slot.as_dict();
+            auto child = inner.begin_mutation(now).at(Value{outer_key * Int{10}}.view());
+            child.as_window().begin_mutation(now).push(Value{sample}.view());
+        }
+    }
+
+    template <typename Dict>
+    Str format_same_cycle_dict(const TSDataView &data)
+    {
+        if (!data.has_current_value()) { return "invalid"; }
+        auto outer = data.as_dict();
+        std::vector<Int> keys;
+        for (const auto &key : outer.keys()) { keys.push_back(key.checked_as<Int>()); }
+        std::sort(keys.begin(), keys.end());
+        Str out = "{";
+        for (std::size_t i = 0; i < keys.size(); ++i)
+        {
+            if (i != 0) { out += ';'; }
+            out += std::to_string(keys[i]) + ":";
+            const auto child = outer.at(Value{keys[i]}.view());
+            if constexpr (std::is_same_v<Dict, SwitchWindowDict>)
+            {
+                const auto win = child.as_window();
+                out += "[";
+                for (std::size_t j = 0; j < win.size(); ++j)
+                {
+                    if (j != 0) { out += ','; }
+                    out += std::to_string(win.at(j).checked_as<Int>());
+                }
+                out += "]";
+            }
+            else
+            {
+                out += format_same_cycle_dict<SwitchWindowDict>(child);
+            }
+        }
+        out += "}";
+        return out;
+    }
+
+    template <typename Dict>
+    void seed_same_cycle_replica(const TSDataView &replica_data, DateTime t0, DateTime t1)
+    {
+        write_same_cycle_entry_data<Dict>(replica_data, t0, Int{1}, Int{1});
+        write_same_cycle_entry_data<Dict>(replica_data, t1, Int{1}, Int{2});
+        write_same_cycle_entry_data<Dict>(replica_data, t1, Int{2}, Int{20});
+    }
+
+    template <typename Dict>
+    bool delta_carries_window_replacement(const Value &delta, Int outer_key)
+    {
+        const auto fields = delta.view().as_bundle();
+        const auto modified = fields.at("modified").as_map();
+        const auto entry = modified.at(Value{outer_key}.view());
+        if constexpr (std::is_same_v<Dict, SwitchWindowDict>)
+        {
+            return entry.as_bundle().at("replacement").has_value();
+        }
+        else
+        {
+            const auto inner_modified = entry.as_bundle().at("modified").as_map();
+            const auto inner_entry = inner_modified.at(Value{outer_key * Int{10}}.view());
+            return inner_entry.as_bundle().at("replacement").has_value();
+        }
+    }
+
+    template <typename Dict>
+    struct WriteAndEraseInWithdrawalCycle
+    {
+        static constexpr auto name = "write_and_erase_in_withdrawal_cycle";
+
+        static void eval(In<"step", TS<Int>> step, GlobalStateView gs, Out<Dict> out)
+        {
+            switch (step.value())
+            {
+            case 0:
+                write_same_cycle_entry(out, Int{1}, Int{1});
+                return;
+            case 1:
+                write_same_cycle_entry(out, Int{1}, Int{2});
+                write_same_cycle_entry(out, Int{2}, Int{20});
+                return;
+            case 2:
+                if (!gs.contains("same_cycle_pass1_done"))
+                {
+                    gs.set("same_cycle_pass1_done", Value{true});
+                    // Publish and immediately remove key 1 in the withdrawal cycle
+                    // before the switch reloads and withdraws the dictionary.
+                    write_same_cycle_entry(out, Int{1}, Int{99});
+                    static_cast<void>(out.erase(Int{1}));
+                }
+                return;
+            case 3:
+                write_same_cycle_entry(out, Int{1}, Int{104});
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    template <typename Dict>
+    struct EmitPeerKeyAfterRemoval
+    {
+        static constexpr auto name = "emit_peer_key_after_removal";
+
+        static void eval(In<"book", Dict, InputActivity::Active, InputValidity::Unchecked> /*book*/,
+                         In<"step", TS<Int>> step, GlobalStateView gs, Out<TS<Int>> out)
+        {
+            if (step.value() == 2 && !gs.contains("same_cycle_paused_once"))
+            {
+                gs.set("same_cycle_paused_once", Value{true});
+                out.set(Int{1});
+            }
+        }
+    };
+
+    template <typename Dict>
+    struct SameCycleWithdrawalBranch
+    {
+        static Port<Dict> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            auto book = wire<WriteAndEraseInWithdrawalCycle<Dict>>(w, step);
+            auto peer_key = wire<EmitPeerKeyAfterRemoval<Dict>>(w, book, step);
+            auto peer = stdlib::mesh_ref<TS<Bool>>(w, peer_key);
+            wire<stdlib::null_sink>(w, peer);
+            return book;
+        }
+    };
+
+    template <typename Dict>
+    struct CompareSameCycleWithdrawalCheckpoint
+    {
+        static constexpr auto name = "compare_same_cycle_withdrawal_checkpoint";
+
+        static void eval(In<"live", Dict, InputActivity::Active, InputValidity::Unchecked> live,
+                         In<"step", TS<Int>> step, GlobalStateView gs, Out<TS<Bool>> out)
+        {
+            const auto now = step.evaluation_time();
+            if (step.value() == 2)
+            {
+                REQUIRE_FALSE(live.valid());
+                const auto source = live.base().bound_output();
+                GraphCheckpointImage graph;
+                NodeCheckpointImage node;
+                node.id = "same-cycle-dict";
+                node.signature = "dict";
+                node.output = capture_ts_checkpoint(source.data_view());
+                REQUIRE(node.output->payload.has_value());
+                REQUIRE(node.output->last_modified_time == MIN_DT);
+                REQUIRE(node.output->keys.size() == 2);
+                graph.nodes.push_back(std::move(node));
+                std::string bytes;
+                encode_graph_checkpoint(graph, bytes, now);
+                gs.set("same_cycle_checkpoint_bytes", Value{Str{bytes}});
+                return;
+            }
+            if (step.value() != 3) { return; }
+
+            REQUIRE(live.valid());
+            REQUIRE(gs.contains("same_cycle_checkpoint_bytes"));
+            const auto source = live.base().bound_output();
+            const auto continuous_history = format_same_cycle_dict<Dict>(source.data_view());
+            const auto continuous_delta = capture_delta(live.base());
+
+            TSOutput continuous_replica{source.schema()};
+            seed_same_cycle_replica<Dict>(continuous_replica.data_view(), now - 3 * MIN_TD, now - 2 * MIN_TD);
+            apply_delta(continuous_replica.view(now), continuous_delta.view());
+            const auto continuous_replica_state = format_same_cycle_dict<Dict>(continuous_replica.data_view());
+
+            const auto saved = gs.get("same_cycle_checkpoint_bytes").checked_as<Str>();
+            const auto image = decode_graph_checkpoint(saved);
+            TSOutput restored{source.schema()};
+            auto restored_data = restored.data_view();
+            restore_ts_checkpoint(restored_data, *image.nodes.front().output);
+            CHECK_FALSE(restored_data.has_current_value());
+            CHECK(restored_data.as_dict().size() == 0);
+
+            write_same_cycle_entry_data<Dict>(restored_data, now, Int{1}, Int{104});
+            const auto restored_history = format_same_cycle_dict<Dict>(restored_data);
+
+            TSInput restored_input{TSInputBuilderFactory::checked_builder_for(
+                *source.schema(), TSEndpointSchema::peered(source.schema()))};
+            restored_input.view(nullptr, now).bind_output(restored.view(now));
+            const auto restored_delta = capture_delta(restored_input.view(nullptr, now));
+
+            TSOutput restored_replica{source.schema()};
+            seed_same_cycle_replica<Dict>(restored_replica.data_view(), now - 3 * MIN_TD, now - 2 * MIN_TD);
+            apply_delta(restored_replica.view(now), restored_delta.view());
+            const auto restored_replica_state = format_same_cycle_dict<Dict>(restored_replica.data_view());
+
+            const Str expected_state =
+                std::is_same_v<Dict, SwitchWindowDict> ? Str{"{1:[104]}"} : Str{"{1:{10:[104]}}"};
+            CHECK(continuous_history == expected_state);
+            CHECK(restored_history == continuous_history);
+            CHECK(delta_carries_window_replacement<Dict>(continuous_delta, Int{1}));
+            CHECK(delta_carries_window_replacement<Dict>(restored_delta, Int{1}));
+            CHECK(continuous_delta.view().as_bundle().at("removed").as_set().contains(Value{Int{2}}.view()));
+            CHECK(restored_delta.view().equals(continuous_delta.view()));
+            CHECK(continuous_replica_state == expected_state);
+            CHECK(restored_replica_state == continuous_replica_state);
+
+            const bool ok = restored_history == continuous_history &&
+                            restored_delta.view().equals(continuous_delta.view()) &&
+                            restored_replica_state == expected_state &&
+                            delta_carries_window_replacement<Dict>(restored_delta, Int{1});
+            out.set(ok);
+        }
+    };
+
+    template <typename Dict>
+    struct SameCycleCellZero
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto selected = compiled::switch_(
+                w, reload_key.erased(), std::array{step.erased()},
+                {{Value{Int{1}}, compile_subgraph<SameCycleWithdrawalBranch<Dict>>(w)}},
+                std::nullopt, /*reload_on_ticked=*/true);
+            return wire<CompareSameCycleWithdrawalCheckpoint<Dict>>(
+                w, Port<void>{w, std::move(selected)}.as<Dict>(), step);
+        }
+    };
+
+    struct SameCyclePeerCell
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> /*reload_key*/, Port<TS<Int>> /*step*/)
+        {
+            return wire<stdlib::const_, TS<Bool>>(w, true);
+        }
+    };
+
+    template <typename Dict>
+    struct SameCycleMeshCell
+    {
+        static constexpr auto name = "same_cycle_mesh_cell";
+
+        static Port<TS<Bool>> compose(Wiring &w, NamedPort<"key", TS<Int>> cell_key,
+                                      Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto out = compiled::switch_(
+                w, cell_key.erased(), std::array{reload_key.erased(), step.erased()},
+                {{Value{Int{0}}, compile_subgraph<SameCycleCellZero<Dict>>(w)},
+                 {Value{Int{1}}, compile_subgraph<SameCyclePeerCell>(w)}});
+            return Port<void>{w, std::move(out)}.as<TS<Bool>>();
+        }
+    };
+
+    struct ReadMeshCellZeroResult
+    {
+        static constexpr auto name = "read_mesh_cell_zero_result";
+
+        static void eval(In<"cells", TSD<Int, TS<Bool>>> cells, Out<TS<Bool>> out)
+        {
+            if (cells.contains(Int{0}) && cells[Int{0}].valid() && cells[Int{0}].modified())
+            {
+                out.set(cells[Int{0}].value());
+            }
+        }
+    };
+
+    template <typename Dict>
+    struct SwitchSameCycleRemovalCheckpoint
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TSS<Int>> keys, Port<TS<Int>> reload_key, Port<TS<Int>> step)
+        {
+            auto meshed = wire<stdlib::mesh_>(
+                              w, fn<SameCycleMeshCell<Dict>>(), reload_key, step, arg<"__keys__">(keys))
+                              .template as<TSD<Int, TS<Bool>>>();
+            return wire<ReadMeshCellZeroResult>(w, meshed);
         }
     };
 
@@ -1352,6 +2003,327 @@ namespace
             return wire<stdlib::sample>(w, trigger, next).as<TS<Int>>();
         }
     };
+
+    template <Int Extra>
+    struct AddConfigured
+    {
+        static void eval(In<"pulse", TS<Int>> pulse, Out<TS<Int>> out) { out.set(pulse.value() + Extra); }
+    };
+
+    struct ConfiguredChoice
+    {
+        static constexpr auto name = "configured_choice";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pulse)
+        {
+            const Int visits = w.global_state().get_as<Int>("visits");
+            w.global_state().set("visits", Value{visits + 1});
+            if (visits == 0) { return wire<AddConfigured<100>>(w, pulse); }
+            return wire<AddConfigured<200>>(w, pulse);
+        }
+    };
+
+    struct ReadVisitsBranch
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>)
+        {
+            return wire<stdlib::const_, TS<Int>>(w, w.global_state().get_as<Int>("visits"));
+        }
+    };
+
+    Port<TS<Int>> compose_configured_switch(Wiring &w, Port<TS<Bool>> enabled, Port<TS<Int>> pulse)
+    {
+        if (!w.global_state().contains("visits")) { w.global_state().set("visits", Value{Int{0}}); }
+        SwitchBranchGraph configured;
+        configured.key = Value{Bool{true}};
+        configured.boundary = boundary_of<ConfiguredChoice>();
+        configured.compose = [](Wiring &live) { return compile_subgraph<ConfiguredChoice>(live); };
+        configured.checkpoint_signature = "configured-choice-v1";
+        std::vector<SwitchBranchGraph> branches;
+        branches.push_back(std::move(configured));
+        SwitchBranchGraph sampled;
+        sampled.boundary = boundary_of<ReadVisitsBranch>();
+        sampled.compose = [](Wiring &live) { return compile_subgraph<ReadVisitsBranch>(live); };
+        sampled.checkpoint_signature = "read-visits-v1";
+        return Port<void>{w, compiled::switch_(w, enabled.erased(), std::array{pulse.erased()}, std::move(branches),
+            std::move(sampled))}.as<TS<Int>>();
+    }
+
+    struct ConfiguredSwitchGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> enabled, Port<TS<Int>> pulse)
+        {
+            return compose_configured_switch(w, enabled, pulse);
+        }
+    };
+
+    struct ConfiguredSwitchStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> enabled, Port<TS<Int>> pulse)
+        {
+            return compose_configured_switch(w, enabled, pulse);
+        }
+    };
+
+    struct ConfiguredSwitchComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> enabled, Port<TS<Int>> pulse)
+        {
+            return stdlib::component<ConfiguredSwitchStrategy>(w, "configured-switch", enabled, pulse);
+        }
+    };
+
+    template <int Mode>
+    struct AggregateReadChoice
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pulse)
+        {
+            const std::size_t entries = [&] {
+                if constexpr (Mode == 0) { return w.global_state().size(); }
+                else if constexpr (Mode == 1) { return w.global_state().as_value().view().as_map().size(); }
+                else if constexpr (Mode == 2) { return w.global_state().is_prepared("visits") ? std::size_t{1} : std::size_t{0}; }
+                else {
+                    GlobalState empty;
+                    w.global_state().copy_from(empty.view());
+                    return w.global_state().size();
+                }
+            }();
+            if (entries != 0) { return wire<AddConfigured<100>>(w, pulse); }
+            return wire<AddConfigured<200>>(w, pulse);
+        }
+    };
+
+    template <int Mode>
+    struct AggregateReadSwitchGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> enabled, Port<TS<Int>> pulse)
+        {
+            w.global_state().set("visits", Value{Int{0}});
+            SwitchBranchGraph branch;
+            branch.key = Value{Bool{true}};
+            branch.boundary = boundary_of<AggregateReadChoice<Mode>>();
+            branch.compose = [](Wiring &live) { return compile_subgraph<AggregateReadChoice<Mode>>(live); };
+            branch.checkpoint_signature = "aggregate-read-v1";
+            std::vector<SwitchBranchGraph> branches;
+            branches.push_back(std::move(branch));
+            return Port<void>{w, compiled::switch_(w, enabled.erased(), std::array{pulse.erased()},
+                std::move(branches))}.as<TS<Int>>();
+        }
+    };
+
+    template <typename G>
+    SwitchBranchGraph deferred_test_branch(Value key, std::string signature)
+    {
+        SwitchBranchGraph branch;
+        branch.key = std::move(key);
+        branch.boundary = boundary_of<G>();
+        branch.compose = [](Wiring &live) { return compile_subgraph<G>(live); };
+        branch.checkpoint_signature = std::move(signature);
+        return branch;
+    }
+
+    template <Int Extra>
+    struct AddConfiguredBranch
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pulse)
+        {
+            return wire<AddConfigured<Extra>>(w, pulse);
+        }
+    };
+
+    template <bool Deferred>
+    struct RecoveryLocalStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key, Port<TS<Int>> pulse, Port<TS<Int>> other)
+        {
+            std::vector<SwitchBranchGraph> branches;
+            if constexpr (Deferred) { branches.push_back(deferred_test_branch<AddConfiguredBranch<100>>(Value{Bool{true}}, "local-v1")); }
+            else { branches.push_back({Value{Bool{true}}, compile_subgraph<AddConfiguredBranch<100>>(w)}); }
+            auto selected = compiled::switch_(w, key.erased(), std::array{pulse.erased()}, std::move(branches));
+            return wire<stdlib::add_>(w, Port<void>{w, std::move(selected)}.as<TS<Int>>(), other).as<TS<Int>>();
+        }
+    };
+
+    template <bool Deferred>
+    struct RecoveryLocalComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key, Port<TS<Int>> pulse, Port<TS<Int>> other)
+        {
+            return stdlib::component<RecoveryLocalStrategy<Deferred>>(w, "local-recovery", key, pulse, other);
+        }
+    };
+
+    template <bool Deferred>
+    struct RecoveryRefComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Str>> key)
+        {
+            std::vector<SwitchBranchGraph> branches{
+                {Value{Str{"ref"}}, compile_subgraph<ConstOneRef>(w)}};
+            if constexpr (Deferred) { branches.push_back(deferred_test_branch<ConstTwo>(Value{Str{"value"}}, "ref-value-v1")); }
+            else { branches.push_back({Value{Str{"value"}}, compile_subgraph<ConstTwo>(w)}); }
+            return Port<void>{w, compiled::switch_(w, key.erased(), {}, std::move(branches))}.as<TS<Int>>();
+        }
+    };
+
+    template <bool Deferred>
+    struct RecoveryRefRoot
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Str>> key)
+        {
+            return stdlib::component<RecoveryRefComponent<Deferred>>(w, "ref-recovery", key);
+        }
+    };
+
+    using RecoveryDict = TSD<Str, TS<Int>>;
+
+    struct MappedForwardingBranch
+    {
+        static Port<RecoveryDict> compose(Wiring &w, Port<RecoveryDict> values)
+        {
+            return wire<stdlib::map_>(w, fn<AddConfiguredBranch<0>>(), values).as<RecoveryDict>();
+        }
+    };
+
+    struct ReadMappedPlusOther
+    {
+        static void eval(In<"values", RecoveryDict> values, In<"other", TS<Int>> other, Out<TS<Int>> out)
+        {
+            out.set(values.at(Str{"a"}).value() + other.value());
+        }
+    };
+
+    template <bool Preserve>
+    struct DeferredForwardingStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key, Port<RecoveryDict> values, Port<TS<Int>> other)
+        {
+            auto branch = deferred_test_branch<MappedForwardingBranch>(Value{Bool{true}}, "forwarding-v1");
+            branch.boundary.preserve_terminal = Preserve;
+            std::vector<SwitchBranchGraph> branches;
+            branches.push_back(std::move(branch));
+            auto selected = compiled::switch_(w, key.erased(), std::array{values.erased()}, std::move(branches));
+            return wire<ReadMappedPlusOther>(w, Port<void>{w, std::move(selected)}.as<RecoveryDict>(), other);
+        }
+    };
+
+    template <bool Preserve>
+    struct DeferredForwardingComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key, Port<RecoveryDict> values, Port<TS<Int>> other)
+        {
+            return stdlib::component<DeferredForwardingStrategy<Preserve>>(w, "forwarding-recovery", key, values, other);
+        }
+    };
+
+    struct RejectedForwardingStrategy
+    {
+        static Port<SwitchSignalBundle> compose(Wiring &w, Port<TS<Bool>> key,
+                                                Port<TS<Int>> p1, Port<TS<Str>> p2)
+        {
+            auto branch = deferred_test_branch<ForwardingBundleBranch>(Value{Bool{true}}, "forwarding-rejection-v1");
+            std::vector<SwitchBranchGraph> branches;
+            branches.push_back(std::move(branch));
+            return Port<void>{w, compiled::switch_(w, key.erased(),
+                std::array{p1.erased(), p2.erased()}, std::move(branches))}.as<SwitchSignalBundle>();
+        }
+    };
+
+    struct RejectedForwardingComponent
+    {
+        static Port<SwitchSignalBundle> compose(Wiring &w, Port<TS<Bool>> key,
+                                                Port<TS<Int>> p1, Port<TS<Str>> p2)
+        {
+            return stdlib::component<RejectedForwardingStrategy>(w, "forwarding-rejection", key, p1, p2);
+        }
+    };
+
+    struct PrecompiledPassThroughStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key, Port<TS<Int>> pulse, Port<TS<Int>> other)
+        {
+            std::vector<SwitchBranchGraph> branches{{Value{Bool{true}}, compile_subgraph<PassThrough>(w)}};
+            auto selected = compiled::switch_(w, key.erased(), std::array{pulse.erased()}, std::move(branches));
+            return wire<stdlib::add_>(w, Port<void>{w, std::move(selected)}.as<TS<Int>>(), other).as<TS<Int>>();
+        }
+    };
+
+    struct PrecompiledPassThroughComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key, Port<TS<Int>> pulse, Port<TS<Int>> other)
+        {
+            return stdlib::component<PrecompiledPassThroughStrategy>(w, "pass-through-recovery", key, pulse, other);
+        }
+    };
+
+    struct PreparedEntryChoice
+    {
+        static Port<TS<Int>> compose(Wiring &w)
+        {
+            w.prepare_global_entry("prep_key", value_type_for_wiring(scalar_descriptor<Int>::value_meta()));
+            return wire<stdlib::const_, TS<Int>>(w, Int{7});
+        }
+    };
+
+    struct PreparedEntryStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key)
+        {
+            std::vector<SwitchBranchGraph> branches;
+            branches.push_back(deferred_test_branch<PreparedEntryChoice>(Value{Bool{true}}, "prepared-entry-v1"));
+            return Port<void>{w, compiled::switch_(w, key.erased(), {}, std::move(branches))}.as<TS<Int>>();
+        }
+    };
+
+    struct PreparedEntryComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key)
+        {
+            return stdlib::component<PreparedEntryStrategy>(w, "prepared-entry-recovery", key);
+        }
+    };
+
+    CompiledSubGraph compose_checkpoint_a(Wiring &w) { return compile_subgraph<ConstOne>(w); }
+    CompiledSubGraph compose_checkpoint_b(Wiring &w) { return compile_subgraph<ConstTwo>(w); }
+
+    template <bool UseB>
+    struct FunctionPointerStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key)
+        {
+            SwitchBranchGraph branch;
+            branch.key = Value{Bool{true}};
+            branch.boundary = boundary_of<ConstOne>();
+            branch.compose = UseB ? &compose_checkpoint_b : &compose_checkpoint_a;
+            branch.checkpoint_signature = UseB ? "function-b-v1" : "function-a-v1";
+            std::vector<SwitchBranchGraph> branches;
+            branches.push_back(std::move(branch));
+            return Port<void>{w, compiled::switch_(w, key.erased(), {}, std::move(branches))}.as<TS<Int>>();
+        }
+    };
+
+    template <bool UseB>
+    struct FunctionPointerComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key)
+        {
+            return stdlib::component<FunctionPointerStrategy<UseB>>(w, "function-pointer-recovery", key);
+        }
+    };
+
+    EvalNodeRunOptions switch_run_window(std::size_t begin, std::size_t end)
+    {
+        return {.start_time = MIN_ST + MIN_TD * static_cast<Int>(begin),
+                .end_time = MIN_ST + MIN_TD * static_cast<Int>(end)};
+    }
+
+    template <typename T>
+    std::vector<std::optional<T>> switch_input_slice(const std::vector<std::optional<T>> &input,
+                                                     std::size_t begin, std::size_t end)
+    {
+        return {input.begin() + static_cast<std::ptrdiff_t>(begin),
+                input.begin() + static_cast<std::ptrdiff_t>(end)};
+    }
 }  // namespace
 
 TEST_CASE("switch_: the key selects the branch and a swap samples the held input")
@@ -1938,7 +2910,8 @@ TEST_CASE("compiled switch: a dictionary replaces its branch's window entries")
 }
 
 TEMPLATE_TEST_CASE("compiled switch: window deltas replay across branch changes", "[switch]",
-                   CountSwitchWindow, DurationSwitchWindow, SwitchWindowBundle, SwitchWindowList)
+                   CountSwitchWindow, DurationSwitchWindow, SwitchWindowBundle, SwitchWindowList,
+                   SwitchWindowDict, DurationSwitchWindowDict)
 {
     using namespace hgraph;
     using Graph = CompiledSwitchReplay<TestType>;
@@ -1965,6 +2938,222 @@ TEST_CASE("compiled switch: dictionary window deltas replay on same-cycle key re
                  values<Bool>(true, true, true, true, true, true));
 }
 
+TEST_CASE("compiled switch: a delta copy of a dictionary of windows survives a silent selection")
+{
+    using namespace hgraph;
+    CHECK_OUTPUT(eval_node<SwitchBookDeltaReplay>(values<Int>(1, none, 2, none), values<Int>(1, 2, -1, 4)),
+                 values<Str>("1", "1,2", none, "104"));
+}
+
+TEMPLATE_TEST_CASE("compiled switch: delta-only copies of window dictionaries match live across silent selections",
+                   "[switch]", SwitchWindowDict, DurationSwitchWindowDict, SwitchWindowBundleDict,
+                   SwitchWindowListDict, NestedSwitchWindowDict)
+{
+    using namespace hgraph;
+    using Graph = CompiledSwitchDictDeltaOnly<TestType>;
+    using ChainedGraph = CompiledSwitchDictDeltaOnly<TestType, true>;
+    const auto clock = values<Int>(0, 1, 2, 3, 4, 5, 6);
+    const auto expected_single = [](Str s) -> Str {
+        if constexpr (std::is_same_v<TestType, SwitchWindowBundleDict>) { return s + "|" + s; }
+        else if constexpr (std::is_same_v<TestType, SwitchWindowListDict>)
+        {
+            const auto n = std::stoi(s);
+            return s + "|" + std::to_string(n + 1000);
+        }
+        else { return s; }
+    };
+    const auto expected_pair = [](Str a, Str b) -> Str {
+        if constexpr (std::is_same_v<TestType, SwitchWindowBundleDict>) { return a + "," + b + "|" + b; }
+        else if constexpr (std::is_same_v<TestType, SwitchWindowListDict>)
+        {
+            const auto na = std::stoi(a), nb = std::stoi(b);
+            return a + "," + b + "|" + std::to_string(na + 1000) + "," + std::to_string(nb + 1000);
+        }
+        else { return a + "," + b; }
+    };
+
+    SECTION("full window, silent switch, rewrite, and reselect")
+    {
+        const auto keys = values<Int>(1, none, 2, none, none, 1, none);
+        const auto samples = values<Int>(1, 2, -1, 4, 5, -1, 6);
+        const auto expected = values<Str>(expected_single("1"), expected_pair("1", "2"), "invalid held",
+                                          expected_single("104"), expected_pair("104", "105"), "invalid held",
+                                          expected_single("6"));
+        CHECK_OUTPUT(eval_node<Graph>(keys, samples, clock), expected);
+        CHECK_OUTPUT(eval_node<ChainedGraph>(keys, samples, clock), expected);
+    }
+    SECTION("incomplete window and consecutive silent selections")
+    {
+        const auto keys = values<Int>(1, 2, 3, none, none, 1, none);
+        const auto samples = values<Int>(1, -1, -1, 4, 5, -1, 6);
+        const auto expected = values<Str>(expected_single("1"), "invalid held", none,
+                                          expected_single("204"), expected_pair("204", "205"), "invalid held",
+                                          expected_single("6"));
+        CHECK_OUTPUT(eval_node<Graph>(keys, samples, clock), expected);
+    }
+}
+
+TEST_CASE("compiled switch: a delta copy of a multi-key window dictionary drops retired keys on next publication")
+{
+    using namespace hgraph;
+    const auto clock = values<Int>(0, 1, 2, 3, 4, 5);
+
+    SECTION("rewriting one key drops unrewritten retired keys before later reuse")
+    {
+        const auto branches = values<Int>(1, none, none, 2, none, none);
+        const auto keys = values<Int>(1, 2, 1, -1, 1, 2);
+        const auto samples = values<Int>(1, 20, 2, -1, 4, 5);
+        const auto expected = values<Str>("{1:1}", "{1:1;2:20}", "{1:1,2;2:20}", "invalid held",
+                                          "{1:104}", "{1:104;2:105}");
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ReplaySwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ForwardSwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+    }
+    SECTION("writing a new key drops all retired keys and subsequent reuse starts fresh")
+    {
+        const auto branches = values<Int>(1, none, none, 2, none, none);
+        const auto keys = values<Int>(1, 2, 1, -1, 3, 1);
+        const auto samples = values<Int>(1, 20, 2, -1, 4, 5);
+        const auto expected = values<Str>("{1:1}", "{1:1;2:20}", "{1:1,2;2:20}", "invalid held",
+                                          "{3:104}", "{1:105;3:104}");
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ReplaySwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ForwardSwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+    }
+    SECTION("publishing an empty dictionary drops all retired keys")
+    {
+        const auto branches = values<Int>(1, none, 2, none, none, none);
+        const auto keys = values<Int>(1, 2, -1, 0, 1, 2);
+        const auto samples = values<Int>(1, 20, -1, 0, 4, 5);
+        const auto expected = values<Str>("{1:1}", "{1:1;2:20}", "invalid held", "{}",
+                                          "{1:104}", "{1:104;2:105}");
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ReplaySwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyBookReplay<ForwardSwitchDeltaOnly>>(branches, keys, samples, clock), expected);
+    }
+    SECTION("map_ over a switched dictionary rebuilds cleanly after a silent selection")
+    {
+        stdlib::register_standard_operators();
+        const auto branches = values<Int>(1, none, none, 2, none, none);
+        const auto keys = values<Int>(1, 2, 1, -1, 1, 2);
+        const auto samples = values<Int>(1, 20, 2, -1, 4, 5);
+        CHECK_OUTPUT(eval_node<SwitchBookMapped>(branches, keys, samples, clock),
+                     values<Str>("{1:1}", "{1:1;2:20}", "{1:1,2;2:20}", "{}", "{1:104}", "{1:104;2:105}"));
+    }
+}
+
+TEST_CASE("compiled switch: a dictionary with no prior published entries publishes an ordinary first arrival")
+{
+    using namespace hgraph;
+    SECTION("previous branch never published")
+    {
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyFirstDelta>(values<Int>(1, 2), values<Int>(-1, 1), values<Int>(-1, 3)),
+                     values<Bool>(none, true));
+    }
+    SECTION("previous branch removed its own entry before the switch")
+    {
+        CHECK_OUTPUT(eval_node<SwitchMultiKeyFirstDelta>(
+                         values<Int>(1, none, 2, none), values<Int>(1, 1, -1, 1), values<Int>(1, -1, -1, 4)),
+                     values<Bool>(true, false, none, true));
+    }
+}
+
+TEST_CASE("compiled switch: a checkpointed dictionary owes its replacement after a silent selection",
+          "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    CHECK_OUTPUT(eval_node<SwitchMultiKeyCheckpoint>(
+                     values<Int>(1, none, none, 2), values<Int>(1, 2, 1, -1), values<Int>(1, 20, 2, -1)),
+                 values<Bool>(none, none, none, true));
+}
+
+TEMPLATE_TEST_CASE(
+    "compiled switch: a key removed in the withdrawal cycle normalizes across checkpoint to match continuous execution",
+    "[checkpoint][switch]", SwitchWindowDict, NestedSwitchWindowDict)
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(eval_node<SwitchSameCycleRemovalCheckpoint<TestType>>(
+                     values<Value>(set_delta<Int>({Int{0}}, {}), none, none, none),
+                     values<Int>(1, none, 1, none),
+                     values<Int>(0, 1, 2, 3)),
+                 values<Bool>(none, none, none, true));
+}
+
+TEST_CASE("TSD checkpoint: malformed pending-replacement images are refused before mutation", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    const auto *schema = schema_descriptor<SwitchWindowDict>::ts_meta();
+    TSOutput source{schema};
+    auto source_data = source.data_view();
+    {
+        auto dict = source_data.as_dict();
+        auto child = dict.begin_mutation(MIN_ST).at(Value{Int{1}}.view());
+        child.as_window().begin_mutation(MIN_ST).push(Value{Int{1}}.view());
+    }
+    const auto withdraw = MIN_ST + MIN_TD;
+    {
+        auto base = capture_ts_checkpoint(source_data);
+        CHECK_FALSE(base.payload.has_value());
+    }
+    // Capture a valid pending-replacement image by driving a real silent switch.
+    TSCheckpointImage valid_pending;
+    {
+        TSOutput target{schema};
+        auto tdata = target.data_view();
+        auto child = tdata.as_dict().begin_mutation(MIN_ST).at(Value{Int{1}}.view());
+        child.as_window().begin_mutation(MIN_ST).push(Value{Int{1}}.view());
+        // Ordinary invalidate must NOT produce a pending-replacement payload.
+        REQUIRE(tdata.begin_mutation(withdraw).invalidate());
+        const auto ordinary = capture_ts_checkpoint(tdata);
+        CHECK_FALSE(ordinary.payload.has_value());
+        CHECK(ordinary.keys.empty());
+    }
+    // Craft pending-replacement image from scratch and mutate each invariant.
+    valid_pending.schema = schema;
+    valid_pending.last_modified_time = MIN_DT;
+    valid_pending.key_set_last_modified_time = MIN_DT;
+    valid_pending.payload = Value{true};
+    valid_pending.slot_capacity = 1;
+    valid_pending.slots = {0};
+    valid_pending.keys = {Value{Int{1}}};
+    valid_pending.published = {true};
+    TSCheckpointImage child_image;
+    child_image.schema = schema->element_ts();
+    child_image.last_modified_time = MIN_DT;
+    valid_pending.children = {std::move(child_image)};
+
+    {
+        TSOutput ok_target{schema};
+        auto ok_data = ok_target.data_view();
+        restore_ts_checkpoint(ok_data, valid_pending);
+        CHECK_FALSE(ok_data.has_current_value());
+        CHECK(ok_data.as_dict().size() == 0);
+    }
+
+    for (int error = 0; error <= 6; ++error)
+    {
+        auto broken = valid_pending;
+        if (error == 0) { broken.payload = Value{Int{1}}; }
+        if (error == 1) { broken.payload = Value{false}; }
+        if (error == 2) { broken.last_modified_time = withdraw; }
+        if (error == 3) { broken.key_set_last_modified_time = withdraw; }
+        if (error == 4)
+        {
+            broken.slots.clear();
+            broken.keys.clear();
+            broken.children.clear();
+            broken.published.clear();
+            broken.free_slots = {0};
+        }
+        if (error == 5) { broken.published[0] = false; }
+        if (error == 6) { broken.children[0].last_modified_time = withdraw; }
+
+        TSOutput target{schema};
+        auto target_data = target.data_view();
+        CHECK_THROWS_AS(restore_ts_checkpoint(target_data, broken), std::invalid_argument);
+        CHECK_FALSE(target_data.has_current_value());
+        CHECK(target_data.as_dict().size() == 0);
+    }
+}
+
 TEST_CASE("compiled switch: a checkpointed window owes its replacement after a silent selection")
 {
     using namespace hgraph;
@@ -1986,4 +3175,291 @@ TEST_CASE("compiled switch: sink case and fallback can take the selector")
     const auto keys = values<Str>(Str{"one"}, Str{"two"});
     CHECK_OUTPUT(eval_node<CompiledSinkSwitch>(keys), keys);
     CHECK(switch_sink_values == std::vector<Str>{"one", "two"});
+}
+
+TEST_CASE("compiled switch: deferred branches compose against live global state on each activation")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    CHECK_OUTPUT(eval_node<ConfiguredSwitchGraph>(
+                     values<Bool>(false, true, true, false, true),
+                     values<Int>(0, 0, 0, 0, 0)),
+                 values<Int>(0, 100, 100, 1, 200));
+}
+
+TEST_CASE("compiled switch: deferred branches reject aggregate global-state reads")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    SECTION("size")
+    {
+        CHECK_THROWS_WITH(eval_node<AggregateReadSwitchGraph<0>>(values<Bool>(true), values<Int>(0)),
+                          Catch::Matchers::ContainsSubstring("aggregate GlobalState"));
+    }
+    SECTION("as_value")
+    {
+        CHECK_THROWS_WITH(eval_node<AggregateReadSwitchGraph<1>>(values<Bool>(true), values<Int>(0)),
+                          Catch::Matchers::ContainsSubstring("aggregate GlobalState"));
+    }
+    SECTION("is_prepared")
+    {
+        CHECK_THROWS_WITH(eval_node<AggregateReadSwitchGraph<2>>(values<Bool>(true), values<Int>(0)),
+                          Catch::Matchers::ContainsSubstring("aggregate GlobalState"));
+    }
+    SECTION("copy_from")
+    {
+        CHECK_THROWS_WITH(eval_node<AggregateReadSwitchGraph<3>>(values<Bool>(true), values<Int>(0)),
+                          Catch::Matchers::ContainsSubstring("aggregate GlobalState"));
+    }
+}
+
+TEST_CASE("compiled switch: deferred branch checkpoints recover every activation cut", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const auto enabled = values<Bool>(false, true, true, false, true);
+    const auto pulses = values<Int>(0, 0, 0, 0, 0);
+    const auto expected = values<Int>(0, 100, 100, 1, 200);
+
+    for (std::size_t cut = 1; cut < enabled.size(); ++cut)
+    {
+        INFO("checkpoint after input index " << cut - 1);
+        GlobalContext context;
+        std::optional<ComponentCheckpoint> completed;
+        std::size_t commits = 0;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "configured-switch",
+            .load = [&] { return completed; },
+            .commit = [&](const auto &image) {
+                std::string bytes;
+                encode_component_checkpoint(image, bytes);
+                completed = decode_component_checkpoint(bytes);
+                ++commits;
+            }});
+
+        CHECK_OUTPUT(eval_node_with_options<ConfiguredSwitchComponent>(
+                         switch_run_window(0, cut),
+                         switch_input_slice(enabled, 0, cut),
+                         switch_input_slice(pulses, 0, cut)),
+                     switch_input_slice(expected, 0, cut));
+        REQUIRE(completed);
+        CHECK_OUTPUT(eval_node_with_options<ConfiguredSwitchComponent>(
+                         switch_run_window(cut, enabled.size()),
+                         switch_input_slice(enabled, cut, enabled.size()),
+                         switch_input_slice(pulses, cut, pulses.size())),
+                     switch_input_slice(expected, cut, expected.size()));
+        CHECK(commits == 2);
+    }
+}
+
+TEST_CASE("compiled switch: Local recovery preserves the owned value for downstream consumers", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const auto check = []<bool Deferred> {
+        GlobalContext context;
+        std::optional<ComponentCheckpoint> completed;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "local-recovery", .load = [&] { return completed; },
+            .commit = [&](const auto &image) { completed = image; }});
+        CHECK_OUTPUT(eval_node_with_options<RecoveryLocalComponent<Deferred>>(
+                         switch_run_window(0, 1), values<Bool>(true), values<Int>(10), values<Int>(0)),
+                     values<Int>(110));
+        REQUIRE(completed);
+        CHECK_OUTPUT(eval_node_with_options<RecoveryLocalComponent<Deferred>>(
+                         switch_run_window(1, 2), values<Bool>(none), values<Int>(none), values<Int>(5)),
+                     values<Int>(115));
+    };
+    SECTION("precompiled") { check.operator()<false>(); }
+    SECTION("deferred") { check.operator()<true>(); }
+}
+
+TEST_CASE("compiled switch: RefCopy recovery restores tokens without rebinding or ticking", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const auto check = []<bool Deferred>(Str key, Int expected) {
+        GlobalContext context;
+        std::optional<ComponentCheckpoint> completed;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "ref-recovery", .load = [&] { return completed; },
+            .commit = [&](const auto &image) { completed = image; }});
+        CHECK_OUTPUT(eval_node_with_options<RecoveryRefRoot<Deferred>>(
+                         switch_run_window(0, 1), values<Str>(key)), values<Int>(expected));
+        REQUIRE(completed);
+        CHECK_OUTPUT(eval_node_with_options<RecoveryRefRoot<Deferred>>(
+                         switch_run_window(1, 2), values<Str>(none)), values<Int>(none));
+    };
+    SECTION("active REF") { check.operator()<true>(Str{"ref"}, Int{1}); }
+    SECTION("deferred plain value") { check.operator()<true>(Str{"value"}, Int{2}); }
+    SECTION("precompiled plain value") { check.operator()<false>(Str{"value"}, Int{2}); }
+}
+
+TEST_CASE("compiled switch: deferred forwarding terminals require preservation and recover downstream", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    SECTION("missing declaration is rejected")
+    {
+        GlobalContext context;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "forwarding-rejection", .commit = [](const auto &) {}});
+        CHECK_THROWS_WITH(eval_node_with_options<RejectedForwardingComponent>(
+                              switch_run_window(0, 1), values<Bool>(true), values<Int>(25), values<Str>("x")),
+                          Catch::Matchers::ContainsSubstring("preserve_terminal"));
+    }
+    SECTION("preserved terminal restores downstream output")
+    {
+        GlobalContext context;
+        std::optional<ComponentCheckpoint> completed;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "forwarding-recovery", .load = [&] { return completed; },
+            .commit = [&](const auto &image) { completed = image; }});
+        CHECK_OUTPUT(eval_node_with_options<DeferredForwardingComponent<true>>(
+                         switch_run_window(0, 1), values<Bool>(true),
+                         values<Value>(dict_delta<Str, TS<Int>>({{"a", 25}})), values<Int>(0)),
+                     values<Int>(25));
+        REQUIRE(completed);
+        CHECK_OUTPUT(eval_node_with_options<DeferredForwardingComponent<true>>(
+                         switch_run_window(1, 2), values<Bool>(none), values<Value>(none), values<Int>(5)),
+                     values<Int>(30));
+    }
+}
+
+TEST_CASE("compiled switch: precompiled pass-through recovery has a managed terminal identity", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    GlobalContext context;
+    std::optional<ComponentCheckpoint> completed;
+    configure_component_recovery(context.state().view(), {
+        .component_id = "pass-through-recovery", .load = [&] { return completed; },
+        .commit = [&](const auto &image) { completed = image; }});
+    CHECK_OUTPUT(eval_node_with_options<PrecompiledPassThroughComponent>(
+                     switch_run_window(0, 1), values<Bool>(true), values<Int>(10), values<Int>(0)),
+                 values<Int>(10));
+    REQUIRE(completed);
+    CHECK_OUTPUT(eval_node_with_options<PrecompiledPassThroughComponent>(
+                     switch_run_window(1, 2), values<Bool>(none), values<Int>(none), values<Int>(5)),
+                 values<Int>(15));
+}
+
+TEST_CASE("compiled switch: prepared entries replay onto a fresh recovery context", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const auto run = [](std::size_t begin, const std::vector<std::optional<Bool>> &keys) {
+        Wiring w;
+        auto key = wire<stdlib::replay_impl, TS<Bool>>(w, Str{"key"});
+        auto output = PreparedEntryComponent::compose(w, key);
+        wire<stdlib::null_sink>(w, output);
+        GraphBuilder builder = std::move(w).finish();
+        set_replay_values(builder.global_state(), "key", keys);
+        GraphExecutorBuilder executor_builder;
+        executor_builder.graph_builder(std::move(builder))
+            .start_time(MIN_ST + MIN_TD * static_cast<Int>(begin))
+            .end_time(MIN_ST + MIN_TD * static_cast<Int>(begin + keys.size()));
+        auto executor = executor_builder.make_executor();
+        executor.view().run();
+        CHECK(executor.view().graph().global_state().is_prepared("prep_key"));
+    };
+    std::optional<ComponentCheckpoint> completed;
+    {
+        GlobalContext context;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "prepared-entry-recovery", .load = [&] { return completed; },
+            .commit = [&](const auto &image) { completed = image; }});
+        run(0, values<Bool>(true));
+    }
+    REQUIRE(completed);
+    {
+        GlobalContext context;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "prepared-entry-recovery", .load = [&] { return completed; },
+            .commit = [&](const auto &image) { completed = image; }});
+        run(1, values<Bool>(none));
+    }
+}
+
+TEST_CASE("compiled switch: deferred function identity is stable for plain function pointers", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    std::optional<ComponentCheckpoint> completed;
+    {
+        GlobalContext context;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "function-pointer-recovery", .load = [&] { return completed; },
+            .commit = [&](const auto &image) { completed = image; }});
+        CHECK_OUTPUT(eval_node_with_options<FunctionPointerComponent<false>>(
+                         switch_run_window(0, 1), values<Bool>(true)), values<Int>(1));
+    }
+    REQUIRE(completed);
+    {
+        GlobalContext context;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "function-pointer-recovery", .load = [&] { return completed; },
+            .commit = [](const auto &) {}});
+        CHECK_THROWS_WITH(eval_node_with_options<FunctionPointerComponent<true>>(
+                              switch_run_window(1, 2), values<Bool>(none)),
+                          Catch::Matchers::ContainsSubstring("incompatible component"));
+    }
+}
+
+TEST_CASE("compiled switch: custom checkpoint state is validated", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const auto capture = []<bool Deferred> {
+        GlobalContext context;
+        std::optional<ComponentCheckpoint> completed;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "local-recovery", .load = [&] { return completed; },
+            .commit = [&](const auto &image) { completed = image; }});
+        CHECK_OUTPUT(eval_node_with_options<RecoveryLocalComponent<Deferred>>(
+                         switch_run_window(0, 1), values<Bool>(true), values<Int>(10), values<Int>(0)),
+                     values<Int>(110));
+        REQUIRE(completed);
+        return completed;
+    };
+    const auto restore = []<bool Deferred>(const std::optional<ComponentCheckpoint> &completed,
+                                           std::string_view expected) {
+        GlobalContext context;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "local-recovery", .load = [&] { return completed; },
+            .commit = [](const auto &) {}});
+        CHECK_THROWS_WITH(eval_node_with_options<RecoveryLocalComponent<Deferred>>(
+                              switch_run_window(1, 2), values<Bool>(none), values<Int>(none), values<Int>(5)),
+                          Catch::Matchers::ContainsSubstring(std::string{expected}));
+    };
+    const auto mutate_switch = [](ComponentCheckpoint &checkpoint, auto &&mutation) {
+        for (auto &node : checkpoint.graph.nodes) {
+            if (!node.custom.children.empty()) {
+                mutation(node.custom);
+                return;
+            }
+        }
+        FAIL("switch checkpoint child not found");
+    };
+
+    SECTION("precompiled branch rejects composition state")
+    {
+        auto completed = capture.operator()<false>();
+        mutate_switch(*completed, [](NodeCheckpointState &state) { state.payload = Value{Int{1}}; });
+        restore.operator()<false>(completed, "precompiled switch child has unexpected composition state");
+    }
+    SECTION("deferred branch rejects non-map state")
+    {
+        auto completed = capture.operator()<true>();
+        mutate_switch(*completed, [](NodeCheckpointState &state) { state.payload = Value{Int{1}}; });
+        restore.operator()<true>(completed, "deferred switch child requires a composition-state map");
+    }
+    SECTION("unexpected endpoints are rejected")
+    {
+        auto completed = capture.operator()<false>();
+        mutate_switch(*completed, [](NodeCheckpointState &state) { state.endpoints.emplace_back(); });
+        restore.operator()<false>(completed, "switch image has unexpected endpoints");
+    }
 }

@@ -650,7 +650,7 @@ namespace hgraph::ts_data_plan_factory_detail
                         const auto &store = storage(memory);
                         return index < store.size() || (index < store.retained_size() && store.delta_time() == now);
                     },
-                    .discard_contents = [](const void *, void *memory, DateTime now) {
+                    .discard_contents = [](const void *, void *memory, DateTime now, bool) {
                         storage(memory).discard_contents(now);
                     },
                 };

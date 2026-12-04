@@ -401,11 +401,11 @@ namespace hgraph
                 if (!selected(node)) { continue; }
                 require(node);
                 if (aliased_output(node) && graph.is_root() &&
-                    !(node.checkpoint_ops().supported && !node.checkpoint_ops().captures_output))
+                    !(node.checkpoint_ops().supported && !captures_output(node, node.checkpoint_ops())))
                 {
                     throw std::runtime_error("component checkpoint: root output aliases require reference recovery support");
                 }
-                if (node.has_output() && node.checkpoint_ops().captures_output && !aliased_output(node) &&
+                if (node.has_output() && captures_output(node, node.checkpoint_ops()) && !aliased_output(node) &&
                     !ts_checkpoint_eligible(node.output(graph.evaluation_time()).data_view(), &reference_context))
                 {
                     throw std::runtime_error("component checkpoint: unsupported output " +
@@ -426,7 +426,7 @@ namespace hgraph
                 }
                 if (shape_only) { image.nodes.push_back(std::move(item)); continue; }
                 const auto time = graph.evaluation_time();
-                if (!inventory_only && node.has_output() && node.checkpoint_ops().captures_output && !aliased_output(node))
+                if (!inventory_only && node.has_output() && captures_output(node, node.checkpoint_ops()) && !aliased_output(node))
                 {
                     item.output.emplace(capture_ts_checkpoint(node.output(time).data_view(), &reference_context));
                 }
@@ -546,7 +546,7 @@ namespace hgraph
                 auto node = graph.node_at(i);
                 if (!selected(node)) { continue; }
                 auto &item = image.nodes.at(ordinal++);
-                if (node.has_output() && node.checkpoint_ops().captures_output && !aliased_output(node))
+                if (node.has_output() && captures_output(node, node.checkpoint_ops()) && !aliased_output(node))
                     item.output = capture_ts_checkpoint(node.output(time).data_view(), &reference_context);
                 if (node.has_error_output()) { item.error = capture_ts_checkpoint(node.error_output(time).data_view(), &reference_context); }
                 if (node.has_recordable_state())
@@ -594,7 +594,7 @@ namespace hgraph
                 {
                     throw std::runtime_error("component checkpoint: incompatible node '" + node_id(node) + "'");
                 }
-                const bool owns_output = node.has_output() && node.checkpoint_ops().captures_output && !aliased_output(node);
+                const bool owns_output = node.has_output() && captures_output(node, node.checkpoint_ops()) && !aliased_output(node);
                 const auto ingress = ingress_source(node, start);
                 if (saved.output.has_value() != owns_output || saved.error.has_value() != node.has_error_output() ||
                     saved.recordable_state.has_value() != node.has_recordable_state() ||

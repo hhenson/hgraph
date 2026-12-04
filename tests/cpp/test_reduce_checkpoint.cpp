@@ -573,3 +573,297 @@ TEST_CASE("reduce checkpoint rejects a version-1 image of a lifted reduce and st
         check.template operator()<ReduceComponent<TSD<Int, TS<Int>>>>(initial, next, 112, 302);
     }
 }
+
+namespace
+{
+    struct CheckpointAddCombiner
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> lhs, Port<TS<Int>> rhs)
+        {
+            return wire<stdlib::add_>(w, lhs, rhs).as<TS<Int>>();
+        }
+    };
+
+    template <typename Collection, compiled::ReduceZeroPolicy Policy>
+    struct CompiledPolicyStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, NamedPort<"values", Collection> input,
+                                     NamedPort<"zero", TS<Int>> zero)
+        {
+            return {w, compiled::reduce_(w, input.erased(), compile_subgraph<CheckpointAddCombiner>(w),
+                                         zero.erased(), compiled::ReduceOrder::Associative, Policy)};
+        }
+    };
+
+    template <typename Collection, compiled::ReduceZeroPolicy Policy>
+    struct CompiledPolicyComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<Collection> input, Port<TS<Int>> zero)
+        {
+            return stdlib::component<CompiledPolicyStrategy<Collection, Policy>>(w, "strategy", input, zero);
+        }
+    };
+}  // namespace
+
+TEST_CASE("reduce checkpoint preserves empty-only zero policy across every cut and rejects policy mismatch",
+          "[checkpoint][reduce][associative-reduce-1925]")
+{
+    stdlib::register_standard_operators();
+    compare_every_cut<CompiledPolicyComponent<TSD<Int, TS<Int>>, compiled::ReduceZeroPolicy::EmptyOnly>>(
+        values<Value>(dict_delta<Int, TS<Int>>({}),
+                      dict_delta<Int, TS<Int>>({{0, 2}}),
+                      dict_delta<Int, TS<Int>>({{1, 7}}),
+                      dict_delta<Int, TS<Int>>({}, {1}),
+                      dict_delta<Int, TS<Int>>({}, {0}),
+                      dict_delta<Int, TS<Int>>({{1, 5}})),
+        values<Int>(none, none, 0, none, none, none));
+    compare_every_cut<CompiledPolicyComponent<TSL<TS<Int>>, compiled::ReduceZeroPolicy::EmptyOnly>>(
+        values<Value>(dynamic_list_delta<TS<Int>>({}, {}, 2),
+                      dynamic_list_delta<TS<Int>>({{0, 2}}, {}, 2),
+                      dynamic_list_delta<TS<Int>>({{1, 7}}, {}, 2),
+                      dynamic_list_delta<TS<Int>>({}, {1}, 2),
+                      dynamic_list_delta<TS<Int>>({}, {0}, 2),
+                      dynamic_list_delta<TS<Int>>({{1, 5}}, {}, 2)),
+        values<Int>(none, none, 0, none, none, none));
+
+    GlobalContext context;
+    std::optional<ComponentCheckpoint> saved;
+    configure_component_recovery(context.state().view(), {
+        .component_id = "strategy",
+        .load = [&] { return saved; },
+        .commit = [&](const auto &image) { saved = image; }});
+    using CombineComp = CompiledPolicyComponent<TSD<Int, TS<Int>>, compiled::ReduceZeroPolicy::CombineSingleton>;
+    using EmptyOnlyComp = CompiledPolicyComponent<TSD<Int, TS<Int>>, compiled::ReduceZeroPolicy::EmptyOnly>;
+    CHECK_OUTPUT(eval_node_with_options<CombineComp>(interval(0, 1),
+                                                     values<Value>(dict_delta<Int, TS<Int>>({{0, 2}})),
+                                                     values<Int>(10)),
+                 values<Int>(12));
+    REQUIRE(saved.has_value());
+    CHECK_THROWS(eval_node_with_options<EmptyOnlyComp>(interval(1, 2),
+                                                       values<Value>(dict_delta<Int, TS<Int>>({{1, 7}})),
+                                                       values<Int>(none)));
+}
+
+namespace
+{
+    struct StatefulSetSum
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> lhs, Port<TS<Int>> rhs)
+        {
+            return wire<StatefulSum>(w, lhs, rhs);
+        }
+    };
+
+    struct StatefulStrSetPick
+    {
+        static void eval(In<"lhs", TS<Str>> lhs, In<"rhs", TS<Str>> rhs,
+                         RecordableState<Calls> state, Out<TS<Str>> output)
+        {
+            ++evaluations;
+            auto count = state.field<"count">();
+            const Int next = count.valid() ? count.value().checked_as<Int>() + 1 : 1;
+            count.set(next);
+            const Str &chosen = lhs.value() < rhs.value() ? lhs.value() : rhs.value();
+            output.set(chosen + ":" + std::to_string(next));
+        }
+    };
+
+    struct StatefulStrSetCombiner
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Str>> lhs, Port<TS<Str>> rhs)
+        {
+            return wire<StatefulStrSetPick>(w, lhs, rhs);
+        }
+    };
+
+    template <compiled::ReduceZeroPolicy Policy>
+    struct CompiledSetStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, NamedPort<"values", TSS<Int>> input,
+                                     NamedPort<"zero", TS<Int>> zero)
+        {
+            return {w, compiled::reduce_(w, input.erased(), compile_subgraph<StatefulSetSum>(w),
+                                         zero.erased(), compiled::ReduceOrder::Associative, Policy)};
+        }
+    };
+
+    template <compiled::ReduceZeroPolicy Policy>
+    struct CompiledSetComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TSS<Int>> input, Port<TS<Int>> zero)
+        {
+            return stdlib::component<CompiledSetStrategy<Policy>>(w, "strategy", input, zero);
+        }
+    };
+
+    struct CompiledUnseededSetStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, NamedPort<"values", TSS<Int>> input)
+        {
+            return {w, compiled::reduce_(w, input.erased(), compile_subgraph<StatefulSetSum>(w))};
+        }
+    };
+
+    struct CompiledUnseededSetComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TSS<Int>> input)
+        {
+            return stdlib::component<CompiledUnseededSetStrategy>(w, "strategy", input);
+        }
+    };
+
+    struct CompiledStrSetStrategy
+    {
+        static Port<TS<Str>> compose(Wiring &w, NamedPort<"values", TSS<Str>> input,
+                                     NamedPort<"zero", TS<Str>> zero)
+        {
+            return {w, compiled::reduce_(w, input.erased(), compile_subgraph<StatefulStrSetCombiner>(w),
+                                         zero.erased(), compiled::ReduceOrder::Associative,
+                                         compiled::ReduceZeroPolicy::EmptyOnly)};
+        }
+    };
+
+    struct CompiledStrSetComponent
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TSS<Str>> input, Port<TS<Str>> zero)
+        {
+            return stdlib::component<CompiledStrSetStrategy>(w, "strategy", input, zero);
+        }
+    };
+
+    struct HoldSetReduceRef
+    {
+        static void eval(In<"value", REF<TS<Int>>, InputValidity::Unchecked> value, Out<REF<TS<Int>>> out)
+        {
+            if (value.valid()) { out.set(value.value()); }
+        }
+    };
+
+    struct ForwardRefToSetReduceStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, NamedPort<"values", TSS<Int>> input)
+        {
+            Port<TS<Int>> reduced{w, compiled::reduce_(w, input.erased(), compile_subgraph<StatefulSetSum>(w))};
+            Port<REF<TS<Int>>> ref = wire<HoldSetReduceRef>(w, reduced).as<REF<TS<Int>>>();
+            return Port<TS<Int>>{w, ref.erased()};
+        }
+    };
+
+    struct ForwardRefToSetReduceComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TSS<Int>> input)
+        {
+            return stdlib::component<ForwardRefToSetReduceStrategy>(w, "strategy", input);
+        }
+    };
+
+    struct SetPassLeft
+    {
+        static Port<TS<Int>> compose(Wiring &, Port<TS<Int>> left, Port<TS<Int>>) { return left; }
+    };
+
+    struct PassLeftSetStrategy
+    {
+        static Port<TS<Int>> compose(Wiring &w, NamedPort<"values", TSS<Int>> input)
+        {
+            return {w, compiled::reduce_(w, input.erased(), compile_subgraph<SetPassLeft>(w))};
+        }
+    };
+
+    struct PassLeftSetComponent
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TSS<Int>> input)
+        {
+            return stdlib::component<PassLeftSetStrategy>(w, "strategy", input);
+        }
+    };
+}  // namespace
+
+TEST_CASE("reduce checkpoint preserves TSS stateful combiners, leaf times, and policies across every cut",
+          "[checkpoint][reduce][associative-reduce-1926]")
+{
+    stdlib::register_standard_operators();
+    const auto int_events = values<Value>(set_delta<Int>({}, {}),
+                                          set_delta<Int>({2}, {}),
+                                          set_delta<Int>({7, 3}, {}),
+                                          set_delta<Int>({5}, {3}),
+                                          none,
+                                          set_delta<Int>({}, {5, 7}),
+                                          set_delta<Int>({}, {2}),
+                                          set_delta<Int>({4, 9}, {}));
+    compare_every_cut<CompiledSetComponent<compiled::ReduceZeroPolicy::CombineSingleton>>(
+        int_events, values<Int>(0, none, none, none, none, none, 1, none));
+    compare_every_cut<CompiledSetComponent<compiled::ReduceZeroPolicy::EmptyOnly>>(
+        int_events, values<Int>(none, none, 0, none, none, none, 1, none));
+    compare_every_cut<CompiledUnseededSetComponent>(int_events);
+    compare_every_cut<ForwardRefToSetReduceComponent>(int_events);
+
+    compare_every_cut<CompiledStrSetComponent>(
+        values<Value>(set_delta<Str>({}, {}),
+                      set_delta<Str>({"b"}, {}),
+                      set_delta<Str>({"a", "c"}, {}),
+                      set_delta<Str>({}, {"a"}),
+                      set_delta<Str>({}, {"b", "c"}),
+                      set_delta<Str>({"d"}, {})),
+        values<Str>("z", none, none, none, none, none));
+
+    // Reject policy mismatch and invalid set leaf timestamps on restore.
+    GlobalContext context;
+    std::optional<ComponentCheckpoint> saved;
+    configure_component_recovery(context.state().view(), {
+        .component_id = "strategy",
+        .load = [&] { return saved; },
+        .commit = [&](const auto &image) { saved = image; }});
+    using CombineSetComp = CompiledSetComponent<compiled::ReduceZeroPolicy::CombineSingleton>;
+    using EmptyOnlySetComp = CompiledSetComponent<compiled::ReduceZeroPolicy::EmptyOnly>;
+    CHECK_OUTPUT(eval_node_with_options<CombineSetComp>(interval(0, 1),
+                                                        values<Value>(set_delta<Int>({2}, {})),
+                                                        values<Int>(10)),
+                 values<Int>(130));
+    REQUIRE(saved.has_value());
+    CHECK_THROWS(eval_node_with_options<EmptyOnlySetComp>(interval(1, 2),
+                                                          values<Value>(set_delta<Int>({7}, {})),
+                                                          values<Int>(none)));
+
+    auto tampered = *saved;
+    bool updated_time = false;
+    for (auto &node : tampered.graph.nodes)
+    {
+        if (!node.custom.payload.has_value() || !node.custom.payload.view().is_tuple()) { continue; }
+        const auto tuple = node.custom.payload.as_tuple();
+        if (tuple.size() != 2 || !tuple.at(0).is_list() || !tuple.at(1).is_list()) { continue; }
+        const auto old_meta = tuple.at(1).as_list();
+        if (old_meta.size() < 8) { continue; }
+        ListBuilder meta{TypeRegistry::instance().scalar_type<Int>()};
+        for (std::size_t i = 0; i + 1 < old_meta.size(); ++i) { meta.push_back(old_meta.at(i)); }
+        meta.push_back(Int{0});  // MIN_DT is invalid for a live set leaf.
+        BundleBuilder payload{ValuePlanFactory::instance().type_for(node.custom.payload.schema())};
+        payload.set(0, Value{tuple.at(0)});
+        payload.set(1, meta.build());
+        node.custom.payload = payload.build();
+        updated_time = true;
+        break;
+    }
+    REQUIRE(updated_time);
+    saved = tampered;
+    CHECK_THROWS_WITH(eval_node_with_options<CombineSetComp>(interval(1, 2),
+                                                             values<Value>(set_delta<Int>({7}, {})),
+                                                             values<Int>(none)),
+                      Catch::Matchers::ContainsSubstring("reduce checkpoint set leaf time is invalid"));
+}
+
+TEST_CASE("reduce checkpoint preserves TSS pass-through leaf identity without spurious re-ticks across every cut",
+          "[checkpoint][reduce][associative-reduce-1926]")
+{
+    stdlib::register_standard_operators();
+    // hgraph#1977 regression: on the pre-#1978 worktree the pass-left TSS
+    // shape nondeterministically re-published the unchanged aggregate when a
+    // second key arrived (actual [99, 2, none, 7] vs expected [99, 2, 2, 7]).
+    // The forwarded root resolves to the same leaf source across the add, so
+    // the add-7 cycle publishes none -- through every checkpoint cut as well,
+    // where the restored no-combiner set leaves keep their source identity.
+    const auto events = values<Value>(set_delta<Int>({}, {}), set_delta<Int>({2}, {}),
+                                      set_delta<Int>({7}, {}), set_delta<Int>({}, {2}));
+    CHECK_OUTPUT(eval_node<PassLeftSetComponent>(events), values<Int>(none, 2, none, 7));
+    compare_every_cut<PassLeftSetComponent>(events);
+}

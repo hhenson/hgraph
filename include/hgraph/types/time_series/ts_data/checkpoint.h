@@ -87,6 +87,8 @@ namespace hgraph
      * Transient deltas are deliberately absent: resume starts AFTER the cut.
      * Removed collection entries are normalized to erased; free_slots retains
      * the resulting allocator order so future inserted keys keep stable slots.
+     * An invalid dictionary image whose payload is ``true`` instead carries the
+     * retired slots and removal mask owed by a silent replacement withdrawal.
      *
      * Durable encoders serialize schema identity (not this process-local pointer),
      * every timestamp, the value payloads and the recursive structural metadata.

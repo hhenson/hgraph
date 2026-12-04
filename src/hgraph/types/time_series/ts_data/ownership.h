@@ -49,7 +49,7 @@ namespace hgraph::detail
             [](const void *, const void *, std::size_t, DateTime) noexcept { return true; };
         /** Discard this owner's dynamic membership after invalidating its children.
             Fixed shapes and borrowed projections keep their storage topology. */
-        void (*discard_contents)(const void *, void *, DateTime) = nullptr;
+        void (*discard_contents)(const void *, void *, DateTime, bool publish_replacement) = nullptr;
         /** Some leaves retain private history across standalone invalidation.
             A replacement may require their next delta to start a new history. */
         void (*discard_child_history)(const void *, void *, DateTime now, bool publish_replacement) noexcept = nullptr;

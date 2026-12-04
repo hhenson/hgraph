@@ -5,6 +5,8 @@
 #include <hgraph/runtime/node_error.h>
 #include <hgraph/types/graph_wiring_core.h>
 
+#include <functional>
+
 namespace hgraph
 {
     struct NestedServiceRank
@@ -73,6 +75,8 @@ namespace hgraph
         std::vector<WiringPortRef> captured_inputs{};
         /** Service endpoint sources supplied by the graph that owns this child. */
         std::vector<NestedServiceInput> external_service_inputs{};
+        /** Global entries declared during a live activation compile. */
+        PreparedGlobalTypes prepared_global_entries{};
     };
 
     namespace subgraph_wiring_detail
@@ -248,11 +252,49 @@ namespace hgraph
             &parent, {}, std::forward_as_tuple(std::forward<ScalarArgs>(scalar_args)...));
     }
 
+    struct SubGraphBoundary
+    {
+        std::vector<const TSValueTypeMetaData *> input_schemas{};
+        const TSValueTypeMetaData               *output_schema{nullptr};
+        bool                                     preserve_terminal{false};
+    };
+
+    template <typename G>
+    [[nodiscard]] SubGraphBoundary boundary_of()
+    {
+        using sig    = StaticGraphSignature<G>;
+        using params = typename sig::param_types;
+        SubGraphBoundary boundary;
+        boundary.input_schemas.reserve(sig::input_count());
+        [&]<std::size_t... I>(std::index_sequence<I...>) {
+            (
+                [&] {
+                    using P = std::remove_cvref_t<std::tuple_element_t<I, params>>;
+                    if constexpr (graph_wiring_detail::is_port<P>::value)
+                    {
+                        static_assert(!graph_wiring_detail::is_erased_port<P>::value,
+                                      "boundary_of<G>: a sub-graph boundary Port must carry a concrete schema");
+                        boundary.input_schemas.push_back(schema_descriptor<typename P::schema>::ts_meta());
+                    }
+                }(),
+                ...);
+        }(std::make_index_sequence<sig::param_count()>{});
+        if constexpr (!std::is_void_v<typename sig::output_type>)
+        {
+            boundary.output_schema = schema_descriptor<typename sig::output_type::schema>::ts_meta();
+        }
+        return boundary;
+    }
+
     struct SwitchBranchGraph
     {
         Value key;
         CompiledSubGraph graph;
         bool takes_key{false};
+        SubGraphBoundary boundary{};
+        std::function<CompiledSubGraph(Wiring &)> compose{};
+        /** Stable application-owned identity recorded in component checkpoints. */
+        std::string checkpoint_signature{};
     };
 
     enum class MapKeyArg : std::uint8_t { None, First };
@@ -295,13 +337,22 @@ namespace hgraph
             std::span<const std::size_t> multiplexed, CompiledSubGraph child,
             MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
 
-        /** An associative reduction accepts a same-element zero or leaves an empty collection invalid.
-         * Ordered reduction requires a live zero. An integer-keyed dictionary or dynamic list uses it
-         * as the seed, while a fixed list uses it as the default for each invalid position. */
+        /** An associative reduction combines live dictionary, list, or set elements. It accepts a
+         * same-element zero (``TS<K>`` for ``TSS<K>``) or leaves an empty collection invalid.
+         * With ``ReduceZeroPolicy::CombineSingleton`` (default), a supplied zero also enters the
+         * singleton combiner as ``combiner(value, zero)``, matching the ``reduce`` operator contract.
+         * With ``ReduceZeroPolicy::EmptyOnly``, a supplied zero supplies only the empty-collection
+         * result; a single valid element forwards directly without invoking the combiner or waiting
+         * for ``zero`` to become valid.
+         * Ordered reduction requires a live zero and supports integer-keyed dictionaries and lists
+         * (not sets). An integer-keyed dictionary or dynamic list uses zero as the seed, while a
+         * fixed list uses it as the default for each invalid position. */
         enum class ReduceOrder : std::uint8_t { Associative, Ordered };
+        enum class ReduceZeroPolicy : std::uint8_t { CombineSingleton, EmptyOnly };
         [[nodiscard]] HGRAPH_EXPORT WiringPortRef reduce_(Wiring &w, WiringPortRef collection,
             CompiledSubGraph combiner, std::optional<WiringPortRef> zero = {},
-            ReduceOrder order = ReduceOrder::Associative);
+            ReduceOrder order = ReduceOrder::Associative,
+            ReduceZeroPolicy zero_policy = ReduceZeroPolicy::CombineSingleton);
 
         /** A dictionary mesh has the same child arguments and broadcast rules as map_. Its child
          * may read another instance with mesh_peer, including through a nested child graph. */

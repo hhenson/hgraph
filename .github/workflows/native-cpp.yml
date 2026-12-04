@@ -65,14 +65,7 @@ jobs:
           echo "HGRAPH_TEST_PARALLELISM=$tests" >> "$GITHUB_ENV"
           echo "CMAKE_BUILD_PARALLEL_LEVEL=$workers" >> "$GITHUB_ENV"
       - name: Enable shared compiler cache
-        uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
-        with:
-          version: ${{ runner.environment == 'self-hosted' && 'v0.16.0' || 'v0.15.0' }}
-      - name: Start compiler cache before parallel compilation
-        if: runner.environment == 'self-hosted'
-        run: |
-          sccache --stop-server || true
-          sccache --start-server
+        uses: ./.github/actions/native-compiler-cache
       # setup-python hard-codes a hosted account's tool-cache path on macOS.
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         if: runner.os != 'macOS' || runner.environment != 'self-hosted'
@@ -234,9 +227,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Enable shared compiler cache
-        uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
-        with:
-          version: v0.15.0
+        uses: ./.github/actions/native-compiler-cache
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
@@ -311,9 +302,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Enable shared compiler cache
-        uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
-        with:
-          version: v0.15.0
+        uses: ./.github/actions/native-compiler-cache
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
@@ -392,14 +381,7 @@ jobs:
           echo "HGRAPH_TEST_PARALLELISM=$tests" >> "$GITHUB_ENV"
           echo "CMAKE_BUILD_PARALLEL_LEVEL=$workers" >> "$GITHUB_ENV"
       - name: Enable shared compiler cache
-        uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
-        with:
-          version: ${{ runner.environment == 'self-hosted' && 'v0.16.0' || 'v0.15.0' }}
-      - name: Start compiler cache before parallel compilation
-        if: runner.environment == 'self-hosted'
-        run: |
-          sccache --stop-server || true
-          sccache --start-server
+        uses: ./.github/actions/native-compiler-cache
       - name: Configure GCC 14
         shell: bash
         run: |

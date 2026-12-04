@@ -273,6 +273,16 @@ namespace hgraph
             throw std::logic_error("TSOutputView::clear_forwarding_target requires a forwarding output view");
         }
         const TSOutputHandle previous = forwarding_target();
+        auto *link = detail::mutable_target_link_storage(data_);
+        if (link != nullptr && link->tracks_producer() && evaluation_time_ != MIN_DT)
+        {
+            // A running clear is a withdrawal (P3): it goes through the move
+            // record, re-points the links that follow, and keeps this
+            // output's own stamp as the owner's clear always did.
+            link->unbind_structural(evaluation_time_);
+            if (previous.bound()) { link->record_target_modified(evaluation_time_); }
+            return;
+        }
         detail::unbind_target_link(data_);
         if (evaluation_time_ != MIN_DT && previous.bound())
         {
@@ -295,11 +305,15 @@ namespace hgraph
 
         auto *link = detail::mutable_target_link_storage(data_);
         if (link == nullptr) { throw std::logic_error("Forwarding output has no target-link storage"); }
-        const auto *target_schema = schema();
-        if (target_schema != nullptr &&
-            (target_schema->kind == TSTypeKind::TSS || target_schema->kind == TSTypeKind::TSD))
+        if (link->tracks_producer())
         {
+            // The withdrawal goes through the move record (P3, P4): it
+            // re-points the links that follow and wakes them once. An
+            // explicit owner clear is also a modification of this output
+            // itself, exactly as the keyed kinds read it.
+            const bool was_bound = link->bound();
             link->unbind_structural(evaluation_time_);
+            if (was_bound) { link->record_target_modified(evaluation_time_); }
             return;
         }
 

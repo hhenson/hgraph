@@ -1914,6 +1914,20 @@ namespace hgraph::ts_input_seams
         return detail::target_link_target_view(context, memory);
     }
 
+    TSDataView target_link_previous_target_view(const void *context, const void *memory)
+    {
+        const auto *link = detail::target_link_for(context, memory);
+        return link != nullptr ? link->previous_target_view() : TSDataView{};
+    }
+
+    TSDataView target_link_producer_view(const void *context, const void *memory)
+    {
+        const auto *link = detail::target_link_for(context, memory);
+        return link != nullptr && link->producer_output().bound()
+                   ? link->producer_output().data_view()
+                   : TSDataView{};
+    }
+
     TSOutputView target_link_delta_target(const void *context, const TSOutputView &output)
     {
         return detail::target_link_delta_target(context, output);

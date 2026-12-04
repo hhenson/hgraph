@@ -953,6 +953,23 @@ namespace
         }
     };
 
+    // P10: a SIGNAL read at the end of the chain is O(1) in the chain's depth.
+    struct ReadChainSignal
+    {
+        static void eval(In<"clock", TS<Int>> clock, In<"signal", SIGNAL, InputActivity::Passive, InputValidity::Unchecked> signal,
+                         Out<TS<Int>> out) {
+            out.set(signal.modified() ? clock.value() + 1 : clock.value());
+        }
+    };
+
+    struct KeyedSwitchChainRead
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<N> clock, Port<N> select, Port<Book> first, Port<Book> alternate,
+                                     Scalar<"length", Int> length) {
+            return wire<ReadChainSignal>(w, clock, KeyedSwitchChain::compose(w, select, first, alternate, length));
+        }
+    };
+
     TEST_CASE("Direct keyed switch-chain growth, tick and move scale with link count", "[.][keyed-forwarding-scaling]") {
         stdlib::register_standard_operators();
         using Clock                                        = std::chrono::steady_clock;
@@ -964,6 +981,9 @@ namespace
         const auto                        alternate_values = values<Value>(alternate);
         std::vector<std::optional<Int>>   moving_choice{0};
         std::vector<std::optional<Value>> ticking_values{first};
+        std::vector<std::optional<Int>> read_clock_values;
+        for (Int i = 0; i <= 8 * iterations; ++i) { read_clock_values.emplace_back(i); }
+        const auto &read_clock = read_clock_values;
         for (Int i = 0; i < iterations; ++i) {
             moving_choice.emplace_back((i + 1) % 2);
             ticking_values.emplace_back(dict_delta<Int, N>({{0, i + 5}}));
@@ -981,9 +1001,24 @@ namespace
             const double growth = elapsed(links, idle_choice, idle_values, 1);
             const double ticks  = elapsed(links, idle_choice, ticking_values, ticking_values.size());
             const double moves  = elapsed(links, moving_choice, idle_values, moving_choice.size());
+            // An idle cycle reads the chain's SIGNAL: the clock ticks, the chain does not. The
+            // read run is timed against a one-cycle run of the same graph, best of three.
+            const auto read_run = [&](const std::vector<std::optional<Int>> &clock) {
+                double best = 0;
+                for (int repeat = 0; repeat < 3; ++repeat) {
+                    const auto   start  = Clock::now();
+                    const auto   result = eval_node<KeyedSwitchChainRead>(clock, idle_choice, idle_values, alternate_values, links);
+                    const double ns     = std::chrono::duration<double, std::nano>(Clock::now() - start).count();
+                    REQUIRE(result.size() == clock.size());
+                    best = repeat == 0 ? ns : std::min(best, ns);
+                }
+                return best;
+            };
+            const double read_ns = (read_run(read_clock) - read_run({0})) / static_cast<double>(read_clock.size() - 1);
             std::cout << "keyed_switch_chain links=" << links << " growth_us_per_link=" << growth / (1000.0 * n)
                       << " tick_ns_per_link=" << (ticks - growth) / (iterations * n)
-                      << " move_ns_per_link=" << (moves - growth) / (iterations * n) << '\n';
+                      << " move_ns_per_link=" << (moves - growth) / (iterations * n)
+                      << " signal_read_ns=" << read_ns << '\n';
         }
     }
 

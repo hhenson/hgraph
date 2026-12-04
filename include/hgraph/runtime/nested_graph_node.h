@@ -35,6 +35,7 @@ namespace hgraph
         /// switch/dispatch wiring so the runtime copies or peers the terminal
         /// without probing its schema kind.
         bool output_terminal_is_reference{false};
+        PreparedGlobalTypes prepared_global_entries{};
     };
 
     struct HGRAPH_CLASS_EXPORT SingleNestedGraphNodeOptions

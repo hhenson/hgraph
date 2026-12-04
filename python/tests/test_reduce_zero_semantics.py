@@ -341,6 +341,37 @@ def test_ordered_reduce_retarget_keeps_a_deduplicated_output_quiet():
     ]
 
 
+@pytest.mark.parametrize("is_associative", [False, True], ids=["ordered", "associative"])
+def test_reduce_publishes_a_re_pointed_bundle_zero_on_an_empty_collection(is_associative):
+    """hgraph#1928: the associative form decided from the zero's root handle, which a
+    bundle zero behind a reference keeps while its fields follow the reference."""
+
+    class Seed(hg.TimeSeriesSchema):
+        a: TS[int]
+        b: TS[int]
+
+    seed = hg.TSB[Seed]
+    book = TSD[int, seed]
+
+    @graph
+    def pick_left(accumulator: seed, member: seed) -> seed:
+        return accumulator
+
+    @graph
+    def fold(values: book, left: seed, right: seed, choose_right: TS[bool]) -> seed:
+        return hg.reduce(
+            pick_left, values, hg.if_then_else(choose_right, right, left), is_associative=is_associative
+        )
+
+    assert eval_node(
+        fold,
+        [{}],
+        [{"a": 10, "b": 20}, {"a": 11}],
+        [{"a": 30, "b": 40}],
+        [False, True, False],
+    ) == [{"a": 10, "b": 20}, {"a": 30, "b": 40}, {"a": 11, "b": 20}]
+
+
 @pytest.mark.parametrize("members", [{}, {0: 1}])
 def test_ordered_reduce_retarget_samples_each_quiet_field_of_a_passed_through_zero(members):
     class Seed(hg.TimeSeriesSchema):

@@ -61,11 +61,12 @@ namespace
     }
 
     enum class Trust { Environment, Path, Pem };
-    inline Trust trust{};
-    inline bool  requested{};
-    inline bool  succeeded{};
-    inline bool  failed{};
-    inline Int   failure_code{};
+    inline Trust    trust{};
+    inline bool     requested{};
+    inline bool     succeeded{};
+    inline bool     failed{};
+    inline Int      failure_code{};
+    inline DateTime response_time{MIN_DT};
 
     struct TlsRequest
     {
@@ -84,6 +85,7 @@ namespace
             auto response = result.template field<"response">();
             auto failure  = result.template field<"failure">();
             if (response.valid()) {
+                response_time = node.graph().evaluation_time();
                 succeeded = response.base().value().as_bundle().at("status").checked_as<Int>() == 200;
                 node.graph().executor().request_stop();
             }
@@ -97,7 +99,7 @@ namespace
 
     struct TlsLoopback
     {
-        static Port<HttpCallResult> compose(Wiring &w, Port<TS<Bool>>) {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Bool>> trigger) {
             const auto server = service::path("tls-server");
             const auto client = service::path("tls-client");
             const auto cert   = (fixtures / "localhost-cert.pem").string();
@@ -120,20 +122,34 @@ namespace
             auto request = wire<TlsRequest>(w, server_stats(w, server)).as<TS<HttpClientRequest>>();
             auto result  = http_request(w, client, http_client_call(w, request));
             static_cast<void>(wire<CaptureTlsResult>(w, result));
-            return result;
+            // CaptureTlsResult observes the sparse real-time result directly.
+            // Return only the cycle-0 trigger through eval_node so its dense
+            // output need not span real-time execution delay.
+            return trigger;
         }
     };
 
-    void test_verified_tls(Trust mode, bool valid_environment, bool expect_success) {
-        trust     = mode;
-        requested = succeeded = failed = false;
+    void test_verified_tls(Trust mode, bool valid_environment, bool expect_success, TimeDelta start_lead = TimeDelta{0}) {
+        trust         = mode;
+        requested     = succeeded = failed = false;
+        response_time = MIN_DT;
         set_ca_environment((fixtures / (valid_environment ? "localhost-cert.pem" : "missing.pem")).string());
-        const auto start = wall_now();
-        static_cast<void>(eval_node_with_options<TlsLoopback>(
-            EvalNodeRunOptions{.start_time = start, .end_time = start + TimeDelta{5'000'000}, .mode = GraphExecutorMode::RealTime},
-            std::vector<std::optional<Bool>>{true}));
+        const DateTime now   = wall_now();
+        const DateTime start = now - start_lead;
+
+        const auto trigger_ticks = eval_node_with_options<TlsLoopback>(
+            EvalNodeRunOptions{.start_time = start, .end_time = now + TimeDelta{5'000'000}, .mode = GraphExecutorMode::RealTime},
+            std::vector<std::optional<Bool>>{true});
+        require(trigger_ticks == std::vector<std::optional<Bool>>{true},
+                "eval_node did not return only the cycle-0 trigger");
         require(requested, "TLS request was never sent");
         require(succeeded == expect_success && failed != expect_success, "verified TLS did not respect CA precedence");
+        const TimeDelta dense_span_limit = MIN_TD * static_cast<Int>(max_dense_cycles);
+        if (start_lead >= dense_span_limit) {
+            require(response_time >= start &&
+                        static_cast<std::size_t>((response_time - start) / MIN_TD) >= max_dense_cycles,
+                    "delayed-start TLS response did not span past eval_node's dense cycle limit");
+        }
         // CURLE_SSL_CACERT_BADFILE: distinguish the intended configuration
         // error from an unrelated connection or certificate-verification error.
         if (!expect_success) { require(failure_code == 77, "missing CA file did not report a CA-file error"); }
@@ -151,6 +167,11 @@ int main() {
         test_verified_tls(Trust::Environment, false, false);
         test_verified_tls(Trust::Path, false, true);
         test_verified_tls(Trust::Pem, false, true);
+        // Regression (#1971): a TLS response arriving more than max_dense_cycles
+        // after start_time must still be verified without overflowing
+        // eval_node's dense output span.
+        test_verified_tls(Trust::Environment, true, true,
+                          MIN_TD * static_cast<Int>(max_dense_cycles) + 100ms);
         std::cout << "hgraph-web client TLS tests passed\n";
         return 0;
     } catch (const std::exception &error) {
