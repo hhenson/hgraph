@@ -209,9 +209,12 @@ that a sampled bind modifies (a new ``switch_`` branch, a reload, a new
 ``map_`` key) on a forwarding link that did not tick reads the followed
 output's current value as its delta, as a plain input does. A sampled
 re-point from one keyed owner to another carries the transition's removals
-in that delta: the keys the previous dictionary still showed are
-``removed`` and the newly sampled contents are ``modified``
-(``target_link_delta_to_python`` reads the transition record), exactly the
+in that delta: the previous owner's key set minus the new owner's is
+``removed`` — a shared key appears only in ``modified``, and a previously
+published key whose value is gone still counts as removed — and the newly
+sampled contents are ``modified`` (``target_link_delta_to_python`` applies
+the dictionary follower's own removed-key reconciliation,
+``TSDInputView::removed_keys``, to the transition record), exactly the
 dictionary follower's delta. The modification-time operators over a
 ``REF`` read the designation's own stamp when the selector published this
 cycle (``timestamp_ref_compute``), so a publication coincident with the

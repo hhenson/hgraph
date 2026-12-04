@@ -160,22 +160,32 @@ namespace hgraph::python_bridge
             auto target = seams::target_link_target_view(context, memory);
             const bool sampled = seams::target_link_sampled(context, memory, evaluation_time);
             // A sampled re-point carries the transition's removals (TS-18,
-            // hgraph#1964): the keys the previous keyed owner still showed
-            // are removed, and the newly sampled contents are modified. The
-            // base context serves TS, SIGNAL and REF links, whose delta is
-            // the observed output's own; the previous owner's key set lives
-            // on the link's transition record, not on the new target.
+            // hgraph#1964): the previous owner's key set minus the new
+            // owner's is removed, and the newly sampled contents are
+            // modified. The base context serves TS, SIGNAL and REF links,
+            // whose delta is the observed output's own; the previous
+            // owner's key set lives on the link's transition record, not
+            // on the new target.
             if (sampled && seams::target_link_transition(context, memory, evaluation_time))
             {
                 const auto previous = seams::target_link_previous_target_view(context, memory);
                 if (previous.valid() && previous.ops().kind == TSTypeKind::TSD)
                 {
-                    const auto  previous_dict  = previous.as_dict();
-                    const auto  previous_items = previous_dict.items();
+                    // The dictionary follower's removed-key reconciliation
+                    // (P5, TSDInputView::removed_keys): the previous owner's
+                    // key set minus the new owner's. A shared key belongs
+                    // only in ``modified``, and a previously published key
+                    // whose value is gone still counts as removed.
+                    const auto previous_dict = previous.as_dict();
+                    const auto prior_keys    = previous_dict.key_set();
+                    const auto prior_values  = prior_keys.values();
+                    const auto current      = seams::target_link_producer_view(context, memory);
+                    const bool current_is_dict = current.valid() && current.ops().kind == TSTypeKind::TSD;
                     nb::set removed;
-                    for (const auto &[key, child] : previous_items)
+                    for (const auto key : prior_values)
                     {
-                        if (child.has_current_value()) { removed.add(to_python(key)); }
+                        if (current_is_dict && current.as_dict().contains(key)) { continue; }
+                        removed.add(to_python(key));
                     }
                     nb::object whole = value_as_delta_to_python(target);
                     nb::dict   modified;
