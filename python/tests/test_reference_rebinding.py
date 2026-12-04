@@ -134,3 +134,105 @@ def test_position_reference_observes_repointing_and_ignores_value_ticks(through_
     assert hg.eval_node(changes, [True, None, False, False], [3, 4, None, 5], [10, 11]) == [
         1, None, 2, None,
     ]
+
+
+class SeedPair(hg.TimeSeriesSchema):
+    a: hg.TS[int]
+    b: hg.TS[int]
+
+
+def test_two_distinct_consumers_activating_tsb_field_on_shared_ref_and_reduce():
+    @hg.compute_node(active=("choice",), valid=("choice",))
+    def select_seed(
+        choice: hg.TS[int],
+        left: hg.REF[hg.TSB[SeedPair]],
+        right: hg.REF[hg.TSB[SeedPair]],
+    ) -> hg.REF[hg.TSB[SeedPair]]:
+        if choice.value == 0:
+            return left.value
+        if choice.value == 1:
+            return right.value
+        return hg.TimeSeriesReference.make()
+
+    @hg.compute_node(active=("arm",), valid=())
+    def consumer_plus_one(arm: hg.TS[bool], seed: hg.TSB[SeedPair]) -> hg.TS[int]:
+        if arm.modified:
+            seed.a.make_active()
+        if seed.a.valid:
+            return seed.a.value + 1
+
+    @hg.compute_node(active=("arm",), valid=())
+    def consumer_plus_two(arm: hg.TS[bool], seed: hg.TSB[SeedPair]) -> hg.TS[int]:
+        if arm.modified:
+            seed.a.make_active()
+        if seed.a.valid:
+            return seed.a.value + 2
+
+    @hg.graph
+    def shared_ref(
+        choice: hg.TS[int], left: hg.TSB[SeedPair], right: hg.TSB[SeedPair]
+    ) -> hg.TS[int]:
+        arm = hg.const(True)
+        ref = select_seed(choice, left, right)
+        return consumer_plus_one(arm, ref) + consumer_plus_two(arm, ref)
+
+    left = [{"a": 10, "b": 20}, {"a": 15}]
+    right = [{"a": 30, "b": 40}]
+    assert hg.eval_node(shared_ref, [0, None, 1], left, right) == [23, 33, 63]
+
+    @hg.graph
+    def pass_acc(acc: hg.TSB[SeedPair], member: hg.TS[int]) -> hg.TSB[SeedPair]:
+        return acc
+
+    @hg.graph
+    def shared_ordered_reduce(
+        book: hg.TSD[int, hg.TS[int]], zero: hg.TSB[SeedPair]
+    ) -> hg.TS[int]:
+        arm = hg.const(True)
+        res = hg.reduce(pass_acc, book, zero, is_associative=False, output_type=hg.TSB[SeedPair])
+        return consumer_plus_one(arm, res) + consumer_plus_two(arm, res)
+
+    zero = [{"a": 10, "b": 20}, {"a": 15}, {"a": 25}]
+    assert hg.eval_node(shared_ordered_reduce, [{}], zero) == [23, 33, 53]
+
+
+def test_ref_tsd_of_fixed_tsl_retarget_and_withdrawal():
+    DictOfPair = hg.TSD[int, Pair]
+
+    @hg.compute_node(active=("choice",), valid=("choice",))
+    def select_dict(
+        choice: hg.TS[int], left: hg.REF[DictOfPair], right: hg.REF[DictOfPair]
+    ) -> hg.REF[DictOfPair]:
+        if choice.value == 0:
+            return left.value
+        if choice.value == 1:
+            return right.value
+        return hg.TimeSeriesReference.make()
+
+    @hg.graph
+    def pass_acc(acc: DictOfPair, member: hg.TS[int]) -> DictOfPair:
+        return acc
+
+    @hg.graph
+    def direct(choice: hg.TS[int], left: DictOfPair, right: DictOfPair) -> DictOfPair:
+        return select_dict(choice, left, right)
+
+    @hg.graph
+    def via_reduce(
+        book: hg.TSD[int, hg.TS[int]], choice: hg.TS[int], left: DictOfPair, right: DictOfPair
+    ) -> DictOfPair:
+        return hg.reduce(
+            pass_acc, book, select_dict(choice, left, right), is_associative=False, output_type=DictOfPair
+        )
+
+    left = [{1: {0: 10, 1: 20}, 2: {0: 30, 1: 40}}]
+    right = [{3: {0: 300, 1: 301}}]
+    expected = [
+        {1: {0: 10, 1: 20}, 2: {0: 30, 1: 40}},
+        {1: hg.REMOVE, 2: hg.REMOVE, 3: {0: 300, 1: 301}},
+        {3: hg.REMOVE},
+        {1: {0: 10, 1: 20}, 2: {0: 30, 1: 40}},
+    ]
+    assert hg.eval_node(direct, [0, 1, 2, 0], left, right) == expected
+    assert hg.eval_node(via_reduce, [{}], [0, 1, 2, 0], left, right) == expected
+    assert hg.eval_node(via_reduce, [{0: 1}], [0, 1, 2, 0], left, right) == expected

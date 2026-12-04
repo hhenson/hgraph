@@ -239,13 +239,27 @@ namespace hgraph
 
         [[nodiscard]] TSDataView tsb_target_child_at(const TSDataView &parent, std::size_t index)
         {
-            auto bundle = parent.as_bundle();
+            const auto *link = detail::target_link_storage(parent);
+            const auto effective = link != nullptr ? link->producer_view() : parent.borrowed_ref();
+            if (!effective.valid()) { return {}; }
+            if (detail::has_input_children(effective))
+            {
+                return detail::target_child_from_input_storage(effective, index);
+            }
+            auto bundle = effective.as_bundle();
             return bundle.at(index);
         }
 
         [[nodiscard]] TSDataView tsl_target_child_at(const TSDataView &parent, std::size_t index)
         {
-            auto list = parent.as_list();
+            const auto *link = detail::target_link_storage(parent);
+            const auto effective = link != nullptr ? link->producer_view() : parent.borrowed_ref();
+            if (!effective.valid()) { return {}; }
+            if (detail::has_input_children(effective))
+            {
+                return detail::target_child_from_input_storage(effective, index);
+            }
+            auto list = effective.as_list();
             return list.at(index);
         }
 
@@ -2738,6 +2752,13 @@ namespace hgraph
 
             return TSInputChildProjection{
                 TSDataView{child.input_type, input_element_storage_memory(context, parent.data(), index)}, {}};
+        }
+
+        TSDataView target_child_from_input_storage(const TSDataView &parent, std::size_t index)
+        {
+            auto projection = input_child_projection(parent, index);
+            return projection.target_link.valid() ? std::move(projection.target_link)
+                                                  : std::move(projection.visible);
         }
 
         void TSInputSchedulingNotifier::notify(DateTime modified_time)

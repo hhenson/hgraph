@@ -562,22 +562,33 @@ the same rule for the parent's own delta. It is true for the set and dict
 policies alone: every other kind has no value once invalid, and the window
 policy's capture throws on a removal-only tick.
 
-- ``TSInputView::delta_value()``: when the position's LINK was modified
-  after the target's own last tick (a from-REF retarget bound an
+- ``TSInputView::delta_value()``: when the position's LINK (or an interior
+  endpoint link / ancestor sampled transition along a target path) was
+  modified after the target's own last tick (a from-REF retarget bound an
   already-valid output), the delta IS the current value — the target's
   delta storage belongs to an older cycle.
-- ``InputDataCursor``: positions with their OWN link storage
-  (``target_node == nullptr``) blend the link's tracking into
-  ``modified()``/``last_modified_time()``. Descents within a root link
-  tree do NOT blend the root's (shared) tracking — that would mark every
-  sibling modified.
+- ``InputDataCursor``: root target positions (``is_target_root()``) blend
+  the root link's tracking into ``modified()``/``last_modified_time()``.
+  Descents within a root link tree do NOT blend the root's (shared)
+  tracking — that would mark every sibling modified — but when a descent
+  lands on or passes through an interior forwarding endpoint link (via
+  ``resolved_endpoint_data()``), ``modified()`` and
+  ``last_modified_time()`` include that interior endpoint link's tracking
+  and any ancestor sampled structural transition
+  (``ancestor_structural_sample_time()``).
 - A target position whose RESOLVED data is INPUT-SHAPED (a from-REF
-  alternative holding per-child target links) projects children like an
-  input (``child_from_resolved_input``): each child rides its own link
-  position, so per-child rebind tracking reaches modified state and the
-  sampled delta rule. The data-level element ops intentionally keep
-  resolving THROUGH to the target (value-plan copies need the raw target
-  memory).
+  alternative or composed output holding per-child target links) projects
+  children through ``detail::target_child_from_input_storage`` and mounts
+  them with ``child_from_target``: each projected child stays on its
+  consumer's own ``TargetLink`` (keeping per-consumer active/structural/key
+  subscriptions, ``make_passive()``, teardown, ``has_parent_input()`` and
+  P1 ``bound_output()`` isolated per consumer instead of mutating the
+  producer's shared child link). ``resolved_endpoint_data()`` keeps the
+  interior forwarding link for read-only observer subscription and
+  per-child rebind/transition tracking, while ``data_view()``
+  (``resolved_value_data()``) unwraps to the live producer and data-level
+  element ops intentionally keep resolving THROUGH to the target
+  (value-plan copies need the raw target memory).
 
 Deferral: embedded is_empty / contains outputs (ruling 2026-07-06)
 ------------------------------------------------------------------

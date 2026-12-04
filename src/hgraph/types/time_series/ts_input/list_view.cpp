@@ -231,9 +231,7 @@ namespace hgraph
             const auto &data = view_.data_view();
             if (detail::has_input_children(data))
             {
-                // A from-REF alternative owns per-child input links. Preserve
-                // their sampled rebind tracking when projecting the list.
-                return view_.child_from_resolved_input(data, index);
+                return view_.child_from_target(detail::target_child_from_input_storage(data, index), index);
             }
             auto list = data.as_list();
             return view_.child_from_target(list.at(index), index);

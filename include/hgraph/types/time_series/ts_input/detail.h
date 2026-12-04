@@ -60,6 +60,12 @@ namespace hgraph::detail
 
     [[nodiscard]] TSInputChildProjection input_child_projection(const TSDataView &parent, std::size_t index);
 
+    /** Project an indexed child endpoint from input-shaped storage (e.g. a
+        from-REF or composed bundle/list output), keeping any per-child
+        forwarding TargetLink so a consumer's target path observes that
+        endpoint rather than hijacking its TargetLink state. */
+    [[nodiscard]] TSDataView target_child_from_input_storage(const TSDataView &parent, std::size_t index);
+
     /** True when ``data`` is INPUT-SHAPED (holds per-child target links) —
         e.g. a from-REF alternative's projected data. Exported: the prepared
         route acquire template (runtime/prepared_input_routes.h) instantiates

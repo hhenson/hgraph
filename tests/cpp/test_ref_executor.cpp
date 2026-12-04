@@ -1,8 +1,10 @@
+#include <hgraph/lib/std/operators/impl/higher_order_impl.h>
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/lib/testing/mock_runtime.h>
 #include <hgraph/lib/testing/record_replay.h>
+#include <hgraph/types/generated.h>
 #include <hgraph/types/graph_wiring.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/static_node.h>
@@ -1136,4 +1138,482 @@ TEST_CASE("REF rebinding: a SIGNAL reads a window cleared in place through every
     CHECK_OUTPUT((eval_node<ObserveClearedWindow<0, true>>(actions)), expected);
     CHECK_OUTPUT((eval_node<ObserveClearedWindow<1, true>>(actions)), expected);
     CHECK_OUTPUT((eval_node<ObserveClearedWindow<2, true>>(actions)), expected);
+}
+
+namespace
+{
+    using SeedPair = UnNamedTSB<Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
+    using NestedSeed = UnNamedTSB<Field<"inner", SeedPair>, Field<"x", TS<Int>>>;
+    using DictBundle = UnNamedTSB<Field<"d", TSD<Int, TS<Int>>>, Field<"x", TS<Int>>>;
+    using FixedIntPair = TSL<TS<Int>, 2>;
+
+    template<typename T>
+    struct SelectRef3
+    {
+        static void eval(In<"choice", TS<Int>> choice,
+                         In<"left", REF<T>, InputActivity::Passive, InputValidity::Unchecked> left,
+                         In<"right", REF<T>, InputActivity::Passive, InputValidity::Unchecked> right,
+                         Out<REF<T>> out)
+        {
+            switch (choice.value())
+            {
+                case 0: out.set(left.value()); break;
+                case 1: out.set(right.value()); break;
+                default: out.set(TimeSeriesReference::empty()); break;
+            }
+        }
+    };
+
+    template<typename Acc>
+    struct PassThroughAcc
+    {
+        static Port<Acc> compose(Wiring &, Port<Acc> acc, Port<TS<Int>>) { return acc; }
+    };
+
+    enum class ChildAccessMode { Indexed, Bundle, List };
+
+    template<int Tag, ChildAccessMode Mode, typename Container = SeedPair>
+    struct ManualChildActiveConsumer
+    {
+        static TSInputView child_at_zero(const TSInputView &container)
+        {
+            if constexpr (Mode == ChildAccessMode::Indexed) { return container.indexed_child_at(0); }
+            else if constexpr (Mode == ChildAccessMode::Bundle)
+            {
+                const auto bundle = container.as_bundle();
+                return bundle.at(0);
+            }
+            else
+            {
+                const auto list = container.as_list();
+                return list.at(0);
+            }
+        }
+
+        static void start(In<"seed", Container, InputActivity::Passive, InputValidity::Unchecked> seed)
+        {
+            child_at_zero(seed.base()).make_active();
+        }
+
+        static void eval(In<"seed", Container, InputActivity::Passive, InputValidity::Unchecked> seed,
+                         Out<TS<Int>> out)
+        {
+            auto child = child_at_zero(seed.base());
+            if (child.valid()) { out.set(child.value().template checked_as<Int>() + Tag); }
+        }
+    };
+
+    template<ChildAccessMode Mode, typename Container = SeedPair>
+    struct TwoIdenticalChildConsumers
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> choice, Port<Container> left, Port<Container> right)
+        {
+            const auto ref = wire<SelectRef3<Container>>(w, choice, left, right).template as<REF<Container>>();
+            const auto c1 = wire<ManualChildActiveConsumer<0, Mode, Container>>(w, ref).template as<TS<Int>>();
+            const auto c2 = wire<ManualChildActiveConsumer<0, Mode, Container>>(w, ref).template as<TS<Int>>();
+            return wire<stdlib::add_>(w, c1, c2).template as<TS<Int>>();
+        }
+    };
+
+    template<ChildAccessMode Mode, typename Container = SeedPair>
+    struct TwoDistinctChildConsumers
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> choice, Port<Container> left, Port<Container> right)
+        {
+            const auto ref = wire<SelectRef3<Container>>(w, choice, left, right).template as<REF<Container>>();
+            const auto c1 = wire<ManualChildActiveConsumer<1, Mode, Container>>(w, ref).template as<TS<Int>>();
+            const auto c2 = wire<ManualChildActiveConsumer<2, Mode, Container>>(w, ref).template as<TS<Int>>();
+            return wire<stdlib::add_>(w, c1, c2).template as<TS<Int>>();
+        }
+    };
+
+    template<ChildAccessMode Mode>
+    struct TwoDistinctOnOrderedReduceBundle
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<Book> book, Port<SeedPair> zero)
+        {
+            const Port<SeedPair> res{w, compiled::reduce_(w, book.erased(), compile_subgraph<PassThroughAcc<SeedPair>>(w),
+                                                          zero.erased(), compiled::ReduceOrder::Ordered)};
+            const auto c1 = wire<ManualChildActiveConsumer<1, Mode, SeedPair>>(w, res).template as<TS<Int>>();
+            const auto c2 = wire<ManualChildActiveConsumer<2, Mode, SeedPair>>(w, res).template as<TS<Int>>();
+            return wire<stdlib::add_>(w, c1, c2).template as<TS<Int>>();
+        }
+    };
+
+    struct TogglePassiveChildConsumer
+    {
+        static void start(In<"seed", SeedPair, InputActivity::Passive, InputValidity::Unchecked> seed)
+        {
+            seed.base().indexed_child_at(0).make_active();
+        }
+
+        static void eval(In<"mute", TS<Bool>, InputActivity::Active, InputValidity::Unchecked> mute,
+                         In<"seed", SeedPair, InputActivity::Passive, InputValidity::Unchecked> seed,
+                         Out<TS<Int>> out)
+        {
+            auto child = seed.base().indexed_child_at(0);
+            if (mute.modified() && mute.valid() && mute.value())
+            {
+                child.make_passive();
+                CHECK_FALSE(child.active());
+                return;
+            }
+            if (child.valid()) { out.set(child.value().checked_as<Int>()); }
+        }
+    };
+
+    struct PassiveToggleIsolationGraph
+    {
+        struct CombineLatest
+        {
+            static void eval(In<"c1", TS<Int>, InputValidity::Unchecked> c1,
+                             In<"c2", TS<Int>, InputValidity::Unchecked> c2,
+                             Out<TS<Str>> out)
+            {
+                const auto fmt = [](const auto &in) -> Str {
+                    if (!in.valid()) { return "-"; }
+                    return std::to_string(in.value()) + (in.modified() ? "!" : "");
+                };
+                out.set(fmt(c1) + "/" + fmt(c2));
+            }
+        };
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> choice, Port<TS<Bool>> mute,
+                                     Port<SeedPair> left, Port<SeedPair> right)
+        {
+            const auto ref = wire<SelectRef3<SeedPair>>(w, choice, left, right).as<REF<SeedPair>>();
+            const auto c1 = wire<ManualChildActiveConsumer<0, ChildAccessMode::Indexed, SeedPair>>(w, ref).as<TS<Int>>();
+            const auto c2 = wire<TogglePassiveChildConsumer>(w, mute, ref).as<TS<Int>>();
+            return wire<CombineLatest>(w, c1, c2);
+        }
+    };
+
+    template<ChildAccessMode Mode>
+    struct CheckChildBoundOutputAndParent
+    {
+        static void eval(In<"clock", TS<Int>> clock,
+                         In<"seed", SeedPair, InputActivity::Passive, InputValidity::Unchecked> seed,
+                         Out<TS<Bool>> out)
+        {
+            static_cast<void>(clock);
+            const auto child = [&]() -> TSInputView {
+                if constexpr (Mode == ChildAccessMode::Indexed) { return seed.base().indexed_child_at(0); }
+                const auto bundle = seed.base().as_bundle();
+                return bundle.at(0);
+            }();
+            const auto bo = child.bound_output();
+            CHECK(child.has_parent_input());
+            CHECK(child.parent_input().is_bindable());
+            out.set(bo.bound() && bo.forwarding());
+        }
+    };
+
+    template<ChildAccessMode Mode>
+    struct RunChildBoundOutputCheck
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> clock, Port<TS<Int>> choice,
+                                      Port<SeedPair> left, Port<SeedPair> right)
+        {
+            const auto ref = wire<SelectRef3<SeedPair>>(w, choice, left, right).as<REF<SeedPair>>();
+            return wire<CheckChildBoundOutputAndParent<Mode>>(w, clock, ref);
+        }
+    };
+
+    struct ActiveChildWithdrawalObserver
+    {
+        static void start(In<"seed", SeedPair, InputActivity::Passive, InputValidity::Unchecked> seed)
+        {
+            seed.base().indexed_child_at(0).make_active();
+        }
+
+        static void eval(In<"seed", SeedPair, InputActivity::Passive, InputValidity::Unchecked> seed,
+                         Out<TS<Str>> out)
+        {
+            const auto a = seed.base().indexed_child_at(0);
+            if (!a.valid())
+            {
+                CHECK_FALSE(a.modified());
+                CHECK(a.last_modified_time() == MIN_DT);
+                out.set("invalid");
+                return;
+            }
+            CHECK(a.modified());
+            CHECK(a.delta_value().checked_as<Int>() == a.value().checked_as<Int>());
+            out.set(std::to_string(a.value().checked_as<Int>()));
+        }
+    };
+
+    struct ObserveChildWithdrawal
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> choice, Port<SeedPair> left, Port<SeedPair> right)
+        {
+            const auto ref = wire<SelectRef3<SeedPair>>(w, choice, left, right).as<REF<SeedPair>>();
+            return wire<ActiveChildWithdrawalObserver>(w, ref);
+        }
+    };
+
+    struct EphemeralBranchConsumer
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<SeedPair> seed)
+        {
+            return wire<ManualChildActiveConsumer<100, ChildAccessMode::Indexed, SeedPair>>(w, seed).as<TS<Int>>();
+        }
+    };
+
+    struct IdleBranch
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<SeedPair>)
+        {
+            return wire<stdlib::const_, TS<Int>>(w, Int{0});
+        }
+    };
+
+    struct DestroyedConsumerSurvivalGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> branch, Port<TS<Int>> choice,
+                                     Port<SeedPair> left, Port<SeedPair> right)
+        {
+            const auto ref = wire<SelectRef3<SeedPair>>(w, choice, left, right).as<REF<SeedPair>>();
+            const auto survivor = wire<ManualChildActiveConsumer<1, ChildAccessMode::Indexed, SeedPair>>(w, ref).as<TS<Int>>();
+            const auto switched = wire<stdlib::switch_>(
+                                      w, branch,
+                                      stdlib::switch_cases({{Value{Int{0}}, fn<EphemeralBranchConsumer>()},
+                                                            {Value{Int{1}}, fn<IdleBranch>()}}),
+                                      ref)
+                                      .as<TS<Int>>();
+            return wire<stdlib::add_>(w, survivor, switched).as<TS<Int>>();
+        }
+    };
+
+    template<int Tag>
+    struct NestedSeedActiveConsumer
+    {
+        static void start(In<"outer", NestedSeed, InputActivity::Passive, InputValidity::Unchecked> outer)
+        {
+            outer.base().indexed_child_at(0).indexed_child_at(0).make_active();
+        }
+
+        static void eval(In<"outer", NestedSeed, InputActivity::Passive, InputValidity::Unchecked> outer,
+                         Out<TS<Int>> out)
+        {
+            const auto a = outer.base().indexed_child_at(0).indexed_child_at(0);
+            const auto bo = a.bound_output();
+            CHECK(bo.bound());
+            CHECK(bo.forwarding());
+            CHECK(a.has_parent_input());
+            CHECK(a.parent_input().has_parent_input());
+            if (a.valid()) { out.set(a.value().checked_as<Int>() + Tag); }
+        }
+    };
+
+    struct TwoDistinctNestedSeedConsumers
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> choice, Port<NestedSeed> left, Port<NestedSeed> right)
+        {
+            const auto ref = wire<SelectRef3<NestedSeed>>(w, choice, left, right).as<REF<NestedSeed>>();
+            const auto c1 = wire<NestedSeedActiveConsumer<1>>(w, ref).as<TS<Int>>();
+            const auto c2 = wire<NestedSeedActiveConsumer<2>>(w, ref).as<TS<Int>>();
+            return wire<stdlib::add_>(w, c1, c2).as<TS<Int>>();
+        }
+    };
+
+    template<int Tag>
+    struct DictBundleFieldObserver
+    {
+        static void start(In<"bundle", DictBundle, InputActivity::Passive, InputValidity::Unchecked> bundle)
+        {
+            const auto b = bundle.base().as_bundle();
+            b.at("d").make_structural_active();
+        }
+
+        static void eval(In<"bundle", DictBundle, InputActivity::Passive, InputValidity::Unchecked> bundle,
+                         Out<TS<Str>> out)
+        {
+            const auto b = bundle.base().as_bundle();
+            const auto d_view = b.at("d");
+            const auto d = d_view.as_dict();
+            Str summary = std::to_string(Tag) + ":";
+            for (const auto key : d.removed_keys()) { summary += "-" + std::to_string(key.checked_as<Int>()); }
+            for (const auto key : d.added_keys())
+            {
+                const auto val = d.at(key);
+                CHECK(val.modified());
+                summary += "+" + std::to_string(key.checked_as<Int>()) + "=" +
+                           std::to_string(val.delta_value().checked_as<Int>());
+            }
+            out.set(summary);
+        }
+    };
+
+    struct TwoDistinctDictBundleObservers
+    {
+        struct Join
+        {
+            static void eval(In<"a", TS<Str>> a, In<"b", TS<Str>> b, Out<TS<Str>> out)
+            {
+                out.set(a.value() + "|" + b.value());
+            }
+        };
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> choice, Port<DictBundle> left, Port<DictBundle> right)
+        {
+            const auto ref = wire<SelectRef3<DictBundle>>(w, choice, left, right).as<REF<DictBundle>>();
+            const auto c1 = wire<DictBundleFieldObserver<1>>(w, ref).as<TS<Str>>();
+            const auto c2 = wire<DictBundleFieldObserver<2>>(w, ref).as<TS<Str>>();
+            return wire<Join>(w, c1, c2);
+        }
+    };
+}
+
+TEST_CASE("REF<TSB> and REF<TSL> child activation isolates per-consumer target paths and follows retargets",
+          "[ref-child-target-path]")
+{
+    stdlib::register_standard_operators();
+    const auto left = values<Value>(tsb_delta<SeedPair>(Int{10}, Int{20}), tsb_delta<SeedPair>(Int{15}, none));
+    const auto right = values<Value>(tsb_delta<SeedPair>(Int{30}, Int{40}));
+
+    // Identical (deduplicated) consumers via indexed_child_at and as_bundle().at (ADV-2d).
+    CHECK_OUTPUT((eval_node<TwoIdenticalChildConsumers<ChildAccessMode::Indexed>>(values<Int>(0, none, 1), left, right)),
+                 values<Int>(20, 30, 60));
+    CHECK_OUTPUT((eval_node<TwoIdenticalChildConsumers<ChildAccessMode::Bundle>>(values<Int>(0, none, 1), left, right)),
+                 values<Int>(20, 30, 60));
+
+    // Distinct consumers on shared REF<SeedPair> (ADV-9b).
+    CHECK_OUTPUT((eval_node<TwoDistinctChildConsumers<ChildAccessMode::Indexed>>(values<Int>(0, none, 1), left, right)),
+                 values<Int>(23, 33, 63));
+    CHECK_OUTPUT((eval_node<TwoDistinctChildConsumers<ChildAccessMode::Bundle>>(values<Int>(0, none, 1), left, right)),
+                 values<Int>(23, 33, 63));
+
+    // Distinct consumers on shared ordered_reduce SeedPair output (ADV-9a).
+    const auto empty = values<Value>(dict_delta<Int, TS<Int>>({}));
+    const auto zero = values<Value>(tsb_delta<SeedPair>(Int{10}, Int{20}),
+                                    tsb_delta<SeedPair>(Int{15}, none),
+                                    tsb_delta<SeedPair>(Int{25}, none));
+    CHECK_OUTPUT((eval_node<TwoDistinctOnOrderedReduceBundle<ChildAccessMode::Indexed>>(empty, zero)),
+                 values<Int>(23, 33, 53));
+    CHECK_OUTPUT((eval_node<TwoDistinctOnOrderedReduceBundle<ChildAccessMode::Bundle>>(empty, zero)),
+                 values<Int>(23, 33, 53));
+
+    // Distinct consumers on shared REF<TSL<TS<Int>, 2>> via indexed_child_at and as_list().at.
+    const auto list_left = values<Value>(list_delta<TS<Int>>({{0, 10}, {1, 20}}), list_delta<TS<Int>>({{0, 15}}));
+    const auto list_right = values<Value>(list_delta<TS<Int>>({{0, 30}, {1, 40}}));
+    CHECK_OUTPUT((eval_node<TwoDistinctChildConsumers<ChildAccessMode::Indexed, FixedIntPair>>(
+                     values<Int>(0, none, 1), list_left, list_right)),
+                 values<Int>(23, 33, 63));
+    CHECK_OUTPUT((eval_node<TwoDistinctChildConsumers<ChildAccessMode::List, FixedIntPair>>(
+                     values<Int>(0, none, 1), list_left, list_right)),
+                 values<Int>(23, 33, 63));
+}
+
+TEST_CASE("REF<TSB> child make_passive and consumer teardown do not disturb sibling consumers",
+          "[ref-child-target-path]")
+{
+    stdlib::register_standard_operators();
+    const auto left = values<Value>(tsb_delta<SeedPair>(Int{10}, Int{20}),
+                                    tsb_delta<SeedPair>(Int{15}, none),
+                                    none,
+                                    tsb_delta<SeedPair>(Int{25}, none));
+    const auto right = values<Value>(tsb_delta<SeedPair>(Int{30}, Int{40}));
+
+    // c2 goes passive at cycle 1; c1 keeps tracking both left ticks and retarget to right.
+    CHECK_OUTPUT(eval_node<PassiveToggleIsolationGraph>(
+                     values<Int>(0, none, 1, 0), values<Bool>(none, true, none, none), left, right),
+                 values<Str>("10!/10!", "15!/10", "30!/10", "25!/10"));
+
+    // Ephemeral branch consumer activates in start() at cycle 0, ticks alongside survivor at cycle 1 (16 + 115 = 131),
+    // and is destroyed at cycle 2; survivor stays active across retargets with no UAF.
+    CHECK_OUTPUT(eval_node<DestroyedConsumerSurvivalGraph>(
+                     values<Int>(0, none, 1, none), values<Int>(0, none, 1, 0), left, right),
+                 values<Int>(none, 131, 31, 26));
+}
+
+TEST_CASE("REF<TSB> child bound_output preserves from-REF forwarding leaf and parent link",
+          "[ref-child-target-path]")
+{
+    stdlib::register_standard_operators();
+    const auto left = values<Value>(tsb_delta<SeedPair>(Int{10}, Int{20}));
+    const auto right = values<Value>(tsb_delta<SeedPair>(Int{30}, Int{40}));
+
+    // ADV-2e: bound_output() remains bound && forwarding across bound (choice=0) and empty (choice=2) cycles.
+    CHECK_OUTPUT(eval_node<RunChildBoundOutputCheck<ChildAccessMode::Indexed>>(
+                     values<Int>(0, 1), values<Int>(0, 2), left, right),
+                 values<Bool>(true, true));
+    CHECK_OUTPUT(eval_node<RunChildBoundOutputCheck<ChildAccessMode::Bundle>>(
+                     values<Int>(0, 1), values<Int>(0, 2), left, right),
+                 values<Bool>(true, true));
+}
+
+TEST_CASE("REF<TSB> child activation obeys TS-17 withdrawal and supports nested bundles and dict fields",
+          "[ref-child-target-path]")
+{
+    stdlib::register_standard_operators();
+    const auto left = values<Value>(tsb_delta<SeedPair>(Int{10}, Int{20}));
+    const auto unpublished_right = values<Value>();
+
+    // Cycle 0: bind left -> 10; Cycle 1: withdraw to empty -> wakes once, invalid & unmodified;
+    // Cycle 2: stay empty -> silent; Cycle 3: rebind left -> 10;
+    // Cycle 4: retarget to unpublished right -> wakes once, invalid & unmodified;
+    // Cycle 5: unpublished -> empty -> silent (no phantom wake).
+    CHECK_OUTPUT(eval_node<ObserveChildWithdrawal>(
+                     values<Int>(0, 2, 2, 0, 1, 2), left, unpublished_right),
+                 values<Str>("10", "invalid", none, "10", "invalid", none));
+
+    // Nested TSB<inner: SeedPair, x: TS<Int>> behind REF.
+    const auto nested_left = values<Value>(
+        tsb_delta<NestedSeed>(tsb_delta<SeedPair>(Int{10}, Int{20}), Int{1}),
+        tsb_delta<NestedSeed>(tsb_delta<SeedPair>(Int{15}, none), none));
+    const auto nested_right = values<Value>(
+        tsb_delta<NestedSeed>(tsb_delta<SeedPair>(Int{30}, Int{40}), Int{2}));
+    CHECK_OUTPUT(eval_node<TwoDistinctNestedSeedConsumers>(values<Int>(0, none, 1), nested_left, nested_right),
+                 values<Int>(23, 33, 63));
+
+    // DictBundle TSB<d: TSD<Int, TS<Int>>, x: TS<Int>> behind REF: two structural consumers observe
+    // retarget removals and newly sampled child deltas without clobbering each other.
+    const auto dict_left = values<Value>(
+        tsb_delta<DictBundle>(dict_delta<Int, TS<Int>>({{1, 10}}), Int{0}));
+    const auto dict_right = values<Value>(
+        tsb_delta<DictBundle>(dict_delta<Int, TS<Int>>({{2, 20}}), Int{0}));
+    CHECK_OUTPUT(eval_node<TwoDistinctDictBundleObservers>(values<Int>(0, 1, 2), dict_left, dict_right),
+                 values<Str>("1:+1=10|2:+1=10", "1:-1+2=20|2:-1+2=20", "1:-2|2:-2"));
+}
+
+namespace
+{
+    struct AddOneToFieldA
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<SeedPair> seed)
+        {
+            const auto a = wire<stdlib::getitem_>(w, seed, Str{"a"}).as<TS<Int>>();
+            return wire<stdlib::add_>(w, a, wire<stdlib::const_, TS<Int>>(w, Int{1})).as<TS<Int>>();
+        }
+    };
+
+    struct SwitchReadsRefBundleField
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> sel, Port<TS<Int>> choice,
+                                     Port<SeedPair> left, Port<SeedPair> right)
+        {
+            const auto ref = wire<SelectRef3<SeedPair>>(w, choice, left, right).as<REF<SeedPair>>();
+            return wire<stdlib::switch_>(w, sel, stdlib::switch_cases({{Value{Int{0}}, fn<AddOneToFieldA>()}}), ref)
+                .as<TS<Int>>();
+        }
+    };
+}
+
+TEST_CASE("switch_ branch reading single field of REF<TSB> follows retargets", "[ref-child-target-path]")
+{
+    stdlib::register_standard_operators();
+    const auto left =
+        values<Value>(tsb_delta<SeedPair>(Int{10}, Int{20}), none, none, tsb_delta<SeedPair>(Int{15}, none));
+    const auto right =
+        values<Value>(tsb_delta<SeedPair>(Int{30}, Int{40}), none, tsb_delta<SeedPair>(Int{35}, none));
+
+    // ADV-2a first case: retarget left -> right (30) -> right updates to 35 -> retarget left (15).
+    CHECK_OUTPUT(eval_node<SwitchReadsRefBundleField>(values<Int>(0), values<Int>(0, 1, none, 0), left, right),
+                 values<Int>(11, 31, 36, 16));
+
+    // ADV-2a second case (ruled expectation): cycle 2 retargets to right on the same cycle right.a updates
+    // to 35 (giving 36), and cycle 3 stays quiet while only deselected left ticks.
+    CHECK_OUTPUT(eval_node<SwitchReadsRefBundleField>(values<Int>(0), values<Int>(2, 0, 1), left, right),
+                 values<Int>(none, 11, 36, none));
 }
