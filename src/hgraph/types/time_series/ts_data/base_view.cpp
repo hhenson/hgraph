@@ -601,7 +601,7 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history) {
       ownership->discard_child_history(table.context, memory, now, history == RetainedHistory::PublishReplacement);
     }
     if ((was_valid || drop_extent) && ownership->discard_contents != nullptr) {
-      ownership->discard_contents(table.context, memory, now);
+      ownership->discard_contents(table.context, memory, now, history == RetainedHistory::PublishReplacement);
     }
   }
 
