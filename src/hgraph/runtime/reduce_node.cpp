@@ -1560,10 +1560,20 @@ namespace hgraph
                 return;
             }
 
+            if (!resolved_source.bound())
+            {
+                // No live source (e.g. omitted zero on withdrawal/emptying):
+                // clear the forwarding link with a sampled structural unbind so
+                // the retiring source stays alive as this cycle's prior producer
+                // (preserving the withdrawal delta) while exposing invalidity.
+                bind_reduce_output(std::move(output), source, evaluation_time);
+                return;
+            }
+
             const TSOutputHandle previous = output.forwarding() ? output.forwarding_target()
                                                                  : TSOutputHandle{};
             const bool changed = output.forwarding() && previous.bound() &&
-                                 (!resolved_source.bound() || !previous.same_as(resolved_source.handle()));
+                                 !previous.same_as(resolved_source.handle());
             if (!changed)
             {
                 bind_reduce_output(std::move(output), source, evaluation_time);
@@ -1593,9 +1603,7 @@ namespace hgraph
             // while the retired source is free to stop immediately.
             auto timeless_output = output.handle().view(MIN_DT);
             timeless_output.bind_forwarding_target(snapshot_view);
-            storage.pending_publication_source = resolved_source.bound()
-                                                     ? resolved_source.handle()
-                                                     : TSOutputHandle{};
+            storage.pending_publication_source = resolved_source.handle();
             storage.publication_snapshot_active = true;
             storage.publication_full_reconcile = true;
             storage.publication_sample_all = sample_all;
@@ -1611,7 +1619,8 @@ namespace hgraph
                        : direct_ops;
         }
 
-        void finish_reduce_publication(ReduceNodeStorage &storage, DateTime evaluation_time)
+        void finish_reduce_publication(const NodeView &view, ReduceNodeStorage &storage,
+                                       DateTime evaluation_time)
         {
             if (!storage.publication_snapshot_active) { return; }
 
@@ -1625,15 +1634,35 @@ namespace hgraph
                                       ? storage.pending_publication_source.view(evaluation_time)
                                       : TSOutputView{};
 
+            auto output = view.output(evaluation_time);
+            if (!source.bound() || !source.valid())
+            {
+                // Detach from the stable snapshot so it serves as the prior
+                // producer for this cycle's keyed removal delta while exposing
+                // invalidity until a live source returns.
+                if (output.forwarding() && output.forwarding_bound())
+                {
+                    output.clear_forwarding_target_sampled();
+                }
+                storage.publication_full_reconcile = false;
+                storage.publication_sample_all = false;
+                return;
+            }
+
+            const bool reattaching = output.forwarding() && !output.forwarding_bound();
             auto snapshot_view = snapshot->view(evaluation_time);
             reconcile_current_state(
                 snapshot_view,
-                source.bound() ? source.data_view().borrowed_ref() : TSDataView{},
+                source.data_view().borrowed_ref(),
                 TSCurrentReconcileOptions{
-                    storage.publication_full_reconcile
+                    (storage.publication_full_reconcile || reattaching)
                         ? TSCurrentReconcileScope::Full
                         : TSCurrentReconcileScope::Incremental,
                     storage.publication_sample_all});
+            if (reattaching)
+            {
+                output.bind_forwarding_target_sampled(snapshot_view);
+            }
             storage.publication_full_reconcile = false;
             storage.publication_sample_all = false;
         }
@@ -1862,25 +1891,21 @@ namespace hgraph
             // Phase 2 — bind every live combiner's child-graph inputs and
             // start the fresh graphs. (A lifted kernel never reaches this
             // function: its combiners are cells, see rebuild_lifted_structure.)
+            // Sample freshly created combiners too: a live element or zero
+            // published in an earlier cycle (for example after REF withdrawal
+            // or capacity growth) must present its current value as a sampled
+            // delta to delta-driven combiners such as dictionary union (TS-14).
             {
-                // Phase 1 appended to ``created`` while walking the same
-                // positions in the other direction, so it is an ordered
-                // subsequence of this walk and one cursor answers "created this
-                // cycle?". Searching it per position made a bulk add, and every
-                // capacity crossing, quadratic in the combiners created.
-                auto created_cursor = created.rbegin();
                 for (auto position_it = storage.structural_positions.rbegin();
                      position_it != storage.structural_positions.rend(); ++position_it)
                 {
                     const std::size_t position = *position_it;
-                    const bool created_now = created_cursor != created.rend() && *created_cursor == position;
-                    if (created_now) { ++created_cursor; }
                     auto &entry = storage.combiners[position];
                     if (entry == nullptr) { continue; }
                     const Aggregate left  = resolve_aggregate(storage, 2 * position + 1);
                     const Aggregate right = resolve_aggregate(storage, 2 * position + 2);
                     bind_combiner_inputs(view, context, storage, *entry, left, right, evaluation_time,
-                                         !created_now);
+                                         true);
                 }
                 for (auto it = created.rbegin(); it != created.rend(); ++it)
                 {
@@ -2226,7 +2251,7 @@ namespace hgraph
                     storage.evaluation_positions.clear();
                 }
                 if (!evaluate_captured_combiners(view, storage, evaluation_time)) { return false; }
-                finish_reduce_publication(storage, evaluation_time);
+                finish_reduce_publication(view, storage, evaluation_time);
                 return true;
             }
 
@@ -2250,7 +2275,7 @@ namespace hgraph
             }
             storage.resume_candidate_plus_one = 0;
             storage.evaluation_positions.clear();
-            finish_reduce_publication(storage, evaluation_time);
+            finish_reduce_publication(view, storage, evaluation_time);
             return true;
         }
 
@@ -2692,7 +2717,9 @@ namespace hgraph
             {
                 if (source.bound()) { source = resolve_forwarding_source(source.borrowed_ref()); }
                 storage.pending_publication_source = source.bound() ? source.handle() : TSOutputHandle{};
-                source = storage.publication_snapshot->view(time);
+                source = (source.bound() && source.valid())
+                             ? storage.publication_snapshot->view(time)
+                             : TSOutputView{};
             }
             view.output(time).restore_checkpoint_forwarding(source, image.endpoints[0]);
         }
