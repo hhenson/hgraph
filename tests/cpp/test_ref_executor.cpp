@@ -1576,3 +1576,44 @@ TEST_CASE("REF<TSB> child activation obeys TS-17 withdrawal and supports nested 
     CHECK_OUTPUT(eval_node<TwoDistinctDictBundleObservers>(values<Int>(0, 1, 2), dict_left, dict_right),
                  values<Str>("1:+1=10|2:+1=10", "1:-1+2=20|2:-1+2=20", "1:-2|2:-2"));
 }
+
+namespace
+{
+    struct AddOneToFieldA
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<SeedPair> seed)
+        {
+            const auto a = wire<stdlib::getitem_>(w, seed, Str{"a"}).as<TS<Int>>();
+            return wire<stdlib::add_>(w, a, wire<stdlib::const_, TS<Int>>(w, Int{1})).as<TS<Int>>();
+        }
+    };
+
+    struct SwitchReadsRefBundleField
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> sel, Port<TS<Int>> choice,
+                                     Port<SeedPair> left, Port<SeedPair> right)
+        {
+            const auto ref = wire<SelectRef3<SeedPair>>(w, choice, left, right).as<REF<SeedPair>>();
+            return wire<stdlib::switch_>(w, sel, stdlib::switch_cases({{Value{Int{0}}, fn<AddOneToFieldA>()}}), ref)
+                .as<TS<Int>>();
+        }
+    };
+}
+
+TEST_CASE("switch_ branch reading single field of REF<TSB> follows retargets", "[ref-child-target-path]")
+{
+    stdlib::register_standard_operators();
+    const auto left =
+        values<Value>(tsb_delta<SeedPair>(Int{10}, Int{20}), none, none, tsb_delta<SeedPair>(Int{15}, none));
+    const auto right =
+        values<Value>(tsb_delta<SeedPair>(Int{30}, Int{40}), none, tsb_delta<SeedPair>(Int{35}, none));
+
+    // ADV-2a first case: retarget left -> right (30) -> right updates to 35 -> retarget left (15).
+    CHECK_OUTPUT(eval_node<SwitchReadsRefBundleField>(values<Int>(0), values<Int>(0, 1, none, 0), left, right),
+                 values<Int>(11, 31, 36, 16));
+
+    // ADV-2a second case (ruled expectation): cycle 2 retargets to right on the same cycle right.a updates
+    // to 35 (giving 36), and cycle 3 stays quiet while only deselected left ticks.
+    CHECK_OUTPUT(eval_node<SwitchReadsRefBundleField>(values<Int>(0), values<Int>(2, 0, 1), left, right),
+                 values<Int>(none, 11, 36, none));
+}
