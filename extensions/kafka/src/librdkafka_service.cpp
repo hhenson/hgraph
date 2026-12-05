@@ -2031,8 +2031,24 @@ bool ConsumerSession::positions_reached(
     const auto *position = rd_kafka_topic_partition_list_find(
         const_cast<rd_kafka_topic_partition_list_t *>(positions),
         std::get<0>(boundary).c_str(), std::get<1>(boundary));
-    if (position == nullptr || position->offset < 0 ||
-        position->offset < std::get<2>(boundary)) {
+    if (position == nullptr) {
+      return false;
+    }
+    if (position->offset >= 0) {
+      if (position->offset < std::get<2>(boundary)) {
+        return false;
+      }
+      continue;
+    }
+    // librdkafka leaves the application position invalid on an assigned
+    // partition that has delivered no record. When its assigned start
+    // already sits at or past the boundary there is no preload work left,
+    // so the missing position must not hold recovery back: an empty sibling
+    // partition would otherwise keep the subscription in Recovering forever
+    // once another partition carried a record.
+    const auto *start = find_boundary(assignment_starts_, std::get<0>(boundary),
+                                      std::get<1>(boundary));
+    if (start == nullptr || std::get<2>(*start) < std::get<2>(boundary)) {
       return false;
     }
   }

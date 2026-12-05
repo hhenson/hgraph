@@ -2637,6 +2637,37 @@ void test_independent_assignment_reads_every_partition() {
           "independent assignment did not read every selected topic partition");
 }
 
+void test_independent_assignment_reaches_live_with_empty_partitions() {
+  // A record that exists before the assignment makes every partition's
+  // recovery boundary its high watermark: partition 0 must preload one
+  // record, while partitions 1 and 2 are empty. librdkafka leaves the
+  // application position invalid on a partition that never delivers a
+  // record, so recovery must not require a position for a partition whose
+  // assigned start already sits at its boundary.
+  MockCluster cluster;
+  cluster.create_topic(Str{"typed-independent-empty"}, 3);
+  cluster.seed_record(Str{"typed-independent-empty"}, Bytes{"partition-0"},
+                      std::nullopt, {}, 0);
+  production_config = hgraph::kafka::service_config()
+                          .bootstrap_servers({cluster.bootstrap_servers()})
+                          .client_id(Str{"typed-independent-empty-subscriber"})
+                          .build();
+  subscription_key =
+      hgraph::kafka::subscription_key()
+          .topics({Str{"typed-independent-empty"}})
+          .group_id(Str{"typed-independent-empty-group"})
+          .assignment_mode(KafkaAssignmentMode::Independent)
+          .start(make_start_position(KafkaStartPositionKind::Earliest))
+          .stop(make_stop_position(KafkaStopPositionKind::Snapshot))
+          .sharing_identity(Str{"typed-independent-empty-subscription"})
+          .build();
+  run_bounded_subscription();
+
+  require(bounded_payloads == std::vector<Str>{Str{"partition-0"}},
+          "an empty sibling partition kept the independent subscription from "
+          "reaching its snapshot boundary");
+}
+
 void test_committed_start_retries_coordinator_initialization() {
   MockCluster cluster;
   cluster.create_topic(Str{"typed-coordinator-startup"});
@@ -3331,6 +3362,7 @@ int main() {
     test_timestamp_and_graph_start_positions();
     test_pattern_committed_fallback_and_key_filter();
     test_independent_assignment_reads_every_partition();
+    test_independent_assignment_reaches_live_with_empty_partitions();
     test_committed_start_retries_coordinator_initialization();
     test_commit_modes_and_monotonic_explicit_commits();
     test_record_time_recovery_is_deterministically_merged();
