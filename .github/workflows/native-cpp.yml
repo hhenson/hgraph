@@ -186,19 +186,35 @@ jobs:
         run: |
           # A cancelled run on a persistent runner can leave the container behind.
           docker rm --force hgraph-s3 >/dev/null 2>&1 || true
-          # SeaweedFS is a maintained S3-compatible server published on GHCR,
-          # which still serves the image anonymously. The MinIO registry
-          # images now require an authenticated pull.
+          # SeaweedFS is a maintained S3-compatible server whose image still
+          # pulls anonymously from GHCR; the MinIO registry images now require
+          # an authenticated pull. This identity file makes SeaweedFS verify
+          # the tests' SigV4 requests, as the MinIO root credentials did.
+          cat > "$RUNNER_TEMP/seaweedfs-s3.json" <<'JSON'
+          {
+            "identities": [
+              {
+                "name": "hgraph",
+                "credentials": [
+                  {"accessKey": "hgraphtest", "secretKey": "hgraphtest123"}
+                ],
+                "actions": ["Admin", "Read", "List", "Tagging", "Write"]
+              }
+            ]
+          }
+          JSON
           # --rm also drops the image's anonymous /data volume on exit.
           docker run --detach --rm --name hgraph-s3 -p 9010:8333 \
+            --volume "$RUNNER_TEMP/seaweedfs-s3.json:/s3.json:ro" \
             ghcr.io/chrislusf/seaweedfs@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d \
-            server -dir=/data -s3
-          # SeaweedFS allows anonymous requests by default, so creating the
-          # bucket also serves as the readiness probe; the tests still drive
-          # their signed SigV4 client against the endpoint.
+            server -dir=/data -s3 -s3.config=/s3.json
+          # Creating the bucket is the readiness probe: retry until the signed
+          # request is accepted. The tests drive the same SigV4 client.
           created=false
           for attempt in {1..60}; do
-            if curl --fail --silent --request PUT http://127.0.0.1:9010/hgraph-test >/dev/null; then
+            if curl --fail --silent --request PUT \
+              --aws-sigv4 "aws:amz:us-east-1:s3" --user "hgraphtest:hgraphtest123" \
+              http://127.0.0.1:9010/hgraph-test >/dev/null; then
               created=true
               break
             fi
