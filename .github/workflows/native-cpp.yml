@@ -185,22 +185,29 @@ jobs:
         shell: bash
         run: |
           # A cancelled run on a persistent runner can leave the container behind.
-          docker rm --force hgraph-minio >/dev/null 2>&1 || true
-          docker run --detach --name hgraph-minio -p 9010:9000 \
-            -e MINIO_ROOT_USER=hgraphtest \
-            -e MINIO_ROOT_PASSWORD=hgraphtest123 \
-            quay.io/minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e \
-            server /data
-          for attempt in {1..30}; do
-            if curl --fail --silent http://127.0.0.1:9010/minio/health/live >/dev/null; then
+          docker rm --force hgraph-s3 >/dev/null 2>&1 || true
+          # SeaweedFS is a maintained S3-compatible server published on GHCR,
+          # which still serves the image anonymously. The MinIO registry
+          # images now require an authenticated pull.
+          # --rm also drops the image's anonymous /data volume on exit.
+          docker run --detach --rm --name hgraph-s3 -p 9010:8333 \
+            ghcr.io/chrislusf/seaweedfs@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d \
+            server -dir=/data -s3
+          # SeaweedFS allows anonymous requests by default, so creating the
+          # bucket also serves as the readiness probe; the tests still drive
+          # their signed SigV4 client against the endpoint.
+          created=false
+          for attempt in {1..60}; do
+            if curl --fail --silent --request PUT http://127.0.0.1:9010/hgraph-test >/dev/null; then
+              created=true
               break
             fi
             sleep 1
           done
-          curl --fail --silent http://127.0.0.1:9010/minio/health/live >/dev/null
-          docker run --rm --network container:hgraph-minio --entrypoint /bin/sh \
-            quay.io/minio/mc@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727 \
-            -c '/usr/bin/mc alias set local http://127.0.0.1:9000 hgraphtest hgraphtest123 && /usr/bin/mc mb --ignore-existing local/hgraph-test'
+          if [ "$created" != true ]; then
+            echo "SeaweedFS did not accept the conformance bucket" >&2
+            exit 1
+          fi
       - name: Run S3 persistence and Fabric conformance
         if: runner.os == 'Linux'
         env:
@@ -213,7 +220,7 @@ jobs:
           ./build-native/extensions/fabric/tests/hgraph_fabric_tests "[s3]"
       - name: Stop the S3 conformance endpoint
         if: runner.os == 'Linux' && always()
-        run: docker rm --force hgraph-minio || true
+        run: docker rm --force --volumes hgraph-s3 || true
 
   native-cpp-core-only:
     # Every other native leg forces the extensions ON, so nothing verified that
@@ -391,6 +398,16 @@ jobs:
           echo "CC=$cc_path" >> "$GITHUB_ENV"
           echo "CXX=$cxx_path" >> "$GITHUB_ENV"
           "$cxx_path" --version
+      - name: Install the Kerberos development library
+        # curl's GSSAPI discovery resolves the micromamba environment's
+        # krb5-config, so the fetched curl links against GSSAPI. The hosted
+        # image has no linker-visible libgssapi_krb5, which fails the web test
+        # link with "cannot find -lgssapi_krb5".
+        if: runner.environment == 'github-hosted'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libkrb5-dev
       - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3
         with:
           # A persistent runner must not reuse a previous job's installer paths.
