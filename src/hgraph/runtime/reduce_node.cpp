@@ -253,6 +253,7 @@ namespace hgraph
             // would leave those references pointing at recycled slot storage.
             std::optional<TSOutput> publication_snapshot{};
             TSOutputHandle pending_publication_source{};
+            TSOutputHandle pending_publication_producer{};
             bool publication_snapshot_active{false};
             bool publication_full_reconcile{false};
             bool publication_sample_all{false};
@@ -525,10 +526,19 @@ namespace hgraph
             return view.input(evaluation_time).indexed_child_at(first_capture + argument - 2).bound_output();
         }
 
-        /** Resolve an aggregate to the output it aliases. */
+        /** Resolve an aggregate to the output it aliases. ``source_mode``
+            picks the identity an empty aggregate names: the zero endpoint
+            (``PreserveEndpoint``, what a consumer binds so it follows a
+            designation move through the link chain, T3) or the producer the
+            zero currently shows (``ResolveCurrentTarget``, what the lifted
+            publication compares so a re-point is seen and the snapshot
+            reconciled, R4-F2). A from-REF zero keeps its root handle while
+            its designation moves, so the endpoint is deliberately stable:
+            the lifted identity must resolve, or a quiet move hides the root
+            change (hgraph#1985 review). */
         [[nodiscard]] TSOutputView aggregate_output(const NodeView &view, const ReduceNodeContext &context,
                                                     const ReduceNodeStorage &storage, const Aggregate &aggregate,
-                                                    DateTime evaluation_time)
+                                                    DateTime evaluation_time, ForwardingSourceMode source_mode)
         {
             switch (aggregate.kind)
             {
@@ -551,7 +561,8 @@ namespace hgraph
                         const std::size_t argument = output_binding->parent_source_path[0];
                         auto output = argument < 2
                             ? aggregate_output(view, context, storage,
-                                  resolve_aggregate(storage, 2 * aggregate.index + 1 + argument), evaluation_time)
+                                  resolve_aggregate(storage, 2 * aggregate.index + 1 + argument), evaluation_time,
+                                  ForwardingSourceMode::PreserveEndpoint)
                             : capture_output(view, context.spec, argument, evaluation_time);
                         if (output.bound() && output_binding->parent_source_path.size() > 1)
                         {
@@ -570,6 +581,16 @@ namespace hgraph
                 }
                 case Aggregate::Kind::Empty:
                 {
+                    if (!context.spec.has_zero) { return TSOutputView{}; }
+                    if (source_mode == ForwardingSourceMode::PreserveEndpoint)
+                    {
+                        // The zero endpoint itself, not the producer it
+                        // currently shows: a from-REF zero keeps its root
+                        // handle while its designation moves, so a consumer
+                        // bound through it follows a move between outputs
+                        // that have not published (T3, hgraph#1974).
+                        return view.input(evaluation_time).indexed_child_at(1).bound_output();
+                    }
                     return storage.zero_source.bound()
                                ? storage.zero_source.view(evaluation_time)
                                : TSOutputView{};
@@ -587,7 +608,8 @@ namespace hgraph
             {
                 const std::size_t argument = binding.source_path[0];
                 auto source = argument < 2
-                    ? aggregate_output(view, context, storage, argument == 0 ? left : right, evaluation_time)
+                    ? aggregate_output(view, context, storage, argument == 0 ? left : right, evaluation_time,
+                                       ForwardingSourceMode::PreserveEndpoint)
                     : capture_output(view, context.spec, argument, evaluation_time);
                 if (!binding.source_path.empty() && binding.source_path.size() > 1 && source.bound())
                 {
@@ -775,8 +797,19 @@ namespace hgraph
             TSOutputHandle source{};
             if (root.kind != Aggregate::Kind::Node)
             {
-                TSOutputView resolved = aggregate_output(view, context, storage, root, evaluation_time);
-                if (resolved.bound()) { source = resolved.handle(); }
+                // The identity the snapshot reconciles against: the producer
+                // the root currently shows, resolved through the whole
+                // chain. The zero endpoint is stable across designation
+                // moves (and the effective one-hop handle only follows the
+                // first hop), so a quiet multi-hop move must resolve here to
+                // be seen (T3, R4-F2, hgraph#1985 review).
+                TSOutputView resolved = aggregate_output(view, context, storage, root, evaluation_time,
+                                                         ForwardingSourceMode::ResolveCurrentTarget);
+                if (resolved.bound())
+                {
+                    resolved = resolve_forwarding_source(resolved.borrowed_ref());
+                    if (resolved.bound()) { source = resolved.handle(); }
+                }
             }
             const bool same_root = storage.lifted_root_recorded && storage.lifted_root_kind == root.kind &&
                                    (root.kind == Aggregate::Kind::Node
@@ -1501,66 +1534,268 @@ namespace hgraph
                                              ReduceNodeStorage &, DateTime evaluation_time,
                                              bool)
         {
-            bind_reduce_output(std::move(output), source, evaluation_time);
+            // The published root follows the endpoint it is given -- the zero,
+            // a leaf element, or a combiner output -- never a producer resolved
+            // now. A designation that moves between outputs that have not
+            // published then reaches the output through the endpoint (P3,
+            // R4-F2, TS-17, REF-WITHDRAWAL).
+            bind_reduce_output(std::move(output), source, evaluation_time,
+                               ForwardingSourceMode::PreserveEndpoint);
+        }
+
+        [[nodiscard]] TSOutputView adapt_keyed_publication_endpoint(
+            const TSOutputView &output, const TSOutputView &source, DateTime evaluation_time)
+        {
+            TSOutputView endpoint = source.borrowed_ref();
+            if (endpoint.bound() && endpoint.schema() != nullptr && output.schema() != nullptr &&
+                time_series_schema_equivalent(endpoint.schema()->referenced_ts(), output.schema()))
+            {
+                endpoint = endpoint.binding_for(*output.schema()).view(evaluation_time);
+            }
+            return endpoint;
+        }
+
+        /**
+         * Seed a fresh keyed publication snapshot with the cycle-start state
+         * of ``source`` at ``seed_time`` (< ``evaluation_time``).
+         *
+         * When ``source`` already mutated earlier in ``evaluation_time`` (for
+         * example, erasing a key or modifying a child value in place on the
+         * same cycle that the reduce root moves), copying its current state
+         * would drop same-cycle removals, include same-cycle additions, or
+         * hide in-place value mutations. Reconstruct cycle-start membership
+         * using the same rule as keyed forwarding transitions
+         * (``target_link_ops.cpp``): live keys not added this cycle (including
+         * children invalidated in place at ``evaluation_time``) plus keys
+         * removed this cycle. Sets ``requires_sample_all`` when any retained
+         * cycle-start child (live or removed) was modified or invalidated at
+         * ``evaluation_time``.
+         */
+        [[nodiscard]] bool has_keyed_cycle_start_state(const TSDataView &source, DateTime evaluation_time)
+        {
+            if (detail::has_published_structural_state(source, evaluation_time)) { return true; }
+            if (!source.valid() || !source.modified(evaluation_time)) { return false; }
+            const auto *schema = source.schema();
+            if (schema == nullptr || schema->kind != TSTypeKind::TSD) { return false; }
+            auto dict = source.as_dict();
+            const bool delta_current = dict.structural_delta_current(evaluation_time);
+            for (std::size_t slot = 0; slot < dict.slot_capacity(); ++slot)
+            {
+                if (!dict.slot_occupied(slot) || (delta_current && dict.slot_added(slot))) { continue; }
+                if (!dict.slot_live(slot)) { continue; }
+                const TSDataView child = dict.at_slot(slot);
+                if (child.valid() && !child.has_current_value() &&
+                    child.tracking().last_empty_delta_time == evaluation_time)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void seed_keyed_cycle_start_state(const TSOutputView &target, const TSDataView &source,
+                                          DateTime seed_time, DateTime evaluation_time,
+                                          bool &requires_sample_all)
+        {
+            if (!source.valid()) { return; }
+            if (!source.modified(evaluation_time))
+            {
+                reconcile_current_state(
+                    target, source.borrowed_ref(),
+                    TSCurrentReconcileOptions{TSCurrentReconcileScope::Full, false});
+                return;
+            }
+
+            const auto *schema = target.schema();
+            if (schema == nullptr) { return; }
+
+            if (schema->kind == TSTypeKind::TSS)
+            {
+                auto prior_set = source.as_set();
+                auto mutation = target.as_set().begin_mutation(seed_time);
+                for (std::size_t slot = 0; slot < prior_set.slot_capacity(); ++slot)
+                {
+                    if (!prior_set.slot_occupied(slot) || prior_set.slot_added(slot)) { continue; }
+                    if (prior_set.slot_live(slot) || prior_set.slot_removed(slot))
+                    {
+                        static_cast<void>(mutation.add(prior_set.at_slot(slot)));
+                    }
+                }
+                if (!target.valid()) { mutation.touch(); }
+                return;
+            }
+
+            if (schema->kind == TSTypeKind::TSD)
+            {
+                auto prior_dict = source.as_dict();
+                const bool delta_current = prior_dict.structural_delta_current(evaluation_time);
+                auto mutation = target.as_dict().begin_mutation(seed_time);
+                const auto seed_child = [&](const ValueView &key, const TSDataView &child) {
+                    auto target_child_data = mutation.at(key);
+                    TSOutputView target_child{target.output(), target_child_data, seed_time};
+                    if (child.valid() && child.has_current_value())
+                    {
+                        const auto *child_schema = target_child.schema();
+                        if (child_schema != nullptr &&
+                            (child_schema->kind == TSTypeKind::TSD || child_schema->kind == TSTypeKind::TSS))
+                        {
+                            seed_keyed_cycle_start_state(
+                                target_child, child, seed_time, evaluation_time, requires_sample_all);
+                        }
+                        else
+                        {
+                            reconcile_current_state(
+                                target_child, child.borrowed_ref(),
+                                TSCurrentReconcileOptions{TSCurrentReconcileScope::Full, false});
+                            if (child.modified(evaluation_time)) { requires_sample_all = true; }
+                        }
+                    }
+                    else
+                    {
+                        auto child_mutation = target_child_data.begin_mutation(seed_time);
+                        child_mutation.mark_modified();
+                        requires_sample_all = true;
+                    }
+                };
+
+                for (std::size_t slot = 0; slot < prior_dict.slot_capacity(); ++slot)
+                {
+                    if (!prior_dict.slot_occupied(slot)) { continue; }
+                    if (delta_current && prior_dict.slot_added(slot)) { continue; }
+                    if (delta_current && prior_dict.slot_removed(slot))
+                    {
+                        seed_child(prior_dict.removed_key_at_slot(slot), prior_dict.at_slot(slot));
+                        continue;
+                    }
+                    if (prior_dict.slot_live(slot))
+                    {
+                        const TSDataView child = prior_dict.at_slot(slot);
+                        const bool has_value = child.valid() && child.has_current_value();
+                        const bool invalidated_this_cycle =
+                            child.valid() && !has_value &&
+                            child.tracking().last_empty_delta_time == evaluation_time;
+                        if (!has_value && !invalidated_this_cycle) { continue; }
+                        seed_child(prior_dict.key_at_slot(slot), child);
+                    }
+                }
+                if (!target.valid()) { mutation.touch(); }
+                return;
+            }
+
+            reconcile_current_state(
+                target, source.borrowed_ref(),
+                TSCurrentReconcileOptions{TSCurrentReconcileScope::Full, false});
         }
 
         void begin_keyed_reduce_publication(TSOutputView output, const TSOutputView &source,
                                             ReduceNodeStorage &storage, DateTime evaluation_time,
                                             bool sample_all)
         {
-            TSOutputView resolved_source = resolve_forwarding_source(source.borrowed_ref());
+            const TSOutputView endpoint = adapt_keyed_publication_endpoint(output, source, evaluation_time);
+            const TSOutputView resolved_source =
+                endpoint.bound() ? resolve_forwarding_source(endpoint.borrowed_ref()) : TSOutputView{};
+            const TSOutputHandle next_producer = resolved_source.bound()
+                                                     ? resolved_source.handle()
+                                                     : TSOutputHandle{};
             if (storage.publication_snapshot_active)
             {
-                const TSOutputHandle next_source = resolved_source.bound()
-                                                       ? resolved_source.handle()
-                                                       : TSOutputHandle{};
+                const TSOutputHandle next_endpoint = endpoint.bound()
+                                                         ? endpoint.handle()
+                                                         : TSOutputHandle{};
+                const bool endpoint_changed = !next_endpoint.same_as(storage.pending_publication_source);
+                const bool producer_changed = !next_producer.same_as(storage.pending_publication_producer);
                 storage.publication_full_reconcile =
-                    storage.publication_full_reconcile ||
-                    !next_source.same_as(storage.pending_publication_source);
+                    storage.publication_full_reconcile || endpoint_changed || producer_changed;
                 storage.publication_sample_all = storage.publication_sample_all || sample_all;
-                storage.pending_publication_source = next_source;
+                storage.pending_publication_source = next_endpoint;
+                storage.pending_publication_producer = next_producer;
+                return;
+            }
+
+            if (!endpoint.bound())
+            {
+                // No live source (e.g. omitted zero on withdrawal/emptying):
+                // clear the forwarding link with a sampled structural unbind so
+                // the retiring source stays alive as this cycle's prior producer
+                // (preserving the withdrawal delta) while exposing invalidity.
+                bind_reduce_output(std::move(output), endpoint, evaluation_time,
+                                   ForwardingSourceMode::PreserveEndpoint);
                 return;
             }
 
             const TSOutputHandle previous = output.forwarding() ? output.forwarding_target()
                                                                  : TSOutputHandle{};
             const bool changed = output.forwarding() && previous.bound() &&
-                                 (!resolved_source.bound() || !previous.same_as(resolved_source.handle()));
+                                 !previous.same_as(endpoint.handle());
             if (!changed)
             {
-                bind_reduce_output(std::move(output), source, evaluation_time);
+                // Keep the keyed forwarding output attached to the endpoint
+                // itself (not the producer it currently shows) so a quiet
+                // designation move between unpublished targets reaches the
+                // output through the link chain without waking the reduce
+                // (P3, T3, R4-F2, TS-17, REF-WITHDRAWAL, hgraph#1986).
+                bind_reduce_output(std::move(output), endpoint, evaluation_time,
+                                   ForwardingSourceMode::PreserveEndpoint);
                 return;
             }
 
-            TSOutputView previous_view = previous.view(evaluation_time);
-            if (!previous_view.valid())
+            // Snapshot from the cycle-boundary prior state: if the endpoint
+            // ``output`` followed already moved earlier in this cycle, its
+            // transition record preserves the prior producer while the endpoint
+            // itself now shows the transient target (P4, P5).
+            const auto *output_link = detail::target_link_storage(output.data_view());
+            const bool moved_this_cycle =
+                output_link != nullptr &&
+                output_link->structural_transition_active() &&
+                output_link->structural_transition_time() == evaluation_time;
+            TSOutputView prior_view =
+                moved_this_cycle
+                    ? (output_link->previous_target_output().bound()
+                           ? output_link->previous_target_output().view(evaluation_time)
+                           : TSOutputView{})
+                    : resolve_forwarding_source(previous.view(evaluation_time));
+            if (!prior_view.valid() ||
+                !has_keyed_cycle_start_state(prior_view.data_view(), evaluation_time))
             {
-                bind_reduce_output(std::move(output), source, evaluation_time);
+                bind_reduce_output(std::move(output), endpoint, evaluation_time,
+                                   ForwardingSourceMode::PreserveEndpoint);
                 return;
             }
 
             auto &snapshot = storage.publication_snapshot;
             const auto *schema = output.schema();
             snapshot.emplace(schema);
-            DateTime snapshot_time = previous_view.last_modified_time();
-            if (snapshot_time == MIN_DT) { snapshot_time = evaluation_time; }
+            DateTime snapshot_time = prior_view.last_modified_time();
+            if (snapshot_time == MIN_DT || snapshot_time >= evaluation_time)
+            {
+                snapshot_time = evaluation_time > MIN_ST ? evaluation_time - MIN_TD : evaluation_time;
+            }
             auto snapshot_view = snapshot->view(snapshot_time);
-            reconcile_current_state(
-                snapshot_view, previous_view.data_view(),
-                TSCurrentReconcileOptions{TSCurrentReconcileScope::Full, false});
+            bool requires_sample_all = false;
+            seed_keyed_cycle_start_state(
+                snapshot_view, prior_view.data_view(), snapshot_time, evaluation_time,
+                requires_sample_all);
 
-            // First move the forwarding endpoint to an equal, stable snapshot
-            // without publishing a second transition. The snapshot is updated
+            // If ``output`` (and its followers) already moved transiently in
+            // this cycle, round-trip back to the recorded cycle-start producer
+            // first so P6 restores every link's prior clocks and clears the
+            // transient transition before swapping onto the equal snapshot.
+            if (moved_this_cycle)
+            {
+                output.bind_forwarding_target_sampled(prior_view);
+            }
+
+            // Move the forwarding endpoint timelessly to the equal, stable
+            // snapshot without publishing a transition. The snapshot is updated
             // after the new combiner root evaluates, producing a minimal delta
             // while the retired source is free to stop immediately.
             auto timeless_output = output.handle().view(MIN_DT);
-            timeless_output.bind_forwarding_target(snapshot_view);
-            storage.pending_publication_source = resolved_source.bound()
-                                                     ? resolved_source.handle()
-                                                     : TSOutputHandle{};
+            timeless_output.bind_forwarding_target(snapshot->view(MIN_DT));
+            storage.pending_publication_source = endpoint.handle();
+            storage.pending_publication_producer = next_producer;
             storage.publication_snapshot_active = true;
             storage.publication_full_reconcile = true;
-            storage.publication_sample_all = sample_all;
+            storage.publication_sample_all = sample_all || requires_sample_all;
         }
 
         [[nodiscard]] const ReducePublicationOps &reduce_publication_ops_for(
@@ -1573,7 +1808,8 @@ namespace hgraph
                        : direct_ops;
         }
 
-        void finish_reduce_publication(ReduceNodeStorage &storage, DateTime evaluation_time)
+        void finish_reduce_publication(const NodeView &view, ReduceNodeStorage &storage,
+                                       DateTime evaluation_time)
         {
             if (!storage.publication_snapshot_active) { return; }
 
@@ -1584,18 +1820,44 @@ namespace hgraph
             }
 
             TSOutputView source = storage.pending_publication_source.bound()
-                                      ? storage.pending_publication_source.view(evaluation_time)
+                                      ? resolve_forwarding_source(
+                                            storage.pending_publication_source.view(evaluation_time))
                                       : TSOutputView{};
+            const TSOutputHandle current_producer =
+                source.bound() ? source.handle() : TSOutputHandle{};
+            const bool producer_changed =
+                !current_producer.same_as(storage.pending_publication_producer);
+            storage.pending_publication_producer = current_producer;
 
+            auto output = view.output(evaluation_time);
+            if (!source.bound() || !source.valid())
+            {
+                // Detach from the stable snapshot so it serves as the prior
+                // producer for this cycle's keyed removal delta while exposing
+                // invalidity until a live source returns.
+                if (output.forwarding() && output.forwarding_bound())
+                {
+                    output.clear_forwarding_target_sampled();
+                }
+                storage.publication_full_reconcile = false;
+                storage.publication_sample_all = false;
+                return;
+            }
+
+            const bool reattaching = output.forwarding() && !output.forwarding_bound();
             auto snapshot_view = snapshot->view(evaluation_time);
             reconcile_current_state(
                 snapshot_view,
-                source.bound() ? source.data_view().borrowed_ref() : TSDataView{},
+                source.data_view().borrowed_ref(),
                 TSCurrentReconcileOptions{
-                    storage.publication_full_reconcile
+                    (storage.publication_full_reconcile || reattaching || producer_changed)
                         ? TSCurrentReconcileScope::Full
                         : TSCurrentReconcileScope::Incremental,
                     storage.publication_sample_all});
+            if (reattaching)
+            {
+                output.bind_forwarding_target_sampled(snapshot_view);
+            }
             storage.publication_full_reconcile = false;
             storage.publication_sample_all = false;
         }
@@ -1824,25 +2086,21 @@ namespace hgraph
             // Phase 2 — bind every live combiner's child-graph inputs and
             // start the fresh graphs. (A lifted kernel never reaches this
             // function: its combiners are cells, see rebuild_lifted_structure.)
+            // Sample freshly created combiners too: a live element or zero
+            // published in an earlier cycle (for example after REF withdrawal
+            // or capacity growth) must present its current value as a sampled
+            // delta to delta-driven combiners such as dictionary union (TS-14).
             {
-                // Phase 1 appended to ``created`` while walking the same
-                // positions in the other direction, so it is an ordered
-                // subsequence of this walk and one cursor answers "created this
-                // cycle?". Searching it per position made a bulk add, and every
-                // capacity crossing, quadratic in the combiners created.
-                auto created_cursor = created.rbegin();
                 for (auto position_it = storage.structural_positions.rbegin();
                      position_it != storage.structural_positions.rend(); ++position_it)
                 {
                     const std::size_t position = *position_it;
-                    const bool created_now = created_cursor != created.rend() && *created_cursor == position;
-                    if (created_now) { ++created_cursor; }
                     auto &entry = storage.combiners[position];
                     if (entry == nullptr) { continue; }
                     const Aggregate left  = resolve_aggregate(storage, 2 * position + 1);
                     const Aggregate right = resolve_aggregate(storage, 2 * position + 2);
                     bind_combiner_inputs(view, context, storage, *entry, left, right, evaluation_time,
-                                         !created_now);
+                                         true);
                 }
                 for (auto it = created.rbegin(); it != created.rend(); ++it)
                 {
@@ -1858,8 +2116,12 @@ namespace hgraph
             // re-point to an already-valid source is a tick of this output at
             // the publication time (the sampled contract): the aliased VALUE
             // changed even though the new target did not write this cycle.
+            // Both direct and keyed publication keep the root endpoint (T3,
+            // hgraph#1974, hgraph#1986); once the keyed snapshot is active, it
+            // resolves through that endpoint on demand.
             const Aggregate root   = root_aggregate(context, storage);
-            TSOutputView    source = aggregate_output(view, context, storage, root, evaluation_time);
+            TSOutputView    source = aggregate_output(view, context, storage, root, evaluation_time,
+                                                      ForwardingSourceMode::PreserveEndpoint);
             context.publication_ops->begin(view.output(evaluation_time), source, storage,
                                            evaluation_time, bank_changed);
             storage.published = true;
@@ -2185,7 +2447,7 @@ namespace hgraph
                     storage.evaluation_positions.clear();
                 }
                 if (!evaluate_captured_combiners(view, storage, evaluation_time)) { return false; }
-                finish_reduce_publication(storage, evaluation_time);
+                finish_reduce_publication(view, storage, evaluation_time);
                 return true;
             }
 
@@ -2209,7 +2471,7 @@ namespace hgraph
             }
             storage.resume_candidate_plus_one = 0;
             storage.evaluation_positions.clear();
-            finish_reduce_publication(storage, evaluation_time);
+            finish_reduce_publication(view, storage, evaluation_time);
             return true;
         }
 
@@ -2612,8 +2874,13 @@ namespace hgraph
                 TSOutputHandle  source{};
                 if (storage.published && root.kind != Aggregate::Kind::Node)
                 {
-                    TSOutputView resolved = aggregate_output(view, context, storage, root, time);
-                    if (resolved.bound()) { source = resolved.handle(); }
+                    TSOutputView resolved = aggregate_output(view, context, storage, root, time,
+                                                             ForwardingSourceMode::ResolveCurrentTarget);
+                    if (resolved.bound())
+                    {
+                        resolved = resolve_forwarding_source(resolved.borrowed_ref());
+                        if (resolved.bound()) { source = resolved.handle(); }
+                    }
                 }
                 storage.lifted_root_kind           = root.kind;
                 storage.lifted_root_index          = root.index;
@@ -2634,15 +2901,31 @@ namespace hgraph
                     resolve_aggregate(storage, 2 * child.slot + 2), time, false);
                 restore_graph(entry.graph.view(), *child.graph, time);
             }
+            // Both direct forwarding and keyed publication keep the root
+            // endpoint (T3, hgraph#1974, hgraph#1986); the keyed snapshot path
+            // resolves through it on demand to track the live producer.
+            auto output = view.output(time);
             TSOutputView source = storage.published
-                ? aggregate_output(view, context, storage, root_aggregate(context, storage), time)
+                ? aggregate_output(view, context, storage, root_aggregate(context, storage), time,
+                                   ForwardingSourceMode::PreserveEndpoint)
                 : TSOutputView{};
             if (storage.publication_snapshot_active)
             {
+                source = adapt_keyed_publication_endpoint(output, source, time);
                 storage.pending_publication_source = source.bound() ? source.handle() : TSOutputHandle{};
-                source = storage.publication_snapshot->view(time);
+                TSOutputView resolved = source.bound()
+                                            ? resolve_forwarding_source(source.borrowed_ref())
+                                            : TSOutputView{};
+                storage.pending_publication_producer = resolved.bound() ? resolved.handle() : TSOutputHandle{};
+                source = (resolved.bound() && resolved.valid())
+                             ? storage.publication_snapshot->view(time)
+                             : TSOutputView{};
             }
-            view.output(time).restore_checkpoint_forwarding(source, image.endpoints[0]);
+            else if (output.forwarding() && source.bound())
+            {
+                source = adapt_keyed_publication_endpoint(output, source, time);
+            }
+            output.restore_checkpoint_forwarding(source, image.endpoints[0]);
         }
 
         void start_restored_reduce(const NodeView &view, DateTime time)

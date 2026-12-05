@@ -514,10 +514,18 @@ slots: compacting the leaves is what keeps the live combiner count at ``n-1``.
   reference; the node therefore cannot tell a move from the root and re-binds
   the output leaf by leaf on every zero tick (hgraph#1928, the ordered form's
   rule in hgraph#1927). A bind to the producer a leaf already follows is a
-  no-op, so a data tick of the zero publishes nothing extra. A move between
-  outputs that have not published sends the node no tick and is not seen here;
-  the ordered form watches those (``forwarding_chains.rst``, T3), and the
-  associative form does not yet (hgraph#1974).
+  no-op, so a data tick of the zero publishes nothing extra. For both
+  non-keyed and keyed (``TSD``/``TSS``) outputs, the published root is that
+  endpoint (``ForwardingSourceMode::PreserveEndpoint``), not the producer it
+  currently shows, so a designation that moves between outputs that have not
+  published reaches the output through the link without a node tick, and the
+  withdrawn target's later publication is not reachable (hgraph#1974,
+  hgraph#1986; ``forwarding_chains.rst``, T3, R4-F2, TS-17, REF-WITHDRAWAL).
+  Once a keyed root switches endpoints and activates the stable
+  ``publication_snapshot``, the snapshot keeps the root endpoint and resolves
+  the live producer on demand (reconciling fully whenever that producer
+  changes), so post-snapshot quiet moves never publish from a withdrawn
+  target either.
 - **Dense leaves over a power-of-two capacity.** ``key ↔ dense leaf``
   mappings; erasing a key moves the **last** live leaf into the vacated
   position (bounded rebalancing). Internal nodes are heap-indexed
@@ -971,9 +979,14 @@ ts…)``).
      history in that storage. If the new branch is silent, readers are
      notified and see an invalid, unmodified output until it publishes.
      A retained window's next publication carries a replacement delta.
-     A withdrawn dictionary similarly retains its retired slots and removal
-     mask while invalid so its next publication replaces reused children and
-     withdraws unrewritten keys.
+     A withdrawn set retains its retired slots and removal mask while invalid
+     so its next publication removes dropped members and omits surviving ones
+     from additions. A withdrawn dictionary similarly retains its retired
+     slots and removal mask while invalid so its next publication withdraws
+     unrewritten keys and propagates replacement state to reused window, set,
+     and dictionary children. Fixed bundle fields and list positions that the
+     new branch leaves unwritten do not carry field or position invalidations
+     across a silent cycle in delta-carried copies.
      An active branch can also withdraw its own value and publish again.
 
   A ``RefCopy`` switch publishes **one token transition per cycle**. On a

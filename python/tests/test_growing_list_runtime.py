@@ -83,6 +83,34 @@ def test_sparse_recording_replays_initial_empty_and_truncation_at_their_original
     assert observed == [(MIN_ST, 0), (MIN_ST + 3 * MIN_TD, 1), (MIN_ST + 4 * MIN_TD, 0)]
 
 
+def test_growing_list_sequential_final_clear_exposes_only_the_current_removal():
+    expected = [
+        (True, True, (), TSLDelta({0: 10, 1: 20}, size_modified=2)),
+        (True, True, (0,), TSLDelta(removed={0})),
+        (False, False, (1,), None),
+        (False, False, (), None),
+    ]
+
+    @compute_node
+    def publish(step: TS[int]) -> Growing:
+        return [(10, 20), {0: REMOVE}, {1: REMOVE}, None][step.value]
+
+    @compute_node(valid=("step",), active=("step",))
+    def inspect(items: Growing, step: TS[int]) -> TS[int]:
+        valid, modified, removed, delta = expected[step.value]
+        assert items.valid is valid
+        assert items.modified is modified
+        assert tuple(items.removed_keys()) == removed
+        assert items.delta_value == delta
+        return step.value
+
+    @graph
+    def run(step: TS[int]) -> TS[int]:
+        return inspect(publish(step), step)
+
+    assert eval_node(run, [0, 1, 2, 3]) == [0, 1, 2, 3]
+
+
 def test_clearing_the_final_fixed_position_keeps_the_extent_and_loses_the_value():
     @compute_node
     def publish(step: TS[int]) -> Fixed:
@@ -154,7 +182,7 @@ def test_whole_invalidation_suppresses_modification_on_a_passive_direct_peer(sch
     @compute_node(active=("clock",), valid=("clock",))
     def inspect(items: schema, clock: TS[int]) -> TS[int]:
         seen.append((items.valid, items.modified, items.last_modified_time,
-                     items.output.modified, len(items)))
+                     items.output.modified, len(items), tuple(items.removed_keys())))
         return clock.value
 
     @graph
@@ -163,26 +191,27 @@ def test_whole_invalidation_suppresses_modification_on_a_passive_direct_peer(sch
 
     eval_node(run, [0, 1, 2])
     empty_extent = 0 if schema is Growing else 2
-    assert seen == [(True, True, MIN_ST, True, 2),
-                    (False, False, MIN_DT, False, empty_extent),
-                    (False, False, MIN_DT, False, empty_extent)]
+    assert seen == [(True, True, MIN_ST, True, 2, ()),
+                    (False, False, MIN_DT, False, empty_extent, ()),
+                    (False, False, MIN_DT, False, empty_extent, ())]
 
 
-def test_withdrawing_a_list_reference_reports_the_detached_route_once():
+@pytest.mark.parametrize("schema", [Growing, Fixed], ids=["growing", "fixed"])
+def test_withdrawing_a_list_reference_reports_the_detached_route_once(schema):
     @compute_node(active=("selected",), valid=("selected",))
-    def choose(selected: TS[bool], source: REF[Growing]) -> REF[Growing]:
+    def choose(selected: TS[bool], source: REF[schema]) -> REF[schema]:
         return source.value if selected.value else TimeSeriesReference.make()
 
     @compute_node(active=("clock",), valid=("clock",))
-    def inspect(clock: TS[int], items: Growing) -> TS[tuple[bool, bool]]:
-        return items.valid, items.modified
+    def inspect(clock: TS[int], items: schema) -> TS[tuple[bool, bool, tuple[int, ...]]]:
+        return items.valid, items.modified, tuple(items.removed_keys())
 
     @graph
-    def run(clock: TS[int], selected: TS[bool], source: Growing) -> TS[tuple[bool, bool]]:
+    def run(clock: TS[int], selected: TS[bool], source: schema) -> TS[tuple[bool, bool, tuple[int, ...]]]:
         return inspect(clock, choose(selected, source))
 
     assert eval_node(run, [0, 1, 2, 3], [True, False, None, True], [(1, 2)]) == [
-        (True, True), (False, False), (False, False), (True, True),
+        (True, True, ()), (False, False, ()), (False, False, ()), (True, True, ()),
     ]
 
 

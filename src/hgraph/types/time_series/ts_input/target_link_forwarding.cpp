@@ -66,6 +66,14 @@ namespace hgraph::detail
             forwarding_storage(owner).move_record.reset();
         }
 
+        [[nodiscard]] const TSOutputHandle &forwarding_previous_target_output(
+            const TSInputTargetLinkStorage &owner) noexcept
+        {
+            static const TSOutputHandle empty{};
+            const auto &record = forwarding_storage(owner).move_record;
+            return record != nullptr ? record->previous_producer : empty;
+        }
+
         [[nodiscard]] TSDataView forwarding_previous_target_view(
             const TSInputTargetLinkStorage &owner) noexcept
         {
@@ -465,6 +473,7 @@ namespace hgraph::detail
             .mutable_key_set_tracking = &forwarding_no_structural_mutable_key_tracking,
             .record_key_set_modified = &forwarding_no_structural_action_at,
             .key_set_source_invalidated = &forwarding_no_structural_key_source_invalidated,
+            .previous_target_output = &forwarding_previous_target_output,
             .previous_target_view = &forwarding_previous_target_view,
             .transition_active = &forwarding_transition_active,
             .sampled_transition = &forwarding_sampled_transition,

@@ -190,6 +190,7 @@ namespace hgraph::detail
         [[nodiscard]] bool tracks_producer() const noexcept;
         /** The passive ops table selected for this storage. */
         [[nodiscard]] const TSInputTargetLinkStructuralOps &structural_ops() const noexcept;
+        [[nodiscard]] const TSOutputHandle &previous_target_output() const noexcept;
         [[nodiscard]] TSDataView previous_target_view() const noexcept;
         [[nodiscard]] const TSOutputHandle &target_output() const noexcept;
         /**

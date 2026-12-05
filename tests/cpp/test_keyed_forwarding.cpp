@@ -425,6 +425,66 @@ namespace
         }
     }
 
+    struct PassAccDictOfFix
+    {
+        static Port<DictOfFix> compose(Wiring &, Port<DictOfFix> acc, Port<N>) { return acc; }
+    };
+
+    struct DirectSelectDictOfFix
+    {
+        static Port<DictOfFix> compose(Wiring &w, Port<N> choice, Port<DictOfFix> left, Port<DictOfFix> right) {
+            return wire<SelectTarget<DictOfFix>>(w, choice, left, right).as<DictOfFix>();
+        }
+    };
+
+    struct OrderedReduceSelectDictOfFix
+    {
+        static Port<DictOfFix> compose(Wiring &w, Port<Book> book, Port<N> choice,
+                                       Port<DictOfFix> left, Port<DictOfFix> right) {
+            const auto zero = wire<SelectTarget<DictOfFix>>(w, choice, left, right).as<REF<DictOfFix>>();
+            return {w, compiled::reduce_(w, book.erased(), compile_subgraph<PassAccDictOfFix>(w), zero.erased(),
+                                         compiled::ReduceOrder::Ordered)};
+        }
+    };
+
+    TEST_CASE("REF<TSD<Int, TSL<TS<Int>, 2>>> retarget and shrinking withdrawal report exact deltas",
+              "[keyed-forwarding]") {
+        stdlib::register_standard_operators();
+        const auto empty = values<Value>(dict_delta<Int, N>({}));
+        const auto live = values<Value>(dict_delta<Int, N>({{0, 1}}));
+
+        // Equal-capacity retarget: slot 0 key must not be misreported as removed.
+        const auto left_eq = values<Value>(dict_delta<Int, FixList>({{1, list_delta<N>({{0, 10}, {1, 20}})}}));
+        const auto right_eq = values<Value>(dict_delta<Int, FixList>({{3, list_delta<N>({{0, 300}, {1, 301}})}}));
+        const auto expected_eq = values<Value>(
+            dict_delta<Int, FixList>({{1, list_delta<N>({{0, 10}, {1, 20}})}}),
+            dict_delta<Int, FixList>({{3, list_delta<N>({{0, 300}, {1, 301}})}}, {1}));
+        CHECK_OUTPUT(eval_node<DirectSelectDictOfFix>(values<Int>(0, 1), left_eq, right_eq), expected_eq);
+        CHECK_OUTPUT(eval_node<OrderedReduceSelectDictOfFix>(live, values<Int>(0, 1), left_eq, right_eq), expected_eq);
+
+        // Shrinking capacity (2 keys -> 1 key) followed by withdrawal and re-selection.
+        const auto choice = values<Int>(0, 1, 2, 0);
+        const auto left_shrink = values<Value>(dict_delta<Int, FixList>({
+            {1, list_delta<N>({{0, 10}, {1, 20}})},
+            {2, list_delta<N>({{0, 30}, {1, 40}})},
+        }));
+        const auto right_shrink = values<Value>(dict_delta<Int, FixList>({
+            {3, list_delta<N>({{0, 300}, {1, 301}})},
+        }));
+        const auto expected_shrink = values<Value>(
+            dict_delta<Int, FixList>({{1, list_delta<N>({{0, 10}, {1, 20}})},
+                                      {2, list_delta<N>({{0, 30}, {1, 40}})}}),
+            dict_delta<Int, FixList>({{3, list_delta<N>({{0, 300}, {1, 301}})}}, {1, 2}),
+            dict_delta<Int, FixList>({}, {3}),
+            dict_delta<Int, FixList>({{1, list_delta<N>({{0, 10}, {1, 20}})},
+                                      {2, list_delta<N>({{0, 30}, {1, 40}})}}));
+        CHECK_OUTPUT(eval_node<DirectSelectDictOfFix>(choice, left_shrink, right_shrink), expected_shrink);
+        for (const auto &book : {empty, live}) {
+            CHECK_OUTPUT(eval_node<OrderedReduceSelectDictOfFix>(book, choice, left_shrink, right_shrink),
+                         expected_shrink);
+        }
+    }
+
     const TSValueTypeMetaData *book_schema() {
         auto       &registry = TypeRegistry::instance();
         const auto *key      = registry.register_scalar<Int>("int");
