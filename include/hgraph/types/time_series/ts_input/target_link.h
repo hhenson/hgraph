@@ -182,12 +182,12 @@ namespace hgraph::detail
         void remove_slot_observer(SlotObserver *observer);
 
         [[nodiscard]] TSDataView target_view() const noexcept;
-        [[nodiscard]] const TSOutputHandle &producer_output() const noexcept;
+        [[nodiscard]] HGRAPH_EXPORT const TSOutputHandle &producer_output() const noexcept;
         [[nodiscard]] TSDataView producer_view() const noexcept;
-        [[nodiscard]] bool tracks_keyed_producer() const noexcept;
+        [[nodiscard]] HGRAPH_EXPORT bool tracks_keyed_producer() const noexcept;
         /** Whether this link records a producer and its followers (P1): the
             keyed structural kinds and the non-keyed forwarding kinds. */
-        [[nodiscard]] bool tracks_producer() const noexcept;
+        [[nodiscard]] HGRAPH_EXPORT bool tracks_producer() const noexcept;
         /** The passive ops table selected for this storage. */
         [[nodiscard]] const TSInputTargetLinkStructuralOps &structural_ops() const noexcept;
         [[nodiscard]] const TSOutputHandle &previous_target_output() const noexcept;
@@ -240,7 +240,7 @@ namespace hgraph::detail
         const TSInputTargetLinkStructuralOps *structural_ops_{&target_link_no_structural_ops()};
     };
 
-    [[nodiscard]] const TSInputTargetLinkStorage *target_link_storage(const TSDataView &view) noexcept;
+    [[nodiscard]] HGRAPH_EXPORT const TSInputTargetLinkStorage *target_link_storage(const TSDataView &view) noexcept;
     /** The producer of a keyed link, projected to the supplied endpoint schema. */
     [[nodiscard]] HGRAPH_EXPORT TSOutputHandle keyed_link_producer(const TSDataView &view) noexcept;
     [[nodiscard]] TSInputTargetLinkStorage *mutable_target_link_storage(const TSDataView &view);
