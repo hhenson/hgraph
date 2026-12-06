@@ -1038,8 +1038,12 @@ def test_tsd_forwarded_switch_and_map_cancellation_does_not_tick():
     map_wakes = []
 
     @graph
+    def produce_graph(step: TS[int]) -> TSD[str, TS[int]]:
+        return produce(step)
+
+    @graph
     def mapped_produce(steps: TSD[str, TS[int]]) -> TSD[str, TSD[str, TS[int]]]:
-        return map_(produce, steps)
+        return map_(produce_graph, steps)
 
     @compute_node(valid=())
     def watch_map(value: TSD[str, TSD[str, TS[int]]]) -> TS[int]:
