@@ -177,6 +177,10 @@ namespace hgraph
                         ", stride=" + std::to_string(dynamic_layout.stride) + ")");
                 if (element_type == nullptr)
                     throw std::invalid_argument("dynamic debug descriptor requires an element type");
+                if (dynamic_layout.stride == 0 &&
+                    (element_type->plan == nullptr || element_type->plan->layout.size != 0))
+                    throw std::invalid_argument(
+                        "zero-stride dynamic debug descriptor requires a zero-sized element type");
                 if (layout == DebugLayoutKind::Sequence && key_type != nullptr)
                     throw std::invalid_argument("sequence debug descriptor cannot carry a key type");
 
@@ -362,6 +366,9 @@ namespace hgraph
         if ((requires_dynamic && dynamic_layout == nullptr) || (!permits_dynamic && dynamic_layout != nullptr)) return false;
         if (dynamic_layout != nullptr && element_type == nullptr) return false;
         if (dynamic_layout != nullptr && !dynamic_layout->valid()) return false;
+        if (dynamic_layout != nullptr && dynamic_layout->stride == 0 &&
+            (element_type->plan == nullptr || element_type->plan->layout.size != 0))
+            return false;
         if ((layout == DebugLayoutKind::TimeSeries) != (time_series_layout != nullptr)) return false;
         if (time_series_layout != nullptr && !time_series_layout->valid()) return false;
         return true;
@@ -382,7 +389,10 @@ namespace hgraph
             kind_value > static_cast<std::uint8_t>(DebugDynamicKind::StableSlots) || reserved0 != 0 ||
             (static_cast<std::uint32_t>(flags) & ~KNOWN_DYNAMIC_FLAGS) != 0)
             return false;
-        if (stride == 0 && !(kind == DebugDynamicKind::Contiguous && has_flag(flags, DebugDynamicFlags::SizeIsConstant)))
+        if (stride == 0 &&
+            (kind != DebugDynamicKind::Contiguous ||
+             has_flag(flags, DebugDynamicFlags::ElementsAreOwners) ||
+             has_flag(flags, DebugDynamicFlags::ElementsArePointers)))
             return false;
         if (has_flag(flags, DebugDynamicFlags::SizeIsConstant) == (size_offset != 0)) return false;
         if (kind == DebugDynamicKind::Contiguous && has_flag(flags, DebugDynamicFlags::DataIsPointerTable))

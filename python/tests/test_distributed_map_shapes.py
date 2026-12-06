@@ -651,7 +651,9 @@ def test_empty_fixed_list(mapper):
     def oracle(values: fixed_empty) -> fixed_empty:
         return hg.map_(add_one, values)
 
-    assert hg.eval_node(app, [()]) == hg.eval_node(oracle, [()])
+    expected = hg.eval_node(oracle, [()])
+    assert expected == [hg.TSLDelta()]
+    assert hg.eval_node(app, [()]) == expected
 
 
 def test_fixed_zero_temporal_list_schema_and_pattern():

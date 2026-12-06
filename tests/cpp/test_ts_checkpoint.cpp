@@ -621,3 +621,65 @@ TEST_CASE("TS checkpoint: REF image retains an explicitly adapted declaration", 
     };
     CHECK_NOTHROW(validate_ts_reference_checkpoint(aggregate));
 }
+
+TEST_CASE("TS checkpoint: fixed size-0 list round-trips invalid and valid empty states", "[checkpoint][tsl]")
+{
+    auto &registry = TypeRegistry::instance();
+    const auto *schema = registry.tsl(checkpoint_int_schema(), 0);
+    TSOutput source{schema};
+    TSOutput invalid_target{schema};
+    TSOutput valid_target{schema};
+    TSOutput cleared_target{schema};
+    CheckpointObserver observer;
+    invalid_target.subscribe(&observer);
+    valid_target.subscribe(&observer);
+
+    // Invalid fixed-empty list round-trip.
+    const auto invalid_image = capture_ts_checkpoint(source.data_view());
+    CHECK(invalid_image.children.empty());
+    CHECK(invalid_image.last_modified_time == MIN_DT);
+    CHECK_NOTHROW(validate_ts_checkpoint(invalid_target.data_view(), invalid_image));
+    restore_ts_checkpoint(invalid_target.data_view(), invalid_image);
+    CHECK_FALSE(invalid_target.data_view().has_current_value());
+    CHECK_FALSE(invalid_target.view(MIN_ST).valid());
+    CHECK(invalid_target.data_view().last_modified_time() == MIN_DT);
+    {
+        auto target_data = invalid_target.data_view();
+        CHECK(target_data.as_list().size() == 0);
+    }
+    CHECK_THROWS_AS(invalid_target.data_view().indexed_child_at(0), std::out_of_range);
+    CHECK(observer.notifications == 0);
+
+    // Valid empty-published fixed-empty list round-trip.
+    const auto t1 = MIN_ST + TimeDelta{3};
+    source.data_view().begin_mutation(t1).mark_empty_delta();
+    REQUIRE(source.data_view().has_current_value());
+    const auto valid_image = capture_ts_checkpoint(source.data_view());
+    CHECK(valid_image.children.empty());
+    CHECK(valid_image.last_modified_time == t1);
+    restore_ts_checkpoint(valid_target.data_view(), valid_image);
+    CHECK(valid_target.data_view().has_current_value());
+    CHECK(valid_target.view(t1 + TimeDelta{1}).valid());
+    CHECK(valid_target.data_view().all_valid());
+    CHECK(valid_target.data_view().last_modified_time() == t1);
+    CHECK_FALSE(valid_target.data_view().modified(t1 + TimeDelta{1}));
+    {
+        auto target_data = valid_target.data_view();
+        CHECK(target_data.as_list().size() == 0);
+    }
+    CHECK(observer.notifications == 0);
+
+    // Restoring an invalid image over a previously invalidated fixed-empty target clears
+    // last_empty_delta_time quietly without replaying a modification or clear.
+    const auto t2 = t1 + TimeDelta{1};
+    cleared_target.data_view().begin_mutation(t1).mark_empty_delta();
+    REQUIRE(cleared_target.view(t2).begin_mutation(t2).invalidate());
+    REQUIRE_FALSE(cleared_target.view(t2).valid());
+    REQUIRE(cleared_target.data_view().tracking().last_empty_delta_time == t2);
+    restore_ts_checkpoint(cleared_target.data_view(), invalid_image);
+    CHECK_FALSE(cleared_target.view(t2).valid());
+    CHECK_FALSE(cleared_target.view(t2).modified());
+    CHECK(cleared_target.data_view().tracking().last_empty_delta_time == MIN_DT);
+    valid_target.unsubscribe(&observer);
+    invalid_target.unsubscribe(&observer);
+}

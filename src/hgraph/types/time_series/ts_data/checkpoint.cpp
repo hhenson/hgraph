@@ -163,7 +163,9 @@ namespace hgraph
                                                        image.children[i].last_modified_time);
                     }
                 }
-                ops.mutable_tracking_impl(ops.context, memory)->last_modified_time = image.last_modified_time;
+                auto &tracking = *ops.mutable_tracking_impl(ops.context, memory);
+                tracking.last_modified_time = image.last_modified_time;
+                tracking.last_empty_delta_time = MIN_DT;
             }
         }
 
