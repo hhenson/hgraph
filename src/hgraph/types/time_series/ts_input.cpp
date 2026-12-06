@@ -3213,13 +3213,46 @@ namespace hgraph
         }
 
         void clear_target_activity(detail::TSInputTargetLinkStorage &storage,
-                                   detail::TSInputTargetActiveNode &node)
+                                   detail::TSInputTargetActiveNode &node,
+                                   FirstExceptionRecorder &errors) noexcept
         {
-            storage.make_passive(&node);
+            errors.capture([&] { storage.make_passive(&node); });
             node.children.for_each([&](std::size_t, detail::TSInputTargetActiveNode &child) {
-                clear_target_activity(storage, child);
+                clear_target_activity(storage, child, errors);
             });
         }
+
+        void deactivate_owned_target_links(const TSDataView &root, FirstExceptionRecorder &errors) noexcept
+        {
+            if (!root.valid()) { return; }
+            if (auto *link = detail::mutable_target_link_storage(root); link != nullptr)
+            {
+                if (auto *active = link->state_.active_root()) { clear_target_activity(*link, *active, errors); }
+                return;
+            }
+            const auto &ops = root.ops();
+            const auto *ownership = ops.ownership_ops;
+            if (ownership == nullptr || ownership->child_count == nullptr || ownership->child_at == nullptr)
+            {
+                return;
+            }
+            const auto count = ownership->child_count(ops.context, root.data());
+            for (std::size_t index = 0; index < count; ++index)
+            {
+                const auto owned = ownership->child_at(ops.context, const_cast<void *>(root.data()), index);
+                if (!owned.type || owned.data == nullptr) { continue; }
+                deactivate_owned_target_links(TSDataView{owned.type, owned.data}, errors);
+            }
+        }
+    }
+
+    void TSInput::make_all_passive()
+    {
+        active_root_.reset();
+        if (!has_value()) { return; }
+        FirstExceptionRecorder errors;
+        deactivate_owned_target_links(data_.view(), errors);
+        errors.rethrow_if_any();
     }
 
     std::vector<TSInputActivityEntry> TSInputView::checkpoint_activity() const
@@ -3294,13 +3327,7 @@ namespace hgraph
     bool TSInputView::restore_checkpoint_activity(std::span<const TSInputActivityEntry> activity)
     {
         validate_checkpoint_activity(activity);
-        std::vector<std::size_t> path;
-        auto root = input_->data_.view();
-        input_->active_root_.reset();
-        visit_activity_links(root, path, [](const TSDataView &storage, const auto &) {
-            auto *link = detail::mutable_target_link_storage(storage);
-            if (auto *active = link->state_.active_root()) { clear_target_activity(*link, *active); }
-        });
+        input_->make_all_passive();
         bool modified = false;
         for (const auto &entry : activity)
         {
