@@ -1,6 +1,7 @@
 #include <hgraph/types/metadata/debug_descriptor.h>
 #include <hgraph/types/metadata/type_record_registry.h>
 #include <hgraph/types/metadata/type_registry.h>
+#include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/operator_dispatch.h>
 #include <hgraph/types/registry_reset.h>
 #include <hgraph/types/value/json_codec.h>
@@ -229,6 +230,58 @@ TEST_CASE("debug descriptor common enums and layouts are fixed", "[type-erasure]
     REQUIRE(dynamic.valid());
     dynamic.flags = dynamic.flags | DebugDynamicFlags::HasHead;
     REQUIRE_FALSE(dynamic.valid());
+
+    // Zero-stride contiguous dynamic layouts are valid for inline zero-sized
+    // elements (both fixed-size and runtime-sized indirect containers), but
+    // rejected for pointer/owner/slot containers or non-zero-sized elements.
+    DebugDynamicLayout zero_stride{
+        .magic = DEBUG_DYNAMIC_LAYOUT_MAGIC,
+        .abi_version = DEBUG_DYNAMIC_LAYOUT_ABI_VERSION,
+        .kind = DebugDynamicKind::Contiguous,
+        .flags = DebugDynamicFlags::DataIsIndirect,
+        .size_offset = sizeof(std::size_t),
+        .stride = 0,
+    };
+    REQUIRE(zero_stride.valid());
+
+    DebugDynamicLayout zero_stride_owners = zero_stride;
+    zero_stride_owners.flags = zero_stride_owners.flags | DebugDynamicFlags::ElementsAreOwners;
+    REQUIRE_FALSE(zero_stride_owners.valid());
+
+    DebugDynamicLayout zero_stride_pointers = zero_stride;
+    zero_stride_pointers.flags = zero_stride_pointers.flags | DebugDynamicFlags::ElementsArePointers;
+    REQUIRE_FALSE(zero_stride_pointers.valid());
+
+    DebugDynamicLayout zero_stride_slots = zero_stride;
+    zero_stride_slots.kind = DebugDynamicKind::StableSlots;
+    zero_stride_slots.flags = DebugDynamicFlags::DataIsIndirect | DebugDynamicFlags::DataIsPointerTable;
+    REQUIRE_FALSE(zero_stride_slots.valid());
+
+    auto &registry = TypeRegistry::instance();
+    const auto *int_value = registry.register_scalar<std::int64_t>("int");
+    const auto *empty_list_value = registry.fixed_list(int_value, 0);
+    const auto empty_elem_type = ValuePlanFactory::instance().type_for(empty_list_value);
+    const auto int_elem_type = ValuePlanFactory::instance().type_for(int_value);
+    REQUIRE(empty_elem_type.record()->plan->layout.size == 0);
+    REQUIRE(int_elem_type.record()->plan->layout.size > 0);
+
+    DebugDescriptor zero_stride_desc{
+        .magic = DEBUG_DESCRIPTOR_MAGIC,
+        .abi_version = DEBUG_DESCRIPTOR_ABI_VERSION,
+        .layout = DebugLayoutKind::Sequence,
+        .element_type = empty_elem_type.record(),
+        .dynamic_layout = &zero_stride,
+    };
+    REQUIRE(zero_stride_desc.valid());
+
+    zero_stride_desc.element_type = int_elem_type.record();
+    REQUIRE_FALSE(zero_stride_desc.valid());
+
+    const auto *outer_list_schema = registry.list(int_value);
+    const auto outer_plan = MemoryUtils::plan_for<std::uint64_t>();
+    REQUIRE_THROWS_AS(intern_dynamic_debug_descriptor(outer_list_schema->header, outer_plan, DebugLayoutKind::Sequence,
+                                                      nullptr, int_elem_type.record(), zero_stride),
+                      std::invalid_argument);
 }
 
 TEST_CASE("type record common layouts are fixed", "[type-erasure][type-record]")

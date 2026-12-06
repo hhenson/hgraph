@@ -375,3 +375,137 @@ def test_unannotated_value_returning_graph_still_produces_a_mapped_list():
         return map_(twice, items)
 
     assert eval_node(run, [(2, 3)]) == [TSLDelta({0: 4, 1: 6}, size_modified=2)]
+
+
+def test_fixed_zero_tsl_build_empty_publication_and_bounds():
+    FixedEmpty = TSL[TS[int], Size[0]]
+    assert FixedEmpty.handle.is_tsl
+    assert FixedEmpty.handle.is_fixed_tsl
+    assert FixedEmpty.handle.fixed_size == 0
+
+    observed = []
+
+    @compute_node
+    def publish(step: TS[int]) -> FixedEmpty:
+        return [(), [], {}, TSLDelta(), None][step.value]
+
+    @compute_node(valid=())
+    def inspect(items: FixedEmpty, step: TS[int]) -> TS[int]:
+        observed.append((items.valid, items.all_valid, items.modified, len(items), items.value))
+        with pytest.raises(IndexError):
+            _ = items[0]
+        return step.value
+
+    @graph
+    def run(step: TS[int]) -> TS[int]:
+        return inspect(publish(step), step)
+
+    assert eval_node(run, list(range(5))) == list(range(5))
+    assert observed == [
+        (True, True, True, 0, ()),
+        (True, True, False, 0, ()),
+        (True, True, False, 0, ()),
+        (True, True, False, 0, ()),
+        (True, True, False, 0, ()),
+    ]
+
+    @graph
+    def identity(items: FixedEmpty) -> FixedEmpty:
+        return items
+
+    assert eval_node(identity, [(), (), TSLDelta(), None]) == [TSLDelta(), None, None, None]
+
+    # Bounds enforcement: out-of-range element updates, removals, resizes, and non-empty sequences fail.
+    for bad in [(1,), (None,), {0: 1}, {0: REMOVE}, TSLDelta(size_modified=0), TSLDelta(size_modified=1)]:
+        with pytest.raises((IndexError, ValueError)):
+            eval_node(identity, [bad])
+
+
+def test_fixed_zero_tsl_map_valid_consumer_and_tsl_port_in_graph():
+    FixedEmpty = TSL[TS[int], Size[0]]
+
+    @compute_node
+    def add_one(value: TS[int]) -> TS[int]:
+        return value.value + 1
+
+    @compute_node
+    def valid_consumer(items: FixedEmpty, tick: TS[int]) -> TS[int]:
+        assert items.valid
+        assert len(items) == 0
+        assert items.value == ()
+        return tick.value
+
+    @graph
+    def run_map(items: FixedEmpty, tick: TS[int]) -> TS[int]:
+        mapped = map_(add_one, items)
+        return valid_consumer(mapped, tick)
+
+    assert eval_node(run_map, [(), ()], [10, 20]) == [10, 20]
+
+    # Zero-port tsl_port wired inside a graph builds cleanly as a non-peered empty list.
+    @compute_node(valid=())
+    def inspect_port(items: FixedEmpty, tick: TS[int]) -> TS[int]:
+        assert len(items) == 0
+        assert not items.valid
+        with pytest.raises(IndexError):
+            _ = items[0]
+        return tick.value
+
+    @graph
+    def run_port(tick: TS[int]) -> TS[int]:
+        empty_port = FixedEmpty.from_ts()
+        return inspect_port(empty_port, tick)
+
+    assert eval_node(run_port, [7]) == [7]
+
+
+def test_zero_sized_elements_in_non_empty_and_growing_outer_lists():
+    FixedEmpty = TSL[TS[int], Size[0]]
+    OuterFixed = TSL[FixedEmpty, Size[2]]
+    OuterGrowing = TSL[FixedEmpty, Size[-1]]
+
+    class EmptyBundle(TimeSeriesSchema):
+        pass
+
+    OuterEmptyBundle = TSL[TSB[EmptyBundle], Size[2]]
+
+    @graph
+    def id_fixed(items: OuterFixed) -> OuterFixed:
+        return items
+
+    @compute_node
+    def read_fixed(items: OuterFixed) -> TS[int]:
+        assert len(items) == 2
+        assert items.value == ((), ())
+        return int(items[0].valid) + 2 * int(items[1].valid)
+
+    assert eval_node(id_fixed, [{0: ()}, {1: ()}]) == [TSLDelta({0: TSLDelta()}), TSLDelta({1: TSLDelta()})]
+    assert eval_node(read_fixed, [{0: (), 1: ()}]) == [3]
+
+    @graph
+    def id_growing(items: OuterGrowing) -> OuterGrowing:
+        return items
+
+    @compute_node
+    def read_growing(items: OuterGrowing) -> TS[int]:
+        assert len(items.value) == len(items)
+        return len(items)
+
+    assert eval_node(id_growing, [(), ((),), {1: ()}]) == [
+        TSLDelta(),
+        TSLDelta({0: TSLDelta()}, size_modified=1),
+        TSLDelta({1: TSLDelta()}, size_modified=2),
+    ]
+    assert eval_node(read_growing, [(), ((),), {1: ()}]) == [0, 1, 2]
+
+    @graph
+    def id_empty_tsb(items: OuterEmptyBundle) -> OuterEmptyBundle:
+        return items
+
+    @compute_node
+    def read_empty_tsb(items: OuterEmptyBundle) -> TS[int]:
+        assert len(items) == 2
+        return int(items[0].valid) + 2 * int(items[1].valid)
+
+    assert eval_node(id_empty_tsb, [{0: {}}, {1: {}}]) == [TSLDelta({0: {}}), TSLDelta({1: {}})]
+    assert eval_node(read_empty_tsb, [{0: {}, 1: {}}]) == [3]

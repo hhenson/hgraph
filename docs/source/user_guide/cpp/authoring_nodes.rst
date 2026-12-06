@@ -1462,7 +1462,7 @@ The common extraction patterns are:
   schema and keeps it only when ``schema->kind == kind``. This is the usual
   shape gate for ``TS``, ``TSS``, ``TSD``, ``TSL`` and ``TSB`` overloads.
 - ``fixed_tsl_arg(context, index)`` extracts ``TSL[...]`` only when the list has
-  a positive fixed size. Dynamic ``TSL`` and non-``TSL`` inputs return
+  a fixed size (including ``0``). Dynamic ``TSL`` and non-``TSL`` inputs return
   ``nullptr``.
 - ``same_fixed_tsl_size(context, lhs, rhs)`` extracts two fixed ``TSL`` schemas
   and returns ``true`` only when both exist and have the same fixed size.

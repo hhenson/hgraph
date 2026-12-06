@@ -1736,13 +1736,73 @@ TEST_CASE("map_ over TSL: applies func per index, partial ticks stay element-wis
                                list_delta<TS<Int>>({none, 21, none})));
 }
 
-TEST_CASE("map_ rejects a fixed TSL of size zero at wiring")
+namespace
+{
+    struct DriveFixedEmpty
+    {
+        static constexpr auto name = "map_drive_fixed_empty";
+        static void eval(hgraph::In<"step", hgraph::TS<hgraph::Int>> step, hgraph::DateTime now,
+                         hgraph::Out<hgraph::TSL<hgraph::TS<hgraph::Int>, 0>> out)
+        {
+            if (step.value() == 0 || step.value() == 3)
+            {
+                out.base().data_view().begin_mutation(now).mark_empty_delta();
+            }
+            else if (step.value() == 2)
+            {
+                CHECK(out.base().begin_mutation(now).invalidate());
+            }
+        }
+    };
+
+    struct ValidGatedFixedEmptyConsumer
+    {
+        static constexpr auto name = "map_fixed_empty_valid_consumer";
+        static void eval(hgraph::In<"items", hgraph::TSL<hgraph::TS<hgraph::Int>, 0>> items,
+                         hgraph::In<"step", hgraph::TS<hgraph::Int>> step,
+                         hgraph::Out<hgraph::TS<hgraph::Int>> out)
+        {
+            CHECK(items.valid());
+            CHECK(items.size() == 0);
+            out.set(step.value() * 10 + (items.modified() ? 1 : 0));
+        }
+    };
+
+    struct MappedFixedEmptyConsumerG
+    {
+        static constexpr auto name = "map_fixed_empty_consumer_g";
+        static hgraph::Port<hgraph::TS<hgraph::Int>> compose(hgraph::Wiring &w,
+                                                             hgraph::Port<hgraph::TS<hgraph::Int>> step)
+        {
+            auto source = hgraph::wire<DriveFixedEmpty>(w, step);
+            auto mapped = hgraph::wire<hgraph::stdlib::map_>(w, hgraph::fn<AddOneG>(), source)
+                              .as<hgraph::TSL<hgraph::TS<hgraph::Int>, 0>>();
+            return hgraph::wire<ValidGatedFixedEmptyConsumer>(w, mapped, step);
+        }
+    };
+}  // namespace
+
+TEST_CASE("map_ over TSL: a fixed-empty input propagates validity, stays quiet on repeat, and propagates invalidation")
 {
     using namespace hgraph;
     stdlib::register_standard_operators();
 
-    CHECK_THROWS_WITH((eval_node<stdlib::map_, TSL<TS<Int>, 0>>(fn<AddOneG>(), values<Value>(none))),
-                      Catch::Matchers::ContainsSubstring("fixed TSL must have positive size"));
+    const auto empty = list_delta<TS<Int>>({});
+    // Non-lifted graph map_ over TSL<TS<Int>, 0>: publishes empty once, stays quiet on repeat.
+    CHECK_OUTPUT((eval_node<stdlib::map_, TSL<TS<Int>, 0>>(
+                     fn<AddOneG>(), values<Value>(empty, empty, none))),
+                 values<Value>(empty, none, none));
+
+    // Lifted operator fast path over TSL<TS<Int>, 0> with a broadcast scalar.
+    CHECK_OUTPUT((eval_node<stdlib::map_, TSL<TS<Int>, 0>>(
+                     fn<stdlib::add_>(), values<Value>(empty, empty), values<Int>(10, 20))),
+                 values<Value>(empty, none));
+
+    // Step 0: valid+modified (1); Step 1: still valid, unmodified (10);
+    // Step 2: source invalidated -> mapped invalidated -> valid-gated consumer skipped (none);
+    // Step 3: source re-published -> mapped valid+modified (31).
+    CHECK_OUTPUT(eval_node<MappedFixedEmptyConsumerG>(values<Int>(0, 1, 2, 3)),
+                 values<Int>(1, 10, none, 31));
 }
 
 TEST_CASE("map_ over TSL: the function may consume the Int index as its first argument")

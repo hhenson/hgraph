@@ -27,7 +27,7 @@ namespace hgraph::operator_type_resolution
      *   answers recursive shape questions without a separate kind-specific API.
      * - ``time_series_schema_as<S>`` returns the extracted schema only when it
      *   matches the recursive static shape.
-     * - ``fixed_tsl_arg`` extracts only a positive fixed-size TSL.
+     * - ``fixed_tsl_arg`` extracts a fixed-size TSL (including size ``0``).
      * - ``ts_value_schema`` extracts ``T`` from ``TS<T>``.
      * - ``ts_map_value_schema`` extracts the scalar map schema from
      *   ``TS<Map[K, V]>``.
