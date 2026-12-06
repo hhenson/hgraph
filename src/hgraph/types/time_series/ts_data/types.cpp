@@ -1,4 +1,6 @@
 #include <hgraph/types/time_series/ts_data.h>
+#include "deferred_publish.h"
+#include "ownership.h"
 #include "impl/keyed_observer_index.h"
 
 #include <hgraph/runtime/graph.h>
@@ -278,6 +280,7 @@ namespace hgraph
 
     void TSDataObserverSet::invalidate(const TSDataTracking *source) noexcept
     {
+        detail::DeferredTSDNotificationScope::cancel_tracking(source);
         ObserverStorage detached = std::exchange(observers_, ObserverStorage{});
         if (detached.empty()) { return; }
 
@@ -368,6 +371,238 @@ namespace hgraph
         }
     }
 
+    namespace detail
+    {
+        namespace
+        {
+            thread_local DeferredTSDNotificationScope *active_deferred_tsd_scope = nullptr;
+            constexpr std::size_t                      deferred_set_threshold    = 16;
+        }  // namespace
+
+        DeferredTSDNotificationScope::DeferredTSDNotificationScope(const void *owner_node_data,
+                                                                   DateTime    evaluation_time) noexcept
+            : owner_node_data_(owner_node_data),
+              evaluation_time_(evaluation_time),
+              previous_(active_deferred_tsd_scope),
+              linked_(owner_node_data != nullptr && evaluation_time != MIN_DT)
+        {
+            if (linked_) { active_deferred_tsd_scope = this; }
+        }
+
+        DeferredTSDNotificationScope::~DeferredTSDNotificationScope() noexcept
+        {
+            if (!flushed_)
+            {
+                static_cast<void>(fallback_on_exception(false, [&] {
+                    flush();
+                    return true;
+                }));
+            }
+            unlink();
+        }
+
+        void DeferredTSDNotificationScope::unlink() noexcept
+        {
+            if (!linked_) { return; }
+            assert(active_deferred_tsd_scope == this);
+            if (active_deferred_tsd_scope == this) { active_deferred_tsd_scope = previous_; }
+            linked_ = false;
+        }
+
+        bool DeferredTSDNotificationScope::owns_tracking(const TSDataTracking &tracking) const noexcept
+        {
+            const TSDataTracking *current = &tracking;
+            for (std::size_t depth = 0; depth < 256; ++depth)
+            {
+                const auto &link = current->parent;
+                if (link.has_node_endpoint_parent())
+                {
+                    return link.port() == TSEndpointOwnerPort::Output &&
+                           link.parent_node_data() == owner_node_data_;
+                }
+                if (!link.has_ts_data_parent()) { return false; }
+                const auto *table = link.parent_storage_type().ops();
+                if (table == nullptr) { return false; }
+                current = table->tracking_impl(table->context, link.parent_data());
+                if (current == nullptr) { return false; }
+            }
+            return false;
+        }
+
+        void DeferredTSDNotificationScope::record_tracking(TSDataTracking *tracking)
+        {
+            if (seen_trackings_)
+            {
+                if (!seen_trackings_->insert(tracking).second) { return; }
+                overflow_trackings_.push_back(tracking);
+                return;
+            }
+            for (std::size_t i = 0; i < inline_tracking_count_; ++i)
+            {
+                if (inline_trackings_[i] == tracking) { return; }
+            }
+            if (inline_tracking_count_ < inline_capacity)
+            {
+                inline_trackings_[inline_tracking_count_++] = tracking;
+                return;
+            }
+            for (const auto *existing : overflow_trackings_)
+            {
+                if (existing == tracking) { return; }
+            }
+            overflow_trackings_.push_back(tracking);
+            if (overflow_trackings_.size() >= deferred_set_threshold)
+            {
+                seen_trackings_ = std::make_unique<std::unordered_set<const void *>>();
+                seen_trackings_->reserve(inline_tracking_count_ + overflow_trackings_.size() * 2);
+                for (std::size_t i = 0; i < inline_tracking_count_; ++i)
+                {
+                    if (inline_trackings_[i] != nullptr) { seen_trackings_->insert(inline_trackings_[i]); }
+                }
+                for (const auto *existing : overflow_trackings_)
+                {
+                    if (existing != nullptr) { seen_trackings_->insert(existing); }
+                }
+            }
+        }
+
+        void DeferredTSDNotificationScope::record_key_set(void *storage, FlushKeySetFn flush_fn)
+        {
+            if (seen_key_sets_)
+            {
+                if (!seen_key_sets_->insert(storage).second) { return; }
+                overflow_key_sets_.push_back({storage, flush_fn});
+                return;
+            }
+            for (std::size_t i = 0; i < inline_key_set_count_; ++i)
+            {
+                if (inline_key_sets_[i].storage == storage) { return; }
+            }
+            if (inline_key_set_count_ < inline_capacity)
+            {
+                inline_key_sets_[inline_key_set_count_++] = {storage, flush_fn};
+                return;
+            }
+            for (const auto &existing : overflow_key_sets_)
+            {
+                if (existing.storage == storage) { return; }
+            }
+            overflow_key_sets_.push_back({storage, flush_fn});
+            if (overflow_key_sets_.size() >= deferred_set_threshold)
+            {
+                seen_key_sets_ = std::make_unique<std::unordered_set<const void *>>();
+                seen_key_sets_->reserve(inline_key_set_count_ + overflow_key_sets_.size() * 2);
+                for (std::size_t i = 0; i < inline_key_set_count_; ++i)
+                {
+                    if (inline_key_sets_[i].storage != nullptr) { seen_key_sets_->insert(inline_key_sets_[i].storage); }
+                }
+                for (const auto &existing : overflow_key_sets_)
+                {
+                    if (existing.storage != nullptr) { seen_key_sets_->insert(existing.storage); }
+                }
+            }
+        }
+
+        void DeferredTSDNotificationScope::flush()
+        {
+            if (flushed_) { return; }
+            flushed_ = true;
+            unlink();
+
+            for (std::size_t i = 0; i < inline_key_set_count_; ++i)
+            {
+                auto entry = std::exchange(inline_key_sets_[i], KeySetEntry{});
+                if (entry.storage != nullptr && entry.flush_fn != nullptr)
+                {
+                    entry.flush_fn(entry.storage, evaluation_time_);
+                }
+            }
+            for (std::size_t i = 0; i < overflow_key_sets_.size(); ++i)
+            {
+                auto entry = std::exchange(overflow_key_sets_[i], KeySetEntry{});
+                if (entry.storage != nullptr && entry.flush_fn != nullptr)
+                {
+                    entry.flush_fn(entry.storage, evaluation_time_);
+                }
+            }
+            for (std::size_t i = 0; i < inline_tracking_count_; ++i)
+            {
+                auto *tracking = std::exchange(inline_trackings_[i], nullptr);
+                if (tracking != nullptr && tracking->last_modified_time == evaluation_time_)
+                {
+                    tracking->observers.notify(evaluation_time_);
+                }
+            }
+            for (std::size_t i = 0; i < overflow_trackings_.size(); ++i)
+            {
+                auto *tracking = std::exchange(overflow_trackings_[i], nullptr);
+                if (tracking != nullptr && tracking->last_modified_time == evaluation_time_)
+                {
+                    tracking->observers.notify(evaluation_time_);
+                }
+            }
+        }
+
+        bool DeferredTSDNotificationScope::try_defer_tracking(TSDataTracking &tracking, DateTime modified_time)
+        {
+            auto *scope = active_deferred_tsd_scope;
+            if (scope == nullptr || scope->evaluation_time_ != modified_time || !scope->owns_tracking(tracking))
+            {
+                return false;
+            }
+            if (!tracking.observers.empty()) { scope->record_tracking(&tracking); }
+            return true;
+        }
+
+        bool DeferredTSDNotificationScope::try_defer_tsd_key_set(const TSDataTracking &owner_tracking,
+                                                                 void                 *storage,
+                                                                 FlushKeySetFn         flush_fn,
+                                                                 DateTime              modified_time)
+        {
+            auto *scope = active_deferred_tsd_scope;
+            if (scope == nullptr || scope->evaluation_time_ != modified_time || !scope->owns_tracking(owner_tracking))
+            {
+                return false;
+            }
+            scope->record_key_set(storage, flush_fn);
+            return true;
+        }
+
+        void DeferredTSDNotificationScope::cancel_tracking(const TSDataTracking *tracking) noexcept
+        {
+            if (tracking == nullptr) { return; }
+            for (auto *scope = active_deferred_tsd_scope; scope != nullptr; scope = scope->previous_)
+            {
+                for (std::size_t i = 0; i < scope->inline_tracking_count_; ++i)
+                {
+                    if (scope->inline_trackings_[i] == tracking) { scope->inline_trackings_[i] = nullptr; }
+                }
+                for (auto *&entry : scope->overflow_trackings_)
+                {
+                    if (entry == tracking) { entry = nullptr; }
+                }
+                if (scope->seen_trackings_) { scope->seen_trackings_->erase(tracking); }
+            }
+        }
+
+        void DeferredTSDNotificationScope::cancel_tsd_storage(const void *storage) noexcept
+        {
+            if (storage == nullptr) { return; }
+            for (auto *scope = active_deferred_tsd_scope; scope != nullptr; scope = scope->previous_)
+            {
+                for (std::size_t i = 0; i < scope->inline_key_set_count_; ++i)
+                {
+                    if (scope->inline_key_sets_[i].storage == storage) { scope->inline_key_sets_[i] = {}; }
+                }
+                for (auto &entry : scope->overflow_key_sets_)
+                {
+                    if (entry.storage == storage) { entry = {}; }
+                }
+                if (scope->seen_key_sets_) { scope->seen_key_sets_->erase(storage); }
+            }
+        }
+    }  // namespace detail
+
     bool TSDataTracking::record_modified(DateTime modified_time)
     {
         if (modified_time == MIN_DT) { throw std::invalid_argument("TSDataTracking requires a concrete evaluation time"); }
@@ -378,7 +613,10 @@ namespace hgraph
         if (modified_time <= last_modified_time) { return false; }
 
         last_modified_time = modified_time;
-        observers.notify(modified_time);
+        if (!detail::DeferredTSDNotificationScope::try_defer_tracking(*this, modified_time))
+        {
+            observers.notify(modified_time);
+        }
         return true;
     }
 
@@ -523,6 +761,23 @@ namespace hgraph
         if (auto *endpoint = parent_endpoint(); endpoint != nullptr)
         {
             endpoint->record_child_modified(child_id, mutation_time);
+        }
+    }
+
+    void TSParentLink::notify_child_cancelled(DateTime mutation_time) const
+    {
+        if (kind() == TSParentLinkKind::TSData && parent_.ptr() != nullptr && payload_.ts_data != nullptr)
+        {
+            const auto  type      = TSRoleTypeRef{static_cast<const TypeRecord *>(parent_.ptr())};
+            const auto &table     = *type.ops();
+            const auto *ownership = table.ownership_ops;
+            if (ownership == nullptr || ownership->cancel_child_modified == nullptr) { return; }
+            auto *memory = const_cast<void *>(payload_.ts_data);
+            if (ownership->cancel_child_modified(table.context, memory, child_id, mutation_time))
+            {
+                const auto &state = *table.tracking_impl(table.context, memory);
+                state.parent.notify_child_cancelled(mutation_time);
+            }
         }
     }
 

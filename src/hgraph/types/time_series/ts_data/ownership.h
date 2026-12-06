@@ -56,6 +56,10 @@ namespace hgraph::detail
         /** Reconstruct pre-cycle published membership on a restored scratch clone
             before running ``invalidate_replaced_value`` for a retired child checkpoint. */
         void (*prepare_retired_clone)(const void *, const void *source, void *scratch, DateTime cycle_time) = nullptr;
+        /** Undo a child's current-cycle modification mark after same-cycle cancellation;
+            returns true when this owner also rewound its own modification clock. */
+        bool (*cancel_child_modified)(const void *context, void *memory, std::size_t child_id,
+                                      DateTime modified_time) = nullptr;
     };
 
     /** Observe the live child positions of an owned growing list. Callbacks see

@@ -704,6 +704,30 @@ namespace hgraph
         }
 
         /**
+         * Physically erase one removed key that is currently pending destruction.
+         *
+         * Used when a same-cycle addition is cancelled by removal in the same
+         * evaluation: the slot was never visible before this cycle and does not
+         * need to be retained for removed-item reads.
+         */
+        void erase_pending_slot(size_t slot) noexcept {
+            if (m_key_plan == nullptr) { return; }
+            void *memory = key_storage.non_live_slot_memory(slot);
+            if (memory == nullptr) { return; }
+
+            observers.notify_erase(slot);
+            m_index->erase(slot);
+            m_key_plan->destroy(memory);
+            key_storage.mark_free(slot);
+            m_free_slots.push_back(slot);
+            if (!m_pending_erase_slots.empty() && m_pending_erase_slots.back() == slot) {
+                m_pending_erase_slots.pop_back();
+            }
+            if (m_pending_erase_count > 0) { --m_pending_erase_count; }
+            if (m_pending_erase_count == 0) { m_pending_erase_slots.clear(); }
+        }
+
+        /**
          * Physically erase every removed key still pending destruction.
          *
          * This destroys the underlying key objects, removes them from the

@@ -782,6 +782,92 @@ def test_tsd_same_evaluation_write_erase_restore_is_modified_to_producer_and_con
     assert consumer_observations == expected
 
 
+def test_tsd_same_evaluation_add_and_remove_cancels_without_ticking():
+    """Issue #2005: when an already-valid TSD output adds and removes a key in
+    the same evaluation so the net delta is empty, neither the dictionary nor
+    its key_set ticks and downstream consumers do not wake."""
+    dict_wakes = []
+    key_set_wakes = []
+
+    @compute_node
+    def produce(
+        step: TS[int], _output: TSD_OUT[str, TS[int]] = None
+    ) -> TSD[str, TS[int]]:
+        if step.value == 1:
+            _output["held"] = 10
+        elif step.value == 2:
+            _output["tmp"] = 1
+            del _output["tmp"]
+        elif step.value == 3:
+            _output["held"] = 20
+            _output["tmp"] = 2
+            assert _output.pop("tmp") is not None
+        elif step.value == 4:
+            _output["a"] = 1
+            _output["b"] = 2
+            del _output["a"]
+            del _output["b"]
+
+    @compute_node(valid=())
+    def watch_dict(value: TSD[str, TS[int]]) -> TS[int]:
+        assert value.modified
+        dict_wakes.append(dict(value.delta_value))
+        return len(dict_wakes)
+
+    @compute_node(valid=())
+    def watch_keys(ks: TSS[str]) -> TS[int]:
+        assert ks.modified
+        key_set_wakes.append((tuple(sorted(ks.added())), tuple(sorted(ks.removed()))))
+        return len(key_set_wakes)
+
+    @graph
+    def probe_dict(step: TS[int]) -> TS[int]:
+        return watch_dict(produce(step))
+
+    @graph
+    def probe_keys(step: TS[int]) -> TS[int]:
+        return watch_keys(produce(step).key_set)
+
+    assert eval_node(produce, [1, 2, 3, 4]) == [{"held": 10}, None, {"held": 20}, None]
+    assert eval_node(probe_dict, [1, 2, 3, 4]) == [1, None, 2, None]
+    assert dict_wakes == [{"held": 10}, {"held": 20}]
+    assert eval_node(probe_keys, [1, 2, 3, 4]) == [1, None, None, None]
+    assert key_set_wakes == [(("held",), ())]
+
+    nested_wakes = []
+
+    @compute_node
+    def produce_nested(
+        step: TS[int], _output: TSD_OUT[int, TSD[int, TS[int]]] = None
+    ) -> TSD[int, TSD[int, TS[int]]]:
+        if step.value == 1:
+            _output.get_or_create(5)[1] = 3
+        elif step.value == 2:
+            _output[5][8] = 2
+            del _output[5][8]
+        elif step.value == 3:
+            _output.get_or_create(9)[1] = 10
+            del _output[9]
+        elif step.value == 4:
+            _output[5][1] = 3
+            _output[5][8] = 2
+            del _output[5][8]
+
+    @compute_node(valid=())
+    def watch_nested(value: TSD[int, TSD[int, TS[int]]]) -> TS[int]:
+        assert value.modified
+        nested_wakes.append(len(value))
+        return len(nested_wakes)
+
+    @graph
+    def probe_nested(step: TS[int]) -> TS[int]:
+        return watch_nested(produce_nested(step))
+
+    assert eval_node(produce_nested, [1, 2, 3, 4]) == [{5: {1: 3}}, None, None, {5: {1: 3}}]
+    assert eval_node(probe_nested, [1, 2, 3, 4]) == [1, None, None, 2]
+    assert nested_wakes == [1, 1]
+
+
 def test_tsl_input_views_expose_ordered_complete_modified_and_valid_ranges():
     observations = []
 

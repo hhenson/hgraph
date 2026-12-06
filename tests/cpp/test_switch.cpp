@@ -1650,7 +1650,10 @@ namespace
                 node.output = capture_ts_checkpoint(source.data_view());
                 REQUIRE(node.output->payload.has_value());
                 REQUIRE(node.output->last_modified_time == MIN_DT);
-                REQUIRE(node.output->keys.size() == 3);
+                // Key 3 was added and erased in the same cycle and is reclaimed
+                // immediately (hgraph#2005); only the two previously published
+                // keys (1 and 2) remain in the pending-replacement checkpoint.
+                REQUIRE(node.output->keys.size() == 2);
                 graph.nodes.push_back(std::move(node));
                 std::string bytes;
                 encode_graph_checkpoint(graph, bytes, now);

@@ -188,6 +188,55 @@ namespace hgraph::ts_data_plan_factory_detail
                 modified_tail_ = index;
             }
 
+            [[nodiscard]] bool cancel_child_modified(std::size_t index, DateTime modified_time)
+            {
+                if (modified_time == MIN_DT || delta_time_ != modified_time ||
+                    tracking_.last_modified_time != modified_time ||
+                    tracking_.last_empty_delta_time == modified_time)
+                {
+                    return false;
+                }
+                if (index < elements_.size() && elements_[index].next_modified != no_modified_index)
+                {
+                    if (modified_snapshot_) { modified_snapshot_->valid = false; }
+                    if (elements_[index].next_modified == index)
+                    {
+                        elements_[index].next_modified = no_modified_index;
+                        modified_tail_                 = no_modified_index;
+                    }
+                    else
+                    {
+                        std::size_t prev = modified_tail_;
+                        while (elements_[prev].next_modified != index)
+                        {
+                            prev = elements_[prev].next_modified;
+                        }
+                        elements_[prev].next_modified = elements_[index].next_modified;
+                        if (modified_tail_ == index) { modified_tail_ = prev; }
+                        elements_[index].next_modified = no_modified_index;
+                    }
+                }
+                if (this->size() != previous_size_ || modified_tail_ != no_modified_index) { return false; }
+                DateTime    max_child_time = MIN_DT;
+                const auto &ops            = element_type_.ops_ref();
+                for (std::size_t i = 0; i < this->size(); ++i)
+                {
+                    const auto *child_tracking = ops.tracking_impl(ops.context, child_memory(i));
+                    if (child_tracking->last_modified_time == modified_time ||
+                        child_tracking->cleared_at(modified_time))
+                    {
+                        return false;
+                    }
+                    if (child_tracking->last_modified_time > max_child_time)
+                    {
+                        max_child_time = child_tracking->last_modified_time;
+                    }
+                }
+                if (max_child_time == MIN_DT) { return false; }
+                tracking_.last_modified_time = max_child_time;
+                return true;
+            }
+
             // Consumers address the modified set by ordinal -- that is the Range
             // protocol -- and a ring can only be walked, so answering each
             // ordinal from the head made every reader of m modified elements
@@ -653,6 +702,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     .discard_contents = [](const void *, void *memory, DateTime now, bool) {
                         storage(memory).discard_contents(now);
                     },
+                    .cancel_child_modified = &dynamic_cancel_child_modified,
                 };
                 return ops;
             }
@@ -998,6 +1048,12 @@ namespace hgraph::ts_data_plan_factory_detail
                                                       DateTime modified_time)
             {
                 storage(memory).record_child_modified(child_id, modified_time);
+            }
+
+            [[nodiscard]] static bool dynamic_cancel_child_modified(const void *, void *memory, std::size_t child_id,
+                                                                    DateTime modified_time)
+            {
+                return storage(memory).cancel_child_modified(child_id, modified_time);
             }
 
             [[nodiscard]] static std::size_t dynamic_modified_index_count(const void *,

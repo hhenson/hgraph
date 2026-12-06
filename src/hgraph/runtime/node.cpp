@@ -1,5 +1,7 @@
 #include <hgraph/runtime/node.h>
 
+#include "../types/time_series/ts_data/deferred_publish.h"
+
 #include "registry_snapshot_detail.h"
 #include "window_expiry_subscriptions.h"
 
@@ -448,7 +450,28 @@ namespace hgraph
             const MemoryUtils::StoragePlan  *plan{nullptr};
             const void *runtime_type_id{nullptr};
             const char *default_label{nullptr};
+            bool        defer_output_notifications{false};
         };
+
+        [[nodiscard]] bool schema_contains_tsd(const TSValueTypeMetaData *schema) noexcept
+        {
+            if (schema == nullptr) { return false; }
+            switch (schema->kind)
+            {
+                case TSTypeKind::TSD:
+                    return true;
+                case TSTypeKind::TSL:
+                    return schema_contains_tsd(schema->element_ts());
+                case TSTypeKind::TSB:
+                    for (std::size_t i = 0; i < schema->field_count(); ++i)
+                    {
+                        if (schema_contains_tsd(schema->fields()[i].type)) { return true; }
+                    }
+                    return false;
+                default:
+                    return false;
+            }
+        }
 
         [[nodiscard]] const NodeRuntimeContext &runtime_context(const void *context)
         {
@@ -1307,8 +1330,14 @@ namespace hgraph
                         capture = schema != nullptr && schema->captures_errors;
                     }
                     try {
+                        std::optional<detail::DeferredTSDNotificationScope> deferred_notifications;
+                        if (runtime.defer_output_notifications && node_storage(runtime, view.data()).owns_output)
+                        {
+                            deferred_notifications.emplace(view.data(), evaluation_time);
+                        }
                         if (callbacks(context).evaluate_result) {
                             auto outcome = callbacks(context).evaluate_result(view, evaluation_time);
+                            if (deferred_notifications) { deferred_notifications->flush(); }
                             if (!outcome) {
                                 ExecutionFailure failure{std::move(outcome.error())};
                                 const auto *schema = view.schema();
@@ -1321,7 +1350,10 @@ namespace hgraph
                                 } else if (capture) { write_node_error(runtime, view, evaluation_time, failure.what()); }
                                 else { throw ExecutionFailure{canonicalize_failure(view, evaluation_time, "evaluate", failure)}; }
                             }
-                        } else { callbacks(context).evaluate(view, evaluation_time); }
+                        } else {
+                            callbacks(context).evaluate(view, evaluation_time);
+                            if (deferred_notifications) { deferred_notifications->flush(); }
+                        }
                     }
                     catch (const std::exception &failure) {
                         const auto active_phase = execution_failure_phase(failure);
@@ -1482,12 +1514,17 @@ namespace hgraph
                     ? schema.display_name
                     : "node"};
 
+            const auto layout = layout_for(plan);
+            const bool defer_output_notifications =
+                layout.has_output() && schema.node_kind != NodeKind::Nested &&
+                schema_contains_tsd(schema.output_schema);
             contexts.push_back(NodeRuntimeContext{
                 .callbacks = std::move(callbacks),
-                .layout = layout_for(plan),
+                .layout = layout,
                 .plan = &plan,
                 .runtime_type_id = runtime_type_id,
                 .default_label = names.back()->c_str(),
+                .defer_output_notifications = defer_output_notifications,
             });
             schemas.push_back(std::move(schema));
             fill_default_ops(ops);

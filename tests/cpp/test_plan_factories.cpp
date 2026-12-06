@@ -2144,11 +2144,12 @@ TEST_CASE("TSDataPlanFactory: TSD uses slot storage with key-set and modified de
     }
 
     REQUIRE_FALSE(dict.contains(other_key.view()));
-    REQUIRE(view.modified(t4));
-    auto netted_delta = view.delta_value(t4).as_bundle();
-    REQUIRE(netted_delta.at("removed").as_set().empty());
-    REQUIRE(netted_delta.at("modified").as_map().empty());
-    REQUIRE(view.last_modified_time() == t4);
+    // hgraph#2005: adding and removing a key in one cycle on an already-valid
+    // TSD cancels out to an empty net delta and does not tick.
+    REQUIRE_FALSE(view.modified(t4));
+    REQUIRE(view.last_modified_time() == t3);
+    REQUIRE_FALSE(dict.key_set().modified(t4));
+    REQUIRE(dict.key_set().last_modified_time() == t3);
 }
 
 TEST_CASE("TSDataPlanFactory: empty collection copy still marks the collection modified")
