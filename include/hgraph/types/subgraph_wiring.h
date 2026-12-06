@@ -576,19 +576,6 @@ namespace hgraph
             throw std::logic_error("keys_: the TSD port must be a peered or boundary source");
         }
     }  // namespace subgraph_wiring_detail
-
-    /**
-     * Project the ``index``-th element port out of a fixed-size TSL port — a
-     * wiring-time projection only, usable on any source kind (peered output
-     * path, structural child, sub-graph boundary).
-     */
-    template <typename E, auto N>
-    [[nodiscard]] Port<E> tsl_element(const Port<TSL<E, N>> &ts, std::size_t index)
-    {
-        if (index >= N) { throw std::out_of_range("tsl_element: index is out of range for the fixed TSL"); }
-        return Port<E>{ts.wiring(), subgraph_wiring_detail::tsl_element_ref(ts.erased(), index,
-                                                                            schema_descriptor<E>::ts_meta())};
-    }
 }  // namespace hgraph
 
 #endif  // HGRAPH_TYPES_SUBGRAPH_WIRING_H
