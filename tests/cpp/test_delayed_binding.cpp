@@ -72,6 +72,17 @@ namespace
         }
     };
 
+    struct DelayedGrowingListGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TSL<TS<Int>>> values)
+        {
+            auto delayed = delayed_binding<TSL<TS<Int>>>(w);
+            auto out = wire<AddInts>(w, tsl_element(delayed(), 0), tsl_element(delayed(), 1));
+            delayed(values);
+            return out;
+        }
+    };
+
     struct DelayedStructuralListGraph
     {
         static Port<TSL<TS<Int>, 2>> compose(
@@ -189,6 +200,16 @@ TEST_CASE("delayed_binding retains fixed-list projections until the producer is 
         eval_node<DelayedFixedListGraph>(
             values<Value>(list_delta<TS<Int>>({1, 2}), list_delta<TS<Int>>({{1, 5}}))),
         values<Int>(3, 6));
+}
+
+TEST_CASE("delayed_binding supports growing-list element projections")
+{
+    CHECK_OUTPUT(
+        eval_node<DelayedGrowingListGraph>(
+            values<Value>(dynamic_list_delta<TS<Int>>({{0, 1}}, {}, 1),
+                          dynamic_list_delta<TS<Int>>({{1, 2}}, {}, 2),
+                          dynamic_list_delta<TS<Int>>({{1, 5}}, {}, 2))),
+        values<Int>(none, 3, 6));
 }
 
 TEST_CASE("delayed_binding expands fixed structural sources into delayed leaves")

@@ -3,9 +3,11 @@
 #include <hgraph/runtime/ordered_reduce_node.h>
 #include <hgraph/runtime/reduce_node.h>
 #include <hgraph/lib/std/std_nodes.h>
+#include <hgraph/types/detail/reference_child_projection.h>
 #include <hgraph/types/impl/default_wiring.h>
 
 #include <iterator>
+#include <limits>
 #include <numeric>
 
 namespace hgraph {
@@ -18,6 +20,62 @@ namespace {
     struct CompiledMeshPeer {};
     struct CompiledReduceSite {};
     struct CompiledTryExceptSite {};
+
+    struct CompiledTslElementNode
+    {
+        static constexpr auto name              = "tsl_element";
+        static constexpr bool schedule_on_start = true;
+        using signature_args                    = std::tuple<
+            In<"designation", REF<TSL<TsVar<"E">>>, InputValidity::Unchecked>,
+            In<"ts", TSL<TsVar<"E">>, InputValidity::Unchecked>,
+            Scalar<"index", Int>,
+            Out<REF<TsVar<"E">>>>;
+
+        static void eval(In<"designation", REF<TSL<TsVar<"E">>>, InputValidity::Unchecked> designation,
+                         In<"ts", TSL<TsVar<"E">>, InputValidity::Unchecked> ts,
+                         Scalar<"index", Int> index,
+                         Out<REF<TsVar<"E">>> out)
+        {
+            static_cast<void>(designation);
+            const auto pos = static_cast<std::size_t>(index.value());
+            TimeSeriesReference reference{out.TSOutputView::schema()->referenced_ts()};
+            if (ts.base().bound() && pos < ts.size()) { reference = ts[pos].base().reference(); }
+            if (out.valid() && out.value().checked_as<TimeSeriesReference>() == reference) { return; }
+            out.set(reference);
+        }
+    };
+
+    struct CompiledTslElementByIndexNode
+    {
+        static constexpr auto name = "tsl_element_by_index";
+        using signature_args       = std::tuple<
+            In<"designation", REF<TSL<TsVar<"E">, SIZE<"N">>>, InputValidity::Unchecked>,
+            In<"ts", TSL<TsVar<"E">, SIZE<"N">>, InputValidity::Unchecked>,
+            In<"key", TS<Int>>,
+            Out<REF<TsVar<"E">>>>;
+
+        static void eval(In<"designation", REF<TSL<TsVar<"E">, SIZE<"N">>>, InputValidity::Unchecked> designation,
+                         In<"ts", TSL<TsVar<"E">, SIZE<"N">>, InputValidity::Unchecked> ts,
+                         In<"key", TS<Int>> key,
+                         Out<REF<TsVar<"E">>> out)
+        {
+            static_cast<void>(designation);
+            const auto index = key.value();
+            const auto size = static_cast<Int>(ts.size());
+            const auto position = index < 0 ? size + index : index;
+            TimeSeriesReference reference{out.TSOutputView::schema()->referenced_ts()};
+            if (position >= 0 && position < size)
+            {
+                if (ts.base().bound()) { reference = ts[static_cast<std::size_t>(position)].base().reference(); }
+            }
+            else if (!ts.base().schema()->is_unbounded_tsl())
+            {
+                throw std::out_of_range("tsl_element: TSL index out of range");
+            }
+            if (out.valid() && out.value().checked_as<TimeSeriesReference>() == reference) { return; }
+            out.set(reference);
+        }
+    };
 
     void check_child_inputs(const CompiledSubGraph &child, std::span<const TSValueTypeMetaData *const> sources)
     {
@@ -551,5 +609,153 @@ WiringPortRef compiled::reduce_(Wiring &w, WiringPortRef collection, CompiledSub
     }
     const auto refs = reduce_input_refs(inputs, passive_captures, first_capture);
     return w.add_unique_node(typeid(CompiledReduceSite), std::move(builder), refs, {});
+}
+
+WiringPortRef compiled::tsl_element(Wiring &w, WiringPortRef collection, std::size_t index)
+{
+    if (collection.is_unbound_source() || collection.schema == nullptr)
+    {
+        throw std::logic_error("tsl_element: the TSL port is unbound");
+    }
+    collection.arg_tag = WiringPortRef::ArgTag::None;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *tsl_schema = collection.schema->kind == TSTypeKind::REF
+        ? collection.schema->referenced_ts()
+        : collection.schema;
+    if (tsl_schema == nullptr || tsl_schema->kind != TSTypeKind::TSL)
+    {
+        throw std::invalid_argument("tsl_element: collection must be a TSL");
+    }
+    const auto *element_schema = tsl_schema->element_ts();
+
+    if (!tsl_schema->is_unbounded_tsl())
+    {
+        if (index >= tsl_schema->fixed_size())
+        {
+            throw std::out_of_range("tsl_element: index is out of range for the fixed TSL");
+        }
+        if (collection.is_null_source())
+        {
+            return WiringPortRef::null_source(
+                collection.schema->kind == TSTypeKind::REF ? registry.ref(element_schema) : element_schema);
+        }
+        if (collection.schema->kind == TSTypeKind::REF)
+        {
+            return graph_wiring_detail::project_reference_child(w, collection, index, element_schema);
+        }
+        return subgraph_wiring_detail::tsl_element_ref(collection, index, element_schema);
+    }
+
+    if (index > static_cast<std::size_t>(std::numeric_limits<Int>::max()))
+    {
+        throw std::out_of_range("tsl_element: index exceeds supported range");
+    }
+    const auto *output_schema = registry.ref(element_schema);
+    if (collection.is_null_source()) { return WiringPortRef::null_source(output_schema); }
+    if (collection.is_structural_source())
+    {
+        throw std::invalid_argument("tsl_element: growing TSL cannot be a structural source");
+    }
+
+    const auto *ref_tsl_schema = registry.ref(tsl_schema);
+    std::array<WiringPortRef, 2> inputs{
+        graph_wiring_detail::adapt_source_for_input(w, ref_tsl_schema, collection),
+        graph_wiring_detail::adapt_source_for_input(w, tsl_schema, std::move(collection)),
+    };
+
+    const auto *input_schema = registry.un_named_tsb({{"designation", ref_tsl_schema}, {"ts", tsl_schema}});
+    const auto *scalar_schema = registry.un_named_bundle({{"index", scalar_descriptor<Int>::value_meta()}});
+
+    Value scalars = graph_wiring_detail::make_concrete_scalars(w, scalar_schema);
+    scalars.as_bundle().begin_mutation()["index"].set(static_cast<Int>(index));
+
+    WiringNodeSchema node_schema;
+    node_schema.input  = input_schema;
+    node_schema.output = output_schema;
+    node_schema.scalar = scalar_schema;
+
+    return w.add_node(
+        std::type_index(typeid(CompiledTslElementNode)), node_schema,
+        std::span<const WiringPortRef>{inputs.data(), inputs.size()}, std::move(scalars),
+        [&]() {
+            ResolutionMap resolution;
+            resolution.bind_ts("E", element_schema);
+            NodeBuilder builder;
+            builder.implementation<CompiledTslElementNode>(resolution);
+            builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(
+                input_schema, std::span<const WiringPortRef>{inputs.data(), inputs.size()}));
+            return builder;
+        });
+}
+
+WiringPortRef compiled::tsl_element(Wiring &w, WiringPortRef collection, WiringPortRef index)
+{
+    if (collection.is_unbound_source() || collection.schema == nullptr)
+    {
+        throw std::logic_error("tsl_element: the TSL port is unbound");
+    }
+    if (index.is_unbound_source() || index.schema == nullptr)
+    {
+        throw std::logic_error("tsl_element: the index port is unbound");
+    }
+    collection.arg_tag = WiringPortRef::ArgTag::None;
+    index.arg_tag = WiringPortRef::ArgTag::None;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *tsl_schema = collection.schema->kind == TSTypeKind::REF
+        ? collection.schema->referenced_ts()
+        : collection.schema;
+    if (tsl_schema == nullptr || tsl_schema->kind != TSTypeKind::TSL)
+    {
+        throw std::invalid_argument("tsl_element: collection must be a TSL");
+    }
+    const auto *index_schema = registry.dereference(index.schema);
+    if (index_schema != ts_type<TS<Int>>())
+    {
+        throw std::invalid_argument("tsl_element: index must be TS<Int>");
+    }
+
+    const auto *element_schema = tsl_schema->element_ts();
+    const auto *output_schema = registry.ref(element_schema);
+    if (collection.is_null_source() || index.is_null_source())
+    {
+        return WiringPortRef::null_source(output_schema);
+    }
+    if (tsl_schema->is_unbounded_tsl() && collection.is_structural_source())
+    {
+        throw std::invalid_argument("tsl_element: growing TSL cannot be a structural source");
+    }
+
+    const auto *ref_tsl_schema = registry.ref(tsl_schema);
+    WiringPortRef designation = collection.is_structural_source()
+        ? WiringPortRef::null_source(ref_tsl_schema)
+        : graph_wiring_detail::adapt_source_for_input(w, ref_tsl_schema, collection);
+    std::array<WiringPortRef, 3> inputs{
+        std::move(designation),
+        graph_wiring_detail::adapt_source_for_input(w, tsl_schema, std::move(collection)),
+        graph_wiring_detail::adapt_source_for_input(w, ts_type<TS<Int>>(), std::move(index)),
+    };
+
+    const auto *input_schema = registry.un_named_tsb(
+        {{"designation", ref_tsl_schema}, {"ts", tsl_schema}, {"key", ts_type<TS<Int>>()}});
+
+    WiringNodeSchema node_schema;
+    node_schema.input  = input_schema;
+    node_schema.output = output_schema;
+
+    return w.add_node(
+        std::type_index(typeid(CompiledTslElementByIndexNode)), node_schema,
+        std::span<const WiringPortRef>{inputs.data(), inputs.size()}, Value{},
+        [&]() {
+            ResolutionMap resolution;
+            resolution.bind_ts("E", element_schema);
+            resolution.bind_size("N", tsl_schema->fixed_size());
+            NodeBuilder builder;
+            builder.implementation<CompiledTslElementByIndexNode>(resolution);
+            builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(
+                input_schema, std::span<const WiringPortRef>{inputs.data(), inputs.size()}));
+            return builder;
+        });
 }
 }
