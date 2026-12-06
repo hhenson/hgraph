@@ -5096,3 +5096,445 @@ TEST_CASE("compiled::map_ over dynamic TSL: pass-through boundary outputs forwar
                               {1, set_delta<Str>({"y"s}, {"x"s})}})));
     }
 }
+
+namespace
+{
+    using FixedEmptyIntTSL = TSL<TS<Int>, 0>;
+    using FixedEmptyWithFlagTSB =
+        UnNamedTSB<Field<"mapped", FixedEmptyIntTSL>, Field<"flag", TS<Int>>>;
+    using FixedEmptyOnlyTSB = UnNamedTSB<Field<"mapped", FixedEmptyIntTSL>>;
+    using FixedEmptyWithPortTSB =
+        UnNamedTSB<Field<"mapped", FixedEmptyIntTSL>,
+                   Field<"empty_port", FixedEmptyIntTSL>,
+                   Field<"flag", TS<Int>>>;
+    using FixedPairOfEmptyTSL = TSL<FixedEmptyIntTSL, 2>;
+
+    struct MapFixedEmptyDirectChildG
+    {
+        static constexpr auto name = "map_fixed_empty_direct_child_g";
+
+        static Port<FixedEmptyIntTSL> compose(Wiring &w, Port<FixedEmptyIntTSL> items)
+        {
+            return wire<stdlib::map_>(w, fn<AddOneG>(), items).as<FixedEmptyIntTSL>();
+        }
+    };
+
+    struct MapFixedEmptyLiftedChildG
+    {
+        static constexpr auto name = "map_fixed_empty_lifted_child_g";
+
+        static Port<FixedEmptyIntTSL> compose(Wiring &w, Port<FixedEmptyIntTSL> items)
+        {
+            return wire<stdlib::map_>(w, fn<stdlib::add_>(), items, wire<stdlib::const_, TS<Int>>(w, Int{10}))
+                .as<FixedEmptyIntTSL>();
+        }
+    };
+
+    struct MapFixedEmptyStructuralWithFlagChildG
+    {
+        static constexpr auto name = "map_fixed_empty_structural_with_flag_child_g";
+
+        static Port<FixedEmptyWithFlagTSB> compose(Wiring &w, Port<FixedEmptyIntTSL> items)
+        {
+            auto mapped = wire<stdlib::map_>(w, fn<AddOneG>(), items).as<FixedEmptyIntTSL>();
+            auto flag = wire<stdlib::const_, TS<Int>>(w, Int{7});
+            return stdlib::to_tsb<FixedEmptyWithFlagTSB>(w, mapped, flag);
+        }
+    };
+
+    struct MapFixedEmptyStructuralWithFlag2ChildG
+    {
+        static constexpr auto name = "map_fixed_empty_structural_with_flag2_child_g";
+
+        static Port<FixedEmptyWithFlagTSB> compose(Wiring &w, Port<FixedEmptyIntTSL> items)
+        {
+            auto mapped = wire<stdlib::map_>(w, fn<AddOneG>(), items).as<FixedEmptyIntTSL>();
+            auto flag = wire<stdlib::const_, TS<Int>>(w, Int{2});
+            return stdlib::to_tsb<FixedEmptyWithFlagTSB>(w, mapped, flag);
+        }
+    };
+
+    struct MapFixedEmptyStructuralOnlyChildG
+    {
+        static constexpr auto name = "map_fixed_empty_structural_only_child_g";
+
+        static Port<FixedEmptyOnlyTSB> compose(Wiring &w, Port<FixedEmptyIntTSL> items)
+        {
+            auto mapped = wire<stdlib::map_>(w, fn<AddOneG>(), items).as<FixedEmptyIntTSL>();
+            return stdlib::to_tsb<FixedEmptyOnlyTSB>(w, mapped);
+        }
+    };
+
+    struct MapFixedEmptyStructuralWithPortChildG
+    {
+        static constexpr auto name = "map_fixed_empty_structural_with_port_child_g";
+
+        static Port<FixedEmptyWithPortTSB> compose(Wiring &w, Port<FixedEmptyIntTSL> items)
+        {
+            auto mapped = wire<stdlib::map_>(w, fn<AddOneG>(), items).as<FixedEmptyIntTSL>();
+            auto empty_port = stdlib::to_tsl<FixedEmptyIntTSL>(w);
+            auto flag = wire<stdlib::const_, TS<Int>>(w, Int{9});
+            return stdlib::to_tsb<FixedEmptyWithPortTSB>(w, mapped, empty_port, flag);
+        }
+    };
+
+    struct MapFixedEmptyStructuralPairChildG
+    {
+        static constexpr auto name = "map_fixed_empty_structural_pair_child_g";
+
+        static Port<FixedPairOfEmptyTSL> compose(Wiring &w, Port<FixedEmptyIntTSL> items)
+        {
+            auto mapped = wire<stdlib::map_>(w, fn<AddOneG>(), items).as<FixedEmptyIntTSL>();
+            auto lifted = wire<stdlib::map_>(w, fn<stdlib::add_>(), items, wire<stdlib::const_, TS<Int>>(w, Int{5}))
+                              .as<FixedEmptyIntTSL>();
+            return stdlib::to_tsl<FixedPairOfEmptyTSL>(w, mapped, lifted).as<FixedPairOfEmptyTSL>();
+        }
+    };
+
+    struct DriveDynamicFixedEmptySource
+    {
+        static constexpr auto name = "drive_dynamic_fixed_empty_source";
+
+        static void eval(In<"step", TS<Int>> step, DateTime now, Out<TSL<FixedEmptyIntTSL>> out)
+        {
+            auto list = out.base().as_list();
+            switch (step.value())
+            {
+                case 0:
+                    // Valid empty dynamic list.
+                    list.resize(0);
+                    break;
+                case 1:
+                    // Grow to size 1 with valid fixed-empty element 0.
+                    list.resize(1);
+                    list[0].data_view().begin_mutation(now).mark_empty_delta();
+                    break;
+                case 2:
+                    // Repeat valid fixed-empty at element 0 (no-op / quiet).
+                    break;
+                case 3:
+                    // Grow to size 2 with valid fixed-empty element 1.
+                    list.resize(2);
+                    list[1].data_view().begin_mutation(now).mark_empty_delta();
+                    break;
+                case 4:
+                    // Invalidate element 0 while element 1 remains valid.
+                    CHECK(list[0].begin_mutation(now).invalidate());
+                    break;
+                case 5:
+                    // Invalidate element 1 as well -> outer list becomes invalid.
+                    CHECK(list[1].begin_mutation(now).invalidate());
+                    break;
+                case 6:
+                    // Re-publish element 0 -> outer list becomes valid again.
+                    list[0].data_view().begin_mutation(now).mark_empty_delta();
+                    break;
+                case 7:
+                    // Shrink back to valid empty dynamic list.
+                    list.resize(0);
+                    break;
+                case 8:
+                    // Invalidate outer dynamic list.
+                    CHECK(out.base().begin_mutation(now).invalidate());
+                    break;
+                default: break;
+            }
+        }
+    };
+
+    struct InspectDynamicFixedEmpty
+    {
+        static constexpr auto name = "inspect_dynamic_fixed_empty";
+
+        static void eval(In<"step", TS<Int>> step,
+                         In<"items", TSL<FixedEmptyIntTSL>, InputActivity::Passive, InputValidity::Unchecked> items,
+                         Out<TS<Str>> out)
+        {
+            Str summary = std::to_string(step.value()) + ":v=" + (items.valid() ? "1" : "0") +
+                          ":m=" + (items.modified() ? "1" : "0") + ":n=" + std::to_string(items.size());
+            for (std::size_t i = 0; i < items.size(); ++i)
+            {
+                auto elem = items[i];
+                summary += ":[" + std::to_string(i) + "=" + (elem.valid() ? "V" : "I") +
+                           (elem.modified() ? "*" : "") + "]";
+            }
+            out.set(summary);
+        }
+    };
+
+    struct InspectDynamicFixedEmptyWithFlag
+    {
+        static constexpr auto name = "inspect_dynamic_fixed_empty_with_flag";
+
+        static void eval(In<"step", TS<Int>> step,
+                         In<"items", TSL<FixedEmptyWithFlagTSB>, InputActivity::Passive, InputValidity::Unchecked> items,
+                         Out<TS<Str>> out)
+        {
+            Str summary = std::to_string(step.value()) + ":v=" + (items.valid() ? "1" : "0") +
+                          ":m=" + (items.modified() ? "1" : "0") + ":n=" + std::to_string(items.size());
+            for (std::size_t i = 0; i < items.size(); ++i)
+            {
+                auto elem = items[i];
+                auto mapped = elem.at(0);
+                auto flag = elem.at(1);
+                summary += ":[" + std::to_string(i) + "=" + (mapped.valid() ? "V" : "I") +
+                           (mapped.modified() ? "*" : "") + "/" +
+                           (flag.valid() ? std::to_string(flag.value().checked_as<Int>()) : Str{"I"}) + "]";
+            }
+            out.set(summary);
+        }
+    };
+
+    struct InspectDynamicFixedEmptyOnly
+    {
+        static constexpr auto name = "inspect_dynamic_fixed_empty_only";
+
+        static void eval(In<"step", TS<Int>> step,
+                         In<"items", TSL<FixedEmptyOnlyTSB>, InputActivity::Passive, InputValidity::Unchecked> items,
+                         Out<TS<Str>> out)
+        {
+            Str summary = std::to_string(step.value()) + ":v=" + (items.valid() ? "1" : "0") +
+                          ":m=" + (items.modified() ? "1" : "0") + ":n=" + std::to_string(items.size());
+            for (std::size_t i = 0; i < items.size(); ++i)
+            {
+                auto elem = items[i];
+                auto mapped = elem.at(0);
+                summary += ":[" + std::to_string(i) + "=" + (elem.valid() ? "V" : "I") + "/" +
+                           (mapped.valid() ? "V" : "I") + (mapped.modified() ? "*" : "") + "]";
+            }
+            out.set(summary);
+        }
+    };
+
+    struct InspectDynamicFixedEmptyWithPort
+    {
+        static constexpr auto name = "inspect_dynamic_fixed_empty_with_port";
+
+        static void eval(In<"step", TS<Int>> step,
+                         In<"items", TSL<FixedEmptyWithPortTSB>, InputActivity::Passive, InputValidity::Unchecked> items,
+                         Out<TS<Str>> out)
+        {
+            Str summary = std::to_string(step.value()) + ":v=" + (items.valid() ? "1" : "0") +
+                          ":n=" + std::to_string(items.size());
+            for (std::size_t i = 0; i < items.size(); ++i)
+            {
+                auto elem = items[i];
+                auto flag = elem.at(2);
+                summary += ":[" + std::to_string(i) + "=" +
+                           (elem.at(0).valid() ? "V" : "I") + "," +
+                           (elem.at(1).valid() ? "V" : "I") + "," +
+                           (flag.valid() ? std::to_string(flag.value().checked_as<Int>()) : Str{"I"}) +
+                           "]";
+            }
+            out.set(summary);
+        }
+    };
+
+    template <typename ChildG, typename InspectN>
+    struct DriveDynamicFixedEmptyMapG
+    {
+        static constexpr auto name = "drive_dynamic_fixed_empty_map_g";
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            auto source = wire<DriveDynamicFixedEmptySource>(w, step);
+            auto mapped = wire<stdlib::map_>(w, fn<ChildG>(), source);
+            return wire<InspectN>(w, step, mapped);
+        }
+    };
+
+    struct SwitchFixedEmptyLeafG
+    {
+        static constexpr auto name = "switch_fixed_empty_leaf_g";
+
+        static Port<FixedEmptyWithFlagTSB> compose(Wiring &w, Port<TS<Int>> selector, Port<FixedEmptyIntTSL> items)
+        {
+            return wire<stdlib::switch_>(
+                       w, selector,
+                       stdlib::switch_cases({{Value{Int{1}}, fn<MapFixedEmptyStructuralWithFlagChildG>()},
+                                             {Value{Int{2}}, fn<MapFixedEmptyStructuralWithFlag2ChildG>()}}),
+                       items)
+                .as<FixedEmptyWithFlagTSB>();
+        }
+    };
+}  // namespace
+
+TEST_CASE("map_ over dynamic TSL and TSD: direct fixed-empty child terminal publishes, stays quiet on repeat, and invalidates")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    const auto empty = list_delta<TS<Int>>({});
+
+    // Direct dynamic TSL child terminal (non-lifted map_ over fixed-empty TSL).
+    CHECK_OUTPUT(
+        (eval_node<stdlib::map_, TSL<FixedEmptyIntTSL>>(
+            fn<MapFixedEmptyDirectChildG>(),
+            values<Value>(
+                dynamic_list_delta<FixedEmptyIntTSL>({}, {}, 0),
+                dynamic_list_delta<FixedEmptyIntTSL>({{0, empty}}, {}, 1),
+                dynamic_list_delta<FixedEmptyIntTSL>({{0, empty}}),
+                dynamic_list_delta<FixedEmptyIntTSL>({{1, empty}}, {}, 2),
+                dynamic_list_delta<FixedEmptyIntTSL>({}, {0, 1}, 0)))),
+        values<Value>(
+            dynamic_list_delta<FixedEmptyIntTSL>({}, {}),
+            dynamic_list_delta<FixedEmptyIntTSL>({{0, empty}}, {}, 1),
+            none,
+            dynamic_list_delta<FixedEmptyIntTSL>({{1, empty}}, {}, 2),
+            dynamic_list_delta<FixedEmptyIntTSL>({}, {0, 1}, 0)));
+
+    // Direct dynamic TSL child terminal (lifted map_ over fixed-empty TSL).
+    CHECK_OUTPUT(
+        (eval_node<stdlib::map_, TSL<FixedEmptyIntTSL>>(
+            fn<MapFixedEmptyLiftedChildG>(),
+            values<Value>(
+                dynamic_list_delta<FixedEmptyIntTSL>({}, {}, 0),
+                dynamic_list_delta<FixedEmptyIntTSL>({{0, empty}}, {}, 1),
+                dynamic_list_delta<FixedEmptyIntTSL>({{0, empty}}),
+                dynamic_list_delta<FixedEmptyIntTSL>({{1, empty}}, {}, 2)))),
+        values<Value>(
+            dynamic_list_delta<FixedEmptyIntTSL>({}, {}),
+            dynamic_list_delta<FixedEmptyIntTSL>({{0, empty}}, {}, 1),
+            none,
+            dynamic_list_delta<FixedEmptyIntTSL>({{1, empty}}, {}, 2)));
+
+    // Full publication, quiet repeat, element invalidation, re-publication, shrink, and outer invalidation.
+    const auto steps = values<Int>(0, 1, 2, 3, 4, 5, 6, 7, 8);
+    const auto expected_direct = values<Str>(
+        "0:v=1:m=1:n=0",
+        "1:v=1:m=1:n=1:[0=V*]",
+        "2:v=1:m=0:n=1:[0=V]",
+        "3:v=1:m=1:n=2:[0=V]:[1=V*]",
+        "4:v=1:m=1:n=2:[0=I]:[1=V]",
+        "5:v=0:m=0:n=2:[0=I]:[1=I]",
+        "6:v=1:m=1:n=2:[0=V*]:[1=I]",
+        "7:v=1:m=1:n=0",
+        "8:v=0:m=0:n=0");
+    CHECK_OUTPUT((eval_node<DriveDynamicFixedEmptyMapG<MapFixedEmptyDirectChildG, InspectDynamicFixedEmpty>>(steps)),
+                 expected_direct);
+    CHECK_OUTPUT((eval_node<DriveDynamicFixedEmptyMapG<MapFixedEmptyLiftedChildG, InspectDynamicFixedEmpty>>(steps)),
+                 expected_direct);
+
+    // Direct TSD map child terminal over fixed-empty TSL values.
+    CHECK_OUTPUT(
+        (eval_node<stdlib::map_, TSD<Str, FixedEmptyIntTSL>>(
+            fn<MapFixedEmptyDirectChildG>(),
+            values<Value>(
+                dict_delta<Str, FixedEmptyIntTSL>({{"a"s, empty}}),
+                dict_delta<Str, FixedEmptyIntTSL>({{"a"s, empty}}),
+                dict_delta<Str, FixedEmptyIntTSL>({{"b"s, empty}}),
+                dict_delta<Str, FixedEmptyIntTSL>({}, {"a"s})))),
+        values<Value>(
+            dict_delta<Str, FixedEmptyIntTSL>({{"a"s, empty}}),
+            none,
+            dict_delta<Str, FixedEmptyIntTSL>({{"b"s, empty}}),
+            dict_delta<Str, FixedEmptyIntTSL>({}, {"a"s})));
+}
+
+TEST_CASE("map_ over dynamic TSL and TSD: structural child output with a fixed-empty leaf publishes, stays quiet on repeat, and invalidates")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    const auto empty = list_delta<TS<Int>>({});
+
+    // Dynamic TSL map child returning TSB{mapped: TSL<TS<Int>, 0>, flag: TS<Int>}.
+    CHECK_OUTPUT(
+        (eval_node<stdlib::map_, TSL<FixedEmptyIntTSL>>(
+            fn<MapFixedEmptyStructuralWithFlagChildG>(),
+            values<Value>(
+                dynamic_list_delta<FixedEmptyIntTSL>({}, {}, 0),
+                dynamic_list_delta<FixedEmptyIntTSL>({{0, empty}}, {}, 1),
+                dynamic_list_delta<FixedEmptyIntTSL>({{0, empty}}),
+                dynamic_list_delta<FixedEmptyIntTSL>({{1, empty}}, {}, 2),
+                dynamic_list_delta<FixedEmptyIntTSL>({}, {0, 1}, 0)))),
+        values<Value>(
+            dynamic_list_delta<FixedEmptyWithFlagTSB>({}, {}),
+            dynamic_list_delta<FixedEmptyWithFlagTSB>(
+                {{0, tsb_delta<FixedEmptyWithFlagTSB>(Value{empty}, Int{7})}}, {}, 1),
+            none,
+            dynamic_list_delta<FixedEmptyWithFlagTSB>(
+                {{1, tsb_delta<FixedEmptyWithFlagTSB>(Value{empty}, Int{7})}}, {}, 2),
+            dynamic_list_delta<FixedEmptyWithFlagTSB>({}, {0, 1}, 0)));
+
+    // Dynamic TSL map child returning fixed-size TSL<TSL<TS<Int>, 0>, 2>.
+    CHECK_OUTPUT(
+        (eval_node<stdlib::map_, TSL<FixedEmptyIntTSL>>(
+            fn<MapFixedEmptyStructuralPairChildG>(),
+            values<Value>(
+                dynamic_list_delta<FixedEmptyIntTSL>({}, {}, 0),
+                dynamic_list_delta<FixedEmptyIntTSL>({{0, empty}}, {}, 1),
+                dynamic_list_delta<FixedEmptyIntTSL>({{0, empty}}),
+                dynamic_list_delta<FixedEmptyIntTSL>({{1, empty}}, {}, 2)))),
+        values<Value>(
+            dynamic_list_delta<FixedPairOfEmptyTSL>({}, {}),
+            dynamic_list_delta<FixedPairOfEmptyTSL>(
+                {{0, list_delta<FixedEmptyIntTSL>({empty, empty})}}, {}, 1),
+            none,
+            dynamic_list_delta<FixedPairOfEmptyTSL>(
+                {{1, list_delta<FixedEmptyIntTSL>({empty, empty})}}, {}, 2)));
+
+    // Full invalidation and re-publication for TSB{mapped, flag} (flag keeps bundle valid while mapped invalidates).
+    const auto steps = values<Int>(0, 1, 2, 3, 4, 5, 6, 7, 8);
+    CHECK_OUTPUT(
+        (eval_node<DriveDynamicFixedEmptyMapG<MapFixedEmptyStructuralWithFlagChildG, InspectDynamicFixedEmptyWithFlag>>(steps)),
+        values<Str>(
+            "0:v=1:m=1:n=0",
+            "1:v=1:m=1:n=1:[0=V*/7]",
+            "2:v=1:m=0:n=1:[0=V/7]",
+            "3:v=1:m=1:n=2:[0=V/7]:[1=V*/7]",
+            "4:v=1:m=1:n=2:[0=I/7]:[1=V/7]",
+            "5:v=1:m=1:n=2:[0=I/7]:[1=I/7]",
+            "6:v=1:m=1:n=2:[0=V*/7]:[1=I/7]",
+            "7:v=1:m=1:n=0",
+            "8:v=0:m=0:n=0"));
+
+    // Fixed-empty-only TSB{mapped}: invalidating both elements invalidates the outer dynamic list.
+    CHECK_OUTPUT(
+        (eval_node<DriveDynamicFixedEmptyMapG<MapFixedEmptyStructuralOnlyChildG, InspectDynamicFixedEmptyOnly>>(steps)),
+        values<Str>(
+            "0:v=1:m=1:n=0",
+            "1:v=1:m=1:n=1:[0=V/V*]",
+            "2:v=1:m=0:n=1:[0=V/V]",
+            "3:v=1:m=1:n=2:[0=V/V]:[1=V/V*]",
+            "4:v=1:m=1:n=2:[0=I/I]:[1=V/V]",
+            "5:v=0:m=0:n=2:[0=I/I]:[1=I/I]",
+            "6:v=1:m=1:n=2:[0=V/V*]:[1=I/I]",
+            "7:v=1:m=1:n=0",
+            "8:v=0:m=0:n=0"));
+
+    // Structural TSB containing a non-peered zero-port to_tsl<TSL<TS<Int>, 0>> leaf stays cleanly invalid.
+    CHECK_OUTPUT(
+        (eval_node<DriveDynamicFixedEmptyMapG<MapFixedEmptyStructuralWithPortChildG, InspectDynamicFixedEmptyWithPort>>(
+            values<Int>(0, 1, 4, 6))),
+        values<Str>(
+            "0:v=1:n=0",
+            "1:v=1:n=1:[0=V,I,9]",
+            "4:v=1:n=1:[0=I,I,9]",
+            "6:v=1:n=1:[0=V,I,9]"));
+
+    // TSD map child returning TSB{mapped: TSL<TS<Int>, 0>, flag: TS<Int>}.
+    CHECK_OUTPUT(
+        (eval_node<stdlib::map_, TSD<Str, FixedEmptyIntTSL>>(
+            fn<MapFixedEmptyStructuralWithFlagChildG>(),
+            values<Value>(
+                dict_delta<Str, FixedEmptyIntTSL>({{"a"s, empty}}),
+                dict_delta<Str, FixedEmptyIntTSL>({{"a"s, empty}}),
+                dict_delta<Str, FixedEmptyIntTSL>({{"b"s, empty}}),
+                dict_delta<Str, FixedEmptyIntTSL>({}, {"a"s})))),
+        values<Value>(
+            dict_delta<Str, FixedEmptyWithFlagTSB>({{"a"s, tsb_delta<FixedEmptyWithFlagTSB>(Value{empty}, Int{7})}}),
+            none,
+            dict_delta<Str, FixedEmptyWithFlagTSB>({{"b"s, tsb_delta<FixedEmptyWithFlagTSB>(Value{empty}, Int{7})}}),
+            dict_delta<Str, FixedEmptyWithFlagTSB>({}, {"a"s})));
+
+    // switch_ returning a structural TSB with a fixed-empty leaf also forwards cleanly across branch switches.
+    CHECK_OUTPUT(
+        eval_node<SwitchFixedEmptyLeafG>(
+            values<Int>(1, 1, 2),
+            values<Value>(empty, empty, none)),
+        values<Value>(
+            tsb_delta<FixedEmptyWithFlagTSB>(Value{empty}, Int{7}),
+            none,
+            tsb_delta<FixedEmptyWithFlagTSB>(Value{empty}, Int{2})));
+}

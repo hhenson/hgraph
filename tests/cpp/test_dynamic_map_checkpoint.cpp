@@ -643,3 +643,150 @@ TEST_CASE("map_ membership churn scales linearly with the number of keys", "[.][
                   << " us_per_key=" << elapsed_ms * 1000.0 / static_cast<double>(count) << '\n';
     }
 }
+
+namespace
+{
+    using FixedEmptyElement = TSL<TS<Int>, 0>;
+    using GrowingFixedEmptyList = TSL<FixedEmptyElement>;
+    using FixedEmptyDict = TSD<Str, FixedEmptyElement>;
+
+    struct AddOneCheckpointNode
+    {
+        static constexpr auto name = "dynamic_map_checkpoint_add_one";
+        static void eval(In<"ts", TS<Int>> ts, Out<TS<Int>> out) { out.set(ts.value() + 1); }
+    };
+
+    struct MapFixedEmptyCheckpointChild
+    {
+        static constexpr auto name = "dynamic_map_checkpoint_fixed_empty_child";
+        static Port<FixedEmptyElement> compose(Wiring &w, Port<FixedEmptyElement> items)
+        {
+            return wire<stdlib::map_>(w, fn<AddOneCheckpointNode>(), items).as<FixedEmptyElement>();
+        }
+    };
+
+    struct DynamicFixedEmptyListStrategy
+    {
+        static Port<GrowingFixedEmptyList> compose(Wiring &w, NamedPort<"ts", GrowingFixedEmptyList> input)
+        {
+            return wire<stdlib::map_>(w, fn<MapFixedEmptyCheckpointChild>(), input).as<GrowingFixedEmptyList>();
+        }
+    };
+
+    struct DynamicFixedEmptyListComponent
+    {
+        static Port<GrowingFixedEmptyList> compose(Wiring &w, Port<GrowingFixedEmptyList> input)
+        {
+            return stdlib::component<DynamicFixedEmptyListStrategy>(w, "dynamic-fixed-empty-list", input);
+        }
+    };
+
+    struct FixedEmptyDictStrategy
+    {
+        static Port<FixedEmptyDict> compose(Wiring &w, NamedPort<"ts", FixedEmptyDict> input)
+        {
+            return wire<stdlib::map_>(w, fn<MapFixedEmptyCheckpointChild>(), input).as<FixedEmptyDict>();
+        }
+    };
+
+    struct FixedEmptyDictComponent
+    {
+        static Port<FixedEmptyDict> compose(Wiring &w, Port<FixedEmptyDict> input)
+        {
+            return stdlib::component<FixedEmptyDictStrategy>(w, "fixed-empty-dict", input);
+        }
+    };
+}  // namespace
+
+TEST_CASE("dynamic map checkpoint: fixed-empty TSL and TSD maps survive split and resume quietly", "[checkpoint][map]")
+{
+    stdlib::register_standard_operators();
+    const auto empty = list_delta<TS<Int>>({});
+
+    // 1. Dynamic TSL<TSL<TS<Int>, 0>> component checkpoint across every split point.
+    {
+        const auto input = values<Value>(
+            dynamic_list_delta<FixedEmptyElement>({}, {}, 0),
+            dynamic_list_delta<FixedEmptyElement>({{0, empty}}, {}, 1),
+            dynamic_list_delta<FixedEmptyElement>({{0, empty}}),
+            dynamic_list_delta<FixedEmptyElement>({{1, empty}}, {}, 2),
+            dynamic_list_delta<FixedEmptyElement>({}, {1}, 1),
+            dynamic_list_delta<FixedEmptyElement>({}, {0}, 0),
+            dynamic_list_delta<FixedEmptyElement>({{0, empty}}, {}, 1));
+        std::vector<std::optional<Value>> continuous;
+        {
+            GlobalContext context;
+            continuous = eval_node_with_options<DynamicFixedEmptyListComponent>(interval(0, input.size()), input);
+        }
+        CHECK_OUTPUT(
+            continuous,
+            values<Value>(
+                dynamic_list_delta<FixedEmptyElement>({}, {}),
+                dynamic_list_delta<FixedEmptyElement>({{0, empty}}, {}, 1),
+                none,
+                dynamic_list_delta<FixedEmptyElement>({{1, empty}}, {}, 2),
+                dynamic_list_delta<FixedEmptyElement>({}, {1}, 1),
+                dynamic_list_delta<FixedEmptyElement>({}, {0}, 0),
+                dynamic_list_delta<FixedEmptyElement>({{0, empty}}, {}, 1)));
+
+        for (std::size_t split = 1; split < input.size(); ++split)
+        {
+            GlobalContext context;
+            std::optional<ComponentCheckpoint> saved;
+            configure_component_recovery(context.state().view(), {
+                .component_id = "dynamic-fixed-empty-list",
+                .load = [&] { return saved; },
+                .commit = [&](const auto &image) { saved = image; }});
+            const auto first = eval_node_with_options<DynamicFixedEmptyListComponent>(
+                interval(0, split), slice(input, 0, split));
+            REQUIRE(saved);
+            const auto second = eval_node_with_options<DynamicFixedEmptyListComponent>(
+                interval(split, input.size()), slice(input, split, input.size()));
+            std::vector<std::optional<Value>> combined = first;
+            combined.insert(combined.end(), second.begin(), second.end());
+            CHECK_OUTPUT(combined, continuous);
+        }
+    }
+
+    // 2. Keyed TSD<Str, TSL<TS<Int>, 0>> component checkpoint across every split point.
+    {
+        using namespace std::string_literals;
+        const auto input = values<Value>(
+            dict_delta<Str, FixedEmptyElement>({{"a"s, empty}}),
+            dict_delta<Str, FixedEmptyElement>({{"a"s, empty}}),
+            dict_delta<Str, FixedEmptyElement>({{"b"s, empty}}),
+            dict_delta<Str, FixedEmptyElement>({}, {"a"s}),
+            dict_delta<Str, FixedEmptyElement>({{"c"s, empty}}));
+        std::vector<std::optional<Value>> continuous;
+        {
+            GlobalContext context;
+            continuous = eval_node_with_options<FixedEmptyDictComponent>(interval(0, input.size()), input);
+        }
+        CHECK_OUTPUT(
+            continuous,
+            values<Value>(
+                dict_delta<Str, FixedEmptyElement>({{"a"s, empty}}),
+                none,
+                dict_delta<Str, FixedEmptyElement>({{"b"s, empty}}),
+                dict_delta<Str, FixedEmptyElement>({}, {"a"s}),
+                dict_delta<Str, FixedEmptyElement>({{"c"s, empty}})));
+
+        for (std::size_t split = 1; split < input.size(); ++split)
+        {
+            GlobalContext context;
+            std::optional<ComponentCheckpoint> saved;
+            configure_component_recovery(context.state().view(), {
+                .component_id = "fixed-empty-dict",
+                .load = [&] { return saved; },
+                .commit = [&](const auto &image) { saved = image; }});
+            const auto first = eval_node_with_options<FixedEmptyDictComponent>(
+                interval(0, split), slice(input, 0, split));
+            REQUIRE(saved);
+            const auto second = eval_node_with_options<FixedEmptyDictComponent>(
+                interval(split, input.size()), slice(input, split, input.size()));
+            std::vector<std::optional<Value>> combined = first;
+            combined.insert(combined.end(), second.begin(), second.end());
+            CHECK_OUTPUT(combined, continuous);
+        }
+    }
+}

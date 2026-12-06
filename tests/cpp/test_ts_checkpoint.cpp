@@ -683,3 +683,226 @@ TEST_CASE("TS checkpoint: fixed size-0 list round-trips invalid and valid empty 
     valid_target.unsubscribe(&observer);
     invalid_target.unsubscribe(&observer);
 }
+
+TEST_CASE("TS checkpoint: dynamic list of zero-sized elements round-trips empty, partial, and full states", "[checkpoint][tsl]")
+{
+    auto &registry = TypeRegistry::instance();
+    const auto *fixed_empty = registry.tsl(checkpoint_int_schema(), 0);
+    const auto *growing_empty = registry.tsl(fixed_empty);
+    const auto *zero_field_tsb = registry.un_named_tsb({});
+    const auto *growing_zero_tsb = registry.tsl(zero_field_tsb);
+
+    const auto t1 = MIN_ST + TimeDelta{2};
+    const auto t2 = t1 + TimeDelta{1};
+    const auto t3 = t2 + TimeDelta{1};
+
+    // 1. Dynamic list of TSL<int32, 0>: empty valid, partially valid (slot 0 valid, slot 1 invalid), and all valid.
+    TSOutput source{growing_empty};
+    TSOutput empty_target{growing_empty};
+    TSOutput partial_target{growing_empty};
+    TSOutput full_target{growing_empty};
+    TSOutput cleared_target{growing_empty};
+    CheckpointObserver observer;
+    empty_target.subscribe(&observer);
+    partial_target.subscribe(&observer);
+    full_target.subscribe(&observer);
+
+    {
+        auto src_v = source.view(t1);
+        src_v.as_list().resize(0);
+        REQUIRE(src_v.valid());
+    }
+    const auto empty_image = capture_ts_checkpoint(source.data_view());
+    CHECK(empty_image.children.empty());
+    CHECK(empty_image.last_modified_time == t1);
+    restore_ts_checkpoint(empty_target.data_view(), empty_image);
+    {
+        auto v = empty_target.view(t2);
+        CHECK(v.valid());
+        CHECK(v.as_list().size() == 0);
+    }
+    CHECK(empty_target.data_view().last_modified_time() == t1);
+    CHECK(observer.notifications == 0);
+
+    {
+        auto src_v = source.view(t2);
+        auto src_list = src_v.as_list();
+        src_list.resize(2);
+        src_list[0].data_view().begin_mutation(t2).mark_empty_delta();
+        REQUIRE(src_v.valid());
+        REQUIRE(src_list[0].valid());
+        REQUIRE_FALSE(src_list[1].valid());
+    }
+    const auto partial_image = capture_ts_checkpoint(source.data_view());
+    CHECK(partial_image.children.size() == 2);
+    restore_ts_checkpoint(partial_target.data_view(), partial_image);
+    {
+        auto v = partial_target.view(t3);
+        auto list = v.as_list();
+        CHECK(v.valid());
+        CHECK_FALSE(partial_target.data_view().all_valid());
+        CHECK(list.size() == 2);
+        CHECK(list[0].valid());
+        CHECK(list[0].last_modified_time() == t2);
+        CHECK_FALSE(list[1].valid());
+    }
+    CHECK(observer.notifications == 0);
+
+    {
+        auto src_v = source.view(t3);
+        auto src_list = src_v.as_list();
+        src_list[1].data_view().begin_mutation(t3).mark_empty_delta();
+    }
+    REQUIRE(source.data_view().all_valid());
+    const auto full_image = capture_ts_checkpoint(source.data_view());
+    restore_ts_checkpoint(full_target.data_view(), full_image);
+    {
+        auto v = full_target.view(t3 + TimeDelta{1});
+        auto list = v.as_list();
+        CHECK(v.valid());
+        CHECK(full_target.data_view().all_valid());
+        CHECK(list.size() == 2);
+        CHECK(list[0].valid());
+        CHECK(list[1].valid());
+    }
+    CHECK(observer.notifications == 0);
+
+    // Restoring an invalid image over a previously invalidated dynamic list clears last_empty_delta_time quietly.
+    TSOutput fresh_invalid{growing_empty};
+    const auto invalid_image = capture_ts_checkpoint(fresh_invalid.data_view());
+    {
+        auto v1 = cleared_target.view(t1);
+        v1.as_list().resize(0);
+    }
+    REQUIRE(cleared_target.view(t2).begin_mutation(t2).invalidate());
+    REQUIRE(cleared_target.data_view().tracking().last_empty_delta_time == t2);
+    restore_ts_checkpoint(cleared_target.data_view(), invalid_image);
+    CHECK_FALSE(cleared_target.view(t2).valid());
+    CHECK(cleared_target.data_view().tracking().last_empty_delta_time == MIN_DT);
+
+    // 2. Dynamic list of zero-field TSB elements round-trips cleanly.
+    TSOutput tsb_source{growing_zero_tsb};
+    TSOutput tsb_target{growing_zero_tsb};
+    {
+        auto v1 = tsb_source.view(t1);
+        auto list1 = v1.as_list();
+        list1.resize(2);
+        list1[0].data_view().begin_mutation(t1).mark_empty_delta();
+    }
+    {
+        auto v2 = tsb_source.view(t2);
+        auto list2 = v2.as_list();
+        list2[1].data_view().begin_mutation(t2).mark_empty_delta();
+    }
+    const auto tsb_image = capture_ts_checkpoint(tsb_source.data_view());
+    restore_ts_checkpoint(tsb_target.data_view(), tsb_image);
+    {
+        auto v = tsb_target.view(t3);
+        auto list = v.as_list();
+        CHECK(v.valid());
+        CHECK(tsb_target.data_view().all_valid());
+        CHECK(list.size() == 2);
+        CHECK(list[0].last_modified_time() == t1);
+        CHECK(list[1].last_modified_time() == t2);
+    }
+
+    empty_target.unsubscribe(&observer);
+    partial_target.unsubscribe(&observer);
+    full_target.unsubscribe(&observer);
+}
+
+TEST_CASE("TS checkpoint: TSD of zero-sized elements round-trips published, unpublished, removed, and invalidated states", "[checkpoint][tsd]")
+{
+    auto &registry = TypeRegistry::instance();
+    const auto *str_meta = registry.register_scalar<Str>("str");
+    const auto *fixed_empty = registry.tsl(checkpoint_int_schema(), 0);
+    const auto *tsd_fixed_empty = registry.tsd(str_meta, fixed_empty);
+    const auto *zero_field_tsb = registry.un_named_tsb({});
+    const auto *tsd_zero_tsb = registry.tsd(str_meta, zero_field_tsb);
+
+    const auto t1 = MIN_ST + TimeDelta{2};
+    const auto t2 = t1 + TimeDelta{1};
+    const auto t3 = t2 + TimeDelta{1};
+    const auto t4 = t3 + TimeDelta{1};
+
+    TSOutput source{tsd_fixed_empty};
+    TSOutput target{tsd_fixed_empty};
+    TSOutput cleared_target{tsd_fixed_empty};
+    CheckpointObserver observer;
+    target.subscribe(&observer);
+    cleared_target.subscribe(&observer);
+
+    const Value key_a{Str{"a"}};
+    const Value key_b{Str{"b"}};
+    const Value key_c{Str{"c"}};
+
+    // Publish "a", allocate unpublished "b", publish and then erase "c" so free slots are exercised.
+    {
+        auto data = source.data_view();
+        auto dict = data.as_dict();
+        auto mutation = dict.begin_mutation(t1);
+        mutation[key_a.view()].begin_mutation(t1).mark_empty_delta();
+        static_cast<void>(mutation[key_b.view()]);
+        mutation[key_c.view()].begin_mutation(t1).mark_empty_delta();
+    }
+    {
+        auto data = source.data_view();
+        auto dict = data.as_dict();
+        auto mutation = dict.begin_mutation(t2);
+        REQUIRE(mutation.erase(key_c.view()));
+    }
+
+    const auto image = capture_ts_checkpoint(source.data_view());
+    CHECK(image.keys.size() == 2);
+    restore_ts_checkpoint(target.data_view(), image);
+    {
+        auto v = target.view(t3);
+        auto dict = v.as_dict();
+        CHECK(v.valid());
+        CHECK(target.data_view().last_modified_time() == t2);
+        CHECK(dict.size() == 2);
+        CHECK(dict.contains(key_a.view()));
+        CHECK(dict.contains(key_b.view()));
+        CHECK_FALSE(dict.contains(key_c.view()));
+        CHECK(dict[key_a.view()].valid());
+        CHECK(dict[key_a.view()].last_modified_time() == t1);
+        CHECK_FALSE(dict[key_b.view()].valid());
+    }
+    CHECK(observer.notifications == 0);
+
+    // Invalidated dictionary of fixed-empty elements restores with no keys and stays quiet.
+    REQUIRE(source.data_view().begin_mutation(t3).invalidate());
+    CHECK_FALSE(source.data_view().has_current_value());
+    const auto cleared_image = capture_ts_checkpoint(source.data_view());
+    restore_ts_checkpoint(cleared_target.data_view(), cleared_image);
+    {
+        auto v = cleared_target.view(t4);
+        CHECK_FALSE(v.valid());
+        CHECK(v.as_dict().size() == 0);
+        CHECK_FALSE(v.as_dict().contains(key_a.view()));
+    }
+    CHECK(observer.notifications == 0);
+
+    // TSD<Str, zero-field TSB> round-trips published state cleanly.
+    TSOutput tsb_source{tsd_zero_tsb};
+    TSOutput tsb_target{tsd_zero_tsb};
+    {
+        auto data = tsb_source.data_view();
+        auto dict = data.as_dict();
+        auto mutation = dict.begin_mutation(t1);
+        mutation[key_a.view()].begin_mutation(t1).mark_empty_delta();
+    }
+    const auto tsb_image = capture_ts_checkpoint(tsb_source.data_view());
+    restore_ts_checkpoint(tsb_target.data_view(), tsb_image);
+    {
+        auto v = tsb_target.view(t2);
+        auto dict = v.as_dict();
+        CHECK(v.valid());
+        CHECK(dict.size() == 1);
+        CHECK(dict[key_a.view()].valid());
+        CHECK(dict[key_a.view()].last_modified_time() == t1);
+    }
+
+    target.unsubscribe(&observer);
+    cleared_target.unsubscribe(&observer);
+}

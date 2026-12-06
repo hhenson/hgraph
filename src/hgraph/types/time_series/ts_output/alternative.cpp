@@ -350,8 +350,16 @@ namespace hgraph::detail
             return TSEndpointSchema::peered(schema);
         }
 
+        [[nodiscard]] bool is_empty_fixed_structure_schema(const TSValueTypeMetaData *schema) noexcept
+        {
+            if (schema == nullptr) { return false; }
+            if (schema->kind == TSTypeKind::TSB) { return schema->field_count() == 0; }
+            return schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl() && schema->fixed_size() == 0;
+        }
+
         [[nodiscard]] TSEndpointSchema bundle_from_ref_endpoint_schema_for(const TSValueTypeMetaData *schema)
         {
+            if (schema->field_count() == 0) { return TSEndpointSchema::peered(schema); }
             std::vector<TSEndpointSchema> children;
             children.reserve(schema->field_count());
             for (std::size_t index = 0; index < schema->field_count(); ++index)
@@ -363,7 +371,7 @@ namespace hgraph::detail
 
         [[nodiscard]] TSEndpointSchema list_from_ref_endpoint_schema_for(const TSValueTypeMetaData *schema)
         {
-            if (schema->is_unbounded_tsl()) { return TSEndpointSchema::peered(schema); }
+            if (schema->is_unbounded_tsl() || schema->fixed_size() == 0) { return TSEndpointSchema::peered(schema); }
             return TSEndpointSchema::non_peered_list(schema, from_ref_endpoint_schema_for(schema->element_ts()));
         }
 
@@ -671,11 +679,16 @@ namespace hgraph::detail
             plan.ops->apply_output(plan, target, output, modified_time);
         }
 
-        void apply_non_peered_reference_to_peered_from_ref_data(const FromRefEndpointPlan &,
-                                                               const TSDataView &,
-                                                               const TimeSeriesReference &,
-                                                               DateTime)
+        void apply_non_peered_reference_to_peered_from_ref_data(const FromRefEndpointPlan &plan,
+                                                               const TSDataView &target,
+                                                               const TimeSeriesReference &reference,
+                                                               DateTime modified_time)
         {
+            if (reference.items().empty() && is_empty_fixed_structure_schema(plan.schema.schema()))
+            {
+                plan.ops->unbind(plan, target, modified_time, false);
+                return;
+            }
             throw std::invalid_argument("TSOutput from-REF cannot apply a non-peered reference to a peered leaf");
         }
 
@@ -760,7 +773,12 @@ namespace hgraph::detail
             const TSDataView &target,
             const TimeSeriesReference &desired)
         {
-            if (desired.is_empty()) { return plan.ops->tree_unbound(plan, target); }
+            if (desired.is_empty() ||
+                (desired.is_non_peered() && desired.items().empty() &&
+                 is_empty_fixed_structure_schema(plan.schema.schema())))
+            {
+                return plan.ops->tree_unbound(plan, target);
+            }
             const auto *link = target_link_storage(target);
             return desired.is_peered() && link != nullptr && link->bound() &&
                    desired.target_output().same_as(link->target_output());
@@ -1320,7 +1338,7 @@ namespace hgraph::detail
                 return plan;
             }
             if (requested.kind == TSTypeKind::TSL && source.kind == TSTypeKind::TSL &&
-                !requested.is_unbounded_tsl())
+                !requested.is_unbounded_tsl() && requested.fixed_size() != 0)
             {
                 plan.ops = &from_ref_interior_fixed_ops();
                 plan.children.reserve(requested.fixed_size());
@@ -1771,6 +1789,13 @@ namespace hgraph::detail
                 if (plan.schema.role() != TSEndpointRole::Peered && source.forwarding() &&
                     !source.forwarding_bound()) { source = {}; }
                 restore_from_ref_output(plan, target, source, image);
+                return;
+            }
+            if (reference.is_non_peered() && reference.items().empty() &&
+                plan.schema.role() == TSEndpointRole::Peered &&
+                is_empty_fixed_structure_schema(plan.schema.schema()))
+            {
+                restore_from_ref_output(plan, target, {}, image);
                 return;
             }
             if (plan.schema.role() == TSEndpointRole::Peered || reference.items().size() != plan.children.size())
