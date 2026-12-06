@@ -5,14 +5,16 @@
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_type_meta_data.h>
 #include <hgraph/types/type_carrier.h>
-#include <hgraph/types/value/native_bundle_traits.h>
+#include <hgraph/types/value/native_value_traits.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <array>
 #include <optional>
 #include <string>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <string_view>
 #include <tuple>
 #include <type_traits>
@@ -281,6 +283,10 @@ namespace hgraph
     };
 
     template <typename TValue> struct Optional;
+    template <typename TElement> struct HomogeneousTuple;
+    template <typename... TElements> struct FixedTuple;
+    template <typename TElement> struct Set;
+    template <typename TKey, typename TValue> struct Map;
 
     namespace static_schema_detail
     {
@@ -289,14 +295,61 @@ namespace hgraph
 
         template <NativeBundleValue T, typename Schema = typename native_bundle<T>::schema> struct native_bundle_fields;
 
+        /** The fixed-extent list a ``std::array`` maps to; no public marker spells it. */
+        template <typename TElement, std::size_t N> struct fixed_list_schema {};
+
+        /** One canonical spelling of a scalar schema, so a native_bundle member
+            may name either the C++ type (``std::vector<Int>``, a mapped
+            aggregate) or the schema marker (``HomogeneousTuple<Int>``, its
+            ``NominalBundle``) a field declares. */
+        template <typename T> struct canonical_scalar_schema { using type = T; };
+        template <typename T> using canonical_scalar_schema_t = typename canonical_scalar_schema<T>::type;
+        template <NativeBundleValue T> struct canonical_scalar_schema<T> { using type = typename native_bundle<T>::schema; };
+        template <typename T, typename A> struct canonical_scalar_schema<std::vector<T, A>>
+        { using type = HomogeneousTuple<canonical_scalar_schema_t<T>>; };
+        template <typename T> struct canonical_scalar_schema<HomogeneousTuple<T>>
+        { using type = HomogeneousTuple<canonical_scalar_schema_t<T>>; };
+        template <typename T, std::size_t N> struct canonical_scalar_schema<std::array<T, N>>
+        { using type = fixed_list_schema<canonical_scalar_schema_t<T>, N>; };
+        template <typename... T> struct canonical_scalar_schema<std::tuple<T...>>
+        { using type = FixedTuple<canonical_scalar_schema_t<T>...>; };
+        template <typename A, typename B> struct canonical_scalar_schema<std::pair<A, B>>
+        { using type = FixedTuple<canonical_scalar_schema_t<A>, canonical_scalar_schema_t<B>>; };
+        template <typename... T> struct canonical_scalar_schema<FixedTuple<T...>>
+        { using type = FixedTuple<canonical_scalar_schema_t<T>...>; };
+        template <NativeOrderedSet T> struct canonical_scalar_schema<T>
+        { using type = Set<canonical_scalar_schema_t<typename T::key_type>>; };
+        template <typename K, typename H, typename E, typename A>
+        struct canonical_scalar_schema<std::unordered_set<K, H, E, A>> { using type = Set<canonical_scalar_schema_t<K>>; };
+        template <typename K> struct canonical_scalar_schema<Set<K>> { using type = Set<canonical_scalar_schema_t<K>>; };
+        template <NativeOrderedMap T> struct canonical_scalar_schema<T>
+        { using type = Map<canonical_scalar_schema_t<typename T::key_type>,
+                           canonical_scalar_schema_t<typename T::mapped_type>>; };
+        template <typename K, typename V, typename H, typename E, typename A>
+        struct canonical_scalar_schema<std::unordered_map<K, V, H, E, A>>
+        { using type = Map<canonical_scalar_schema_t<K>, canonical_scalar_schema_t<V>>; };
+        template <typename K, typename V> struct canonical_scalar_schema<Map<K, V>>
+        { using type = Map<canonical_scalar_schema_t<K>, canonical_scalar_schema_t<V>>; };
+        template <typename T> struct canonical_scalar_schema<Optional<T>>
+        { using type = Optional<canonical_scalar_schema_t<T>>; };
+
         template <typename Member, typename Schema>
         inline constexpr bool native_field_matches =
-            std::is_same_v<Member, Schema> || std::is_same_v<typename native_field_schema<Member>::type, Schema>;
+            std::is_same_v<canonical_scalar_schema_t<Member>, canonical_scalar_schema_t<Schema>>;
 
         template <typename Member, typename Schema>
         inline constexpr bool native_field_matches<std::optional<Member>, Optional<Schema>> = native_field_matches<Member, Schema>;
 
+        /** A container member keeps its C++ type on its ``TS`` endpoint, so the
+            endpoint reads and writes the container itself; the descriptor
+            resolves it to the same schema as the declared field. */
         template <typename Member, typename Schema> struct native_ts_field { using type = TS<Schema>; };
+        template <NativeContainerValue Member, typename Schema>
+        struct native_ts_field<Member, Schema> { using type = TS<Member>; };
+        /** Likewise an optional member keeps its C++ payload type, so the
+            endpoint's typed ``set`` takes the payload itself. */
+        template <typename Payload, typename Schema>
+        struct native_ts_field<std::optional<Payload>, Optional<Schema>> { using type = TS<Optional<Payload>>; };
         template <NativeBundleValue Member, typename Schema>
         struct native_ts_field<Member, Schema> { using type = typename native_bundle_fields<Member>::time_series; };
 
@@ -723,6 +776,46 @@ namespace hgraph
             }
         }
     };
+
+    // Standard containers (``native_value_traits.h``): each resolves to the
+    // schema of the marker it maps to. Values convert through
+    // ``<hgraph/types/native_value.h>``.
+    template <typename TElement, typename TAllocator>
+    struct scalar_descriptor<std::vector<TElement, TAllocator>> : scalar_descriptor<HomogeneousTuple<TElement>> {};
+
+    template <typename TElement, std::size_t N>
+    struct scalar_descriptor<std::array<TElement, N>>
+    {
+        [[nodiscard]] static constexpr bool is_concrete() noexcept { return scalar_descriptor<TElement>::is_concrete(); }
+
+        [[nodiscard]] static const ValueTypeMetaData *value_meta()
+        {
+            if constexpr (is_concrete())
+            {
+                return TypeRegistry::instance().fixed_list(scalar_descriptor<TElement>::value_meta(), N);
+            }
+            else { return nullptr; }
+        }
+    };
+
+    template <typename... TElements>
+    struct scalar_descriptor<std::tuple<TElements...>> : scalar_descriptor<FixedTuple<TElements...>> {};
+
+    template <typename TFirst, typename TSecond>
+    struct scalar_descriptor<std::pair<TFirst, TSecond>> : scalar_descriptor<FixedTuple<TFirst, TSecond>> {};
+
+    template <NativeOrderedSet T>
+    struct scalar_descriptor<T> : scalar_descriptor<Set<typename T::key_type>> {};
+
+    template <typename TElement, typename THash, typename TEqual, typename TAllocator>
+    struct scalar_descriptor<std::unordered_set<TElement, THash, TEqual, TAllocator>> : scalar_descriptor<Set<TElement>> {};
+
+    template <NativeOrderedMap T>
+    struct scalar_descriptor<T> : scalar_descriptor<Map<typename T::key_type, typename T::mapped_type>> {};
+
+    template <typename TKey, typename TValue, typename THash, typename TEqual, typename TAllocator>
+    struct scalar_descriptor<std::unordered_map<TKey, TValue, THash, TEqual, TAllocator>>
+        : scalar_descriptor<Map<TKey, TValue>> {};
 
     template <typename TElement>
     struct scalar_descriptor<SeriesOf<TElement>>

@@ -226,7 +226,7 @@ namespace hgraph
                   typename = std::enable_if_t<!std::is_same_v<std::decay_t<T>, Value> &&
                                               !std::is_same_v<std::decay_t<T>, ValueTypeRef> &&
                                               !std::is_base_of_v<ValueView, std::decay_t<T>>>>
-        requires (!NativeBundleValue<T>)
+        requires (!NativeMappedValue<T>)
         explicit Value(T value)
         {
             ValueTypeRef binding = TypeRegistry::instance().scalar_type<T>();
@@ -244,7 +244,7 @@ namespace hgraph
             binding.move_assign_at(storage_.data(), std::addressof(value));
         }
 
-        template <NativeBundleValue T> explicit Value(const T &value);
+        template <NativeMappedValue T> explicit Value(const T &value);
 
         // Copy and move are inherited from ``ErasedOwner`` — copy
         // performs a deep allocation + copy-construct via the binding's

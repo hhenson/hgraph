@@ -380,10 +380,13 @@ void composite_indexed_clear_element(const void *context, void *memory,
 
 [[nodiscard]] ValueView composite_indexed_mutable_range_projector(
     const void *context, const void *memory, std::size_t index) {
-  return ValueView{composite_indexed_element_binding(context, memory, index),
-                   composite_indexed_mutable_element_at(
-                       context, const_cast<void *>(memory), index)}
-      .begin_mutation();
+  ValueView element{composite_indexed_element_binding(context, memory, index),
+                    composite_indexed_mutable_element_at(
+                        context, const_cast<void *>(memory), index)};
+  // As MutableIndexedValueView::at: a live field with no in-place mutation
+  // (a compact container) is yielded writable, to be replaced whole.
+  if (element.valid() && !element.can_begin_mutation()) { return element; }
+  return element.begin_mutation();
 }
 
 [[nodiscard]] Range<ValueView>

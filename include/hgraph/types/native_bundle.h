@@ -1,7 +1,6 @@
 #ifndef HGRAPH_TYPES_NATIVE_BUNDLE_H
 #define HGRAPH_TYPES_NATIVE_BUNDLE_H
 
-#include <hgraph/types/value/native_bundle_impl.h>
-#include <hgraph/types/value/value_builder.h>
+#include <hgraph/types/native_value.h>
 
 #endif  // HGRAPH_TYPES_NATIVE_BUNDLE_H
