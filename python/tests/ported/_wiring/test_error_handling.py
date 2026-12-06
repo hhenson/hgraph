@@ -206,7 +206,7 @@ def test_try_except_forwards_boundary_tsd_key_set():
         return d.key_set
 
     @graph
-    def protected(d: TSD[str, TS[int]]) -> TSB[TryExceptResult[TSS[str]]]:
+    def protected(d: TSD[str, TS[int]]):
         return try_except(key_set_of, d)
 
     assert eval_node(
@@ -245,7 +245,7 @@ def test_try_except_forwards_boundary_tsd_key_set():
         return d.key_set
 
     @graph
-    def protected_with_error(d: TSD[str, TS[int]], x: TS[int]) -> TSB[TryExceptResult[TSS[str]]]:
+    def protected_with_error(d: TSD[str, TS[int]], x: TS[int]):
         return try_except(key_set_with_error, d, x)
 
     result = eval_node(
