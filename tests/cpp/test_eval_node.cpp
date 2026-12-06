@@ -513,6 +513,103 @@ namespace
         }
     };
 
+    using FixedDictList   = TSL<TSD<Str, TS<Int>>, 2>;
+    using DynamicDictList = TSL<TSD<Str, TS<Int>>>;
+
+    struct CancelFixedListDictWrites
+    {
+        static constexpr auto name = "eval_cancel_fixed_list_dict_writes";
+        static void           eval(In<"step", TS<Int>> step, Out<FixedDictList> out)
+        {
+            switch (step.value())
+            {
+            case 1:
+                out[0].set(Str{"held"}, Int{10});
+                out[1].set(Str{"keep"}, Int{1});
+                return;
+            case 2:
+                out[0].set(Str{"tmp"}, Int{1});
+                REQUIRE(out[0].erase(Str{"tmp"}));
+                return;
+            case 3:
+                out[0].set(Str{"tmp"}, Int{2});
+                REQUIRE(out[0].erase(Str{"tmp"}));
+                out[1].set(Str{"keep"}, Int{2});
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    struct FixedListDictWakeProbe
+    {
+        static constexpr auto name = "eval_fixed_list_dict_wake_probe";
+        static void           eval(In<"list", FixedDictList, InputValidity::Unchecked> list,
+                                   Out<TS<Str>> out)
+        {
+            REQUIRE(list.valid());
+            REQUIRE(list.modified());
+            out.set(Str{list[0].modified() ? "0+" : "0-"} + Str{list[1].modified() ? "1+" : "1-"});
+        }
+    };
+
+    struct ObserveCancelFixedListDictGraph
+    {
+        static constexpr auto name = "eval_observe_cancel_fixed_list_dict_graph";
+        static Port<TS<Str>>  compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<FixedListDictWakeProbe>(w, wire<CancelFixedListDictWrites>(w, step));
+        }
+    };
+
+    struct CancelDynamicListDictWrites
+    {
+        static constexpr auto name = "eval_cancel_dynamic_list_dict_writes";
+        static void           eval(In<"step", TS<Int>> step, Out<DynamicDictList> out)
+        {
+            switch (step.value())
+            {
+            case 1:
+                out[0].set(Str{"held"}, Int{10});
+                out[1].set(Str{"keep"}, Int{1});
+                return;
+            case 2:
+                out[0].set(Str{"tmp"}, Int{1});
+                REQUIRE(out[0].erase(Str{"tmp"}));
+                return;
+            case 3:
+                out[0].set(Str{"tmp"}, Int{2});
+                REQUIRE(out[0].erase(Str{"tmp"}));
+                out[1].set(Str{"keep"}, Int{2});
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    struct DynamicListDictWakeProbe
+    {
+        static constexpr auto name = "eval_dynamic_list_dict_wake_probe";
+        static void           eval(In<"list", DynamicDictList, InputValidity::Unchecked> list,
+                                   Out<TS<Str>> out)
+        {
+            REQUIRE(list.valid());
+            REQUIRE(list.modified());
+            out.set(Str{list[0].modified() ? "0+" : "0-"} + Str{list[1].modified() ? "1+" : "1-"});
+        }
+    };
+
+    struct ObserveCancelDynamicListDictGraph
+    {
+        static constexpr auto name = "eval_observe_cancel_dynamic_list_dict_graph";
+        static Port<TS<Str>>  compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<DynamicListDictWakeProbe>(w, wire<CancelDynamicListDictWrites>(w, step));
+        }
+    };
+
     using OutputAccessBundle = TSB<"OutputAccessBundle",
                                    Field<"p1", TS<Int>>,
                                    Field<"p2", TS<Str>>>;
@@ -763,6 +860,12 @@ TEST_CASE("eval_node: nested TSD and TSB-of-TSD cancellation does not tick or wa
 
     CHECK_OUTPUT(testing::eval_node<ObserveCancelBundleDictGraph>(values<Int>(1, 2, 3)),
                  values<Str>(Str{"book+count+"}, none, Str{"book-count+"}));
+
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelFixedListDictGraph>(values<Int>(1, 2, 3)),
+                 values<Str>(Str{"0+1+"}, none, Str{"0-1+"}));
+
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListDictGraph>(values<Int>(1, 2, 3)),
+                 values<Str>(Str{"0+1+"}, none, Str{"0-1+"}));
 }
 
 TEST_CASE("eval_node: a node can inspect its prior TSB output before emitting a delta")

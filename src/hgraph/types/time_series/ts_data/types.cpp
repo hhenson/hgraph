@@ -381,12 +381,29 @@ namespace hgraph
 
         DeferredTSDNotificationScope::DeferredTSDNotificationScope(const void *owner_node_data,
                                                                    DateTime    evaluation_time) noexcept
-            : owner_node_data_(owner_node_data),
-              evaluation_time_(evaluation_time),
+            : evaluation_time_(evaluation_time),
               previous_(active_deferred_tsd_scope),
               linked_(owner_node_data != nullptr && evaluation_time != MIN_DT)
         {
+            if (owner_node_data != nullptr)
+            {
+                owner_nodes_[0]   = owner_node_data;
+                owner_node_count_ = 1;
+            }
             if (linked_) { active_deferred_tsd_scope = this; }
+        }
+
+        void DeferredTSDNotificationScope::add_owner_node(const void *owner_node_data)
+        {
+            if (owner_node_data == nullptr || matches_owner_node(owner_node_data)) { return; }
+            if (owner_node_count_ < inline_capacity)
+            {
+                owner_nodes_[owner_node_count_++] = owner_node_data;
+            }
+            else
+            {
+                overflow_owner_nodes_.push_back(owner_node_data);
+            }
         }
 
         DeferredTSDNotificationScope::~DeferredTSDNotificationScope() noexcept
@@ -409,6 +426,20 @@ namespace hgraph
             linked_ = false;
         }
 
+        bool DeferredTSDNotificationScope::matches_owner_node(const void *node_data) const noexcept
+        {
+            if (node_data == nullptr) { return false; }
+            for (std::size_t i = 0; i < owner_node_count_; ++i)
+            {
+                if (owner_nodes_[i] == node_data) { return true; }
+            }
+            for (const void *existing : overflow_owner_nodes_)
+            {
+                if (existing == node_data) { return true; }
+            }
+            return false;
+        }
+
         bool DeferredTSDNotificationScope::owns_tracking(const TSDataTracking &tracking) const noexcept
         {
             const TSDataTracking *current = &tracking;
@@ -418,7 +449,7 @@ namespace hgraph
                 if (link.has_node_endpoint_parent())
                 {
                     return link.port() == TSEndpointOwnerPort::Output &&
-                           link.parent_node_data() == owner_node_data_;
+                           matches_owner_node(link.parent_node_data());
                 }
                 if (!link.has_ts_data_parent()) { return false; }
                 const auto *table = link.parent_storage_type().ops();
@@ -551,6 +582,19 @@ namespace hgraph
                 return false;
             }
             if (!tracking.observers.empty()) { scope->record_tracking(&tracking); }
+            return true;
+        }
+
+        bool DeferredTSDNotificationScope::try_defer_tracking_for_owner(const TSDataTracking &owner_tracking,
+                                                                        TSDataTracking       &target_tracking,
+                                                                        DateTime              modified_time)
+        {
+            auto *scope = active_deferred_tsd_scope;
+            if (scope == nullptr || scope->evaluation_time_ != modified_time || !scope->owns_tracking(owner_tracking))
+            {
+                return false;
+            }
+            if (!target_tracking.observers.empty()) { scope->record_tracking(&target_tracking); }
             return true;
         }
 

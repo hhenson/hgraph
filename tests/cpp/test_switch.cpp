@@ -4764,3 +4764,226 @@ TEST_CASE("compiled switch: custom checkpoint state is validated", "[checkpoint]
         restore.operator()<false>(completed, "switch image has unexpected endpoints");
     }
 }
+
+namespace
+{
+    struct ForwardedCancelDictProducer
+    {
+        static constexpr auto name = "switch_forwarded_cancel_dict_producer";
+        static void eval(In<"step", TS<Int>> step, Out<TSD<Str, TS<Int>>> out)
+        {
+            switch (step.value())
+            {
+            case 1:
+                out.set(Str{"held"}, Int{10});
+                REQUIRE(out.modified());
+                REQUIRE(out.key_set().modified());
+                return;
+            case 2:
+                out.set(Str{"tmp"}, Int{1});
+                REQUIRE(out.modified());
+                REQUIRE(out.key_set().modified());
+                REQUIRE(out.erase(Str{"tmp"}));
+                REQUIRE_FALSE(out.modified());
+                REQUIRE_FALSE(out.key_set().modified());
+                return;
+            case 3:
+                (void)out[Str{"ghost"}];
+                REQUIRE(out.erase(Str{"ghost"}));
+                REQUIRE_FALSE(out.modified());
+                REQUIRE_FALSE(out.key_set().modified());
+                return;
+            case 4:
+                out.set(Str{"held"}, Int{20});
+                out.set(Str{"tmp"}, Int{2});
+                REQUIRE(out.erase(Str{"tmp"}));
+                REQUIRE(out.modified());
+                REQUIRE_FALSE(out.key_set().modified());
+                return;
+            case 5:
+                out.set(Str{"a"}, Int{1});
+                out.set(Str{"b"}, Int{2});
+                REQUIRE(out.erase(Str{"a"}));
+                REQUIRE(out.erase(Str{"b"}));
+                REQUIRE_FALSE(out.modified());
+                REQUIRE_FALSE(out.key_set().modified());
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    struct ForwardedCancelDictWakeProbe
+    {
+        static constexpr auto name = "switch_forwarded_cancel_dict_wake_probe";
+        static void eval(In<"dict", TSD<Str, TS<Int>>, InputValidity::Unchecked> dict,
+                         State<Int> wakes, Out<TS<Int>> out)
+        {
+            wakes.set(wakes.get() + 1);
+            REQUIRE(dict.valid());
+            REQUIRE(dict.modified());
+            out.set(wakes.get());
+        }
+    };
+
+    struct ForwardedCancelKeySetWakeProbe
+    {
+        static constexpr auto name = "switch_forwarded_cancel_key_set_wake_probe";
+        static void eval(In<"dict", TSD<Str, TS<Int>>, InputActivity::Structural, InputValidity::Unchecked> dict,
+                         State<Int> wakes, Out<TS<Int>> out)
+        {
+            wakes.set(wakes.get() + 1);
+            REQUIRE(dict.valid());
+            REQUIRE(dict.data_view().key_set().modified(dict.evaluation_time()));
+            out.set(wakes.get());
+        }
+    };
+
+    struct ForwardedCancelSwitchGraph
+    {
+        static constexpr auto name = "switch_forwarded_cancel_graph";
+        static Port<TSD<Str, TS<Int>>> compose(Wiring &w, Port<TS<Str>> key, Port<TS<Int>> step)
+        {
+            return wire<stdlib::switch_>(
+                       w, key,
+                       stdlib::switch_cases({{Value{Str{"a"}}, fn<ForwardedCancelDictProducer>()}}),
+                       step)
+                .as<TSD<Str, TS<Int>>>();
+        }
+    };
+
+    struct ForwardedCancelSwitchDictWakeGraph
+    {
+        static constexpr auto name = "switch_forwarded_cancel_dict_wake_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Str>> key, Port<TS<Int>> step)
+        {
+            return wire<ForwardedCancelDictWakeProbe>(w, wire<ForwardedCancelSwitchGraph>(w, key, step));
+        }
+    };
+
+    struct ForwardedCancelSwitchKeySetWakeGraph
+    {
+        static constexpr auto name = "switch_forwarded_cancel_key_set_wake_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Str>> key, Port<TS<Int>> step)
+        {
+            return wire<ForwardedCancelKeySetWakeProbe>(w, wire<ForwardedCancelSwitchGraph>(w, key, step));
+        }
+    };
+
+    using MappedCancelDict = TSD<Str, TSD<Str, TS<Int>>>;
+
+    struct ForwardedCancelMapGraph
+    {
+        static constexpr auto name = "map_forwarded_cancel_graph";
+        static Port<MappedCancelDict> compose(Wiring &w, Port<TSD<Str, TS<Int>>> steps)
+        {
+            return wire<stdlib::map_>(w, fn<ForwardedCancelDictProducer>(), steps).as<MappedCancelDict>();
+        }
+    };
+
+    struct ForwardedCancelMapWakeProbe
+    {
+        static constexpr auto name = "map_forwarded_cancel_wake_probe";
+        static void eval(In<"dict", MappedCancelDict, InputValidity::Unchecked> dict,
+                         State<Int> wakes, Out<TS<Int>> out)
+        {
+            wakes.set(wakes.get() + 1);
+            REQUIRE(dict.valid());
+            REQUIRE(dict.modified());
+            out.set(wakes.get());
+        }
+    };
+
+    struct ForwardedCancelMapWakeGraph
+    {
+        static constexpr auto name = "map_forwarded_cancel_wake_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TSD<Str, TS<Int>>> steps)
+        {
+            return wire<ForwardedCancelMapWakeProbe>(w, wire<ForwardedCancelMapGraph>(w, steps));
+        }
+    };
+
+    struct ForwardedCancelNestedProducer
+    {
+        static constexpr auto name = "switch_forwarded_cancel_nested_producer";
+        static void eval(In<"step", TS<Int>> step, Out<MappedCancelDict> out)
+        {
+            switch (step.value())
+            {
+            case 1:
+                out[Str{"outer"}].set(Str{"held"}, Int{10});
+                return;
+            case 2:
+                out[Str{"outer"}].set(Str{"tmp"}, Int{1});
+                REQUIRE(out[Str{"outer"}].erase(Str{"tmp"}));
+                REQUIRE_FALSE(out.modified());
+                return;
+            case 3:
+                out[Str{"outer"}].set(Str{"held"}, Int{20});
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    struct ForwardedCancelNestedSwitchGraph
+    {
+        static constexpr auto name = "switch_forwarded_cancel_nested_graph";
+        static Port<MappedCancelDict> compose(Wiring &w, Port<TS<Str>> key, Port<TS<Int>> step)
+        {
+            return wire<stdlib::switch_>(
+                       w, key,
+                       stdlib::switch_cases({{Value{Str{"a"}}, fn<ForwardedCancelNestedProducer>()}}),
+                       step)
+                .as<MappedCancelDict>();
+        }
+    };
+}  // namespace
+
+TEST_CASE("compiled switch and map: forwarded TSD output cancellation does not tick or wake consumers",
+          "[switch][map][tsd]")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+
+    const auto d10 = dict_delta<Str, TS<Int>>({{Str{"held"}, Int{10}}});
+    const auto d20 = dict_delta<Str, TS<Int>>({{Str{"held"}, Int{20}}});
+
+    CHECK_OUTPUT(
+        eval_node<ForwardedCancelSwitchGraph>(values<Str>(Str{"a"}, none, none, none, none),
+                                              values<Int>(1, 2, 3, 4, 5)),
+        values<Value>(d10, none, none, d20, none));
+    CHECK_OUTPUT(
+        eval_node<ForwardedCancelSwitchDictWakeGraph>(values<Str>(Str{"a"}, none, none, none, none),
+                                                      values<Int>(1, 2, 3, 4, 5)),
+        values<Int>(1, none, none, 2, none));
+    CHECK_OUTPUT(
+        eval_node<ForwardedCancelSwitchKeySetWakeGraph>(values<Str>(Str{"a"}, none, none, none, none),
+                                                        values<Int>(1, 2, 3, 4, 5)),
+        values<Int>(1, none, none, none, none));
+
+    const auto nested10 = dict_delta<Str, TSD<Str, TS<Int>>>({{Str{"outer"}, d10}});
+    const auto nested20 = dict_delta<Str, TSD<Str, TS<Int>>>({{Str{"outer"}, d20}});
+    CHECK_OUTPUT(
+        eval_node<ForwardedCancelNestedSwitchGraph>(values<Str>(Str{"a"}, none, none),
+                                                    values<Int>(1, 2, 3)),
+        values<Value>(nested10, none, nested20));
+
+    const std::vector<std::optional<Value>> map_steps{
+        dict_delta<Str, TS<Int>>({{Str{"m1"}, Int{1}}, {Str{"m2"}, Int{1}}}),
+        dict_delta<Str, TS<Int>>({{Str{"m1"}, Int{2}}, {Str{"m2"}, Int{3}}}),
+        dict_delta<Str, TS<Int>>({{Str{"m1"}, Int{4}}, {Str{"m2"}, Int{2}}}),
+        dict_delta<Str, TS<Int>>({{Str{"m1"}, Int{5}}}),
+    };
+    const auto map_first =
+        dict_delta<Str, TSD<Str, TS<Int>>>({{Str{"m1"}, d10}, {Str{"m2"}, d10}});
+    const auto map_third =
+        dict_delta<Str, TSD<Str, TS<Int>>>({{Str{"m1"}, d20}});
+    CHECK_OUTPUT(eval_node<ForwardedCancelMapGraph>(map_steps),
+                 values<Value>(map_first, none, map_third, none));
+    CHECK_OUTPUT(eval_node<ForwardedCancelMapWakeGraph>(map_steps),
+                 values<Int>(1, none, 2, none));
+}

@@ -43,6 +43,8 @@ from hgraph import (
     combine,
     compute_node,
     graph,
+    map_,
+    switch_,
     to_window,
 )
 from hgraph.test import eval_node
@@ -744,12 +746,15 @@ def test_tsd_same_evaluation_write_erase_restore_is_modified_to_producer_and_con
             _output["held"] = 10
         else:
             _output["new"] = 1
-            assert _output.pop("new") is not None
+            popped_new = _output.pop("new")
+            assert popped_new is not None and popped_new.valid and popped_new.value == 1
             _output["new"] = 2
 
-            assert _output.pop("held") is not None
+            popped_held_1 = _output.pop("held")
+            assert popped_held_1 is not None and popped_held_1.valid and popped_held_1.value == 10
             _output["held"] = 11
-            assert _output.pop("held") is not None
+            popped_held_2 = _output.pop("held")
+            assert popped_held_2 is not None and popped_held_2.valid and popped_held_2.value == 11
             _output["held"] = 12
         producer_observations.append(snapshot(_output))
 
@@ -801,7 +806,8 @@ def test_tsd_same_evaluation_add_and_remove_cancels_without_ticking():
         elif step.value == 3:
             _output["held"] = 20
             _output["tmp"] = 2
-            assert _output.pop("tmp") is not None
+            popped_tmp = _output.pop("tmp")
+            assert popped_tmp is not None and popped_tmp.valid and popped_tmp.value == 2
         elif step.value == 4:
             _output["a"] = 1
             _output["b"] = 2
@@ -866,6 +872,202 @@ def test_tsd_same_evaluation_add_and_remove_cancels_without_ticking():
     assert eval_node(produce_nested, [1, 2, 3, 4]) == [{5: {1: 3}}, None, None, {5: {1: 3}}]
     assert eval_node(probe_nested, [1, 2, 3, 4]) == [1, None, None, 2]
     assert nested_wakes == [1, 1]
+
+
+def test_tsd_pop_same_evaluation_and_held_keys_preserve_readable_views():
+    """Issue #2005 regression guard: popping a same-evaluation-added key whose
+    slot is immediately reclaimed must still return a valid, readable view."""
+    scalar_obs = []
+
+    @compute_node
+    def pop_scalar(
+        step: TS[int], _output: TSD_OUT[str, TS[int]] = None
+    ) -> TSD[str, TS[int]]:
+        if step.value == 1:
+            _output["held"] = 2
+        elif step.value == 2:
+            _output["fresh"] = 1
+            fresh_view = _output.pop("fresh")
+            assert fresh_view is not None
+            scalar_obs.append(
+                ("fresh", fresh_view.valid, fresh_view.value, _output.key_from_value(fresh_view))
+            )
+            # Re-writing the same key must not corrupt the popped view.
+            _output["fresh"] = 99
+            assert fresh_view.valid and fresh_view.value == 1
+            del _output["fresh"]
+
+            held_view = _output.pop("held")
+            assert held_view is not None
+            scalar_obs.append(
+                ("held", held_view.valid, held_view.value, _output.key_from_value(held_view))
+            )
+
+    assert eval_node(pop_scalar, [1, 2]) == [{"held": 2}, {"held": REMOVE}]
+    assert scalar_obs == [
+        ("fresh", True, 1, "fresh"),
+        ("held", True, 2, "held"),
+    ]
+
+    nested_obs = []
+
+    @compute_node
+    def pop_nested(
+        step: TS[int], _output: TSD_OUT[str, TSD[str, TS[int]]] = None
+    ) -> TSD[str, TSD[str, TS[int]]]:
+        if step.value == 1:
+            _output.get_or_create("held")["x"] = 10
+        elif step.value == 2:
+            _output.get_or_create("fresh")["y"] = 20
+            fresh_view = _output.pop("fresh")
+            assert fresh_view is not None
+            nested_obs.append(
+                (
+                    fresh_view.valid,
+                    dict(fresh_view.value),
+                    fresh_view["y"].valid,
+                    fresh_view["y"].value,
+                    _output.key_from_value(fresh_view),
+                )
+            )
+
+    assert eval_node(pop_nested, [1, 2]) == [{"held": {"x": 10}}, None]
+    assert nested_obs == [(True, {"y": 20}, True, 20, "fresh")]
+
+    obj_obs = []
+
+    @compute_node
+    def pop_object(
+        step: TS[int], _output: TSD_OUT[str, TS[object]] = None
+    ) -> TSD[str, TS[object]]:
+        if step.value == 1:
+            _output["held"] = ("keep", 1)
+        elif step.value == 2:
+            sentinel = ("fresh", 7)
+            _output["fresh"] = sentinel
+            fresh_view = _output.pop("fresh")
+            assert fresh_view is not None
+            obj_obs.append((fresh_view.valid, fresh_view.value))
+
+    assert eval_node(pop_object, [1, 2]) == [{"held": ("keep", 1)}, None]
+    assert obj_obs == [(True, ("fresh", 7))]
+
+
+def test_tsd_forwarded_switch_and_map_cancellation_does_not_tick():
+    """Issue #2005: TSD outputs written through nested-boundary forwarding
+    writers (switch_ branch, map_ child) must cancel cleanly without ticking
+    or waking downstream consumers."""
+    producer_flags = []
+    switch_dict_wakes = []
+    switch_key_wakes = []
+
+    @compute_node
+    def produce(
+        step: TS[int], _output: TSD_OUT[str, TS[int]] = None
+    ) -> TSD[str, TS[int]]:
+        if step.value == 1:
+            _output["held"] = 10
+        elif step.value == 2:
+            _output["tmp"] = 1
+            assert _output.modified
+            assert _output.key_set.modified
+            del _output["tmp"]
+        elif step.value == 3:
+            _output["held"] = 20
+            _output["tmp"] = 2
+            popped = _output.pop("tmp")
+            assert popped is not None and popped.valid and popped.value == 2
+        elif step.value == 4:
+            _output["a"] = 1
+            _output["b"] = 2
+            del _output["a"]
+            del _output["b"]
+        producer_flags.append((step.value, _output.modified, _output.key_set.modified))
+
+    @graph
+    def switched_produce(key: TS[str], step: TS[int]) -> TSD[str, TS[int]]:
+        return switch_(key, {"a": produce}, step)
+
+    @compute_node(valid=())
+    def watch_switch_dict(value: TSD[str, TS[int]]) -> TS[int]:
+        assert value.modified
+        switch_dict_wakes.append(dict(value.delta_value))
+        return len(switch_dict_wakes)
+
+    @compute_node(valid=())
+    def watch_switch_keys(ks: TSS[str]) -> TS[int]:
+        assert ks.modified
+        switch_key_wakes.append((tuple(sorted(ks.added())), tuple(sorted(ks.removed()))))
+        return len(switch_key_wakes)
+
+    @graph
+    def probe_switch_dict(key: TS[str], step: TS[int]) -> TS[int]:
+        return watch_switch_dict(switched_produce(key, step))
+
+    @graph
+    def probe_switch_keys(key: TS[str], step: TS[int]) -> TS[int]:
+        return watch_switch_keys(switched_produce(key, step).key_set)
+
+    assert eval_node(switched_produce, ["a", None, None, None], [1, 2, 3, 4]) == [
+        {"held": 10},
+        None,
+        {"held": 20},
+        None,
+    ]
+    assert producer_flags == [
+        (1, True, True),
+        (2, False, False),
+        (3, True, False),
+        (4, False, False),
+    ]
+    assert eval_node(probe_switch_dict, ["a", None, None, None], [1, 2, 3, 4]) == [
+        1,
+        None,
+        2,
+        None,
+    ]
+    assert switch_dict_wakes == [{"held": 10}, {"held": 20}]
+    assert eval_node(probe_switch_keys, ["a", None, None, None], [1, 2, 3, 4]) == [
+        1,
+        None,
+        None,
+        None,
+    ]
+    assert switch_key_wakes == [(("held",), ())]
+
+    map_wakes = []
+
+    @graph
+    def mapped_produce(steps: TSD[str, TS[int]]) -> TSD[str, TSD[str, TS[int]]]:
+        return map_(produce, steps)
+
+    @compute_node(valid=())
+    def watch_map(value: TSD[str, TSD[str, TS[int]]]) -> TS[int]:
+        assert value.modified
+        map_wakes.append({k: dict(v) for k, v in dict(value.delta_value).items()})
+        return len(map_wakes)
+
+    @graph
+    def probe_map(steps: TSD[str, TS[int]]) -> TS[int]:
+        return watch_map(mapped_produce(steps))
+
+    steps_seq = [
+        {"m1": 1, "m2": 1},
+        {"m1": 2, "m2": 2},
+        {"m1": 3, "m2": 2},
+        {"m1": 4},
+    ]
+    assert eval_node(mapped_produce, steps_seq) == [
+        {"m1": {"held": 10}, "m2": {"held": 10}},
+        None,
+        {"m1": {"held": 20}},
+        None,
+    ]
+    assert eval_node(probe_map, steps_seq) == [1, None, 2, None]
+    assert map_wakes == [
+        {"m1": {"held": 10}, "m2": {"held": 10}},
+        {"m1": {"held": 20}},
+    ]
 
 
 def test_tsl_input_views_expose_ordered_complete_modified_and_valid_ranges():

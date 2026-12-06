@@ -32,6 +32,11 @@ namespace hgraph::detail
         DeferredTSDNotificationScope(DeferredTSDNotificationScope &&)                 = delete;
         DeferredTSDNotificationScope &operator=(DeferredTSDNotificationScope &&)      = delete;
 
+        /** Also defer notifications on an additional owning node's output tree
+            (used when a nested-boundary writer forwards writes into an
+            enclosing switch_/map_ output). */
+        void add_owner_node(const void *owner_node_data);
+
         /** Flush all surviving notifications explicitly (idempotent; also called on destruction). */
         void flush();
 
@@ -39,6 +44,14 @@ namespace hgraph::detail
             and ``modified_time`` matches this scope's evaluation time; records
             ``tracking`` for end-of-evaluation flush when true. */
         [[nodiscard]] static bool try_defer_tracking(TSDataTracking &tracking, DateTime modified_time);
+
+        /** True when ``owner_tracking`` belongs to the currently deferred output
+            tree and ``modified_time`` matches this scope's evaluation time;
+            records ``target_tracking`` (which may be an auxiliary tracker such
+            as a target-link key-set tracker) for end-of-evaluation flush. */
+        [[nodiscard]] static bool try_defer_tracking_for_owner(const TSDataTracking &owner_tracking,
+                                                               TSDataTracking       &target_tracking,
+                                                               DateTime              modified_time);
 
         /** True when ``owner_tracking`` belongs to the currently deferred output
             tree and ``modified_time`` matches this scope's evaluation time;
@@ -60,6 +73,7 @@ namespace hgraph::detail
             FlushKeySetFn flush_fn{nullptr};
         };
 
+        [[nodiscard]] bool matches_owner_node(const void *node_data) const noexcept;
         [[nodiscard]] bool owns_tracking(const TSDataTracking &tracking) const noexcept;
         void               record_tracking(TSDataTracking *tracking);
         void               record_key_set(void *storage, FlushKeySetFn flush_fn);
@@ -67,7 +81,9 @@ namespace hgraph::detail
 
         static constexpr std::size_t inline_capacity = 4;
 
-        const void                   *owner_node_data_{nullptr};
+        const void                   *owner_nodes_[inline_capacity]{};
+        std::size_t                   owner_node_count_{0};
+        std::vector<const void *>     overflow_owner_nodes_{};
         DateTime                      evaluation_time_{MIN_DT};
         DeferredTSDNotificationScope *previous_{nullptr};
         bool                          linked_{false};
