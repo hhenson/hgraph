@@ -300,8 +300,12 @@ namespace hgraph
             void *element = ops_->mutable_element_at != nullptr
                                 ? ops_->mutable_element_at(ops_->context, mutable_data(), index)
                                 : const_cast<void *>(ops_->element_at(ops_->context, data(), index));
-            return ValueView{ops_->element_binding(ops_->context, data(), index), element}
-                .begin_mutation();
+            ValueView result{ops_->element_binding(ops_->context, data(), index), element};
+            // An element with no in-place mutation (a compact container) comes
+            // back writable: it can be replaced whole, e.g. by a typed
+            // ``set`` of a mapped standard container.
+            if (!result.can_begin_mutation()) { return result; }
+            return result.begin_mutation();
         }
 
         [[nodiscard]] ValueView operator[](std::size_t index) const { return at(index); }

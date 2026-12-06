@@ -133,7 +133,12 @@ runtime — they exist purely to drive the descriptor traits.
 ``native_bundle<T>`` and ``NativeTSB<T>``
     Include ``<hgraph/types/native_bundle.h>`` to bind a concrete C++
     aggregate to its nominal schema. List data members in schema field order.
-    Members may be atomic scalars or other mapped aggregates. A
+    Members may be atomic scalars, other mapped aggregates or mapped standard
+    containers (below). A member and its field match when both spell the same
+    schema, so a ``std::vector<Int>`` member may sit under a
+    ``HomogeneousTuple<Int>`` field or a ``std::vector<Int>`` field. A
+    container member's temporal field is ``TS`` of the C++ container, so the
+    field endpoint reads and writes the container itself. A
     ``std::optional<U>`` member maps to an ``Optional`` field whose payload
     schema matches ``U``, including a mapped aggregate. Its temporal field is
     one ``TS<Optional<...>>``. Writing a disengaged member publishes a valid
@@ -156,6 +161,62 @@ runtime — they exist purely to drive the descriptor traits.
     aggregate once all fields are valid. Field selectors still support partial
     publications and individual reads. Nested mapped aggregates have nested
     bundle endpoints.
+
+Standard containers
+    The standard containers are scalar types that map to native value kinds
+    (hgraph#2000):
+
+    ===================================================  ==========================
+    C++ type                                             Schema
+    ===================================================  ==========================
+    ``std::vector<T>``                                   ``HomogeneousTuple<T>``
+    ``std::array<T, N>``                                 fixed list ``List[T, N]``
+    ``std::tuple<Ts...>``, ``std::pair<A, B>``           ``FixedTuple<...>``
+    ``std::set<T>``, ``std::unordered_set<T>``           ``Set<T>``
+    ``std::map<K, V>``, ``std::unordered_map<K, V>``     ``Map<K, V>``
+    ===================================================  ==========================
+
+    Elements are any scalar types, nested containers and mapped aggregates
+    included. ``scalar_descriptor`` resolves the container to the schema of
+    the marker it maps to, so ``Scalar<"x", std::vector<Int>>``,
+    ``TS<std::map<Str, Float>>``, ``State<std::set<Str>>``, ``TSS`` and
+    ``TSD`` keys, lifted kernel arguments and results, and ``GlobalState``
+    entries all hold the native value. Hashing, equality, ordering and the
+    wiring-time scalar comparison (which keeps the sign of a floating zero,
+    so two configurations that differ only in ``-0.0`` stay distinct nodes)
+    are the native kind's own; the C++ container's comparator or hasher is
+    not consulted, so ``std::set`` and ``std::unordered_set`` of equal
+    elements are equal values.
+
+    The mapping is by conversion, like ``native_bundle``. ``Value{xs}`` and a
+    typed write build the native value; ``view.checked_as<C>()`` and a typed
+    read copy it into ``C`` and throw ``std::logic_error`` for a different
+    schema or an unset element. A container is immutable in place, so
+    ``ValueView::set(xs)`` replaces the whole value and needs writable
+    storage, and ``State<C>`` offers ``get`` / ``set`` but not ``ref`` /
+    ``modify``. A node's ``Scalar<"x", C>`` converts on its first
+    ``value()`` call in an invocation; ``Scalar::view()`` reads the stored
+    native value without a copy. A ``TSS`` / ``TSD`` key of container type
+    is converted into the key binding, never reinterpreted.
+
+    ``std::set`` and ``std::map`` are recognised by shape, as a unique
+    ordered associative container template ``S<K, Compare, Allocator>`` /
+    ``S<K, V, Compare, Allocator>`` (``NativeOrderedSet`` /
+    ``NativeOrderedMap`` in ``native_value_traits.h``), so the value headers
+    do not include ``<set>`` and ``<map>``: the generated-module front end
+    stays inside its include budget. A multiset or multimap, whose
+    ``insert`` does not report uniqueness, and a class derived from a
+    standard container are not mapped. Container assembly is compiled in the
+    library (``native_value_detail::build_list`` and friends) for the same
+    reason. ``<hgraph/types/native_value.h>`` is the public include.
+
+    A conversion resolves its type's schema and bindings through the
+    registry once per thread, and again after a registry reset
+    (``native_value_detail::resolved<T>``, the generation-checked cache
+    ``TypeRegistry::scalar_type<T>`` uses), then builds from the cached
+    bindings with ``build_storage``. Typed reads and writes on the per-tick
+    path therefore take no type-system lock after a type's first use on
+    the evaluating thread. Mapped aggregates share this path.
 
 ``Shared<T>``
     Immutable value-layer indirection for a direct Bundle target. Its runtime

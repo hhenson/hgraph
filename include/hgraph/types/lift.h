@@ -189,7 +189,7 @@ namespace hgraph
                 throw std::invalid_argument("lifted function argument count does not match the kernel arity");
             }
             R result = invoke<F>(args[I].template checked_as<tuple_arg_t<tuple, I>>()...);
-            if constexpr (NativeBundleValue<R>) { return Value{output_binding, Value{result}.view()}; }
+            if constexpr (NativeMappedValue<R>) { return Value{output_binding, Value{result}.view()}; }
             else { return Value{output_binding, &result}; }
         }
 
@@ -218,7 +218,7 @@ namespace hgraph
                 throw std::invalid_argument("lifted function argument count does not match the kernel arity");
             }
             R result = invoke<F>(args[I].template checked_as<tuple_arg_t<tuple, I>>()...);
-            if constexpr (NativeBundleValue<R>) {
+            if constexpr (NativeMappedValue<R>) {
                 static_cast<void>(destination.copy_value_from(Value{result}.view()));
                 return;
             }
@@ -260,7 +260,7 @@ namespace hgraph
             // The cell is planned from the kernel's own result schema (RFC
             // 0047), so a mismatch is a caller error, not a representation
             // variant to fall back from.
-            if constexpr (NativeBundleValue<R>) {
+            if constexpr (NativeMappedValue<R>) {
                 destination.set(invoke<F>(args[I].template checked_as<tuple_arg_t<tuple, I>>()...));
                 return;
             }
@@ -442,10 +442,13 @@ namespace hgraph
         template <typename T>
         T read_lifted_arg(const TSInputView &child)
         {
-            if (const auto *fast =
-                    static_cast<const T *>(child.try_native_value_memory(&ops_for<T>())))
+            if constexpr (!NativeMappedValue<T>)
             {
-                return *fast;
+                if (const auto *fast =
+                        static_cast<const T *>(child.try_native_value_memory(&ops_for<T>())))
+                {
+                    return *fast;
+                }
             }
             return child.value().template checked_as<T>();
         }
@@ -470,7 +473,7 @@ namespace hgraph
             using R     = result_t<F>;
             R result    = invoke<F>(read_lifted_arg<tuple_arg_t<tuple, I>>(children[I])...);
 
-            if constexpr (NativeBundleValue<R>) {
+            if constexpr (NativeMappedValue<R>) {
                 Out<TS<R>> output{view.output(evaluation_time), evaluation_time};
                 output.set(std::move(result));
                 return true;
