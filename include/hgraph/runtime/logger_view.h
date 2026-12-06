@@ -62,8 +62,8 @@ namespace hgraph
      *        log.info("tick: {}", ts.value());
      *    }
      *
-     * A transparent, stateless injectable (the ``SingleShotScheduler``
-     * pattern): no signature footprint, no per-node slot. The view BORROWS
+     * A transparent, stateless injectable: no signature footprint, no
+     * per-node slot. The view BORROWS
      * the executor-owned run logger, inherited by nested graphs in O(1), so
      * no reference counting or process-global lookup occurs on the per-tick
      * path. Formatting is skipped when the target level is disabled.

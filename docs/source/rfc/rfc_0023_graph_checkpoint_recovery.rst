@@ -324,7 +324,8 @@ captured as ordered ``(time, tag)`` entries.  The redundant tag index is
 reconstructed and checked.
 
 Future graph schedule entries not backed by ``NodeSchedulerState`` are also
-captured.  This includes stateless single-shot scheduling.  Stale entries at or
+captured.  (Single-shot scheduling was stateless here; since hgraph#2001 it
+records its requests in ``NodeSchedulerState`` and is captured with it.)  Stale entries at or
 before the completed cut are lazy-cleanup representation and are not persisted.
 ``next_scheduled_time`` and nested-parent schedule caches are derived from the
 restored entries.

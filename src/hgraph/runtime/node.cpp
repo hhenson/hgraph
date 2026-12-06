@@ -112,7 +112,7 @@ namespace hgraph
         return when;
     }
 
-    void NodeScheduler::schedule(DateTime when, std::optional<std::string> tag,
+    bool NodeScheduler::schedule(DateTime when, std::optional<std::string> tag,
                   bool on_wall_clock) const
     {
         require_state("schedule");
@@ -125,38 +125,39 @@ namespace hgraph
         // guard re-reading the clock, and dropping the alarm silently
         // kills a self-rescheduling chain (services.rst, wall-clock
         // alarms; matches the Python alarm sweep's max(now, eval + MIN_TD)
-        // fire time).
+        // fire time). A logical-time request that is not in the future is
+        // dropped, as in Python, but reported to the caller (hgraph#2001).
         if (started_)
         {
             if (when <= reference_now)
             {
-                if (!on_wall_clock) { return; }
+                if (!on_wall_clock) { return false; }
                 when = std::max(now_ + MIN_TD, reference_now);
             }
         }
         else if (when < reference_now)
         {
-            if (!on_wall_clock) { return; }
+            if (!on_wall_clock) { return false; }
             when = reference_now;
         }
 
-        const bool        tagged    = tag.has_value() && !tag->empty();
-        const std::string tag_value = tagged ? *tag : std::string{};
-
-        if (tagged)
+        // Any string, the empty one included, is a tag (Python: ``tag is not
+        // None``); only std::nullopt is untagged.
+        if (tag.has_value())
         {
-            if (const auto it = state_->tags.find(tag_value); it != state_->tags.end())
+            if (const auto it = state_->tags.find(*tag); it != state_->tags.end())
             {
-                if (!started_ || it->second != now_) { state_->erase_event({it->second, tag_value}); }
+                if (!started_ || it->second != now_) { state_->erase_event({it->second, *tag}); }
             }
         }
 
         const auto events = state_->pending_events();
         const DateTime prev_first = events.empty() ? MAX_DT : events.front().first;
-        if (tagged) { state_->tags[tag_value] = when; }  // only tagged events are indexed
-        state_->insert_event({when, tag_value});
+        if (tag.has_value()) { state_->tags[*tag] = when; }  // only tagged events are indexed
+        state_->insert_event({when, std::move(tag)});
         const DateTime next = state_->pending_events().front().first;
         if (graph_ != nullptr && next < prev_first) { graph_->schedule_node(node_index_, next); }
+        return true;
     }
 
     void NodeScheduler::un_schedule(const std::string &tag) const
@@ -171,7 +172,7 @@ namespace hgraph
         const auto pending = pending_for_next_wake(state_, now_, started_);
         if (pending.empty()) { return; }
         const auto &next = pending.front();
-        if (!next.second.empty()) { state_->tags.erase(next.second); }
+        if (next.second.has_value()) { state_->tags.erase(*next.second); }
         if (&next == &state_->pending_events().front()) { state_->pop_event(); }
         else { state_->erase_event(next); }
     }
@@ -194,10 +195,10 @@ namespace hgraph
         while (!state_->pending_events().empty() && state_->pending_events().front().first <= now_)
         {
             const auto pending = state_->pending_events();
-            const std::string &tag = pending.front().second;
-            if (!tag.empty())
+            const auto &tag = pending.front().second;
+            if (tag.has_value())
             {
-                const auto it = state_->tags.find(tag);
+                const auto it = state_->tags.find(*tag);
                 // A delivered tag can already have been re-armed for another time.
                 if (it != state_->tags.end() && it->second == pending.front().first) { state_->tags.erase(it); }
             }
@@ -217,7 +218,7 @@ namespace hgraph
             if (event.first < restart)
                 throw std::runtime_error("node scheduler checkpoint: deadline precedes restart");
             if ((!restored.events.empty() && event <= *restored.events.rbegin()) ||
-                (!event.second.empty() && !restored.tags.emplace(event.second, event.first).second))
+                (event.second.has_value() && !restored.tags.emplace(*event.second, event.first).second))
                 throw std::runtime_error("node scheduler checkpoint: events are unordered or tags are duplicated");
             restored.events.push_back(event);
         }

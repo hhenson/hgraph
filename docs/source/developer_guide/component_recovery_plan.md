@@ -42,7 +42,8 @@ day-by-day simulation components whose external inputs are explicit ports.
   Stateless compute `schedule_on_start` bootstraps are discarded on resume.
   Pending `NodeScheduler` events have a dedicated checkpoint element; restore
   replaces bootstrap events and makes ordinary graph scheduling notifications.
-  `SingleShotScheduler` remains best effort and is not saved or recovered.
+  `SingleShotScheduler` requests are untagged events in the same element
+  (hgraph#2001) and are recovered with it.
   Wall-clock recovery, references outside the boundary, and input-tail journals
   remain later RFC 0023 stages, not implicit fallbacks.
 

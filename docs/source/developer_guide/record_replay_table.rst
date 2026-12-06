@@ -405,8 +405,8 @@ in the earlier steps:
   the store belonging to that graph. (This fallback is the extension's, not a
   second process-global store in core — see P2 above.)
 - **``TraitsView``** — the node-level injectable completing the traits
-  primitive: a transparent stateless injectable (the ``SingleShotScheduler``
-  pattern) giving hooks ``trait``/``trait_or`` over the owning graph's
+  primitive: a transparent stateless injectable (no signature footprint, no
+  node storage) giving hooks ``trait``/``trait_or`` over the owning graph's
   chain; ``fq_recordable_id(TraitsView, id)`` is the node-side resolution.
 - **``record`` (frame backend)** — ``requires_`` gates on the effective
   backend;

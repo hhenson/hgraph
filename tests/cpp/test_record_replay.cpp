@@ -127,7 +127,7 @@ namespace
     };
 
     // A source that initiates its single tick 3 cycles after start using the
-    // lightweight SingleShotScheduler (no per-node scheduler state).
+    // lightweight SingleShotScheduler.
     struct DelayedSource
     {
         static constexpr auto name = "delayed_source";
@@ -223,7 +223,7 @@ TEST_CASE("testing: replay -> add_one -> record captures the per-cycle output")
     CHECK(out[2] == std::optional<Int>{4});
 }
 
-TEST_CASE("testing: SingleShotScheduler schedules a delayed first tick with no scheduler state")
+TEST_CASE("testing: SingleShotScheduler schedules a delayed first tick")
 {
     using namespace hgraph;
 
@@ -243,8 +243,9 @@ TEST_CASE("testing: SingleShotScheduler schedules a delayed first tick with no s
     CHECK(out[2] == std::nullopt);
     CHECK(out[3] == std::optional<Int>{99});
 
-    // SingleShotScheduler is stateless: the source carries no scheduler component.
-    CHECK_FALSE(view.graph().node_at(0).has_scheduler());
+    // The wake is recorded in the node's scheduler state, so an earlier
+    // evaluation cannot lose it (hgraph#2001).
+    CHECK(view.graph().node_at(0).has_scheduler());
 }
 
 TEST_CASE("testing: typed TS<AnyValue> recording preserves empty mixed equal and silent cycles") {
