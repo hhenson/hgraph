@@ -472,6 +472,69 @@ inline bool bind_forwarding_output_tree_to_source(TSOutputView target,
   }
   return changed;
 }
+
+/**
+ * Bind a forwarding output tree from an outer INPUT position.
+ *
+ * A peered outer position forwards its bound output through
+ * ``bind_forwarding_output_tree_to_source`` (clearing while unbound). A
+ * non-peered fixed TSB/TSL assembled structurally has no root output, so
+ * recurse leaf-wise into its children.
+ */
+inline bool bind_forwarding_output_tree_to_input(
+    TSOutputView target, TSInputView source, bool sampled = false,
+    ForwardingSourceMode source_mode =
+        ForwardingSourceMode::ResolveCurrentTarget) {
+  auto source_output = source.bound_output();
+  if (source_output.bound()) {
+    return bind_forwarding_output_tree_to_source(
+        std::move(target), source_output, sampled, source_mode);
+  }
+  if (source.is_bindable()) {
+    return clear_forwarding_output_tree(std::move(target), sampled);
+  }
+
+  const auto *source_schema = source.schema();
+  const auto *target_schema = target.schema();
+  const auto fixed_child_count =
+      [](const TSValueTypeMetaData *schema) -> std::size_t {
+    if (schema == nullptr) {
+      return 0;
+    }
+    if (schema->kind == TSTypeKind::TSB) {
+      return schema->field_count();
+    }
+    if (schema->kind == TSTypeKind::TSL) {
+      return schema->is_unbounded_tsl() ? 0 : schema->fixed_size();
+    }
+    return 0;
+  };
+  const std::size_t source_children = fixed_child_count(source_schema);
+  const std::size_t target_children = fixed_child_count(target_schema);
+  if (source_schema == nullptr || target_schema == nullptr ||
+      source_schema->kind != target_schema->kind ||
+      source_children != target_children || target.forwarding()) {
+    throw std::logic_error(
+        "Forwarding output tree structural input binding requires matching "
+        "non-peered fixed structures (source '" +
+        (source_schema != nullptr ? std::string{source_schema->name()}
+                                  : std::string{"<untyped>"}) +
+        "', " + (source.is_bindable() ? "peered" : "non-peered") +
+        "; target '" +
+        (target_schema != nullptr ? std::string{target_schema->name()}
+                                  : std::string{"<untyped>"}) +
+        "', " + (target.forwarding() ? "forwarding" : "non-forwarding") + ")");
+  }
+
+  bool changed = false;
+  for (std::size_t index = 0; index < source_children; ++index) {
+    changed = bind_forwarding_output_tree_to_input(
+                  target.indexed_child_at(index),
+                  source.indexed_child_at(index), sampled, source_mode) ||
+              changed;
+  }
+  return changed;
+}
 /**
  * Resolve a binding source path from an outer INPUT root to the bound
  * OUTPUT it addresses. A trailing ``ts_key_set_path_component`` applies on

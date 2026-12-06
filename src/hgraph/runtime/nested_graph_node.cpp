@@ -378,18 +378,32 @@ namespace hgraph
         if (binding->kind == NestedGraphOutputBinding::Kind::ParentInput)
         {
             // Pass-through (alias_parent_input): forward whatever upstream output
-            // this node's own input is bound to. Re-resolved each cycle like the
-            // input bindings; cleared while the upstream is unbound.
+            // this node's own input is bound to, including a TSD key-set
+            // projection or a structurally assembled fixed TSB/TSL. Re-resolved
+            // each cycle like the input bindings; cleared while unbound.
             auto root_input = nested.node().input(evaluation_time);
-            auto source     = walk_ts_path(root_input.borrowed_ref(), binding->parent_source_path).bound_output();
-            if (!source.bound())
+            if (!binding->parent_source_path.empty() &&
+                binding->parent_source_path.back() == ts_key_set_path_component)
             {
-                static_cast<void>(clear_forwarding_output_tree(
-                    std::move(target)));
+                auto source = walk_source_to_output(
+                    root_input.borrowed_ref(), binding->parent_source_path);
+                if (!source.bound())
+                {
+                    static_cast<void>(clear_forwarding_output_tree(
+                        std::move(target)));
+                    return;
+                }
+                static_cast<void>(bind_forwarding_output_tree_to_source(
+                    std::move(target), source, false,
+                    ForwardingSourceMode::PreserveEndpoint));
                 return;
             }
-            static_cast<void>(bind_forwarding_output_tree_to_source(
-                std::move(target), source));
+
+            auto source_input = walk_ts_path(
+                root_input.borrowed_ref(), binding->parent_source_path);
+            static_cast<void>(bind_forwarding_output_tree_to_input(
+                std::move(target), std::move(source_input), false,
+                ForwardingSourceMode::PreserveEndpoint));
             return;
         }
 

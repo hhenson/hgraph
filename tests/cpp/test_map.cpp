@@ -604,6 +604,200 @@ namespace
         }
     };
 
+    struct CompiledDynamicListIdentityChild
+    {
+        static constexpr auto name = "compiled_dynamic_list_identity_child";
+
+        static Port<TS<Int>> compose(Wiring &, Port<TS<Int>> value) { return value; }
+    };
+
+    struct CompiledDynamicListIndexPassThroughChild
+    {
+        static constexpr auto name = "compiled_dynamic_list_index_pass_through_child";
+
+        static Port<TS<Int>> compose(Wiring &, Port<TS<Int>> ndx, Port<TS<Int>>) { return ndx; }
+    };
+
+    struct CompiledDynamicListSecondPassThroughChild
+    {
+        static constexpr auto name = "compiled_dynamic_list_second_pass_through_child";
+
+        static Port<TS<Int>> compose(Wiring &, Port<TS<Int>>, Port<TS<Int>> second) { return second; }
+    };
+
+    struct CompiledDynamicListKeySetChild
+    {
+        static constexpr auto name = "compiled_dynamic_list_key_set_child";
+
+        static Port<TSS<Str>> compose(Wiring &w, Port<TSD<Str, TS<Int>>> dict)
+        {
+            return wire<stdlib::keys_>(w, dict).as<TSS<Str>>();
+        }
+    };
+
+    struct CompiledDynamicListBroadcastKeySetChild
+    {
+        static constexpr auto name = "compiled_dynamic_list_broadcast_key_set_child";
+
+        static Port<TSS<Str>> compose(Wiring &w, Port<TS<Int>>, Port<TSD<Str, TS<Int>>> dict)
+        {
+            return wire<stdlib::keys_>(w, dict).as<TSS<Str>>();
+        }
+    };
+
+    struct CompiledDynamicListIdentityMap
+    {
+        static constexpr auto name = "compiled_dynamic_list_identity_map";
+
+        static Port<TSL<TS<Int>>> compose(Wiring &w, Port<TSL<TS<Int>>> values)
+        {
+            return Port<TSL<TS<Int>>>{
+                w, compiled::map_(w, values.erased(), {}, compile_subgraph<CompiledDynamicListIdentityChild>(w))};
+        }
+    };
+
+    struct CompiledDynamicListIndexPassThroughMap
+    {
+        static constexpr auto name = "compiled_dynamic_list_index_pass_through_map";
+
+        static Port<TSL<TS<Int>>> compose(Wiring &w, Port<TSL<TS<Int>>> values)
+        {
+            return Port<TSL<TS<Int>>>{
+                w, compiled::map_(w, values.erased(), {},
+                                  compile_subgraph<CompiledDynamicListIndexPassThroughChild>(w),
+                                  MapKeyArg::First)};
+        }
+    };
+
+    struct CompiledDynamicListBroadcastPassThroughMap
+    {
+        static constexpr auto name = "compiled_dynamic_list_broadcast_pass_through_map";
+
+        static Port<TSL<TS<Int>>> compose(Wiring &w, Port<TSL<TS<Int>>> values, Port<TS<Int>> broadcast)
+        {
+            return Port<TSL<TS<Int>>>{
+                w, compiled::map_(w, values.erased(), std::array{broadcast.erased()},
+                                  compile_subgraph<CompiledDynamicListSecondPassThroughChild>(w))};
+        }
+    };
+
+    struct CompiledDynamicListTwoListsSecondPassThroughMap
+    {
+        static constexpr auto name = "compiled_dynamic_list_two_lists_second_pass_through_map";
+
+        static Port<TSL<TS<Int>>> compose(Wiring &w, Port<TSL<TS<Int>>> lhs, Port<TSL<TS<Int>>> rhs)
+        {
+            const std::array inputs{lhs.erased(), rhs.erased()};
+            constexpr std::array<std::size_t, 2> mux{0, 1};
+            return Port<TSL<TS<Int>>>{
+                w, compiled::map_(w, inputs, mux,
+                                  compile_subgraph<CompiledDynamicListSecondPassThroughChild>(w))};
+        }
+    };
+
+    struct CompiledDynamicListRetargetedIdentityMap
+    {
+        static constexpr auto name = "compiled_dynamic_list_retargeted_identity_map";
+
+        static Port<GrowingIntList> compose(Wiring &w, Port<TS<Bool>> pick_b,
+                                            Port<GrowingIntList> a, Port<GrowingIntList> b)
+        {
+            auto reference = wire<SelectListReference<GrowingIntList>>(w, pick_b, a, b);
+            return Port<GrowingIntList>{
+                w, compiled::map_(w, reference.erased(), {},
+                                  compile_subgraph<CompiledDynamicListIdentityChild>(w))};
+        }
+    };
+
+    struct CompiledDynamicListKeySetMap
+    {
+        static constexpr auto name = "compiled_dynamic_list_key_set_map";
+
+        static Port<TSL<TSS<Str>>> compose(Wiring &w, Port<TSL<TSD<Str, TS<Int>>>> dicts)
+        {
+            return Port<TSL<TSS<Str>>>{
+                w, compiled::map_(w, dicts.erased(), {}, compile_subgraph<CompiledDynamicListKeySetChild>(w))};
+        }
+    };
+
+    struct CompiledDynamicListBroadcastKeySetMap
+    {
+        static constexpr auto name = "compiled_dynamic_list_broadcast_key_set_map";
+
+        static Port<TSL<TSS<Str>>> compose(Wiring &w, Port<TSL<TS<Int>>> values, Port<TSD<Str, TS<Int>>> dict)
+        {
+            return Port<TSL<TSS<Str>>>{
+                w, compiled::map_(w, values.erased(), std::array{dict.erased()},
+                                  compile_subgraph<CompiledDynamicListBroadcastKeySetChild>(w))};
+        }
+    };
+
+    struct DynamicListProjectedKeySetChild
+    {
+        static constexpr auto name = "dynamic_list_projected_key_set_child";
+
+        static Port<TSS<Str>> compose(Wiring &w, Port<TSD<Str, TS<Int>>> dict)
+        {
+            auto copied = wire<stdlib::pass_through_node>(w, dict).as<TSD<Str, TS<Int>>>();
+            return wire<stdlib::keys_>(w, copied).as<TSS<Str>>();
+        }
+    };
+
+    struct CompiledDynamicListProjectedChildTerminalMap
+    {
+        static constexpr auto name = "compiled_dynamic_list_projected_child_terminal_map";
+
+        static Port<TSL<TSS<Str>>> compose(Wiring &w, Port<TSL<TSD<Str, TS<Int>>>> dicts)
+        {
+            return Port<TSL<TSS<Str>>>{
+                w, compiled::map_(w, dicts.erased(), {},
+                                  compile_subgraph<DynamicListProjectedKeySetChild>(w))};
+        }
+    };
+
+    struct SelectGrowingListOrEmptyReference
+    {
+        static constexpr auto name = "select_growing_list_or_empty_reference";
+
+        static void eval(In<"choice", TS<Int>> choice,
+                         In<"a", REF<GrowingIntList>> a,
+                         In<"b", REF<GrowingIntList>> b,
+                         Out<REF<GrowingIntList>> out)
+        {
+            const Int selected = choice.value();
+            if (selected == 0) { out.set(a.value()); }
+            else if (selected == 1) { out.set(b.value()); }
+            else { out.set(TimeSeriesReference::empty(schema_descriptor<GrowingIntList>::ts_meta())); }
+        }
+    };
+
+    struct CompiledDynamicListRetargetOrEmptyIdentityMap
+    {
+        static constexpr auto name = "compiled_dynamic_list_retarget_or_empty_identity_map";
+
+        static Port<GrowingIntList> compose(Wiring &w, Port<TS<Int>> choice,
+                                            Port<GrowingIntList> a, Port<GrowingIntList> b)
+        {
+            auto reference = wire<SelectGrowingListOrEmptyReference>(w, choice, a, b);
+            return Port<GrowingIntList>{
+                w, compiled::map_(w, reference.erased(), {},
+                                  compile_subgraph<CompiledDynamicListIdentityChild>(w))};
+        }
+    };
+
+    struct PartitionedDynamicIdentityMap
+    {
+        static constexpr auto name = "partitioned_dynamic_identity_map";
+
+        static Port<GrowingIntList> compose(Wiring &w, Port<GrowingIntList> values)
+        {
+            return Port<GrowingIntList>{
+                w, stdlib::higher_order_impl_detail::wire_map_tsl(
+                       w, fn<CompiledDynamicListIdentityChild>(), "ndx", false,
+                       {values.erased()}, true, TslMapPartition{.group = 1, .count = 2})};
+        }
+    };
+
     struct MapSinkGraph
     {
         static constexpr auto name = "map_sink_graph";
@@ -4168,12 +4362,18 @@ TEST_CASE("map_ over dynamic TSL: pass_through broadcasts the whole peer list") 
         values<Value>(dynamic_list_delta<TS<Int>>({{0, 3}}, {}, 1), dynamic_list_delta<TS<Int>>({{0, 4}})));
 }
 
-TEST_CASE("map_ over dynamic TSL: pass-through child outputs are rejected "
-          "explicitly") {
+TEST_CASE("map_ over dynamic TSL: pass-through child outputs forward elements (hgraph#2004)") {
     using namespace hgraph;
     stdlib::register_standard_operators();
 
-    REQUIRE_THROWS((eval_node<MapDynamicIdentityG>(values<Value>(dynamic_list_delta<TS<Int>>({{0, 1}}, {}, 1)))));
+    const auto input = values<Value>(
+        dynamic_list_delta<TS<Int>>({{0, 1}, {1, 2}}, {}, 2),
+        dynamic_list_delta<TS<Int>>({{0, 10}}),
+        dynamic_list_delta<TS<Int>>({{2, 30}}, {}, 3),
+        dynamic_list_delta<TS<Int>>({}, {1, 2}, 1),
+        dynamic_list_delta<TS<Int>>({}, {0}, 0),
+        dynamic_list_delta<TS<Int>>({{0, 40}}, {}, 1));
+    CHECK_OUTPUT(eval_node<MapDynamicIdentityG>(input), input);
 }
 
 TEST_CASE("map_ over TSL: lifted standard kernels cover subtraction division and min") {
@@ -4715,5 +4915,184 @@ TEST_CASE("map_ over dynamic TSL: a REF retarget between populated lists recompu
         const auto b = values<Value>(list_delta<TS<Int>>({10, 20}));
         const auto expected = values<Value>(list_delta<TS<Int>>({-2, -3}), list_delta<TS<Int>>({-10, -20}), none);
         CHECK_OUTPUT(eval_node<LiftedRetargetedListMap<FixedIntList>>(pick_b, a, b), expected);
+    }
+}
+
+TEST_CASE("compiled::map_ over dynamic TSL: pass-through boundary outputs forward elements, indices, broadcasts, and key sets (hgraph#2004)",
+          "[map]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    // 1. Direct element pass-through: grow, update, grow, shrink, empty, regrow.
+    {
+        const auto input = values<Value>(
+            dynamic_list_delta<TS<Int>>({{0, 1}, {1, 2}}, {}, 2),
+            dynamic_list_delta<TS<Int>>({{0, 10}}),
+            dynamic_list_delta<TS<Int>>({{2, 30}}, {}, 3),
+            dynamic_list_delta<TS<Int>>({}, {1, 2}, 1),
+            dynamic_list_delta<TS<Int>>({}, {0}, 0),
+            dynamic_list_delta<TS<Int>>({{0, 40}}, {}, 1));
+        CHECK_OUTPUT(eval_node<CompiledDynamicListIdentityMap>(input), input);
+    }
+
+    // 2. Leading index (ndx) pass-through: quiet on element updates, emits on grow/shrink.
+    {
+        const auto input = values<Value>(
+            dynamic_list_delta<TS<Int>>({{0, 10}, {1, 20}}, {}, 2),
+            dynamic_list_delta<TS<Int>>({{0, 99}}),
+            dynamic_list_delta<TS<Int>>({{2, 30}}, {}, 3),
+            dynamic_list_delta<TS<Int>>({}, {1, 2}, 1));
+        CHECK_OUTPUT(eval_node<CompiledDynamicListIndexPassThroughMap>(input),
+                     values<Value>(
+                         dynamic_list_delta<TS<Int>>({{0, 0}, {1, 1}}, {}, 2),
+                         none,
+                         dynamic_list_delta<TS<Int>>({{2, 2}}, {}, 3),
+                         dynamic_list_delta<TS<Int>>({}, {1, 2}, 1)));
+    }
+
+    // 3. Broadcast pass-through: new slots sample an already-valid broadcast; broadcast ticks reach all live slots.
+    {
+        const auto input = values<Value>(
+            dynamic_list_delta<TS<Int>>({{0, 1}}, {}, 1),
+            dynamic_list_delta<TS<Int>>({{1, 2}}, {}, 2),
+            none,
+            dynamic_list_delta<TS<Int>>({}, {1}, 1));
+        const auto broadcast = values<Int>(100, none, 200, none);
+        CHECK_OUTPUT(eval_node<CompiledDynamicListBroadcastPassThroughMap>(input, broadcast),
+                     values<Value>(
+                         dynamic_list_delta<TS<Int>>({{0, 100}}, {}, 1),
+                         dynamic_list_delta<TS<Int>>({{1, 100}}, {}, 2),
+                         dynamic_list_delta<TS<Int>>({{0, 200}, {1, 200}}),
+                         dynamic_list_delta<TS<Int>>({}, {1}, 1)));
+    }
+
+    // 4. Two dynamic TSLs of differing lengths returning the second element:
+    //    slot 1 binds when rhs grows and unbinds cleanly when rhs shrinks while lhs stays length 2.
+    {
+        const auto lhs = values<Value>(
+            dynamic_list_delta<TS<Int>>({{0, 1}, {1, 2}}, {}, 2),
+            none,
+            none,
+            none);
+        const auto rhs = values<Value>(
+            dynamic_list_delta<TS<Int>>({{0, 10}}, {}, 1),
+            dynamic_list_delta<TS<Int>>({{1, 20}}, {}, 2),
+            dynamic_list_delta<TS<Int>>({}, {1}, 1),
+            dynamic_list_delta<TS<Int>>({{1, 30}}, {}, 2));
+        CHECK_OUTPUT(eval_node<CompiledDynamicListTwoListsSecondPassThroughMap>(lhs, rhs),
+                     values<Value>(
+                         dynamic_list_delta<TS<Int>>({{0, 10}}, {}, 2),
+                         dynamic_list_delta<TS<Int>>({{1, 20}}),
+                         none,
+                         dynamic_list_delta<TS<Int>>({{1, 30}})));
+    }
+
+    // 5. Retargeting REF<TSL<TS<Int>>> with a pass-through child (same length, shrink, empty, regrow).
+    {
+        const auto pick_b = values<Bool>(false, true, true);
+        const auto a = values<Value>(dynamic_list_delta<TS<Int>>({{0, 2}, {1, 3}}, {}, 2));
+        const auto b = values<Value>(dynamic_list_delta<TS<Int>>({{0, 10}, {1, 20}}, {}, 2),
+                                     dynamic_list_delta<TS<Int>>({{0, 11}}),
+                                     dynamic_list_delta<TS<Int>>({{0, 12}}));
+        CHECK_OUTPUT(eval_node<CompiledDynamicListRetargetedIdentityMap>(pick_b, a, b),
+                     values<Value>(
+                         dynamic_list_delta<TS<Int>>({{0, 2}, {1, 3}}, {}, 2),
+                         dynamic_list_delta<TS<Int>>({{0, 11}, {1, 20}}),
+                         dynamic_list_delta<TS<Int>>({{0, 12}})));
+    }
+    {
+        // Retarget between differing lengths (2 -> 1 -> empty REF -> 2).
+        const auto choice = values<Int>(0, 1, 2, 0);
+        const auto a = values<Value>(dynamic_list_delta<TS<Int>>({{0, 2}, {1, 3}}, {}, 2));
+        const auto b = values<Value>(dynamic_list_delta<TS<Int>>({{0, 10}}, {}, 1));
+        CHECK_OUTPUT(eval_node<CompiledDynamicListRetargetOrEmptyIdentityMap>(choice, a, b),
+                     values<Value>(
+                         dynamic_list_delta<TS<Int>>({{0, 2}, {1, 3}}, {}, 2),
+                         dynamic_list_delta<TS<Int>>({{0, 10}}, {1}, 1),
+                         none,
+                         dynamic_list_delta<TS<Int>>({{0, 2}, {1, 3}}, {}, 2)));
+    }
+
+    // 5b. Empty dynamic list start, quiet repeat, grow, shrink back to empty, quiet repeat.
+    {
+        const auto input = values<Value>(
+            dynamic_list_delta<TS<Int>>({}),
+            dynamic_list_delta<TS<Int>>({}),
+            dynamic_list_delta<TS<Int>>({{0, 7}}, {}, 1),
+            dynamic_list_delta<TS<Int>>({}, {0}, 0),
+            dynamic_list_delta<TS<Int>>({}));
+        CHECK_OUTPUT(eval_node<CompiledDynamicListIdentityMap>(input),
+                     values<Value>(
+                         dynamic_list_delta<TS<Int>>({}),
+                         none,
+                         dynamic_list_delta<TS<Int>>({{0, 7}}, {}, 1),
+                         dynamic_list_delta<TS<Int>>({}, {0}, 0),
+                         none));
+    }
+
+    // 5c. Partitioned dynamic TSL pass-through (odd indices only).
+    {
+        const auto input = values<Value>(
+            dynamic_list_delta<TS<Int>>({{0, 10}, {1, 20}, {2, 30}, {3, 40}}, {}, 4),
+            dynamic_list_delta<TS<Int>>({{0, 11}, {1, 21}}),
+            dynamic_list_delta<TS<Int>>({}, {2, 3}, 2),
+            dynamic_list_delta<TS<Int>>({}, {1}, 1),
+            dynamic_list_delta<TS<Int>>({{1, 99}}, {}, 2));
+        CHECK_OUTPUT(eval_node<PartitionedDynamicIdentityMap>(input),
+                     values<Value>(
+                         dynamic_list_delta<TS<Int>>({{1, 20}, {3, 40}}, {}, 4),
+                         dynamic_list_delta<TS<Int>>({{1, 21}}),
+                         dynamic_list_delta<TS<Int>>({}, {2, 3}, 2),
+                         none,
+                         dynamic_list_delta<TS<Int>>({{1, 99}}, {}, 2)));
+    }
+
+    // 6. Element TSD key-set projection pass-through: value-only updates stay quiet;
+    //    key adds/removes and list resizes propagate.
+    {
+        const auto dicts = values<Value>(
+            dynamic_list_delta<TSD<Str, TS<Int>>>({{0, dict_delta<Str, TS<Int>>({{"a"s, 1}, {"b"s, 2}})}}, {}, 1),
+            dynamic_list_delta<TSD<Str, TS<Int>>>({{0, dict_delta<Str, TS<Int>>({{"a"s, 10}})}}),
+            dynamic_list_delta<TSD<Str, TS<Int>>>(
+                {{0, dict_delta<Str, TS<Int>>({}, {"b"s})},
+                 {1, dict_delta<Str, TS<Int>>({{"c"s, 3}})}},
+                {}, 2),
+            dynamic_list_delta<TSD<Str, TS<Int>>>({}, {1}, 1),
+            dynamic_list_delta<TSD<Str, TS<Int>>>({}, {0}, 0));
+        const auto expected = values<Value>(
+            dynamic_list_delta<TSS<Str>>({{0, set_delta<Str>({"a"s, "b"s}, {})}}, {}, 1),
+            none,
+            dynamic_list_delta<TSS<Str>>(
+                {{0, set_delta<Str>({}, {"b"s})},
+                 {1, set_delta<Str>({"c"s}, {})}},
+                {}, 2),
+            dynamic_list_delta<TSS<Str>>({}, {1}, 1),
+            dynamic_list_delta<TSS<Str>>({}, {0}, 0));
+        CHECK_OUTPUT(eval_node<CompiledDynamicListKeySetMap>(dicts), expected);
+        // Projected child terminal (ChildOutput with ts_key_set_path_component) matches too.
+        CHECK_OUTPUT(eval_node<CompiledDynamicListProjectedChildTerminalMap>(dicts), expected);
+    }
+
+    // 7. Broadcast TSD key-set projection pass-through.
+    {
+        const auto values_in = values<Value>(
+            dynamic_list_delta<TS<Int>>({{0, 1}}, {}, 1),
+            dynamic_list_delta<TS<Int>>({{1, 2}}, {}, 2),
+            none,
+            none);
+        const auto dict_in = values<Value>(
+            dict_delta<Str, TS<Int>>({{"x"s, 1}}),
+            none,
+            dict_delta<Str, TS<Int>>({{"x"s, 2}}),
+            dict_delta<Str, TS<Int>>({{"y"s, 3}}, {"x"s}));
+        CHECK_OUTPUT(eval_node<CompiledDynamicListBroadcastKeySetMap>(values_in, dict_in),
+                     values<Value>(
+                         dynamic_list_delta<TSS<Str>>({{0, set_delta<Str>({"x"s}, {})}}, {}, 1),
+                         dynamic_list_delta<TSS<Str>>({{1, set_delta<Str>({"x"s}, {})}}, {}, 2),
+                         none,
+                         dynamic_list_delta<TSS<Str>>(
+                             {{0, set_delta<Str>({"y"s}, {"x"s})},
+                              {1, set_delta<Str>({"y"s}, {"x"s})}})));
     }
 }

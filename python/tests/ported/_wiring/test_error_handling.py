@@ -1,6 +1,6 @@
-from hgraph import (REMOVE, NodeError, TSD, TS, TSB, TimeSeriesSchema, TryExceptResult,
-                    TryExceptTsdMapResult, compute_node, exception_time_series,
-                    combine, graph, map_, sink_node, switch_, try_except)
+from hgraph import (REMOVE, NodeError, Removed, TSD, TS, TSB, TSS, TimeSeriesSchema,
+                    TryExceptResult, TryExceptTsdMapResult, compute_node, exception_time_series,
+                    combine, graph, if_, map_, sink_node, switch_, try_except)
 from hgraph.test import eval_node
 
 
@@ -198,3 +198,62 @@ def test_try_except_preserves_keyed_map_errors():
     assert "exception" not in result[2]
     assert result[3]["exception"] == {1: REMOVE}
     assert result[3]["out"] == {}
+
+
+def test_try_except_forwards_boundary_tsd_key_set():
+    @graph
+    def key_set_of(d: TSD[str, TS[int]]) -> TSS[str]:
+        return d.key_set
+
+    @graph
+    def protected(d: TSD[str, TS[int]]) -> TSB[TryExceptResult[TSS[str]]]:
+        return try_except(key_set_of, d)
+
+    assert eval_node(
+        protected,
+        [{"a": 1, "b": 2}, {"a": 10}, {"b": REMOVE, "c": 3}, {"a": REMOVE, "c": REMOVE}],
+    ) == [
+        {"out": {"a", "b"}},
+        None,
+        {"out": {Removed("b"), "c"}},
+        {"out": {Removed("a"), Removed("c")}},
+    ]
+
+    @graph
+    def protected_ref(d: TSD[str, TS[int]], clear: TS[bool]) -> TSS[str]:
+        selected = if_(clear, d).false
+        return try_except(key_set_of, selected).out
+
+    assert eval_node(
+        protected_ref,
+        [{"a": 1}, {"b": 2}, None],
+        [False, True, False],
+    ) == [
+        {"a"},
+        {Removed("a")},
+        {"a", "b"},
+    ]
+
+    @sink_node
+    def reject_negative(x: TS[int]):
+        if x.value < 0:
+            raise RuntimeError("negative trigger")
+
+    @graph
+    def key_set_with_error(d: TSD[str, TS[int]], x: TS[int]) -> TSS[str]:
+        reject_negative(x)
+        return d.key_set
+
+    @graph
+    def protected_with_error(d: TSD[str, TS[int]], x: TS[int]) -> TSB[TryExceptResult[TSS[str]]]:
+        return try_except(key_set_with_error, d, x)
+
+    result = eval_node(
+        protected_with_error,
+        [{"a": 1}, {"b": 2}, {"a": REMOVE}],
+        [1, -1, 2],
+    )
+    assert result[0] == {"out": {"a"}}
+    assert result[1]["out"] == {"b"}
+    assert "negative trigger" in result[1]["exception"].error_msg
+    assert result[2] == {"out": {Removed("a")}}

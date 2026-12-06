@@ -305,6 +305,222 @@ namespace
         }
     };
 
+    struct BoundaryKeySetG
+    {
+        static constexpr auto name = "boundary_key_set_g";
+
+        static Port<TSS<Str>> compose(Wiring &w, Port<TSD<Str, TS<Int>>> d)
+        {
+            return wire<stdlib::keys_>(w, d).as<TSS<Str>>();
+        }
+    };
+
+    struct BoundaryKeySetWithThrowG
+    {
+        static constexpr auto name = "boundary_key_set_with_throw_g";
+
+        static Port<TSS<Str>> compose(Wiring &w, Port<TSD<Str, TS<Int>>> d, Port<TS<Int>> x)
+        {
+            wire<SinkOrThrow>(w, x);
+            return wire<stdlib::keys_>(w, d).as<TSS<Str>>();
+        }
+    };
+
+    using TryDictHolder = UnNamedTSB<Field<"d", TSD<Str, TS<Int>>>>;
+
+    struct BoundaryBundleKeySetG
+    {
+        static constexpr auto name = "boundary_bundle_key_set_g";
+
+        static Port<TSS<Str>> compose(Wiring &w, Port<TryDictHolder> bundle)
+        {
+            auto d = wire<stdlib::getitem_>(w, bundle, Str{"d"}).as<TSD<Str, TS<Int>>>();
+            return wire<stdlib::keys_>(w, d).as<TSS<Str>>();
+        }
+    };
+
+    struct BoundaryBundleIdentityG
+    {
+        static constexpr auto name = "boundary_bundle_identity_g";
+
+        static Port<TryStructuralPair> compose(Wiring &, Port<TryStructuralPair> bundle)
+        {
+            return bundle;
+        }
+    };
+
+    struct SelectDictReference
+    {
+        static constexpr auto name = "select_dict_reference";
+
+        static void eval(In<"choice", TS<Int>> choice,
+                         In<"a", REF<TSD<Str, TS<Int>>>> a,
+                         In<"b", REF<TSD<Str, TS<Int>>>> b,
+                         Out<REF<TSD<Str, TS<Int>>>> out)
+        {
+            const Int selected = choice.value();
+            if (selected == 0) { out.set(a.value()); }
+            else if (selected == 1) { out.set(b.value()); }
+            else { out.set(TimeSeriesReference::empty(schema_descriptor<TSD<Str, TS<Int>>>::ts_meta())); }
+        }
+    };
+
+    using TryKeySetDefaultResult =
+        UnNamedTSB<Field<"exception", TS<NodeError>>, Field<"out", TSS<Str>>>;
+
+    using TryKeySetCanonicalResult =
+        UnNamedTSB<Field<"value", TSS<Str>>, Field<"error", TS<CanonicalError>>>;
+
+    struct CompiledTryKeySetDefaultGraph
+    {
+        static constexpr auto name = "compiled_try_key_set_default_graph";
+
+        static Port<TSS<Str>> compose(Wiring &w, Port<TSD<Str, TS<Int>>> d)
+        {
+            auto res = Port<void>{w, compiled::try_except_(w, std::array{d.erased()},
+                                                           compile_subgraph<BoundaryKeySetG>(w))}
+                           .as<TryKeySetDefaultResult>();
+            return wire<stdlib::getitem_>(w, res, Str{"out"}).as<TSS<Str>>();
+        }
+    };
+
+    struct CompiledTryKeySetCanonicalGraph
+    {
+        static constexpr auto name = "compiled_try_key_set_canonical_graph";
+
+        static Port<TSS<Str>> compose(Wiring &w, Port<TSD<Str, TS<Int>>> d)
+        {
+            auto res = Port<void>{w, compiled::try_except_(w, std::array{d.erased()},
+                                                           compile_subgraph<BoundaryKeySetG>(w),
+                                                           {.canonical_errors = true})}
+                           .as<TryKeySetCanonicalResult>();
+            return wire<stdlib::getitem_>(w, res, Str{"value"}).as<TSS<Str>>();
+        }
+    };
+
+    struct CompiledTryKeySetWithErrorGraph
+    {
+        static constexpr auto name = "compiled_try_key_set_with_error_graph";
+
+        static Port<TryKeySetCanonicalResult> compose(Wiring &w, Port<TSD<Str, TS<Int>>> d, Port<TS<Int>> x)
+        {
+            const std::array inputs{d.erased(), x.erased()};
+            return Port<void>{w, compiled::try_except_(w, inputs, compile_subgraph<BoundaryKeySetWithThrowG>(w),
+                                                       {.canonical_errors = true})}
+                .as<TryKeySetCanonicalResult>();
+        }
+    };
+
+    struct CompiledTryKeySetWithErrorValuesGraph
+    {
+        static constexpr auto name = "compiled_try_key_set_with_error_values_graph";
+
+        static Port<TSS<Str>> compose(Wiring &w, Port<TSD<Str, TS<Int>>> d, Port<TS<Int>> x)
+        {
+            auto res = wire<CompiledTryKeySetWithErrorGraph>(w, d, x);
+            return wire<stdlib::getitem_>(w, res, Str{"value"}).as<TSS<Str>>();
+        }
+    };
+
+    struct ExtractCanonicalMessage
+    {
+        static constexpr auto name = "extract_canonical_message";
+        static void eval(In<"err", TS<CanonicalError>> e, Out<TS<Str>> out) { out.set(e.value().message); }
+    };
+
+    struct CompiledTryKeySetWithErrorMessagesGraph
+    {
+        static constexpr auto name = "compiled_try_key_set_with_error_messages_graph";
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TSD<Str, TS<Int>>> d, Port<TS<Int>> x)
+        {
+            auto res = wire<CompiledTryKeySetWithErrorGraph>(w, d, x);
+            auto err = wire<stdlib::getitem_>(w, res, Str{"error"}).as<TS<CanonicalError>>();
+            return wire<ExtractCanonicalMessage>(w, err);
+        }
+    };
+
+    struct TryRefKeySetGraph
+    {
+        static constexpr auto name = "try_ref_key_set_graph";
+
+        static Port<TSS<Str>> compose(Wiring &w, Port<TS<Int>> choice,
+                                      Port<TSD<Str, TS<Int>>> a, Port<TSD<Str, TS<Int>>> b)
+        {
+            auto selected = wire<SelectDictReference>(w, choice, a, b);
+            auto res = Port<void>{w, compiled::try_except_(w, std::array{selected.erased()},
+                                                           compile_subgraph<BoundaryKeySetG>(w),
+                                                           {.canonical_errors = true})}
+                           .as<TryKeySetCanonicalResult>();
+            return wire<stdlib::getitem_>(w, res, Str{"value"}).as<TSS<Str>>();
+        }
+    };
+
+    struct NestedBundleKeySetGraph
+    {
+        static constexpr auto name = "nested_bundle_key_set_graph";
+
+        static Port<TSS<Str>> compose(Wiring &w, Port<TryDictHolder> bundle)
+        {
+            return nested_<BoundaryBundleKeySetG>(w, bundle);
+        }
+    };
+
+    struct TryStructuralBundleKeySetGraph
+    {
+        static constexpr auto name = "try_structural_bundle_key_set_graph";
+
+        static Port<TSS<Str>> compose(Wiring &w, Port<TSD<Str, TS<Int>>> d)
+        {
+            auto bundle = stdlib::to_tsb<TryDictHolder>(w, d);
+            auto res = try_except_<BoundaryBundleKeySetG>(w, bundle).as<TryKeySetDefaultResult>();
+            return wire<stdlib::getitem_>(w, res, Str{"out"}).as<TSS<Str>>();
+        }
+    };
+
+    struct NestedStructuralBundleIdentityGraph
+    {
+        static constexpr auto name = "nested_structural_bundle_identity_graph";
+
+        static Port<TryStructuralPair> compose(Wiring &w, Port<TS<Int>> value, Port<TS<Int>> offset)
+        {
+            auto bundle = stdlib::to_tsb<TryStructuralPair>(w, value, offset);
+            return nested_<BoundaryBundleIdentityG>(w, bundle);
+        }
+    };
+
+    struct SelectBundleReference
+    {
+        static constexpr auto name = "select_bundle_reference";
+
+        static void eval(In<"choice", TS<Int>> choice,
+                         In<"a", REF<TryDictHolder>> a,
+                         In<"b", REF<TryDictHolder>> b,
+                         Out<REF<TryDictHolder>> out)
+        {
+            const Int selected = choice.value();
+            if (selected == 0) { out.set(a.value()); }
+            else if (selected == 1) { out.set(b.value()); }
+            else { out.set(TimeSeriesReference::empty(schema_descriptor<TryDictHolder>::ts_meta())); }
+        }
+    };
+
+    struct TryRefBundleKeySetGraph
+    {
+        static constexpr auto name = "try_ref_bundle_key_set_graph";
+
+        static Port<TSS<Str>> compose(Wiring &w, Port<TS<Int>> choice,
+                                      Port<TryDictHolder> a, Port<TryDictHolder> b)
+        {
+            auto selected = wire<SelectBundleReference>(w, choice, a, b);
+            auto res = Port<void>{w, compiled::try_except_(w, std::array{selected.erased()},
+                                                           compile_subgraph<BoundaryBundleKeySetG>(w),
+                                                           {.canonical_errors = true})}
+                           .as<TryKeySetCanonicalResult>();
+            return wire<stdlib::getitem_>(w, res, Str{"value"}).as<TSS<Str>>();
+        }
+    };
+
     struct TryStructuralPairG
     {
         static constexpr auto name = "try_structural_pair_g";
@@ -1032,4 +1248,92 @@ TEST_CASE("error handling: try_except propagates child graph pauses")
     graph.stop();
 
     CHECK_OUTPUT(get_recorded_values<Int>(graph.global_state(), "out"), values<Int>(10));
+}
+
+TEST_CASE("try_except_ and nested_: forward a boundary TSD key-set projection as output (hgraph#2004)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+
+    // 1. Direct boundary TSD key-set pass-through under default and canonical try_except_.
+    {
+        const auto dicts = values<Value>(
+            dict_delta<Str, TS<Int>>({{"a"s, 1}, {"b"s, 2}}),
+            dict_delta<Str, TS<Int>>({{"a"s, 10}}),
+            dict_delta<Str, TS<Int>>({{"c"s, 3}}, {"b"s}),
+            dict_delta<Str, TS<Int>>({}, {"a"s, "c"s}));
+        const auto expected = values<Value>(
+            set_delta<Str>({"a"s, "b"s}, {}),
+            none,
+            set_delta<Str>({"c"s}, {"b"s}),
+            set_delta<Str>({}, {"a"s, "c"s}));
+        CHECK_OUTPUT(eval_node<CompiledTryKeySetDefaultGraph>(dicts), expected);
+        CHECK_OUTPUT(eval_node<CompiledTryKeySetCanonicalGraph>(dicts), expected);
+        CHECK_OUTPUT(eval_node<TryStructuralBundleKeySetGraph>(dicts), expected);
+    }
+
+    // 2. Sibling node throws inside try_except_ while boundary TSD key-set output still forwards.
+    {
+        const auto dicts = values<Value>(
+            dict_delta<Str, TS<Int>>({{"a"s, 1}}),
+            dict_delta<Str, TS<Int>>({{"b"s, 2}}),
+            dict_delta<Str, TS<Int>>({}, {"a"s}));
+        const auto trigger = values<Int>(1, -5, 2);
+        CHECK_OUTPUT(eval_node<CompiledTryKeySetWithErrorValuesGraph>(dicts, trigger),
+                     values<Value>(
+                         set_delta<Str>({"a"s}, {}),
+                         set_delta<Str>({"b"s}, {}),
+                         set_delta<Str>({}, {"a"s})));
+        CHECK_OUTPUT(eval_node<CompiledTryKeySetWithErrorMessagesGraph>(dicts, trigger),
+                     values<Str>(none, "sink negative"s, none));
+    }
+
+    // 3. Retargeting REF<TSD> through try_except_ key-set pass-through (switch dicts, empty ref, switch back).
+    {
+        const auto choice = values<Int>(0, 1, 2, 0);
+        const auto a = values<Value>(dict_delta<Str, TS<Int>>({{"a"s, 1}}));
+        const auto b = values<Value>(dict_delta<Str, TS<Int>>({{"b"s, 2}}));
+        CHECK_OUTPUT(eval_node<TryRefKeySetGraph>(choice, a, b),
+                     values<Value>(
+                         set_delta<Str>({"a"s}, {}),
+                         set_delta<Str>({"b"s}, {"a"s}),
+                         set_delta<Str>({}, {"b"s}),
+                         set_delta<Str>({"a"s}, {})));
+    }
+
+    // 4. Peered TSB containing a TSD projected to its key set through nested_.
+    {
+        const auto bundles = values<Value>(
+            tsb_delta<TryDictHolder>(dict_delta<Str, TS<Int>>({{"k1"s, 1}})),
+            tsb_delta<TryDictHolder>(dict_delta<Str, TS<Int>>({{"k1"s, 2}})),
+            tsb_delta<TryDictHolder>(dict_delta<Str, TS<Int>>({{"k2"s, 3}}, {"k1"s})));
+        CHECK_OUTPUT(eval_node<NestedBundleKeySetGraph>(bundles),
+                     values<Value>(
+                         set_delta<Str>({"k1"s}, {}),
+                         none,
+                         set_delta<Str>({"k2"s}, {"k1"s})));
+    }
+
+    // 5. Structurally assembled (non-peered) TSB boundary passed through nested_ unchanged.
+    {
+        CHECK_OUTPUT(
+            eval_node<NestedStructuralBundleIdentityGraph>(values<Int>(1, 2), values<Int>(10, 20)),
+            values<Value>(
+                tsb_delta<TryStructuralPair>(Int{1}, Int{10}),
+                tsb_delta<TryStructuralPair>(Int{2}, Int{20})));
+    }
+
+    // 6. Retargeting REF<TSB[d: TSD]> projected to its key set through compiled::try_except_.
+    {
+        const auto choice = values<Int>(0, 1, 2, 0);
+        const auto a = values<Value>(tsb_delta<TryDictHolder>(dict_delta<Str, TS<Int>>({{"a"s, 1}})));
+        const auto b = values<Value>(tsb_delta<TryDictHolder>(dict_delta<Str, TS<Int>>({{"b"s, 2}})));
+        CHECK_OUTPUT(eval_node<TryRefBundleKeySetGraph>(choice, a, b),
+                     values<Value>(
+                         set_delta<Str>({"a"s}, {}),
+                         set_delta<Str>({"b"s}, {"a"s}),
+                         set_delta<Str>({}, {"b"s}),
+                         set_delta<Str>({"a"s}, {})));
+    }
 }
