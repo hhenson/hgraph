@@ -115,7 +115,7 @@ passed as the ``WiredFn`` scalar ``fn<X>()``.
 
 **Sources are not scheduled by default.** A source node in a test graph
 initiates via ``schedule_on_start = true`` (declarative), a
-``SingleShotScheduler`` (lightweight one-shot in ``start``), or a full
+``SingleShotScheduler`` (lightweight one-shot request, usually in ``start``), or a full
 ``NodeScheduler``. This mirrors the runtime rule that the graph schedule table
 is the only activation gate.
 

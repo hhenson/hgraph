@@ -413,7 +413,7 @@ Errors raised during evaluation should be surfaced deterministically. If the nod
 Node Scheduler
 ~~~~~~~~~~~~~~
 
-The per-node scheduler remains part of the runtime contract. It supports multiple pending events, optional tags, replacement by tag, cancellation, and advancement after due events have fired.
+The per-node scheduler remains part of the runtime contract. It supports multiple pending events, optional tags, replacement by tag, cancellation, and advancement after due events have fired. Any string, the empty string included, is a tag; an untagged event has no tag at all. A request whose time is not in the future is dropped and reported to the caller (``schedule`` returns ``false``). ``SingleShotScheduler`` is a narrowed view over the same per-node state (untagged requests only), so a one-shot wake survives an earlier evaluation of the node; there is no second store of pending wakes.
 
 The scheduler is optional at runtime. Schema construction decides whether a node requires a scheduler. Nodes that do not require scheduling must not allocate or carry scheduler state.
 

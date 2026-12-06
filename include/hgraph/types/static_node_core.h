@@ -1719,11 +1719,13 @@ namespace hgraph
         {
         };
 
-        // The scheduler is an injectable, not part of the data contract; it only
-        // flips the node's ``uses_scheduler`` flag so a per-node scheduler-state
-        // slot is allocated.
+        // The schedulers are injectables, not part of the data contract; each
+        // only flips the node's ``uses_scheduler`` flag so a per-node
+        // scheduler-state slot is allocated. SingleShotScheduler records its
+        // wake there too, so an earlier input-driven evaluation cannot lose it.
         template <typename T> struct is_scheduler_selector : std::false_type {};
         template <> struct is_scheduler_selector<NodeScheduler> : std::true_type {};
+        template <> struct is_scheduler_selector<SingleShotScheduler> : std::true_type {};
 
         // The evaluation clock is also an injectable. Static nodes that request it
         // get a cached clock-ref slot; other nodes pay no storage cost.
@@ -2080,17 +2082,6 @@ namespace hgraph
             }
         };
 
-        // Transparent, stateless injectable: no signature footprint, no scheduler
-        // component (unlike NodeScheduler it is not an ``is_scheduler_selector``).
-        template <>
-        struct arg_provider<SingleShotScheduler>
-        {
-            static SingleShotScheduler get(const NodeView &view, DateTime evaluation_time)
-            {
-                return SingleShotScheduler{view.graph_value(), view.node_index(), evaluation_time};
-            }
-        };
-
         template <>
         struct arg_provider<NodeScheduler>
         {
@@ -2105,6 +2096,18 @@ namespace hgraph
                 const EvaluationClockView clock = view.evaluation_clock();
                 return NodeScheduler{view.scheduler_state(), view.graph_value(), view.node_index(), evaluation_time,
                                      view.started(), clock, clock.supports_wall_clock()};
+            }
+        };
+
+        // Transparent injectable with no signature footprint. It is a narrowed
+        // NodeScheduler over the same per-node state (logical time only).
+        template <>
+        struct arg_provider<SingleShotScheduler>
+        {
+            static SingleShotScheduler get(const NodeView &view, DateTime evaluation_time)
+            {
+                return SingleShotScheduler{NodeScheduler{view.scheduler_state(), view.graph_value(), view.node_index(),
+                                                         evaluation_time, view.started()}};
             }
         };
 
@@ -2743,7 +2746,7 @@ namespace hgraph
         }
         /**
          * Whether any hook (``eval`` / ``start`` / ``stop``) injects a
-         * ``NodeScheduler`` — so a scheduler-state slot is allocated. A source
+         * ``NodeScheduler`` or ``SingleShotScheduler`` — so a scheduler-state slot is allocated. A source
          * that only schedules itself in ``start`` still needs the slot.
          */
         [[nodiscard]] static constexpr bool uses_scheduler()

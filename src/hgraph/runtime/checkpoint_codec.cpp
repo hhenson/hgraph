@@ -68,7 +68,12 @@ namespace hgraph
             node_custom_endpoints = 1u << 7,
             node_children = 1u << 8,
             node_scheduler = 1u << 9,
-            node_known_flags = (1u << 10) - 1,
+            // A scheduler event carries the empty-string tag. The string table
+            // writes it like an untagged event, so the image names that event
+            // by index after the events (hgraph#2001). Tags are unique, so
+            // there is at most one.
+            node_scheduler_empty_tag = 1u << 10,
+            node_known_flags = (1u << 11) - 1,
         };
 
         enum class ChildKeys : std::uint8_t { None = 0, Uniform = 1, Mixed = 2 };
@@ -386,7 +391,15 @@ namespace hgraph
                     if (node.custom.payload.has_value()) { flags |= node_custom_payload; }
                     if (!node.custom.endpoints.empty()) { flags |= node_custom_endpoints; }
                     if (!node.custom.children.empty()) { flags |= node_children; }
-                    if (node.scheduler) { flags |= node_scheduler; }
+                    std::optional<std::size_t> empty_tag;
+                    if (node.scheduler)
+                    {
+                        flags |= node_scheduler;
+                        const auto &events = node.scheduler->events;
+                        for (std::size_t index = 0; index < events.size(); ++index)
+                            if (events[index].second.has_value() && events[index].second->empty()) { empty_tag = index; }
+                        if (empty_tag) { flags |= node_scheduler_empty_tag; }
+                    }
                     write_varint(flags, body);
                     for (const auto *endpoint_image : {&node.output, &node.error, &node.recordable_state, &node.ingress})
                         if (*endpoint_image) { root_endpoint(**endpoint_image, reference_time, depth + 1); }
@@ -437,8 +450,9 @@ namespace hgraph
                         for (const auto &[time, tag] : node.scheduler->events)
                         {
                             write_offset(time, reference_time, body);
-                            write_varint(string_ref(tag), body);
+                            write_varint(string_ref(tag ? std::string_view{*tag} : std::string_view{}), body);
                         }
+                        if (empty_tag) { write_varint(*empty_tag, body); }
                     }
                 }
             }
@@ -839,9 +853,19 @@ namespace hgraph
                         for (std::size_t event = 0; event < events; ++event)
                         {
                             const auto time = offset(reference_time);
-                            scheduler.events.emplace_back(time, table_entry(strings, "string"));
+                            auto tag = table_entry(strings, "string");
+                            if (tag.empty()) { scheduler.events.emplace_back(time, std::nullopt); }
+                            else { scheduler.events.emplace_back(time, std::move(tag)); }
+                        }
+                        if (flags & node_scheduler_empty_tag)
+                        {
+                            const auto index = size();
+                            if (index >= scheduler.events.size() || scheduler.events[index].second.has_value())
+                                malformed("scheduler empty tag does not name an untagged event");
+                            scheduler.events[index].second.emplace();
                         }
                     }
+                    else if (flags & node_scheduler_empty_tag) { malformed("scheduler empty tag without scheduler events"); }
                     image.nodes.push_back(std::move(node));
                 }
                 return image;

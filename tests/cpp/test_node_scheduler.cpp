@@ -66,6 +66,51 @@ namespace
             else if (pulse.modified()) { out.set(-2); }  // an independent input
         }
     };
+
+    // hgraph#2001: a single-shot wake requested before an input-driven
+    // evaluation must still fire. The input ticks at offsets 0 and 1; the wake
+    // is for offset 3, so both input evaluations come first.
+    template <bool FromStart>
+    struct SingleShotAcrossInputNode
+    {
+        static void start(SingleShotScheduler scheduler)
+        {
+            if constexpr (FromStart) { CHECK(scheduler.schedule(TimeDelta{MIN_TD * 3})); }
+        }
+
+        static void eval(In<"ts", TS<Int>> ts, SingleShotScheduler scheduler, Out<TS<Int>> out)
+        {
+            if (ts.modified())
+            {
+                if constexpr (!FromStart)
+                {
+                    if (ts.value() == 10) { CHECK(scheduler.schedule(MIN_ST + MIN_TD * 3)); }
+                }
+                out.set(ts.value());
+            }
+            else { out.set(Int{-1}); }  // the single-shot wake
+        }
+    };
+
+    // hgraph#2001: a source that asks for a time that is not in the future is
+    // told so instead of silently waiting for ever.
+    struct PastWakeSource
+    {
+        static constexpr bool schedule_on_start = true;
+
+        static void eval(NodeScheduler scheduler, SingleShotScheduler single, State<Int> ticks, Out<TS<Int>> out)
+        {
+            ticks.set(ticks.get() + 1);
+            // Bit 0: the current time; bit 1: a past time; bit 2: a past
+            // single-shot time; bit 3: the future wake that keeps it going.
+            Int report = 0;
+            if (!scheduler.schedule(scheduler.now())) { report |= 1; }
+            if (!scheduler.schedule(scheduler.now() - MIN_TD, std::string{"past"})) { report |= 2; }
+            if (!single.schedule_now()) { report |= 4; }
+            if (ticks.get() < 2 && scheduler.schedule(MIN_TD)) { report |= 8; }
+            out.set(report);
+        }
+    };
 }  // namespace
 
 TEST_CASE("node scheduler: a default (state-less) view is empty and refuses mutation")
@@ -272,8 +317,8 @@ TEST_CASE("node scheduler: identical schedules collapse to one event and the sto
         sched.schedule(base + TimeDelta{2}, "a");  // re-arming an identical tag: no-op
         REQUIRE(state.events.size() == 4);
         CHECK(std::is_sorted(state.events.begin(), state.events.end()));
-        CHECK(state.events.front() == NodeSchedulerState::Event{base + TimeDelta{1}, ""});
-        CHECK(state.events.back() == NodeSchedulerState::Event{base + TimeDelta{3}, ""});
+        CHECK(state.events.front() == NodeSchedulerState::Event{base + TimeDelta{1}, std::nullopt});
+        CHECK(state.events.back() == NodeSchedulerState::Event{base + TimeDelta{3}, std::nullopt});
         CHECK(sched.next_scheduled_time() == base + TimeDelta{1});
 
         // Moving a tag re-sorts it; cancelling a tag removes exactly its event.
@@ -355,7 +400,7 @@ TEST_CASE("node scheduler: a consumed prefix survives insertion cancellation and
     sched.schedule(base + one * 3);  // insert before the live tagged event
     sched.schedule(base + one * 3);  // duplicate untagged event
     REQUIRE(state.pending_events().size() == 7);
-    CHECK(state.pending_events().front().second.empty());
+    CHECK_FALSE(state.pending_events().front().second.has_value());
     sched.un_schedule();
     CHECK(sched.pop_tag("4") == base + one * 4);
     sched.schedule(base + one * 9, "5");  // replace a non-front event
@@ -503,4 +548,102 @@ TEST_CASE("node scheduler: checkpoint rebuilds tag indexes and rejects malformed
     scheduler.schedule(MAX_DT, "sentinel");
     recovered.restore_checkpoint(scheduler.capture_checkpoint(base));
     CHECK(recovered.tag_time("sentinel") == MAX_DT);
+}
+
+TEST_CASE("node scheduler: the empty string is a tag distinct from an untagged event", "[scheduler]")
+{
+    NodeSchedulerState state;
+    NodeScheduler sched{state, nullptr, 0, base};
+
+    CHECK(sched.schedule(base + one * 3));        // untagged
+    CHECK(sched.schedule(base + one * 3, ""));    // the empty tag, at the same time
+    REQUIRE(state.pending_events().size() == 2);  // two events, not one
+    CHECK(sched.has_tag(""));
+    CHECK(sched.tag_time("") == base + one * 3);
+
+    // The empty tag is replaced like any other tag.
+    CHECK(sched.schedule(base + one * 5, std::string{}));
+    CHECK(sched.tag_time("") == base + one * 5);
+    REQUIRE(state.pending_events().size() == 2);
+
+    // Cancelling it leaves the untagged event alone.
+    sched.un_schedule("");
+    CHECK_FALSE(sched.has_tag(""));
+    REQUIRE(state.pending_events().size() == 1);
+    CHECK(sched.next_scheduled_time() == base + one * 3);
+
+    // pop_tag finds it too, and advance consumes it.
+    sched.schedule(base + one * 4, "");
+    CHECK(sched.pop_tag("") == base + one * 4);
+    CHECK_FALSE(sched.has_tag(""));
+    sched.schedule(base + one * 4, "");
+    NodeScheduler at_four{state, nullptr, 0, base + one * 4};
+    at_four.advance();
+    CHECK_FALSE(at_four.has_tag(""));
+    CHECK_FALSE(at_four.is_scheduled());
+
+    // The empty tag and an untagged event survive a checkpoint distinctly.
+    NodeScheduler at_five{state, nullptr, 0, base + one * 5};
+    at_five.schedule(base + one * 7);
+    at_five.schedule(base + one * 7, "");
+    const auto image = at_five.capture_checkpoint(base + one * 5);
+    REQUIRE(image.events.size() == 2);
+    CHECK_FALSE(image.events.front().second.has_value());
+    CHECK(image.events.back().second == std::optional<std::string>{""});
+    NodeSchedulerState restored;
+    NodeScheduler recovered{restored, nullptr, 0, base + one * 6};
+    recovered.restore_checkpoint(image);
+    CHECK(recovered.tag_time("") == base + one * 7);
+    recovered.un_schedule("");
+    CHECK(recovered.next_scheduled_time() == base + one * 7);
+    CHECK_FALSE(recovered.has_tag(""));
+}
+
+TEST_CASE("node scheduler: a wake that is not in the future is reported, not kept", "[scheduler]")
+{
+    NodeSchedulerState state;
+    NodeScheduler sched{state, nullptr, 0, base + one * 10};
+
+    CHECK_FALSE(sched.schedule(base + one * 10));        // the current time
+    CHECK_FALSE(sched.schedule(base + one * 9));         // the past
+    CHECK_FALSE(sched.schedule(TimeDelta{0}));           // a zero delta
+    CHECK_FALSE(sched.schedule(-one));                   // a negative delta
+    CHECK_FALSE(sched.is_scheduled());
+    CHECK(sched.schedule(base + one * 11));
+
+    // A dropped tagged request leaves the tag's earlier request in place.
+    CHECK(sched.schedule(base + one * 12, "keep"));
+    CHECK_FALSE(sched.schedule(base + one * 9, "keep"));
+    CHECK(sched.tag_time("keep") == base + one * 12);
+    CHECK_FALSE(sched.schedule(base + one * 9, "never"));
+    CHECK_FALSE(sched.has_tag("never"));
+
+    // During start the start time is allowed; only an earlier time is dropped.
+    NodeSchedulerState starting_state;
+    NodeScheduler starting{starting_state, nullptr, 0, base, /*started=*/false};
+    CHECK(starting.schedule(base));
+    CHECK_FALSE(starting.schedule(base - one));
+
+    // A default view (no state) refuses as before; a default single-shot
+    // view has nothing to schedule into and reports that.
+    CHECK_FALSE(SingleShotScheduler{}.schedule(base + one));
+    CHECK_FALSE(SingleShotScheduler{}.schedule_now());
+}
+
+TEST_CASE("node scheduler: a source learns that its past wake was dropped", "[scheduler]")
+{
+    // Cycle 0 (the start cycle) and cycle 1: every past request is reported
+    // (1 | 2 | 4); cycle 0 also arms cycle 1 (8). Nothing else is pending.
+    CHECK_OUTPUT(testing::eval_node<PastWakeSource>(), testing::values<Int>(1 | 2 | 4 | 8, 1 | 2 | 4));
+}
+
+TEST_CASE("single-shot scheduler: a wake survives an earlier input-driven evaluation", "[scheduler]")
+{
+    using testing::values;
+    const auto ticks = values<Int>(10, 11);
+    // The wake at offset 3 still fires after the inputs at offsets 0 and 1.
+    CHECK_OUTPUT(testing::eval_node<SingleShotAcrossInputNode<true>>(ticks),
+                 values<Int>(10, 11, std::nullopt, -1));
+    CHECK_OUTPUT(testing::eval_node<SingleShotAcrossInputNode<false>>(ticks),
+                 values<Int>(10, 11, std::nullopt, -1));
 }

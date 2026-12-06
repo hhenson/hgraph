@@ -20,54 +20,6 @@
 namespace hgraph
 {
     /**
-     * Lightweight, **stateless** one-shot scheduling injectable — the minimal
-     * scheduling surface, intended mainly for ``start``. Unlike
-     * :cpp:class:`NodeScheduler` it carries **no per-node state** (so a node that
-     * only uses it allocates no scheduler slot and does not set ``uses_scheduler``)
-     * and offers no cancellation, no tags, and no "is it scheduled?" query — it
-     * merely *marks the node to evaluate* at now, a delta, or an absolute future
-     * time. It never moves an existing earlier schedule later (it defers to the
-     * graph's ``schedule_node`` min-semantics).
-     *
-     * It is a transparent injectable: it does not appear in the node's signature
-     * (no input/scalar/state/kind effect) and is available to C++ nodes only — a
-     * node may declare it on ``start`` without also declaring it on ``eval``.
-     */
-    class HGRAPH_CLASS_EXPORT SingleShotScheduler
-    {
-      public:
-        SingleShotScheduler() noexcept = default;
-        SingleShotScheduler(GraphValue *graph, std::size_t node_index, DateTime now) noexcept
-            : graph_(graph), node_index_(node_index), now_(now)
-        {
-        }
-
-        /** The current evaluation time (the start time when injected on ``start``). */
-        [[nodiscard]] DateTime now() const noexcept { return now_; }
-
-        /** Mark the node to evaluate in the current cycle. */
-        void schedule_now() const { schedule(now_); }
-
-        /**
-         * Mark the node to evaluate at absolute time ``when``. A no-op if there is
-         * no live graph; never cancels and never moves an existing earlier
-         * schedule later (graph ``schedule_node`` keeps the earliest time).
-         */
-        void schedule(DateTime when) const
-        {
-            if (graph_ != nullptr) { graph_->schedule_node(node_index_, when); }
-        }
-
-        /** Mark the node to evaluate ``delta`` after the current time. */
-        void schedule(TimeDelta delta) const { schedule(now_ + delta); }
-
-      private:
-        GraphValue   *graph_{nullptr};
-        std::size_t   node_index_{0};
-        DateTime now_{MIN_DT};
-    };
-
-    /**
      * Borrowing **view** over a node's scheduler — the injectable, built on demand
      * (state reference + node index + graph reference + current time). It mirrors
      * the 2603 ``NodeScheduler`` / Python ``SCHEDULER`` interface: schedule
@@ -136,7 +88,7 @@ namespace hgraph
          */
         [[nodiscard]] bool is_scheduled_now() const noexcept;
 
-        /** Whether a schedule is registered under ``tag``. */
+        /** Whether a schedule is registered under ``tag``. The empty string is a tag. */
         [[nodiscard]] bool has_tag(std::string_view tag) const;
 
         /** Time registered under ``tag``, or ``default_time`` when absent. */
@@ -153,22 +105,29 @@ namespace hgraph
          * strictly in the future; **during ``start``** (before the node is
          * started) a node may schedule its first evaluation at the current
          * (start) time via ``schedule(now())`` — this is how a source initiates
-         * itself. A non-empty ``tag`` replaces any prior event under the same tag.
+         * itself. A ``tag`` (any string, the empty string included) replaces any
+         * prior event under the same tag; ``std::nullopt`` is untagged.
          * ``on_wall_clock`` interprets ``when`` as an absolute host wall-clock
          * time in a real-time executor and as graph time in simulation. Preserves
          * the start-cycle ``schedule(now())`` source pattern before the node has
          * started.
+         *
+         * Returns whether the wake is pending. A logical-time request that is
+         * not in the future (before the start time during ``start``) is dropped
+         * and reported by returning ``false``; nothing is scheduled and a prior
+         * event under ``tag`` is left as it was. A wall-clock request that is
+         * already due is delivered on the next cycle and returns ``true``.
          */
-        void schedule(DateTime when, std::optional<std::string> tag = std::nullopt,
+        bool schedule(DateTime when, std::optional<std::string> tag = std::nullopt,
                       bool on_wall_clock = false) const;
 
-        /** Schedule the node ``delta`` after the current evaluation time. */
-        void schedule(TimeDelta delta, std::optional<std::string> tag = std::nullopt,
+        /** Schedule the node ``delta`` after the current evaluation time; returns whether it is pending. */
+        bool schedule(TimeDelta delta, std::optional<std::string> tag = std::nullopt,
                       bool on_wall_clock = false) const
         {
             require_state("schedule");
             on_wall_clock = on_wall_clock && supports_wall_clock_;
-            schedule(scheduling_time(on_wall_clock) + delta, std::move(tag), on_wall_clock);
+            return schedule(scheduling_time(on_wall_clock) + delta, std::move(tag), on_wall_clock);
         }
 
         /** Cancel the event registered under ``tag`` (no-op if absent). */
@@ -191,6 +150,8 @@ namespace hgraph
         void advance() const;
 
       private:
+        friend class SingleShotScheduler;
+
         void require_state(const char *what) const
         {
             if (state_ == nullptr)
@@ -207,6 +168,58 @@ namespace hgraph
         bool                started_{true};
         EvaluationClockView wall_clock_{};
         bool                supports_wall_clock_{false};
+    };
+
+    /**
+     * Lightweight one-shot scheduling injectable — the minimal scheduling
+     * surface, intended mainly for ``start``. It offers no cancellation, no
+     * tags, and no "is it scheduled?" query — it merely *marks the node to
+     * evaluate* at now, a delta, or an absolute future time.
+     *
+     * Each request is an untagged event in the node's ``NodeSchedulerState``
+     * (declaring it sets ``uses_scheduler``, exactly like ``NodeScheduler``).
+     * One runtime model: the wake survives an earlier evaluation triggered by
+     * an input, because the runtime re-arms the node from that state after
+     * every evaluation (hgraph#2001). Every requested time fires; an earlier
+     * request does not cancel a later one.
+     *
+     * It is a transparent injectable: it does not appear in the node's signature
+     * (no input/scalar/state/kind effect) and is available to C++ nodes only — a
+     * node may declare it on ``start`` without also declaring it on ``eval``.
+     */
+    class HGRAPH_CLASS_EXPORT SingleShotScheduler
+    {
+      public:
+        SingleShotScheduler() noexcept = default;
+        explicit SingleShotScheduler(NodeScheduler scheduler) noexcept : scheduler_(scheduler) {}
+
+        /** The current evaluation time (the start time when injected on ``start``). */
+        [[nodiscard]] DateTime now() const noexcept { return scheduler_.now(); }
+
+        /**
+         * Mark the node to evaluate in the current cycle. Only meaningful during
+         * ``start``; during ``eval`` the current cycle has passed, so the request
+         * is dropped and ``false`` is returned.
+         */
+        bool schedule_now() const { return schedule(now()); }
+
+        /**
+         * Mark the node to evaluate at absolute time ``when``. Returns whether
+         * the wake is pending: ``false`` when there is no live scheduler state
+         * (a default-constructed view) or when ``when`` is not in the future
+         * (the start time is allowed during ``start``) — the same rule and
+         * report as :cpp:func:`NodeScheduler::schedule`.
+         */
+        bool schedule(DateTime when) const
+        {
+            return scheduler_.state_ != nullptr && scheduler_.schedule(when);
+        }
+
+        /** Mark the node to evaluate ``delta`` after the current time. */
+        bool schedule(TimeDelta delta) const { return schedule(now() + delta); }
+
+      private:
+        NodeScheduler scheduler_{};
     };
 }  // namespace hgraph
 

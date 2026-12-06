@@ -392,14 +392,18 @@ budget and re-bases the grid, replacing old alarms even when one is due in the
 restart cycle. Changing scalar scheduling configuration makes an
 old checkpoint incompatible. Recovery remains simulation-only.
 
-``SingleShotScheduler`` is best effort: its schedules are not saved or recovered,
-and its existing startup behaviour is unchanged. Recovering a native scheduler
+``SingleShotScheduler`` requests are untagged events in the same per-node
+scheduler state (hgraph#2001), so a pending single-shot wake is saved and
+recovered exactly like a ``NodeScheduler`` alarm: it fires at its original
+deadline and replaces the start hook's fresh request. Recovering a native scheduler
 does not recover an operator's private counters or buffers; these still require
 recordable state or explicit checkpoint operations.
 
 Checkpoint wire format 4 adds the scheduler element. Formats 2 and 3 remain
 readable, but contain no scheduler recovery data and retain their previous
-startup behaviour. Rebuild runtime extensions against the updated operations ABI.
+startup behaviour. An event under the empty-string tag is written with an
+additional node flag, which an hgraph release older than that flag refuses
+rather than misreading as untagged. Rebuild runtime extensions against the updated operations ABI.
 
 Supported map and mesh forms write child terminal outputs into owned parent elements; general forwarding-terminal
 variants still require further topology/reference contracts. The separate
