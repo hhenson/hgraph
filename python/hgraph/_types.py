@@ -2788,7 +2788,7 @@ class _TSLMeta(type):
 
 
 class TSL(metaclass=_TSLMeta):
-    """A time-series list. Use a positive Size[N] for a fixed list or Size[-1] for a growing list."""
+    """A time-series list. Use Size[N] (N >= 0) for a fixed list or Size[-1] for a growing list."""
 
 
 class TimeSeriesSchema:

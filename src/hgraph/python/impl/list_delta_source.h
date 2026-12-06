@@ -75,6 +75,8 @@ namespace hgraph::python_bridge
                     if (nb::isinstance<nb::str>(source) || !nb::isinstance<nb::sequence>(source))
                         throw std::invalid_argument("a TSL update requires a sequence or mapping");
                     if (dynamic) size = nb::len(source);
+                    else if (nb::len(source) > bound)
+                        throw std::out_of_range("TSL update outside the declared size");
                     std::size_t index = 0;
                     for (auto item : source) add(nb::int_(index++), item);
                 }

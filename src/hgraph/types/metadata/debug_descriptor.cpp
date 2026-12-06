@@ -380,7 +380,9 @@ namespace hgraph
         if (magic != DEBUG_DYNAMIC_LAYOUT_MAGIC || abi_version != DEBUG_DYNAMIC_LAYOUT_ABI_VERSION ||
             kind_value < static_cast<std::uint8_t>(DebugDynamicKind::Contiguous) ||
             kind_value > static_cast<std::uint8_t>(DebugDynamicKind::StableSlots) || reserved0 != 0 ||
-            (static_cast<std::uint32_t>(flags) & ~KNOWN_DYNAMIC_FLAGS) != 0 || stride == 0)
+            (static_cast<std::uint32_t>(flags) & ~KNOWN_DYNAMIC_FLAGS) != 0)
+            return false;
+        if (stride == 0 && !(kind == DebugDynamicKind::Contiguous && has_flag(flags, DebugDynamicFlags::SizeIsConstant)))
             return false;
         if (has_flag(flags, DebugDynamicFlags::SizeIsConstant) == (size_offset != 0)) return false;
         if (kind == DebugDynamicKind::Contiguous && has_flag(flags, DebugDynamicFlags::DataIsPointerTable))

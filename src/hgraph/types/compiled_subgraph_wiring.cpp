@@ -435,6 +435,7 @@ namespace {
         if (!time_series_value_equivalent(element, zero.schema)) {
             throw std::invalid_argument("reduce_: an ordered fixed list requires a zero of its element type");
         }
+        if (schema->fixed_size() == 0) { return zero; }
         // The operator folds fixed positions, defaulting each invalid position to
         // zero. Its first position is the accumulator, unlike a dynamic fold's seed.
         auto leaf = [&](std::size_t i) {

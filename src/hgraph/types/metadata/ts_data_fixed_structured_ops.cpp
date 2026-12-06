@@ -81,7 +81,8 @@ namespace hgraph::ts_data_plan_factory_detail
         FixedTSDataContext(const TSValueTypeMetaData &schema_, const MemoryUtils::StoragePlan &plan_, TypeRole role_,
                            std::size_t value_offset, std::size_t aux_offset, std::size_t tracking_offset,
                            std::vector<TSRoleTypeRef> element_type_cache,
-                           std::vector<std::size_t> element_data_offset_cache)
+                           std::vector<std::size_t> element_data_offset_cache,
+                           TSRoleTypeRef empty_tsl_element_type = {})
             : schema(&schema_), plan(&plan_), role(role_)
         {
             if (element_type_cache.size() != element_data_offset_cache.size())
@@ -146,6 +147,21 @@ namespace hgraph::ts_data_plan_factory_detail
             }
             if (schema->kind == TSTypeKind::TSL)
             {
+                if (element_type_cache.empty())
+                {
+                    if (!empty_tsl_element_type)
+                    {
+                        throw std::logic_error("TSDataPlanFactory: fixed TSL element binding is not resolved");
+                    }
+                    const auto &indexed_table  = *empty_tsl_element_type.ops();
+                    const auto *indexed_layout = indexed_table.layout_impl(indexed_table.context);
+                    if (indexed_layout == nullptr)
+                    {
+                        throw std::logic_error("TSDataPlanFactory: fixed TSL element layout is not resolved");
+                    }
+                    list_layout.element_type   = empty_tsl_element_type;
+                    list_layout.element_layout = indexed_layout;
+                }
                 configure_list_layout(aux_offset, element_type_cache.size());
             }
 
@@ -564,6 +580,7 @@ namespace hgraph::ts_data_plan_factory_detail
         {
             if (!fixed_has_current_value(context, memory)) { return false; }
             const auto *state = ctx(context);
+            if (state->element_count() == 0) { return true; }
             const auto has_value = [&](std::size_t i) {
                 const auto &ops = child_ops(state->element_type(i));
                 return ops.has_current_value_impl(ops.context, child_data(state, memory, i));
@@ -1593,6 +1610,13 @@ namespace hgraph::ts_data_plan_factory_detail
                 throw std::invalid_argument("fixed TSData copy source has the wrong child count");
             }
 
+            if (state->element_count() == 0)
+            {
+                if (fixed_has_current_value(context, memory)) { return false; }
+                fixed_mutable_tracking(context, memory)->last_empty_delta_time = modified_time;
+                return true;
+            }
+
             bool newly_modified = false;
             for (std::size_t index = 0; index < state->element_count(); ++index)
             {
@@ -1647,6 +1671,13 @@ namespace hgraph::ts_data_plan_factory_detail
                 throw std::invalid_argument("fixed TSData move source has the wrong child count");
             }
 
+            if (state->element_count() == 0)
+            {
+                if (fixed_has_current_value(context, memory)) { return false; }
+                fixed_mutable_tracking(context, memory)->last_empty_delta_time = modified_time;
+                return true;
+            }
+
             for (std::size_t index = 0; index < state->element_count(); ++index)
             {
                 auto source_value = source_values.at(index);
@@ -1699,6 +1730,7 @@ namespace hgraph::ts_data_plan_factory_detail
         std::size_t                     value_offset{0};
         std::size_t                     aux_offset{0};
         std::size_t                     tracking_offset{0};
+        const TypeRecord               *empty_tsl_element_type{nullptr};
 
         [[nodiscard]] bool operator==(const FixedTSDataContextKey &) const noexcept = default;
     };
@@ -1713,6 +1745,7 @@ namespace hgraph::ts_data_plan_factory_detail
             seed      = combine_hash(seed, key.value_offset);
             seed      = combine_hash(seed, key.aux_offset);
             seed      = combine_hash(seed, key.tracking_offset);
+            seed      = combine_hash(seed, std::hash<const TypeRecord *>{}(key.empty_tsl_element_type));
             return seed;
         }
     };
@@ -1738,18 +1771,21 @@ namespace hgraph::ts_data_plan_factory_detail
                                                             std::size_t value_offset, std::size_t aux_offset,
                                                             std::size_t tracking_offset,
                                                             std::vector<TSRoleTypeRef> element_types,
-                                                            std::vector<std::size_t> element_data_offsets)
+                                                            std::vector<std::size_t> element_data_offsets,
+                                                            TSRoleTypeRef empty_tsl_element_type)
     {
         std::lock_guard lock(fixed_ts_data_context_mutex());
         auto                       &contexts = fixed_ts_data_contexts();
-        const FixedTSDataContextKey key{&schema, &plan, role, value_offset, aux_offset, tracking_offset};
+        const FixedTSDataContextKey key{&schema, &plan, role, value_offset, aux_offset, tracking_offset,
+                                        empty_tsl_element_type.record()};
         if (const auto it = contexts.find(key); it != contexts.end())
         {
             return *it->second;
         }
 
         auto  context = std::make_unique<FixedTSDataContext>(schema, plan, role, value_offset, aux_offset, tracking_offset,
-                                                             std::move(element_types), std::move(element_data_offsets));
+                                                             std::move(element_types), std::move(element_data_offsets),
+                                                             empty_tsl_element_type);
         auto *result  = context.get();
         contexts.emplace(key, std::move(context));
         result->bind_surfaces();
@@ -1762,11 +1798,12 @@ namespace hgraph::ts_data_plan_factory_detail
                                                                 std::size_t value_offset, std::size_t aux_offset,
                                                                 std::size_t tracking_offset,
                                                                 std::vector<TSRoleTypeRef> element_types,
-                                                                std::vector<std::size_t> element_data_offsets)
+                                                                std::vector<std::size_t> element_data_offsets,
+                                                                TSRoleTypeRef empty_tsl_element_type)
     {
         auto &context =
             fixed_ts_data_context(schema, plan, role, value_offset, aux_offset, tracking_offset, std::move(element_types),
-                                  std::move(element_data_offsets));
+                                  std::move(element_data_offsets), empty_tsl_element_type);
         return context.ops;
     }
 

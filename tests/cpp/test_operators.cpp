@@ -1147,14 +1147,19 @@ TEST_CASE("operators: native concrete TypePatterns lower recursively")
     ResolutionMap unbounded_list_match;
     REQUIRE(ts_pattern_match(list_pattern, ts_type<TSL<TS<Int>>>(), unbounded_list_match));
 
-    CHECK_THROWS_AS((to_pattern<TSL<TS<Int>, 0>>()), std::invalid_argument);
+    const TypePattern fixed_empty_pattern = to_pattern<TSL<TS<Int>, 0>>();
+    CHECK(ts_pattern_to_string(fixed_empty_pattern) == "TSL[TS[int], 0]");
+    ResolutionMap fixed_empty_match;
+    REQUIRE(ts_pattern_match(fixed_empty_pattern, ts_type<TSL<TS<Int>, 0>>(), fixed_empty_match));
+    ResolutionMap nonempty_mismatch;
+    CHECK_FALSE(ts_pattern_match(fixed_empty_pattern, ts_type<TSL<TS<Int>, 2>>(), nonempty_mismatch));
     ResolutionMap zero_size;
     zero_size.bind_size("N", 0);
     const auto sized_list = to_pattern<TSL<TS<Int>, SIZE<"N">>>();
-    CHECK_THROWS_AS(ts_pattern_resolve(sized_list, zero_size), std::invalid_argument);
+    CHECK(ts_pattern_resolve(sized_list, zero_size) == ts_type<TSL<TS<Int>, 0>>());
     const auto generic_list = to_pattern<TSL<TsVar<"Element">, SIZE<"N">>>();
-    CHECK_THROWS_AS(substitute_size_patterns(generic_list, {{"N", DimensionPattern::fixed(0)}}),
-                    std::invalid_argument);
+    const auto substituted  = substitute_size_patterns(generic_list, {{"N", DimensionPattern::fixed(0)}});
+    CHECK(ts_pattern_to_string(substituted) == "TSL[~Element, 0]");
 
     ResolutionMap list_mismatch;
     CHECK_FALSE(ts_pattern_match(list_pattern, ts_type<TSL<TS<Float>, 2>>(), list_mismatch));

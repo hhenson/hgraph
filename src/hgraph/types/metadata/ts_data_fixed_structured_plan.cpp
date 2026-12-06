@@ -529,12 +529,20 @@ namespace hgraph::ts_data_plan_factory_detail
             element_data_offsets.push_back(child_type.plan() == &root_plan ? 0 : child_aux_offset);
             element_types.push_back(child_type);
         }
+        TSRoleTypeRef empty_tsl_element_type{};
+        if (schema.kind == TSTypeKind::TSL && count == 0)
+        {
+            const auto *element_schema = schema.element_ts();
+            if (element_schema == nullptr)
+                throw std::logic_error("embedded fixed TSL element schema is not resolved");
+            empty_tsl_element_type = standalone_ts_storage_type(*element_schema, role);
+        }
         // Pointer binding: the returned reference is to an interned long-lived context, but
         // GCC's -Wdangling-reference heuristic flags a reference bound from a call that also
         // receives temporaries (the moved vectors).
         const auto *ops = &fixed_structured_ts_data_ops(schema, root_plan, role, value_offset, aux_offset,
                                                         tracking_offset, std::move(element_types),
-                                                        std::move(element_data_offsets));
+                                                        std::move(element_data_offsets), empty_tsl_element_type);
         return TSRoleTypeRef{
             intern_ts_type(schema, role, root_plan, *ops, fixed_record_label(schema, role, root_record))};
     }

@@ -935,6 +935,24 @@ TEST_CASE("reduce: small sizes lay out as a linear chain")
                  values<Int>(6, 60));
 }
 
+TEST_CASE("reduce: a zero-element fixed TSL reduces to zero")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    CHECK_OUTPUT((eval_node<stdlib::reduce_, TSL<TS<Int>, 0>>(
+                     fn<stdlib::add_>(),
+                     values<Value>(list_delta<TS<Int>>({})),
+                     Int{42})),
+                 values<Int>(42));
+    CHECK_OUTPUT((eval_node<stdlib::reduce_, TSL<TS<Int>, 0>>(
+                     fn<stdlib::add_>(),
+                     values<Value>(list_delta<TS<Int>>({})),
+                     values<Int>(42),
+                     false)),
+                 values<Int>(42));
+}
+
 TEST_CASE("reduce: a single-element TSL reduces to the element itself")
 {
     using namespace hgraph;

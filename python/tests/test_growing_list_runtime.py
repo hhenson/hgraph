@@ -375,3 +375,47 @@ def test_unannotated_value_returning_graph_still_produces_a_mapped_list():
         return map_(twice, items)
 
     assert eval_node(run, [(2, 3)]) == [TSLDelta({0: 4, 1: 6}, size_modified=2)]
+
+
+def test_fixed_zero_tsl_build_empty_publication_and_bounds():
+    FixedEmpty = TSL[TS[int], Size[0]]
+    assert FixedEmpty.handle.is_tsl
+    assert FixedEmpty.handle.is_fixed_tsl
+    assert FixedEmpty.handle.fixed_size == 0
+
+    observed = []
+
+    @compute_node
+    def publish(step: TS[int]) -> FixedEmpty:
+        return [(), [], {}, TSLDelta(), None][step.value]
+
+    @compute_node(valid=())
+    def inspect(items: FixedEmpty, step: TS[int]) -> TS[int]:
+        observed.append((items.valid, items.all_valid, items.modified, len(items), items.value))
+        with pytest.raises(IndexError):
+            _ = items[0]
+        return step.value
+
+    @graph
+    def run(step: TS[int]) -> TS[int]:
+        return inspect(publish(step), step)
+
+    assert eval_node(run, list(range(5))) == list(range(5))
+    assert observed == [
+        (True, True, True, 0, ()),
+        (True, True, False, 0, ()),
+        (True, True, False, 0, ()),
+        (True, True, False, 0, ()),
+        (True, True, False, 0, ()),
+    ]
+
+    @graph
+    def identity(items: FixedEmpty) -> FixedEmpty:
+        return items
+
+    assert eval_node(identity, [(), (), TSLDelta(), None]) == [TSLDelta(), None, None, None]
+
+    # Bounds enforcement: out-of-range element updates, removals, resizes, and non-empty sequences fail.
+    for bad in [(1,), (None,), {0: 1}, {0: REMOVE}, TSLDelta(size_modified=0), TSLDelta(size_modified=1)]:
+        with pytest.raises((IndexError, ValueError)):
+            eval_node(identity, [bad])

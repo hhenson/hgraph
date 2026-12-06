@@ -695,6 +695,9 @@ namespace hgraph::python_bridge
                 if (index < list.size()) static_cast<void>(list.at(index).begin_mutation(output.evaluation_time()).invalidate());
             }
             for (auto [key, item] : delta.modified) child_ops.apply_result_impl(list.at(nb::cast<std::size_t>(key)), borrow(item));
+            if (!schema.is_unbounded_tsl() && schema.fixed_size() == 0 && !output.valid()) {
+                output.data_view().begin_mutation(output.evaluation_time()).mark_empty_delta();
+            }
         }
 
         [[nodiscard]] bool positional_bundle(nb::handle source)

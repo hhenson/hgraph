@@ -543,6 +543,10 @@ namespace hgraph
             {
                 list_out.resize(source_values.size());
             }
+            else if (schema->fixed_size() == 0 && !out.valid())
+            {
+                out.data_view().begin_mutation(out.evaluation_time()).mark_empty_delta();
+            }
 
             for (std::size_t index = 0; index < source_values.size(); ++index)
             {
@@ -764,9 +768,11 @@ namespace hgraph
             if (!input.valid()) return false;
             if (input.delta_is_sampled_rebind() || input.data_view().tracking().last_empty_delta_time == input.evaluation_time())
                 return true;
-            // A forwarded valid empty list can tick without a local structural window.
-            return input.schema()->is_unbounded_tsl() &&
-                   input.data_view().as_list().structural_delta(input.evaluation_time()).time == MIN_DT;
+            // A valid empty list with no local structural window (forwarded growing
+            // list or fixed size-0 list) ticks with an observable empty delta.
+            return (input.schema()->is_unbounded_tsl() &&
+                    input.data_view().as_list().structural_delta(input.evaluation_time()).time == MIN_DT) ||
+                   (!input.schema()->is_unbounded_tsl() && input.schema()->fixed_size() == 0);
         }
 
         [[nodiscard]] bool observable_bundle(const TSInputView &input,
@@ -1158,7 +1164,7 @@ namespace hgraph
             {
                 auto mutation = target.begin_mutation(target.evaluation_time());
                 static_cast<void>(mutation.copy_value_from(source.value()));
-                if (resizable) { mutation.mark_empty_delta(); }
+                if (resizable || target.schema()->kind == TSTypeKind::TSL) { mutation.mark_empty_delta(); }
                 else if (options.sample_all) { mutation.mark_modified(); }
             }
         }
@@ -1842,11 +1848,19 @@ namespace hgraph
             if (!delta.has_value()) return false;
             auto            list = out.as_list();
             const ListPatch patch{delta, list};
-            if (patch.has_updates() || (patch.size && *patch.size != list.size())) return true;
             if (patch.removed) {
                 for (auto key : *patch.removed) {
                     const auto index = key.checked_as<Int>();
                     if (index < 0) throw std::out_of_range("a TSL index must be non-negative");
+                    if (!list.schema()->is_unbounded_tsl() &&
+                        static_cast<std::size_t>(index) >= list.schema()->fixed_size())
+                        throw std::out_of_range("TSL removal outside the declared size");
+                }
+            }
+            if (patch.has_updates() || (patch.size && *patch.size != list.size())) return true;
+            if (patch.removed) {
+                for (auto key : *patch.removed) {
+                    const auto index = key.checked_as<Int>();
                     if (static_cast<std::size_t>(index) < list.size() && list.at(index).valid()) return true;
                 }
             }

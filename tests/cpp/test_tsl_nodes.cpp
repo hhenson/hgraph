@@ -5,13 +5,17 @@
 // via Value::equals. Covers fixed and dynamic lists, scalar children (TS), and a
 // nested set child (TSS).
 
+#include <hgraph/lib/std/operators/collection.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/lib/testing/record_replay.h>
 #include <hgraph/runtime/runtime.h>
 #include <hgraph/types/graph_wiring.h>
 #include <hgraph/types/metadata/type_registry.h>
+#include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/static_node.h>
+#include <hgraph/types/time_series/output_mutation.h>
+#include <hgraph/types/time_series/ts_delta.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -330,4 +334,110 @@ TEST_CASE("tsl: a TSL<TSS> executes end-to-end (replay -> record round-trips lis
                  {list_delta<TSS<Int>>({{0, set_delta<Int>({1, 2}, {})}, {1, set_delta<Int>({9}, {})}}),
                   list_delta<TSS<Int>>({{1, set_delta<Int>({8}, {9})}}),
                   list_delta<TSS<Int>>({{0, set_delta<Int>({3}, {1})}})});
+}
+
+namespace
+{
+    struct PublishFixedEmptyList
+    {
+        static constexpr auto name = "tsl_publish_fixed_empty";
+        static void eval(In<"step", TS<Int>> step, Out<TSL<TS<Int>, 0>> out)
+        {
+            const auto now = out.evaluation_time();
+            const Value empty_list{ValuePlanFactory::instance().type_for(
+                schema_descriptor<TSL<TS<Int>, 0>>::ts_meta()->value_schema)};
+            if (step.value() == 0 || step.value() == 1)
+            {
+                apply_current_value(out.base(), empty_list.view());
+            }
+            else if (step.value() == 2)
+            {
+                CHECK(out.base().begin_mutation(now).invalidate());
+            }
+            else if (step.value() == 3)
+            {
+                out.base().data_view().begin_mutation(now).mark_empty_delta();
+            }
+        }
+    };
+
+    struct InspectFixedEmptyList
+    {
+        static constexpr auto name = "tsl_inspect_fixed_empty";
+        static void eval(In<"items", TSL<TS<Int>, 0>, InputValidity::Unchecked> items, In<"step", TS<Int>> step, Out<TS<Int>> out)
+        {
+            CHECK(items.size() == 0);
+            CHECK(items.empty());
+            CHECK_THROWS_AS(items[0], std::out_of_range);
+            const Int code = (items.valid() ? 1 : 0) + (items.all_valid() ? 2 : 0) + (items.modified() ? 4 : 0);
+            out.set(step.value() * 10 + code);
+        }
+    };
+
+    struct FixedEmptyListRoundTripG
+    {
+        static constexpr auto name = "tsl_fixed_empty_round_trip_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            auto published = wire<PublishFixedEmptyList>(w, step);
+            return wire<InspectFixedEmptyList>(w, published, step);
+        }
+    };
+
+    struct FixedEmptyBypass
+    {
+        static constexpr auto name = "tsl_fixed_empty_bypass";
+        static void eval(In<"values", TSL<TS<Int>, 0>> values, In<"tick", TS<Int>> tick, Out<TS<Int>> out)
+        {
+            CHECK(values.valid());
+            CHECK(values.all_valid());
+            CHECK(values.empty());
+            CHECK(values.size() == 0);
+            out.set(tick.value());
+        }
+    };
+
+    struct FixedEmptyToTslG
+    {
+        static constexpr auto name = "tsl_fixed_empty_to_tsl_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> tick)
+        {
+            auto empty_tsl = stdlib::to_tsl<TSL<TS<Int>, 0>>(w);
+            return wire<InspectFixedEmptyList>(w, empty_tsl, tick);
+        }
+    };
+
+    struct FixedEmptyIdentityG
+    {
+        static constexpr auto name = "tsl_fixed_empty_identity_g";
+        static Port<TSL<TS<Int>, 0>> compose(Wiring &, Port<TSL<TS<Int>, 0>> items) { return items; }
+    };
+}  // namespace
+
+TEST_CASE("tsl: fixed size-0 list builds, publishes empty ticks once, and enforces bounds in graphs")
+{
+    // Producer publishes empty on step 0 (valid+all_valid+modified = 7), repeats on step 1
+    // (quiet: valid+all_valid = 3), invalidates on step 2 (invalid = 0), re-publishes on step 3 (7).
+    CHECK_OUTPUT(testing::eval_node<FixedEmptyListRoundTripG>(values<Int>(0, 1, 2, 3)),
+                 values<Int>(7, 13, 20, 37));
+
+    // Replay into a node requiring a valid TSL<TS<Int>, 0> alongside a scalar tick (hgl-compiler#829 shape).
+    CHECK_OUTPUT(testing::eval_node<FixedEmptyBypass>(values<Value>(list_delta<TS<Int>>({})), values<Int>(5)),
+                 values<Int>(5));
+
+    // Dense replay/record round-trip: first empty delta publishes, repeat stays quiet.
+    const auto empty = list_delta<TS<Int>>({});
+    CHECK_OUTPUT(testing::eval_node<FixedEmptyIdentityG>(values<Value>(empty, empty, none)),
+                 values<Value>(empty, none, none));
+
+    // Structural to_tsl<TSL<TS<Int>, 0>>(w) wires a non-peered fixed empty list.
+    CHECK_OUTPUT(testing::eval_node<FixedEmptyToTslG>(values<Int>(1)), values<Int>(10));
+
+    // Bounds check via output_mutation::invalidate.
+    const auto *schema = schema_descriptor<TSL<TS<Int>, 0>>::ts_meta();
+    TSOutput owner{schema};
+    Out<TSL<TS<Int>, 0>> typed_out{owner.view(MIN_ST), MIN_ST};
+    CHECK_THROWS_AS(typed_out[0], std::out_of_range);
+    CHECK_THROWS_AS(typed_out.resize(0), std::logic_error);
+    CHECK_THROWS_AS(hgraph::invalidate(typed_out, 0), std::out_of_range);
 }

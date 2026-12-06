@@ -443,7 +443,8 @@ namespace hgraph::stdlib
     template <typename OutOrElementSchema = void, typename... Ports>
     [[nodiscard]] auto to_tsl(Wiring &w, const Ports &...ports)
     {
-        static_assert(sizeof...(Ports) > 0, "to_tsl requires at least one input");
+        static_assert(sizeof...(Ports) > 0 || !std::is_void_v<OutOrElementSchema>,
+                      "to_tsl requires at least one input or an explicit element/TSL schema");
         static_assert((graph_wiring_detail::is_port<std::remove_cvref_t<Ports>>::value && ...),
                       "to_tsl inputs must be time-series Ports");
 

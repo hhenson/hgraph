@@ -323,6 +323,7 @@ namespace hgraph::stdlib
             const TSValueTypeMetaData *schema  = ts.schema;
             const TSValueTypeMetaData *element = schema->element_ts();
             const std::size_t          size    = schema->fixed_size();
+            if (size == 0) { return zero; }
 
             const auto ts_arg = [](WiringPortRef ref) {
                 WiringArg arg;
