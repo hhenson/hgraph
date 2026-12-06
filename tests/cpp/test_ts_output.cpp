@@ -2010,6 +2010,148 @@ TEST_CASE("TSD key erased and restored within one cycle is reported modified")
     }
 }
 
+// Issue #2005: a TSD output whose writes cancel out to an empty net delta in
+// one evaluation must not tick (neither the dictionary nor its key set), and
+// freshly added child slots removed in the same cycle are reclaimed immediately.
+TEST_CASE("TSD same-cycle add then erase cancels without ticking or retaining child slots")
+{
+    using namespace hgraph;
+
+    auto       &registry    = TypeRegistry::instance();
+    const auto *integer     = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts_integer  = registry.ts(integer);
+    const auto *dict_schema = registry.tsd(integer, ts_integer);
+    const auto *nested_schema = registry.tsd(integer, dict_schema);
+
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + TimeDelta{1};
+    const auto t3 = t2 + TimeDelta{1};
+
+    SECTION("already-valid flat TSD rewinds clock and reclaims the cancelled slot")
+    {
+        TSOutput output{*dict_schema};
+        Value    held_key{std::int32_t{1}};
+        Value    held_val{std::int32_t{10}};
+        Value    tmp_key{std::int32_t{7}};
+        Value    tmp_val{std::int32_t{99}};
+
+        {
+            auto view = output.view(t1);
+            view.as_dict().begin_mutation(t1).set(held_key.view(), held_val.view());
+        }
+
+        std::size_t tmp_slot = TS_DATA_NO_CHILD_ID;
+        {
+            auto view = output.view(t2);
+            auto dict = view.data_view().as_dict();
+            auto mut  = dict.begin_mutation(t2);
+            mut.set(tmp_key.view(), tmp_val.view());
+            tmp_slot = dict.find_slot(tmp_key.view());
+            REQUIRE(tmp_slot != TS_DATA_NO_CHILD_ID);
+            REQUIRE(dict.modified(t2));
+            REQUIRE(mut.erase(tmp_key.view()));
+        }
+
+        auto after = output.view(t2);
+        auto dict  = after.data_view().as_dict();
+        CHECK_FALSE(after.modified());
+        CHECK(after.last_modified_time() == t1);
+        CHECK_FALSE(dict.key_set().modified(t2));
+        CHECK(dict.key_set().last_modified_time() == t1);
+        CHECK_FALSE(dict.contains(tmp_key.view()));
+        CHECK_FALSE(dict.slot_occupied(tmp_slot));
+        CHECK(dict.contains(held_key.view()));
+        CHECK(dict.at(held_key.view()).value().checked_as<std::int32_t>() == 10);
+        CHECK(range_count(dict.added_keys()) == 0);
+        CHECK(range_count(dict.removed_keys()) == 0);
+        CHECK(range_count(dict.modified_items(t2)) == 0);
+
+        // Mixed: updating a held key while cancelling a transient key ticks the
+        // dictionary for the held key without ticking key_set.
+        Value held_val2{std::int32_t{11}};
+        {
+            auto view = output.view(t3);
+            auto mut  = view.data_view().as_dict().begin_mutation(t3);
+            mut.set(held_key.view(), held_val2.view());
+            mut.set(tmp_key.view(), tmp_val.view());
+            REQUIRE(mut.erase(tmp_key.view()));
+        }
+        auto mixed = output.view(t3);
+        auto mdict = mixed.data_view().as_dict();
+        CHECK(mixed.modified());
+        CHECK(mixed.last_modified_time() == t3);
+        CHECK_FALSE(mdict.key_set().modified(t3));
+        CHECK(mdict.key_set().last_modified_time() == t1);
+        CHECK(range_count(mdict.added_keys()) == 0);
+        CHECK(range_count(mdict.removed_keys()) == 0);
+        CHECK(range_count(mdict.modified_items(t3)) == 1);
+    }
+
+    SECTION("nested TSD inner cancellation rewinds outer and outer erase reclaims nested child")
+    {
+        TSOutput output{*nested_schema};
+        Value    outer1{std::int32_t{1}};
+        Value    outer2{std::int32_t{2}};
+        Value    inner10{std::int32_t{10}};
+        Value    inner20{std::int32_t{20}};
+        Value    v100{std::int32_t{100}};
+        Value    v200{std::int32_t{200}};
+
+        {
+            auto view  = output.view(t1);
+            auto outer = view.data_view().as_dict().begin_mutation(t1);
+            auto inner_view = outer.at(outer1.view());
+            inner_view.as_dict().begin_mutation(t1).set(inner10.view(), v100.view());
+        }
+
+        // Inner add+erase inside a held outer key rewinds both inner and outer.
+        {
+            auto view       = output.view(t2);
+            auto outer      = view.data_view().as_dict();
+            auto inner_view = outer.at(outer1.view());
+            auto inner      = inner_view.as_dict().begin_mutation(t2);
+            inner.set(inner20.view(), v200.view());
+            REQUIRE(inner.erase(inner20.view()));
+        }
+        {
+            auto after = output.view(t2);
+            auto outer = after.data_view().as_dict();
+            CHECK_FALSE(after.modified());
+            CHECK(after.last_modified_time() == t1);
+            CHECK_FALSE(outer.at(outer1.view()).modified(t2));
+            CHECK(outer.at(outer1.view()).last_modified_time() == t1);
+        }
+
+        // Outer add + inner write + outer erase reclaims the nested child slot so
+        // re-adding outer2 in the same cycle starts clean without leaking inner10.
+        {
+            auto view        = output.view(t2);
+            auto outer       = view.data_view().as_dict().begin_mutation(t2);
+            auto inner2_view = outer.at(outer2.view());
+            inner2_view.as_dict().begin_mutation(t2).set(inner10.view(), v100.view());
+            const auto outer2_slot = outer.find_slot(outer2.view());
+            REQUIRE(outer2_slot != TS_DATA_NO_CHILD_ID);
+            REQUIRE(outer.erase(outer2.view()));
+            CHECK_FALSE(output.view(t2).modified());
+            CHECK(output.view(t2).last_modified_time() == t1);
+            CHECK_FALSE(outer.slot_occupied(outer2_slot));
+
+            auto inner2_fresh = outer.at(outer2.view());
+            inner2_fresh.as_dict().begin_mutation(t2).set(inner20.view(), v200.view());
+        }
+        {
+            auto after       = output.view(t2);
+            auto outer       = after.data_view().as_dict();
+            auto inner2_view = outer.at(outer2.view());
+            auto inner2      = inner2_view.as_dict();
+            CHECK(after.modified());
+            CHECK_FALSE(inner2.contains(inner10.view()));
+            REQUIRE(inner2.contains(inner20.view()));
+            CHECK(inner2.at(inner20.view()).value().checked_as<std::int32_t>() == 200);
+        }
+    }
+}
+
 TEST_CASE("dynamic TSL forwarding resize publishes empty and rejects unbound targets")
 {
     using namespace hgraph;

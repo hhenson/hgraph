@@ -162,6 +162,7 @@ namespace hgraph::detail
         [[nodiscard]] const TSDataTracking &key_set_tracking() const;
         [[nodiscard]] TSDataTracking &mutable_key_set_tracking();
         void record_key_set_modified(DateTime modified_time);
+        void sync_key_set_clock_from_target(DateTime target_key_set_time, DateTime modified_time);
         void key_set_source_invalidated(const TSDataTracking *source) noexcept;
         [[nodiscard]] TSInputTargetActiveNode &root_node();
         [[nodiscard]] TSInputTargetActiveNode &child_node(TSInputTargetActiveNode *parent, std::size_t slot);

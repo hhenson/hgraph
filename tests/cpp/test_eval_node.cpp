@@ -327,6 +327,289 @@ namespace
         }
     };
 
+    struct CancelDictWrites
+    {
+        static constexpr auto name = "eval_cancel_dict_writes";
+        static void           eval(In<"step", TS<Int>> step, Out<TSD<Str, TS<Int>>> out)
+        {
+            switch (step.value())
+            {
+            case 1:
+                out.set(Str{"held"}, Int{10});
+                return;
+            case 2:
+                out.set(Str{"tmp"}, Int{1});
+                REQUIRE(out.erase(Str{"tmp"}));
+                return;
+            case 3:
+                out.set(Str{"a"}, Int{1});
+                out.set(Str{"b"}, Int{2});
+                REQUIRE(out.erase(Str{"a"}));
+                REQUIRE(out.erase(Str{"b"}));
+                return;
+            case 4:
+                out.set(Str{"held"}, Int{20});
+                out.set(Str{"tmp"}, Int{3});
+                REQUIRE(out.erase(Str{"tmp"}));
+                return;
+            case 5:
+                out.set(Str{"tmp"}, Int{4});
+                REQUIRE(out.erase(Str{"tmp"}));
+                out.set(Str{"tmp"}, Int{5});
+                REQUIRE(out.erase(Str{"tmp"}));
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    struct DictWakeProbe
+    {
+        static constexpr auto name = "eval_dict_wake_probe";
+        static void           eval(In<"dict", TSD<Str, TS<Int>>, InputValidity::Unchecked> dict,
+                                   State<Int> wakes, Out<TS<Int>> out)
+        {
+            wakes.set(wakes.get() + 1);
+            REQUIRE(dict.valid());
+            REQUIRE(dict.modified());
+            out.set(wakes.get());
+        }
+    };
+
+    struct KeySetWakeProbe
+    {
+        static constexpr auto name = "eval_key_set_wake_probe";
+        static void           eval(In<"dict", TSD<Str, TS<Int>>, InputActivity::Structural, InputValidity::Unchecked> dict,
+                                   State<Int> wakes, Out<TS<Int>> out)
+        {
+            wakes.set(wakes.get() + 1);
+            REQUIRE(dict.valid());
+            REQUIRE(dict.data_view().key_set().modified(dict.evaluation_time()));
+            out.set(wakes.get());
+        }
+    };
+
+    struct ObserveCancelDictWakeGraph
+    {
+        static constexpr auto name = "eval_observe_cancel_dict_wake_graph";
+        static Port<TS<Int>>  compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<DictWakeProbe>(w, wire<CancelDictWrites>(w, step));
+        }
+    };
+
+    struct ObserveCancelKeySetWakeGraph
+    {
+        static constexpr auto name = "eval_observe_cancel_key_set_wake_graph";
+        static Port<TS<Int>>  compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<KeySetWakeProbe>(w, wire<CancelDictWrites>(w, step));
+        }
+    };
+
+    using NestedIntDict = TSD<Int, TSD<Int, TS<Int>>>;
+
+    struct CancelNestedDictWrites
+    {
+        static constexpr auto name = "eval_cancel_nested_dict_writes";
+        static void           eval(In<"step", TS<Int>> step, Out<NestedIntDict> out)
+        {
+            switch (step.value())
+            {
+            case 1:
+                out[Int{5}][Int{1}].set(Int{3});
+                return;
+            case 2:
+                out[Int{5}][Int{8}].set(Int{2});
+                REQUIRE(out[Int{5}].erase(Int{8}));
+                return;
+            case 3:
+                out[Int{9}][Int{1}].set(Int{10});
+                REQUIRE(out.erase(Int{9}));
+                return;
+            case 4:
+                out[Int{5}][Int{1}].set(Int{3});
+                out[Int{5}][Int{8}].set(Int{2});
+                REQUIRE(out[Int{5}].erase(Int{8}));
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    struct NestedDictWakeProbe
+    {
+        static constexpr auto name = "eval_nested_dict_wake_probe";
+        static void           eval(In<"dict", NestedIntDict, InputValidity::Unchecked> dict,
+                                   State<Int> wakes, Out<TS<Int>> out)
+        {
+            wakes.set(wakes.get() + 1);
+            REQUIRE(dict.valid());
+            REQUIRE(dict.modified());
+            out.set(wakes.get());
+        }
+    };
+
+    struct ObserveCancelNestedDictWakeGraph
+    {
+        static constexpr auto name = "eval_observe_cancel_nested_dict_wake_graph";
+        static Port<TS<Int>>  compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<NestedDictWakeProbe>(w, wire<CancelNestedDictWrites>(w, step));
+        }
+    };
+
+    using DictCarrierBundle = TSB<"DictCarrierBundle",
+                                  Field<"book", TSD<Str, TS<Int>>>,
+                                  Field<"count", TS<Int>>>;
+
+    struct CancelBundleDictWrites
+    {
+        static constexpr auto name = "eval_cancel_bundle_dict_writes";
+        static void           eval(In<"step", TS<Int>> step, Out<DictCarrierBundle> out)
+        {
+            switch (step.value())
+            {
+            case 1:
+                out.field<"book">().set(Str{"held"}, Int{10});
+                out.field<"count">().set(Int{1});
+                return;
+            case 2:
+                out.field<"book">().set(Str{"tmp"}, Int{1});
+                REQUIRE(out.field<"book">().erase(Str{"tmp"}));
+                return;
+            case 3:
+                out.field<"book">().set(Str{"tmp"}, Int{2});
+                REQUIRE(out.field<"book">().erase(Str{"tmp"}));
+                out.field<"count">().set(Int{2});
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    struct BundleDictWakeProbe
+    {
+        static constexpr auto name = "eval_bundle_dict_wake_probe";
+        static void           eval(In<"bundle", DictCarrierBundle, InputValidity::Unchecked> bundle,
+                                   Out<TS<Str>> out)
+        {
+            REQUIRE(bundle.valid());
+            REQUIRE(bundle.modified());
+            out.set(Str{bundle.field<"book">().modified() ? "book+" : "book-"} +
+                    Str{bundle.field<"count">().modified() ? "count+" : "count-"});
+        }
+    };
+
+    struct ObserveCancelBundleDictGraph
+    {
+        static constexpr auto name = "eval_observe_cancel_bundle_dict_graph";
+        static Port<TS<Str>>  compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<BundleDictWakeProbe>(w, wire<CancelBundleDictWrites>(w, step));
+        }
+    };
+
+    using FixedDictList   = TSL<TSD<Str, TS<Int>>, 2>;
+    using DynamicDictList = TSL<TSD<Str, TS<Int>>>;
+
+    struct CancelFixedListDictWrites
+    {
+        static constexpr auto name = "eval_cancel_fixed_list_dict_writes";
+        static void           eval(In<"step", TS<Int>> step, Out<FixedDictList> out)
+        {
+            switch (step.value())
+            {
+            case 1:
+                out[0].set(Str{"held"}, Int{10});
+                out[1].set(Str{"keep"}, Int{1});
+                return;
+            case 2:
+                out[0].set(Str{"tmp"}, Int{1});
+                REQUIRE(out[0].erase(Str{"tmp"}));
+                return;
+            case 3:
+                out[0].set(Str{"tmp"}, Int{2});
+                REQUIRE(out[0].erase(Str{"tmp"}));
+                out[1].set(Str{"keep"}, Int{2});
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    struct FixedListDictWakeProbe
+    {
+        static constexpr auto name = "eval_fixed_list_dict_wake_probe";
+        static void           eval(In<"list", FixedDictList, InputValidity::Unchecked> list,
+                                   Out<TS<Str>> out)
+        {
+            REQUIRE(list.valid());
+            REQUIRE(list.modified());
+            out.set(Str{list[0].modified() ? "0+" : "0-"} + Str{list[1].modified() ? "1+" : "1-"});
+        }
+    };
+
+    struct ObserveCancelFixedListDictGraph
+    {
+        static constexpr auto name = "eval_observe_cancel_fixed_list_dict_graph";
+        static Port<TS<Str>>  compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<FixedListDictWakeProbe>(w, wire<CancelFixedListDictWrites>(w, step));
+        }
+    };
+
+    struct CancelDynamicListDictWrites
+    {
+        static constexpr auto name = "eval_cancel_dynamic_list_dict_writes";
+        static void           eval(In<"step", TS<Int>> step, Out<DynamicDictList> out)
+        {
+            switch (step.value())
+            {
+            case 1:
+                out[0].set(Str{"held"}, Int{10});
+                out[1].set(Str{"keep"}, Int{1});
+                return;
+            case 2:
+                out[0].set(Str{"tmp"}, Int{1});
+                REQUIRE(out[0].erase(Str{"tmp"}));
+                return;
+            case 3:
+                out[0].set(Str{"tmp"}, Int{2});
+                REQUIRE(out[0].erase(Str{"tmp"}));
+                out[1].set(Str{"keep"}, Int{2});
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    struct DynamicListDictWakeProbe
+    {
+        static constexpr auto name = "eval_dynamic_list_dict_wake_probe";
+        static void           eval(In<"list", DynamicDictList, InputValidity::Unchecked> list,
+                                   Out<TS<Str>> out)
+        {
+            REQUIRE(list.valid());
+            REQUIRE(list.modified());
+            out.set(Str{list[0].modified() ? "0+" : "0-"} + Str{list[1].modified() ? "1+" : "1-"});
+        }
+    };
+
+    struct ObserveCancelDynamicListDictGraph
+    {
+        static constexpr auto name = "eval_observe_cancel_dynamic_list_dict_graph";
+        static Port<TS<Str>>  compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<DynamicListDictWakeProbe>(w, wire<CancelDynamicListDictWrites>(w, step));
+        }
+    };
+
     using OutputAccessBundle = TSB<"OutputAccessBundle",
                                    Field<"p1", TS<Int>>,
                                    Field<"p2", TS<Str>>>;
@@ -545,6 +828,44 @@ TEST_CASE("eval_node: TSD key written, erased and restored in one cycle reaches 
                                  "delta_removed=[];delta_modified=[held=10]"},
                              Str{"added=[new];removed=[];modified=[held=12,new=2];"
                                  "delta_removed=[];delta_modified=[held=12,new=2]"}));
+}
+
+TEST_CASE("eval_node: TSD output whose writes cancel in one evaluation does not tick or wake consumers")
+{
+    using namespace hgraph;
+
+    CHECK_OUTPUT(testing::eval_node<CancelDictWrites>(values<Int>(1, 2, 3, 4, 5)),
+                 values<Value>(dict_delta<Str, TS<Int>>({{Str{"held"}, Int{10}}}),
+                               none,
+                               none,
+                               dict_delta<Str, TS<Int>>({{Str{"held"}, Int{20}}}),
+                               none));
+
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelDictWakeGraph>(values<Int>(1, 2, 3, 4, 5)),
+                 values<Int>(1, none, none, 2, none));
+
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelKeySetWakeGraph>(values<Int>(1, 2, 3, 4, 5)),
+                 values<Int>(1, none, none, none, none));
+}
+
+TEST_CASE("eval_node: nested TSD and TSB-of-TSD cancellation does not tick or wake consumers")
+{
+    using namespace hgraph;
+
+    const auto d1 = dict_delta<Int, TSD<Int, TS<Int>>>({{Int{5}, dict_delta<Int, TS<Int>>({{Int{1}, Int{3}}})}});
+    CHECK_OUTPUT(testing::eval_node<CancelNestedDictWrites>(values<Int>(1, 2, 3, 4)),
+                 values<Value>(d1, none, none, d1));
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelNestedDictWakeGraph>(values<Int>(1, 2, 3, 4)),
+                 values<Int>(1, none, none, 2));
+
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelBundleDictGraph>(values<Int>(1, 2, 3)),
+                 values<Str>(Str{"book+count+"}, none, Str{"book-count+"}));
+
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelFixedListDictGraph>(values<Int>(1, 2, 3)),
+                 values<Str>(Str{"0+1+"}, none, Str{"0-1+"}));
+
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListDictGraph>(values<Int>(1, 2, 3)),
+                 values<Str>(Str{"0+1+"}, none, Str{"0-1+"}));
 }
 
 TEST_CASE("eval_node: a node can inspect its prior TSB output before emitting a delta")

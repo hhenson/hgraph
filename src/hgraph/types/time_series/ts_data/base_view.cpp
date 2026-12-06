@@ -714,7 +714,7 @@ void TSDataMutationView::notify_parent_modified() const {
 
 void apply_slot_mutation_result(TSDataMutationView &mutation,
                                 const SlotTSDataMutationResult &result) {
-  if (!result.changed) {
+  if (!result.changed || result.cancelled) {
     return;
   }
   mutation.mark_modified();

@@ -260,6 +260,7 @@ namespace hgraph::ts_data_plan_factory_detail
             static const detail::TSDataOwnershipOps ops{
                 .child_count = &owned_child_count,
                 .child_at = &owned_child_at,
+                .cancel_child_modified = &fixed_cancel_child_modified,
             };
             return ops;
         }
@@ -649,6 +650,36 @@ namespace hgraph::ts_data_plan_factory_detail
                 static_cast<ListValidity *>(advance(memory, state->validity_offset))->changed(child_id);
             }
             record_tsb_value_field_validity(state, memory, child_id);
+        }
+
+        [[nodiscard]] static bool fixed_cancel_child_modified(const void *context, void *memory, std::size_t,
+                                                              DateTime modified_time)
+        {
+            const auto *state    = ctx(context);
+            auto       *tracking = fixed_mutable_tracking(context, memory);
+            if (modified_time == MIN_DT || tracking->last_modified_time != modified_time ||
+                tracking->last_empty_delta_time == modified_time)
+            {
+                return false;
+            }
+            DateTime max_child_time = MIN_DT;
+            for (std::size_t index = 0; index < state->element_count(); ++index)
+            {
+                const auto &ops            = child_ops(state->element_type(index));
+                const auto *child_tracking = ops.tracking_impl(ops.context, child_data(state, memory, index));
+                if (child_tracking->last_modified_time == modified_time ||
+                    child_tracking->cleared_at(modified_time))
+                {
+                    return false;
+                }
+                if (child_tracking->last_modified_time > max_child_time)
+                {
+                    max_child_time = child_tracking->last_modified_time;
+                }
+            }
+            if (max_child_time == MIN_DT) { return false; }
+            tracking->last_modified_time = max_child_time;
+            return true;
         }
 
         [[nodiscard]] static const void *fixed_delta_memory(const void *, const void *memory) noexcept
