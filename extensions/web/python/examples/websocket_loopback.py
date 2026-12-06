@@ -62,7 +62,12 @@ def capture(
 @hg.graph
 def app() -> None:
     web.register_web_server(
-        web.WebServerConfig(bind_address="127.0.0.1", port=0, stats_interval_ms=50),
+        web.WebServerConfig(
+            bind_address="127.0.0.1",
+            port=0,
+            bind_deferred=True,
+            stats_interval_ms=50,
+        ),
         path="site",
     )
     web.register_web_client(web.WebClientConfig(), path="client")
