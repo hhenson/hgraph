@@ -998,3 +998,354 @@ TEST_CASE("static node: RecordableState<TSB> is hidden output-backed state")
         CHECK(last.modified());
     }
 }
+
+namespace
+{
+    using StopDeactivationPair = hgraph::TSB<"StopDeactivationPair",
+                                             hgraph::Field<"x", hgraph::TS<hgraph::Int>>,
+                                             hgraph::Field<"y", hgraph::TS<hgraph::Int>>>;
+
+    struct ManualIntSource
+    {
+        static constexpr auto name = "manual_int_source";
+        static void eval(hgraph::Out<hgraph::TS<hgraph::Int>> out) { out.set(hgraph::Int{1}); }
+    };
+
+    struct ManualDictSource
+    {
+        static constexpr auto name = "manual_dict_source";
+        static void eval(hgraph::Out<hgraph::TSD<hgraph::Str, hgraph::TS<hgraph::Int>>> out)
+        {
+            out.set(hgraph::Str{"k"}, hgraph::Int{1});
+        }
+    };
+
+    struct ManualBundleSource
+    {
+        static constexpr auto name = "manual_bundle_source";
+        static void eval(hgraph::Out<StopDeactivationPair> out) { out.field<"x">().set(hgraph::Int{1}); }
+    };
+
+    struct ActivatePassiveInEval
+    {
+        static constexpr auto name = "activate_passive_in_eval";
+        static void eval(hgraph::In<"a", hgraph::TS<hgraph::Int>> a,
+                         hgraph::In<"b", hgraph::TS<hgraph::Int>, hgraph::InputActivity::Passive,
+                                    hgraph::InputValidity::Unchecked> b,
+                         hgraph::Out<hgraph::TS<hgraph::Int>> out)
+        {
+            if (!b.active()) { b.make_active(); }
+            out.set(a.value() + (b.valid() ? b.value() : hgraph::Int{0}));
+        }
+    };
+
+    struct ActivatePassiveInStart
+    {
+        static constexpr auto name = "activate_passive_in_start";
+        static void start(hgraph::In<"b", hgraph::TS<hgraph::Int>, hgraph::InputActivity::Passive,
+                                     hgraph::InputValidity::Unchecked> b)
+        {
+            b.make_active();
+        }
+        static void eval(hgraph::In<"a", hgraph::TS<hgraph::Int>> a,
+                         hgraph::In<"b", hgraph::TS<hgraph::Int>, hgraph::InputActivity::Passive,
+                                    hgraph::InputValidity::Unchecked> b,
+                         hgraph::Out<hgraph::TS<hgraph::Int>> out)
+        {
+            out.set(a.value() + (b.valid() ? b.value() : hgraph::Int{0}));
+        }
+    };
+
+    struct ActivatePassiveThenThrowStart
+    {
+        static constexpr auto name = "activate_passive_then_throw_start";
+        static void start(hgraph::In<"b", hgraph::TS<hgraph::Int>, hgraph::InputActivity::Passive,
+                                     hgraph::InputValidity::Unchecked> b)
+        {
+            b.make_active();
+            throw std::runtime_error("start failed after activation");
+        }
+        static void eval(hgraph::In<"a", hgraph::TS<hgraph::Int>> a,
+                         hgraph::In<"b", hgraph::TS<hgraph::Int>, hgraph::InputActivity::Passive,
+                                    hgraph::InputValidity::Unchecked> b,
+                         hgraph::Out<hgraph::TS<hgraph::Int>> out)
+        {
+            (void)b;
+            out.set(a.value());
+        }
+    };
+
+    struct ActivatePassiveAndThrowStop
+    {
+        static constexpr auto name = "activate_passive_and_throw_stop";
+        static void stop(hgraph::In<"b", hgraph::TS<hgraph::Int>, hgraph::InputActivity::Passive,
+                                    hgraph::InputValidity::Unchecked> b)
+        {
+            b.make_active();
+            throw std::runtime_error("stop failed after activation");
+        }
+        static void eval(hgraph::In<"a", hgraph::TS<hgraph::Int>> a,
+                         hgraph::In<"b", hgraph::TS<hgraph::Int>, hgraph::InputActivity::Passive,
+                                    hgraph::InputValidity::Unchecked> b,
+                         hgraph::Out<hgraph::TS<hgraph::Int>> out)
+        {
+            (void)b;
+            out.set(a.value());
+        }
+    };
+
+    struct ActivatePassiveModesAndChildren
+    {
+        static constexpr auto name = "activate_passive_modes_and_children";
+        static void start(
+            hgraph::In<"dict_struct", hgraph::TSD<hgraph::Str, hgraph::TS<hgraph::Int>>,
+                       hgraph::InputActivity::Passive, hgraph::InputValidity::Unchecked> dict_struct,
+            hgraph::In<"dict_key", hgraph::TSD<hgraph::Str, hgraph::TS<hgraph::Int>>,
+                       hgraph::InputActivity::Passive, hgraph::InputValidity::Unchecked> dict_key,
+            hgraph::In<"peered_bundle", StopDeactivationPair, hgraph::InputActivity::Passive,
+                       hgraph::InputValidity::Unchecked> peered_bundle,
+            hgraph::In<"composed_bundle", StopDeactivationPair, hgraph::InputActivity::Passive,
+                       hgraph::InputValidity::Unchecked> composed_bundle)
+        {
+            dict_struct.base().make_structural_active();
+            dict_key.base().make_key_active(hgraph::Value{hgraph::Str{"k"}}.view());
+            peered_bundle.field<"x">().make_active();
+            composed_bundle.make_active();
+            composed_bundle.field<"x">().make_active();
+        }
+        static void eval(
+            hgraph::In<"dict_struct", hgraph::TSD<hgraph::Str, hgraph::TS<hgraph::Int>>,
+                       hgraph::InputActivity::Passive, hgraph::InputValidity::Unchecked>,
+            hgraph::In<"dict_key", hgraph::TSD<hgraph::Str, hgraph::TS<hgraph::Int>>,
+                       hgraph::InputActivity::Passive, hgraph::InputValidity::Unchecked>,
+            hgraph::In<"peered_bundle", StopDeactivationPair, hgraph::InputActivity::Passive,
+                       hgraph::InputValidity::Unchecked>,
+            hgraph::In<"composed_bundle", StopDeactivationPair, hgraph::InputActivity::Passive,
+                       hgraph::InputValidity::Unchecked>,
+            hgraph::Out<hgraph::TS<hgraph::Int>> out)
+        {
+            out.set(hgraph::Int{1});
+        }
+    };
+}  // namespace
+
+TEST_CASE("static node: stop makes dynamically activated passive inputs passive (hgraph#2006)")
+{
+    using namespace hgraph;
+
+    auto field_active = [](const NodeView &node, DateTime t, std::string_view name) {
+        auto input  = node.input(t);
+        auto bundle = input.as_bundle();
+        return bundle.field(name).active();
+    };
+    auto set_int_output = [](const NodeView &node, DateTime t, Int v) {
+        auto out = node.output(t);
+        auto mut = out.begin_mutation(t);
+        static_cast<void>(mut.move_value_from(Value{v}));
+    };
+
+    SECTION("passive input activated in eval is deactivated on stop and stays passive on restart")
+    {
+        GraphBuilder builder;
+        builder.add_node(NodeBuilder{}.label("a_src").implementation<ManualIntSource>())
+            .add_node(NodeBuilder{}.label("b_src").implementation<ManualIntSource>())
+            .add_node(NodeBuilder{}.label("consumer").implementation<ActivatePassiveInEval>())
+            .add_edge(GraphEdge{.source_node = 0, .source_path = {}, .target_node = 2, .target_path = {0}})
+            .add_edge(GraphEdge{.source_node = 1, .source_path = {}, .target_node = 2, .target_path = {1}});
+
+        GraphExecutorBuilder exec_builder;
+        exec_builder.graph_builder(std::move(builder));
+        auto executor = exec_builder.make_executor();
+        auto graph    = executor.view().graph();
+        auto a_src    = graph.node_at(0);
+        auto b_src    = graph.node_at(1);
+        auto consumer = graph.node_at(2);
+
+        const DateTime t0 = MIN_ST;
+        const DateTime t1 = t0 + MIN_TD;
+        const DateTime t2 = t1 + MIN_TD;
+        const DateTime t3 = t2 + MIN_TD;
+        const DateTime t4 = t3 + MIN_TD;
+
+        graph.start(t0);
+        CHECK(field_active(consumer, t0, "a"));
+        CHECK_FALSE(field_active(consumer, t0, "b"));
+
+        // Trigger consumer via a; eval activates passive input b.
+        set_int_output(a_src, t0, Int{10});
+        REQUIRE(graph.node_scheduled_time(2) == t0);
+        consumer.evaluate(t0);
+        CHECK(field_active(consumer, t0, "b"));
+        CHECK(consumer.output(t0).value().checked_as<Int>() == Int{10});
+
+        // While running, b now schedules consumer.
+        set_int_output(b_src, t1, Int{5});
+        CHECK(graph.node_scheduled_time(2) == t1);
+        consumer.evaluate(t1);
+        CHECK(consumer.output(t1).value().checked_as<Int>() == Int{15});
+
+        // Stop the consumer while the graph is still running: every active input
+        // (including dynamically activated b) must become passive and stop scheduling.
+        consumer.stop(t2);
+        CHECK_FALSE(field_active(consumer, t2, "a"));
+        CHECK_FALSE(field_active(consumer, t2, "b"));
+
+        // An upstream tick on b after stop must not schedule the stopped consumer.
+        set_int_output(b_src, t3, Int{99});
+        CHECK(graph.node_scheduled_time(2) != t3);
+
+        // Full stop + restart re-activates only declared-active inputs; b starts passive again.
+        graph.stop(t3);
+        graph.start(t4);
+        CHECK(field_active(consumer, t4, "a"));
+        CHECK_FALSE(field_active(consumer, t4, "b"));
+        graph.stop(t4 + MIN_TD);
+    }
+
+    SECTION("passive input activated in start or throwing start/stop is deactivated")
+    {
+        auto build_graph = [](auto node_builder) {
+            GraphBuilder builder;
+            builder.add_node(NodeBuilder{}.label("a_src").implementation<ManualIntSource>())
+                .add_node(NodeBuilder{}.label("b_src").implementation<ManualIntSource>())
+                .add_node(std::move(node_builder))
+                .add_edge(GraphEdge{.source_node = 0, .source_path = {}, .target_node = 2, .target_path = {0}})
+                .add_edge(GraphEdge{.source_node = 1, .source_path = {}, .target_node = 2, .target_path = {1}});
+            GraphExecutorBuilder exec_builder;
+            exec_builder.graph_builder(std::move(builder));
+            return exec_builder.make_executor();
+        };
+
+        const DateTime t0 = MIN_ST;
+        const DateTime t1 = t0 + MIN_TD;
+        const DateTime t2 = t1 + MIN_TD;
+
+        // Activated in start, normal stop.
+        {
+            auto executor = build_graph(NodeBuilder{}.label("c").implementation<ActivatePassiveInStart>());
+            auto graph    = executor.view().graph();
+            auto b_src    = graph.node_at(1);
+            auto consumer = graph.node_at(2);
+
+            graph.start(t0);
+            CHECK(field_active(consumer, t0, "b"));
+            consumer.stop(t1);
+            CHECK_FALSE(field_active(consumer, t1, "b"));
+            set_int_output(b_src, t2, Int{7});
+            CHECK(graph.node_scheduled_time(2) != t2);
+            graph.stop(t2);
+        }
+
+        // Activated in start, then start throws: rollback must deactivate b too.
+        {
+            auto executor = build_graph(NodeBuilder{}.label("c").implementation<ActivatePassiveThenThrowStart>());
+            auto graph    = executor.view().graph();
+            auto b_src    = graph.node_at(1);
+            auto consumer = graph.node_at(2);
+
+            CHECK_THROWS(graph.start(t0));
+            CHECK_FALSE(field_active(consumer, t0, "a"));
+            CHECK_FALSE(field_active(consumer, t0, "b"));
+            set_int_output(b_src, t1, Int{7});
+            CHECK(graph.node_scheduled_time(2) != t1);
+        }
+
+        // Activated in stop, then stop throws: unwind cleanup must still deactivate b.
+        {
+            auto executor = build_graph(NodeBuilder{}.label("c").implementation<ActivatePassiveAndThrowStop>());
+            auto graph    = executor.view().graph();
+            auto b_src    = graph.node_at(1);
+            auto consumer = graph.node_at(2);
+
+            graph.start(t0);
+            CHECK_FALSE(field_active(consumer, t0, "b"));
+            CHECK_THROWS(consumer.stop(t1));
+            CHECK_FALSE(field_active(consumer, t1, "a"));
+            CHECK_FALSE(field_active(consumer, t1, "b"));
+            set_int_output(b_src, t2, Int{7});
+            CHECK(graph.node_scheduled_time(2) != t2);
+            graph.stop(t2);
+        }
+    }
+
+    SECTION("stop deactivates structural, keyed, peered-child, and non-peered composed activations")
+    {
+        auto consumer_builder = NodeBuilder{}.label("consumer").implementation<ActivatePassiveModesAndChildren>();
+        const auto *input_schema = consumer_builder.type().schema()->input_schema;
+        const auto *pair_schema  = input_schema->fields()[3].type;
+        consumer_builder.input_endpoint(TSEndpointSchema::non_peered(
+            input_schema,
+            {
+                TSEndpointSchema::peered(input_schema->fields()[0].type),
+                TSEndpointSchema::peered(input_schema->fields()[1].type),
+                TSEndpointSchema::peered(input_schema->fields()[2].type),
+                TSEndpointSchema::non_peered(pair_schema,
+                                             {
+                                                 TSEndpointSchema::peered(pair_schema->fields()[0].type),
+                                                 TSEndpointSchema::peered(pair_schema->fields()[1].type),
+                                             }),
+            }));
+
+        GraphBuilder builder;
+        builder.add_node(NodeBuilder{}.label("dict_struct_src").implementation<ManualDictSource>())
+            .add_node(NodeBuilder{}.label("dict_key_src").implementation<ManualDictSource>())
+            .add_node(NodeBuilder{}.label("peered_bundle_src").implementation<ManualBundleSource>())
+            .add_node(NodeBuilder{}.label("composed_x_src").implementation<ManualIntSource>())
+            .add_node(NodeBuilder{}.label("composed_y_src").implementation<ManualIntSource>())
+            .add_node(std::move(consumer_builder))
+            .add_edge(GraphEdge{.source_node = 0, .source_path = {}, .target_node = 5, .target_path = {0}})
+            .add_edge(GraphEdge{.source_node = 1, .source_path = {}, .target_node = 5, .target_path = {1}})
+            .add_edge(GraphEdge{.source_node = 2, .source_path = {}, .target_node = 5, .target_path = {2}})
+            .add_edge(GraphEdge{.source_node = 3, .source_path = {}, .target_node = 5, .target_path = {3, 0}})
+            .add_edge(GraphEdge{.source_node = 4, .source_path = {}, .target_node = 5, .target_path = {3, 1}});
+
+        GraphExecutorBuilder exec_builder;
+        exec_builder.graph_builder(std::move(builder));
+        auto executor = exec_builder.make_executor();
+        auto graph    = executor.view().graph();
+        auto consumer = graph.node_at(5);
+
+        const DateTime t0 = MIN_ST;
+        const DateTime t1 = t0 + MIN_TD;
+        const DateTime t2 = t1 + MIN_TD;
+
+        graph.start(t0);
+        {
+            auto input          = consumer.input(t0);
+            auto bundle         = input.as_bundle();
+            auto peered         = bundle.field("peered_bundle");
+            auto peered_bundle  = peered.as_bundle();
+            auto composed       = bundle.field("composed_bundle");
+            auto composed_bundle = composed.as_bundle();
+            CHECK(bundle.field("dict_struct").active());
+            CHECK(bundle.field("dict_key").active());
+            CHECK(peered_bundle.field("x").active());
+            CHECK(composed.active());
+            CHECK(composed_bundle.field("x").active());
+        }
+
+        consumer.stop(t1);
+        {
+            auto input          = consumer.input(t1);
+            auto bundle         = input.as_bundle();
+            auto peered         = bundle.field("peered_bundle");
+            auto peered_bundle  = peered.as_bundle();
+            auto composed       = bundle.field("composed_bundle");
+            auto composed_bundle = composed.as_bundle();
+            CHECK_FALSE(bundle.field("dict_struct").active());
+            CHECK_FALSE(bundle.field("dict_key").active());
+            CHECK_FALSE(peered_bundle.field("x").active());
+            CHECK_FALSE(composed.active());
+            CHECK_FALSE(composed_bundle.field("x").active());
+        }
+
+        // Upstream ticks on every source while the graph is running must not schedule the stopped consumer.
+        graph.node_at(0).evaluate(t2);
+        graph.node_at(1).evaluate(t2);
+        graph.node_at(2).evaluate(t2);
+        set_int_output(graph.node_at(3), t2, Int{4});
+        set_int_output(graph.node_at(4), t2, Int{5});
+        CHECK(graph.node_scheduled_time(5) != t2);
+        graph.stop(t2);
+    }
+}

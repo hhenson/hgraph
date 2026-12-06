@@ -128,6 +128,8 @@ namespace hgraph
         [[nodiscard]] GraphView owner_graph() const;
         void bind_node_parent(const NodeView &node, TSEndpointOwnerPort port);
         void clear_node_parent();
+        /** Make passive every active input path and owned target link in this input tree. */
+        void make_all_passive();
 
         /**
          * Root input view.

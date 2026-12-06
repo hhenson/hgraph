@@ -931,39 +931,10 @@ namespace hgraph
             }
         }
 
-        void deactivate_input_slots(const NodeView &view, DateTime evaluation_time)
+        void deactivate_input_slots(const NodeRuntimeContext &runtime, void *memory)
         {
-            if (!view.has_input()) { return; }
-
-            const auto *schema = view.schema()->input_schema;
-            auto        input  = view.input(evaluation_time);
-            if (schema == nullptr || schema->kind != TSTypeKind::TSB)
-            {
-                input.make_passive();
-                return;
-            }
-
-            auto bundle = input.as_bundle();
-            const auto &slots = view.schema()->active_inputs;
-            if (!slots.has_value())
-            {
-                for (std::size_t slot = 0; slot < schema->field_count(); ++slot) { bundle[slot].make_passive(); }
-                return;
-            }
-
-            for (const std::size_t slot : *slots)
-            {
-                if (slot >= schema->field_count()) { throw std::out_of_range("Node active input selector is out of range"); }
-                bundle[slot].make_passive();
-            }
-            for (const std::size_t slot : view.schema()->structural_inputs)
-            {
-                if (slot >= schema->field_count())
-                {
-                    throw std::out_of_range("Node structural input selector is out of range");
-                }
-                bundle[slot].make_passive();
-            }
+            if (!runtime.layout.has_input()) { return; }
+            node_input(runtime, memory).make_all_passive();
         }
 
         [[nodiscard]] bool ready_to_evaluate(const NodeView &view, DateTime evaluation_time)
@@ -1253,16 +1224,13 @@ namespace hgraph
             auto &state = node_storage(runtime, view.data());
             if (state.started) { return; }
 
-            std::size_t activated = 0;
             auto rollback = UnwindCleanupGuard([&] {
-                static_cast<void>(activated);
-                deactivate_input_slots(view, evaluation_time);
+                deactivate_input_slots(runtime, view.data());
             });
 
             state.starting = true;
             auto clear_starting = make_scope_exit([&] noexcept { state.starting = false; });
             activate_input_slots(view, evaluation_time);
-            activated = 1;
 
             if (callbacks(context).start) {
                 try { callbacks(context).start(view, evaluation_time); }
@@ -1293,7 +1261,7 @@ namespace hgraph
             auto mark_stopped = make_scope_exit([&] noexcept { state.started = false; });
             state.stopping = true;
             auto clear_stopping = make_scope_exit([&] noexcept { state.stopping = false; });
-            auto deactivate = UnwindCleanupGuard([&] { deactivate_input_slots(view, evaluation_time); });
+            auto deactivate = UnwindCleanupGuard([&] { deactivate_input_slots(runtime, view.data()); });
             if (callbacks(context).stop) {
                 try { callbacks(context).stop(view, evaluation_time); }
                 catch (const std::exception &failure) { std::throw_with_nested(ExecutionFailure{canonicalize_failure(view, evaluation_time, "stop", failure),
