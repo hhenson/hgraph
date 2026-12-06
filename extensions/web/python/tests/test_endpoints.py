@@ -266,7 +266,13 @@ def test_a_ws_endpoint_echoes_a_text_frame_over_a_real_socket() -> None:
     @hg.graph
     def app():
         web.register_web_server(
-            web.WebServerConfig(port=0, stats_interval_ms=50), path="site"
+            web.WebServerConfig(
+                bind_address="127.0.0.1",
+                port=0,
+                bind_deferred=True,
+                stats_interval_ms=50,
+            ),
+            path="site",
         )
         web.register_web_client(web.WebClientConfig(), path="api")
 
