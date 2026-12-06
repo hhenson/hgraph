@@ -9,8 +9,8 @@ a listening port before it sends, which is why the server is registered with a
 non-zero ``stats_interval_ms``.
 """
 
-import random
-import socket
+import time
+import uuid
 from datetime import timedelta
 
 import pytest
@@ -39,13 +39,24 @@ def isolated_handler_registry(monkeypatch):
 
 
 def _server_config():
-    """The bound port is discovered from stats, so the interval must be short.
+    """Bind ephemerally on loopback only after routes are published.
 
-    The drains keep teardown from dominating the suite: the transport waits its
-    full drain timeout at shutdown even with nothing in flight.
+    ``bind_deferred=True`` prevents the listener from binding or publishing a
+    non-zero ``listening_port`` before the graph's route-registration sink has
+    applied the handler routes (an early stats tick during slow graph startup
+    would otherwise trigger the client before Cycle 1 installs routes, yielding
+    a transport 404 with zero handler observations).  ``bind_address="127.0.0.1"``
+    with ``port=0`` delegates port selection atomically to the OS, avoiding
+    probe-close-bind races and wildcard ``SO_REUSEADDR`` shadowing on macOS.
+    The short drains keep teardown from dominating the suite.
     """
 
-    return web.WebServerConfig(stats_interval_ms=50, shutdown_drain_timeout_ms=250)
+    return web.WebServerConfig(
+        bind_address="127.0.0.1",
+        bind_deferred=True,
+        stats_interval_ms=50,
+        shutdown_drain_timeout_ms=250,
+    )
 
 
 def _client_config():
@@ -53,45 +64,34 @@ def _client_config():
 
 
 @pytest.fixture
-def free_tcp_port():
-    # Allocate OUTSIDE the OS ephemeral range: a probe-close-bind port from
-    # the ephemeral range can be reissued as an outbound SOURCE port (client
-    # connection pools) before the server binds it — the "Address already in
-    # use" flake seen on the macOS CI leg.
-    start = random.randint(20000, 31000)
-    for offset in range(1000):
-        candidate = start + offset
-        with socket.socket() as sock:
-            try:
-                sock.bind(("127.0.0.1", candidate))
-            except OSError:
-                continue
-            return candidate
-    raise RuntimeError("no free TCP port found")
+def unique_route_id():
+    """Per-test opaque token for unique route paths and handler provenance."""
+    return uuid.uuid4().hex[:12]
 
 
-def _call(port, target, *, method=None, headers=(), body=b"", extra=None):
-    """Register the compat server on ``port`` and make one client call to it.
+def _call(target, *, method=None, headers=(), body=b"", extra=None):
+    """Register the compat server on an ephemeral port and make one client call.
 
     ``extra`` is wired inside the graph, for handlers that the released adaptor
     requires to be wired explicitly.
     """
     method = web.HttpMethod.GET if method is None else method
-    service_path = compat.compat_service_path(port)
+    service_path = compat.compat_service_path(0)
     observed = []
     failures = []
-    sent = []
+    sent_ports = []
 
     @hg.compute_node
     def client_request(
         stats: hg.TS[web.WebServerStats],
     ) -> hg.TS[web.HttpClientRequest]:
-        if stats.value.listening_port == 0 or sent:
+        listening_port = stats.value.listening_port
+        if listening_port == 0 or sent_ports:
             return None
-        sent.append(True)
+        sent_ports.append(listening_port)
         return web.HttpClientRequest(
             method,
-            f"http://127.0.0.1:{port}{target}",
+            f"http://127.0.0.1:{listening_port}{target}",
             headers=tuple(headers),
             body=body,
         )
@@ -112,7 +112,7 @@ def _call(port, target, *, method=None, headers=(), body=b"", extra=None):
 
     @hg.graph
     def app():
-        compat.register_http_server_adaptor(port, _server_config())
+        compat.register_http_server_adaptor(0, _server_config())
         web.register_web_client(_client_config(), path="api")
         if extra is not None:
             extra()
@@ -128,8 +128,13 @@ def _call(port, target, *, method=None, headers=(), body=b"", extra=None):
         end_time=hg.utc_now() + timedelta(seconds=20),
     )
 
-    assert failures == [], f"transport failure: {failures}"
-    assert len(observed) == 1, f"expected one response, saw {observed}"
+    assert failures == [], f"transport failure on port {sent_ports}: {failures}"
+    assert len(sent_ports) == 1 and sent_ports[0] > 0, (
+        f"expected one request after server bind, sent_ports={sent_ports}"
+    )
+    assert len(observed) == 1, (
+        f"expected one response on port {sent_ports[0]}, saw {observed}"
+    )
     return observed[0]
 
 
@@ -144,70 +149,95 @@ def _header(response, name):
     )
 
 
-def test_a_single_request_handler_answers_a_real_http_get(free_tcp_port):
+def _format_exchange(response, received) -> str:
+    return (
+        f"status={response.status}, headers={response.headers!r}, "
+        f"body={response.body!r}, received_count={len(received)}, "
+        f"received={received!r}"
+    )
+
+
+def test_a_single_request_handler_answers_a_real_http_get(unique_route_id):
     received = []
 
-    @compat.http_server_handler(url=f"/compat-echo-{free_tcp_port}/(.*)")
+    @compat.http_server_handler(url=f"/compat-echo-{unique_route_id}/(.*)")
     @hg.compute_node
     def handler(request: hg.TS[compat.HttpRequest]) -> hg.TS[compat.HttpResponse]:
         received.append(request.value)
         return compat.HttpResponse(
             status_code=200,
             headers={"Content-Type": "text/plain"},
-            body=f"handled:{request.value.url_parsed_args[0]}".encode(),
+            body=f"handled:{unique_route_id}:{request.value.url_parsed_args[0]}".encode(),
         )
 
-    response = _call(free_tcp_port, f"/compat-echo-{free_tcp_port}/item")
+    response = _call(f"/compat-echo-{unique_route_id}/item")
 
-    assert response.status == 200
-    assert response.body == b"handled:item"
+    assert response.status == 200, _format_exchange(response, received)
+    assert response.body == f"handled:{unique_route_id}:item".encode(), _format_exchange(
+        response, received
+    )
     assert _header(response, "content-type") == "text/plain"
-    assert len(received) == 1
+    assert len(received) == 1, _format_exchange(response, received)
     assert isinstance(received[0], compat.HttpGetRequest)
     # ``url`` is the registered route pattern, never the requested path.
-    assert received[0].url == f"/compat-echo-{free_tcp_port}/(.*)"
+    assert received[0].url == f"/compat-echo-{unique_route_id}/(.*)"
     assert received[0].auth == ("Anonymous", "Anonymous")
 
 
-def test_a_positional_capture_arrives_in_url_parsed_args(free_tcp_port):
+def test_a_positional_capture_arrives_in_url_parsed_args(unique_route_id):
     received = []
 
-    @compat.http_server_handler(url=f"/compat-greet-{free_tcp_port}/(\\w+)/(\\w+)")
+    @compat.http_server_handler(url=f"/compat-greet-{unique_route_id}/(\\w+)/(\\w+)")
     @hg.compute_node
     def handler(request: hg.TS[compat.HttpRequest]) -> hg.TS[compat.HttpResponse]:
         received.append(request.value)
         return compat.HttpResponse(
-            status_code=200, body=":".join(request.value.url_parsed_args).encode()
+            status_code=200,
+            body=f"{unique_route_id}:{':'.join(request.value.url_parsed_args)}".encode(),
         )
 
-    response = _call(free_tcp_port, f"/compat-greet-{free_tcp_port}/hello/world")
+    response = _call(f"/compat-greet-{unique_route_id}/hello/world")
 
-    assert response.status == 200
-    assert response.body == b"hello:world"
+    assert response.status == 200, _format_exchange(response, received)
+    assert response.body == f"{unique_route_id}:hello:world".encode(), _format_exchange(
+        response, received
+    )
+    assert len(received) == 1, _format_exchange(response, received)
     assert received[0].url_parsed_args == ("hello", "world")
     # No content type set by the handler: tornado's RequestHandler default.
     assert _header(response, "content-type") == "text/html; charset=UTF-8"
 
 
-def test_duplicate_request_headers_collapse_to_one_entry(free_tcp_port):
+def test_duplicate_request_headers_collapse_to_one_entry(unique_route_id):
     """The released header collapse is the contract, defect and all."""
     received = []
 
-    @compat.http_server_handler(url=f"/compat-headers-{free_tcp_port}")
+    @compat.http_server_handler(url=f"/compat-headers-{unique_route_id}")
     @hg.compute_node
     def handler(request: hg.TS[compat.HttpRequest]) -> hg.TS[compat.HttpResponse]:
         received.append(request.value)
-        return compat.HttpResponse(status_code=200)
+        return compat.HttpResponse(
+            status_code=200,
+            headers={"X-Compat-Test-Token": unique_route_id},
+            body=f"handled:{unique_route_id}".encode(),
+        )
 
-    _call(
-        free_tcp_port,
-        f"/compat-headers-{free_tcp_port}?tag=a&tag=b&flag",
+    response = _call(
+        f"/compat-headers-{unique_route_id}?tag=a&tag=b&flag",
         headers=(
             web.WebHeader("x-hgraph-test", "first"),
             web.WebHeader("x-hgraph-test", "second"),
         ),
     )
 
+    assert response.status == 200, _format_exchange(response, received)
+    assert _header(response, "x-compat-test-token") == unique_route_id, _format_exchange(
+        response, received
+    )
+    assert response.body == f"handled:{unique_route_id}".encode(), _format_exchange(
+        response, received
+    )
+    assert len(received) == 1, _format_exchange(response, received)
     headers = received[0].headers
     matching = [name for name in headers if name.lower() == "x-hgraph-test"]
     assert matching == ["X-Hgraph-Test"], f"expected one entry, saw {matching}"
@@ -216,10 +246,10 @@ def test_duplicate_request_headers_collapse_to_one_entry(free_tcp_port):
     assert received[0].query == {"tag": "ab", "flag": ""}
 
 
-def test_a_keyed_batch_handler_receives_and_answers_by_request_id(free_tcp_port):
+def test_a_keyed_batch_handler_receives_and_answers_by_request_id(unique_route_id):
     received = []
 
-    @compat.http_server_handler(url=f"/compat-batch-{free_tcp_port}")
+    @compat.http_server_handler(url=f"/compat-batch-{unique_route_id}")
     @hg.compute_node
     def handler(
         request: hg.TSD[int, hg.TS[compat.HttpRequest]],
@@ -228,19 +258,22 @@ def test_a_keyed_batch_handler_receives_and_answers_by_request_id(free_tcp_port)
         for request_id, value in request.modified_items():
             received.append(value.value)
             responses[request_id] = compat.HttpResponse(
-                status_code=201, body=f"batched:{len(received)}".encode()
+                status_code=201,
+                body=f"batched:{unique_route_id}:{len(received)}".encode(),
             )
         return responses
 
     response = _call(
-        free_tcp_port,
-        f"/compat-batch-{free_tcp_port}",
+        f"/compat-batch-{unique_route_id}",
         method=web.HttpMethod.POST,
         body=b"payload",
     )
 
-    assert response.status == 201
-    assert response.body == b"batched:1"
+    assert response.status == 201, _format_exchange(response, received)
+    assert response.body == f"batched:{unique_route_id}:1".encode(), _format_exchange(
+        response, received
+    )
+    assert len(received) == 1, _format_exchange(response, received)
     assert isinstance(received[0], compat.HttpPostRequest)
     assert received[0].body == "payload"
 
@@ -279,14 +312,14 @@ def test_distinct_route_requests_in_one_cycle_remain_keyed():
     assert requests[202].url_parsed_args == ("item",)
 
 
-def test_a_keyed_auxiliary_output_stays_observable(free_tcp_port):
+def test_a_keyed_auxiliary_output_stays_observable(unique_route_id):
     audits = []
 
     class HandlerOutput(hg.TimeSeriesSchema):
         response: hg.TS[compat.HttpResponse]
         audit: hg.TS[str]
 
-    @compat.http_server_handler(url=f"/compat-aux-{free_tcp_port}")
+    @compat.http_server_handler(url=f"/compat-aux-{unique_route_id}")
     @hg.compute_node
     def handler(
         request: hg.TSD[int, hg.TS[compat.HttpRequest]],
@@ -314,22 +347,20 @@ def test_a_keyed_auxiliary_output_stays_observable(free_tcp_port):
     # An auxiliary-output handler is never auto-wired: the released adaptor
     # requires it to be called so the rest of its output stays observable.
     assert handler.auto_wire is False
-    response = _call(
-        free_tcp_port, f"/compat-aux-{free_tcp_port}", extra=wire_handler
-    )
+    response = _call(f"/compat-aux-{unique_route_id}", extra=wire_handler)
 
-    assert response.status == 202
-    assert response.body == f"handled:/compat-aux-{free_tcp_port}".encode()
+    assert response.status == 202, _format_exchange(response, audits)
+    assert response.body == f"handled:/compat-aux-{unique_route_id}".encode()
     assert audits == ["HttpGetRequest"]
 
 
-def test_an_explicit_adaptor_client_serves_its_own_route(free_tcp_port):
+def test_an_explicit_adaptor_client_serves_its_own_route(unique_route_id):
     """The advanced tier: a route wired through ``http_server_adaptor``.
 
     The client is discovered by the registered implementation, which serves the
     route from the same compatibility server the handlers use.
     """
-    route = f"/compat-adaptor-{free_tcp_port}/(.*)"
+    route = f"/compat-adaptor-{unique_route_id}/(.*)"
     received = []
 
     @hg.compute_node
@@ -340,7 +371,8 @@ def test_an_explicit_adaptor_client_serves_its_own_route(free_tcp_port):
         for request_id, request in requests.modified_items():
             received.append(request.value)
             responses[request_id] = compat.HttpResponse(
-                status_code=203, body=request.value.url_parsed_args[0].encode()
+                status_code=203,
+                body=f"{unique_route_id}:{request.value.url_parsed_args[0]}".encode(),
             )
         return responses
 
@@ -349,35 +381,135 @@ def test_an_explicit_adaptor_client_serves_its_own_route(free_tcp_port):
         feedback(handle(compat.http_server_adaptor(feedback(), path=route)))
 
     response = _call(
-        free_tcp_port,
-        f"/compat-adaptor-{free_tcp_port}/widget",
+        f"/compat-adaptor-{unique_route_id}/widget",
         extra=wire_adaptor,
     )
 
-    assert response.status == 203
-    assert response.body == b"widget"
-    assert [type(value) for value in received] == [compat.HttpGetRequest]
+    assert response.status == 203, _format_exchange(response, received)
+    assert response.body == f"{unique_route_id}:widget".encode(), _format_exchange(
+        response, received
+    )
+    assert [type(value) for value in received] == [compat.HttpGetRequest], (
+        _format_exchange(response, received)
+    )
     assert received[0].url == route
 
 
-def test_an_unimplemented_method_is_answered_405(free_tcp_port):
+def test_an_unimplemented_method_is_answered_405(unique_route_id):
     called = []
 
-    @compat.http_server_handler(url=f"/compat-405-{free_tcp_port}")
+    @compat.http_server_handler(url=f"/compat-405-{unique_route_id}")
     @hg.compute_node
     def handler(request: hg.TS[compat.HttpRequest]) -> hg.TS[compat.HttpResponse]:
         called.append(request.value)
         return compat.HttpResponse(status_code=200)
 
     response = _call(
-        free_tcp_port,
-        f"/compat-405-{free_tcp_port}",
+        f"/compat-405-{unique_route_id}",
         method=web.HttpMethod.OPTIONS,
     )
 
-    assert response.status == 405
+    assert response.status == 405, _format_exchange(response, called)
     assert _header(response, "allow") == "GET, POST, PUT, DELETE"
     assert called == []
+
+
+def test_deferred_bind_waits_for_route_registration_before_publishing_port(
+    unique_route_id,
+):
+    """Slow graph start must not publish a bound port before routes are applied.
+
+    Regression for hgraph#1966: ``HttpServeService`` applies routes on Cycle 1
+    while ``web_server_stats`` ticks on Cycle 0.  Without ``bind_deferred=True``,
+    a graph start longer than ``stats_interval_ms`` fires a stats sample with a
+    non-zero port before Cycle 1 runs, letting the client hit a transport 404
+    with zero handler observations.
+    """
+    received = []
+    observed = []
+    failures = []
+    sent_ports = []
+
+    @compat.http_server_handler(url=f"/compat-deferred-{unique_route_id}")
+    @hg.compute_node
+    def handler(request: hg.TS[compat.HttpRequest]) -> hg.TS[compat.HttpResponse]:
+        received.append(request.value)
+        return compat.HttpResponse(
+            status_code=200,
+            headers={"X-Compat-Test-Token": unique_route_id},
+            body=f"handled:{unique_route_id}".encode(),
+        )
+
+    @hg.sink_node
+    def slow_start_sink(x: hg.TS[int]):
+        del x
+
+    @slow_start_sink.start
+    def _slow_start():
+        # Exceed stats_interval_ms (50ms) during graph.start() so the stats
+        # timer fires before Cycle 0 begins.
+        time.sleep(0.08)
+
+    @hg.compute_node
+    def client_request(
+        stats: hg.TS[web.WebServerStats],
+        _api: hg.EvaluationEngineApi = None,
+    ) -> hg.TS[web.HttpClientRequest]:
+        listening_port = stats.value.listening_port
+        if listening_port == 0 or sent_ports:
+            return None
+        sent_ports.append(listening_port)
+        # Widen the Cycle 0 -> Cycle 1 boundary so a premature Cycle 0 request
+        # would deterministically reach the server before Cycle 1 applies routes.
+        _api.add_after_evaluation_notification(lambda: time.sleep(0.02))
+        return web.HttpClientRequest(
+            web.HttpMethod.GET,
+            f"http://127.0.0.1:{listening_port}/compat-deferred-{unique_route_id}",
+        )
+
+    @hg.sink_node
+    def capture(
+        response: hg.TS[web.HttpResponse], _api: hg.EvaluationEngineApi = None
+    ):
+        observed.append(response.value)
+        _api.request_engine_stop()
+
+    @hg.sink_node
+    def capture_failure(
+        failure: hg.TS[web.WebTransportError], _api: hg.EvaluationEngineApi = None
+    ):
+        failures.append(failure.value)
+        _api.request_engine_stop()
+
+    @hg.graph
+    def app():
+        compat.register_http_server_adaptor(0, _server_config())
+        web.register_web_client(_client_config(), path="api")
+        slow_start_sink(hg.const(1))
+        result = web.web_http_request(
+            client_request(web.web_server_stats(path=compat.compat_service_path(0))),
+            path="api",
+        )
+        capture(result["response"])
+        capture_failure(result["failure"])
+
+    hg.run_graph(
+        app,
+        run_mode=hg.EvaluationMode.REAL_TIME,
+        end_time=hg.utc_now() + timedelta(seconds=20),
+    )
+
+    assert failures == [], f"transport failure on port {sent_ports}: {failures}"
+    assert len(observed) == 1, f"expected one response, saw {observed}"
+    response = observed[0]
+    assert response.status == 200, _format_exchange(response, received)
+    assert _header(response, "x-compat-test-token") == unique_route_id, _format_exchange(
+        response, received
+    )
+    assert response.body == f"handled:{unique_route_id}".encode(), _format_exchange(
+        response, received
+    )
+    assert len(received) == 1, _format_exchange(response, received)
 
 
 def test_translating_a_tornado_pattern_rejects_what_it_cannot_map():
@@ -423,8 +555,8 @@ def test_an_invalid_handler_signature_is_rejected_at_declaration():
             return request
 
 
-def test_wiring_a_handler_before_registering_the_server_is_an_error(free_tcp_port):
-    @compat.http_server_handler(url=f"/compat-unregistered-{free_tcp_port}")
+def test_wiring_a_handler_before_registering_the_server_is_an_error(unique_route_id):
+    @compat.http_server_handler(url=f"/compat-unregistered-{unique_route_id}")
     @hg.compute_node
     def handler(request: hg.TS[compat.HttpRequest]) -> hg.TS[compat.HttpResponse]:
         return compat.HttpResponse(status_code=200)
@@ -437,11 +569,12 @@ def test_wiring_a_handler_before_registering_the_server_is_an_error(free_tcp_por
         hg.run_graph(app, end_time=hg.utc_now() + timedelta(seconds=1))
 
 
-def test_a_websocket_handler_echoes_a_frame_per_connection(free_tcp_port):
+def test_a_websocket_handler_echoes_a_frame_per_connection(unique_route_id):
     connected = []
     observed = []
+    sent_ports = []
 
-    @compat.websocket_server_handler(url=f"/compat-ws-{free_tcp_port}")
+    @compat.websocket_server_handler(url=f"/compat-ws-{unique_route_id}")
     @hg.compute_node
     def handler(
         request: hg.TSB[compat.WebSocketServerRequest[str]],
@@ -449,16 +582,18 @@ def test_a_websocket_handler_echoes_a_frame_per_connection(free_tcp_port):
         if request["connect_request"].modified:
             connected.append(request["connect_request"].value)
             return {"connect_response": True}
-        return {"message": f"echo:{request['messages'].value[0]}"}
+        return {"message": f"echo:{unique_route_id}:{request['messages'].value[0]}"}
 
     @hg.compute_node
     def client_key(
         stats: hg.TS[web.WebServerStats],
     ) -> hg.TS[web.WsClientKey]:
-        if stats.value.listening_port == 0:
+        listening_port = stats.value.listening_port
+        if listening_port == 0 or sent_ports:
             return None
+        sent_ports.append(listening_port)
         return web.WsClientKey(
-            f"ws://127.0.0.1:{free_tcp_port}/compat-ws-{free_tcp_port}"
+            f"ws://127.0.0.1:{listening_port}/compat-ws-{unique_route_id}"
         )
 
     @hg.compute_node
@@ -474,10 +609,10 @@ def test_a_websocket_handler_echoes_a_frame_per_connection(free_tcp_port):
 
     @hg.graph
     def app():
-        compat.register_websocket_server_adaptor(free_tcp_port, _server_config())
+        compat.register_websocket_server_adaptor(0, _server_config())
         web.register_web_client(_client_config(), path="api")
         key = client_key(
-            web.web_server_stats(path=compat.compat_service_path(free_tcp_port))
+            web.web_server_stats(path=compat.compat_service_path(0))
         )
         client = web.web_ws_connect(key, path="api")
         web.web_ws_client_send(key, hello(client["event"]), path="api")
@@ -489,35 +624,40 @@ def test_a_websocket_handler_echoes_a_frame_per_connection(free_tcp_port):
         end_time=hg.utc_now() + timedelta(seconds=20),
     )
 
-    assert len(connected) == 1
-    assert connected[0].url == f"/compat-ws-{free_tcp_port}"
-    assert [frame.text for frame in observed] == ["echo:ping"]
+    assert len(connected) == 1, f"connected={connected!r}, observed={observed!r}"
+    assert connected[0].url == f"/compat-ws-{unique_route_id}"
+    assert [frame.text for frame in observed] == [f"echo:{unique_route_id}:ping"]
 
 
-def test_a_rejected_websocket_connection_is_closed(free_tcp_port):
+def test_a_rejected_websocket_connection_is_closed(unique_route_id):
     """The native transport upgrades before the graph sees the connection.
 
     A ``connect_response`` of ``False`` therefore closes an accepted socket
     instead of refusing the handshake — the deviation recorded in compat's
     parity notes.
     """
+    connected = []
     states = []
+    sent_ports = []
 
-    @compat.websocket_server_handler(url=f"/compat-ws-deny-{free_tcp_port}")
+    @compat.websocket_server_handler(url=f"/compat-ws-deny-{unique_route_id}")
     @hg.compute_node
     def handler(
         request: hg.TSB[compat.WebSocketServerRequest[str]],
     ) -> hg.TSB[compat.WebSocketResponse[str]]:
         if request["connect_request"].modified:
+            connected.append(request["connect_request"].value)
             return {"connect_response": False}
         return None
 
     @hg.compute_node
     def client_key(stats: hg.TS[web.WebServerStats]) -> hg.TS[web.WsClientKey]:
-        if stats.value.listening_port == 0:
+        listening_port = stats.value.listening_port
+        if listening_port == 0 or sent_ports:
             return None
+        sent_ports.append(listening_port)
         return web.WsClientKey(
-            f"ws://127.0.0.1:{free_tcp_port}/compat-ws-deny-{free_tcp_port}"
+            f"ws://127.0.0.1:{listening_port}/compat-ws-deny-{unique_route_id}"
         )
 
     @hg.sink_node
@@ -528,11 +668,11 @@ def test_a_rejected_websocket_connection_is_closed(free_tcp_port):
 
     @hg.graph
     def app():
-        compat.register_websocket_server_adaptor(free_tcp_port, _server_config())
+        compat.register_websocket_server_adaptor(0, _server_config())
         web.register_web_client(_client_config(), path="api")
         client = web.web_ws_connect(
             client_key(
-                web.web_server_stats(path=compat.compat_service_path(free_tcp_port))
+                web.web_server_stats(path=compat.compat_service_path(0))
             ),
             path="api",
         )
@@ -544,5 +684,9 @@ def test_a_rejected_websocket_connection_is_closed(free_tcp_port):
         end_time=hg.utc_now() + timedelta(seconds=20),
     )
 
+    assert len(connected) == 1, (
+        f"connected={connected!r}, states={states!r}, sent_ports={sent_ports!r}"
+    )
+    assert len(states) >= 2, f"states={states!r}, sent_ports={sent_ports!r}"
     assert states[0] == web.WsConnectionState.OPEN
     assert states[-1] != web.WsConnectionState.OPEN

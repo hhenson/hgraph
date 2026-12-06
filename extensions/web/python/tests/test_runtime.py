@@ -82,6 +82,7 @@ def test_verified_tls_ca_selection(
     def app():
         web.register_web_server(
             web.WebServerConfig(
+                bind_address="127.0.0.1",
                 port=0,
                 stats_interval_ms=10,
                 tls=web.TlsServerConfig(
@@ -220,6 +221,7 @@ def test_a_static_file_mount_is_served_by_the_transport(tmp_path) -> None:
     def app():
         harness.register_loopback(
             web.WebServerConfig(
+                bind_address="127.0.0.1",
                 port=0,
                 stats_interval_ms=50,
                 static_files=(
@@ -268,6 +270,7 @@ def test_a_static_directory_mount_is_served_by_the_transport(tmp_path) -> None:
     def app():
         harness.register_loopback(
             web.WebServerConfig(
+                bind_address="127.0.0.1",
                 port=0,
                 stats_interval_ms=50,
                 static_directories=(
