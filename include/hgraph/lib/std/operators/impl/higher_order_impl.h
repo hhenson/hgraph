@@ -3718,11 +3718,8 @@ namespace hgraph::stdlib
                 // from the multiplexed size-0 inputs (matching dynamic map_).
                 std::vector<WiringPortRef> multiplexed_inputs;
                 std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields;
-                std::vector<std::uint8_t> arg_tags;
-                arg_tags.reserve(ordered.size());
                 for (const WiringPortRef &port : ordered)
                 {
-                    arg_tags.push_back(static_cast<std::uint8_t>(port.arg_tag));
                     if (port.arg_tag != WiringPortRef::ArgTag::PassThrough && tsl_arg_is_multiplexed(port.schema, 0))
                     {
                         fields.emplace_back(std::to_string(multiplexed_inputs.size()),
@@ -3770,10 +3767,9 @@ namespace hgraph::stdlib
                 NodeBuilder builder = NodeBuilder::native(std::move(node_schema), std::move(callbacks));
                 builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(
                     input_schema, std::span<const WiringPortRef>{multiplexed_inputs.data(), multiplexed_inputs.size()}));
-                (void)scalar_descriptor<MapCallConfig>::value_meta();
                 return w.add_node(std::type_index(typeid(fixed_empty_map_tsl_node_tag)), std::move(builder),
                                   std::span<const WiringPortRef>{multiplexed_inputs.data(), multiplexed_inputs.size()},
-                                  Value{MapCallConfig{func, Str{}, Str{}, arg_tags, partition.group, partition.count}});
+                                  Value{});
             }
             if (partition.count != 1)
             {

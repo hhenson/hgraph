@@ -264,8 +264,32 @@ inline void bind_nested_input_to_source(TSInputView target, TSInputView source,
     }
     return 0;
   };
+  const auto is_empty_fixed_structure =
+      [](const TSValueTypeMetaData *schema) noexcept -> bool {
+    if (schema == nullptr) {
+      return false;
+    }
+    if (schema->kind == TSTypeKind::TSB) {
+      return schema->field_count() == 0;
+    }
+    return schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl() &&
+           schema->fixed_size() == 0;
+  };
   const std::size_t source_children = fixed_child_count(source_schema);
   const std::size_t target_children = fixed_child_count(target_schema);
+  if (is_empty_fixed_structure(source_schema) &&
+      is_empty_fixed_structure(target_schema) &&
+      source_schema->kind == target_schema->kind &&
+      target.is_bindable() &&
+      time_series_value_equivalent(source_schema, target_schema)) {
+    if (sampled) {
+      bind_sampled_input_to_source(std::move(target), source_output,
+                                   evaluation_time);
+    } else {
+      bind_input_to_source(std::move(target), source_output);
+    }
+    return;
+  }
   if (source_schema == nullptr || target_schema == nullptr ||
       source_schema->kind != target_schema->kind ||
       source_children != target_children || target.is_bindable()) {
@@ -332,7 +356,7 @@ forwarding_output_endpoint_schema(const TSValueTypeMetaData *schema) {
   }
 
   std::vector<TSEndpointSchema> children;
-  if (schema->kind == TSTypeKind::TSB) {
+  if (schema->kind == TSTypeKind::TSB && schema->field_count() != 0) {
     children.reserve(schema->field_count());
     for (std::size_t index = 0; index < schema->field_count(); ++index) {
       children.push_back(
@@ -340,13 +364,14 @@ forwarding_output_endpoint_schema(const TSValueTypeMetaData *schema) {
     }
     return TSEndpointSchema::non_peered(schema, std::move(children));
   }
-  // A fixed list's owner constructs every element, so each stable element can
-  // carry its own forwarding tree. A dynamic list's size belongs to its
-  // producer; before that producer grows the list there are no target
-  // elements to walk, so its generic forwarding endpoint must remain peered
-  // as one whole output. Owner-managed dynamic containers (for example the
-  // outer result of dynamic TSL map_) opt into non_peered_list explicitly.
-  if (schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl()) {
+  // A non-empty fixed list's owner constructs every element, so each stable
+  // element can carry its own forwarding tree. A dynamic list's size belongs
+  // to its producer, and a fixed-empty list (or zero-field bundle) has no
+  // child elements to walk; all of them must remain peered as one whole
+  // output. Owner-managed dynamic containers (for example the outer result of
+  // dynamic TSL map_) opt into non_peered_list explicitly.
+  if (schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl() &&
+      schema->fixed_size() != 0) {
     return TSEndpointSchema::non_peered_list(
         schema, forwarding_output_endpoint_schema(schema->element_ts()));
   }
@@ -509,8 +534,26 @@ inline bool bind_forwarding_output_tree_to_input(
     }
     return 0;
   };
+  const auto is_empty_fixed_structure =
+      [](const TSValueTypeMetaData *schema) noexcept -> bool {
+    if (schema == nullptr) {
+      return false;
+    }
+    if (schema->kind == TSTypeKind::TSB) {
+      return schema->field_count() == 0;
+    }
+    return schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl() &&
+           schema->fixed_size() == 0;
+  };
   const std::size_t source_children = fixed_child_count(source_schema);
   const std::size_t target_children = fixed_child_count(target_schema);
+  if (is_empty_fixed_structure(source_schema) &&
+      is_empty_fixed_structure(target_schema) &&
+      source_schema->kind == target_schema->kind &&
+      target.forwarding() &&
+      time_series_value_equivalent(source_schema, target_schema)) {
+    return clear_forwarding_output_tree(std::move(target), sampled);
+  }
   if (source_schema == nullptr || target_schema == nullptr ||
       source_schema->kind != target_schema->kind ||
       source_children != target_children || target.forwarding()) {

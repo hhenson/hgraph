@@ -482,6 +482,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 {
                     const auto index = elements_.size();
                     elements_.emplace_back(*element_type.record(), index);
+                    detail::attach_owned_ts_data_parents(TSDataView{element_type_, elements_.back().value.data()});
                 }
                 if (modified_snapshot_)
                 {
@@ -782,6 +783,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     ts_checkpoint_detail::restore_validated(child, image.children[i], context);
                 }
                 store.mutable_tracking().last_modified_time = image.last_modified_time;
+                store.mutable_tracking().last_empty_delta_time = MIN_DT;
             }
 
             [[nodiscard]] static const TSCheckpointOps &checkpoint_ops() noexcept
