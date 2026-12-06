@@ -297,6 +297,23 @@ namespace hgraph
         std::string checkpoint_signature{};
     };
 
+    /**
+     * A deferred sub-graph composed at child activation against the running
+     * root graph's live ``GlobalState`` (via ``Wiring::live_subgraph``).
+     *
+     * ``boundary`` declares the concrete input and output schemas required at
+     * outer wiring time; ``compose`` runs once per activated child before that
+     * child starts; ``checkpoint_signature`` is a stable application-owned
+     * recovery identity.
+     */
+    struct DeferredSubGraph
+    {
+        SubGraphBoundary                          boundary{};
+        std::function<CompiledSubGraph(Wiring &)> compose{};
+        /** Stable application-owned identity recorded in component checkpoints. */
+        std::string                               checkpoint_signature{};
+    };
+
     enum class MapKeyArg : std::uint8_t { None, First };
 
     namespace compiled
@@ -326,6 +343,11 @@ namespace hgraph
             MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
         HGRAPH_EXPORT void map_sink_(Wiring &w, WiringPortRef collection, std::span<const WiringPortRef> broadcast,
             CompiledSubGraph child, MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
+        [[nodiscard]] HGRAPH_EXPORT WiringPortRef map_(Wiring &w, WiringPortRef collection,
+            std::span<const WiringPortRef> broadcast, DeferredSubGraph child,
+            MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
+        HGRAPH_EXPORT void map_sink_(Wiring &w, WiringPortRef collection, std::span<const WiringPortRef> broadcast,
+            DeferredSubGraph child, MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
 
         /** Supply all child arguments in order. Each index in multiplexed selects a dictionary
          * element or dynamic list position; all other ports remain whole. Multiple dictionaries
@@ -335,6 +357,12 @@ namespace hgraph
             MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
         HGRAPH_EXPORT void map_sink_(Wiring &w, std::span<const WiringPortRef> inputs,
             std::span<const std::size_t> multiplexed, CompiledSubGraph child,
+            MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
+        [[nodiscard]] HGRAPH_EXPORT WiringPortRef map_(Wiring &w, std::span<const WiringPortRef> inputs,
+            std::span<const std::size_t> multiplexed, DeferredSubGraph child,
+            MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
+        HGRAPH_EXPORT void map_sink_(Wiring &w, std::span<const WiringPortRef> inputs,
+            std::span<const std::size_t> multiplexed, DeferredSubGraph child,
             MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
 
         /** An associative reduction combines live dictionary, list, or set elements. It accepts a

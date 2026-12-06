@@ -10,6 +10,7 @@
 #include <hgraph/types/value/impl/graph_local_value.h>
 #include <hgraph/util/scope.h>
 
+#include "deferred_composition.h"
 #include "mapped_child_bindings.h"
 #include "mapped_key_source.h"
 #include "retired_map_generation.h"
@@ -75,10 +76,12 @@ namespace hgraph
             // the child graph's inputs are subscribed to ``key_source`` — the
             // graph (the subscriber) must tear down BEFORE the source it
             // observes (and before ``schedule_context``, which the graph's
-            // installed observer points at).
+            // installed observer points at, and before ``child_spec``).
             Value                          key{};
             runtime_detail::MappedKeySource key_source{};
             MapChildScheduleContext        schedule_context{};
+            SingleNestedGraphNodeSpec      child_spec{};
+            Value                          composition_state{};
             GraphValue                     graph{};
             // The parent output element's dict slot, resolved once when the
             // element is allocated and verified by key equality on use, so
@@ -400,6 +403,27 @@ namespace hgraph
             return *context;
         }
 
+        [[nodiscard]] const SingleNestedGraphNodeSpec &entry_child_spec(
+            const MapNodeSpec &spec, const MapKeyEntry &entry) noexcept
+        {
+            return spec.compose ? entry.child_spec : spec.child;
+        }
+
+        [[nodiscard]] MapOutputBindingMode entry_output_binding_mode(
+            const MapNodeSpec &spec, const SingleNestedGraphNodeSpec &child_spec) noexcept
+        {
+            if (spec.output_binding_mode == MapOutputBindingMode::ChildTerminalWritesElement)
+            {
+                return MapOutputBindingMode::ChildTerminalWritesElement;
+            }
+            if (child_spec.output_binding.has_value() &&
+                child_spec.output_binding->kind == NestedGraphOutputBinding::Kind::ParentInput)
+            {
+                return MapOutputBindingMode::OutputElementForwardsToParentSource;
+            }
+            return spec.output_binding_mode;
+        }
+
         void visit_map_child(const void *, const NodeBuilder &owner,
                              void *visitor_context, ChildGraphVisitor visitor)
         {
@@ -409,6 +433,7 @@ namespace hgraph
             {
                 throw std::logic_error("map node builder has no compiled child context");
             }
+            if (context->spec.compose) { return; }
             visitor(visitor_context, ChildGraphInspectionView{
                                          .graph = &context->spec.child.graph_builder,
                                          .output_binding = context->spec.child.output_binding
@@ -509,10 +534,11 @@ namespace hgraph
         void clear_entry_output_binding(const NodeView &view, const MapNodeContext &context,
                                         const MapKeyEntry &entry, DateTime evaluation_time)
         {
-            if (!context.spec.child.output_binding.has_value()) { return; }
+            const auto &child_spec = entry_child_spec(context.spec, entry);
+            if (!child_spec.output_binding.has_value()) { return; }
             runtime_detail::clear_mapped_output_element_binding(
                 view, evaluation_time, entry.key.view(), context.access.output,
-                context.spec.output_binding_mode,
+                entry_output_binding_mode(context.spec, child_spec),
                 &const_cast<MapKeyEntry &>(entry).output_slot);
         }
 
@@ -594,9 +620,27 @@ namespace hgraph
                 }
                 if (output_mutation != nullptr) { (void)output_mutation->erase(entry.key.view()); }
                 if (existing == nullptr) { storage.entries.destroy_at(slot); }
+                else if (spec.compose) {
+                    entry.graph = GraphValue{};
+                    entry.child_spec = SingleNestedGraphNodeSpec{};
+                    entry.composition_state = Value{};
+                }
             });
 
-            if (!entry.graph.has_value())
+            if (spec.compose)
+            {
+                if (entry.graph.has_value())
+                {
+                    entry.graph = GraphValue{};
+                    entry.child_spec = SingleNestedGraphNodeSpec{};
+                    entry.composition_state = Value{};
+                }
+                auto composed = runtime_detail::compose_deferred_child(view, spec.compose, "map");
+                entry.child_spec = std::move(composed.spec);
+                entry.composition_state = std::move(composed.composition_state);
+                entry.graph = entry.child_spec.graph_builder.make_nested_graph(view.pointer());
+            }
+            else if (!entry.graph.has_value())
             {
                 entry.graph = spec.child.graph_builder.make_nested_graph(
                     view.pointer(),
@@ -612,16 +656,18 @@ namespace hgraph
             // the child's terminal. Sink maps have no parent output.
             if (output_mutation != nullptr) { (void)(*output_mutation)[key_view]; }
 
+            const auto &child_spec = entry_child_spec(spec, entry);
             const TSOutputView key_source = entry.key_source.bound()
                                                 ? entry.key_source.view(evaluation_time)
                                                 : TSOutputView{};
             runtime_detail::bind_mapped_child_inputs(view, entry.graph.view(), evaluation_time,
-                                                     spec.child, context.access, entry.key.view(), key_source,
+                                                     child_spec, context.access, entry.key.view(), key_source,
                                                      std::nullopt, false, true);
             runtime_detail::bind_mapped_child_output(view, entry.graph.view(), evaluation_time,
-                                                     spec.child.output_binding, context.access, entry.key.view(),
+                                                     child_spec.output_binding, context.access, entry.key.view(),
                                                      key_source,
-                                                     spec.output_binding_mode, false, &entry.output_slot);
+                                                     entry_output_binding_mode(spec, child_spec), false,
+                                                     &entry.output_slot);
             entry.graph.view().start(evaluation_time);
             // Out-of-band child schedules (a notification or scheduler firing
             // while the child is idle between map evaluations) report into
@@ -635,7 +681,7 @@ namespace hgraph
                 },
                 &entry.schedule_context);
             schedule_sampled_input_consumers(
-                entry.graph.view(), evaluation_time, spec.child.input_bindings);
+                entry.graph.view(), evaluation_time, child_spec.input_bindings);
             rollback.release();
         }
 
@@ -1117,6 +1163,7 @@ namespace hgraph
                 // schedule enqueued before the stop) lingers this cycle —
                 // stopped children never evaluate.
                 if (!child.started()) { continue; }
+                const auto &child_spec = entry_child_spec(spec, *entry);
                 const bool membership_changed = storage.membership_changed_slots.test(slot);
                 if (storage.refresh_all_bindings || membership_changed)
                 {
@@ -1126,13 +1173,14 @@ namespace hgraph
                     const TSOutputView key_source = entry->key_source.bound()
                                                         ? entry->key_source.view(evaluation_time)
                                                         : TSOutputView{};
-                    runtime_detail::bind_mapped_child_inputs(view, child, evaluation_time, spec.child,
+                    runtime_detail::bind_mapped_child_inputs(view, child, evaluation_time, child_spec,
                                                              context.access, entry->key.view(), key_source,
                                                              std::nullopt, silent_repoint);
                     runtime_detail::bind_mapped_child_output(view, child, evaluation_time,
-                                                             spec.child.output_binding, context.access,
+                                                             child_spec.output_binding, context.access,
                                                              entry->key.view(), key_source,
-                                                             spec.output_binding_mode, silent_repoint);
+                                                             entry_output_binding_mode(spec, child_spec),
+                                                             silent_repoint);
                 }
 
                 const bool resume_this = resuming && position == start_position;
@@ -1154,7 +1202,7 @@ namespace hgraph
                         return false;
                     }
                     runtime_detail::finalize_mapped_child_output(
-                        view, evaluation_time, spec.child.output_binding,
+                        view, evaluation_time, child_spec.output_binding,
                         context.access.output,
                         entry->key.view(), &entry->output_slot);
                 }
@@ -1265,7 +1313,7 @@ namespace hgraph
             validate_map_checkpoint_mode(*context);
             const auto &spec = context->spec;
             manifest::CanonicalWriter signature;
-            signature.varint(1); // Version of the map-specific recovery contract.
+            signature.varint(2); // Version 2 includes deferred per-key composition identity.
             signature.varint(static_cast<std::uint8_t>(spec.output_binding_mode));
             signature.varint(spec.keys_input_index.has_value());
             if (spec.keys_input_index) { signature.varint(*spec.keys_input_index); }
@@ -1278,8 +1326,23 @@ namespace hgraph
             }
             signature.varint(spec.multiplexed_inputs.size());
             for (auto index : spec.multiplexed_inputs) { signature.varint(index); }
-            node_checkpoint_detail::append_input_bindings(
-                signature, spec.child.graph_builder, spec.child.input_bindings);
+            signature.varint(static_cast<bool>(spec.compose));
+            if (spec.compose)
+            {
+                signature.string_field(spec.checkpoint_signature);
+                signature.varint(spec.deferred_input_schemas.size());
+                for (const auto *schema : spec.deferred_input_schemas)
+                {
+                    manifest::append_ts_descriptor(signature, schema);
+                }
+                manifest::append_ts_descriptor(signature, spec.deferred_output_schema);
+                signature.varint(spec.preserve_terminal);
+            }
+            else
+            {
+                node_checkpoint_detail::append_input_bindings(
+                    signature, spec.child.graph_builder, spec.child.input_bindings);
+            }
             const auto &bytes = signature.bytes();
             return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
         }
@@ -1289,14 +1352,18 @@ namespace hgraph
             bool primed{false};
             std::size_t source_capacity{0};
             std::vector<std::size_t> free_slots{};
+            std::vector<Value> composition_states{};
         };
 
-        [[nodiscard]] MapCheckpointMembership decode_map_membership(const NodeCheckpointState &image)
+        [[nodiscard]] MapCheckpointMembership decode_map_membership_value(
+            const ValueView &membership_value, const NodeCheckpointState &image)
         {
-            if (!image.payload.has_value() || !image.endpoints.empty())
+            if (!membership_value.has_value() || !membership_value.is_list())
                 throw std::invalid_argument("component checkpoint: map image has invalid membership state");
-            const auto metadata = image.payload.as_list();
-            if (metadata.size() < 4 || metadata.at(0).checked_as<Int>() != 1)
+            const auto metadata = membership_value.as_list();
+            if (metadata.size() < 4 ||
+                metadata.at(0).schema() != scalar_descriptor<Int>::value_meta() ||
+                metadata.at(0).checked_as<Int>() != 1)
                 throw std::invalid_argument("component checkpoint: map membership metadata differs");
             const auto size_at = [&](std::size_t index) -> std::size_t {
                 const auto value = metadata.at(index).checked_as<Int>();
@@ -1314,7 +1381,7 @@ namespace hgraph
             // Capacity is bounded by the encoded partition before any slot bank
             // allocation. A lone corrupt child ordinal cannot request an
             // arbitrarily large graph-memory block.
-            MapCheckpointMembership result{primed != 0, capacity, {}};
+            MapCheckpointMembership result{primed != 0, capacity, {}, {}};
             result.free_slots.reserve(free_count);
             std::vector<bool> occupied(capacity, false);
             for (const auto &child : image.children)
@@ -1334,6 +1401,22 @@ namespace hgraph
             return result;
         }
 
+        [[nodiscard]] MapCheckpointMembership decode_map_membership(
+            const NodeCheckpointState &image, bool deferred)
+        {
+            if (!image.payload.has_value() || !image.endpoints.empty())
+                throw std::invalid_argument("component checkpoint: map image has invalid membership state");
+            if (deferred)
+            {
+                auto decoded = runtime_detail::decode_deferred_map_payload(
+                    image.payload, image.children.size(), "map");
+                auto result = decode_map_membership_value(decoded.membership.view(), image);
+                result.composition_states = std::move(decoded.composition_states);
+                return result;
+            }
+            return decode_map_membership_value(image.payload.view(), image);
+        }
+
         [[nodiscard]] NodeCheckpointState capture_map_checkpoint(
             const NodeView &view, const CaptureGraphCheckpoint &capture_graph)
         {
@@ -1347,6 +1430,7 @@ namespace hgraph
             }
 
             NodeCheckpointState result;
+            std::vector<Value> composition_states;
             for (std::size_t slot = 0; slot < storage.entries.slot_capacity(); ++slot)
             {
                 const MapKeyEntry *entry = storage.entries.entry_at(slot);
@@ -1378,6 +1462,10 @@ namespace hgraph
                     throw std::logic_error("component checkpoint: map child capture returned an empty image");
                 }
                 result.children.push_back(std::move(child));
+                if (context.spec.compose)
+                {
+                    composition_states.push_back(Value{entry->composition_state.view()});
+                }
             }
             MapCheckpointMembership membership;
             membership.primed = storage.primed;
@@ -1404,8 +1492,12 @@ namespace hgraph
             append_size(membership.source_capacity);
             append_size(membership.free_slots.size());
             for (const auto slot : membership.free_slots) { append_size(slot); }
-            result.payload = metadata.build();
-            static_cast<void>(decode_map_membership(result));
+            Value membership_payload = metadata.build();
+            result.payload = context.spec.compose
+                                 ? runtime_detail::encode_deferred_map_payload(
+                                       std::move(membership_payload), std::move(composition_states))
+                                 : std::move(membership_payload);
+            static_cast<void>(decode_map_membership(result, static_cast<bool>(context.spec.compose)));
             return result;
         }
 
@@ -1417,7 +1509,7 @@ namespace hgraph
             auto &storage = *MemoryUtils::cast<MapNodeStorage>(view.as<MapNodeView>().internal_storage());
             if (storage.entries.has_entries() || storage.previous_entries.has_entries() || storage.primed)
                 throw std::logic_error("component checkpoint: map restore requires a fresh instance");
-            const auto membership = decode_map_membership(image);
+            const auto membership = decode_map_membership(image, static_cast<bool>(context.spec.compose));
             if (!image.children.empty() && !prepare_graph)
                 throw std::logic_error("component checkpoint: map requires child preparation");
             for (const auto &child : image.children)
@@ -1431,19 +1523,33 @@ namespace hgraph
             storage.entries.reserve_to(membership.source_capacity);
             // Materialize every sibling before recursively importing any child.
             // Input aliases may still depend on references awaiting global fixup.
-            for (const auto &child : image.children)
+            for (std::size_t index = 0; index < image.children.size(); ++index)
             {
+                const auto &child = image.children[index];
                 if (storage.entries.entry_at(child.slot) != nullptr)
                     throw std::invalid_argument("component checkpoint: duplicated map child slot");
                 auto &entry = storage.entries.construct_at(child.slot, value_impl::graph_local_value(child.key.view()));
-                entry.graph = context.spec.child.graph_builder.make_nested_graph(
-                    view.pointer(), storage.entries.graph_memory(child.slot), context.graph_layout);
+                if (context.spec.compose)
+                {
+                    auto composed = runtime_detail::compose_deferred_child(
+                        view, context.spec.compose, "map", &membership.composition_states[index]);
+                    entry.child_spec = std::move(composed.spec);
+                    entry.composition_state = std::move(composed.composition_state);
+                    entry.graph = entry.child_spec.graph_builder.make_nested_graph(view.pointer());
+                }
+                else
+                {
+                    entry.graph = context.spec.child.graph_builder.make_nested_graph(
+                        view.pointer(), storage.entries.graph_memory(child.slot), context.graph_layout);
+                }
                 if (context.spec.key_output_schema != nullptr)
                     entry.key_source.bind(*context.spec.key_output_schema, entry.key, child.key_last_modified_time);
+                const auto &child_spec = entry_child_spec(context.spec, entry);
                 const auto key_source = entry.key_source.bound() ? entry.key_source.view(time) : TSOutputView{};
                 runtime_detail::bind_mapped_child_output(
-                    view, entry.graph.view(), time, context.spec.child.output_binding,
-                    context.access, entry.key.view(), key_source, context.spec.output_binding_mode, true);
+                    view, entry.graph.view(), time, child_spec.output_binding,
+                    context.access, entry.key.view(), key_source,
+                    entry_output_binding_mode(context.spec, child_spec), true);
                 entry.schedule_context = MapChildScheduleContext{&storage, child.slot};
                 entry.graph.view().set_child_schedule_observer(
                     [](void *raw, DateTime when, bool due_now) {
@@ -1467,7 +1573,7 @@ namespace hgraph
             if (!keys_input.valid())
                 throw std::invalid_argument("component checkpoint: restored map key set is invalid");
             auto keys = keys_input.as_set();
-            const auto membership = decode_map_membership(image);
+            const auto membership = decode_map_membership(image, static_cast<bool>(context.spec.compose));
             if (keys.size() != image.children.size() || keys.slot_capacity() != membership.source_capacity)
                 throw std::invalid_argument("component checkpoint: map membership does not match child images");
             for (const auto &child : image.children)
@@ -1489,9 +1595,10 @@ namespace hgraph
             for (const auto &child : image.children)
             {
                 auto &entry = *storage.entries.entry_at(child.slot);
+                const auto &child_spec = entry_child_spec(context.spec, entry);
                 const auto key_source = entry.key_source.bound() ? entry.key_source.view(time) : TSOutputView{};
                 runtime_detail::bind_mapped_child_inputs(view, entry.graph.view(), time,
-                    context.spec.child, context.access, entry.key.view(), key_source, std::nullopt, true, false);
+                    child_spec, context.access, entry.key.view(), key_source, std::nullopt, true, false);
                 restore_graph(entry.graph.view(), *child.graph, time);
             }
         }
@@ -1552,11 +1659,30 @@ namespace hgraph
 
         void validate_map_node_spec(const NodeTypeMetaData &meta, const MapNodeSpec &spec)
         {
+            if (spec.deferred && !spec.compose)
+            {
+                throw std::invalid_argument("map_node deferred child requires a compose callback");
+            }
+            const bool is_deferred = static_cast<bool>(spec.compose);
             const bool has_output = meta.output_schema != nullptr;
-            if (spec.child.output_binding.has_value() != has_output)
+            const bool child_has_output =
+                is_deferred ? spec.deferred_output_schema != nullptr : spec.child.output_binding.has_value();
+            if (child_has_output != has_output)
             {
                 throw std::invalid_argument(
                     "map_node child output binding must be present exactly when the map has an output");
+            }
+            if (is_deferred && has_output &&
+                !time_series_schema_equivalent(meta.output_schema->element_ts(), spec.deferred_output_schema))
+            {
+                throw std::invalid_argument(
+                    "map_node deferred output schema must match the TSD output element schema");
+            }
+            if (is_deferred &&
+                spec.output_binding_mode == MapOutputBindingMode::OutputElementForwardsToParentSource)
+            {
+                throw std::invalid_argument(
+                    "map_node deferred child cannot use parent-source forwarding mode at the node level");
             }
             if (meta.input_schema == nullptr || meta.input_schema->kind != TSTypeKind::TSB)
             {
@@ -1618,7 +1744,7 @@ namespace hgraph
             }
 
             const std::size_t child_node_count = spec.child.graph_builder.node_count();
-            if (spec.child.output_binding.has_value() && !spec.child.output_binding->target_path.empty())
+            if (!is_deferred && spec.child.output_binding.has_value() && !spec.child.output_binding->target_path.empty())
             {
                 throw std::invalid_argument("map_node child output binding must target the map element root");
             }
@@ -1658,7 +1784,7 @@ namespace hgraph
             // valid and disappear from the compiled child graph.
             for (const MapArgSource &arg : spec.args) { mark_source_arg(arg); }
 
-            if (spec.child.output_binding.has_value())
+            if (!is_deferred && spec.child.output_binding.has_value())
             {
                 const auto &output_binding = *spec.child.output_binding;
                 switch (output_binding.kind)
@@ -1693,19 +1819,22 @@ namespace hgraph
                 }
             }
 
-            for (const NestedGraphInputBinding &binding : spec.child.input_bindings)
+            if (!is_deferred)
             {
-                if (binding.source_path.empty())
+                for (const NestedGraphInputBinding &binding : spec.child.input_bindings)
                 {
-                    throw std::invalid_argument("map_node child input binding requires a boundary argument ordinal");
-                }
-                if (binding.source_path[0] >= spec.args.size())
-                {
-                    throw std::invalid_argument("map_node child input binding source ordinal is out of range");
-                }
-                if (binding.target.node >= child_node_count)
-                {
-                    throw std::invalid_argument("map_node child input target node is out of range");
+                    if (binding.source_path.empty())
+                    {
+                        throw std::invalid_argument("map_node child input binding requires a boundary argument ordinal");
+                    }
+                    if (binding.source_path[0] >= spec.args.size())
+                    {
+                        throw std::invalid_argument("map_node child input binding source ordinal is out of range");
+                    }
+                    if (binding.target.node >= child_node_count)
+                    {
+                        throw std::invalid_argument("map_node child input target node is out of range");
+                    }
                 }
             }
             if (!element_source_seen && !spec.multiplexed_inputs.empty())
@@ -1791,8 +1920,9 @@ namespace hgraph
                 "map_node reserves scalar configuration for its runtime context");
         }
 
+        const bool is_deferred = static_cast<bool>(spec.compose);
         meta.requires_phase_runner =
-            meta.requires_phase_runner || spec.child.graph_builder.requires_phase_runner();
+            meta.requires_phase_runner || is_deferred || spec.child.graph_builder.requires_phase_runner();
         meta.node_kind = NodeKind::Nested;
         meta.scalar_schema = map_node_context_schema();
         meta.valid_inputs = std::vector<std::size_t>{};
@@ -1822,8 +1952,9 @@ namespace hgraph
             meta.input_schema->fields()[*spec.keys_input_index].type);
         const ValueTypeRef key_type = ValuePlanFactory::instance().type_for(
             keys_schema->value_schema->element_type);
-        const GraphTypeRef child_graph_type = spec.child.graph_builder.nested_type();
-        if (!key_type || !child_graph_type)
+        const GraphTypeRef child_graph_type =
+            is_deferred ? GraphTypeRef{} : spec.child.graph_builder.nested_type();
+        if (!key_type || (!is_deferred && !child_graph_type))
             throw std::logic_error("map_node could not resolve debugger child types");
 
         NodeTypeDescriptor descriptor;
@@ -1843,23 +1974,28 @@ namespace hgraph
         descriptor.ops.storage_metrics_impl  = &map_storage_metrics;
         descriptor.ops.extended_view_type_id = MapNodeView::node_view_type_id();
         descriptor.ops.checkpoint_ops = &map_checkpoint_ops();
-        const MemoryUtils::StorageLayout graph_layout = spec.child.graph_builder.nested_storage_layout();
-        MapNodeStorage debug_exemplar;
-        debug_exemplar.entries.bind_graph_layout(graph_layout);
-        const std::size_t entries_offset = static_cast<std::size_t>(
-            reinterpret_cast<const std::byte *>(&debug_exemplar.entries) -
-            reinterpret_cast<const std::byte *>(&debug_exemplar));
-        MapKeyEntry debug_entry{Value{key_type}};
-        const std::size_t graph_pointer_offset = static_cast<std::size_t>(
-            reinterpret_cast<const std::byte *>(&debug_entry.graph) -
-            reinterpret_cast<const std::byte *>(&debug_entry)) + GraphValue::debug_pointer_offset();
-        descriptor.dynamic_debug = NodeTypeDescriptor::DynamicDebug{
-            .key_type = key_type.record(),
-            .element_type = child_graph_type.record(),
-            .layout = debug_exemplar.entries.debug_layout(
-                descriptor.storage_plan->component(map_storage_field_name).offset + entries_offset,
-                graph_pointer_offset, true),
-        };
+        const MemoryUtils::StorageLayout graph_layout =
+            is_deferred ? MemoryUtils::StorageLayout{.size = 1, .alignment = 1}
+                        : spec.child.graph_builder.nested_storage_layout();
+        if (!is_deferred)
+        {
+            MapNodeStorage debug_exemplar;
+            debug_exemplar.entries.bind_graph_layout(graph_layout);
+            const std::size_t entries_offset = static_cast<std::size_t>(
+                reinterpret_cast<const std::byte *>(&debug_exemplar.entries) -
+                reinterpret_cast<const std::byte *>(&debug_exemplar));
+            MapKeyEntry debug_entry{Value{key_type}};
+            const std::size_t graph_pointer_offset = static_cast<std::size_t>(
+                reinterpret_cast<const std::byte *>(&debug_entry.graph) -
+                reinterpret_cast<const std::byte *>(&debug_entry)) + GraphValue::debug_pointer_offset();
+            descriptor.dynamic_debug = NodeTypeDescriptor::DynamicDebug{
+                .key_type = key_type.record(),
+                .element_type = child_graph_type.record(),
+                .layout = debug_exemplar.entries.debug_layout(
+                    descriptor.storage_plan->component(map_storage_field_name).offset + entries_offset,
+                    graph_pointer_offset, true),
+            };
+        }
         MapNodeContextPtr context = make_map_node_context(
             std::move(spec),
             std::move(access),
