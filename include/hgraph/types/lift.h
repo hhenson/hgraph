@@ -218,26 +218,29 @@ namespace hgraph
                 throw std::invalid_argument("lifted function argument count does not match the kernel arity");
             }
             R result = invoke<F>(args[I].template checked_as<tuple_arg_t<tuple, I>>()...);
+            // A mapped result (native_bundle, standard container) has no
+            // atomic layout: it converts, and the atomic tiers below are not
+            // instantiated for it (its ops_for<R> need not even compile).
             if constexpr (NativeMappedValue<R>) {
                 static_cast<void>(destination.copy_value_from(Value{result}.view()));
-                return;
-            }
-            // Typed in-place tier (the ``Out<TS<T>>::set`` middle path): a
-            // pure-native atomic slot whose realized ops match R assigns and
-            // commits via mark_modified; representation variants fall
-            // through to the erased copy.
-            if (auto slot_value = destination.mutable_value(); slot_value.valid())
-            {
-                if (R *slot = slot_value.template try_mutable_as<R>())
+            } else {
+                // Typed in-place tier (the ``Out<TS<T>>::set`` middle path): a
+                // pure-native atomic slot whose realized ops match R assigns and
+                // commits via mark_modified; representation variants fall
+                // through to the erased copy.
+                if (auto slot_value = destination.mutable_value(); slot_value.valid())
                 {
-                    *slot = std::move(result);
-                    destination.mark_modified();
-                    return;
+                    if (R *slot = slot_value.template try_mutable_as<R>())
+                    {
+                        *slot = std::move(result);
+                        destination.mark_modified();
+                        return;
+                    }
                 }
+                const ValueView source{destination.value().binding(),
+                                       static_cast<const void *>(&result)};
+                static_cast<void>(destination.copy_value_from(source));
             }
-            const ValueView source{destination.value().binding(),
-                                   static_cast<const void *>(&result)};
-            static_cast<void>(destination.copy_value_from(source));
         }
 
         template <typename F>
@@ -262,14 +265,14 @@ namespace hgraph
             // variant to fall back from.
             if constexpr (NativeMappedValue<R>) {
                 destination.set(invoke<F>(args[I].template checked_as<tuple_arg_t<tuple, I>>()...));
-                return;
+            } else {
+                R *slot = destination.template try_mutable_as<R>();
+                if (slot == nullptr)
+                {
+                    throw std::logic_error("lifted kernel cell does not hold the kernel's result type");
+                }
+                *slot = invoke<F>(args[I].template checked_as<tuple_arg_t<tuple, I>>()...);
             }
-            R *slot = destination.template try_mutable_as<R>();
-            if (slot == nullptr)
-            {
-                throw std::logic_error("lifted kernel cell does not hold the kernel's result type");
-            }
-            *slot = invoke<F>(args[I].template checked_as<tuple_arg_t<tuple, I>>()...);
         }
 
         template <typename F>
@@ -477,35 +480,36 @@ namespace hgraph
                 Out<TS<R>> output{view.output(evaluation_time), evaluation_time};
                 output.set(std::move(result));
                 return true;
-            }
-            // Prepared output route (RFC 0008 stage 6, the lifted twin of
-            // ``Out<TS<T>>::set``): the output's native slot and tracking
-            // were resolved at start, so a matching kernel result stores and
-            // records the modification directly instead of re-deriving the
-            // output view, opening a mutation scope and copying through the
-            // erased value ops per tick.
-            if (const auto *route = prepared_output_route_for(view);
-                route != nullptr && route->native() && route->value_ops == &ops_for<R>())
-            {
-                *static_cast<R *>(route->native_value) = std::move(result);
-                route->commit(evaluation_time);
-                return true;
-            }
-            auto output   = view.output(evaluation_time);
-            auto mutation = output.begin_mutation(evaluation_time);
-            if (auto slot_value = mutation.mutable_value(); slot_value.valid())
-            {
-                if (R *slot = slot_value.template try_mutable_as<R>())
+            } else {
+                // Prepared output route (RFC 0008 stage 6, the lifted twin of
+                // ``Out<TS<T>>::set``): the output's native slot and tracking
+                // were resolved at start, so a matching kernel result stores and
+                // records the modification directly instead of re-deriving the
+                // output view, opening a mutation scope and copying through the
+                // erased value ops per tick.
+                if (const auto *route = prepared_output_route_for(view);
+                    route != nullptr && route->native() && route->value_ops == &ops_for<R>())
                 {
-                    *slot = std::move(result);
-                    mutation.mark_modified();
+                    *static_cast<R *>(route->native_value) = std::move(result);
+                    route->commit(evaluation_time);
                     return true;
                 }
+                auto output   = view.output(evaluation_time);
+                auto mutation = output.begin_mutation(evaluation_time);
+                if (auto slot_value = mutation.mutable_value(); slot_value.valid())
+                {
+                    if (R *slot = slot_value.template try_mutable_as<R>())
+                    {
+                        *slot = std::move(result);
+                        mutation.mark_modified();
+                        return true;
+                    }
+                }
+                auto destination = mutation.value();
+                const ValueView source{destination.binding(), static_cast<const void *>(&result)};
+                static_cast<void>(mutation.copy_value_from(source));
+                return true;
             }
-            auto destination = mutation.value();
-            const ValueView source{destination.binding(), static_cast<const void *>(&result)};
-            static_cast<void>(mutation.copy_value_from(source));
-            return true;
         }
 
         template <typename F, auto Identity>

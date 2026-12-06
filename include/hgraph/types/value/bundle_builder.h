@@ -88,8 +88,9 @@ namespace hgraph
     //
     // Composite fields cannot be populated through ``begin_mutation`` when
     // they are themselves immutable containers (``Set`` / ``Map`` / …):
-    // ``MutableIndexedValueView::at`` begin-mutates each field, which an
-    // immutable field refuses. Instead each field is set by a whole-value
+    // ``MutableIndexedValueView::at`` hands such a field back writable, not
+    // mutation-open, so only a whole-value replacement can write it. Here
+    // each field is set by a whole-value
     // ``copy_assign`` / ``move_assign`` at its layout offset, over the
     // default-constructed field. This is how the canonical delta bundles
     // (``Bundle{added: Set<T>, removed: Set<T>}`` for ``TSS``, the per-field

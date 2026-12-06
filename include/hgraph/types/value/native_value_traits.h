@@ -63,7 +63,8 @@ namespace hgraph
         };
 
         template <typename T>
-        concept ordered_set_shape = unique_ordered<T> && std::same_as<typename T::key_type, typename T::value_type> &&
+        concept ordered_set_shape = unique_ordered<T> && !requires { typename T::mapped_type; } &&
+            std::same_as<typename T::key_type, typename T::value_type> &&
             is_instance_with<T, typename T::key_type, typename T::key_compare, typename T::allocator_type>::value;
 
         template <typename T>

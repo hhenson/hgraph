@@ -820,7 +820,8 @@ namespace hgraph
         template <typename U>
         void set(U &&value) const requires NativeMappedValue<TValue>
         {
-            apply(Value{TValue{std::forward<U>(value)}}.view());
+            if constexpr (std::same_as<std::remove_cvref_t<U>, TValue>) { apply(Value{value}.view()); }
+            else { apply(Value{TValue{std::forward<U>(value)}}.view()); }
         }
 
         template <typename U>
@@ -1528,7 +1529,8 @@ namespace hgraph
             if constexpr (NativeMappedValue<TValue>)
             {
                 // Replaced whole: a mapped container has no in-place mutation.
-                view_.set(TValue{std::forward<U>(value)});
+                if constexpr (std::same_as<std::remove_cvref_t<U>, TValue>) { view_.set(value); }
+                else { view_.set(TValue{std::forward<U>(value)}); }
             }
             else
             {

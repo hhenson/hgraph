@@ -43,6 +43,20 @@ namespace
     };
 }
 
+namespace
+{
+    // A mapped aggregate with no operator==: native_bundle does not need one,
+    // and nothing may instantiate C++ equality for a container of it.
+    struct Plain {
+        Int x;
+    };
+}
+
+template <> struct hgraph::native_bundle<Plain> {
+    using schema = NominalBundle<"test.native", "Plain", false, BundleParents<>, BundleArguments<>, Field<"x", Int>>;
+    static constexpr auto members = std::tuple{&Plain::x};
+};
+
 template <> struct hgraph::native_bundle<Leg> {
     using schema = NominalBundle<"test.native", "Leg", false, BundleParents<>, BundleArguments<>,
                                  Field<"qty", Int>, Field<"venue", Str>>;
@@ -83,6 +97,13 @@ namespace
             Int total = 0;
             for (const Int x : xs.value()) { total += x; }
             out.set(total);
+        }
+    };
+
+    struct Sum3 {
+        static void eval(In<"a", TS<Int>> a, In<"b", TS<Int>> b, In<"c", TS<Int>> c, Out<TS<Int>> out)
+        {
+            out.set(a.value() * 100 + b.value() * 10 + c.value());
         }
     };
 
@@ -242,6 +263,116 @@ namespace
         static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> n)
         {
             return wire<SumList>(w, wire<LockFreeTick>(w, wire<Repeat>(w, n), std::map<Str, Int>{{"a", 100}}));
+        }
+    };
+
+    // ---- review r7 fixtures ----------------------------------------------
+
+    struct LiftPlains {
+        static std::vector<Plain> apply(Int n)
+        {
+            std::vector<Plain> out;
+            for (Int i = 1; i <= n; ++i) { out.push_back(Plain{i}); }
+            return out;
+        }
+    };
+
+    struct LiftPlainSum {
+        static Int apply(const std::vector<Plain> &xs)
+        {
+            Int total = 0;
+            for (const Plain &x : xs) { total += x.x; }
+            return total;
+        }
+    };
+
+    struct LiftedPlains {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> n)
+        {
+            const WiredFn plains = lift<LiftPlains>();
+            const WiredFn sum = lift<LiftPlainSum>();
+            const std::array<WiringPortRef, 1> ns{n.erased()};
+            const std::array<WiringPortRef, 1> lists{plains.wire(w, ns)};
+            return Port<TS<Int>>{w, sum.wire(w, lists)};
+        }
+    };
+
+    struct OrderedSet {
+        static void eval(In<"x", TS<Int>> x, Out<TS<std::set<Int>>> out) { out.set(std::set<Int>{x.value(), 0}); }
+    };
+
+    struct HashedSize {
+        static void eval(In<"xs", TS<std::unordered_set<Int>>> xs, Out<TS<Int>> out)
+        {
+            out.set(static_cast<Int>(xs.value().size()));
+        }
+    };
+
+    // The consumer spells the payload as the schema marker, wrapped optional.
+    struct OptionalListSize {
+        static void eval(In<"xs", TS<Optional<HomogeneousTuple<Int>>>> xs, Out<TS<Int>> out)
+        {
+            out.set(static_cast<Int>(xs.value().value().as_list().size()));
+        }
+    };
+
+    using SchemaSpelledBasket =
+        NominalTSB<native_bundle<Basket>::schema, Field<"weights", TS<HomogeneousTuple<Int>>>,
+                   Field<"band", TS<std::array<Float, 2>>>, Field<"legs", TS<std::vector<Leg>>>,
+                   Field<"tags", TS<Optional<Set<Str>>>>>;
+
+    struct ReadSchemaSpelledBasket {
+        static void eval(In<"basket", SchemaSpelledBasket, InputValidity::AllValid> basket, Out<TS<Int>> out)
+        {
+            out.set(static_cast<Int>(basket.field<"band">().value()[1] * 10));
+        }
+    };
+
+    struct CrossSpellings {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            const auto hashed = wire<HashedSize>(w, wire<OrderedSet>(w, x));
+            const auto optional = wire<OptionalListSize>(w, wire<Repeat>(w, x));
+            const auto basket = wire<ReadSchemaSpelledBasket>(w, wire<PublishBasket>(w, x));
+            return wire<Sum3>(w, hashed, optional, basket);
+        }
+    };
+
+    // Typed writes of optional container payloads, directly and as a field.
+    struct PublishTags {
+        static void eval(In<"x", TS<Int>> x, Out<TS<Optional<std::vector<Int>>>> out)
+        {
+            if (x.value() == 0) { out.set(Null); }
+            else { out.set(std::vector<Int>(static_cast<std::size_t>(x.value()), 7)); }
+        }
+    };
+
+    struct ReadTags {
+        static void eval(In<"xs", TS<Optional<std::vector<Int>>>> xs, Out<TS<Int>> out)
+        {
+            const auto held = xs.value();
+            out.set(held.has_value() ? static_cast<Int>(held.value().checked_as<std::vector<Int>>().size()) : -1);
+        }
+    };
+
+    struct TagRoundTrip {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x) { return wire<ReadTags>(w, wire<PublishTags>(w, x)); }
+    };
+
+    struct PublishBasketFields {
+        static void eval(In<"x", TS<Int>> x, Out<NativeTSB<Basket>> out)
+        {
+            out.field<"weights">().set(std::vector<Int>{x.value(), 2 * x.value()});
+            out.field<"band">().set(std::array<Float, 2>{0.5, 1.5});
+            out.field<"legs">().set(std::vector<Leg>{Leg{x.value(), "V"}});
+            out.field<"tags">().set(std::set<Str>{"a", "b", "c"});
+        }
+    };
+
+    struct BasketFieldsGraph {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            return wire<ReadBasket>(w, wire<PublishBasketFields>(w, x));
         }
     };
 
@@ -431,4 +562,61 @@ TEST_CASE("typed container conversions take no type-system lock once resolved", 
     CHECK_OUTPUT(eval_node<LockFreeGraph>({1, 2, 3}), {1 + 101, 4 + 102, 9 + 103});
     CHECK(LockFreeTick::ticks == 3);
     CHECK(LockFreeTick::locks_after_first == 0);
+}
+
+TEST_CASE("containers of an aggregate without operator== convert and lift", "[native-containers]")
+{
+    using namespace hgraph::testing;
+    const std::vector<std::vector<Plain>> nested{{Plain{1}, Plain{2}}, {}};
+    const auto back = round_trip(nested);
+    REQUIRE(back.size() == 2);
+    CHECK(back[0].size() == 2);
+    CHECK(back[0][1].x == 2);
+    const auto keyed = round_trip(std::map<Int, std::vector<Plain>>{{3, {Plain{4}}}});
+    CHECK(keyed.at(3).front().x == 4);
+    static_cast<void>(scalar_descriptor<WiredFn>::value_meta());
+    CHECK_OUTPUT(eval_node<LiftedPlains>({1, 3}), {1, 6});
+}
+
+TEST_CASE("wiring accepts every spelling of one container schema", "[native-containers]")
+{
+    using namespace hgraph::testing;
+    using graph_wiring_detail::statically_accepts_output_v;
+    static_assert(statically_accepts_output_v<TS<HomogeneousTuple<Int>>, TS<std::vector<Int>>>);
+    static_assert(statically_accepts_output_v<TS<std::vector<Int>>, TS<HomogeneousTuple<Int>>>);
+    static_assert(statically_accepts_output_v<TS<std::unordered_set<Int>>, TS<std::set<Int>>>);
+    static_assert(statically_accepts_output_v<TS<Set<Int>>, TS<std::set<Int>>>);
+    static_assert(statically_accepts_output_v<TS<std::tuple<Int, Str>>, TS<std::pair<Int, Str>>>);
+    static_assert(statically_accepts_output_v<TS<FixedTuple<Int, Str>>, TS<std::pair<Int, Str>>>);
+    static_assert(statically_accepts_output_v<TS<Map<Str, Int>>, TS<std::unordered_map<Str, Int>>>);
+    static_assert(statically_accepts_output_v<TS<Leg>, TS<native_bundle<Leg>::schema>>);
+    static_assert(statically_accepts_output_v<TSS<FixedTuple<Int, Str>>, TSS<std::tuple<Int, Str>>>);
+    static_assert(statically_accepts_output_v<TSD<FixedTuple<Int, Int>, TS<Int>>, TSD<std::pair<Int, Int>, TS<Int>>>);
+    static_assert(statically_accepts_output_v<REF<TS<std::vector<Int>>>, TS<HomogeneousTuple<Int>>>);
+    static_assert(statically_accepts_output_v<TS<Optional<HomogeneousTuple<Int>>>, TS<std::vector<Int>>>);
+    static_assert(statically_accepts_output_v<SchemaSpelledBasket, NativeTSB<Basket>>);
+    static_assert(statically_accepts_output_v<NativeTSB<Basket>, SchemaSpelledBasket>);
+    static_assert(!statically_accepts_output_v<TS<std::vector<Str>>, TS<std::vector<Int>>>);
+    static_assert(!statically_accepts_output_v<TS<std::array<Int, 2>>, TS<std::vector<Int>>>);
+    static_assert(!statically_accepts_output_v<TS<Optional<std::vector<Str>>>, TS<std::vector<Int>>>);
+
+    // set {x, 0} has size 2, the list has size x, band[1] * 10 == 15.
+    CHECK_OUTPUT(eval_node<CrossSpellings>({1, 2}), {200 + 10 + 15, 200 + 20 + 15});
+}
+
+TEST_CASE("optional container payloads take typed writes", "[native-containers]")
+{
+    using namespace hgraph::testing;
+    CHECK_OUTPUT(eval_node<TagRoundTrip>({2, 0, 3}), {2, -1, 3});
+    CHECK_OUTPUT(eval_node<BasketFieldsGraph>({4}), {4 + 8 + 4 + 3000});
+}
+
+TEST_CASE("mutable child access still refuses an unset element", "[native-containers]")
+{
+    const auto binding =
+        ValuePlanFactory::instance().type_for(TypeRegistry::instance().mutable_list(scalar_descriptor<Int>::value_meta()));
+    Value list{binding};
+    auto mutation = list.view().as_list().begin_mutation();
+    mutation.push_back_unset();
+    CHECK_THROWS_AS(mutation.at(0), std::logic_error);
 }

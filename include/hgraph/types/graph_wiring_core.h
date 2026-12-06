@@ -1156,10 +1156,41 @@ namespace hgraph
         {
             using type = dereferenced_static_schema_t<TSchema>;
         };
+        // Scalar payloads compare in their canonical spelling, so a mapped
+        // C++ type and the marker it maps to are one schema
+        // (``std::vector<Int>`` and ``HomogeneousTuple<Int>``, ``std::set`` and
+        // ``std::unordered_set``, a native_bundle and its ``NominalBundle``).
+        template <typename T>
+        using canonical_scalar_t = static_schema_detail::canonical_scalar_schema_t<T>;
+        template <typename TValue>
+        struct dereferenced_static_schema<TS<TValue>>
+        {
+            using type = TS<canonical_scalar_t<TValue>>;
+        };
+        template <typename TValue>
+        struct dereferenced_static_schema<TSS<TValue>>
+        {
+            using type = TSS<canonical_scalar_t<TValue>>;
+        };
+        template <typename TValue, std::size_t Period, std::size_t MinPeriod>
+        struct dereferenced_static_schema<TSW<TValue, Period, MinPeriod>>
+        {
+            using type = TSW<canonical_scalar_t<TValue>, Period, MinPeriod>;
+        };
+        template <typename TValue, std::int64_t PeriodMicros, std::int64_t MinPeriodMicros>
+        struct dereferenced_static_schema<TSWDuration<TValue, PeriodMicros, MinPeriodMicros>>
+        {
+            using type = TSWDuration<canonical_scalar_t<TValue>, PeriodMicros, MinPeriodMicros>;
+        };
+        template <typename TValue>
+        struct dereferenced_static_schema<TSWAny<TValue>>
+        {
+            using type = TSWAny<canonical_scalar_t<TValue>>;
+        };
         template <typename TKey, typename TValueSchema>
         struct dereferenced_static_schema<TSD<TKey, TValueSchema>>
         {
-            using type = TSD<TKey, dereferenced_static_schema_t<TValueSchema>>;
+            using type = TSD<canonical_scalar_t<TKey>, dereferenced_static_schema_t<TValueSchema>>;
         };
         template <typename TElementSchema, auto FixedSize>
         struct dereferenced_static_schema<TSL<TElementSchema, FixedSize>>
@@ -1245,8 +1276,9 @@ namespace hgraph
         {
         };
 
-        template <typename TValue>
-        struct statically_adapts_to_optional<TS<Optional<TValue>>, TS<TValue>> : std::true_type
+        template <typename TPayload, typename TValue>
+        struct statically_adapts_to_optional<TS<Optional<TPayload>>, TS<TValue>>
+            : std::bool_constant<std::is_same_v<canonical_scalar_t<TPayload>, canonical_scalar_t<TValue>>>
         {
         };
 

@@ -301,10 +301,11 @@ namespace hgraph
                                 ? ops_->mutable_element_at(ops_->context, mutable_data(), index)
                                 : const_cast<void *>(ops_->element_at(ops_->context, data(), index));
             ValueView result{ops_->element_binding(ops_->context, data(), index), element};
-            // An element with no in-place mutation (a compact container) comes
-            // back writable: it can be replaced whole, e.g. by a typed
-            // ``set`` of a mapped standard container.
-            if (!result.can_begin_mutation()) { return result; }
+            // A live element with no in-place mutation (a compact container)
+            // comes back writable: it can be replaced whole, e.g. by a typed
+            // ``set`` of a mapped standard container. An unset element still
+            // throws from ``begin_mutation``.
+            if (result.valid() && !result.can_begin_mutation()) { return result; }
             return result.begin_mutation();
         }
 

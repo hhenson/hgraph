@@ -141,8 +141,9 @@ runtime — they exist purely to drive the descriptor traits.
     field endpoint reads and writes the container itself. A
     ``std::optional<U>`` member maps to an ``Optional`` field whose payload
     schema matches ``U``, including a mapped aggregate. Its temporal field is
-    one ``TS<Optional<...>>``. Writing a disengaged member publishes a valid
-    null. Reading it through the aggregate returns ``std::nullopt``.
+    one ``TS<Optional<U>>`` of the C++ payload, so the field's typed ``set``
+    takes a ``U``. Writing a disengaged member publishes a valid null.
+    Reading it through the aggregate returns ``std::nullopt``.
 
     .. code-block:: cpp
 
@@ -187,6 +188,13 @@ Standard containers
     are the native kind's own; the C++ container's comparator or hasher is
     not consulted, so ``std::set`` and ``std::unordered_set`` of equal
     elements are equal values.
+
+    Every spelling of one schema is the same schema to wiring as well: an
+    edge from ``TS<std::vector<Int>>`` to ``TS<HomogeneousTuple<Int>>``, from
+    ``TS<std::set<T>>`` to ``TS<std::unordered_set<T>>``, or from
+    ``NativeTSB<T>`` to its schema-spelled ``NominalTSB`` is accepted at
+    compile time, because the static acceptance check compares scalar
+    payloads in their canonical spelling (``canonical_scalar_schema_t``).
 
     The mapping is by conversion, like ``native_bundle``. ``Value{xs}`` and a
     typed write build the native value; ``view.checked_as<C>()`` and a typed

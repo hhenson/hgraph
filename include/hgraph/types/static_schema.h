@@ -346,6 +346,10 @@ namespace hgraph
         template <typename Member, typename Schema> struct native_ts_field { using type = TS<Schema>; };
         template <NativeContainerValue Member, typename Schema>
         struct native_ts_field<Member, Schema> { using type = TS<Member>; };
+        /** Likewise an optional member keeps its C++ payload type, so the
+            endpoint's typed ``set`` takes the payload itself. */
+        template <typename Payload, typename Schema>
+        struct native_ts_field<std::optional<Payload>, Optional<Schema>> { using type = TS<Optional<Payload>>; };
         template <NativeBundleValue Member, typename Schema>
         struct native_ts_field<Member, Schema> { using type = typename native_bundle_fields<Member>::time_series; };
 

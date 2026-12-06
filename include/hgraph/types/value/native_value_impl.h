@@ -119,7 +119,10 @@ namespace hgraph
             element_views(ValueTypeRef binding, std::size_t count) : binding_{binding}
             {
                 views_.reserve(count);
-                if (!borrows || binding_.ops() != &ops_for<E>()) { boxed_.reserve(count); }
+                // ``ops_for<E>`` only for a borrowable atomic: a mapped element's
+                // ops table is never used and need not compile.
+                if constexpr (!borrows) { boxed_.reserve(count); }
+                else if (binding_.ops() != &ops_for<E>()) { boxed_.reserve(count); }
             }
 
             void add(const E &value)
@@ -378,8 +381,9 @@ namespace hgraph
         }
         if (!writable_payload()) { throw std::logic_error("set of a mapped value requires writable storage"); }
         void *destination = const_cast<void *>(data());
-        const Value source{value};
-        binding().ops_ref().copy_assign_from(binding(), destination, source.binding(), source.view().data());
+        Value source{value};
+        binding().ops_ref().move_assign_from(binding(), destination, source.binding(),
+                                             const_cast<void *>(source.view().data()));
     }
 
     template <NativeMappedValue T>
