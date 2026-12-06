@@ -1,8 +1,8 @@
 import pytest
 
 from hgraph import (
-    CLOCK, IN_MEMORY, MIN_DT, MIN_ST, MIN_TD, REF, REMOVE, STATE, TS, TSB, TSD, TSL, TSLDelta,
-    GlobalState, Size, TimeSeriesReference, TimeSeriesSchema,
+    CLOCK, IN_MEMORY, MIN_DT, MIN_ST, MIN_TD, REF, REMOVE, STATE, TS, TSB, TSD, TSL, TSLDelta, TSS,
+    GlobalState, Removed, Size, TimeSeriesReference, TimeSeriesSchema,
     compute_node, eval_node, graph, map_, record, replay, set_record_replay_config, sink_node,
 )
 
@@ -509,3 +509,92 @@ def test_zero_sized_elements_in_non_empty_and_growing_outer_lists():
 
     assert eval_node(id_empty_tsb, [{0: {}}, {1: {}}]) == [TSLDelta({0: {}}), TSLDelta({1: {}})]
     assert eval_node(read_empty_tsb, [{0: {}, 1: {}}]) == [3]
+
+
+def test_dynamic_tsl_map_forwards_boundary_outputs_and_key_sets():
+    @graph
+    def identity_child(item: TS[int]) -> TS[int]:
+        return item
+
+    @graph
+    def index_child(ndx: TS[int], item: TS[int]) -> TS[int]:
+        del item
+        return ndx
+
+    @graph
+    def broadcast_child(item: TS[int], shared: TS[int]) -> TS[int]:
+        del item
+        return shared
+
+    @graph
+    def key_set_child(d: TSD[str, TS[int]]) -> TSS[str]:
+        return d.key_set
+
+    @graph
+    def map_identity(items: Growing) -> Growing:
+        return map_(identity_child, items)
+
+    @graph
+    def map_index(items: Growing) -> Growing:
+        return map_(index_child, items)
+
+    @graph
+    def map_broadcast(items: Growing, shared: TS[int]) -> Growing:
+        return map_(broadcast_child, items, shared)
+
+    @graph
+    def map_key_sets(items: TSL[TSD[str, TS[int]], Size[-1]]) -> TSL[TSS[str], Size[-1]]:
+        return map_(key_set_child, items)
+
+    edits = [
+        (1, 2),
+        {0: 10},
+        TSLDelta({2: 30}, size_modified=3),
+        TSLDelta(removed=(1, 2), size_modified=1),
+        TSLDelta(removed=(0,), size_modified=0),
+        (40,),
+    ]
+    assert eval_node(map_identity, edits) == [
+        TSLDelta({0: 1, 1: 2}, size_modified=2),
+        TSLDelta({0: 10}),
+        TSLDelta({2: 30}, size_modified=3),
+        TSLDelta(removed=(1, 2), size_modified=1),
+        TSLDelta(removed=(0,), size_modified=0),
+        TSLDelta({0: 40}, size_modified=1),
+    ]
+
+    assert eval_node(
+        map_index,
+        [(10, 20), {0: 99}, TSLDelta({2: 30}, size_modified=3), TSLDelta(removed=(1, 2), size_modified=1)],
+    ) == [
+        TSLDelta({0: 0, 1: 1}, size_modified=2),
+        None,
+        TSLDelta({2: 2}, size_modified=3),
+        TSLDelta(removed=(1, 2), size_modified=1),
+    ]
+
+    assert eval_node(
+        map_broadcast,
+        [(1,), TSLDelta({1: 2}, size_modified=2), None, TSLDelta(removed=(1,), size_modified=1)],
+        [100, None, 200, None],
+    ) == [
+        TSLDelta({0: 100}, size_modified=1),
+        TSLDelta({1: 100}, size_modified=2),
+        TSLDelta({0: 200, 1: 200}),
+        TSLDelta(removed=(1,), size_modified=1),
+    ]
+
+    assert eval_node(
+        map_key_sets,
+        [
+            ({"a": 1, "b": 2},),
+            {0: {"a": 10}},
+            TSLDelta({0: {"b": REMOVE}, 1: {"c": 3}}, size_modified=2),
+            TSLDelta(removed=(1,), size_modified=1),
+        ],
+    ) == [
+        TSLDelta({0: {"a", "b"}}, size_modified=1),
+        None,
+        TSLDelta({0: {Removed("b")}, 1: {"c"}}, size_modified=2),
+        TSLDelta(removed=(1,), size_modified=1),
+    ]

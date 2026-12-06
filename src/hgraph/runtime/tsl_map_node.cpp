@@ -220,6 +220,15 @@ namespace hgraph
 
             auto &entry    = storage.entries.construct_at(slot, index);
             auto  rollback = UnwindCleanupGuard([&] {
+                if (view.has_output() &&
+                    spec.output_binding_mode != MapOutputBindingMode::ChildTerminalWritesElement)
+                {
+                    auto output = view.output(MIN_DT);
+                    if (output.bound() && index < output.as_list().size())
+                    {
+                        static_cast<void>(clear_forwarding_output_tree(output.indexed_child_at(index)));
+                    }
+                }
                 if (entry.graph.has_value() && entry.graph.view().started()) { entry.graph.view().stop(); }
                 storage.entries.destroy_at(slot);
             });
@@ -252,9 +261,11 @@ namespace hgraph
          * re-grow constructs a fresh child, exactly as the keyed maps do on
          * re-insertion.
          */
-        void retire_tsl_map_entries(const NodeView &view, TslMapNodeStorage &storage,
+        void retire_tsl_map_entries(const NodeView &view, const TslMapNodeSpec &spec, TslMapNodeStorage &storage,
                                     std::size_t child_count, const TslMapSourceStatus &sources, DateTime evaluation_time) {
             FirstExceptionRecorder failures;
+            const bool output_forwards =
+                spec.output_binding_mode != MapOutputBindingMode::ChildTerminalWritesElement;
             for (std::size_t index = storage.live_count; index-- > child_count;) {
                 auto *entry = storage.entries.entry_at(index);
                 if (entry == nullptr) { continue; }
@@ -264,9 +275,8 @@ namespace hgraph
                     // child is retired mid-cycle, not at node teardown.
                     failures.capture([&] { entry->graph.view().stop(evaluation_time); });
                 }
-                storage.entries.destroy_at(index);
+                if (!output_forwards) { storage.entries.destroy_at(index); }
             }
-            storage.live_count = child_count;
             auto output = view.has_output() ? view.output(evaluation_time) : TSOutputView{};
             if (output.bound()) {
                 failures.capture([&] {
@@ -277,6 +287,12 @@ namespace hgraph
                     }
                 });
             }
+            if (output_forwards) {
+                for (std::size_t index = storage.live_count; index-- > child_count;) {
+                    storage.entries.destroy_at(index);
+                }
+            }
+            storage.live_count = child_count;
             failures.rethrow_if_any();
         }
 
@@ -292,6 +308,12 @@ namespace hgraph
                 runtime_detail::bind_mapped_child_inputs(view, entry->graph.view(), evaluation_time, spec.child,
                                                          context.access,
                                                          entry->index.view(), index_source);
+                if (spec.output_binding_mode == MapOutputBindingMode::OutputElementForwardsToParentSource) {
+                    runtime_detail::bind_mapped_child_output(view, entry->graph.view(), evaluation_time,
+                                                             spec.child.output_binding, context.access,
+                                                             entry->index.view(), index_source,
+                                                             spec.output_binding_mode);
+                }
             }
         }
 
@@ -306,11 +328,22 @@ namespace hgraph
             const bool resuming         = storage.resume_index != TslMapNodeStorage::npos;
             bool       bindings_changed = false;
             if (!resuming) {
-                const TslMapSourceStatus sources = update_tsl_map_sources(view.input(evaluation_time), storage, context.spec);
+                auto root_input                  = view.input(evaluation_time);
+                const TslMapSourceStatus sources = update_tsl_map_sources(root_input, storage, context.spec);
                 bindings_changed                 = sources.bindings_changed;
+                if (!bindings_changed) {
+                    for (const auto &arg : context.access.args) {
+                        if (arg.source.kind == MapArgSourceKind::OuterInput &&
+                            arg.refreshes_projected_children &&
+                            root_input.indexed_child_at(arg.source.outer_index).modified()) {
+                            bindings_changed = true;
+                            break;
+                        }
+                    }
+                }
                 const auto child_count = context.spec.partition.child_count(sources.runtime_size);
                 if (child_count < storage.live_count) {
-                    retire_tsl_map_entries(view, storage, child_count, sources, evaluation_time);
+                    retire_tsl_map_entries(view, context.spec, storage, child_count, sources, evaluation_time);
                 } else if (sources.runtime_size == 0 && view.has_output()) {
                     auto output = view.output(evaluation_time);
                     auto list = output.as_list();
@@ -344,7 +377,7 @@ namespace hgraph
                     ++storage.live_count;
                 }
                 if (bindings_changed) {
-                    refresh_tsl_map_bindings(view, context, storage, 0, storage.live_count, evaluation_time);
+                    refresh_tsl_map_bindings(view, context, storage, 0, existing, evaluation_time);
                 } else if (sources.resized_begin < sources.resized_end) {
                     // Slot s holds logical index group + s * count, so the slots
                     // inside a logical range are one contiguous run.
@@ -392,7 +425,30 @@ namespace hgraph
 
         void tsl_map_node_stop(const NodeView &view, DateTime evaluation_time) {
             auto typed = view.as<TslMapNodeView>();
-            MemoryUtils::cast<TslMapNodeStorage>(typed.internal_storage())->stop_and_destroy(evaluation_time);
+            const auto &context = *static_cast<const TslMapNodeContext *>(typed.internal_context());
+            auto *storage = MemoryUtils::cast<TslMapNodeStorage>(typed.internal_storage());
+            FirstExceptionRecorder failures;
+            if (view.has_output() &&
+                context.spec.output_binding_mode != MapOutputBindingMode::ChildTerminalWritesElement)
+            {
+                auto output = view.output(MIN_DT);
+                if (output.bound())
+                {
+                    const std::size_t output_size = output.as_list().size();
+                    for (std::size_t slot = 0; slot < storage->live_count; ++slot)
+                    {
+                        const std::size_t index = context.spec.partition.logical_index(slot);
+                        if (index < output_size)
+                        {
+                            failures.capture([&] {
+                                static_cast<void>(clear_forwarding_output_tree(output.indexed_child_at(index)));
+                            });
+                        }
+                    }
+                }
+            }
+            failures.capture([&] { storage->stop_and_destroy(evaluation_time); });
+            failures.rethrow_if_any();
         }
 
         void validate_tsl_map_checkpoint_mode(const TslMapNodeContext &context)
@@ -617,21 +673,6 @@ namespace hgraph
             }
 
             const std::size_t child_node_count = spec.child.graph_builder.node_count();
-            if (spec.child.output_binding.has_value()) {
-                const auto &binding = *spec.child.output_binding;
-                if (binding.kind != NestedGraphOutputBinding::Kind::ChildOutput) {
-                    throw std::invalid_argument("tsl_map_node does not support child pass-through outputs");
-                }
-                if (binding.source.node >= child_node_count || !binding.source.path.empty() || !binding.target_path.empty()) {
-                    throw std::invalid_argument("tsl_map_node child output binding must connect one whole child "
-                                                "terminal to the list element");
-                }
-                if (spec.output_binding_mode ==
-                    MapOutputBindingMode::OutputElementForwardsToParentSource) {
-                    throw std::invalid_argument(
-                        "tsl_map_node child output cannot use parent-source forwarding mode");
-                }
-            }
 
             bool index_source_seen   = false;
             bool element_source_seen = false;
@@ -655,6 +696,44 @@ namespace hgraph
                 }
             }
             if (!element_source_seen) { throw std::invalid_argument("tsl_map_node requires an element-sourced child argument"); }
+
+            if (spec.child.output_binding.has_value()) {
+                const auto &binding = *spec.child.output_binding;
+                if (!binding.target_path.empty()) {
+                    throw std::invalid_argument("tsl_map_node child output binding target path must be empty");
+                }
+                switch (binding.kind) {
+                    case NestedGraphOutputBinding::Kind::ChildOutput:
+                        if (binding.source.node >= child_node_count) {
+                            throw std::invalid_argument("tsl_map_node child output source node is out of range");
+                        }
+                        if (!binding.source.path.empty() &&
+                            spec.output_binding_mode != MapOutputBindingMode::OutputElementForwardsToChildTerminal) {
+                            throw std::invalid_argument(
+                                "tsl_map_node projected child output binding requires child-terminal forwarding mode");
+                        }
+                        if (spec.output_binding_mode == MapOutputBindingMode::OutputElementForwardsToParentSource) {
+                            throw std::invalid_argument(
+                                "tsl_map_node child output cannot use parent-source forwarding mode");
+                        }
+                        break;
+
+                    case NestedGraphOutputBinding::Kind::ParentInput:
+                        if (binding.parent_source_path.empty()) {
+                            throw std::invalid_argument(
+                                "tsl_map_node parent-input output binding requires a source ordinal");
+                        }
+                        if (binding.parent_source_path[0] >= spec.args.size()) {
+                            throw std::invalid_argument(
+                                "tsl_map_node parent-input output source ordinal is out of range");
+                        }
+                        if (spec.output_binding_mode != MapOutputBindingMode::OutputElementForwardsToParentSource) {
+                            throw std::invalid_argument(
+                                "tsl_map_node parent-input output binding requires parent-source forwarding mode");
+                        }
+                        break;
+                }
+            }
 
             for (const NestedGraphInputBinding &binding : spec.child.input_bindings) {
                 if (binding.source_path.empty() || binding.source_path[0] >= spec.args.size()) {

@@ -781,31 +781,14 @@ namespace hgraph::subgraph_wiring_detail
             // A projected terminal keeps its owner and exposes the selected field or element.
             spec.output_binding_mode = MapOutputBindingMode::OutputElementForwardsToChildTerminal;
         } else {
+            if (binding.source.node >= spec.child.graph_builder.node_count()) {
+                throw std::invalid_argument(fmt::format(
+                    "{}: function output node is out of range", operation_name));
+            }
             auto &terminal = spec.child.graph_builder.node_at(binding.source.node);
             spec.output_binding_mode = configure_mapped_child_terminal(
                 terminal, element, compiled.terminal_output_schema, operation_name);
         }
-    }
-
-    inline void bind_map_terminal(TslMapNodeSpec &spec, const CompiledSubGraph &compiled,
-                                  const TSValueTypeMetaData *element, std::string_view operation_name)
-    {
-        const auto &binding = *spec.child.output_binding;
-        if (binding.kind == NestedGraphOutputBinding::Kind::ParentInput) {
-            throw std::invalid_argument("map_: dynamic TSL child pass-through outputs are not supported");
-        }
-        if (!binding.source.path.empty()) {
-            throw std::invalid_argument("map_: dynamic TSL function output must be a whole node output");
-        }
-        if (binding.source.node >= spec.child.graph_builder.node_count()) {
-            throw std::invalid_argument("map_: dynamic TSL function output node is out of range");
-        }
-
-        NodeBuilder &terminal =
-            spec.child.graph_builder.node_at(binding.source.node);
-        spec.output_binding_mode = configure_mapped_child_terminal(
-            terminal, element,
-            compiled.terminal_output_schema, operation_name);
     }
 
     template <typename Spec>
