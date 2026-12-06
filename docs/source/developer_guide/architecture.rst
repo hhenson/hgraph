@@ -220,7 +220,12 @@ The graph scheduler follows these rules:
 - scheduling before the current ``evaluation_time`` is invalid and is the only
   hot-path validation check,
 - scheduling at the current ``evaluation_time`` means "evaluate during the current cycle" if the node has not yet been reached,
-- a node schedule is replaced when the existing time is already current or consumed,
+- a node schedule is replaced when the existing time is consumed: earlier than
+  the current ``evaluation_time``, or equal to it once the graph has started
+  (the node has already run this cycle). Before the graph has started, an
+  existing schedule at the start time is a pending start-cycle wake and a
+  later request does not replace it (hgraph#2001); restart is not supported,
+  so no earlier run can have left it,
 - a node schedule is replaced when the new time is earlier than the existing time,
 - the cached next scheduled time is updated only when the accepted time is
   strictly greater than the current ``evaluation_time`` and earlier than the

@@ -104,6 +104,25 @@ namespace
         }
     };
 
+    // A start-cycle single-shot mark followed, still in start, by a future
+    // request (single-shot or NodeScheduler): both wakes fire.
+    template <bool ViaNodeScheduler>
+    struct StartCycleThenFutureNode
+    {
+        static void start(SingleShotScheduler single, NodeScheduler scheduler)
+        {
+            CHECK(single.schedule_now());
+            if constexpr (ViaNodeScheduler) { CHECK(scheduler.schedule(MIN_TD * 3)); }
+            else { CHECK(single.schedule(MIN_TD * 3)); }
+        }
+
+        static void eval(State<Int> fired, Out<TS<Int>> out)
+        {
+            fired.set(fired.get() + 1);
+            out.set(fired.get());
+        }
+    };
+
     // hgraph#2001: a source that asks for a time that is not in the future is
     // told so instead of silently waiting for ever.
     struct PastWakeSource
@@ -663,4 +682,11 @@ TEST_CASE("single-shot scheduler: a wake survives an earlier input-driven evalua
 TEST_CASE("single-shot scheduler: a start-cycle request is not a scheduler delivery", "[scheduler]")
 {
     CHECK_OUTPUT(testing::eval_node<StartCycleSingleShotNode>(), testing::values<Int>(0));
+}
+
+TEST_CASE("single-shot scheduler: a start-cycle mark survives a later future request in start", "[scheduler]")
+{
+    using testing::values;
+    CHECK_OUTPUT(testing::eval_node<StartCycleThenFutureNode<false>>(), values<Int>(1, std::nullopt, std::nullopt, 2));
+    CHECK_OUTPUT(testing::eval_node<StartCycleThenFutureNode<true>>(), values<Int>(1, std::nullopt, std::nullopt, 2));
 }

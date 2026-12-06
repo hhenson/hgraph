@@ -397,7 +397,13 @@ namespace hgraph
                         flags |= node_scheduler;
                         const auto &events = node.scheduler->events;
                         for (std::size_t index = 0; index < events.size(); ++index)
-                            if (events[index].second.has_value() && events[index].second->empty()) { empty_tag = index; }
+                            if (events[index].second.has_value() && events[index].second->empty())
+                            {
+                                // Tags are unique; a second empty tag cannot be
+                                // named and must not be re-encoded as untagged.
+                                if (empty_tag) { malformed("scheduler has more than one empty tag"); }
+                                empty_tag = index;
+                            }
                         if (empty_tag) { flags |= node_scheduler_empty_tag; }
                     }
                     write_varint(flags, body);

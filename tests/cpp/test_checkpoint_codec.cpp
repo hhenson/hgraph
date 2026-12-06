@@ -593,6 +593,13 @@ TEST_CASE("checkpoint codec: an empty-string scheduler tag stays distinct from u
         REQUIRE(restored.graph.nodes.front().scheduler);
         CHECK(restored.graph.nodes.front().scheduler->events == node.scheduler->events);
     }
+    // A second empty tag cannot be represented; encoding refuses it rather
+    // than writing it as untagged.
+    auto duplicated = node;
+    duplicated.scheduler->events.emplace_back(MIN_ST + MIN_TD * 9, std::string{});
+    std::string refused;
+    CHECK_THROWS_WITH(encode_component_checkpoint(component(duplicated), refused, CheckpointImageOptions{}),
+                      ContainsSubstring("more than one empty tag"));
     // The index is the last varint of the image body; naming a tagged event
     // or one past the end is refused.
     std::string forged;
