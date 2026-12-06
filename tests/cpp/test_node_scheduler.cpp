@@ -92,6 +92,18 @@ namespace
         }
     };
 
+    // A start-cycle single-shot request is a plain graph mark, not a pending
+    // scheduler delivery: the first eval does not see is_scheduled_now.
+    struct StartCycleSingleShotNode
+    {
+        static void start(SingleShotScheduler single) { CHECK(single.schedule_now()); }
+
+        static void eval(NodeScheduler scheduler, Out<TS<Int>> out)
+        {
+            out.set(scheduler.is_scheduled_now() ? Int{1} : Int{0});
+        }
+    };
+
     // hgraph#2001: a source that asks for a time that is not in the future is
     // told so instead of silently waiting for ever.
     struct PastWakeSource
@@ -646,4 +658,9 @@ TEST_CASE("single-shot scheduler: a wake survives an earlier input-driven evalua
                  values<Int>(10, 11, std::nullopt, -1));
     CHECK_OUTPUT(testing::eval_node<SingleShotAcrossInputNode<false>>(ticks),
                  values<Int>(10, 11, std::nullopt, -1));
+}
+
+TEST_CASE("single-shot scheduler: a start-cycle request is not a scheduler delivery", "[scheduler]")
+{
+    CHECK_OUTPUT(testing::eval_node<StartCycleSingleShotNode>(), testing::values<Int>(0));
 }

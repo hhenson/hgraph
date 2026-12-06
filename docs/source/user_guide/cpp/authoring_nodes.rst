@@ -1007,10 +1007,12 @@ time (the data-driven, multi-cycle counterpart to a one-shot constant source).
    2. ``start(SingleShotScheduler s)`` — a lightweight one-shot scheduler for
       when the *initial* schedule needs a specific time: ``s.schedule_now()``,
       ``s.schedule(delta)`` or ``s.schedule(when)``. No cancellation, no tags,
-      no query. Each request is an untagged event in the node's
+      no query. Each future request is an untagged event in the node's
       ``NodeSchedulerState`` (so declaring it allocates that state, as
       ``NodeScheduler`` does): an input that makes the node evaluate earlier
-      does not lose the wake, and every requested time fires.
+      does not lose the wake, and every requested time fires. A start-cycle
+      request (``schedule_now()`` in ``start``) only marks the node for that
+      cycle; ``NodeScheduler::is_scheduled_now()`` does not report it.
    3. ``NodeScheduler`` — the full, stateful scheduler (tags, cancellation,
       rescheduling each cycle). Use it in ``eval`` for a source that re-arms over
       time; it allocates a per-node ``NodeSchedulerState``.

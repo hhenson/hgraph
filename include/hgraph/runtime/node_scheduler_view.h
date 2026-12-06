@@ -176,7 +176,7 @@ namespace hgraph
      * tags, and no "is it scheduled?" query — it merely *marks the node to
      * evaluate* at now, a delta, or an absolute future time.
      *
-     * Each request is an untagged event in the node's ``NodeSchedulerState``
+     * Each future request is an untagged event in the node's ``NodeSchedulerState``
      * (declaring it sets ``uses_scheduler``, exactly like ``NodeScheduler``).
      * One runtime model: the wake survives an earlier evaluation triggered by
      * an input, because the runtime re-arms the node from that state after
@@ -212,7 +212,17 @@ namespace hgraph
          */
         bool schedule(DateTime when) const
         {
-            return scheduler_.state_ != nullptr && scheduler_.schedule(when);
+            if (scheduler_.state_ == nullptr) { return false; }
+            // A start-cycle request cannot be overtaken by an earlier
+            // evaluation, so it marks the graph directly. It is not a pending
+            // wake: the node's NodeScheduler does not report it as
+            // is_scheduled_now, as before hgraph#2001.
+            if (!scheduler_.started_ && when == scheduler_.now_)
+            {
+                if (scheduler_.graph_ != nullptr) { scheduler_.graph_->schedule_node(scheduler_.node_index_, when); }
+                return true;
+            }
+            return scheduler_.schedule(when);
         }
 
         /** Mark the node to evaluate ``delta`` after the current time. */
