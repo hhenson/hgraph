@@ -325,6 +325,7 @@ hgraph_add_test_objects(hgraph_stdlib_test_objects
     test_spawn_checkpoint.cpp
     test_lower.cpp
     test_map.cpp
+    test_deferred_map.cpp
     test_dynamic_map_checkpoint.cpp
     test_mesh.cpp
     test_compiled_reduce_mesh.cpp

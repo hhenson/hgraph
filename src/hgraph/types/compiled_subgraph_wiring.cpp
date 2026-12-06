@@ -259,22 +259,29 @@ namespace {
     }
 
     template <typename Spec>
-    std::vector<const TSValueTypeMetaData *> bind_map_arguments(
-        Wiring &w, Spec &spec, CompiledSubGraph &child, std::vector<WiringPortRef> &inputs,
+    struct PreparedMapArguments
+    {
+        std::vector<const TSValueTypeMetaData *> schemas{};
+        std::vector<const TSValueTypeMetaData *> child_schemas{};
+    };
+
+    template <typename Spec>
+    PreparedMapArguments<Spec> prepare_map_arguments(
+        Wiring &w, Spec &spec, std::vector<WiringPortRef> &inputs,
         std::span<const std::size_t> multiplexed, MapKeyArg key, const TSValueTypeMetaData *key_ts,
         const TSValueTypeMetaData *schema)
     {
-        std::vector<const TSValueTypeMetaData *> child_schemas;
+        PreparedMapArguments<Spec> result;
         if (key == MapKeyArg::First) {
-            child_schemas.push_back(key_ts);
+            result.child_schemas.push_back(key_ts);
             spec.args.push_back(MapArgSource{.kind = MapArgSourceKind::Key});
         }
-        std::vector<const TSValueTypeMetaData *> schemas;
-        const auto offset = child_schemas.size();
+        const auto offset = result.child_schemas.size();
         for (const auto &port : inputs) {
-            schemas.push_back(port.schema);
-            child_schemas.push_back(port.schema);
-            spec.args.push_back(MapArgSource{.kind = MapArgSourceKind::OuterInput, .outer_index = schemas.size() - 1});
+            result.schemas.push_back(port.schema);
+            result.child_schemas.push_back(port.schema);
+            spec.args.push_back(MapArgSource{.kind = MapArgSourceKind::OuterInput,
+                                             .outer_index = result.schemas.size() - 1});
         }
         for (const auto index : multiplexed) {
             if (index >= inputs.size()) { throw std::invalid_argument("map_: invalid multiplexed index"); }
@@ -282,31 +289,68 @@ namespace {
             if (source.kind == MapArgSourceKind::Element) {
                 throw std::invalid_argument("map_: multiplexed indices must be unique");
             }
-            const auto *collection = checked_map_collection(schemas[index], schema);
+            const auto *collection = checked_map_collection(result.schemas[index], schema);
             if (std::is_same_v<Spec, MeshNodeSpec> ||
-                (std::is_same_v<Spec, TslMapNodeSpec> && schemas[index]->kind == TSTypeKind::REF)) {
+                (std::is_same_v<Spec, TslMapNodeSpec> && result.schemas[index]->kind == TSTypeKind::REF)) {
                 inputs[index] = graph_wiring_detail::adapt_source_for_input(w, collection, std::move(inputs[index]));
-                schemas[index] = inputs[index].schema;
+                result.schemas[index] = inputs[index].schema;
             }
             source.kind = MapArgSourceKind::Element;
-            child_schemas[offset + index] = collection->element_ts();
+            result.child_schemas[offset + index] = collection->element_ts();
             spec.multiplexed_inputs.push_back(index);
         }
+        return result;
+    }
+
+    template <typename Spec>
+    std::vector<const TSValueTypeMetaData *> bind_map_arguments(
+        Wiring &w, Spec &spec, CompiledSubGraph &child, std::vector<WiringPortRef> &inputs,
+        std::span<const std::size_t> multiplexed, MapKeyArg key, const TSValueTypeMetaData *key_ts,
+        const TSValueTypeMetaData *schema)
+    {
+        auto prepared = prepare_map_arguments(w, spec, inputs, multiplexed, key, key_ts, schema);
         const auto explicit_count = inputs.size();
-        check_child_inputs(child, child_schemas);
+        check_child_inputs(child, prepared.child_schemas);
         for (auto &port : child.captured_inputs) {
-            schemas.push_back(port.schema);
+            prepared.schemas.push_back(port.schema);
             inputs.push_back(std::move(port));
         }
         for (auto &service : child.external_service_inputs) {
             auto port = materialize_external_service_input(w, std::move(service));
-            schemas.push_back(port.schema);
+            prepared.schemas.push_back(port.schema);
             inputs.push_back(std::move(port));
         }
         for (std::size_t i = explicit_count; i < inputs.size(); ++i) {
             spec.args.push_back(MapArgSource{.kind = MapArgSourceKind::OuterInput, .outer_index = i});
         }
-        return schemas;
+        return prepared.schemas;
+    }
+
+    template <typename Spec>
+    const TSValueTypeMetaData *configure_map_container(
+        Spec &spec, std::vector<WiringPortRef> &inputs, std::span<const std::size_t> multiplexed,
+        MapKeyArg key, std::optional<WiringPortRef> &keys,
+        const TSValueTypeMetaData *schema, const TSValueTypeMetaData *key_ts,
+        const TSValueTypeMetaData *element)
+    {
+        auto &registry = TypeRegistry::instance();
+        const TSValueTypeMetaData *output = nullptr;
+        if constexpr (!std::is_same_v<Spec, TslMapNodeSpec>) {
+            spec.key_output_schema = std::is_same_v<Spec, MeshNodeSpec> || key == MapKeyArg::First ? key_ts : nullptr;
+            if (!keys && multiplexed.size() > 1) {
+                throw std::invalid_argument("map_: multiple dictionaries require an explicit lifecycle key set");
+            }
+            if (!keys) { keys = tsd_key_set_ref(inputs[multiplexed.front()]); }
+            if (registry.dereference(keys->schema) != registry.tss(schema->key_type())) {
+                throw std::invalid_argument("map_: explicit keys must be a set of the dictionary key type");
+            }
+            if (element != nullptr) { output = registry.tsd(schema->key_type(), element); }
+        } else {
+            spec.index_output_schema = key == MapKeyArg::First ? key_ts : nullptr;
+            if (keys) { throw std::invalid_argument("map_: explicit keys require a dictionary"); }
+            if (element != nullptr) { output = registry.tsl(element); }
+        }
+        return output;
     }
 
     template <typename Spec>
@@ -328,26 +372,149 @@ namespace {
         spec.child.graph_builder = std::move(child.graph_builder);
         spec.child.input_bindings = std::move(child.input_bindings);
         spec.child.output_binding = std::move(child.output_binding);
-        const TSValueTypeMetaData *output = nullptr;
-        if constexpr (!std::is_same_v<Spec, TslMapNodeSpec>) {
-            spec.key_output_schema = std::is_same_v<Spec, MeshNodeSpec> || key == MapKeyArg::First ? key_ts : nullptr;
-            if (!keys && multiplexed.size() > 1) {
-                throw std::invalid_argument("map_: multiple dictionaries require an explicit lifecycle key set");
-            }
-            if (!keys) { keys = tsd_key_set_ref(inputs[multiplexed.front()]); }
-            if (registry.dereference(keys->schema) != registry.tss(schema->key_type())) {
-                throw std::invalid_argument("map_: explicit keys must be a set of the dictionary key type");
-            }
-            if (element != nullptr) { output = registry.tsd(schema->key_type(), element); }
-        } else {
-            spec.index_output_schema = key == MapKeyArg::First ? key_ts : nullptr;
-            if (keys) { throw std::invalid_argument("map_: explicit keys require a dictionary"); }
-            if (element != nullptr) { output = registry.tsl(element); }
-        }
+        const auto *output = configure_map_container(spec, inputs, multiplexed, key, keys, schema, key_ts, element);
         if (element != nullptr) { bind_map_terminal(spec, child, element, "map_"); }
         return add_compiled_map(w, std::move(inputs), std::move(schemas), std::move(spec), output,
                                 std::is_same_v<Spec, MeshNodeSpec> ? typeid(CompiledMeshSite) : typeid(CompiledMapSite),
                                 std::nullopt, std::move(keys));
+    }
+
+    template <typename Spec>
+    WiringPortRef wire_deferred_map(Wiring &w, std::vector<WiringPortRef> inputs,
+                                    std::span<const std::size_t> multiplexed, DeferredSubGraph child,
+                                    MapKeyArg key, std::optional<WiringPortRef> keys,
+                                    const TSValueTypeMetaData *schema, bool returns_value)
+    {
+        if (!child.compose) {
+            throw std::invalid_argument("map_: deferred child requires a compose callback");
+        }
+        if (child.checkpoint_signature.empty()) {
+            throw std::invalid_argument("map_: a deferred child requires a stable checkpoint_signature");
+        }
+        auto &registry = TypeRegistry::instance();
+        const auto *key_ts = [&] {
+            if constexpr (!std::is_same_v<Spec, TslMapNodeSpec>) { return registry.ts(schema->key_type()); }
+            else { return ts_type<TS<Int>>(); }
+        }();
+        const auto *element = child.boundary.output_schema;
+        if (returns_value != (element != nullptr)) {
+            throw std::invalid_argument(returns_value ? "map_: child must produce an output" : "map_sink_: child must be a sink");
+        }
+        Spec spec;
+        auto prepared = prepare_map_arguments(w, spec, inputs, multiplexed, key, key_ts, schema);
+        if (child.boundary.input_schemas.size() != prepared.child_schemas.size()) {
+            throw std::invalid_argument("map_: deferred child has a different number of inputs");
+        }
+        for (std::size_t index = 0; index < prepared.child_schemas.size(); ++index) {
+            if (!graph_wiring_detail::input_binds_output_schema(
+                    child.boundary.input_schemas[index], prepared.child_schemas[index])) {
+                throw std::invalid_argument("map_: deferred child input " + std::to_string(index) +
+                                            " cannot bind the supplied source schema");
+            }
+        }
+        const auto *output = configure_map_container(spec, inputs, multiplexed, key, keys, schema, key_ts, element);
+        if (element != nullptr && (child.boundary.preserve_terminal || element->kind == TSTypeKind::REF)) {
+            spec.output_binding_mode = MapOutputBindingMode::OutputElementForwardsToChildTerminal;
+        }
+        spec.deferred = true;
+        spec.deferred_input_schemas = child.boundary.input_schemas;
+        spec.deferred_output_schema = element;
+        spec.preserve_terminal = child.boundary.preserve_terminal;
+        spec.checkpoint_signature = std::move(child.checkpoint_signature);
+        const std::size_t arg_count = spec.args.size();
+        const auto output_binding_mode = spec.output_binding_mode;
+        spec.compose = [compose = std::move(child.compose),
+                        child_schemas = std::move(prepared.child_schemas),
+                        declared_output = element,
+                        output_binding_mode,
+                        arg_count,
+                        options = w.options(),
+                        component = std::string{w.checkpoint_component()}](GlobalStateView state) mutable {
+            Wiring live = Wiring::live_subgraph(state, options);
+            static_cast<void>(live.checkpoint_component(component));
+            CompiledSubGraph compiled = compose(live);
+            if (!compiled.captured_inputs.empty() || !compiled.external_service_inputs.empty()) {
+                throw std::invalid_argument("map_: deferred children cannot capture outer ports or services");
+            }
+            check_child_inputs(compiled, child_schemas);
+            const auto *actual_element = mapped_element_schema(compiled);
+            if (declared_output == nullptr) {
+                if (actual_element != nullptr || compiled.output_binding.has_value()) {
+                    throw std::invalid_argument("map_: deferred child output differs from its declared boundary");
+                }
+            } else if (actual_element == nullptr || !compiled.output_binding.has_value() ||
+                       !time_series_schema_equivalent(declared_output, actual_element)) {
+                throw std::invalid_argument("map_: deferred child output differs from its declared boundary");
+            }
+
+            SingleNestedGraphNodeSpec result;
+            result.graph_builder = std::move(compiled.graph_builder);
+            result.input_bindings = std::move(compiled.input_bindings);
+            result.output_binding = std::move(compiled.output_binding);
+            result.prepared_global_entries = std::move(compiled.prepared_global_entries);
+            const std::size_t child_node_count = result.graph_builder.node_count();
+            for (const NestedGraphInputBinding &binding : result.input_bindings) {
+                if (binding.source_path.empty() || binding.source_path[0] >= arg_count) {
+                    throw std::invalid_argument(
+                        "map_: deferred child input binding has an invalid boundary ordinal");
+                }
+                if (binding.target.node >= child_node_count) {
+                    throw std::invalid_argument("map_: deferred child input target node is out of range");
+                }
+            }
+            if (declared_output != nullptr) {
+                const auto &binding = *result.output_binding;
+                if (!binding.target_path.empty()) {
+                    throw std::invalid_argument("map_: deferred child output binding must target the map element root");
+                }
+                if (binding.kind == NestedGraphOutputBinding::Kind::ParentInput) {
+                    if (binding.parent_source_path.empty() || binding.parent_source_path[0] >= arg_count) {
+                        throw std::invalid_argument(
+                            "map_: deferred child parent-input output binding has an invalid source ordinal");
+                    }
+                    if (output_binding_mode == MapOutputBindingMode::ChildTerminalWritesElement) {
+                        throw std::invalid_argument(
+                            "map_: deferred child requires preserve_terminal for its forwarding output");
+                    }
+                } else {
+                    if (binding.source.node >= child_node_count) {
+                        throw std::invalid_argument("map_: function output node is out of range");
+                    }
+                    if (!binding.source.path.empty()) {
+                        if (output_binding_mode == MapOutputBindingMode::ChildTerminalWritesElement) {
+                            throw std::invalid_argument(
+                                "map_: deferred child requires preserve_terminal for its forwarding output");
+                        }
+                    } else if (output_binding_mode == MapOutputBindingMode::ChildTerminalWritesElement) {
+                        auto &terminal = result.graph_builder.node_at(binding.source.node);
+                        const auto required_mode = configure_mapped_child_terminal(
+                            terminal, declared_output, compiled.terminal_output_schema, "map_");
+                        if (required_mode != MapOutputBindingMode::ChildTerminalWritesElement) {
+                            throw std::invalid_argument(
+                                "map_: deferred child requires preserve_terminal for its forwarding output");
+                        }
+                    } else {
+                        auto &terminal = result.graph_builder.node_at(binding.source.node);
+                        const NodeTypeMetaData *terminal_meta = terminal.type().schema();
+                        const auto *declared_terminal_schema =
+                            terminal_meta != nullptr ? terminal_meta->output_schema : nullptr;
+                        if (compiled.terminal_output_schema == nullptr ||
+                            declared_terminal_schema == nullptr ||
+                            !time_series_schema_equivalent(declared_terminal_schema, compiled.terminal_output_schema)) {
+                            throw std::logic_error("map_: compiled child terminal schema is inconsistent");
+                        }
+                        if (!time_series_schema_equivalent(declared_output, compiled.terminal_output_schema) &&
+                            !time_series_value_equivalent(declared_output, compiled.terminal_output_schema)) {
+                            throw std::invalid_argument(
+                                "map_: child terminal schema is incompatible with its public output");
+                        }
+                    }
+                }
+            }
+            return result;
+        };
+        return add_compiled_map(w, std::move(inputs), std::move(prepared.schemas), std::move(spec), output,
+                                typeid(CompiledMapSite), std::nullopt, std::move(keys));
     }
 
     WiringPortRef wire_collection(Wiring &w, std::vector<WiringPortRef> inputs, std::span<const std::size_t> multiplexed,
@@ -361,6 +528,23 @@ namespace {
         }
         if (schema != nullptr && schema->is_unbounded_tsl()) {
             return wire_compiled_map<TslMapNodeSpec>(w, std::move(inputs), multiplexed, std::move(child),
+                                                     key, std::move(keys), schema, returns_value);
+        }
+        throw std::invalid_argument("map_: collection must be a dictionary or dynamic list");
+    }
+
+    WiringPortRef wire_deferred_collection(Wiring &w, std::vector<WiringPortRef> inputs,
+                                           std::span<const std::size_t> multiplexed, DeferredSubGraph child,
+                                           MapKeyArg key, std::optional<WiringPortRef> keys,
+                                           bool returns_value)
+    {
+        const auto *schema = collection_schema(inputs, multiplexed);
+        if (schema != nullptr && schema->kind == TSTypeKind::TSD) {
+            return wire_deferred_map<MapNodeSpec>(w, std::move(inputs), multiplexed, std::move(child),
+                                                  key, std::move(keys), schema, returns_value);
+        }
+        if (schema != nullptr && schema->is_unbounded_tsl()) {
+            return wire_deferred_map<TslMapNodeSpec>(w, std::move(inputs), multiplexed, std::move(child),
                                                      key, std::move(keys), schema, returns_value);
         }
         throw std::invalid_argument("map_: collection must be a dictionary or dynamic list");
@@ -411,6 +595,18 @@ void compiled::map_sink_(Wiring &w, WiringPortRef collection, std::span<const Wi
     wire_collection(w, collection_and_broadcasts(std::move(collection), broadcast), first_collection, std::move(child), key, std::move(keys), false);
 }
 
+WiringPortRef compiled::map_(Wiring &w, WiringPortRef collection, std::span<const WiringPortRef> broadcast,
+                   DeferredSubGraph child, MapKeyArg key, std::optional<WiringPortRef> keys)
+{
+    return wire_deferred_collection(w, collection_and_broadcasts(std::move(collection), broadcast), first_collection, std::move(child), key, std::move(keys), true);
+}
+
+void compiled::map_sink_(Wiring &w, WiringPortRef collection, std::span<const WiringPortRef> broadcast,
+               DeferredSubGraph child, MapKeyArg key, std::optional<WiringPortRef> keys)
+{
+    wire_deferred_collection(w, collection_and_broadcasts(std::move(collection), broadcast), first_collection, std::move(child), key, std::move(keys), false);
+}
+
 WiringPortRef compiled::mesh_(Wiring &w, WiringPortRef collection, std::span<const WiringPortRef> broadcast,
                               CompiledSubGraph child, MapKeyArg key, std::optional<WiringPortRef> keys)
 {
@@ -430,6 +626,20 @@ void compiled::map_sink_(Wiring &w, std::span<const WiringPortRef> inputs,
                          MapKeyArg key, std::optional<WiringPortRef> keys)
 {
     wire_collection(w, {inputs.begin(), inputs.end()}, multiplexed, std::move(child), key, std::move(keys), false);
+}
+
+WiringPortRef compiled::map_(Wiring &w, std::span<const WiringPortRef> inputs,
+                             std::span<const std::size_t> multiplexed, DeferredSubGraph child,
+                             MapKeyArg key, std::optional<WiringPortRef> keys)
+{
+    return wire_deferred_collection(w, {inputs.begin(), inputs.end()}, multiplexed, std::move(child), key, std::move(keys), true);
+}
+
+void compiled::map_sink_(Wiring &w, std::span<const WiringPortRef> inputs,
+                         std::span<const std::size_t> multiplexed, DeferredSubGraph child,
+                         MapKeyArg key, std::optional<WiringPortRef> keys)
+{
+    wire_deferred_collection(w, {inputs.begin(), inputs.end()}, multiplexed, std::move(child), key, std::move(keys), false);
 }
 
 WiringPortRef compiled::mesh_(Wiring &w, std::span<const WiringPortRef> inputs,

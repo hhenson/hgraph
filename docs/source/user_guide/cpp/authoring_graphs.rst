@@ -710,6 +710,32 @@ one argument.
 
    map_(add_one, prices)   # the C++ call above
 
+The direct ``compiled::map_`` and ``compiled::map_sink_`` APIs can also defer
+composition per key (for ``TSD``) or per index (for dynamic ``TSL``) by passing
+a ``DeferredSubGraph`` instead of a precompiled ``CompiledSubGraph``::
+
+   DeferredSubGraph child;
+   child.boundary = boundary_of<PerKey>();
+   child.compose = [](Wiring &live) {
+       // Reads and writes here use the running root graph's live GlobalState.
+       return compile_subgraph<PerKey>(live);
+   };
+   child.checkpoint_signature = "per-key-v1";
+   auto out = compiled::map_(w, prices.erased(), {}, std::move(child));
+
+The callback runs once per newly activated key or index before that child
+starts, and does not run while the collection is empty. Live-state reads may
+choose different child nodes per activation, and activation-time validation
+errors fire only when a key is entered. Deferred children cannot capture outer
+ports or services; set ``boundary.preserve_terminal = true`` when a value child
+needs forwarding or pass-through output topology. Checkpoint recovery saves
+each live child together with the pre-composition values of the global-state
+keys its activation accessed, replays those activations without reapplying
+their writes to the live store, and replays prepared-entry declarations onto
+the recovered live store. As with deferred ``switch_`` branches, aggregate
+``GlobalState`` reads (``size()``, ``as_value()``, ``is_prepared()``,
+``copy_from()``) are rejected during deferred composition.
+
 ``switch_`` — one branch at a time
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

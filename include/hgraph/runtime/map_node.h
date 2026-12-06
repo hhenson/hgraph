@@ -7,7 +7,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace hgraph
@@ -63,6 +65,14 @@ namespace hgraph
         const TSValueTypeMetaData *key_output_schema{nullptr};
         /** Child-terminal connection direction; ignored for sink maps. */
         MapOutputBindingMode output_binding_mode{MapOutputBindingMode::ChildTerminalWritesElement};
+        /** Optional per-key composition callback against the running root graph's live GlobalState. */
+        std::function<SingleNestedGraphNodeSpec(GlobalStateView)> compose{};
+        bool                                                      deferred{false};
+        std::vector<const TSValueTypeMetaData *>                  deferred_input_schemas{};
+        const TSValueTypeMetaData                                *deferred_output_schema{nullptr};
+        bool                                                      preserve_terminal{false};
+        /** Stable application-owned identity recorded in component checkpoints. */
+        std::string                                               checkpoint_signature{};
     };
 
     /** Typed extension view exposed by ``map_node`` (runtime inspection surface). */
