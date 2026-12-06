@@ -1,8 +1,10 @@
+#include "borrowed_empty_fixed.h"
 #include "from_ref_descriptor.h"
 #include "nullable.h"
 #include "../ts_data/ownership.h"
 #include <hgraph/types/time_series/ts_output/alternative.h>
 #include <hgraph/types/time_series/ts_output.h>
+#include <hgraph/util/scope.h>
 
 #include <hgraph/types/metadata/ts_data_plan_factory.h>
 #include <hgraph/types/metadata/type_realization.h>
@@ -1157,12 +1159,15 @@ namespace hgraph::detail
                 *plan.endpoint, target, source_view.value().checked_as<TimeSeriesReference>());
         }
 
-        [[nodiscard]] bool from_ref_interior_equivalent_identity(const FromRefInteriorPlan &,
+        [[nodiscard]] bool from_ref_interior_equivalent_identity(const FromRefInteriorPlan &plan,
                                                                  const TSDataView &target,
                                                                  const TSOutputView &source_view)
         {
             const auto *link = target_link_storage(target);
-            return link != nullptr && link->bound() && link->target_output().same_as(source_view.handle());
+            return link != nullptr && link->bound() &&
+                   (link->target_output().same_as(source_view.handle()) ||
+                    (plan.requested_schema != nullptr &&
+                     link->bound_to(*plan.requested_schema, source_view)));
         }
 
         [[nodiscard]] bool from_ref_interior_dict_identity(const FromRefInteriorPlan &,
@@ -1304,7 +1309,10 @@ namespace hgraph::detail
                     &requested, source.referenced_ts());
                 return plan;
             }
-            if (time_series_schema_equivalent(&source, &requested))
+            if (time_series_schema_equivalent(&source, &requested) ||
+                (is_empty_fixed_structure_schema(&requested) &&
+                 is_empty_fixed_structure_schema(&source) &&
+                 requested.kind == source.kind))
             {
                 plan.ops = &from_ref_interior_equivalent_ops();
                 plan.endpoint = make_from_ref_endpoint_plan(TSEndpointSchema::peered(&requested));
@@ -1873,8 +1881,11 @@ namespace hgraph::detail
         TSRoleTypeRef type;
 
         NullableAlternativeState(const TSValueTypeMetaData &requested, const TSOutputView &view)
-            : requested_schema{&requested}, source{view.handle()},
-              type{borrowed_nullable_type_for(view.storage_type(), requested)} {}
+            : NullableAlternativeState(requested, view, borrowed_nullable_type_for(view.storage_type(), requested)) {}
+
+        NullableAlternativeState(const TSValueTypeMetaData &requested, const TSOutputView &view,
+                                 TSRoleTypeRef borrowed_type)
+            : requested_schema{&requested}, source{view.handle()}, type{borrowed_type} {}
 
         TSOutputHandle handle(const TSOutput *output) const
         {
@@ -2288,8 +2299,10 @@ namespace hgraph::detail
                   "ts.alternative.interior-ref.output")},
               notifier{*this}
         {
+            auto rollback = make_scope_exit<true>([this]() noexcept { release_subscriptions(MIN_DT); });
             if (initialise) { rebind(source); }
             else { this->source = source.handle(); if (!proxy_backed()) { subscribe_source(); } }
+            rollback.release();
         }
 
         InteriorFromRefAlternativeState(const InteriorFromRefAlternativeState &) = delete;
@@ -2424,8 +2437,10 @@ namespace hgraph::detail
         void subscribe_source()
         {
             if (!source.bound()) { return; }
+            auto rollback = make_scope_exit<true>([this]() noexcept { unsubscribe_source(false); });
             source.data_view().subscribe(&notifier);
             subscribe_leaves();
+            rollback.release();
         }
 
         /** Observe each reference leaf of a fixed source (see LeafNotifier).
@@ -2468,10 +2483,12 @@ namespace hgraph::detail
                 if (fixed) { collect_leaves(child_plan, child_source, path); }
                 else
                 {
-                    auto leaf        = std::make_unique<LeafNotifier>(*this, path);
-                    leaf->subscribed = child_source.handle();
-                    leaf->subscribed.data_view().subscribe(leaf.get());
+                    auto leaf         = std::make_unique<LeafNotifier>(*this, path);
+                    auto child_handle = child_source.handle();
                     leaf_notifiers.push_back(std::move(leaf));
+                    auto &inserted = *leaf_notifiers.back();
+                    child_handle.data_view().subscribe(&inserted);
+                    inserted.subscribed = std::move(child_handle);
                 }
                 path.pop_back();
             }
@@ -2721,6 +2738,21 @@ namespace hgraph::detail
         }
         if (alternative_route_matches_from_ref_interior(source.schema(), requested_schema))
         {
+            if (is_empty_fixed_structure_schema(&requested_schema) &&
+                is_empty_fixed_structure_schema(source.schema()) &&
+                requested_schema.kind == source.schema()->kind)
+            {
+                auto *state = nullable_alternatives_.find(key);
+                if (state == nullptr)
+                {
+                    std::unique_ptr<NullableAlternativeState, NullableAlternativeDelete> inserted{
+                        new NullableAlternativeState(
+                            requested_schema, source,
+                            borrowed_empty_fixed_type_for(source.storage_type(), requested_schema))};
+                    state = nullable_alternatives_.insert(key, std::move(inserted)).first;
+                }
+                return state->handle(source.output());
+            }
             auto *state = interior_from_ref_alternatives_.find(key);
             if (state == nullptr)
             {
@@ -2919,6 +2951,21 @@ namespace hgraph::detail
                                                                        const TSOutputView &source,
                                                                        const TSValueTypeMetaData &requested_schema)
     {
+        if (is_empty_fixed_structure_schema(&requested_schema) &&
+            is_empty_fixed_structure_schema(source.schema()) &&
+            requested_schema.kind == source.schema()->kind)
+        {
+            auto *state = nullable_alternatives_.find(key);
+            if (state == nullptr)
+            {
+                std::unique_ptr<NullableAlternativeState, NullableAlternativeDelete> inserted{
+                    new NullableAlternativeState(
+                        requested_schema, source,
+                        borrowed_empty_fixed_type_for(source.storage_type(), requested_schema))};
+                state = nullable_alternatives_.insert(key, std::move(inserted)).first;
+            }
+            return state->handle(source.output());
+        }
         auto *state = interior_from_ref_alternatives_.find(key);
         if (state == nullptr)
         {

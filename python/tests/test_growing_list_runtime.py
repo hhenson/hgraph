@@ -3,7 +3,7 @@ import pytest
 from hgraph import (
     CLOCK, IN_MEMORY, MIN_DT, MIN_ST, MIN_TD, REF, REMOVE, STATE, TS, TSB, TSD, TSL, TSLDelta, TSS,
     GlobalState, Removed, Size, TimeSeriesReference, TimeSeriesSchema,
-    compute_node, const, eval_node, graph, map_, record, replay, set_record_replay_config, sink_node,
+    compute_node, const, eval_node, graph, map_, record, replay, set_record_replay_config, sink_node, ts_schema,
 )
 
 
@@ -833,4 +833,78 @@ def test_dynamic_tsl_and_tsd_map_with_fixed_empty_direct_and_structural_child_ou
         (1, True, 1, ((True, False, 9),)),
         (4, True, 1, ((False, False, 9),)),
         (6, True, 1, ((True, False, 9),)),
+    ]
+
+
+def test_fixed_zero_tsl_interior_ref_binding_and_lifecycle():
+    RefEmpty = TSL[REF[TS[int]], Size[0]]
+    ValEmpty = TSL[TS[int], Size[0]]
+
+    @compute_node
+    def drive_ref_empty(step: TS[int], _output: RefEmpty = None) -> RefEmpty:
+        s = step.value
+        if s == 0:
+            return None
+        if s in (1, 2, 4):
+            return ()
+        if s == 3:
+            _output.clear()
+            return None
+        return None
+
+    observed_direct = []
+
+    @compute_node(active=("step",), valid=("step",))
+    def inspect_val_empty(step: TS[int], items: ValEmpty) -> TS[int]:
+        observed_direct.append((
+            step.value,
+            items.valid,
+            items.modified,
+            len(items),
+            items.value if items.valid else None,
+            items.delta_value if items.modified else None,
+        ))
+        return step.value
+
+    @graph
+    def run_direct(step: TS[int]) -> TS[int]:
+        return inspect_val_empty(step, drive_ref_empty(step))
+
+    assert eval_node(run_direct, [0, 1, 2, 3, 4]) == [0, 1, 2, 3, 4]
+    assert observed_direct == [
+        (0, False, False, 0, None, None),
+        (1, True, True, 0, (), {}),
+        (2, True, False, 0, (), None),
+        (3, False, False, 0, None, None),
+        (4, True, True, 0, (), {}),
+    ]
+
+    RefBundle = ts_schema(a=REF[TS[int]], empty=RefEmpty)
+    ValBundle = ts_schema(a=TS[int], empty=ValEmpty)
+    observed_nested = []
+
+    @compute_node(active=("step",), valid=("step",))
+    def inspect_bundle(step: TS[int], b: TSB[ValBundle]) -> TS[int]:
+        observed_nested.append((
+            step.value,
+            b.a.value if b.a.valid else None,
+            b.empty.valid,
+            b.empty.modified,
+            b.value if b.valid else None,
+            b.delta_value if b.modified else None,
+        ))
+        return step.value
+
+    @graph
+    def run_nested(step: TS[int], x: TS[int]) -> TS[int]:
+        bundle = TSB[RefBundle].from_ts(a=x, empty=drive_ref_empty(step))
+        return inspect_bundle(step, bundle)
+
+    assert eval_node(run_nested, [0, 1, 2, 3, 4], [10, None, 20, None, None]) == [0, 1, 2, 3, 4]
+    assert observed_nested == [
+        (0, 10, False, False, {"a": 10, "empty": None}, {"a": 10}),
+        (1, 10, True, True, {"a": 10, "empty": ()}, {"empty": {}}),
+        (2, 20, True, False, {"a": 20, "empty": ()}, {"a": 20}),
+        (3, 20, False, False, {"a": 20, "empty": None}, {}),
+        (4, 20, True, True, {"a": 20, "empty": ()}, {"empty": {}}),
     ]

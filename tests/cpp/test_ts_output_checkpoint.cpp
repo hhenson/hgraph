@@ -400,3 +400,84 @@ TEST_CASE("REF adapter checkpoint quietly restores a whole keyed target and its 
     CHECK(view.as_dict().size() == 2);
     restored.data_view().unsubscribe(&observer);
 }
+
+TEST_CASE("REF adapter checkpoint preserves direct and nested fixed-empty interior REF adapters",
+          "[checkpoint][reference][empty]")
+{
+    auto       &registry  = TypeRegistry::instance();
+    const auto *scalar    = registry.ts(scalar_descriptor<Int>::value_meta());
+    const auto *reference = registry.ref(scalar);
+    const auto *ref_empty = registry.tsl(reference, 0);
+    const auto *val_empty = registry.tsl(scalar, 0);
+    const auto  first     = MIN_ST;
+    const auto  resume    = MIN_ST + MIN_TD;
+
+    SECTION("direct fixed-empty interior REF")
+    {
+        TSOutput source{ref_empty};
+        source.data_view().begin_mutation(first).mark_empty_delta();
+        const auto adapted    = source.view(first).binding_for(*val_empty);
+        const auto descriptor = source.checkpoint_alternative(adapted);
+        REQUIRE(descriptor);
+        CHECK(descriptor->requested_schema == val_empty);
+        CHECK(source.capture_checkpoint_alternatives().empty());
+
+        TSOutput restored{ref_empty};
+        restore_ts_checkpoint(restored.data_view(), capture_ts_checkpoint(source.data_view()));
+        const auto recovered = restored.checkpoint_binding_for(restored.view(resume), *val_empty);
+        auto recovered_view = recovered.view(resume);
+        CHECK(recovered_view.valid());
+        CHECK(recovered_view.last_modified_time() == first);
+        CHECK_FALSE(recovered_view.modified());
+        CHECK(recovered_view.as_list().size() == 0);
+    }
+
+    SECTION("nested fixed-empty interior REF inside TSB")
+    {
+        const auto *src_bundle =
+            registry.tsb("CheckpointNestedEmptyRefSrc", {{"a", reference}, {"empty", ref_empty}});
+        const auto *dst_bundle =
+            registry.tsb("CheckpointNestedEmptyRefDst", {{"a", scalar}, {"empty", val_empty}});
+
+        TSOutput target{scalar};
+        TSOutput source{src_bundle};
+        write(target.view(first), Value{Int{42}}, first);
+        {
+            auto data   = source.data_view();
+            auto bundle = data.as_bundle();
+            static_cast<void>(bundle.field("a").begin_mutation(first).copy_value_from(
+                Value{TimeSeriesReference::peered(target.view(first))}.view()));
+            bundle.field("empty").begin_mutation(first).mark_empty_delta();
+        }
+        const auto adapted = source.view(first).binding_for(*dst_bundle);
+        const auto images  = source.capture_checkpoint_alternatives();
+        REQUIRE(images.size() == 1);
+
+        TSOutput restored_target{scalar};
+        restore_ts_checkpoint(restored_target.data_view(), capture_ts_checkpoint(target.data_view()));
+        TSOutput restored_source{src_bundle};
+        {
+            auto src_data   = source.data_view();
+            auto src_bundle_view = src_data.as_bundle();
+            auto data       = restored_source.data_view();
+            auto bundle     = data.as_bundle();
+            restore_ts_checkpoint(bundle.field("empty"), capture_ts_checkpoint(src_bundle_view.field("empty")));
+            static_cast<void>(bundle.field("a").begin_mutation(first).copy_value_from(
+                Value{TimeSeriesReference::peered(restored_target.view(first))}.view()));
+        }
+        const auto recovered = restored_source.checkpoint_binding_for(restored_source.view(resume), *dst_bundle);
+        restored_source.restore_checkpoint_alternative(
+            restored_source.view(resume), *dst_bundle, images[0].clocks, resume);
+        {
+            auto view = recovered.view(resume);
+            auto b    = view.as_bundle();
+            CHECK(b.field("a").valid());
+            CHECK(b.field("a").value().checked_as<Int>() == 42);
+            auto empty_field = b.field("empty");
+            CHECK(empty_field.valid());
+            CHECK(empty_field.last_modified_time() == first);
+            CHECK(empty_field.as_list().size() == 0);
+        }
+        CHECK(recovered.view(resume).value().equals(adapted.view(resume).value()));
+    }
+}

@@ -2986,3 +2986,308 @@ TEST_CASE("ordinary scalar SIGNAL aliases clear metadata when an if branch becom
     CHECK(empty_scalar_observation_locks == 0);
     CHECK(empty_scalar_metadata_errors == 0);
 }
+
+TEST_CASE("TimeSeriesReference: fixed-empty interior REF list binds, mirrors lifecycle, and tears down cleanly",
+          "[reference][empty][tsl][asan]")
+{
+    using namespace hgraph;
+    auto       &registry   = TypeRegistry::instance();
+    const auto *int_meta   = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts_int     = registry.ts(int_meta);
+    const auto *ref_int    = registry.ref(ts_int);
+    const auto *ref_list   = registry.tsl(ref_int, 0);
+    const auto *value_list = registry.tsl(ts_int, 0);
+
+    enum class Route { Direct, Forwarded };
+    const auto route = GENERATE(Route::Direct, Route::Forwarded);
+    CAPTURE(route);
+
+    const auto [t1, t2, t3, t4] = sequential_times<4>();
+
+    {
+        TSOutput refs{*ref_list};
+        TSOutput forwarding{TSEndpointSchema::peered(ref_list)};
+        if (route == Route::Forwarded) { forwarding.view(t1).bind_forwarding_target(refs.view(t1)); }
+        TSOutput &source = route == Route::Direct ? refs : forwarding;
+
+        auto handle = source.view(t1).binding_for(*value_list);
+        REQUIRE(handle.bound());
+        CHECK(time_series_schema_equivalent(handle.schema(), value_list));
+
+        {
+            auto initial = handle.view(t1);
+            CHECK_FALSE(initial.valid());
+            CHECK_FALSE(initial.modified());
+            CHECK(initial.as_list().size() == 0);
+        }
+
+        TSInput consumer{TSInputBuilderFactory::checked_builder_for(*value_list, TSEndpointSchema::peered(value_list))};
+        consumer.view(nullptr, t1).bind_output(handle.view(t1));
+        CHECK_FALSE(consumer.view(nullptr, t1).valid());
+        CHECK_FALSE(consumer.view(nullptr, t1).modified());
+
+        // Publish empty delta at t1.
+        refs.data_view().begin_mutation(t1).mark_empty_delta();
+        {
+            auto v = handle.view(t1);
+            CHECK(v.valid());
+            CHECK(v.all_valid());
+            CHECK(v.modified());
+            CHECK(v.last_modified_time() == t1);
+            CHECK(v.as_list().size() == 0);
+            const auto val = v.value();
+            REQUIRE(val.has_value());
+            CHECK(val.as_indexed_view().size() == 0);
+            const Value owned_val{val};
+            CHECK(owned_val.view().as_indexed_view().size() == 0);
+            const auto delta = v.delta_value();
+            REQUIRE(delta.has_value());
+            const Value owned_delta{delta};
+            CHECK(owned_delta.has_value());
+
+            auto cv = consumer.view(nullptr, t1);
+            CHECK(cv.valid());
+            CHECK(cv.modified());
+            CHECK(cv.as_list().size() == 0);
+        }
+
+        // Quiet at t2.
+        {
+            auto v = handle.view(t2);
+            CHECK(v.valid());
+            CHECK_FALSE(v.modified());
+            CHECK_FALSE(v.delta_value().has_value());
+
+            auto cv = consumer.view(nullptr, t2);
+            CHECK(cv.valid());
+            CHECK_FALSE(cv.modified());
+        }
+
+        // Invalidate at t3.
+        REQUIRE(refs.data_view().begin_mutation(t3).invalidate());
+        {
+            auto v = handle.view(t3);
+            CHECK_FALSE(v.valid());
+            CHECK_FALSE(v.modified());
+            CHECK(v.last_modified_time() == MIN_DT);
+
+            auto cv = consumer.view(nullptr, t3);
+            CHECK_FALSE(cv.valid());
+            CHECK_FALSE(cv.modified());
+        }
+
+        // Re-publish at t4.
+        refs.data_view().begin_mutation(t4).mark_empty_delta();
+        {
+            auto v = handle.view(t4);
+            CHECK(v.valid());
+            CHECK(v.modified());
+            CHECK(v.last_modified_time() == t4);
+
+            auto cv = consumer.view(nullptr, t4);
+            CHECK(cv.valid());
+            CHECK(cv.modified());
+        }
+    }
+
+    // Exercise source destroyed before consumer (ASan checks observer teardown).
+    {
+        TSInput consumer{TSInputBuilderFactory::checked_builder_for(*value_list, TSEndpointSchema::peered(value_list))};
+        {
+            TSOutput refs{*ref_list};
+            auto     handle = refs.view(t1).binding_for(*value_list);
+            consumer.view(nullptr, t1).bind_output(handle.view(t1));
+            refs.data_view().begin_mutation(t1).mark_empty_delta();
+            CHECK(consumer.view(nullptr, t1).valid());
+        }
+        CHECK_FALSE(consumer.view(nullptr, t2).valid());
+    }
+}
+
+TEST_CASE("TimeSeriesReference: fixed-empty interior REF list nested in TSB, TSL, TSD, and REF",
+          "[reference][empty][tsl][nested][asan]")
+{
+    using namespace hgraph;
+    auto       &registry   = TypeRegistry::instance();
+    const auto *int_meta   = registry.register_scalar<std::int32_t>("int32");
+    const auto *str_meta   = registry.register_scalar<Str>("str");
+    const auto *ts_int     = registry.ts(int_meta);
+    const auto *ref_int    = registry.ref(ts_int);
+    const auto *ref_empty  = registry.tsl(ref_int, 0);
+    const auto *val_empty  = registry.tsl(ts_int, 0);
+    const auto [t1, t2, t3] = sequential_times<3>();
+
+    SECTION("nested in TSB with sibling REF")
+    {
+        const auto *src_bundle =
+            registry.tsb("NestedEmptyRefSrcBundle", {{"a", ref_int}, {"empty", ref_empty}});
+        const auto *dst_bundle =
+            registry.tsb("NestedEmptyRefDstBundle", {{"a", ts_int}, {"empty", val_empty}});
+
+        TSOutput target{*ts_int};
+        TSOutput src{*src_bundle};
+        set_output_value(target, 11, t1);
+        auto src_data = src.data_view();
+        auto src_b    = src_data.as_bundle();
+        {
+            Value ref_val{TimeSeriesReference{target.view(t1)}};
+            REQUIRE(src_b.field("a").begin_mutation(t1).copy_value_from(ref_val.view()));
+        }
+
+        auto handle = src.view(t1).binding_for(*dst_bundle);
+        {
+            auto view = handle.view(t1);
+            auto b    = view.as_bundle();
+            REQUIRE(b.field("a").valid());
+            CHECK(b.field("a").value().checked_as<std::int32_t>() == 11);
+            CHECK_FALSE(b.field("empty").valid());
+        }
+
+        // Write sibling "a" first, then publish "empty" later in the same cycle t2.
+        set_output_value(target, 22, t2);
+        src_b.field("empty").begin_mutation(t2).mark_empty_delta();
+        {
+            auto view = handle.view(t2);
+            auto b    = view.as_bundle();
+            CHECK(b.field("a").value().checked_as<std::int32_t>() == 22);
+            CHECK(b.field("empty").valid());
+            CHECK(b.field("empty").modified());
+        }
+
+        REQUIRE(src_b.field("empty").begin_mutation(t3).invalidate());
+        {
+            auto view = handle.view(t3);
+            auto b    = view.as_bundle();
+            CHECK(b.field("a").valid());
+            CHECK_FALSE(b.field("empty").valid());
+        }
+    }
+
+    SECTION("nested in fixed TSL of size 2")
+    {
+        const auto *src_list = registry.tsl(ref_empty, 2);
+        const auto *dst_list = registry.tsl(val_empty, 2);
+
+        TSOutput src{*src_list};
+        auto     handle = src.view(t1).binding_for(*dst_list);
+        auto     src_d  = src.data_view();
+        auto     src_l  = src_d.as_list();
+        src_l.at(0).begin_mutation(t1).mark_empty_delta();
+        {
+            auto view = handle.view(t1);
+            auto list = view.as_list();
+            CHECK(list[0].valid());
+            CHECK(list[0].modified());
+            CHECK_FALSE(list[1].valid());
+        }
+        REQUIRE(src_l.at(0).begin_mutation(t2).invalidate());
+        {
+            auto view = handle.view(t2);
+            auto list = view.as_list();
+            CHECK_FALSE(list[0].valid());
+            CHECK_FALSE(list[1].valid());
+        }
+    }
+
+    SECTION("nested in TSD")
+    {
+        const auto *src_dict = registry.tsd(str_meta, ref_empty);
+        const auto *dst_dict = registry.tsd(str_meta, val_empty);
+
+        TSOutput src{*src_dict};
+        auto     handle = src.view(t1).binding_for(*dst_dict);
+        const Value key{Str{"k"}};
+        {
+            auto sd       = src.data_view();
+            auto d        = sd.as_dict();
+            auto mutation = d.begin_mutation(t1);
+            auto elem     = mutation.at(key.view());
+            elem.begin_mutation(t1).mark_empty_delta();
+        }
+        {
+            auto view = handle.view(t1);
+            auto dict = view.as_dict();
+            REQUIRE(dict.contains(key.view()));
+            auto elem = dict.at(key.view());
+            CHECK(elem.valid());
+            CHECK(elem.modified());
+            CHECK(elem.as_list().size() == 0);
+        }
+        {
+            auto sd = src.data_view();
+            auto d  = sd.as_dict();
+            REQUIRE(d.at(key.view()).begin_mutation(t2).invalidate());
+        }
+        {
+            auto view = handle.view(t2);
+            auto dict = view.as_dict();
+            REQUIRE(dict.contains(key.view()));
+            CHECK_FALSE(dict.at(key.view()).valid());
+        }
+        {
+            auto sd       = src.data_view();
+            auto d        = sd.as_dict();
+            auto mutation = d.begin_mutation(t3);
+            REQUIRE(mutation.erase(key.view()));
+        }
+        {
+            auto view = handle.view(t3);
+            auto dict = view.as_dict();
+            CHECK_FALSE(dict.contains(key.view()));
+        }
+    }
+
+    SECTION("behind top-level REF")
+    {
+        const auto *ref_to_ref_empty = registry.ref(ref_empty);
+        TSOutput    empty_out{*ref_empty};
+        TSOutput    ref_out{*ref_to_ref_empty};
+
+        set_output_reference(ref_out, TimeSeriesReference{empty_out.view(t1)}, t1);
+        auto handle = ref_out.view(t1).binding_for(*val_empty);
+        CHECK_FALSE(handle.view(t1).valid());
+
+        empty_out.data_view().begin_mutation(t1).mark_empty_delta();
+        CHECK(handle.view(t1).valid());
+        CHECK(handle.view(t1).modified());
+
+        REQUIRE(empty_out.data_view().begin_mutation(t2).invalidate());
+        CHECK_FALSE(handle.view(t2).valid());
+
+        empty_out.data_view().begin_mutation(t3).mark_empty_delta();
+        CHECK(handle.view(t3).valid());
+        set_output_reference(ref_out, TimeSeriesReference::empty(), t3);
+        CHECK_FALSE(handle.view(t3).valid());
+    }
+}
+
+TEST_CASE("TimeSeriesReference: interior from-REF construction failure rolls back source and leaf subscriptions",
+          "[reference][exception][asan]")
+{
+    using namespace hgraph;
+    auto       &registry   = TypeRegistry::instance();
+    const auto *int_meta   = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts_int     = registry.ts(int_meta);
+    const auto *ref_int    = registry.ref(ts_int);
+    const auto *ref_list   = registry.tsl(ref_int, 1);
+    const auto *value_list = registry.tsl(ts_int, 1);
+    const auto [t1, t2]    = sequential_times<2>();
+
+    TSOutput refs{*ref_list};
+    // Write a non-peered reference into a peered scalar REF leaf so that
+    // InteriorFromRefAlternativeState subscribes to root and leaf, then throws
+    // during initial apply.
+    const auto bad_ref = TimeSeriesReference::non_peered(ts_int, {TimeSeriesReference::empty()});
+    set_list_child_reference(refs, 0, bad_ref, t1);
+
+    REQUIRE_THROWS_AS(static_cast<void>(refs.view(t1).binding_for(*value_list)), std::invalid_argument);
+    CHECK(refs.data_view().tracking().observers.empty());
+    {
+        auto rd = refs.data_view();
+        auto rl = rd.as_list();
+        CHECK(rl.at(0).tracking().observers.empty());
+    }
+
+    // Subsequent mutations and destruction of refs must not touch any freed observer.
+    set_list_child_reference(refs, 0, TimeSeriesReference::empty(), t2);
+}
