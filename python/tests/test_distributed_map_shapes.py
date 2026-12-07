@@ -640,11 +640,30 @@ def test_empty_growing_list(mapper):
     assert hg.eval_node(app, [()]) == hg.eval_node(oracle, [()])
 
 
-def test_fixed_temporal_list_size_must_be_positive():
-    with pytest.raises(ValueError, match="fixed TSL must have positive size"):
-        hg.TSL[hg.TS[int], hg.Size[0]]
-    with pytest.raises(ValueError, match="fixed TSL must have positive size"):
-        hg.TSL[hg.TS[hg.SCALAR], hg.Size[0]]
+def test_empty_fixed_list(mapper):
+    fixed_empty = hg.TSL[hg.TS[int], hg.Size[0]]
+
+    @hg.graph
+    def app(values: fixed_empty) -> fixed_empty:
+        return mapper(add_one, values)
+
+    @hg.graph
+    def oracle(values: fixed_empty) -> fixed_empty:
+        return hg.map_(add_one, values)
+
+    expected = hg.eval_node(oracle, [()])
+    assert expected == [hg.TSLDelta()]
+    assert hg.eval_node(app, [()]) == expected
+
+
+def test_fixed_zero_temporal_list_schema_and_pattern():
+    concrete = hg.TSL[hg.TS[int], hg.Size[0]]
+    assert concrete.handle.is_tsl
+    assert concrete.handle.is_fixed_tsl
+    assert concrete.handle.fixed_size == 0
+
+    generic = hg.TSL[hg.TS[hg.SCALAR], hg.Size[0]]
+    assert generic is not None
 
 
 @hg.compute_node

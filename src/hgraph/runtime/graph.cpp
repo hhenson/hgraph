@@ -991,7 +991,13 @@ void schedule_node_impl(const void *context, const GraphView &graph,
   }
 
   auto &scheduled = graph_schedule(runtime, graph.data(), node_index);
-  if (scheduled <= current || when < scheduled) {
+  // A slot at the current time is stale once the graph runs (the node has
+  // already been evaluated, lazy cleanup). Before the graph has started it
+  // is a live start-cycle wake that a later future request must not
+  // overwrite (hgraph#2001); restart is not supported, so no earlier run
+  // can have left it there.
+  const bool stale = scheduled < current || (scheduled == current && state.started);
+  if (stale || when < scheduled) {
     scheduled = when;
     if (when > current && when < state.next_scheduled_time) {
       state.next_scheduled_time = when;

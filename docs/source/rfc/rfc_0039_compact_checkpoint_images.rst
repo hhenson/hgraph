@@ -268,7 +268,14 @@ no block, values as ``Compact`` revision 0; real version 2 bytes are pinned in
 all existing node fields, this element contains an event count followed by
 ``(deadline offset, tag string-table index)`` pairs in scheduler order. The tag
 lookup is rebuilt, not serialized. Presence with zero events differs from
-absence: it clears bootstrap scheduler events. Versions 2 and 3 remain readable
+absence: it clears bootstrap scheduler events. *Amendment (hgraph#2001):* the
+empty string is a tag, distinct from an untagged event, but both use the string
+table's empty entry. Optional node flag bit 10 marks a node whose scheduler
+element has an event under the empty tag; the element is then followed by that
+event's index (at most one, since tags are unique). A decoder refuses the flag
+without a scheduler element, or an index that is out of range or names an
+event with a non-empty tag. The image version is unchanged: an older decoder
+refuses the unknown flag rather than reading the event as untagged. Versions 2 and 3 remain readable
 with their previous startup behaviour and no recovered scheduler data. Version
 4 requires rebuilding extensions against the updated node and graph operations
 ABIs.
@@ -351,8 +358,8 @@ with one selection rule and four operations:
 
 ``capture(graph)``
    The owned image at ``graph.evaluation_time()``, including pending
-   ``NodeScheduler`` events in an independent element. Single-shot schedules
-   are best effort and excluded.
+   ``NodeScheduler`` events in an independent element. Single-shot requests
+   are untagged events in the same element (amended by hgraph#2001).
 
 ``restore(graph, image, start, cut)``
    Validates the whole static graph, imports endpoints, resolves reference
@@ -649,6 +656,8 @@ effect; that acknowledgement is now implicit in the rule.
 restore replaces bootstrap alarms and notifies the graph at the original next
 deadline. A transient sink remains outside recovery and starts fresh.
 ``SingleShotScheduler`` remains best effort and has no checkpoint element.
+*Amendment (hgraph#2001):* single-shot requests now live in the node's
+scheduler state, so they are saved and restored in the same element.
 
 One exception to "free to change" is known and fails closed. A reference
 adapter lives on the *producer's* output and is made for whichever consumer's

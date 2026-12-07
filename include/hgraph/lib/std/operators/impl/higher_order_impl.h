@@ -323,6 +323,7 @@ namespace hgraph::stdlib
             const TSValueTypeMetaData *schema  = ts.schema;
             const TSValueTypeMetaData *element = schema->element_ts();
             const std::size_t          size    = schema->fixed_size();
+            if (size == 0) { return zero; }
 
             const auto ts_arg = [](WiringPortRef ref) {
                 WiringArg arg;
@@ -2085,6 +2086,9 @@ namespace hgraph::stdlib
         struct lifted_map_tsl_node_tag
         {
         };
+        struct fixed_empty_map_tsl_node_tag
+        {
+        };
 
         struct dynamic_tsl_map_node_tag
         {};
@@ -3471,7 +3475,7 @@ namespace hgraph::stdlib
             node_schema.input_schema = input_schema;
             node_schema.output_schema = plan->output_schema;
             node_schema.node_kind = NodeKind::Compute;
-            if (plan->dynamic) { node_schema.valid_inputs = std::vector<std::size_t>{}; }
+            if (plan->dynamic || plan->size == 0) { node_schema.valid_inputs = std::vector<std::size_t>{}; }
 
             const LiftedKernel *kernel = plan->kernel;
             std::vector<bool> multiplexed = plan->multiplexed;
@@ -3511,6 +3515,27 @@ namespace hgraph::stdlib
                         // directions: a shrinking source truncates it
                         // (RFC 0031).
                         if (runtime_size < output.size()) { output.resize(runtime_size); }
+                    }
+                    else if (size == 0)
+                    {
+                        bool has_valid_empty_source = false;
+                        for (std::size_t arg = 0; arg < multiplexed.size(); ++arg)
+                        {
+                            if (!multiplexed[arg]) { continue; }
+                            has_valid_empty_source = has_valid_empty_source || bundle[arg].valid();
+                        }
+                        if (has_valid_empty_source)
+                        {
+                            if (!output_root.valid())
+                            {
+                                output_root.begin_mutation(evaluation_time).mark_empty_delta();
+                            }
+                        }
+                        else if (output_root.valid())
+                        {
+                            static_cast<void>(output_root.begin_mutation(evaluation_time).invalidate());
+                        }
+                        return;
                     }
 
                     // Scratch hoisted out of the element loop: one reusable
@@ -3686,6 +3711,66 @@ namespace hgraph::stdlib
             if (!output_required) { return {}; }
             const TSValueTypeMetaData *element_schema = children.empty() ? empty_element_schema : children.front().schema;
             const auto *output_schema = registry.tsl(element_schema, size);
+            if (size == 0)
+            {
+                // A fixed-empty list has no child producers, so wire a thin
+                // node that propagates empty-list validity and invalidation
+                // from the multiplexed size-0 inputs (matching dynamic map_).
+                std::vector<WiringPortRef> multiplexed_inputs;
+                std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields;
+                for (const WiringPortRef &port : ordered)
+                {
+                    if (port.arg_tag != WiringPortRef::ArgTag::PassThrough && tsl_arg_is_multiplexed(port.schema, 0))
+                    {
+                        fields.emplace_back(std::to_string(multiplexed_inputs.size()),
+                                            time_series_schema_as<AnyTSL>(port.schema));
+                        multiplexed_inputs.push_back(port);
+                    }
+                }
+                const auto *input_schema = registry.un_named_tsb(fields);
+
+                NodeTypeMetaData node_schema;
+                node_schema.display_name = "map_fixed_empty_tsl";
+                node_schema.input_schema = input_schema;
+                node_schema.output_schema = output_schema;
+                node_schema.node_kind = NodeKind::Compute;
+                node_schema.valid_inputs = std::vector<std::size_t>{};
+
+                const std::size_t multiplexed_count = multiplexed_inputs.size();
+                NodeCallbacks callbacks;
+                callbacks.evaluate = [multiplexed_count](const NodeView &view, DateTime evaluation_time) {
+                    auto input_root = view.input(evaluation_time);
+                    auto bundle = input_root.as_bundle();
+                    bool has_valid_empty_source = false;
+                    for (std::size_t i = 0; i < multiplexed_count; ++i)
+                    {
+                        if (bundle[i].valid())
+                        {
+                            has_valid_empty_source = true;
+                            break;
+                        }
+                    }
+                    auto output_root = view.output(evaluation_time);
+                    if (has_valid_empty_source)
+                    {
+                        if (!output_root.valid())
+                        {
+                            output_root.begin_mutation(evaluation_time).mark_empty_delta();
+                        }
+                    }
+                    else if (output_root.valid())
+                    {
+                        static_cast<void>(output_root.begin_mutation(evaluation_time).invalidate());
+                    }
+                };
+
+                NodeBuilder builder = NodeBuilder::native(std::move(node_schema), std::move(callbacks));
+                builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(
+                    input_schema, std::span<const WiringPortRef>{multiplexed_inputs.data(), multiplexed_inputs.size()}));
+                return w.add_node(std::type_index(typeid(fixed_empty_map_tsl_node_tag)), std::move(builder),
+                                  std::span<const WiringPortRef>{multiplexed_inputs.data(), multiplexed_inputs.size()},
+                                  Value{});
+            }
             if (partition.count != 1)
             {
                 std::vector<WiringPortRef> indexed(size, WiringPortRef::null_source(element_schema));

@@ -162,6 +162,14 @@ namespace hgraph
             Exported: the inline fast path above is instantiated in other
             modules (the Python bridge's static-node writes). */
         HGRAPH_EXPORT void notify_child_modified_slow(DateTime mutation_time) const;
+        /** Propagate same-cycle child modification cancellation upward. */
+        HGRAPH_EXPORT void notify_child_cancelled(DateTime mutation_time) const;
+
+        /** Node data pointer for a node-owned endpoint parent, or null otherwise. */
+        [[nodiscard]] const void *parent_node_data() const noexcept
+        {
+            return kind() == TSParentLinkKind::NodeEndpoint ? payload_.node_data : nullptr;
+        }
 
         /** Input endpoint parent, or null when this link targets a different parent kind. */
         [[nodiscard]] TSInput *parent_input() const noexcept;
@@ -473,6 +481,7 @@ namespace hgraph
         std::size_t slot{TS_DATA_NO_CHILD_ID};
         bool        changed{false};
         bool        constructed{false};
+        bool        cancelled{false};
     };
 
     struct TSWDataLayout : TSDataLayout

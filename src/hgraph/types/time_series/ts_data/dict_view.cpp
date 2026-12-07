@@ -398,11 +398,6 @@ namespace hgraph
         {
             mutation_.mark_modified();
         }
-        auto keys = key_set();
-        if (keys.last_modified_time() == MIN_DT)
-        {
-            static_cast<void>(keys.base().mutable_tracking().record_modified(current_mutation_time()));
-        }
     }
 
     TSDataView TSDDataMutationView::at(const ValueView &key)
@@ -430,10 +425,6 @@ namespace hgraph
         const auto &ops    = dict_ops();
         const auto  result = ops.remove_key_impl(ops.context, mutation_.mutable_data(), key, current_mutation_time());
         apply_slot_mutation_result(mutation_, result);
-        if (!result.changed && ops.touch_impl(ops.context, mutation_.mutable_data(), current_mutation_time()))
-        {
-            mutation_.mark_modified();
-        }
         return result.changed;
     }
 
@@ -441,10 +432,12 @@ namespace hgraph
     {
         std::vector<Value> current_keys;
         for (const auto key : keys()) { current_keys.emplace_back(key); }
-        const auto &ops           = dict_ops();
-        const bool  newly_touched = ops.touch_impl(ops.context, mutation_.mutable_data(), current_mutation_time());
+        if (current_keys.empty())
+        {
+            touch();
+            return;
+        }
         for (const auto &key : current_keys) { static_cast<void>(erase(key.view())); }
-        if (newly_touched) { mutation_.mark_modified(); }
     }
 
     bool TSDDataMutationView::copy_value_from(const ValueView &source)
@@ -461,7 +454,7 @@ namespace hgraph
         auto       source_map    = source.as_map();
         if (source_map.empty() && empty() && base().has_current_value()) { return false; }
         const bool newly_touched = !modified(current_mutation_time());
-        touch();
+        if (source_map.empty() && empty()) { touch(); }
         for (const auto [key, value] : source_map.items()) { set(key, value); }
 
         std::vector<Value> removals;
@@ -520,7 +513,7 @@ namespace hgraph
 
         if (source_map.empty() && empty() && base().has_current_value()) { return false; }
         const bool newly_touched = !modified(current_mutation_time());
-        touch();
+        if (source_map.empty() && empty()) { touch(); }
 
         const auto &ops = dict_ops();
         for (auto [key, value] : source_map.items())

@@ -6,7 +6,7 @@
 #include <hgraph/runtime/node.h>
 #include <hgraph/runtime/node_scheduler_view.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
-#include <hgraph/types/value/native_bundle_impl.h>
+#include <hgraph/types/value/native_value_impl.h>
 #include <hgraph/types/time_series/ts_data/set_view.h>
 #include <hgraph/types/time_series/endpoint_schema.h>
 #include <hgraph/types/time_series/ts_input/bundle_view.h>
@@ -135,6 +135,21 @@ namespace hgraph
             template <fixed_string FieldName>
             using lookup = tsb_field_lookup<FieldName, Fields...>;
         };
+
+        /** Call ``fn`` with a view of ``value`` in ``binding``. An atomic is
+            borrowed in place; a mapped value (native_bundle, standard
+            container) has another layout, so it is boxed and converted. */
+        template <typename T, typename F>
+        decltype(auto) with_typed_view(const ValueTypeRef &binding, const T &value, F &&fn)
+        {
+            if constexpr (NativeMappedValue<T>) {
+                Value boxed{value};
+                if (boxed.binding() != binding) { boxed = Value{binding, boxed.view()}; }
+                return std::forward<F>(fn)(static_cast<const Value &>(boxed).view());
+            } else {
+                return std::forward<F>(fn)(ValueView{binding, static_cast<const void *>(std::addressof(value))});
+            }
+        }
     }  // namespace static_node_detail
 
     // -----------------------------------------------------------------
@@ -278,10 +293,13 @@ namespace hgraph
         /** Current value of the input (typed; shadows the erased ``value() -> ValueView``). */
         [[nodiscard]] value_type value() const
         {
-            if (const auto *fast = static_cast<const TValue *>(
-                    this->try_native_value_memory(&ops_for<TValue>())))
+            if constexpr (!NativeMappedValue<TValue>)
             {
-                return *fast;
+                if (const auto *fast = static_cast<const TValue *>(
+                        this->try_native_value_memory(&ops_for<TValue>())))
+                {
+                    return *fast;
+                }
             }
             return TSInputView::value().template checked_as<TValue>();
         }
@@ -402,7 +420,8 @@ namespace hgraph
 
         [[nodiscard]] bool contains(const TValue &key) const
         {
-            return TSSInputView::contains(ValueView{data_view().layout().key_binding, &key});
+            return static_node_detail::with_typed_view(data_view().layout().key_binding, key,
+                                                       [this](const ValueView &k) { return TSSInputView::contains(k); });
         }
 
         /** This cycle's added / removed / current elements as typed vectors. */
@@ -497,11 +516,13 @@ namespace hgraph
 
         [[nodiscard]] bool contains(const TKey &key) const
         {
-            return TSDInputView::contains(ValueView{data_view().layout().key_binding, &key});
+            return static_node_detail::with_typed_view(data_view().layout().key_binding, key,
+                                                       [this](const ValueView &k) { return TSDInputView::contains(k); });
         }
         [[nodiscard]] std::size_t find_slot(const TKey &key) const
         {
-            return TSDInputView::find_slot(ValueView{data_view().layout().key_binding, &key});
+            return static_node_detail::with_typed_view(data_view().layout().key_binding, key,
+                                                       [this](const ValueView &k) { return TSDInputView::find_slot(k); });
         }
 
         [[nodiscard]] In<"", TValueSchema> at_slot(std::size_t slot) const
@@ -511,8 +532,9 @@ namespace hgraph
 
         [[nodiscard]] In<"", TValueSchema> at(const TKey &key) const
         {
-            return In<"", TValueSchema>{
-                TSDInputView::at(ValueView{data_view().layout().key_binding, &key})};
+            return static_node_detail::with_typed_view(data_view().layout().key_binding, key, [this](const ValueView &k) {
+                return In<"", TValueSchema>{TSDInputView::at(k)};
+            });
         }
         [[nodiscard]] In<"", TValueSchema> operator[](const TKey &key) const { return at(key); }
 
@@ -796,13 +818,14 @@ namespace hgraph
 
         /** Write ``value`` into the output and tick it at the current evaluation time. */
         template <typename U>
-        void set(U &&value) const requires NativeBundleValue<TValue>
+        void set(U &&value) const requires NativeMappedValue<TValue>
         {
-            apply(Value{TValue{std::forward<U>(value)}}.view());
+            if constexpr (std::same_as<std::remove_cvref_t<U>, TValue>) { apply(Value{value}.view()); }
+            else { apply(Value{TValue{std::forward<U>(value)}}.view()); }
         }
 
         template <typename U>
-        void set(U &&value) const requires (!NativeBundleValue<TValue>)
+        void set(U &&value) const requires (!NativeMappedValue<TValue>)
         {
             // Prepared route (RFC 0008 stage 6): the output's native slot and
             // tracking were resolved at start; this is the typed fast path
@@ -882,7 +905,8 @@ namespace hgraph
         {
             const auto assign = [this](const TValue &resolved) {
                 write([&resolved](const MutableOptionalView &optional) {
-                    optional.emplace(ValueView{optional.payload_binding(), static_cast<const void *>(&resolved)});
+                    static_node_detail::with_typed_view(optional.payload_binding(), resolved,
+                                                        [&optional](const ValueView &payload) { optional.emplace(payload); });
                 });
             };
             if constexpr (std::same_as<std::remove_cvref_t<U>, TValue>) { assign(payload); }
@@ -1110,13 +1134,15 @@ namespace hgraph
         bool add(const TValue &key) const
         {
             auto &mutation = this->mutation();
-            return mutation.add(ValueView{mutation.layout().key_binding, &key});
+            return static_node_detail::with_typed_view(mutation.layout().key_binding, key,
+                                                       [&mutation](const ValueView &k) { return mutation.add(k); });
         }
         /** Remove ``key`` from the set; returns whether the set delta changed. */
         bool remove(const TValue &key) const
         {
             auto &mutation = this->mutation();
-            return mutation.remove(ValueView{mutation.layout().key_binding, &key});
+            return static_node_detail::with_typed_view(mutation.layout().key_binding, key,
+                                                       [&mutation](const ValueView &k) { return mutation.remove(k); });
         }
         /** Remove all elements. */
         void clear() const { this->mutation().clear(); }
@@ -1190,11 +1216,13 @@ namespace hgraph
 
         [[nodiscard]] bool contains(const TKey &key) const
         {
-            return TSDOutputView::contains(ValueView{data_view().layout().key_binding, &key});
+            return static_node_detail::with_typed_view(data_view().layout().key_binding, key,
+                                                       [this](const ValueView &k) { return TSDOutputView::contains(k); });
         }
         [[nodiscard]] std::size_t find_slot(const TKey &key) const
         {
-            return TSDOutputView::find_slot(ValueView{data_view().layout().key_binding, &key});
+            return static_node_detail::with_typed_view(data_view().layout().key_binding, key,
+                                                       [this](const ValueView &k) { return TSDOutputView::find_slot(k); });
         }
 
         [[nodiscard]] Out<TValueSchema> at_slot(std::size_t slot) const
@@ -1205,7 +1233,8 @@ namespace hgraph
         [[nodiscard]] Out<TValueSchema> at(const TKey &key) const
         {
             auto &mutation = this->mutation();
-            auto  child    = mutation.at(ValueView{mutation.layout().key_binding, &key});
+            auto  child    = static_node_detail::with_typed_view(mutation.layout().key_binding, key,
+                                                                [&mutation](const ValueView &k) { return mutation.at(k); });
             return Out<TValueSchema>{TSOutputView{base().output(), child, evaluation_time()}, evaluation_time()};
         }
         [[nodiscard]] Out<TValueSchema> operator[](const TKey &key) const { return at(key); }
@@ -1222,7 +1251,8 @@ namespace hgraph
         [[nodiscard]] bool erase(const TKey &key) const
         {
             auto &mutation = this->mutation();
-            return mutation.erase(ValueView{mutation.layout().key_binding, &key});
+            return static_node_detail::with_typed_view(mutation.layout().key_binding, key,
+                                                       [&mutation](const ValueView &k) { return mutation.erase(k); });
         }
 
         /** Remove every live entry while retaining slots until normal end-of-cycle cleanup. */
@@ -1476,7 +1506,7 @@ namespace hgraph
         /** Borrowed read — no copy. Valid until the next set()/modify().
             Prefer this over get() when the state holds owning containers:
             get() deep-copies the whole value out per call. */
-        [[nodiscard]] const value_type &ref() const requires (!NativeBundleValue<TValue>)
+        [[nodiscard]] const value_type &ref() const requires (!NativeMappedValue<TValue>)
         {
             return view_.template checked_as<TValue>();
         }
@@ -1487,7 +1517,7 @@ namespace hgraph
             copy for every node holding a deque/vector in state (std-operator
             audit 2026-08-15). The reference stays valid for the remainder of
             the current hook invocation. */
-        [[nodiscard]] value_type &modify() requires (!NativeBundleValue<TValue>)
+        [[nodiscard]] value_type &modify() requires (!NativeMappedValue<TValue>)
         {
             auto mutation = view_.begin_mutation();
             return mutation.template checked_mutable_as<TValue>();
@@ -1496,8 +1526,17 @@ namespace hgraph
         template <typename U>
         void set(U &&value)
         {
-            auto mutation = view_.begin_mutation();
-            mutation.set(std::forward<U>(value));
+            if constexpr (NativeMappedValue<TValue>)
+            {
+                // Replaced whole: a mapped container has no in-place mutation.
+                if constexpr (std::same_as<std::remove_cvref_t<U>, TValue>) { view_.set(value); }
+                else { view_.set(TValue{std::forward<U>(value)}); }
+            }
+            else
+            {
+                auto mutation = view_.begin_mutation();
+                mutation.set(std::forward<U>(value));
+            }
         }
 
         [[nodiscard]] ValueView       &view() noexcept { return view_; }
@@ -1528,22 +1567,41 @@ namespace hgraph
         {
         }
 
-        /** Borrow from the immutable node scalar storage (node hook path). */
-        explicit Scalar(const ValueView &view) requires NativeBundleValue<TValue>
-            : owned_(view.template checked_as<TValue>())
+        /** Borrow from the immutable node scalar storage (node hook path).
+            A mapped value (native_bundle, standard container) has another
+            layout; it is converted on the first ``value()`` call of this
+            invocation, so a hook that does not read it pays nothing. */
+        explicit Scalar(const ValueView &view) requires NativeMappedValue<TValue>
+            : source_type_(view.type()), source_data_(view.data())
         {
+            if (!view.valid() || view.schema() != native_value_detail::resolved<TValue>().schema)
+            {
+                throw std::logic_error("Scalar requires a live value of the mapped schema");
+            }
         }
 
-        explicit Scalar(const ValueView &view) requires (!NativeBundleValue<TValue>)
+        explicit Scalar(const ValueView &view) requires (!NativeMappedValue<TValue>)
             : borrowed_(std::addressof(view.template checked_as<TValue>()))
         {
         }
 
         /** The configured value of this scalar input. */
-        [[nodiscard]] const value_type &value() const noexcept
+        [[nodiscard]] const value_type &value() const
         {
+            if constexpr (NativeMappedValue<TValue>)
+            {
+                if (!owned_.has_value()) { owned_.emplace(view().template checked_as<TValue>()); }
+            }
             if (owned_.has_value()) { return *owned_; }
             return *borrowed_;
+        }
+
+        /** The configured value as stored, without conversion. */
+        [[nodiscard]] ValueView view() const requires NativeMappedValue<TValue>
+        {
+            if (source_data_ != nullptr) { return ValueView{source_type_, source_data_}; }
+            if (!boxed_.has_value()) { boxed_.emplace(*owned_); }
+            return boxed_->view();
         }
 
       private:
@@ -1552,8 +1610,11 @@ namespace hgraph
         // positive when a string-valued Scalar is moved through the static
         // node hook tuple and then read from a pointer alternative in a
         // std::variant.
-        std::optional<TValue> owned_{};
-        const TValue         *borrowed_{nullptr};
+        mutable std::optional<TValue> owned_{};
+        const TValue                 *borrowed_{nullptr};
+        ValueTypeRef                  source_type_{nullptr};
+        const void                   *source_data_{nullptr};
+        mutable std::optional<Value>  boxed_{};
     };
 
     /**
@@ -1658,11 +1719,13 @@ namespace hgraph
         {
         };
 
-        // The scheduler is an injectable, not part of the data contract; it only
-        // flips the node's ``uses_scheduler`` flag so a per-node scheduler-state
-        // slot is allocated.
+        // The schedulers are injectables, not part of the data contract; each
+        // only flips the node's ``uses_scheduler`` flag so a per-node
+        // scheduler-state slot is allocated. SingleShotScheduler records its
+        // wake there too, so an earlier input-driven evaluation cannot lose it.
         template <typename T> struct is_scheduler_selector : std::false_type {};
         template <> struct is_scheduler_selector<NodeScheduler> : std::true_type {};
+        template <> struct is_scheduler_selector<SingleShotScheduler> : std::true_type {};
 
         // The evaluation clock is also an injectable. Static nodes that request it
         // get a cached clock-ref slot; other nodes pay no storage cost.
@@ -2019,17 +2082,6 @@ namespace hgraph
             }
         };
 
-        // Transparent, stateless injectable: no signature footprint, no scheduler
-        // component (unlike NodeScheduler it is not an ``is_scheduler_selector``).
-        template <>
-        struct arg_provider<SingleShotScheduler>
-        {
-            static SingleShotScheduler get(const NodeView &view, DateTime evaluation_time)
-            {
-                return SingleShotScheduler{view.graph_value(), view.node_index(), evaluation_time};
-            }
-        };
-
         template <>
         struct arg_provider<NodeScheduler>
         {
@@ -2044,6 +2096,18 @@ namespace hgraph
                 const EvaluationClockView clock = view.evaluation_clock();
                 return NodeScheduler{view.scheduler_state(), view.graph_value(), view.node_index(), evaluation_time,
                                      view.started(), clock, clock.supports_wall_clock()};
+            }
+        };
+
+        // Transparent injectable with no signature footprint. It is a narrowed
+        // NodeScheduler over the same per-node state (logical time only).
+        template <>
+        struct arg_provider<SingleShotScheduler>
+        {
+            static SingleShotScheduler get(const NodeView &view, DateTime evaluation_time)
+            {
+                return SingleShotScheduler{NodeScheduler{view.scheduler_state(), view.graph_value(), view.node_index(),
+                                                         evaluation_time, view.started()}};
             }
         };
 
@@ -2682,7 +2746,7 @@ namespace hgraph
         }
         /**
          * Whether any hook (``eval`` / ``start`` / ``stop``) injects a
-         * ``NodeScheduler`` — so a scheduler-state slot is allocated. A source
+         * ``NodeScheduler`` or ``SingleShotScheduler`` — so a scheduler-state slot is allocated. A source
          * that only schedules itself in ``start`` still needs the slot.
          */
         [[nodiscard]] static constexpr bool uses_scheduler()

@@ -3114,3 +3114,20 @@ TEST_CASE("compiled associative reduce supports TSS of strings, REF re-points, k
         compiled::reduce_(w, int_port, add_child, int_port),
         "reduce_: requires a dictionary, list, or set");
 }
+
+TEST_CASE("compiled::reduce_ handles fixed size-0 TSL in ordered and associative modes",
+          "[compiled][reduce][tsl]")
+{
+    stdlib::register_standard_operators();
+    const auto empty = list_delta<N>({});
+    const auto xs = values<Value>(empty, none, empty);
+    const auto zero = values<Int>(42, 99, none);
+
+    // Both ordered (ordered_fixed_list) and associative fixed-empty reductions
+    // forward the zero seed.
+    check_reduce<TSL<N, 0>, N, stdlib::add_, compiled::ReduceOrder::Ordered>(
+        xs, zero, values<Int>(42, 99, none));
+    CHECK_OUTPUT((eval_node<Reduction<TSL<N, 0>, N, stdlib::add_, compiled::ReduceOrder::Associative, true>>(
+                     xs, zero)),
+                 values<Int>(42, 99, none));
+}

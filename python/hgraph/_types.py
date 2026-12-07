@@ -2215,6 +2215,8 @@ class _TsExpr:
                     return wire("combine", structural, __strict__=False, output_type=self)
                 return wire("combine", structural, output_type=self)
             return WiringPort(_m.tsl_port([_unwrap(p) for p in ports], self.handle))
+        if not ports and not kwargs and self.handle.is_tsl:
+            return WiringPort(_m.tsl_port([], self.handle))
         field_ports = {}
         field_types = dict(_m.ts_field_types(self.handle))
         for name, value in kwargs.items():
@@ -2788,7 +2790,7 @@ class _TSLMeta(type):
 
 
 class TSL(metaclass=_TSLMeta):
-    """A time-series list. Use a positive Size[N] for a fixed list or Size[-1] for a growing list."""
+    """A time-series list. Use Size[N] (N >= 0) for a fixed list or Size[-1] for a growing list."""
 
 
 class TimeSeriesSchema:

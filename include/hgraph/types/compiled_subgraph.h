@@ -297,6 +297,23 @@ namespace hgraph
         std::string checkpoint_signature{};
     };
 
+    /**
+     * A deferred sub-graph composed at child activation against the running
+     * root graph's live ``GlobalState`` (via ``Wiring::live_subgraph``).
+     *
+     * ``boundary`` declares the concrete input and output schemas required at
+     * outer wiring time; ``compose`` runs once per activated child before that
+     * child starts; ``checkpoint_signature`` is a stable application-owned
+     * recovery identity.
+     */
+    struct DeferredSubGraph
+    {
+        SubGraphBoundary                          boundary{};
+        std::function<CompiledSubGraph(Wiring &)> compose{};
+        /** Stable application-owned identity recorded in component checkpoints. */
+        std::string                               checkpoint_signature{};
+    };
+
     enum class MapKeyArg : std::uint8_t { None, First };
 
     namespace compiled
@@ -326,6 +343,11 @@ namespace hgraph
             MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
         HGRAPH_EXPORT void map_sink_(Wiring &w, WiringPortRef collection, std::span<const WiringPortRef> broadcast,
             CompiledSubGraph child, MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
+        [[nodiscard]] HGRAPH_EXPORT WiringPortRef map_(Wiring &w, WiringPortRef collection,
+            std::span<const WiringPortRef> broadcast, DeferredSubGraph child,
+            MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
+        HGRAPH_EXPORT void map_sink_(Wiring &w, WiringPortRef collection, std::span<const WiringPortRef> broadcast,
+            DeferredSubGraph child, MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
 
         /** Supply all child arguments in order. Each index in multiplexed selects a dictionary
          * element or dynamic list position; all other ports remain whole. Multiple dictionaries
@@ -335,6 +357,12 @@ namespace hgraph
             MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
         HGRAPH_EXPORT void map_sink_(Wiring &w, std::span<const WiringPortRef> inputs,
             std::span<const std::size_t> multiplexed, CompiledSubGraph child,
+            MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
+        [[nodiscard]] HGRAPH_EXPORT WiringPortRef map_(Wiring &w, std::span<const WiringPortRef> inputs,
+            std::span<const std::size_t> multiplexed, DeferredSubGraph child,
+            MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
+        HGRAPH_EXPORT void map_sink_(Wiring &w, std::span<const WiringPortRef> inputs,
+            std::span<const std::size_t> multiplexed, DeferredSubGraph child,
             MapKeyArg key = MapKeyArg::None, std::optional<WiringPortRef> keys = {});
 
         /** An associative reduction combines live dictionary, list, or set elements. It accepts a
@@ -369,7 +397,54 @@ namespace hgraph
          * schedules, rebinds and releases the peer as the key changes. */
         [[nodiscard]] HGRAPH_EXPORT WiringPortRef mesh_peer(Wiring &w, WiringPortRef key,
             const TSValueTypeMetaData *mesh_schema);
+
+        /** Project one element of a TSL by constant position or live integer index.
+         * Direct fixed-size lists project at wiring time without a node. Reference-backed fixed
+         * lists, growing lists, and live integer indices project through a reference-designating
+         * node whose output emits an empty reference while a growing position is outside the
+         * current extent and rebinds as the list grows, shrinks, or retargets. */
+        [[nodiscard]] HGRAPH_EXPORT WiringPortRef tsl_element(Wiring &w, WiringPortRef collection,
+            std::size_t index);
+        [[nodiscard]] HGRAPH_EXPORT WiringPortRef tsl_element(Wiring &w, WiringPortRef collection,
+            WiringPortRef index);
     }  // namespace compiled
+
+    /**
+     * Project the ``index``-th element port out of a TSL port.
+     *
+     * Direct fixed-size lists project at wiring time without adding a node.
+     * Growing lists, reference-backed lists, and live integer indices project
+     * through a reference-designating node.
+     */
+    template <typename E, auto N>
+    [[nodiscard]] Port<E> tsl_element(const Port<TSL<E, N>> &ts, std::size_t index)
+    {
+        return Port<E>{ts.wiring(), compiled::tsl_element(ts.checked_wiring(), ts.erased(), index)};
+    }
+
+    template <typename E, auto N>
+    [[nodiscard]] Port<E> tsl_element(const Port<REF<TSL<E, N>>> &ts, std::size_t index)
+    {
+        return Port<E>{ts.wiring(), compiled::tsl_element(ts.checked_wiring(), ts.erased(), index)};
+    }
+
+    template <typename E, auto N, typename IndexPort>
+        requires (std::is_same_v<IndexPort, Port<TS<Int>>> ||
+                  std::is_same_v<IndexPort, Port<REF<TS<Int>>>> ||
+                  std::is_same_v<IndexPort, Port<void>>)
+    [[nodiscard]] Port<E> tsl_element(const Port<TSL<E, N>> &ts, const IndexPort &index)
+    {
+        return Port<E>{ts.wiring(), compiled::tsl_element(ts.checked_wiring(), ts.erased(), index.erased())};
+    }
+
+    template <typename E, auto N, typename IndexPort>
+        requires (std::is_same_v<IndexPort, Port<TS<Int>>> ||
+                  std::is_same_v<IndexPort, Port<REF<TS<Int>>>> ||
+                  std::is_same_v<IndexPort, Port<void>>)
+    [[nodiscard]] Port<E> tsl_element(const Port<REF<TSL<E, N>>> &ts, const IndexPort &index)
+    {
+        return Port<E>{ts.wiring(), compiled::tsl_element(ts.checked_wiring(), ts.erased(), index.erased())};
+    }
 }  // namespace hgraph
 
 #endif  // HGRAPH_TYPES_COMPILED_SUBGRAPH_H

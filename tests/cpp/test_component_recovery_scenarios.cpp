@@ -8,6 +8,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <optional>
+#include <string>
 #include <tuple>
 
 namespace {
@@ -174,7 +177,8 @@ struct SequencedFlusher {
         if (scheduler.is_scheduled_now()) { sequence_flushed.emplace_back(now, count.valid() ? count.value().checked_as<Int>() : 0); }
     }
 };
-// SingleShotScheduler remains best effort, with no scheduler checkpoint data.
+// SingleShotScheduler records its wake in the node's scheduler state, so the
+// wake is saved and recovered like a NodeScheduler alarm (hgraph#2001).
 std::vector<DateTime> single_shot_evaluations;
 struct SingleShotFlusher {
     static void start(SingleShotScheduler scheduler) { scheduler.schedule(MIN_TD); }
@@ -459,7 +463,7 @@ TEST_CASE("a recoverable sink restores its pending alarm and recordable state",
     CHECK(sequence_flushed.front() == std::pair<DateTime, Int>{MIN_ST + MIN_TD, 2});
 }
 
-TEST_CASE("single-shot schedules are excluded and the normal start hook runs on recovery", "[checkpoint][scenario][scheduler]") {
+TEST_CASE("single-shot schedules are recovered like node scheduler alarms", "[checkpoint][scenario][scheduler]") {
     stdlib::register_standard_operators();
     GlobalContext context;
     std::optional<ComponentCheckpoint> completed;
@@ -469,8 +473,14 @@ TEST_CASE("single-shot schedules are excluded and the normal start hook runs on 
     single_shot_evaluations.clear();
     (void)eval_node_with_options<PublishingComponent<SingleShotFlusher>>(interval(0, 1), values<Int>(1));
     REQUIRE(completed);
-    for (const auto &node : completed->graph.nodes) { CHECK_FALSE(node.scheduler); }
+    const auto saved = std::ranges::count_if(completed->graph.nodes, [](const auto &node) {
+        return node.scheduler && node.scheduler->events.size() == 1 &&
+               node.scheduler->events.front() == std::pair<DateTime, std::optional<std::string>>{MIN_ST + MIN_TD, std::nullopt};
+    });
+    CHECK(saved == 1);
     (void)eval_node_with_options<PublishingComponent<SingleShotFlusher>>(interval(1, 4), values<Int>(none));
+    // The saved wake fires at its original deadline, the restart time; it
+    // replaces the start hook's fresh request for one tick later.
     REQUIRE(single_shot_evaluations.size() == 1);
-    CHECK(single_shot_evaluations.front() == MIN_ST + MIN_TD * 2);
+    CHECK(single_shot_evaluations.front() == MIN_ST + MIN_TD);
 }

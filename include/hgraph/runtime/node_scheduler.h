@@ -9,10 +9,13 @@ namespace hgraph
 {
     /**
      * Persistent per-node scheduler **state** — the small footprint stored on a
-     * node that declares a ``NodeScheduler``. It holds the sorted vector of pending
-     * ``(time, tag)`` events (ordered by time then tag, unique) and the
-     * ``tag -> time`` index used to replace/cancel tagged schedules. A node that never schedules
-     * stores nothing (the slot exists only when ``uses_scheduler`` is set).
+     * node that declares a ``NodeScheduler`` or ``SingleShotScheduler``. It holds
+     * the sorted vector of pending ``(time, tag)`` events (ordered by time then
+     * tag, unique) and the ``tag -> time`` index used to replace/cancel tagged
+     * schedules. An untagged event has no tag (``std::nullopt``), which sorts
+     * before every tag; the empty string is an ordinary tag (hgraph#2001). A
+     * node that never schedules stores nothing (the slot exists only when
+     * ``uses_scheduler`` is set).
      *
      * Behaviour lives on the :cpp:class:`NodeScheduler` view, constructed on
      * demand when the scheduler is injected — the value/view split keeps the node
@@ -20,7 +23,7 @@ namespace hgraph
      */
     struct HGRAPH_CLASS_EXPORT NodeSchedulerState
     {
-        using Event = std::pair<DateTime, std::string>;
+        using Event = std::pair<DateTime, std::optional<std::string>>;
 
         /**
          * Pending events, kept sorted by ``(time, tag)`` and unique, in a vector
@@ -51,7 +54,7 @@ namespace hgraph
         void pop_event()
         {
             if (pending_events().empty()) { return; }
-            events[events_head].second.clear();
+            events[events_head].second.reset();
             ++events_head;
             compact_events();
         }

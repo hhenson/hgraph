@@ -102,7 +102,7 @@ namespace hgraph
             // source is a byte buffer with no alignment to speak of.
             if (src.plan->trivially_copyable && src.stride == stride)
             {
-                if (src.size != 0) { std::memcpy(dst_buffer, src.bytes, src.size * stride); }
+                if (src.size != 0 && stride != 0) { std::memcpy(dst_buffer, src.bytes, src.size * stride); }
                 return;
             }
             std::size_t       constructed = 0;

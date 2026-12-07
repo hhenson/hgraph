@@ -264,8 +264,32 @@ inline void bind_nested_input_to_source(TSInputView target, TSInputView source,
     }
     return 0;
   };
+  const auto is_empty_fixed_structure =
+      [](const TSValueTypeMetaData *schema) noexcept -> bool {
+    if (schema == nullptr) {
+      return false;
+    }
+    if (schema->kind == TSTypeKind::TSB) {
+      return schema->field_count() == 0;
+    }
+    return schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl() &&
+           schema->fixed_size() == 0;
+  };
   const std::size_t source_children = fixed_child_count(source_schema);
   const std::size_t target_children = fixed_child_count(target_schema);
+  if (is_empty_fixed_structure(source_schema) &&
+      is_empty_fixed_structure(target_schema) &&
+      source_schema->kind == target_schema->kind &&
+      target.is_bindable() &&
+      time_series_value_equivalent(source_schema, target_schema)) {
+    if (sampled) {
+      bind_sampled_input_to_source(std::move(target), source_output,
+                                   evaluation_time);
+    } else {
+      bind_input_to_source(std::move(target), source_output);
+    }
+    return;
+  }
   if (source_schema == nullptr || target_schema == nullptr ||
       source_schema->kind != target_schema->kind ||
       source_children != target_children || target.is_bindable()) {
@@ -332,7 +356,7 @@ forwarding_output_endpoint_schema(const TSValueTypeMetaData *schema) {
   }
 
   std::vector<TSEndpointSchema> children;
-  if (schema->kind == TSTypeKind::TSB) {
+  if (schema->kind == TSTypeKind::TSB && schema->field_count() != 0) {
     children.reserve(schema->field_count());
     for (std::size_t index = 0; index < schema->field_count(); ++index) {
       children.push_back(
@@ -340,13 +364,14 @@ forwarding_output_endpoint_schema(const TSValueTypeMetaData *schema) {
     }
     return TSEndpointSchema::non_peered(schema, std::move(children));
   }
-  // A fixed list's owner constructs every element, so each stable element can
-  // carry its own forwarding tree. A dynamic list's size belongs to its
-  // producer; before that producer grows the list there are no target
-  // elements to walk, so its generic forwarding endpoint must remain peered
-  // as one whole output. Owner-managed dynamic containers (for example the
-  // outer result of dynamic TSL map_) opt into non_peered_list explicitly.
-  if (schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl()) {
+  // A non-empty fixed list's owner constructs every element, so each stable
+  // element can carry its own forwarding tree. A dynamic list's size belongs
+  // to its producer, and a fixed-empty list (or zero-field bundle) has no
+  // child elements to walk; all of them must remain peered as one whole
+  // output. Owner-managed dynamic containers (for example the outer result of
+  // dynamic TSL map_) opt into non_peered_list explicitly.
+  if (schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl() &&
+      schema->fixed_size() != 0) {
     return TSEndpointSchema::non_peered_list(
         schema, forwarding_output_endpoint_schema(schema->element_ts()));
   }
@@ -468,6 +493,87 @@ inline bool bind_forwarding_output_tree_to_source(TSOutputView target,
     changed = bind_forwarding_output_tree_to_source(
                   target.indexed_child_at(index), effective_source.indexed_child_at(index),
                   sampled, source_mode) ||
+              changed;
+  }
+  return changed;
+}
+
+/**
+ * Bind a forwarding output tree from an outer INPUT position.
+ *
+ * A peered outer position forwards its bound output through
+ * ``bind_forwarding_output_tree_to_source`` (clearing while unbound). A
+ * non-peered fixed TSB/TSL assembled structurally has no root output, so
+ * recurse leaf-wise into its children.
+ */
+inline bool bind_forwarding_output_tree_to_input(
+    TSOutputView target, TSInputView source, bool sampled = false,
+    ForwardingSourceMode source_mode =
+        ForwardingSourceMode::ResolveCurrentTarget) {
+  auto source_output = source.bound_output();
+  if (source_output.bound()) {
+    return bind_forwarding_output_tree_to_source(
+        std::move(target), source_output, sampled, source_mode);
+  }
+  if (source.is_bindable()) {
+    return clear_forwarding_output_tree(std::move(target), sampled);
+  }
+
+  const auto *source_schema = source.schema();
+  const auto *target_schema = target.schema();
+  const auto fixed_child_count =
+      [](const TSValueTypeMetaData *schema) -> std::size_t {
+    if (schema == nullptr) {
+      return 0;
+    }
+    if (schema->kind == TSTypeKind::TSB) {
+      return schema->field_count();
+    }
+    if (schema->kind == TSTypeKind::TSL) {
+      return schema->is_unbounded_tsl() ? 0 : schema->fixed_size();
+    }
+    return 0;
+  };
+  const auto is_empty_fixed_structure =
+      [](const TSValueTypeMetaData *schema) noexcept -> bool {
+    if (schema == nullptr) {
+      return false;
+    }
+    if (schema->kind == TSTypeKind::TSB) {
+      return schema->field_count() == 0;
+    }
+    return schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl() &&
+           schema->fixed_size() == 0;
+  };
+  const std::size_t source_children = fixed_child_count(source_schema);
+  const std::size_t target_children = fixed_child_count(target_schema);
+  if (is_empty_fixed_structure(source_schema) &&
+      is_empty_fixed_structure(target_schema) &&
+      source_schema->kind == target_schema->kind &&
+      target.forwarding() &&
+      time_series_value_equivalent(source_schema, target_schema)) {
+    return clear_forwarding_output_tree(std::move(target), sampled);
+  }
+  if (source_schema == nullptr || target_schema == nullptr ||
+      source_schema->kind != target_schema->kind ||
+      source_children != target_children || target.forwarding()) {
+    throw std::logic_error(
+        "Forwarding output tree structural input binding requires matching "
+        "non-peered fixed structures (source '" +
+        (source_schema != nullptr ? std::string{source_schema->name()}
+                                  : std::string{"<untyped>"}) +
+        "', " + (source.is_bindable() ? "peered" : "non-peered") +
+        "; target '" +
+        (target_schema != nullptr ? std::string{target_schema->name()}
+                                  : std::string{"<untyped>"}) +
+        "', " + (target.forwarding() ? "forwarding" : "non-forwarding") + ")");
+  }
+
+  bool changed = false;
+  for (std::size_t index = 0; index < source_children; ++index) {
+    changed = bind_forwarding_output_tree_to_input(
+                  target.indexed_child_at(index),
+                  source.indexed_child_at(index), sampled, source_mode) ||
               changed;
   }
   return changed;

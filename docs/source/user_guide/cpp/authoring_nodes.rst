@@ -1004,10 +1004,15 @@ time (the data-driven, multi-cycle counterpart to a one-shot constant source).
       attribute; the framework schedules the node for the start cycle. No hook, no
       injectable, no per-node state. This is the right choice for almost every
       source (it just means "tick me at start").
-   2. ``start(SingleShotScheduler s)`` — a lightweight, stateless one-shot
-      scheduler for when the *initial* schedule needs a specific time:
-      ``s.schedule_now()``, ``s.schedule(delta)`` or ``s.schedule(when)``. No
-      cancellation, no tags, no query, no per-node state.
+   2. ``start(SingleShotScheduler s)`` — a lightweight one-shot scheduler for
+      when the *initial* schedule needs a specific time: ``s.schedule_now()``,
+      ``s.schedule(delta)`` or ``s.schedule(when)``. No cancellation, no tags,
+      no query. Each future request is an untagged event in the node's
+      ``NodeSchedulerState`` (so declaring it allocates that state, as
+      ``NodeScheduler`` does): an input that makes the node evaluate earlier
+      does not lose the wake, and every requested time fires. A start-cycle
+      request (``schedule_now()`` in ``start``) only marks the node for that
+      cycle; ``NodeScheduler::is_scheduled_now()`` does not report it.
    3. ``NodeScheduler`` — the full, stateful scheduler (tags, cancellation,
       rescheduling each cycle). Use it in ``eval`` for a source that re-arms over
       time; it allocates a per-node ``NodeSchedulerState``.
@@ -1051,9 +1056,11 @@ The full interface:
    * - ``now()``
      - the current evaluation time.
    * - ``schedule(when[, tag][, on_wall_clock])``
-     - schedule at an absolute ``DateTime`` ``when`` (must be in the future).
+     - schedule at an absolute ``DateTime`` ``when`` (must be in the future);
+       returns whether the wake is pending.
    * - ``schedule(delta[, tag][, on_wall_clock])``
-     - schedule ``delta`` (``TimeDelta``) after ``now()``.
+     - schedule ``delta`` (``TimeDelta``) after ``now()``; returns whether the
+       wake is pending.
    * - ``is_scheduled()`` / ``is_scheduled_now()``
      - during evaluation, whether a future request is pending / whether this cycle delivered a wake.
    * - ``next_scheduled_time()``
@@ -1075,7 +1082,21 @@ to the new time. If an input defers publication when it coincides with an alarm,
 handle that input before publishing the alarm's value.
 
 A ``tag`` names an event so it can be replaced (re-scheduling the same tag moves
-it rather than adding a second event), queried, or cancelled. When a node fires
+it rather than adding a second event), queried, or cancelled. Any string is a
+tag, the empty string included; only an absent tag (``std::nullopt``, Python
+``None``) is untagged, so ``schedule(when, "")`` is found by ``has_tag("")``
+and cancelled by ``un_schedule("")``.
+
+``schedule`` (and ``SingleShotScheduler::schedule``) returns ``false`` when it
+drops a request because its time is not in the future: during ``eval`` the
+current time or earlier, during ``start`` a time before the start time.
+Nothing is scheduled and an existing event under the same tag is unchanged, so
+a source that computes a wake from data should check the result rather than
+wait for a wake that will never come. Python's ``SCHEDULER.schedule`` drops
+such a request the same way and returns ``None``. A wall-clock alarm that is
+already due is delivered on the next cycle and returns ``true``.
+
+When a node fires
 because its timer was due (``is_scheduled_now``), the runtime consumes the events
 that fired this cycle and re-arms the node at the next pending time; when it fires
 for another reason (an input ticked) it simply re-arms the next timer — so an
@@ -1441,7 +1462,7 @@ The common extraction patterns are:
   schema and keeps it only when ``schema->kind == kind``. This is the usual
   shape gate for ``TS``, ``TSS``, ``TSD``, ``TSL`` and ``TSB`` overloads.
 - ``fixed_tsl_arg(context, index)`` extracts ``TSL[...]`` only when the list has
-  a positive fixed size. Dynamic ``TSL`` and non-``TSL`` inputs return
+  a fixed size (including ``0``). Dynamic ``TSL`` and non-``TSL`` inputs return
   ``nullptr``.
 - ``same_fixed_tsl_size(context, lhs, rhs)`` extracts two fixed ``TSL`` schemas
   and returns ``true`` only when both exist and have the same fixed size.

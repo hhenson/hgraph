@@ -1510,7 +1510,7 @@ TEST_CASE("ts_delta: explicit empty sparse patches validate only their target", 
   const auto *scalar = registry.ts(integer);
   const std::vector<const TSValueTypeMetaData *> schemas{
       registry.tss(integer), registry.tsd(integer, scalar),
-      registry.tsl(scalar, 2), registry.tsl(scalar),
+      registry.tsl(scalar, 2), registry.tsl(scalar), registry.tsl(scalar, 0),
       registry.tsb("EmptyDeltaUnit", {}),
       registry.tsb("EmptyDeltaChildren", {{"list", registry.tsl(scalar, 2)}, {"scalar", scalar}})};
   for (const auto *schema : schemas) {
@@ -1525,7 +1525,7 @@ TEST_CASE("ts_delta: explicit empty sparse patches validate only their target", 
     const auto before = type_system_lock_count();
     apply_delta(output.view(MIN_ST), empty.view());
     CHECK(type_system_lock_count() == before);
-    if (schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl()) {
+    if (schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl() && schema->fixed_size() != 0) {
       CHECK_FALSE(output.view(MIN_ST).valid());
       CHECK_FALSE(output.view(MIN_ST).modified());
       CHECK(output.view(MIN_ST).last_modified_time() == MIN_DT);
@@ -1706,7 +1706,7 @@ TEST_CASE("ts_delta: sampled rebinds retain previously empty fixed and bundle pu
   auto &registry = TypeRegistry::instance();
   const auto *scalar = schema_descriptor<TS<Int>>::ts_meta();
   const std::vector<const TSValueTypeMetaData *> schemas{
-      registry.tsl(scalar), registry.tsl(scalar, 2),
+      registry.tsl(scalar), registry.tsl(scalar, 0), registry.tsl(scalar, 2),
       registry.tsb("SampledEmptyUnit", {}),
       registry.tsb("SampledEmptyFields", {{"value", scalar}})};
   for (const auto *schema : schemas) {
@@ -1723,7 +1723,7 @@ TEST_CASE("ts_delta: sampled rebinds retain previously empty fixed and bundle pu
     CHECK_FALSE(input.view(nullptr, MIN_DT).delta_is_sampled_rebind());
     input.view(nullptr, sample_time).bind_output_sampled(second.view(sample_time), sample_time);
     auto sampled = input.view(nullptr, sample_time);
-    if (schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl()) {
+    if (schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl() && schema->fixed_size() != 0) {
       CHECK_FALSE(sampled.valid());
       CHECK_FALSE(sampled.modified());
       CHECK(sampled.last_modified_time() == MIN_DT);
@@ -2225,4 +2225,126 @@ TEST_CASE("collection publication: recreated count and duration window children 
   const auto steps = values<Int>(0, 1, 2, none, none, none, none, none);
   CHECK_OUTPUT(eval_node<RecreatedWindowGraph<CountBook>>(steps), values<Int>(20, 21, 22, none, none, none, none, none));
   CHECK_OUTPUT(eval_node<RecreatedWindowGraph<DurationRows>>(steps), values<Int>(20, 21, 22, none, none, none, none, -1));
+}
+
+TEST_CASE("fixed TSL of size zero: empty publication, quiet repeats, invalidation and bounds") {
+  auto &registry = TypeRegistry::instance();
+  const auto *int_meta = scalar_descriptor<Int>::value_meta();
+  const auto *ts_int = schema_descriptor<TS<Int>>::ts_meta();
+  const auto *schema = schema_descriptor<TSL<TS<Int>, 0>>::ts_meta();
+  REQUIRE(schema == registry.tsl(ts_int, 0));
+  REQUIRE_FALSE(schema->is_unbounded_tsl());
+  REQUIRE(schema->fixed_size() == 0);
+  REQUIRE(schema->value_schema->is_fixed_size());
+
+  const Value empty_list{ValuePlanFactory::instance().type_for(schema->value_schema)};
+  const Value empty_patch = list_delta<TS<Int>>({});
+  const auto one_elem_schema = registry.fixed_list(int_meta, 1);
+  const Value one_elem_list{ValuePlanFactory::instance().type_for(one_elem_schema)};
+
+  enum class Write { current, copy, move, delta };
+  for (auto mode : {Write::current, Write::copy, Write::move, Write::delta}) {
+    CAPTURE(static_cast<int>(mode));
+    TSOutput output{schema};
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*schema, TSEndpointSchema::peered(schema))};
+    input.view(nullptr, MIN_ST).bind_output(output.view(MIN_ST));
+
+    // Fresh fixed size-0 list starts invalid and empty.
+    auto fresh_out = output.view(MIN_ST);
+    CHECK(fresh_out.as_list().empty());
+    CHECK(fresh_out.as_list().size() == 0);
+    CHECK_FALSE(fresh_out.valid());
+    CHECK_FALSE(fresh_out.all_valid());
+    CHECK_FALSE(fresh_out.modified());
+    CHECK(fresh_out.last_modified_time() == MIN_DT);
+
+    const auto write_empty = [&](DateTime now) {
+      auto out = output.view(now);
+      if (mode == Write::current) {
+        apply_current_value(out, empty_list.view());
+      } else if (mode == Write::copy) {
+        static_cast<void>(out.begin_mutation(now).copy_value_from(empty_list.view()));
+      } else if (mode == Write::move) {
+        Value copy{empty_list};
+        static_cast<void>(out.begin_mutation(now).move_value_from(std::move(copy)));
+      } else {
+        apply_delta(out, empty_patch.view());
+      }
+    };
+
+    // First empty publication validates and ticks.
+    write_empty(MIN_ST);
+    {
+      auto out = output.view(MIN_ST);
+      auto in = input.view(nullptr, MIN_ST);
+      CHECK(out.valid());
+      CHECK(out.all_valid());
+      CHECK(out.modified());
+      CHECK(out.last_modified_time() == MIN_ST);
+      CHECK(out.value().as_list().empty());
+      CHECK(in.valid());
+      CHECK(in.all_valid());
+      CHECK(in.modified());
+      CHECK(in.as_list().size() == 0);
+      CHECK(in.as_list().empty());
+      const Value captured = capture_delta(in);
+      CHECK(captured.view().equals(empty_patch.view()));
+      CHECK(delta_is_observable(in, captured.view()));
+    }
+
+    // Repeated empty write stays quiet.
+    const auto t1 = MIN_ST + MIN_TD;
+    write_empty(t1);
+    CHECK(output.view(t1).valid());
+    CHECK(output.view(t1).all_valid());
+    CHECK_FALSE(output.view(t1).modified());
+    CHECK(output.view(t1).last_modified_time() == MIN_ST);
+    CHECK_FALSE(input.view(nullptr, t1).modified());
+
+    // Observed replay ticks even when already valid.
+    const auto t2 = t1 + MIN_TD;
+    apply_observed_delta(output.view(t2), empty_patch.view());
+    CHECK(output.view(t2).valid());
+    CHECK(output.view(t2).modified());
+    CHECK(output.view(t2).last_modified_time() == t2);
+    CHECK(delta_is_observable(input.view(nullptr, t2), capture_delta(input.view(nullptr, t2)).view()));
+
+    // Invalidation clears validity, and a subsequent empty publication re-validates.
+    const auto t3 = t2 + MIN_TD;
+    CHECK(output.view(t3).begin_mutation(t3).invalidate());
+    CHECK_FALSE(output.view(t3).valid());
+    CHECK_FALSE(output.view(t3).all_valid());
+    CHECK_FALSE(output.view(t3).modified());
+    CHECK(output.view(t3).last_modified_time() == MIN_DT);
+
+    const auto t4 = t3 + MIN_TD;
+    write_empty(t4);
+    CHECK(output.view(t4).valid());
+    CHECK(output.view(t4).modified());
+    CHECK(output.view(t4).last_modified_time() == t4);
+  }
+
+  // Bounds enforcement on fixed TSL of size 0.
+  TSOutput output{schema};
+  TSInput input{TSInputBuilderFactory::checked_builder_for(*schema, TSEndpointSchema::peered(schema))};
+  input.view(nullptr, MIN_ST).bind_output(output.view(MIN_ST));
+  auto out = output.view(MIN_ST);
+  auto in = input.view(nullptr, MIN_ST);
+  auto list_out = out.as_list();
+  auto list_in = in.as_list();
+
+  CHECK_THROWS_AS(list_out.at(0), std::out_of_range);
+  CHECK_THROWS_AS(list_out[0], std::out_of_range);
+  CHECK_THROWS_AS(list_in.at(0), std::out_of_range);
+  CHECK_THROWS_AS(list_in[0], std::out_of_range);
+  CHECK_THROWS_AS(list_out.resize(0), std::logic_error);
+  CHECK_THROWS_AS(list_out.resize(1), std::logic_error);
+  CHECK_THROWS_AS(apply_delta(out, list_delta<TS<Int>>({{0, 1}}).view()), std::out_of_range);
+  CHECK_THROWS_AS(apply_delta(out, list_delta<TS<Int>>({}, {0}).view()), std::out_of_range);
+  CHECK_THROWS_AS(apply_delta(out, dynamic_list_delta<TS<Int>>({}, {}, 0).view()), std::invalid_argument);
+  CHECK_THROWS_AS(apply_delta(out, dynamic_list_delta<TS<Int>>({}, {}, 1).view()), std::invalid_argument);
+  CHECK_THROWS_AS(apply_current_value(out, one_elem_list.view()), std::invalid_argument);
+  CHECK_THROWS_AS(out.begin_mutation(MIN_ST).copy_value_from(one_elem_list.view()), std::invalid_argument);
+  Value bad_copy{one_elem_list};
+  CHECK_THROWS_AS(out.begin_mutation(MIN_ST).move_value_from(std::move(bad_copy)), std::invalid_argument);
 }

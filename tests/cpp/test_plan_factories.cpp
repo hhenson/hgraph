@@ -984,6 +984,37 @@ TEST_CASE("TSDataPlanFactory: fixed TSL stores current values as a fixed value-l
     REQUIRE(delta.key_set().contains(key_view));
 }
 
+TEST_CASE("TSDataPlanFactory: a zero-size TSL is fixed and empty")
+{
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    auto       &factory  = TSDataPlanFactory::instance();
+    const auto *int_meta = registry.register_scalar<std::int32_t>("int32");
+    const auto *tsl      = registry.tsl(registry.ts(int_meta), 0);
+
+    REQUIRE_FALSE(tsl->is_unbounded_tsl());
+    REQUIRE(tsl->fixed_size() == 0);
+    REQUIRE(tsl->value_schema->is_fixed_size());
+
+    const auto type = factory.data_type_for(tsl);
+    REQUIRE(type);
+    TSData data{type};
+    auto   view = data.view();
+    REQUIRE(view.as_list().empty());
+    REQUIRE(view.as_list().size() == 0);
+    REQUIRE(view.value().as_list().empty());
+    CHECK_THROWS_AS(view.indexed_child_at(0), std::out_of_range);
+    CHECK_THROWS_AS(view.ensure_indexed_child_at(0), std::out_of_range);
+
+    // Nested fixed size-0 TSL resolves without deadlocking on the context cache.
+    const auto *nested = registry.tsl(tsl, 0);
+    const auto  nested_type = factory.data_type_for(nested);
+    REQUIRE(nested_type);
+    TSData nested_data{nested_type};
+    auto   nested_view = nested_data.view();
+    REQUIRE(nested_view.as_list().empty());
+}
+
 TEST_CASE("TSDataPlanFactory: fixed TSL owns embedded TSS child storage")
 {
     using namespace hgraph;
@@ -2144,11 +2175,12 @@ TEST_CASE("TSDataPlanFactory: TSD uses slot storage with key-set and modified de
     }
 
     REQUIRE_FALSE(dict.contains(other_key.view()));
-    REQUIRE(view.modified(t4));
-    auto netted_delta = view.delta_value(t4).as_bundle();
-    REQUIRE(netted_delta.at("removed").as_set().empty());
-    REQUIRE(netted_delta.at("modified").as_map().empty());
-    REQUIRE(view.last_modified_time() == t4);
+    // hgraph#2005: adding and removing a key in one cycle on an already-valid
+    // TSD cancels out to an empty net delta and does not tick.
+    REQUIRE_FALSE(view.modified(t4));
+    REQUIRE(view.last_modified_time() == t3);
+    REQUIRE_FALSE(dict.key_set().modified(t4));
+    REQUIRE(dict.key_set().last_modified_time() == t3);
 }
 
 TEST_CASE("TSDataPlanFactory: empty collection copy still marks the collection modified")

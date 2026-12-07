@@ -1,9 +1,9 @@
 import pytest
 
 from hgraph import (
-    CLOCK, IN_MEMORY, MIN_DT, MIN_ST, MIN_TD, REF, REMOVE, STATE, TS, TSB, TSD, TSL, TSLDelta,
-    GlobalState, Size, TimeSeriesReference, TimeSeriesSchema,
-    compute_node, eval_node, graph, map_, record, replay, set_record_replay_config, sink_node,
+    CLOCK, IN_MEMORY, MIN_DT, MIN_ST, MIN_TD, REF, REMOVE, STATE, TS, TSB, TSD, TSL, TSLDelta, TSS,
+    GlobalState, Removed, Size, TimeSeriesReference, TimeSeriesSchema,
+    compute_node, const, eval_node, graph, map_, record, replay, set_record_replay_config, sink_node, ts_schema,
 )
 
 
@@ -375,3 +375,536 @@ def test_unannotated_value_returning_graph_still_produces_a_mapped_list():
         return map_(twice, items)
 
     assert eval_node(run, [(2, 3)]) == [TSLDelta({0: 4, 1: 6}, size_modified=2)]
+
+
+def test_fixed_zero_tsl_build_empty_publication_and_bounds():
+    FixedEmpty = TSL[TS[int], Size[0]]
+    assert FixedEmpty.handle.is_tsl
+    assert FixedEmpty.handle.is_fixed_tsl
+    assert FixedEmpty.handle.fixed_size == 0
+
+    observed = []
+
+    @compute_node
+    def publish(step: TS[int]) -> FixedEmpty:
+        return [(), [], {}, TSLDelta(), None][step.value]
+
+    @compute_node(valid=())
+    def inspect(items: FixedEmpty, step: TS[int]) -> TS[int]:
+        observed.append((items.valid, items.all_valid, items.modified, len(items), items.value))
+        with pytest.raises(IndexError):
+            _ = items[0]
+        return step.value
+
+    @graph
+    def run(step: TS[int]) -> TS[int]:
+        return inspect(publish(step), step)
+
+    assert eval_node(run, list(range(5))) == list(range(5))
+    assert observed == [
+        (True, True, True, 0, ()),
+        (True, True, False, 0, ()),
+        (True, True, False, 0, ()),
+        (True, True, False, 0, ()),
+        (True, True, False, 0, ()),
+    ]
+
+    @graph
+    def identity(items: FixedEmpty) -> FixedEmpty:
+        return items
+
+    assert eval_node(identity, [(), (), TSLDelta(), None]) == [TSLDelta(), None, None, None]
+
+    # Bounds enforcement: out-of-range element updates, removals, resizes, and non-empty sequences fail.
+    for bad in [(1,), (None,), {0: 1}, {0: REMOVE}, TSLDelta(size_modified=0), TSLDelta(size_modified=1)]:
+        with pytest.raises((IndexError, ValueError)):
+            eval_node(identity, [bad])
+
+
+def test_fixed_zero_tsl_map_valid_consumer_and_tsl_port_in_graph():
+    FixedEmpty = TSL[TS[int], Size[0]]
+
+    @compute_node
+    def add_one(value: TS[int]) -> TS[int]:
+        return value.value + 1
+
+    @compute_node
+    def valid_consumer(items: FixedEmpty, tick: TS[int]) -> TS[int]:
+        assert items.valid
+        assert len(items) == 0
+        assert items.value == ()
+        return tick.value
+
+    @graph
+    def run_map(items: FixedEmpty, tick: TS[int]) -> TS[int]:
+        mapped = map_(add_one, items)
+        return valid_consumer(mapped, tick)
+
+    assert eval_node(run_map, [(), ()], [10, 20]) == [10, 20]
+
+    # Zero-port tsl_port wired inside a graph builds cleanly as a non-peered empty list.
+    @compute_node(valid=())
+    def inspect_port(items: FixedEmpty, tick: TS[int]) -> TS[int]:
+        assert len(items) == 0
+        assert not items.valid
+        with pytest.raises(IndexError):
+            _ = items[0]
+        return tick.value
+
+    @graph
+    def run_port(tick: TS[int]) -> TS[int]:
+        empty_port = FixedEmpty.from_ts()
+        return inspect_port(empty_port, tick)
+
+    assert eval_node(run_port, [7]) == [7]
+
+
+def test_zero_sized_elements_in_non_empty_and_growing_outer_lists():
+    FixedEmpty = TSL[TS[int], Size[0]]
+    OuterFixed = TSL[FixedEmpty, Size[2]]
+    OuterGrowing = TSL[FixedEmpty, Size[-1]]
+
+    class EmptyBundle(TimeSeriesSchema):
+        pass
+
+    OuterEmptyBundle = TSL[TSB[EmptyBundle], Size[2]]
+
+    @graph
+    def id_fixed(items: OuterFixed) -> OuterFixed:
+        return items
+
+    @compute_node
+    def read_fixed(items: OuterFixed) -> TS[int]:
+        assert len(items) == 2
+        assert items.value == ((), ())
+        return int(items[0].valid) + 2 * int(items[1].valid)
+
+    assert eval_node(id_fixed, [{0: ()}, {1: ()}]) == [TSLDelta({0: TSLDelta()}), TSLDelta({1: TSLDelta()})]
+    assert eval_node(read_fixed, [{0: (), 1: ()}]) == [3]
+
+    @graph
+    def id_growing(items: OuterGrowing) -> OuterGrowing:
+        return items
+
+    @compute_node
+    def read_growing(items: OuterGrowing) -> TS[int]:
+        assert len(items.value) == len(items)
+        return len(items)
+
+    assert eval_node(id_growing, [(), ((),), {1: ()}]) == [
+        TSLDelta(),
+        TSLDelta({0: TSLDelta()}, size_modified=1),
+        TSLDelta({1: TSLDelta()}, size_modified=2),
+    ]
+    assert eval_node(read_growing, [(), ((),), {1: ()}]) == [0, 1, 2]
+
+    @graph
+    def id_empty_tsb(items: OuterEmptyBundle) -> OuterEmptyBundle:
+        return items
+
+    @compute_node
+    def read_empty_tsb(items: OuterEmptyBundle) -> TS[int]:
+        assert len(items) == 2
+        return int(items[0].valid) + 2 * int(items[1].valid)
+
+    assert eval_node(id_empty_tsb, [{0: {}}, {1: {}}]) == [TSLDelta({0: {}}), TSLDelta({1: {}})]
+    assert eval_node(read_empty_tsb, [{0: {}, 1: {}}]) == [3]
+
+
+def test_dynamic_tsl_map_forwards_boundary_outputs_and_key_sets():
+    @graph
+    def identity_child(item: TS[int]) -> TS[int]:
+        return item
+
+    @graph
+    def index_child(ndx: TS[int], item: TS[int]) -> TS[int]:
+        del item
+        return ndx
+
+    @graph
+    def broadcast_child(item: TS[int], shared: TS[int]) -> TS[int]:
+        del item
+        return shared
+
+    @graph
+    def key_set_child(d: TSD[str, TS[int]]) -> TSS[str]:
+        return d.key_set
+
+    @graph
+    def map_identity(items: Growing) -> Growing:
+        return map_(identity_child, items)
+
+    @graph
+    def map_index(items: Growing) -> Growing:
+        return map_(index_child, items)
+
+    @graph
+    def map_broadcast(items: Growing, shared: TS[int]) -> Growing:
+        return map_(broadcast_child, items, shared)
+
+    @graph
+    def map_key_sets(items: TSL[TSD[str, TS[int]], Size[-1]]) -> TSL[TSS[str], Size[-1]]:
+        return map_(key_set_child, items)
+
+    edits = [
+        (1, 2),
+        {0: 10},
+        TSLDelta({2: 30}, size_modified=3),
+        TSLDelta(removed=(1, 2), size_modified=1),
+        TSLDelta(removed=(0,), size_modified=0),
+        (40,),
+    ]
+    assert eval_node(map_identity, edits) == [
+        TSLDelta({0: 1, 1: 2}, size_modified=2),
+        TSLDelta({0: 10}),
+        TSLDelta({2: 30}, size_modified=3),
+        TSLDelta(removed=(1, 2), size_modified=1),
+        TSLDelta(removed=(0,), size_modified=0),
+        TSLDelta({0: 40}, size_modified=1),
+    ]
+
+    assert eval_node(
+        map_index,
+        [(10, 20), {0: 99}, TSLDelta({2: 30}, size_modified=3), TSLDelta(removed=(1, 2), size_modified=1)],
+    ) == [
+        TSLDelta({0: 0, 1: 1}, size_modified=2),
+        None,
+        TSLDelta({2: 2}, size_modified=3),
+        TSLDelta(removed=(1, 2), size_modified=1),
+    ]
+
+    assert eval_node(
+        map_broadcast,
+        [(1,), TSLDelta({1: 2}, size_modified=2), None, TSLDelta(removed=(1,), size_modified=1)],
+        [100, None, 200, None],
+    ) == [
+        TSLDelta({0: 100}, size_modified=1),
+        TSLDelta({1: 100}, size_modified=2),
+        TSLDelta({0: 200, 1: 200}),
+        TSLDelta(removed=(1,), size_modified=1),
+    ]
+
+    assert eval_node(
+        map_key_sets,
+        [
+            ({"a": 1, "b": 2},),
+            {0: {"a": 10}},
+            TSLDelta({0: {"b": REMOVE}, 1: {"c": 3}}, size_modified=2),
+            TSLDelta(removed=(1,), size_modified=1),
+        ],
+    ) == [
+        TSLDelta({0: {"a", "b"}}, size_modified=1),
+        None,
+        TSLDelta({0: {Removed("b")}, 1: {"c"}}, size_modified=2),
+        TSLDelta(removed=(1,), size_modified=1),
+    ]
+
+
+def test_dynamic_tsl_and_tsd_map_with_fixed_empty_direct_and_structural_child_outputs():
+    FixedEmpty = TSL[TS[int], Size[0]]
+    OuterGrowing = TSL[FixedEmpty, Size[-1]]
+
+    class MappedWithFlag(TimeSeriesSchema):
+        mapped: FixedEmpty
+        flag: TS[int]
+
+    class MappedOnly(TimeSeriesSchema):
+        mapped: FixedEmpty
+
+    @compute_node
+    def add_one(value: TS[int]) -> TS[int]:
+        return value.value + 1
+
+    @graph
+    def direct_child(v: FixedEmpty) -> FixedEmpty:
+        return map_(add_one, v)
+
+    @graph
+    def structural_with_flag_child(v: FixedEmpty) -> TSB[MappedWithFlag]:
+        return TSB[MappedWithFlag].from_ts(mapped=map_(add_one, v), flag=const(7))
+
+    @graph
+    def structural_only_child(v: FixedEmpty) -> TSB[MappedOnly]:
+        return TSB[MappedOnly].from_ts(mapped=map_(add_one, v))
+
+    @graph
+    def map_direct_growing(items: OuterGrowing) -> OuterGrowing:
+        return map_(direct_child, items)
+
+    @graph
+    def map_structural_growing(items: OuterGrowing) -> TSL[TSB[MappedWithFlag], Size[-1]]:
+        return map_(structural_with_flag_child, items)
+
+    @compute_node
+    def read_direct_len(items: OuterGrowing) -> TS[int]:
+        assert len(items.value) == len(items)
+        return len(items)
+
+    @graph
+    def map_direct_len(items: OuterGrowing) -> TS[int]:
+        return read_direct_len(map_(direct_child, items))
+
+    growing_inputs = [
+        (),
+        ((),),
+        {0: ()},
+        {1: ()},
+        TSLDelta(removed=(0, 1), size_modified=0),
+    ]
+    assert eval_node(map_direct_growing, growing_inputs) == [
+        TSLDelta(),
+        TSLDelta({0: TSLDelta()}, size_modified=1),
+        None,
+        TSLDelta({1: TSLDelta()}, size_modified=2),
+        TSLDelta(removed=(0, 1), size_modified=0),
+    ]
+    assert eval_node(map_direct_len, [(), ((),), {0: ()}, {1: ()}]) == [0, 1, None, 2]
+
+    assert eval_node(map_structural_growing, growing_inputs) == [
+        TSLDelta(),
+        TSLDelta({0: {"mapped": TSLDelta(), "flag": 7}}, size_modified=1),
+        None,
+        TSLDelta({1: {"mapped": TSLDelta(), "flag": 7}}, size_modified=2),
+        TSLDelta(removed=(0, 1), size_modified=0),
+    ]
+
+    # Exercise source invalidation and re-publication for direct and structural dynamic child outputs.
+    @compute_node
+    def drive_growing(step: TS[int], _output: OuterGrowing = None) -> OuterGrowing:
+        s = step.value
+        if s == 0:
+            return ()
+        if s == 1:
+            return ((),)
+        if s == 2:
+            return None
+        if s == 3:
+            return {1: ()}
+        if s == 4:
+            _output[0].invalidate()
+            return None
+        if s == 5:
+            _output[1].invalidate()
+            return None
+        if s == 6:
+            return {0: ()}
+        if s == 7:
+            return TSLDelta(removed=(0, 1), size_modified=0)
+        if s == 8:
+            _output.invalidate()
+            return None
+        return None
+
+    @compute_node(active=("step",), valid=("step",))
+    def inspect_direct(step: TS[int], items: OuterGrowing) -> TS[object]:
+        return (
+            step.value,
+            items.valid,
+            items.modified,
+            len(items),
+            tuple((items[i].valid, items[i].modified) for i in range(len(items))),
+        )
+
+    @compute_node(active=("step",), valid=("step",))
+    def inspect_structural_only(step: TS[int], items: TSL[TSB[MappedOnly], Size[-1]]) -> TS[object]:
+        return (
+            step.value,
+            items.valid,
+            items.modified,
+            len(items),
+            tuple((items[i].valid, items[i].mapped.valid, items[i].mapped.modified) for i in range(len(items))),
+        )
+
+    @compute_node(active=("step",), valid=("step",))
+    def inspect_structural_flag(step: TS[int], items: TSL[TSB[MappedWithFlag], Size[-1]]) -> TS[object]:
+        return (
+            step.value,
+            items.valid,
+            items.modified,
+            len(items),
+            tuple(
+                (items[i].mapped.valid, items[i].mapped.modified, items[i].flag.value if items[i].flag.valid else None)
+                for i in range(len(items))
+            ),
+        )
+
+    @graph
+    def run_direct_lifecycle(step: TS[int]) -> TS[object]:
+        return inspect_direct(step, map_(direct_child, drive_growing(step)))
+
+    @graph
+    def run_structural_only_lifecycle(step: TS[int]) -> TS[object]:
+        return inspect_structural_only(step, map_(structural_only_child, drive_growing(step)))
+
+    @graph
+    def run_structural_flag_lifecycle(step: TS[int]) -> TS[object]:
+        return inspect_structural_flag(step, map_(structural_with_flag_child, drive_growing(step)))
+
+    steps = list(range(9))
+    assert eval_node(run_direct_lifecycle, steps) == [
+        (0, True, True, 0, ()),
+        (1, True, True, 1, ((True, True),)),
+        (2, True, False, 1, ((True, False),)),
+        (3, True, True, 2, ((True, False), (True, True))),
+        (4, True, True, 2, ((False, False), (True, False))),
+        (5, False, False, 2, ((False, False), (False, False))),
+        (6, True, True, 2, ((True, True), (False, False))),
+        (7, True, True, 0, ()),
+        (8, False, False, 0, ()),
+    ]
+    assert eval_node(run_structural_only_lifecycle, steps) == [
+        (0, True, True, 0, ()),
+        (1, True, True, 1, ((True, True, True),)),
+        (2, True, False, 1, ((True, True, False),)),
+        (3, True, True, 2, ((True, True, False), (True, True, True))),
+        (4, True, True, 2, ((False, False, False), (True, True, False))),
+        (5, False, False, 2, ((False, False, False), (False, False, False))),
+        (6, True, True, 2, ((True, True, True), (False, False, False))),
+        (7, True, True, 0, ()),
+        (8, False, False, 0, ()),
+    ]
+    assert eval_node(run_structural_flag_lifecycle, steps) == [
+        (0, True, True, 0, ()),
+        (1, True, True, 1, ((True, True, 7),)),
+        (2, True, False, 1, ((True, False, 7),)),
+        (3, True, True, 2, ((True, False, 7), (True, True, 7))),
+        (4, True, True, 2, ((False, False, 7), (True, False, 7))),
+        (5, True, True, 2, ((False, False, 7), (False, False, 7))),
+        (6, True, True, 2, ((True, True, 7), (False, False, 7))),
+        (7, True, True, 0, ()),
+        (8, False, False, 0, ()),
+    ]
+
+    # TSD map with direct and structural fixed-empty child outputs.
+    @graph
+    def map_direct_tsd(items: TSD[str, FixedEmpty]) -> TSD[str, FixedEmpty]:
+        return map_(direct_child, items)
+
+    @graph
+    def map_structural_tsd(items: TSD[str, FixedEmpty]) -> TSD[str, TSB[MappedWithFlag]]:
+        return map_(structural_with_flag_child, items)
+
+    tsd_inputs = [{"a": ()}, {"a": ()}, {"b": ()}, {"a": REMOVE}]
+    assert eval_node(map_direct_tsd, tsd_inputs) == [
+        {"a": TSLDelta()},
+        None,
+        {"b": TSLDelta()},
+        {"a": REMOVE},
+    ]
+    assert eval_node(map_structural_tsd, tsd_inputs) == [
+        {"a": {"mapped": TSLDelta(), "flag": 7}},
+        None,
+        {"b": {"mapped": TSLDelta(), "flag": 7}},
+        {"a": REMOVE},
+    ]
+
+    # Structural TSB containing a non-peered FixedEmpty.from_ts() leaf stays cleanly invalid.
+    class MappedWithEmptyPort(TimeSeriesSchema):
+        mapped: FixedEmpty
+        empty_port: FixedEmpty
+        flag: TS[int]
+
+    @graph
+    def structural_with_port_child(v: FixedEmpty) -> TSB[MappedWithEmptyPort]:
+        return TSB[MappedWithEmptyPort].from_ts(
+            mapped=map_(add_one, v),
+            empty_port=FixedEmpty.from_ts(),
+            flag=const(9),
+        )
+
+    @compute_node(active=("step",), valid=("step",))
+    def inspect_with_port(step: TS[int], items: TSL[TSB[MappedWithEmptyPort], Size[-1]]) -> TS[object]:
+        return (
+            step.value,
+            items.valid,
+            len(items),
+            tuple(
+                (items[i].mapped.valid, items[i].empty_port.valid, items[i].flag.value if items[i].flag.valid else None)
+                for i in range(len(items))
+            ),
+        )
+
+    @graph
+    def run_with_port_lifecycle(step: TS[int]) -> TS[object]:
+        return inspect_with_port(step, map_(structural_with_port_child, drive_growing(step)))
+
+    assert eval_node(run_with_port_lifecycle, [0, 1, 4, 6]) == [
+        (0, True, 0, ()),
+        (1, True, 1, ((True, False, 9),)),
+        (4, True, 1, ((False, False, 9),)),
+        (6, True, 1, ((True, False, 9),)),
+    ]
+
+
+def test_fixed_zero_tsl_interior_ref_binding_and_lifecycle():
+    RefEmpty = TSL[REF[TS[int]], Size[0]]
+    ValEmpty = TSL[TS[int], Size[0]]
+
+    @compute_node
+    def drive_ref_empty(step: TS[int], _output: RefEmpty = None) -> RefEmpty:
+        s = step.value
+        if s == 0:
+            return None
+        if s in (1, 2, 4):
+            return ()
+        if s == 3:
+            _output.clear()
+            return None
+        return None
+
+    observed_direct = []
+
+    @compute_node(active=("step",), valid=("step",))
+    def inspect_val_empty(step: TS[int], items: ValEmpty) -> TS[int]:
+        observed_direct.append((
+            step.value,
+            items.valid,
+            items.modified,
+            len(items),
+            items.value if items.valid else None,
+            items.delta_value if items.modified else None,
+        ))
+        return step.value
+
+    @graph
+    def run_direct(step: TS[int]) -> TS[int]:
+        return inspect_val_empty(step, drive_ref_empty(step))
+
+    assert eval_node(run_direct, [0, 1, 2, 3, 4]) == [0, 1, 2, 3, 4]
+    assert observed_direct == [
+        (0, False, False, 0, None, None),
+        (1, True, True, 0, (), {}),
+        (2, True, False, 0, (), None),
+        (3, False, False, 0, None, None),
+        (4, True, True, 0, (), {}),
+    ]
+
+    RefBundle = ts_schema(a=REF[TS[int]], empty=RefEmpty)
+    ValBundle = ts_schema(a=TS[int], empty=ValEmpty)
+    observed_nested = []
+
+    @compute_node(active=("step",), valid=("step",))
+    def inspect_bundle(step: TS[int], b: TSB[ValBundle]) -> TS[int]:
+        observed_nested.append((
+            step.value,
+            b.a.value if b.a.valid else None,
+            b.empty.valid,
+            b.empty.modified,
+            b.value if b.valid else None,
+            b.delta_value if b.modified else None,
+        ))
+        return step.value
+
+    @graph
+    def run_nested(step: TS[int], x: TS[int]) -> TS[int]:
+        bundle = TSB[RefBundle].from_ts(a=x, empty=drive_ref_empty(step))
+        return inspect_bundle(step, bundle)
+
+    assert eval_node(run_nested, [0, 1, 2, 3, 4], [10, None, 20, None, None]) == [0, 1, 2, 3, 4]
+    assert observed_nested == [
+        (0, 10, False, False, {"a": 10, "empty": None}, {"a": 10}),
+        (1, 10, True, True, {"a": 10, "empty": ()}, {"empty": {}}),
+        (2, 20, True, False, {"a": 20, "empty": ()}, {"a": 20}),
+        (3, 20, False, False, {"a": 20, "empty": None}, {}),
+        (4, 20, True, True, {"a": 20, "empty": ()}, {"empty": {}}),
+    ]

@@ -282,6 +282,7 @@ hgraph_add_test_objects(hgraph_wiring_test_objects
     test_service_wiring.cpp
     test_static_node.cpp
     test_native_bundle.cpp
+    test_native_containers.cpp
     test_runtime_spec_conformance.cpp
     test_wiring_contract.cpp
     test_type_arguments.cpp
@@ -324,6 +325,7 @@ hgraph_add_test_objects(hgraph_stdlib_test_objects
     test_spawn_checkpoint.cpp
     test_lower.cpp
     test_map.cpp
+    test_deferred_map.cpp
     test_dynamic_map_checkpoint.cpp
     test_mesh.cpp
     test_compiled_reduce_mesh.cpp

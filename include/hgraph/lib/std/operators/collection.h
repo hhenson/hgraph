@@ -439,11 +439,17 @@ namespace hgraph::stdlib
      * If the inputs are erased ports and no schema is supplied, the result is an
      * erased ``Port<void>`` with a runtime fixed TSL schema inferred from matching
      * input schemas.
+     *
+     * A zero-port call such as ``to_tsl<TSL<TS<Int>, 0>>(w)`` produces a
+     * non-peered structural source with no child producers, so it stays invalid
+     * unless a peered producer (such as ``const_`` or a compute node) publishes
+     * the empty list.
      */
     template <typename OutOrElementSchema = void, typename... Ports>
     [[nodiscard]] auto to_tsl(Wiring &w, const Ports &...ports)
     {
-        static_assert(sizeof...(Ports) > 0, "to_tsl requires at least one input");
+        static_assert(sizeof...(Ports) > 0 || !std::is_void_v<OutOrElementSchema>,
+                      "to_tsl requires at least one input or an explicit element/TSL schema");
         static_assert((graph_wiring_detail::is_port<std::remove_cvref_t<Ports>>::value && ...),
                       "to_tsl inputs must be time-series Ports");
 

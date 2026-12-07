@@ -90,6 +90,7 @@ set(HGRAPH_RUNTIME_SOURCES
     hgraph/types/time_series/ts_input/window_view.cpp
     hgraph/types/time_series/ts_output.cpp
     hgraph/types/time_series/ts_output/alternative.cpp
+    hgraph/types/time_series/ts_output/impl/borrowed_empty_fixed.cpp
     hgraph/types/time_series/ts_output/impl/nullable.cpp
     hgraph/types/time_series/ts_output/base_view.cpp
     hgraph/types/time_series/ts_output/bundle_view.cpp
@@ -107,6 +108,7 @@ set(HGRAPH_RUNTIME_SOURCES
     hgraph/types/value/binary_session.cpp
     hgraph/types/value/json_codec.cpp
     hgraph/types/value/python_repr.cpp
+    hgraph/types/value/native_value.cpp
     hgraph/types/value/value_view.cpp
     hgraph/types/value/value_conversion.cpp
     hgraph/types/value/value_type_ref.cpp

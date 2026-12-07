@@ -346,8 +346,14 @@ TSData implementation families
     payload. Its delta bookkeeping is re-derived from the resurrected state:
     the earlier removal is withdrawn, and a child modified in the current
     window is reported modified again even though its once-per-window
-    modification record was already consumed. The later erase notification
-    precedes child and key destruction; only then may the slot be reused.
+    modification record was already consumed. Conversely, removing a key that
+    was freshly inserted in the same evaluation reclaims its slot immediately
+    instead of retaining it for the cycle, and when all per-cycle changes cancel
+    to an empty net delta on an already-valid dictionary (or its key set), the
+    modification clocks rewind to their pre-cycle values and deferred
+    end-of-evaluation notifications do not wake subscribers (hgraph#2005). The
+    later erase notification precedes child and key destruction; only then may
+    the slot be reused.
 
 ``DynamicTSLStorage``
     Used for ``TSL<C>`` (whose implicit extent is the ``-1`` unbounded

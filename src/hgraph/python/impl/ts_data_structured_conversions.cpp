@@ -353,8 +353,9 @@ namespace hgraph::python_bridge
             if (is_python_sequence(source) && nb::len(source) != count)
                 throw std::invalid_argument("fixed TSL replacement has the wrong length");
             const ListDeltaSource delta{source, false, count};
-            const bool            first   = seams::fixed_tracking(context, memory).last_modified_time != modified_time;
-            bool                  touched = false;
+            const bool            first     = seams::fixed_tracking(context, memory).last_modified_time != modified_time;
+            const bool            was_valid = seams::fixed_tracking(context, memory).last_modified_time != MIN_DT;
+            bool                  touched   = false;
             for (auto key : delta.removed) {
                 const auto i = nb::cast<std::size_t>(key);
                 TSDataView child{seams::fixed_element_type(context, i), seams::fixed_mutable_child_data(context, memory, i)};
@@ -362,6 +363,7 @@ namespace hgraph::python_bridge
             }
             for (auto [key, item] : delta.modified)
                 touched |= fixed_child_update_from_python(context, memory, nb::cast<std::size_t>(key), item, modified_time);
+            if (count == 0 && !was_valid) { touched = true; }
             return first && touched && seams::fixed_tracking(context, memory).last_modified_time != modified_time;
         }
 

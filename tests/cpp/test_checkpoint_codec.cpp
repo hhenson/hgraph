@@ -575,12 +575,50 @@ TEST_CASE("checkpoint codec: large compact boolean rows stay within the reader w
     CHECK(decoded.graph.nodes.front().custom.payload.view() == value.view());
 }
 
+TEST_CASE("checkpoint codec: an empty-string scheduler tag stays distinct from untagged", "[checkpoint][codec][scheduler]")
+{
+    // hgraph#2001: the empty string is a tag. It shares the string table's
+    // empty entry with untagged events, so the image names its event.
+    NodeCheckpointImage node;
+    node.id = "alarm";
+    node.signature = "scheduler";
+    node.scheduler = NodeSchedulerCheckpoint{{{MIN_ST + MIN_TD * 6, std::nullopt},
+                                              {MIN_ST + MIN_TD * 6, std::string{}},
+                                              {MIN_ST + MIN_TD * 8, "next"}}};
+    for (const auto &options : {CheckpointImageOptions::stored(), CheckpointImageOptions::transport()})
+    {
+        std::string bytes;
+        encode_component_checkpoint(component(node), bytes, options);
+        const auto restored = decode_component_checkpoint(bytes);
+        REQUIRE(restored.graph.nodes.front().scheduler);
+        CHECK(restored.graph.nodes.front().scheduler->events == node.scheduler->events);
+    }
+    // A second empty tag cannot be represented; encoding refuses it rather
+    // than writing it as untagged.
+    auto duplicated = node;
+    duplicated.scheduler->events.emplace_back(MIN_ST + MIN_TD * 9, std::string{});
+    std::string refused;
+    CHECK_THROWS_WITH(encode_component_checkpoint(component(duplicated), refused, CheckpointImageOptions{}),
+                      ContainsSubstring("more than one empty tag"));
+    // The index is the last varint of the image body; naming a tagged event
+    // or one past the end is refused.
+    std::string forged;
+    encode_component_checkpoint(component(node), forged, CheckpointImageOptions{});
+    REQUIRE(forged[forged.size() - 9] == 1);
+    for (const char index : {char{2}, char{3}})
+    {
+        auto bad = forged;
+        bad[bad.size() - 9] = index;
+        CHECK_THROWS_WITH(decode_component_checkpoint(resealed(bad)), ContainsSubstring("scheduler empty tag"));
+    }
+}
+
 TEST_CASE("checkpoint codec: scheduler presence, deadlines and tags survive all profiles", "[checkpoint][codec][scheduler]")
 {
     NodeCheckpointImage node;
     node.id = "alarm";
     node.signature = "scheduler";
-    node.scheduler = NodeSchedulerCheckpoint{{{MIN_ST + MIN_TD * 6, ""}, {MIN_ST + MIN_TD * 8, "next"}}};
+    node.scheduler = NodeSchedulerCheckpoint{{{MIN_ST + MIN_TD * 6, std::nullopt}, {MIN_ST + MIN_TD * 8, "next"}}};
     for (const auto &options : {CheckpointImageOptions::stored(), CheckpointImageOptions::transport()})
     {
         std::string bytes;

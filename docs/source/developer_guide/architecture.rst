@@ -220,7 +220,12 @@ The graph scheduler follows these rules:
 - scheduling before the current ``evaluation_time`` is invalid and is the only
   hot-path validation check,
 - scheduling at the current ``evaluation_time`` means "evaluate during the current cycle" if the node has not yet been reached,
-- a node schedule is replaced when the existing time is already current or consumed,
+- a node schedule is replaced when the existing time is consumed: earlier than
+  the current ``evaluation_time``, or equal to it once the graph has started
+  (the node has already run this cycle). Before the graph has started, an
+  existing schedule at the start time is a pending start-cycle wake and a
+  later request does not replace it (hgraph#2001); restart is not supported,
+  so no earlier run can have left it,
 - a node schedule is replaced when the new time is earlier than the existing time,
 - the cached next scheduled time is updated only when the accepted time is
   strictly greater than the current ``evaluation_time`` and earlier than the
@@ -413,7 +418,7 @@ Errors raised during evaluation should be surfaced deterministically. If the nod
 Node Scheduler
 ~~~~~~~~~~~~~~
 
-The per-node scheduler remains part of the runtime contract. It supports multiple pending events, optional tags, replacement by tag, cancellation, and advancement after due events have fired.
+The per-node scheduler remains part of the runtime contract. It supports multiple pending events, optional tags, replacement by tag, cancellation, and advancement after due events have fired. Any string, the empty string included, is a tag; an untagged event has no tag at all. A request whose time is not in the future is dropped and reported to the caller (``schedule`` returns ``false``). ``SingleShotScheduler`` is a narrowed view over the same per-node state (untagged requests only), so a one-shot wake survives an earlier evaluation of the node; there is no second store of pending wakes.
 
 The scheduler is optional at runtime. Schema construction decides whether a node requires a scheduler. Nodes that do not require scheduling must not allocate or carry scheduler state.
 

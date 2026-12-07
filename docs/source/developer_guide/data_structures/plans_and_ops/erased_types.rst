@@ -413,6 +413,14 @@ schemas (``ValueTypeFlags::Mutable``), which bind to slot-store-backed
 storage and install a structural-mutation ops surface — the mutable
 list, set, and map are all implemented (below).
 
+Mutable child access (``at`` on ``MutableTupleView`` / ``MutableBundleView``
+and the other mutable indexed views) opens a mutation on the child. A
+child whose ops do not allow ``begin_mutation()``, such as a compact
+container field, comes back *writable* instead: it cannot be changed in
+place, but it can be replaced whole, which is how a typed ``set`` of a
+mapped standard container writes a bundle field (*Static Schema >
+Standard containers*).
+
 ``MutableTupleView``
     Adds mutable child access by index. ``set(index, value)`` is a
     time-series-layer target.

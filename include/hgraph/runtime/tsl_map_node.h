@@ -6,7 +6,9 @@
 #include <hgraph/runtime/nested_graph_node.h>
 
 #include <cstddef>
+#include <functional>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace hgraph
@@ -52,9 +54,17 @@ namespace hgraph
         /** Entry-owned ``TS<int64>`` used when the child accepts ``ndx``. */
         const TSValueTypeMetaData *index_output_schema{nullptr};
         /** Whether the child terminal writes into the list element or the
-            element preserves and forwards to a child-local terminal. */
+            element forwards to a child-local terminal or parent-input source. */
         MapOutputBindingMode output_binding_mode{
             MapOutputBindingMode::ChildTerminalWritesElement};
+        /** Optional per-index composition callback against the running root graph's live GlobalState. */
+        std::function<SingleNestedGraphNodeSpec(GlobalStateView)> compose{};
+        bool                                                      deferred{false};
+        std::vector<const TSValueTypeMetaData *>                  deferred_input_schemas{};
+        const TSValueTypeMetaData                                *deferred_output_schema{nullptr};
+        bool                                                      preserve_terminal{false};
+        /** Stable application-owned identity recorded in component checkpoints. */
+        std::string                                               checkpoint_signature{};
     };
 
     /** Typed inspection surface for a dynamic-TSL arbitrary-function map. */

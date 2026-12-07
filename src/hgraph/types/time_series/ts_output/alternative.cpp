@@ -1,8 +1,10 @@
+#include "borrowed_empty_fixed.h"
 #include "from_ref_descriptor.h"
 #include "nullable.h"
 #include "../ts_data/ownership.h"
 #include <hgraph/types/time_series/ts_output/alternative.h>
 #include <hgraph/types/time_series/ts_output.h>
+#include <hgraph/util/scope.h>
 
 #include <hgraph/types/metadata/ts_data_plan_factory.h>
 #include <hgraph/types/metadata/type_realization.h>
@@ -350,8 +352,16 @@ namespace hgraph::detail
             return TSEndpointSchema::peered(schema);
         }
 
+        [[nodiscard]] bool is_empty_fixed_structure_schema(const TSValueTypeMetaData *schema) noexcept
+        {
+            if (schema == nullptr) { return false; }
+            if (schema->kind == TSTypeKind::TSB) { return schema->field_count() == 0; }
+            return schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl() && schema->fixed_size() == 0;
+        }
+
         [[nodiscard]] TSEndpointSchema bundle_from_ref_endpoint_schema_for(const TSValueTypeMetaData *schema)
         {
+            if (schema->field_count() == 0) { return TSEndpointSchema::peered(schema); }
             std::vector<TSEndpointSchema> children;
             children.reserve(schema->field_count());
             for (std::size_t index = 0; index < schema->field_count(); ++index)
@@ -363,7 +373,7 @@ namespace hgraph::detail
 
         [[nodiscard]] TSEndpointSchema list_from_ref_endpoint_schema_for(const TSValueTypeMetaData *schema)
         {
-            if (schema->is_unbounded_tsl()) { return TSEndpointSchema::peered(schema); }
+            if (schema->is_unbounded_tsl() || schema->fixed_size() == 0) { return TSEndpointSchema::peered(schema); }
             return TSEndpointSchema::non_peered_list(schema, from_ref_endpoint_schema_for(schema->element_ts()));
         }
 
@@ -671,11 +681,16 @@ namespace hgraph::detail
             plan.ops->apply_output(plan, target, output, modified_time);
         }
 
-        void apply_non_peered_reference_to_peered_from_ref_data(const FromRefEndpointPlan &,
-                                                               const TSDataView &,
-                                                               const TimeSeriesReference &,
-                                                               DateTime)
+        void apply_non_peered_reference_to_peered_from_ref_data(const FromRefEndpointPlan &plan,
+                                                               const TSDataView &target,
+                                                               const TimeSeriesReference &reference,
+                                                               DateTime modified_time)
         {
+            if (reference.items().empty() && is_empty_fixed_structure_schema(plan.schema.schema()))
+            {
+                plan.ops->unbind(plan, target, modified_time, false);
+                return;
+            }
             throw std::invalid_argument("TSOutput from-REF cannot apply a non-peered reference to a peered leaf");
         }
 
@@ -760,7 +775,12 @@ namespace hgraph::detail
             const TSDataView &target,
             const TimeSeriesReference &desired)
         {
-            if (desired.is_empty()) { return plan.ops->tree_unbound(plan, target); }
+            if (desired.is_empty() ||
+                (desired.is_non_peered() && desired.items().empty() &&
+                 is_empty_fixed_structure_schema(plan.schema.schema())))
+            {
+                return plan.ops->tree_unbound(plan, target);
+            }
             const auto *link = target_link_storage(target);
             return desired.is_peered() && link != nullptr && link->bound() &&
                    desired.target_output().same_as(link->target_output());
@@ -1139,12 +1159,15 @@ namespace hgraph::detail
                 *plan.endpoint, target, source_view.value().checked_as<TimeSeriesReference>());
         }
 
-        [[nodiscard]] bool from_ref_interior_equivalent_identity(const FromRefInteriorPlan &,
+        [[nodiscard]] bool from_ref_interior_equivalent_identity(const FromRefInteriorPlan &plan,
                                                                  const TSDataView &target,
                                                                  const TSOutputView &source_view)
         {
             const auto *link = target_link_storage(target);
-            return link != nullptr && link->bound() && link->target_output().same_as(source_view.handle());
+            return link != nullptr && link->bound() &&
+                   (link->target_output().same_as(source_view.handle()) ||
+                    (plan.requested_schema != nullptr &&
+                     link->bound_to(*plan.requested_schema, source_view)));
         }
 
         [[nodiscard]] bool from_ref_interior_dict_identity(const FromRefInteriorPlan &,
@@ -1286,7 +1309,10 @@ namespace hgraph::detail
                     &requested, source.referenced_ts());
                 return plan;
             }
-            if (time_series_schema_equivalent(&source, &requested))
+            if (time_series_schema_equivalent(&source, &requested) ||
+                (is_empty_fixed_structure_schema(&requested) &&
+                 is_empty_fixed_structure_schema(&source) &&
+                 requested.kind == source.kind))
             {
                 plan.ops = &from_ref_interior_equivalent_ops();
                 plan.endpoint = make_from_ref_endpoint_plan(TSEndpointSchema::peered(&requested));
@@ -1320,7 +1346,7 @@ namespace hgraph::detail
                 return plan;
             }
             if (requested.kind == TSTypeKind::TSL && source.kind == TSTypeKind::TSL &&
-                !requested.is_unbounded_tsl())
+                !requested.is_unbounded_tsl() && requested.fixed_size() != 0)
             {
                 plan.ops = &from_ref_interior_fixed_ops();
                 plan.children.reserve(requested.fixed_size());
@@ -1773,6 +1799,13 @@ namespace hgraph::detail
                 restore_from_ref_output(plan, target, source, image);
                 return;
             }
+            if (reference.is_non_peered() && reference.items().empty() &&
+                plan.schema.role() == TSEndpointRole::Peered &&
+                is_empty_fixed_structure_schema(plan.schema.schema()))
+            {
+                restore_from_ref_output(plan, target, {}, image);
+                return;
+            }
             if (plan.schema.role() == TSEndpointRole::Peered || reference.items().size() != plan.children.size())
             {
                 throw std::invalid_argument("checkpoint non-peered adapter reference shape mismatch");
@@ -1848,8 +1881,11 @@ namespace hgraph::detail
         TSRoleTypeRef type;
 
         NullableAlternativeState(const TSValueTypeMetaData &requested, const TSOutputView &view)
-            : requested_schema{&requested}, source{view.handle()},
-              type{borrowed_nullable_type_for(view.storage_type(), requested)} {}
+            : NullableAlternativeState(requested, view, borrowed_nullable_type_for(view.storage_type(), requested)) {}
+
+        NullableAlternativeState(const TSValueTypeMetaData &requested, const TSOutputView &view,
+                                 TSRoleTypeRef borrowed_type)
+            : requested_schema{&requested}, source{view.handle()}, type{borrowed_type} {}
 
         TSOutputHandle handle(const TSOutput *output) const
         {
@@ -2263,8 +2299,10 @@ namespace hgraph::detail
                   "ts.alternative.interior-ref.output")},
               notifier{*this}
         {
+            auto rollback = make_scope_exit<true>([this]() noexcept { release_subscriptions(MIN_DT); });
             if (initialise) { rebind(source); }
             else { this->source = source.handle(); if (!proxy_backed()) { subscribe_source(); } }
+            rollback.release();
         }
 
         InteriorFromRefAlternativeState(const InteriorFromRefAlternativeState &) = delete;
@@ -2399,8 +2437,10 @@ namespace hgraph::detail
         void subscribe_source()
         {
             if (!source.bound()) { return; }
+            auto rollback = make_scope_exit<true>([this]() noexcept { unsubscribe_source(false); });
             source.data_view().subscribe(&notifier);
             subscribe_leaves();
+            rollback.release();
         }
 
         /** Observe each reference leaf of a fixed source (see LeafNotifier).
@@ -2443,10 +2483,12 @@ namespace hgraph::detail
                 if (fixed) { collect_leaves(child_plan, child_source, path); }
                 else
                 {
-                    auto leaf        = std::make_unique<LeafNotifier>(*this, path);
-                    leaf->subscribed = child_source.handle();
-                    leaf->subscribed.data_view().subscribe(leaf.get());
+                    auto leaf         = std::make_unique<LeafNotifier>(*this, path);
+                    auto child_handle = child_source.handle();
                     leaf_notifiers.push_back(std::move(leaf));
+                    auto &inserted = *leaf_notifiers.back();
+                    child_handle.data_view().subscribe(&inserted);
+                    inserted.subscribed = std::move(child_handle);
                 }
                 path.pop_back();
             }
@@ -2696,6 +2738,21 @@ namespace hgraph::detail
         }
         if (alternative_route_matches_from_ref_interior(source.schema(), requested_schema))
         {
+            if (is_empty_fixed_structure_schema(&requested_schema) &&
+                is_empty_fixed_structure_schema(source.schema()) &&
+                requested_schema.kind == source.schema()->kind)
+            {
+                auto *state = nullable_alternatives_.find(key);
+                if (state == nullptr)
+                {
+                    std::unique_ptr<NullableAlternativeState, NullableAlternativeDelete> inserted{
+                        new NullableAlternativeState(
+                            requested_schema, source,
+                            borrowed_empty_fixed_type_for(source.storage_type(), requested_schema))};
+                    state = nullable_alternatives_.insert(key, std::move(inserted)).first;
+                }
+                return state->handle(source.output());
+            }
             auto *state = interior_from_ref_alternatives_.find(key);
             if (state == nullptr)
             {
@@ -2894,6 +2951,21 @@ namespace hgraph::detail
                                                                        const TSOutputView &source,
                                                                        const TSValueTypeMetaData &requested_schema)
     {
+        if (is_empty_fixed_structure_schema(&requested_schema) &&
+            is_empty_fixed_structure_schema(source.schema()) &&
+            requested_schema.kind == source.schema()->kind)
+        {
+            auto *state = nullable_alternatives_.find(key);
+            if (state == nullptr)
+            {
+                std::unique_ptr<NullableAlternativeState, NullableAlternativeDelete> inserted{
+                    new NullableAlternativeState(
+                        requested_schema, source,
+                        borrowed_empty_fixed_type_for(source.storage_type(), requested_schema))};
+                state = nullable_alternatives_.insert(key, std::move(inserted)).first;
+            }
+            return state->handle(source.output());
+        }
         auto *state = interior_from_ref_alternatives_.find(key);
         if (state == nullptr)
         {

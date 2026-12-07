@@ -73,23 +73,27 @@ owns its compiled graphs. The registered operators continue to intern calls
 using their callable identity and arguments.
 
 A switch branch may instead declare a ``SubGraphBoundary`` and a ``compose``
-callback. ``boundary_of<G>()`` supplies the boundary for an ordinary concrete
-graph signature. A deferred branch also requires an application-owned stable
+callback. ``compiled::map_`` and ``compiled::map_sink_`` accept the same
+deferred form through ``DeferredSubGraph`` (both dictionary and dynamic list
+collections). ``boundary_of<G>()`` supplies the boundary for an ordinary concrete
+graph signature. A deferred child also requires an application-owned stable
 ``checkpoint_signature``; function-pointer or C++ type names are not recovery
-identities. The callback runs only when that branch is selected, receiving
-a ``Wiring`` whose ``global_state()`` is the running root graph's live store.
-Its reads and writes therefore occur once in source order before the new child
-starts, and may select different nodes on each activation. An unselected branch
-does not compose. Every activation must still match the declared input and
-output schemas. Deferred children cannot capture outer ports or external
-services, and must terminate at a child output rather than passing a boundary
-input straight through; those cases retain the precompiled path. Aggregate
-``GlobalState`` reads through ``size()``, ``as_value()``, ``is_prepared()`` or
-``copy_from()`` are rejected during composition because recovery cannot capture
-their arbitrary dependencies; use keyed reads instead. Set
-``preserve_terminal`` when a value-output branch requires forwarding terminal
-topology. A forwarding terminal without that declaration is rejected rather
-than rebound into switch-owned storage.
+identities. The callback runs only when a branch is selected or a map key/index
+is created, receiving a ``Wiring`` whose ``global_state()`` is the running root
+graph's live store. Its reads and writes therefore occur once in source order
+before the new child starts, and may select different nodes on each activation
+or raise an activation-time error only when that branch or key is entered. An
+unselected branch or an empty collection does not compose. Every activation must
+still match the declared input and output schemas. Deferred children cannot
+capture outer ports or external services. Deferred ``switch_`` branches must
+terminate at a child output rather than passing a boundary input straight
+through; those cases retain the precompiled path. Aggregate ``GlobalState``
+reads through ``size()``, ``as_value()``, ``is_prepared()`` or ``copy_from()``
+are rejected during composition because recovery cannot capture their arbitrary
+dependencies; use keyed reads instead. Set ``preserve_terminal`` when a
+value-output deferred child requires forwarding terminal topology (or, in
+``map_``, a pass-through parent-input result). A forwarding terminal without
+that declaration is rejected rather than rebound into parent-owned storage.
 
 An associative reduction combines live dictionary, list, or set elements (for
 ``TSS<K>``, each live element is exposed to the combiner as ``TS<K>``). An omitted
@@ -114,6 +118,14 @@ set with the same input order as a compiled map. In the child, use
 ``compiled::mesh_peer(w, key.erased(), schema_descriptor<Book>::ts_meta())``,
 where ``Book`` is the mesh output dictionary type. The nearest enclosing mesh
 creates and updates requested peers, including through nested child graphs.
+
+``compiled::tsl_element`` (and the typed ``tsl_element`` wrapper) projects a
+list element by constant position or live ``TS<Int>`` index without requiring
+the standard library. Direct fixed-size lists project at wiring time without
+adding a node. Reference-backed fixed lists, growing lists, and live indices
+wire a reference-designating projection node that emits an empty reference
+while a growing position is outside the current extent and rebinds as the list
+grows, shrinks, or retargets.
 
 The model
 ---------
@@ -162,11 +174,13 @@ key count at wiring time, but it knows the exact cost of each instance and
 allocates capacity in blocks rather than once per entry and once per graph.
 Vectors and hash indexes still grow dynamically; the pre-allocation guarantee
 covers graph/node payloads and stable key slots, not an unbounded key set's
-bookkeeping. A deferred switch branch is the explicit exception: its node and
-endpoint layout is unknown until activation, so its ``GraphValue`` owns that
-activation's storage. The switch still alternates active and retired children
-through two slots and stops a child before destroying or replacing it.
-Precompiled switch branches retain their fixed in-place regions.
+bookkeeping. A deferred ``switch_`` branch or deferred ``map_`` child is the
+explicit exception: its node and endpoint layout is unknown until activation, so
+its ``GraphValue`` owns that activation's storage. ``switch_`` still alternates
+active and retired children through two slots, ``map_`` still keeps stable entry
+slots mirroring its key set or dynamic list, and both stop a child before
+destroying or replacing it. Precompiled ``switch_`` branches and ``map_``
+children retain their fixed in-place regions.
 
 Logical removal and physical erase are deliberately separate. Logical removal
 clears forwarding/output bindings and stops the child while all producers are
@@ -360,9 +374,9 @@ Rejected explicitly at compilation, with a clear error:
 - seeding ``GlobalState`` inside an isolated sub-graph ``compose`` — nested
   graphs delegate global state to the **root** graph at runtime, so a private
   sub-graph-seeded store would be silently discarded; seed it on the outer
-  wiring instead. The explicit deferred-switch ``Wiring::live_subgraph`` path
-  instead borrows the root's live store and permits those operations at
-  activation.
+  wiring instead. The explicit deferred ``Wiring::live_subgraph`` path used by
+  deferred ``switch_`` and ``map_`` instead borrows the root's live store and
+  permits those operations at activation.
 
 
 ``nested_<G>`` — the wiring entry

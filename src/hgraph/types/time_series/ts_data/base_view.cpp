@@ -488,6 +488,16 @@ void TSDataMutationView::mark_modified() { mark_modified(ops()); }
 
 void TSDataMutationView::mark_empty_delta() {
   require_active_mutation();
+  if (const auto *link = detail::target_link_storage(view());
+      link != nullptr && link->state_.writes_parent_output) {
+    const auto target = link->target_output();
+    if (!target.bound()) {
+      throw std::logic_error(
+          "TSInput target-link write-through requires a bound target output");
+    }
+    target.view(mutation_time_).begin_mutation(mutation_time_).mark_empty_delta();
+    return;
+  }
   const auto &table = ops();
   auto &state = *table.mutable_tracking_impl(table.context, storage_.data());
   state.last_empty_delta_time = mutation_time_;
@@ -714,7 +724,7 @@ void TSDataMutationView::notify_parent_modified() const {
 
 void apply_slot_mutation_result(TSDataMutationView &mutation,
                                 const SlotTSDataMutationResult &result) {
-  if (!result.changed) {
+  if (!result.changed || result.cancelled) {
     return;
   }
   mutation.mark_modified();

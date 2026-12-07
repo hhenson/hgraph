@@ -3,6 +3,7 @@
 #include "impl/target_link_forwarding_storage.h"
 #include "impl/target_link_structural_storage.h"
 #include "target_link_ops.h"
+#include "../ts_data/deferred_publish.h"
 
 #include <hgraph/runtime/node.h>
 #include <hgraph/types/metadata/type_registry.h>
@@ -51,7 +52,11 @@ namespace hgraph::detail
         {
         }
 
-        ~StructuralTransition() override { clear(); }
+        ~StructuralTransition() override
+        {
+            DeferredTSDNotificationScope::cancel_tracking(&key_set_tracking);
+            clear();
+        }
 
         void notify(DateTime time) override
         {
@@ -313,6 +318,15 @@ namespace hgraph::detail
                                                 DateTime modified_time)
         {
             auto &transition = ensure_structural_transition(owner);
+            if (DeferredTSDNotificationScope::try_defer_tracking_for_owner(
+                    owner.tracking, transition.key_set_tracking, modified_time))
+            {
+                if (modified_time > transition.key_set_tracking.last_modified_time)
+                {
+                    transition.key_set_tracking.last_modified_time = modified_time;
+                }
+                return;
+            }
             static_cast<void>(transition.key_set_tracking.record_modified(modified_time));
         }
 
@@ -1807,6 +1821,22 @@ namespace hgraph::detail
     void TSInputTargetLinkStorage::record_key_set_modified(DateTime modified_time)
     {
         structural_ops_->record_key_set_modified(*this, modified_time);
+    }
+
+    void TSInputTargetLinkStorage::sync_key_set_clock_from_target(DateTime target_key_set_time,
+                                                                  DateTime modified_time)
+    {
+        if (!tracks_keyed_producer()) { return; }
+        auto &transition = structural_storage(*this).structural_transition;
+        if (!transition) { return; }
+        if (target_key_set_time == modified_time)
+        {
+            structural_record_key_set_modified(*this, modified_time);
+        }
+        else if (transition->key_set_tracking.last_modified_time == modified_time)
+        {
+            transition->key_set_tracking.last_modified_time = target_key_set_time;
+        }
     }
 
     void TSInputTargetLinkStorage::key_set_source_invalidated(const TSDataTracking *source) noexcept

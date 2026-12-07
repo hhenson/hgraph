@@ -629,13 +629,14 @@ void bind_ports(nb::module_ &m) {
   m.def(
       "tsl_port",
       [](nb::list ports, std::optional<PyTsType> output_type) {
-        if (nb::len(ports) == 0) {
+        const TSValueTypeMetaData *schema =
+            output_type.has_value() ? output_type->meta : nullptr;
+        if (nb::len(ports) == 0 &&
+            (schema == nullptr || schema->is_unbounded_tsl())) {
           throw nb::value_error("tsl_port requires at least one port");
         }
         std::vector<WiringPortRef> children;
         children.reserve(nb::len(ports));
-        const TSValueTypeMetaData *schema =
-            output_type.has_value() ? output_type->meta : nullptr;
         if (schema != nullptr && schema->kind != TSTypeKind::TSL) {
           throw nb::value_error("TSL.from_ts output type must be a TSL");
         }

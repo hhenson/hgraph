@@ -1,5 +1,7 @@
 #include <hgraph/runtime/node.h>
 
+#include "../types/time_series/ts_data/deferred_publish.h"
+
 #include "registry_snapshot_detail.h"
 #include "window_expiry_subscriptions.h"
 
@@ -13,6 +15,7 @@
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/notifiable.h>
 #include <hgraph/types/time_series/ts_input/detail.h>
+#include <hgraph/types/time_series/ts_input/target_link.h>
 #include <hgraph/runtime/node_scheduler.h>
 #include <hgraph/util/scope.h>
 
@@ -109,7 +112,7 @@ namespace hgraph
         return when;
     }
 
-    void NodeScheduler::schedule(DateTime when, std::optional<std::string> tag,
+    bool NodeScheduler::schedule(DateTime when, std::optional<std::string> tag,
                   bool on_wall_clock) const
     {
         require_state("schedule");
@@ -122,38 +125,39 @@ namespace hgraph
         // guard re-reading the clock, and dropping the alarm silently
         // kills a self-rescheduling chain (services.rst, wall-clock
         // alarms; matches the Python alarm sweep's max(now, eval + MIN_TD)
-        // fire time).
+        // fire time). A logical-time request that is not in the future is
+        // dropped, as in Python, but reported to the caller (hgraph#2001).
         if (started_)
         {
             if (when <= reference_now)
             {
-                if (!on_wall_clock) { return; }
+                if (!on_wall_clock) { return false; }
                 when = std::max(now_ + MIN_TD, reference_now);
             }
         }
         else if (when < reference_now)
         {
-            if (!on_wall_clock) { return; }
+            if (!on_wall_clock) { return false; }
             when = reference_now;
         }
 
-        const bool        tagged    = tag.has_value() && !tag->empty();
-        const std::string tag_value = tagged ? *tag : std::string{};
-
-        if (tagged)
+        // Any string, the empty one included, is a tag (Python: ``tag is not
+        // None``); only std::nullopt is untagged.
+        if (tag.has_value())
         {
-            if (const auto it = state_->tags.find(tag_value); it != state_->tags.end())
+            if (const auto it = state_->tags.find(*tag); it != state_->tags.end())
             {
-                if (!started_ || it->second != now_) { state_->erase_event({it->second, tag_value}); }
+                if (!started_ || it->second != now_) { state_->erase_event({it->second, *tag}); }
             }
         }
 
         const auto events = state_->pending_events();
         const DateTime prev_first = events.empty() ? MAX_DT : events.front().first;
-        if (tagged) { state_->tags[tag_value] = when; }  // only tagged events are indexed
-        state_->insert_event({when, tag_value});
+        if (tag.has_value()) { state_->tags[*tag] = when; }  // only tagged events are indexed
+        state_->insert_event({when, std::move(tag)});
         const DateTime next = state_->pending_events().front().first;
         if (graph_ != nullptr && next < prev_first) { graph_->schedule_node(node_index_, next); }
+        return true;
     }
 
     void NodeScheduler::un_schedule(const std::string &tag) const
@@ -168,7 +172,7 @@ namespace hgraph
         const auto pending = pending_for_next_wake(state_, now_, started_);
         if (pending.empty()) { return; }
         const auto &next = pending.front();
-        if (!next.second.empty()) { state_->tags.erase(next.second); }
+        if (next.second.has_value()) { state_->tags.erase(*next.second); }
         if (&next == &state_->pending_events().front()) { state_->pop_event(); }
         else { state_->erase_event(next); }
     }
@@ -191,10 +195,10 @@ namespace hgraph
         while (!state_->pending_events().empty() && state_->pending_events().front().first <= now_)
         {
             const auto pending = state_->pending_events();
-            const std::string &tag = pending.front().second;
-            if (!tag.empty())
+            const auto &tag = pending.front().second;
+            if (tag.has_value())
             {
-                const auto it = state_->tags.find(tag);
+                const auto it = state_->tags.find(*tag);
                 // A delivered tag can already have been re-armed for another time.
                 if (it != state_->tags.end() && it->second == pending.front().first) { state_->tags.erase(it); }
             }
@@ -214,7 +218,7 @@ namespace hgraph
             if (event.first < restart)
                 throw std::runtime_error("node scheduler checkpoint: deadline precedes restart");
             if ((!restored.events.empty() && event <= *restored.events.rbegin()) ||
-                (!event.second.empty() && !restored.tags.emplace(event.second, event.first).second))
+                (event.second.has_value() && !restored.tags.emplace(*event.second, event.first).second))
                 throw std::runtime_error("node scheduler checkpoint: events are unordered or tags are duplicated");
             restored.events.push_back(event);
         }
@@ -448,7 +452,28 @@ namespace hgraph
             const MemoryUtils::StoragePlan  *plan{nullptr};
             const void *runtime_type_id{nullptr};
             const char *default_label{nullptr};
+            bool        defer_output_notifications{false};
         };
+
+        [[nodiscard]] bool schema_contains_tsd(const TSValueTypeMetaData *schema) noexcept
+        {
+            if (schema == nullptr) { return false; }
+            switch (schema->kind)
+            {
+                case TSTypeKind::TSD:
+                    return true;
+                case TSTypeKind::TSL:
+                    return schema_contains_tsd(schema->element_ts());
+                case TSTypeKind::TSB:
+                    for (std::size_t i = 0; i < schema->field_count(); ++i)
+                    {
+                        if (schema_contains_tsd(schema->fields()[i].type)) { return true; }
+                    }
+                    return false;
+                default:
+                    return false;
+            }
+        }
 
         [[nodiscard]] const NodeRuntimeContext &runtime_context(const void *context)
         {
@@ -906,39 +931,10 @@ namespace hgraph
             }
         }
 
-        void deactivate_input_slots(const NodeView &view, DateTime evaluation_time)
+        void deactivate_input_slots(const NodeRuntimeContext &runtime, void *memory)
         {
-            if (!view.has_input()) { return; }
-
-            const auto *schema = view.schema()->input_schema;
-            auto        input  = view.input(evaluation_time);
-            if (schema == nullptr || schema->kind != TSTypeKind::TSB)
-            {
-                input.make_passive();
-                return;
-            }
-
-            auto bundle = input.as_bundle();
-            const auto &slots = view.schema()->active_inputs;
-            if (!slots.has_value())
-            {
-                for (std::size_t slot = 0; slot < schema->field_count(); ++slot) { bundle[slot].make_passive(); }
-                return;
-            }
-
-            for (const std::size_t slot : *slots)
-            {
-                if (slot >= schema->field_count()) { throw std::out_of_range("Node active input selector is out of range"); }
-                bundle[slot].make_passive();
-            }
-            for (const std::size_t slot : view.schema()->structural_inputs)
-            {
-                if (slot >= schema->field_count())
-                {
-                    throw std::out_of_range("Node structural input selector is out of range");
-                }
-                bundle[slot].make_passive();
-            }
+            if (!runtime.layout.has_input()) { return; }
+            node_input(runtime, memory).make_all_passive();
         }
 
         [[nodiscard]] bool ready_to_evaluate(const NodeView &view, DateTime evaluation_time)
@@ -1228,16 +1224,13 @@ namespace hgraph
             auto &state = node_storage(runtime, view.data());
             if (state.started) { return; }
 
-            std::size_t activated = 0;
             auto rollback = UnwindCleanupGuard([&] {
-                static_cast<void>(activated);
-                deactivate_input_slots(view, evaluation_time);
+                deactivate_input_slots(runtime, view.data());
             });
 
             state.starting = true;
             auto clear_starting = make_scope_exit([&] noexcept { state.starting = false; });
             activate_input_slots(view, evaluation_time);
-            activated = 1;
 
             if (callbacks(context).start) {
                 try { callbacks(context).start(view, evaluation_time); }
@@ -1268,13 +1261,46 @@ namespace hgraph
             auto mark_stopped = make_scope_exit([&] noexcept { state.started = false; });
             state.stopping = true;
             auto clear_stopping = make_scope_exit([&] noexcept { state.stopping = false; });
-            auto deactivate = UnwindCleanupGuard([&] { deactivate_input_slots(view, evaluation_time); });
+            auto deactivate = UnwindCleanupGuard([&] { deactivate_input_slots(runtime, view.data()); });
             if (callbacks(context).stop) {
                 try { callbacks(context).stop(view, evaluation_time); }
                 catch (const std::exception &failure) { std::throw_with_nested(ExecutionFailure{canonicalize_failure(view, evaluation_time, "stop", failure),
                     execution_failure_phase(failure) == FailurePhase::Start ? FailurePhase::Start : FailurePhase::Stop}); }
             }
             deactivate.complete();
+        }
+
+        void collect_forwarded_output_owners(const TSDataView &view,
+                                             detail::DeferredTSDNotificationScope &scope,
+                                             std::size_t depth = 0)
+        {
+            if (depth >= 32 || !view.valid()) { return; }
+            if (const auto *link = detail::target_link_storage(view); link != nullptr)
+            {
+                if (!link->state_.writes_parent_output) { return; }
+                TSDataView current = link->producer_view();
+                for (std::size_t hops = 0; hops < 32 && current.valid(); ++hops)
+                {
+                    if (const auto owner = current.root_endpoint_owner();
+                        owner.has_node_endpoint_parent() && owner.port() == TSEndpointOwnerPort::Output)
+                    {
+                        scope.add_owner_node(owner.parent_node_data());
+                    }
+                    const auto *next = detail::target_link_storage(current);
+                    if (next == nullptr || !next->state_.writes_parent_output) { break; }
+                    current = next->producer_view();
+                }
+                return;
+            }
+            const auto *schema = view.schema();
+            if (schema != nullptr && (schema->kind == TSTypeKind::TSB || schema->kind == TSTypeKind::TSL))
+            {
+                const std::size_t count = view.indexed_child_count();
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    collect_forwarded_output_owners(view.indexed_child_at(i), scope, depth + 1);
+                }
+            }
         }
 
         bool evaluate_impl(const void *context, const NodeView &view, DateTime evaluation_time)
@@ -1307,8 +1333,19 @@ namespace hgraph
                         capture = schema != nullptr && schema->captures_errors;
                     }
                     try {
+                        std::optional<detail::DeferredTSDNotificationScope> deferred_notifications;
+                        if (runtime.defer_output_notifications)
+                        {
+                            deferred_notifications.emplace(view.data(), evaluation_time);
+                            if (!node_storage(runtime, view.data()).owns_output)
+                            {
+                                collect_forwarded_output_owners(
+                                    node_output(runtime, view.data()).data_view(), *deferred_notifications);
+                            }
+                        }
                         if (callbacks(context).evaluate_result) {
                             auto outcome = callbacks(context).evaluate_result(view, evaluation_time);
+                            if (deferred_notifications) { deferred_notifications->flush(); }
                             if (!outcome) {
                                 ExecutionFailure failure{std::move(outcome.error())};
                                 const auto *schema = view.schema();
@@ -1321,7 +1358,10 @@ namespace hgraph
                                 } else if (capture) { write_node_error(runtime, view, evaluation_time, failure.what()); }
                                 else { throw ExecutionFailure{canonicalize_failure(view, evaluation_time, "evaluate", failure)}; }
                             }
-                        } else { callbacks(context).evaluate(view, evaluation_time); }
+                        } else {
+                            callbacks(context).evaluate(view, evaluation_time);
+                            if (deferred_notifications) { deferred_notifications->flush(); }
+                        }
                     }
                     catch (const std::exception &failure) {
                         const auto active_phase = execution_failure_phase(failure);
@@ -1482,12 +1522,17 @@ namespace hgraph
                     ? schema.display_name
                     : "node"};
 
+            const auto layout = layout_for(plan);
+            const bool defer_output_notifications =
+                layout.has_output() && schema.node_kind != NodeKind::Nested &&
+                schema_contains_tsd(schema.output_schema);
             contexts.push_back(NodeRuntimeContext{
                 .callbacks = std::move(callbacks),
-                .layout = layout_for(plan),
+                .layout = layout,
                 .plan = &plan,
                 .runtime_type_id = runtime_type_id,
                 .default_label = names.back()->c_str(),
+                .defer_output_notifications = defer_output_notifications,
             });
             schemas.push_back(std::move(schema));
             fill_default_ops(ops);

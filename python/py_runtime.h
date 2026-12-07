@@ -9,6 +9,7 @@
 #define HGRAPH_PYTHON_PY_RUNTIME_H
 
 #include "py_carriers.h"
+#include <hgraph/types/time_series/ts_data/checkpoint.h>
 #include <hgraph/types/time_series/ts_delta.h>
 
 #include <algorithm>
@@ -500,8 +501,11 @@ namespace hgraph::python_bridge
         PyTsLease      lease;
         /** Parent-relative identity retained for ``key_from_value`` when an
             invalid structural output child has no resolved data pointer. */
-        nb::object     collection_key{};
-        const void    *collection_identity{nullptr};
+        nb::object                collection_key{};
+        const void               *collection_identity{nullptr};
+        /** Detached storage owner for ``pop()`` of a key inserted in the same
+            evaluation (whose live slot is immediately reclaimed by erase). */
+        std::shared_ptr<TSOutput> detached_owner{};
 
         [[nodiscard]] TSOutputView checked() const
         {
@@ -516,6 +520,7 @@ namespace hgraph::python_bridge
                 std::move(child), now, scheduler, lease};
             result.collection_key      = std::move(key);
             result.collection_identity = checked().data_view().data();
+            result.detached_owner      = detached_owner;
             return result;
         }
 
@@ -670,9 +675,37 @@ namespace hgraph::python_bridge
             Value key_value = py_to_value_as(key, view.schema()->key_type());
             auto  dict      = view.as_dict();
             if (!dict.contains(key_value.view())) { return nb::none(); }
-            PyOutput removed = collection_child(
-                TSOutputHandle{dict.at(key_value.view())},
-                nb::borrow<nb::object>(key));
+            const std::size_t slot = dict.find_slot(key_value.view());
+            const auto        dict_data = dict.data_view();
+            const bool        fresh_this_cycle =
+                slot != TS_DATA_NO_CHILD_ID && dict_data.membership_slot_added(slot) && !dict_data.slot_removed(slot);
+            PyOutput removed = [&] {
+                auto child_view = dict.at(key_value.view());
+                if (!fresh_this_cycle)
+                {
+                    return collection_child(TSOutputHandle{std::move(child_view)}, nb::borrow<nb::object>(key));
+                }
+                const auto child_storage_type = child_view.data_view().storage_type();
+                auto       snapshot =
+                    (child_storage_type.role() == TypeRole::Output && !child_view.data_view().ops().is_target_link)
+                        ? std::make_shared<TSOutput>(TSOutputTypeRef::checked(child_storage_type))
+                        : std::make_shared<TSOutput>(child_view.schema());
+                if (child_view.valid())
+                {
+                    if (ts_checkpoint_eligible(child_view.data_view()))
+                    {
+                        restore_ts_checkpoint(snapshot->data_view(), capture_ts_checkpoint(child_view.data_view()));
+                    }
+                    else if (child_view.data_view().has_current_value())
+                    {
+                        auto mut = snapshot->view(now).begin_mutation(now);
+                        static_cast<void>(mut.copy_value_from(child_view.data_view().value()));
+                    }
+                }
+                PyOutput detached = collection_child(snapshot->view(now).handle(), nb::borrow<nb::object>(key));
+                detached.detached_owner = std::move(snapshot);
+                return detached;
+            }();
             static_cast<void>(dict.begin_mutation(now).erase(key_value.view()));
             return nb::cast(std::move(removed));
         }
@@ -767,8 +800,9 @@ namespace hgraph::python_bridge
             {
                 throw nb::attribute_error("key_set");
             }
-            return PyOutput{
-                TSOutputHandle{view.as_dict().key_set()}, now, scheduler, lease};
+            PyOutput result{TSOutputHandle{view.as_dict().key_set()}, now, scheduler, lease};
+            result.detached_owner = detached_owner;
+            return result;
         }
 
         [[nodiscard]] nb::list keys() const
@@ -1397,7 +1431,7 @@ namespace hgraph::python_bridge
         {
             PyOutput copy{
                 source.handle, source.now, source.scheduler, source.lease,
-                source.collection_key, source.collection_identity};
+                source.collection_key, source.collection_identity, source.detached_owner};
             return PyReadOnlyOutput{std::move(copy)};
         }
 
