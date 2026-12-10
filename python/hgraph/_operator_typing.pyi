@@ -6906,7 +6906,7 @@ class _split_Operator(_Protocol):
        String to split.
 
     ``separator`` : scalar; ``str``
-       Wiring-time separator; it is fixed for the graph's lifetime.
+       Wiring-time separator; it is fixed for the graph's lifetime. An empty separator raises when the node evaluates.
 
     Returns
     ~~~~~~~
