@@ -105,6 +105,23 @@ def test_split_target_shape_chooses_the_arity_contract():
     ]
 
 
+def test_split_tuple_targets_reject_an_empty_separator():
+    """The default and fixed tuple targets share the TSL target's separator check (#2028)."""
+    import pytest
+
+    @graph
+    def variadic(s: TS[str], separator: str) -> TS[Tuple[str, ...]]:
+        return split(s, separator)
+
+    @graph
+    def pair(s: TS[str], separator: str) -> TS[Tuple[str, str]]:
+        return split[TS[Tuple[str, str]]](s, separator)
+
+    for g in (pair, variadic):
+        with pytest.raises(Exception, match="separator must not be empty"):
+            eval_node(g, ["abc"], "")
+
+
 def test_join():
     @graph
     def g(s: TSL[TS[str], Size[3]]) -> TS[str]:

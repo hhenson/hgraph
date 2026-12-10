@@ -69,6 +69,7 @@ namespace hgraph::stdlib
      * ``wire<stdlib::split, TSL<TS<Str>, 2>>(w, s, Str{","})``.
      * @param s String to split.
      * @param separator Wiring-time separator; it is fixed for the graph's lifetime.
+     * An empty separator raises when the node evaluates.
      * @return The explicitly selected tuple, list, set, or other supported string collection.
      * @par Python example
      * @code{.py}

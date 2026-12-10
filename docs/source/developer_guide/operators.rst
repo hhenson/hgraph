@@ -800,6 +800,10 @@ call site:
 Calling ``wire<stdlib::split>(w, s, Str{","})`` is intentionally unresolved for the
 fixed-``TSL`` overload: there is no input-side fact from which to derive ``N``.
 
+The tuple and ``TSL`` overloads share one split helper. It rejects an empty
+separator when the node evaluates, and a fixed arity keeps the unsplit remainder
+in its last slot.
+
 **Generic target resolution** (``convert_target.h``). A caller may request a
 *generic* output — a bare ``TSD``/``TSS``/``TSB``, an unparameterised
 ``TS[Tuple]``/``TS[Set]``/``TS[Mapping]`` — as a **type pattern**. The

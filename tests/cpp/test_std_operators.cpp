@@ -978,6 +978,36 @@ namespace
         }
     };
 
+    /** The default split target: ``tuple[str, ...]``. */
+    struct SplitToTupleGraph
+    {
+        static constexpr auto  name = "split_to_tuple_graph";
+        static Port<TS<HomogeneousTuple<Str>>> compose(Wiring &w, Port<TS<Str>> s, Scalar<"separator", Str> separator)
+        {
+            return wire<stdlib::split, TS<HomogeneousTuple<Str>>>(w, s, separator.value());
+        }
+    };
+
+    /** A fixed tuple target of two strings. */
+    struct SplitToTuplePairGraph
+    {
+        static constexpr auto  name = "split_to_tuple_pair_graph";
+        static Port<TS<FixedTuple<Str, Str>>> compose(Wiring &w, Port<TS<Str>> s, Scalar<"separator", Str> separator)
+        {
+            return wire<stdlib::split, TS<FixedTuple<Str, Str>>>(w, s, separator.value());
+        }
+    };
+
+    /** A fixed tuple target of one: it never searches for the separator. */
+    struct SplitToTupleSingleGraph
+    {
+        static constexpr auto  name = "split_to_tuple_single_graph";
+        static Port<TS<FixedTuple<Str>>> compose(Wiring &w, Port<TS<Str>> s, Scalar<"separator", Str> separator)
+        {
+            return wire<stdlib::split, TS<FixedTuple<Str>>>(w, s, separator.value());
+        }
+    };
+
     struct JoinDefaultGraph
     {
         static constexpr auto name = "join_default_graph";
@@ -5519,6 +5549,57 @@ TEST_CASE("std operators: date component operators extract day month year and ex
                                list_delta<TS<Int>>({{2, 2}}),
                                list_delta<TS<Int>>({{1, 2}}),
                                list_delta<TS<Int>>({{0, 2025}})));
+}
+
+namespace
+{
+    [[nodiscard]] Value str_tuple(std::initializer_list<Str> values)
+    {
+        const auto *meta = scalar_descriptor<HomogeneousTuple<Str>>::value_meta();
+        const auto binding = ValuePlanFactory::instance().type_for(scalar_descriptor<Str>::value_meta());
+        ListBuilder builder{binding};
+        for (const Str &value : values) { builder.push_back(value); }
+        ListStorage storage = builder.build_storage();
+        return Value{compact_list_type(binding, *meta), &storage};
+    }
+
+    [[nodiscard]] Value str_pair(Str first, Str second)
+    {
+        Value value{ValuePlanFactory::instance().type_for(scalar_descriptor<FixedTuple<Str, Str>>::value_meta())};
+        auto tuple = value.as_tuple().begin_mutation();
+        tuple.at(0).checked_mutable_as<Str>() = std::move(first);
+        tuple.at(1).checked_mutable_as<Str>() = std::move(second);
+        return value;
+    }
+}  // namespace
+
+TEST_CASE("std operators: tuple split rejects an empty separator")
+{
+    stdlib::register_standard_operators();
+    const auto rejected = Catch::Matchers::ContainsSubstring("split: separator must not be empty");
+
+    // The fixed targets come first: before the fix they returned wrong parts,
+    // while the default target never terminated.
+    CHECK_THROWS_WITH(eval_node<SplitToTuplePairGraph>(values<Str>(Str{"abc"}), Str{}), rejected);
+    CHECK_THROWS_WITH(eval_node<SplitToTupleSingleGraph>(values<Str>(Str{"abc"}), Str{}), rejected);
+    CHECK_THROWS_WITH(eval_node<SplitToTupleGraph>(values<Str>(Str{"abc"}), Str{}), rejected);
+    CHECK_THROWS_WITH(eval_node<SplitToTupleGraph>(values<Str>(Str{}), Str{}), rejected);
+}
+
+TEST_CASE("std operators: tuple split keeps its parts for a non-empty separator")
+{
+    stdlib::register_standard_operators();
+
+    CHECK_OUTPUT(eval_node<SplitToTupleGraph>(
+                     values<Str>(Str{"a::b::c"}, Str{"::a::"}, Str{"x"}, Str{}), Str{"::"}),
+                 values<Value>(str_tuple({"a", "b", "c"}), str_tuple({"", "a", ""}),
+                               str_tuple({"x"}), str_tuple({""})));
+
+    // A fixed target keeps the remainder in the last slot and rejects too few parts.
+    CHECK_OUTPUT(eval_node<SplitToTuplePairGraph>(values<Str>(Str{"a::b::c"}, Str{"a::"}), Str{"::"}),
+                 values<Value>(str_pair("a", "b::c"), str_pair("a", "")));
+    CHECK_THROWS_WITH(eval_node<SplitToTuplePairGraph>(values<Str>(Str{"abc"}), Str{"::"}),
+                      Catch::Matchers::ContainsSubstring("split: input does not produce the fixed tuple arity"));
 }
 
 TEST_CASE("std operators: the split target's shape chooses its arity contract")
