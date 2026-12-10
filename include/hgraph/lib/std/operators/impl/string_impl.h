@@ -360,7 +360,18 @@ namespace hgraph::stdlib
                                                value),
                                    start - 1);
                         }
-                        literal += char(value);
+                        // The escape names a character, U+0000..U+00FF, as
+                        // in Python's str template; Str is UTF-8, so a value
+                        // above 0x7F is two bytes, never one raw byte.
+                        if (value < 0x80u)
+                        {
+                            literal += char(value);
+                        }
+                        else
+                        {
+                            literal += char(0xC0u | (value >> 6));
+                            literal += char(0x80u | (value & 0x3Fu));
+                        }
                         continue;
                     }
                     std::size_t index = std::size_t(escape - '0');
