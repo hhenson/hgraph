@@ -264,20 +264,23 @@ TEST_CASE("checkpoint preparation cleanup detaches unstarted runtime bindings wi
     using namespace hgraph;
     const auto *ts = schema_descriptor<TS<Int>>::ts_meta();
     const auto *ref = schema_descriptor<REF<TS<Int>>>::ts_meta();
-    const auto *inputs = TypeRegistry::instance().un_named_tsb({{"ts", ts}});
+    const auto *bundle = TypeRegistry::instance().un_named_tsb({{"value", ts}});
+    const auto *inputs = TypeRegistry::instance().un_named_tsb({{"ts", ts}, {"bundle", bundle}});
     std::size_t starts = 0, stops = 0;
     NodeTypeDescriptor consumer;
     consumer.schema.display_name = "prepared_forwarding_consumer";
     consumer.schema.input_schema = inputs;
     consumer.schema.output_schema = ts;
     consumer.schema.output_endpoint_schema = forwarding_output_endpoint_schema(ts);
+    consumer.schema.active_inputs.emplace();
     consumer.callbacks.start = [&](const NodeView &, DateTime) { ++starts; };
     consumer.callbacks.stop = [&](const NodeView &, DateTime) { ++stops; };
     auto consumer_builder = NodeBuilder::from_descriptor(std::move(consumer));
-    consumer_builder.input_endpoint(TSEndpointSchema::non_peered(inputs, {TSEndpointSchema::peered(ts)}));
+    consumer_builder.input_endpoint(TSEndpointSchema::non_peered(
+        inputs, {TSEndpointSchema::peered(ts), TSEndpointSchema::peered(bundle)}));
     NodeTypeMetaData source;
     source.display_name = "prepared_source";
-    source.output_schema = ts;
+    source.output_schema = bundle;
     NodeTypeMetaData reference;
     reference.display_name = "prepared_reference";
     reference.output_schema = ref;
@@ -290,11 +293,22 @@ TEST_CASE("checkpoint preparation cleanup detaches unstarted runtime bindings wi
     auto executor = executor_builder.make_executor();
     auto graph = executor.view().graph();
     REQUIRE_FALSE(graph.started());
-    auto producer = graph.node_at(1).output(MIN_ST);
+    auto producer_bundle = graph.node_at(1).output(MIN_ST);
+    auto producer = producer_bundle.indexed_child_at(0);
     const Value initial{Int{7}};
     REQUIRE(producer.begin_mutation(MIN_ST).copy_value_from(initial.view()));
-    auto input = graph.node_at(0).input(MIN_ST).indexed_child_at(0);
+    auto root = graph.node_at(0).input(MIN_ST);
+    auto input = root.indexed_child_at(0);
     input.bind_output(producer);
+    auto peered = root.indexed_child_at(1);
+    peered.bind_output(producer_bundle);
+    auto child = peered.indexed_child_at(0);
+    root.make_active();
+    input.make_active();
+    child.make_active();
+    REQUIRE(root.active());
+    REQUIRE(input.active());
+    REQUIRE(child.active());
     auto forwarded = graph.node_at(0).output(MIN_ST);
     forwarded.bind_forwarding_target(producer);
     auto reference_output = graph.node_at(2).output(MIN_ST);
@@ -303,13 +317,42 @@ TEST_CASE("checkpoint preparation cleanup detaches unstarted runtime bindings wi
     const auto alternative = reference_output.binding_for(*ts);
     REQUIRE(alternative.view(MIN_ST).valid());
 
-    graph.discard_checkpoint_preparation(MIN_ST);
-    CHECK_FALSE(input.bound());
-    CHECK_FALSE(forwarded.forwarding_bound());
-    CHECK_FALSE(alternative.view(MIN_ST).forwarding_bound());
+    for (const auto time : {MIN_ST, MIN_ST + MIN_TD})
+    {
+        graph.discard_checkpoint_preparation(time);
+        CHECK_FALSE(root.active());
+        CHECK_FALSE(input.active());
+        CHECK_FALSE(child.active());
+        CHECK_FALSE(input.bound());
+        CHECK_FALSE(peered.bound());
+        CHECK_FALSE(forwarded.forwarding_bound());
+        CHECK_FALSE(alternative.view(MIN_ST).forwarding_bound());
+    }
     CHECK(producer.value().checked_as<Int>() == 7);
     CHECK(producer.last_modified_time() == MIN_ST);
     CHECK(starts == 0);
     CHECK(stops == 0);
     CHECK_FALSE(graph.started());
+
+    // Start the fixture so source notifications can populate the schedule.
+    graph.start(MIN_ST);
+    const auto update_time = MIN_ST + MIN_TD * 2;
+    const Value update{Int{8}};
+    REQUIRE(producer.begin_mutation(update_time).copy_value_from(update.view()));
+    CHECK(graph.node_scheduled_time(0) == MIN_DT);
+
+    // Rebinding the link must not revive a previously active child.
+    peered.rebind_output_silent(producer_bundle);
+    const auto rebound_time = update_time + MIN_TD;
+    const Value rebound_update{Int{9}};
+    REQUIRE(producer.begin_mutation(rebound_time).copy_value_from(rebound_update.view()));
+    CHECK(graph.node_scheduled_time(0) == MIN_DT);
+
+    peered.indexed_child_at(0).make_active();
+    const auto active_time = rebound_time + MIN_TD;
+    const Value active_update{Int{10}};
+    REQUIRE(producer.begin_mutation(active_time).copy_value_from(active_update.view()));
+    CHECK(graph.node_scheduled_time(0) == active_time);
+    peered.unbind_output();
+    graph.stop(active_time);
 }
