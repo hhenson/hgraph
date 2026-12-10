@@ -242,7 +242,6 @@ namespace
 
     struct FallibleChild
     {
-        static constexpr auto name = "deferred_map_fallible_child";
         static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
         {
             if (w.global_state().get_as<Bool>("fail"))
