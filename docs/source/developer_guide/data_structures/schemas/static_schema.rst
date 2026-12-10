@@ -199,7 +199,8 @@ Standard containers
     The mapping is by conversion, like ``native_bundle``. ``Value{xs}`` and a
     typed write build the native value; ``view.checked_as<C>()`` and a typed
     read copy it into ``C`` and throw ``std::logic_error`` for a different
-    schema or an unset element. A container is immutable in place, so
+    schema, an unset element, or distinct set elements or map keys that the
+    destination treats as equivalent. A container is immutable in place, so
     ``ValueView::set(xs)`` replaces the whole value and needs writable
     storage, and ``State<C>`` offers ``get`` / ``set`` but not ``ref`` /
     ``modify``. A node's ``Scalar<"x", C>`` converts on its first
