@@ -1,3 +1,4 @@
+import re
 from typing import Tuple
 
 from hgraph import match_
@@ -47,6 +48,17 @@ def test_match():
 def test_replace():
     assert eval_node(replace, ["a"], ["z"], ["abcabcabc"]) == ["zbczbczbc"]
     assert eval_node(replace, ["^a"], ["z"], ["abcabcabc"]) == ["zbcabcabc"]
+
+
+@pytest.mark.parametrize(
+    "repl",
+    [r"\101", r"\177", r"\200", r"[\351]", r"\377", r"\0351", r"x\351\1y"],
+)
+def test_replace_octal_escape_is_a_character(repl):
+    # An octal escape names a character, as in re.sub; a non-ASCII one must
+    # come back as that character, not as a raw byte.
+    expected = re.sub("(a)", repl, "bab")
+    assert eval_node(replace, ["(a)"], [repl], ["bab"]) == [expected]
 
 
 def test_split():
