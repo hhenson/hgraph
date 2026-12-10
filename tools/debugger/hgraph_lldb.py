@@ -1103,7 +1103,7 @@ class RuntimeWrapperSyntheticProvider(SyntheticProvider):
                             "schedule[{}]".format(index),
                             value_at_address(
                                 self.value,
-                                "hgraph::DateTime",
+                                "hgraph::GraphNodeSchedule",
                                 address + index * stride,
                                 "schedule[{}]".format(index),
                             ),

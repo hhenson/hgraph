@@ -210,12 +210,12 @@ Graph Scheduler
 ~~~~~~~~~~~~~~~
 
 The graph owns the schedule table used by the evaluation loop. This table
-stores at most one visible scheduled time per flattened node: the next time
-that node may need evaluation. A per-node slot starts at ``MIN_DT`` when the
-node has no visible graph schedule. ``MIN_DT`` is the smallest runtime time,
-below ``MIN_ST``, so it can never become due in a normal evaluation cycle.
+stores two deadlines per flattened node, one for graph notifications and one
+for its earliest scheduler event. The earliest eligible deadline is the
+visible scheduled time. Each deadline starts at ``MIN_DT``, the smallest
+runtime time below ``MIN_ST``.
 
-The graph scheduler follows these rules:
+Graph notifications follow these rules:
 
 - scheduling before the current ``evaluation_time`` is invalid and is the only
   hot-path validation check,
@@ -422,7 +422,11 @@ The per-node scheduler remains part of the runtime contract. It supports multipl
 
 The scheduler is optional at runtime. Schema construction decides whether a node requires a scheduler. Nodes that do not require scheduling must not allocate or carry scheduler state.
 
-The graph scheduler only needs the node scheduler's earliest pending event. After node evaluation, the node scheduler consumes all events due at or before ``evaluation_time`` and registers the next future event with the graph scheduler.
+The graph scheduler only needs the node scheduler's earliest pending event.
+Replacement and cancellation update that deadline while preserving any graph
+notification. If the change removes the cached minimum, the graph scans the
+schedule table to find the next live deadline. After a scheduler delivery,
+the node scheduler consumes all due events and registers the next pending one.
 
 The C++ API must preserve the scheduling features currently exposed by the Python API, including real-time scheduling concepts. In real-time mode, a node scheduler may register wall-clock alarms that later materialize as node-local scheduled events. In simulation mode, relative and absolute event-time scheduling remain compressed and deterministic.
 

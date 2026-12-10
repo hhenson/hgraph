@@ -24,9 +24,8 @@ namespace hgraph
      * (state reference + node index + graph reference + current time). It mirrors
      * the 2603 ``NodeScheduler`` / Python ``SCHEDULER`` interface: schedule
      * absolute times or deltas (optionally tagged), query/replace/cancel by tag,
-     * and re-arm the node. Scheduling pushes the earliest pending time onto the
-     * graph; ``advance`` (run after each evaluation) consumes fired events and
-     * re-arms the next.
+     * and re-arm the node. The earliest pending time supplies the scheduler's
+     * wake on the graph. ``advance`` consumes fired events and re-arms the next.
      *
      * Wall-clock alarms (``on_wall_clock = true``) use the host clock when the
      * scheduler is injected by a real-time graph executor. Simulation and
@@ -161,6 +160,7 @@ namespace hgraph
         }
 
         static NodeSchedulerState checkpoint_state(const NodeSchedulerCheckpoint &image, DateTime restart);
+        void update_graph_wake(DateTime when) const;
         NodeSchedulerState *state_{nullptr};
         GraphValue         *graph_{nullptr};
         std::size_t         node_index_{0};

@@ -142,7 +142,79 @@ namespace
             out.set(report);
         }
     };
+
+    struct WithdrawWakeSource
+    {
+        static constexpr bool schedule_on_start = true;
+
+        static void eval(NodeView node, NodeScheduler scheduler, Scalar<"action", Str> action,
+                         Scalar<"independent", Int> independent, Out<TS<Int>> out)
+        {
+            const auto offset = (scheduler.now() - MIN_ST) / MIN_TD;
+            const bool replace = action.value() == "replace";
+            if (offset == 0)
+            {
+                const auto original = scheduler.now() + MIN_TD * 3;
+                REQUIRE(scheduler.schedule(original, "alarm"));
+                REQUIRE(scheduler.has_tag("alarm"));
+                REQUIRE(scheduler.tag_time("alarm") == original);
+                if (independent.value() > 0)
+                {
+                    node.graph().schedule_node(node.node_index(), scheduler.now() + MIN_TD * independent.value());
+                }
+                if (replace) { REQUIRE(scheduler.schedule(MIN_TD * 5, "alarm")); }
+                else if (action.value() == "pop") { CHECK(scheduler.pop_tag("alarm") == original); }
+                else if (action.value() == "tag") { scheduler.un_schedule("alarm"); }
+                else if (action.value() == "next") { scheduler.un_schedule(); }
+                else { scheduler.reset(); }
+            }
+            const auto deadline = MIN_ST + MIN_TD * 5;
+            CHECK(scheduler.has_tag("alarm") == (replace && offset <= 5));
+            CHECK(scheduler.tag_time("alarm") == (replace && offset <= 5 ? deadline : MIN_DT));
+            CHECK(scheduler.tag_is_scheduled_now("alarm") == (replace && offset == 5));
+            CHECK(scheduler.is_scheduled_now() == (replace && offset == 5));
+            CHECK(scheduler.next_scheduled_time() == (replace && offset < 5 ? deadline : MIN_DT));
+            out.set(offset);
+        }
+    };
+
+    struct ReplaceStartWakeSource
+    {
+        static void start(NodeScheduler scheduler)
+        {
+            REQUIRE(scheduler.schedule(scheduler.now(), "alarm"));
+            REQUIRE(scheduler.schedule(MIN_TD * 2, "alarm"));
+        }
+
+        static void eval(NodeScheduler scheduler, Out<TS<Int>> out)
+        {
+            CHECK(scheduler.tag_is_scheduled_now("alarm"));
+            out.set((scheduler.now() - MIN_ST) / MIN_TD);
+        }
+    };
 }  // namespace
+
+TEST_CASE("node scheduler: withdrawing an alarm preserves independent graph wakes", "[scheduler]")
+{
+    using testing::values;
+    auto run = [](const Str &action, Int independent) {
+        return testing::eval_node<WithdrawWakeSource>(arg<"action">(action), arg<"independent">(independent));
+    };
+    CHECK_OUTPUT(run("replace", 0), values<Int>(0, std::nullopt, std::nullopt, std::nullopt, std::nullopt, 5));
+    CHECK_OUTPUT(run("replace", 3), values<Int>(0, std::nullopt, std::nullopt, 3, std::nullopt, 5));
+    CHECK_OUTPUT(run("replace", 6), values<Int>(0, std::nullopt, std::nullopt, std::nullopt, std::nullopt, 5, 6));
+    for (const char *action : {"pop", "tag", "next", "reset"})
+    {
+        CAPTURE(action);
+        CHECK_OUTPUT(run(action, 0), values<Int>(0));
+        CHECK_OUTPUT(run(action, 3), values<Int>(0, std::nullopt, std::nullopt, 3));
+    }
+}
+
+TEST_CASE("node scheduler: replacing a tagged start-cycle alarm withdraws the first wake", "[scheduler]")
+{
+    CHECK_OUTPUT(testing::eval_node<ReplaceStartWakeSource>(), testing::values<Int>(std::nullopt, std::nullopt, 2));
+}
 
 TEST_CASE("node scheduler: a default (state-less) view is empty and refuses mutation")
 {

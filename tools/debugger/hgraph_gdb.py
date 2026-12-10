@@ -1074,7 +1074,7 @@ class RuntimeWrapperPrinter:
                     stride = integer(field(array_state, "element_stride"))
                     for index in range(count):
                         yield "schedule[{}]".format(index), value_at_address(
-                            "hgraph::DateTime", address + index * stride
+                            "hgraph::GraphNodeSchedule", address + index * stride
                         )
         except Exception:
             return
