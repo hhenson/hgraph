@@ -383,6 +383,16 @@ namespace
         }
     };
 
+    struct TupleToFixedEmptyTslGraph
+    {
+        static constexpr auto name = "tuple_to_fixed_empty_tsl_graph";
+
+        static Port<TSL<TS<Int>, 0>> compose(Wiring &w, Port<TS<HomogeneousTuple<Int>>> ts)
+        {
+            return wire<stdlib::convert, TSL<TS<Int>, 0>>(w, ts);
+        }
+    };
+
     struct SetToVariadicTupleGraph
     {
         static constexpr auto name = "set_to_variadic_tuple_graph";
@@ -4697,6 +4707,15 @@ TEST_CASE("std operators: convert rebuilds a homogeneous fixed tuple as a variad
 
     CHECK_OUTPUT(eval_node<FixedToVariadicTupleGraph>(values<Value>(input.build())),
                  values<Value>(int_tuple({Int{3}, Int{5}})));
+}
+
+TEST_CASE("std operators: convert publishes the first empty tuple as a fixed-empty TSL")
+{
+    stdlib::register_standard_operators();
+
+    const auto empty = int_tuple({});
+    CHECK_OUTPUT(eval_node<TupleToFixedEmptyTslGraph>(values<Value>(none, empty, empty)),
+                 values<Value>(none, list_delta<TS<Int>>({}), none));
 }
 
 TEST_CASE("std operators: Arrow Series arithmetic and access use public typed wiring")
