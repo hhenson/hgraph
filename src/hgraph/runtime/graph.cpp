@@ -16,6 +16,7 @@
 #include <hgraph/runtime/node_scheduler.h>
 #include <hgraph/types/metadata/debug_descriptor.h>
 #include <hgraph/types/metadata/type_record_registry.h>
+#include <hgraph/types/time_series/ts_input.h>
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/util/scope.h>
 
@@ -671,22 +672,22 @@ void release_alternative_subscriptions(const GraphRuntimeContext &context,
   }
 }
 
-void discard_checkpoint_input(TSInputView input) noexcept {
-  static_cast<void>(fallback_on_exception(false, [&] {
-    input.make_passive();
-    if (input.is_bindable()) {
-      if (input.bound()) { input.unbind_output(); }
+void unbind_checkpoint_input(TSInputView input) {
+  if (input.is_bindable()) {
+    if (input.bound()) { input.unbind_output(); }
+    return;
+  }
+  const auto *schema = input.schema();
+  const auto count = schema != nullptr && schema->kind == TSTypeKind::TSB
+      ? schema->field_count()
+      : schema != nullptr && schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl()
+          ? schema->fixed_size() : 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    static_cast<void>(fallback_on_exception(false, [&] {
+      unbind_checkpoint_input(input.indexed_child_at(i));
       return true;
-    }
-    const auto *schema = input.schema();
-    const auto count = schema != nullptr && schema->kind == TSTypeKind::TSB
-        ? schema->field_count()
-        : schema != nullptr && schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl()
-            ? schema->fixed_size() : 0;
-    for (std::size_t i = 0; i < count; ++i)
-      discard_checkpoint_input(input.indexed_child_at(i));
-    return true;
-  }));
+    }));
+  }
 }
 
 void discard_checkpoint_output(TSOutputView output, DateTime time) noexcept {
@@ -2273,7 +2274,17 @@ void GraphView::stop(DateTime stop_time) const {
 void GraphView::discard_checkpoint_preparation(DateTime time) const noexcept {
   for (std::size_t i = 0; i < node_count(); ++i) {
     const auto node = node_at(i);
-    if (node.has_input()) { discard_checkpoint_input(node.input(MIN_DT)); }
+    if (!node.has_input()) { continue; }
+    static_cast<void>(fallback_on_exception(false, [&] {
+      auto input = node.input(MIN_DT);
+      // Activity includes positions below a peered link, where unbinding stops.
+      static_cast<void>(fallback_on_exception(false, [&] {
+        if (input.input_ != nullptr) { input.input_->make_all_passive(); }
+        return true;
+      }));
+      unbind_checkpoint_input(std::move(input));
+      return true;
+    }));
   }
   for (std::size_t i = 0; i < node_count(); ++i) {
     const auto node = node_at(i);
