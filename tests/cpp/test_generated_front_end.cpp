@@ -631,6 +631,46 @@ TEST_CASE("generated front end projects growing TSL behind REF, compiled map_, a
     }
 }
 
+TEST_CASE("typed constant TSL projection uses wiring only when it needs a node")
+{
+    SECTION("direct fixed boundary preserves its source and appends the index")
+    {
+        const Port<PairNumbers> pair{
+            WiringPortRef::boundary_source(3, {4}, schema_descriptor<PairNumbers>::ts_meta())};
+
+        const auto element = tsl_element(pair, 1);
+        const auto ref = element.erased();
+        REQUIRE(element.wiring() == nullptr);
+        REQUIRE(ref.is_boundary_source());
+        CHECK(ref.boundary_arg_index() == 3);
+        CHECK(ref.boundary_path() == std::vector<std::size_t>{4, 1});
+        CHECK(ref.schema == schema_descriptor<Number>::ts_meta());
+    }
+
+    SECTION("direct fixed boundary rejects an out-of-range index")
+    {
+        const Port<PairNumbers> pair{
+            WiringPortRef::boundary_source(0, {}, schema_descriptor<PairNumbers>::ts_meta())};
+
+        REQUIRE_THROWS_AS((void)tsl_element(pair, 2), std::out_of_range);
+    }
+
+    SECTION("growing list still wires a reference-designating projection node")
+    {
+        Wiring wiring;
+        const auto list = wire<ScriptedGrowingNumbers>(wiring);
+
+        const auto element = tsl_element(list, 1);
+        const auto ref = compiled::tsl_element(wiring, list, 1);
+        REQUIRE(element.wiring() == &wiring);
+        REQUIRE(ref.is_peered_source());
+        CHECK(ref.peered_node() != list.node());
+        CHECK(ref.schema == schema_descriptor<REF<Number>>::ts_meta());
+        CHECK(element.node() == ref.peered_node());
+        CHECK(element.path() == ref.peered_path());
+    }
+}
+
 TEST_CASE("generated front end handles fixed TSL projections and validates invalid inputs")
 {
     SECTION("direct fixed TSL projects without a node and REF<fixed TSL> tracks empty-to-bound")

@@ -409,17 +409,23 @@ namespace hgraph
             WiringPortRef index);
     }  // namespace compiled
 
+    namespace subgraph_wiring_detail
+    {
+        [[nodiscard]] HGRAPH_EXPORT WiringPortRef project_tsl_element(Wiring *wiring, WiringPortRef collection,
+            std::size_t index);
+    }
+
     /**
      * Project the ``index``-th element port out of a TSL port.
      *
-     * Direct fixed-size lists project at wiring time without adding a node.
+     * Direct fixed-size lists support constant projection without a wiring context.
      * Growing lists, reference-backed lists, and live integer indices project
      * through a reference-designating node.
      */
     template <typename E, auto N>
     [[nodiscard]] Port<E> tsl_element(const Port<TSL<E, N>> &ts, std::size_t index)
     {
-        return Port<E>{ts.wiring(), compiled::tsl_element(ts.checked_wiring(), ts.erased(), index)};
+        return Port<E>{ts.wiring(), subgraph_wiring_detail::project_tsl_element(ts.wiring(), ts.erased(), index)};
     }
 
     template <typename E, auto N>

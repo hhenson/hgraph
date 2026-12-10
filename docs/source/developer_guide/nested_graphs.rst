@@ -121,8 +121,9 @@ creates and updates requested peers, including through nested child graphs.
 
 ``compiled::tsl_element`` (and the typed ``tsl_element`` wrapper) projects a
 list element by constant position or live ``TS<Int>`` index without requiring
-the standard library. Direct fixed-size lists project at wiring time without
-adding a node. Reference-backed fixed lists, growing lists, and live indices
+the standard library. A constant index on a direct fixed-size list projects at
+wiring time and supports typed ports that carry no ``Wiring`` context.
+Reference-backed fixed lists, growing lists, and live indices
 wire a reference-designating projection node that emits an empty reference
 while a growing position is outside the current extent and rebinds as the list
 grows, shrinks, or retargets.
