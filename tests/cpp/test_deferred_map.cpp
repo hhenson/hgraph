@@ -830,13 +830,12 @@ TEST_CASE("compiled map_sink_ and multi-input map_: deferred children support ke
     {
         GlobalContext context;
         const auto input = values<Value>(
-            dict_delta<Str, TS<Int>>({}),
-            dict_delta<Str, TS<Int>>({{"a"s, Int{5}}}),
-            dict_delta<Str, TS<Int>>({{"b"s, Int{7}}}),
-            none);
-        // Probe reads store on each cycle; trailing cycle observes final state after cycle 2's sink.
-        CHECK_OUTPUT(eval_node<DeferredDictSinkGraph>(input, values<Int>(10, none, none, none), values<Int>(1, 2, 3, 4)),
-                     values<Str>("0|", "0|", "1|a:0:15", "2|a:0:15,b:1:17"));
+            dict_delta<Str, TS<Int>>({}), none,
+            dict_delta<Str, TS<Int>>({{"a"s, Int{5}}}), none,
+            dict_delta<Str, TS<Int>>({{"b"s, Int{7}}}), none);
+        // Probe one tick after each collection update to observe the completed sink work.
+        CHECK_OUTPUT(eval_node<DeferredDictSinkGraph>(input, values<Int>(10), values<Int>(none, 1, none, 2, none, 3)),
+                     values<Str>(none, "0|", none, "1|a:0:15", none, "2|a:0:15,b:1:17"));
         CHECK(context.state().view().get_as<Int>("visits") == 2);
         CHECK(context.state().view().get_as<Str>("log") == "a:0:15,b:1:17");
     }
@@ -845,12 +844,11 @@ TEST_CASE("compiled map_sink_ and multi-input map_: deferred children support ke
     {
         GlobalContext context;
         const auto input = values<Value>(
-            dynamic_list_delta<TS<Int>>({}, {}, 0),
-            dynamic_list_delta<TS<Int>>({{0, Int{5}}}, {}, 1),
-            dynamic_list_delta<TS<Int>>({{1, Int{7}}}, {}, 2),
-            none);
-        CHECK_OUTPUT(eval_node<DeferredListSinkGraph>(input, values<Int>(10, none, none, none), values<Int>(1, 2, 3, 4)),
-                     values<Str>("0|", "0|", "1|0:0:15", "2|0:0:15,1:1:17"));
+            dynamic_list_delta<TS<Int>>({}, {}, 0), none,
+            dynamic_list_delta<TS<Int>>({{0, Int{5}}}, {}, 1), none,
+            dynamic_list_delta<TS<Int>>({{1, Int{7}}}, {}, 2), none);
+        CHECK_OUTPUT(eval_node<DeferredListSinkGraph>(input, values<Int>(10), values<Int>(none, 1, none, 2, none, 3)),
+                     values<Str>(none, "0|", none, "1|0:0:15", none, "2|0:0:15,1:1:17"));
         CHECK(context.state().view().get_as<Int>("visits") == 2);
         CHECK(context.state().view().get_as<Str>("log") == "0:0:15,1:1:17");
     }
