@@ -3291,3 +3291,36 @@ TEST_CASE("TimeSeriesReference: interior from-REF construction failure rolls bac
     // Subsequent mutations and destruction of refs must not touch any freed observer.
     set_list_child_reference(refs, 0, TimeSeriesReference::empty(), t2);
 }
+
+TEST_CASE("peered reference over a forwarding endpoint hashes without the checked output role", "[reference][identity]")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *scalar = registry.ts(registry.register_scalar<std::int32_t>("int32"));
+    const auto [start] = sequential_times<1>();
+
+    TSOutput value{scalar}, other_value{scalar};
+    TSOutput forwarding{TSEndpointSchema::peered(scalar)}, other_forwarding{TSEndpointSchema::peered(scalar)};
+    set_output_value(value, 10, start);
+    set_output_value(other_value, 10, start);
+    forwarding.view(start).bind_forwarding_target(value.view(start));
+    other_forwarding.view(start).bind_forwarding_target(other_value.view(start));
+
+    const TimeSeriesReference first{forwarding.view(start)};
+    const TimeSeriesReference same{forwarding.view(start)};
+    const TimeSeriesReference other{other_forwarding.view(start)};
+    STATIC_REQUIRE(noexcept(first.hash()));
+    REQUIRE(first.kind() == TimeSeriesReference::Kind::PEERED);
+
+    // Equality and hash use the same role-agnostic identity.
+    CHECK(first == same);
+    CHECK_NOTHROW(first.hash());
+    CHECK(first.hash() == same.hash());
+    CHECK_FALSE(first == other);
+
+    const auto *list = registry.tsl(scalar, 2);
+    const auto composite_a = TimeSeriesReference::non_peered(list, {first, other});
+    const auto composite_b = TimeSeriesReference::non_peered(list, {same, other});
+    CHECK(composite_a == composite_b);
+    CHECK(composite_a.hash() == composite_b.hash());
+}
