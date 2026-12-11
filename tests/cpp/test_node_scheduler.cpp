@@ -283,7 +283,7 @@ TEST_CASE("node scheduler: after-evaluation mutations preserve the next live dea
         engine.start_external(base);
         const auto graph = engine.graph();
         REQUIRE(graph.next_scheduled_time() == base);
-        engine.engine_control().add_after_evaluation_notification([&, graph] {
+        engine.engine_control().add_after_evaluation_notification([&] {
             const auto node = graph.node_at(1);
             NodeScheduler scheduler{node.scheduler_state(), node.graph_value(), node.node_index(), base};
             REQUIRE(scheduler.tag_time("alarm") == original);
