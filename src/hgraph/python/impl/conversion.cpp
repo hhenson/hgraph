@@ -114,9 +114,12 @@ namespace hgraph::python_bridge
             return;
         }
         if (!value.binding()) { throw std::logic_error("Value::from_python requires a schema-bound Value"); }
-        const auto bound = value.binding();
-        Value      replacement{bound};
-        from_python(bound, const_cast<void *>(replacement.view().data()), source);
+        // ``Value{bound}`` allocates the owning representation, which is not
+        // ``bound``'s when that is a graph-local binding: convert through the
+        // allocated destination's own binding.
+        Value      replacement{value.binding()};
+        const auto allocated = replacement.binding();
+        from_python(allocated, const_cast<void *>(replacement.view().data()), source);
         value = std::move(replacement);
     }
 

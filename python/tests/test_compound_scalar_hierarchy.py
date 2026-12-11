@@ -1101,6 +1101,75 @@ def test_wide_polymorphic_keys_preserve_public_map_mesh_reduce_api():
         ) == [14, 16, 6, 0]
 
 
+def test_wide_polymorphic_keys_convert_in_python_keyed_updates_with_pooled_storage():
+    # hgraph#2042: the keyed-update importer converted each key into a scratch
+    # Value of the *owning* representation through the graph-local (pooled)
+    # binding, so a node's dict result wrote pool-shaped bytes into inline
+    # storage. Normal keyed updates, removals and whole-value replacements
+    # must land on the same keys a Python reader sees.
+    @dataclass(frozen=True)
+    class Base(CompoundScalar, namespace="tests.graph_pool_import", abstract=True):
+        identifier: int
+
+    @dataclass(frozen=True)
+    class Small(Base):
+        pass
+
+    @dataclass(frozen=True)
+    class Large(Base):
+        a: str
+        b: str
+        c: str
+
+    small = Small(identifier=1)
+    large = Large(identifier=2, a="large-a", b="large-b", c="large-c")
+
+    @compute_node
+    def updates(tick: TS[int]) -> TSD[Base, TS[int]]:
+        step = tick.value
+        if step == 1:
+            return {small: 10, large: 20}
+        if step == 2:
+            return {small: 11}
+        if step == 3:
+            return {large: hg.REMOVE}
+        if step == 4:
+            return {large: hg.REMOVE_IF_EXISTS, small: 12}
+        return {large: 21}
+
+    @compute_node
+    def keys(values: TSD[Base, TS[int]]) -> TS[tuple[Base, ...]]:
+        return tuple(sorted(values.keys(), key=lambda key: key.identifier))
+
+    @graph
+    def app(tick: TS[int]) -> TSD[Base, TS[int]]:
+        return updates(tick)
+
+    with hg.GlobalContext(hg.GlobalState()):
+        hg.set_pooled_compound_scalar_storage()
+        assert eval_node(app, [1, 2, 3, 4, 5]) == [
+            {small: 10, large: 20},
+            {small: 11},
+            {large: hg.REMOVE},
+            {small: 12},
+            {large: 21},
+        ]
+
+    @graph
+    def held(tick: TS[int]) -> TS[tuple[Base, ...]]:
+        return keys(updates(tick))
+
+    with hg.GlobalContext(hg.GlobalState()):
+        hg.set_pooled_compound_scalar_storage()
+        assert eval_node(held, [1, 2, 3, 4, 5]) == [
+            (small, large),
+            (small, large),
+            (small,),
+            (small,),
+            (small, large),
+        ]
+
+
 def test_wide_polymorphic_keys_cross_realtime_push_queue_as_external_values():
     import datetime
     import threading

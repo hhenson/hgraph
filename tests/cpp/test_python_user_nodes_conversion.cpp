@@ -18,6 +18,7 @@
 #include <hgraph/python/bridge_state.h>
 #include <hgraph/python/conversion.h>
 #include <hgraph/python/ts_data_conversion.h>
+#include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/primitive_types.h>
@@ -36,6 +37,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -514,4 +516,155 @@ TEST_CASE("python-user-nodes: a failed composite conversion leaves the published
     }
 
     CHECK_FALSE(module_loaded("_hgraph"));
+}
+
+namespace
+{
+    /** A pooled polymorphic CompoundScalar family with Python classes: the
+        declared ``Event`` is realized as a pooled union under graph storage,
+        so its graph-local binding is not the owning one. */
+    struct PooledEventFamily
+    {
+        const hgraph::ValueTypeMetaData *event{nullptr};
+        const hgraph::ValueTypeMetaData *heartbeat{nullptr};
+        const hgraph::ValueTypeMetaData *created{nullptr};
+        nb::object                       heartbeat_class;
+        nb::object                       created_class;
+    };
+
+    void register_class(const hgraph::ValueTypeMetaData *schema, const nb::object &type,
+                        const std::vector<const char *> &names)
+    {
+        auto &info = hgraph::python_bridge::bundle_class_info_registry()[schema];
+        info.type  = type;
+        info.field_names.clear();
+        for (const char *name : names) { info.field_names.push_back(nb::str{name}); }
+        info.field_overrides.assign(names.size(), nb::object{});
+        info.constructor_fields.assign(names.size(), true);
+        info.defaulted_constructor_fields.assign(names.size(), false);
+        info.requires_constructor = true;
+    }
+
+    PooledEventFamily pooled_event_family()
+    {
+        auto       &registry = TypeRegistry::instance();
+        const auto *text     = str_meta();
+        PooledEventFamily family;
+        family.event     = registry.bundle("tests.python_user_nodes_pooled", "Event", {{"event_id", text}}, {}, true);
+        family.heartbeat = registry.bundle("tests.python_user_nodes_pooled", "Heartbeat", {{"event_id", text}},
+                                           {family.event});
+        const std::vector<const char *> created_names{"event_id", "payload", "a", "b", "c", "d"};
+        family.created = registry.bundle(
+            "tests.python_user_nodes_pooled", "Created",
+            {{"event_id", text}, {"payload", text}, {"a", text}, {"b", text}, {"c", text}, {"d", text}},
+            {family.event});
+
+        const nb::object make = nb::module_::import_("dataclasses").attr("make_dataclass");
+        const auto       build = [&](const char *name, const std::vector<const char *> &names) {
+            nb::list fields;
+            for (const char *field : names)
+            {
+                fields.append(nb::make_tuple(field, nb::module_::import_("builtins").attr("str")));
+            }
+            nb::dict options;
+            options["frozen"] = true;
+            return nb::borrow<nb::object>(make(name, fields, **options));
+        };
+        family.heartbeat_class = build("PooledHeartbeat", {"event_id"});
+        family.created_class   = build("PooledCreated", created_names);
+        register_class(family.heartbeat, family.heartbeat_class, {"event_id"});
+        register_class(family.created, family.created_class, created_names);
+        return family;
+    }
+
+    nb::object heartbeat_object(const PooledEventFamily &family, const char *id)
+    {
+        return family.heartbeat_class(id);
+    }
+
+    nb::object created_object(const PooledEventFamily &family, const char *id)
+    {
+        return family.created_class(id, "payload", "a", "b", "c", "d");
+    }
+}  // namespace
+
+TEST_CASE("python-user-nodes: a typed-null import converts through the allocated destination's binding",
+          "[python_user_nodes][conversion]")
+{
+    // hgraph#2042: ``Value{binding}`` allocates the *owning* representation,
+    // which is not a pooled graph-local binding's. Importing into a typed-null
+    // Value of the graph binding must convert through the allocated storage.
+    ensure_interpreter();
+    const auto family      = pooled_event_family();
+    const auto realization = hgraph::TypeRealizationSnapshot::capture(
+        TypeRegistry::instance(), hgraph::TypeRealizationOptions{
+                                      .polymorphic_compound_storage =
+                                          hgraph::PolymorphicCompoundStoragePolicy::Pooled});
+    hgraph::TypeRealizationScope        realization_scope{realization.get()};
+    const hgraph::GraphValueRealizationScope graph_storage;
+    REQUIRE(realization->inspect(family.event).representation == hgraph::GraphValueRepresentation::PooledUnion);
+
+    const auto graph_binding = realization->graph_type_for(family.event);
+    REQUIRE(graph_binding);
+    REQUIRE(hgraph::value_owning_type(graph_binding) != graph_binding);
+
+    for (const auto &source : {heartbeat_object(family, "h"), created_object(family, "c")})
+    {
+        Value value = Value::typed_null(graph_binding);
+        REQUIRE_FALSE(value.has_value());
+        from_python(value, source);
+        REQUIRE(value.has_value());
+        const nb::object read = to_python(value);
+        CHECK(read.type().is(source.type()));
+        CHECK(read.equal(source));
+    }
+
+    // None keeps resetting the typed-null Value.
+    Value value = Value::typed_null(graph_binding);
+    from_python(value, heartbeat_object(family, "h"));
+    from_python(value, nb::none());
+    CHECK_FALSE(value.has_value());
+}
+
+TEST_CASE("python-user-nodes: a keyed TSD update with pooled keys lands on the keys it names",
+          "[python_user_nodes][conversion]")
+{
+    // hgraph#2042: the keyed importer converted each key into an owning
+    // scratch Value through the pooled graph binding.
+    ensure_interpreter();
+    const auto family      = pooled_event_family();
+    const auto realization = hgraph::TypeRealizationSnapshot::capture(
+        TypeRegistry::instance(), hgraph::TypeRealizationOptions{
+                                      .polymorphic_compound_storage =
+                                          hgraph::PolymorphicCompoundStoragePolicy::Pooled});
+    hgraph::TypeRealizationScope        realization_scope{realization.get()};
+    const hgraph::GraphValueRealizationScope graph_storage;
+
+    auto &registry = TypeRegistry::instance();
+    TSOutput output{*registry.tsd(family.event, registry.ts(int_meta()))};
+
+    const nb::object heartbeat = heartbeat_object(family, "h");
+    const nb::object created   = created_object(family, "c");
+
+    nb::dict first;
+    first[heartbeat] = 1;
+    first[created]   = 2;
+    const DateTime t1 = tick(1);
+    apply_python_result(output.view(t1), first);
+
+    nb::object value = value_to_python(output.view(t1).data_view());
+    REQUIRE(nb::isinstance<nb::dict>(value));
+    CHECK(nb::len(value) == 2);
+    CHECK(nb::cast<std::int64_t>(value[heartbeat]) == 1);
+    CHECK(nb::cast<std::int64_t>(value[created]) == 2);
+
+    // A sparse update to an existing key and a new value for the other.
+    nb::dict second;
+    second[heartbeat] = 5;
+    const DateTime t2 = tick(2);
+    apply_python_result(output.view(t2), second);
+    value = value_to_python(output.view(t2).data_view());
+    CHECK(nb::len(value) == 2);
+    CHECK(nb::cast<std::int64_t>(value[heartbeat]) == 5);
+    CHECK(nb::cast<std::int64_t>(value[created]) == 2);
 }

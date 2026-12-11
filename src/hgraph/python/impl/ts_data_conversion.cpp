@@ -524,7 +524,10 @@ namespace hgraph::python_bridge
             {
                 const std::size_t hint = ordinal++;
                 if (item.is_none()) { continue; }
-                from_python(layout.key_binding, key_memory, key);
+                // Through the scratch's own binding: ``Value{key_binding}``
+                // allocates the owning representation, which a pooled graph
+                // key binding does not share.
+                from_python(key_view.type(), key_memory, key);
                 if (strict_sentinel.is_valid() && item.is(strict_sentinel))
                 {
                     if (!ensure_mutation().erase(key_view))
