@@ -58,9 +58,13 @@ namespace hgraph::python_bridge
             const auto &layout         = ts_data_seams::atomic_layout(context);
             require_null_admitted(layout.value_binding.schema(), source);
             const bool  first_for_time = ts_data_seams::atomic_tracking(context, memory).last_modified_time != modified_time;
-            nb::object  retained_value = prepare_python_storage_value(layout.value_binding.schema(), source);
+            // The source is read once, into the native value. The cache keeps
+            // the source only when reading it again cannot disagree; otherwise
+            // the first Python read converts the native value.
+            const bool keep_source = is_canonical_python_value(layout.value_binding.schema(), source);
             from_python(layout.value_binding, ts_data_seams::atomic_mutable_value_memory(context, memory), source);
-            retained(context, memory)->set(retained_value);
+            if (keep_source) { retained(context, memory)->set(source); }
+            else { retained(context, memory)->clear(); }
             return first_for_time;
         }
 
