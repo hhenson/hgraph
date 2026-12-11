@@ -75,8 +75,15 @@ namespace hgraph::python_bridge
         template <typename Fill>
         void convert_then_commit(const ValueTypeRef &binding, void *memory, Fill &&fill)
         {
-            Value staged{binding};
-            void *payload = const_cast<void *>(staged.view().data());
+            // The fill callers read offsets and child bindings from the graph
+            // realization's context, so the staged storage is ``binding``'s own
+            // plan -- not ``Value{binding}``, which allocates
+            // ``value_owning_type(binding)`` and for a composite or fixed list
+            // with pooled polymorphic children is a differently laid-out type
+            // (hgraph#2042). ``memory`` is of ``binding`` too, so the commit
+            // move-assigns through the same plan.
+            Value::storage_type staged{*binding.record()};
+            void               *payload = staged.data();
             fill(payload);
             binding.checked_plan().move_assign(memory, payload);
         }

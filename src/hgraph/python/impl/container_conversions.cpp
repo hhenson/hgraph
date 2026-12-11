@@ -306,8 +306,13 @@ namespace hgraph::python_bridge
         [[nodiscard]] Value value_from_python(const ValueTypeRef &binding, nb::handle source)
         {
             require_non_none(source, "from_python");
+            // ``Value{binding}`` allocates the binding's *owning* representation,
+            // which differs from a graph-local (pooled) binding: convert through
+            // the allocated destination's own binding, and hand the result to a
+            // builder as a bound view so the builder's target selects the copy.
             Value out{binding};
-            from_python(binding.ops_ref(), binding, const_cast<void *>(out.view().data()), source);
+            const auto owning = out.binding();
+            from_python(owning.ops_ref(), owning, const_cast<void *>(out.view().data()), source);
             return out;
         }
 
@@ -324,7 +329,7 @@ namespace hgraph::python_bridge
             ListBuilder builder{element_binding};
             for_each_sequence_item(source, "List value", [&](nb::handle item) {
                 Value element = value_from_python(element_binding, item);
-                builder.push_back_copy(element.view().data());
+                builder.push_back(element.view());
             });
 
             *static_cast<ListStorage *>(memory) = builder.build_storage();
@@ -341,7 +346,7 @@ namespace hgraph::python_bridge
             CyclicBufferBuilder builder{element_binding, schema.fixed_size};
             for_each_sequence_item(source, "CyclicBuffer value", [&](nb::handle item) {
                 Value element = value_from_python(element_binding, item);
-                builder.push_back_copy(element.view().data());
+                builder.push_back(element.view());
             });
 
             *static_cast<CyclicBufferStorage *>(memory) = builder.build_storage();
@@ -356,7 +361,7 @@ namespace hgraph::python_bridge
             QueueBuilder builder{element_binding, schema.fixed_size};
             for_each_sequence_item(source, "Queue value", [&](nb::handle item) {
                 Value element = value_from_python(element_binding, item);
-                builder.push_copy(element.view().data());
+                builder.push(element.view());
             });
 
             *static_cast<QueueStorage *>(memory) = builder.build_storage();
@@ -382,7 +387,7 @@ namespace hgraph::python_bridge
                 nb::handle item = *it;
                 if (item.is_none()) { throw std::invalid_argument("Set value does not allow None elements"); }
                 Value element = value_from_python(element_binding, item);
-                builder.insert_copy(element.view().data());
+                builder.insert(element.view());
                 ++it;
             }
 
@@ -418,12 +423,12 @@ namespace hgraph::python_bridge
                 {
                     // A None VALUE is an unset entry (value holes; element
                     // validity) - it reads back as None.
-                    builder.set_item_unset(key.view().data());
+                    builder.set_item_unset(key.view());
                 }
                 else
                 {
                     Value value = value_from_python(value_binding, nb::borrow<nb::object>(pair[1]));
-                    builder.set_item_copy(key.view().data(), value.view().data());
+                    builder.set_item(key.view(), value.view());
                 }
                 ++it;
             }

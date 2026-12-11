@@ -107,8 +107,9 @@ namespace hgraph::python_bridge
         [[nodiscard]] Value value_from_python(const ValueTypeRef &binding, nb::handle source, const char *what)
         {
             if (source.is_none()) { throw std::invalid_argument(std::string{what} + " requires a non-None value"); }
+            // Convert through the allocated destination's own (owning) binding.
             Value value{binding};
-            from_python(binding, const_cast<void *>(value.view().data()), source);
+            from_python(value.binding(), const_cast<void *>(value.view().data()), source);
             return value;
         }
 

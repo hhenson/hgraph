@@ -291,7 +291,12 @@ concrete type fails with "closed Bundle source alternative ... is outside this
 graph snapshot".  ``BundleBuilder`` therefore takes its assembly binding through
 ``value_owning_type`` and converts to the caller's target in ``build``;
 ``ListBuilder::build(target)`` does the same for a target representation that
-differs from the compact one it accumulates into.
+differs from the compact one it accumulates into.  The Python bridge keeps the
+same rule (hgraph#2042): the keyed ``TSD`` importer's scratch key, the typed-null
+``Value`` import, and the temporaries behind container, ``TSS`` update and
+structured-update elements convert through ``Value::binding()`` of what was
+allocated, and the container importers hand the result to their builders as a
+bound ``ValueView`` so the destination selects the copy.
 
 The value-family pilot makes this concrete: ``ValueTypeMetaData`` is a
 standard-layout type whose first member is ``SchemaHeader`` and whose second
