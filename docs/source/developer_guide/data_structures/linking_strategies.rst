@@ -573,8 +573,12 @@ policy's capture throws on a removal-only tick.
   evaluation time whose link (or interior endpoint link, or ancestor
   sampled transition) was stamped in an earlier cycle reads no delta and
   ``delta_is_sampled_rebind()`` is false, so an idle evaluation never
-  exposes a previous cycle's delta (hgraph#2057). A view without an
-  evaluation time keeps reading at the link's stamp.
+  exposes a previous cycle's delta (hgraph#2057). A descent within a root
+  link tree shares the root link, whose stamp a sibling's tick advances,
+  so the root stamp alone is no rebind of the descendant: with an
+  evaluation time it needs an in-cycle sample of that link or a sampled
+  ancestor transition. A view without an evaluation time keeps reading at
+  the link's stamp.
 - ``InputDataCursor``: root target positions (``is_target_root()``) blend
   the root link's tracking into ``modified()``/``last_modified_time()``.
   Descents within a root link tree do NOT blend the root's (shared)

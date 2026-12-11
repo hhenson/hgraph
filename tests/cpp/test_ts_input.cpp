@@ -3494,11 +3494,56 @@ TEST_CASE("TSInput delta is limited to the evaluation cycle that modified it", "
         REQUIRE(current.modified());
         REQUIRE(current.delta_value().checked_as<std::int32_t>() == 20);
 
-        auto idle_root = input.view(nullptr, t2);
+        // A sibling's write advances the shared root link's stamp; the
+        // unchanged child was neither modified nor sampled (r22 on #2086).
+        set_list_output(output, 0, 11, t2);
+        auto sibling_root = input.view(nullptr, t2);
+        auto sibling_list = sibling_root.as_list();
+        auto ticked = sibling_list[0];
+        REQUIRE(ticked.modified());
+        REQUIRE(ticked.delta_value().checked_as<std::int32_t>() == 11);
+        CHECK_FALSE(ticked.delta_is_sampled_rebind());
+        auto unchanged = sibling_list[1];
+        REQUIRE_FALSE(unchanged.modified());
+        REQUIRE(unchanged.value().checked_as<std::int32_t>() == 20);
+        CHECK_FALSE(unchanged.delta_is_sampled_rebind());
+        CHECK_FALSE(unchanged.delta_value().has_value());
+
+        auto idle_root = input.view(nullptr, t3);
         auto idle_list = idle_root.as_list();
         auto idle = idle_list[1];
         REQUIRE_FALSE(idle.modified());
         REQUIRE(idle.value().checked_as<std::int32_t>() == 20);
+        CHECK_FALSE(idle.delta_is_sampled_rebind());
+        CHECK_FALSE(idle.delta_value().has_value());
+    }
+
+    SECTION("a peered list descendant after a sampled root rebind")
+    {
+        const auto *list = registry.tsl(ts_int, 2);
+        TSOutput first{*list};
+        TSOutput second{*list};
+        TSInput input{TSInputBuilderFactory::checked_builder_for(*list, TSEndpointSchema::peered(list))};
+        set_list_output(first, 0, 10, t1);
+        set_list_output(first, 1, 20, t1);
+        set_list_output(second, 0, 100, t1);
+        set_list_output(second, 1, 200, t1);
+        input.view(nullptr, t1).bind_output(first.view(t1));
+
+        input.view(nullptr, t2).bind_output_sampled(second.view(t2), t2);
+        auto rebound_root = input.view(nullptr, t2);
+        auto rebound_list = rebound_root.as_list();
+        auto rebound = rebound_list[1];
+        REQUIRE(rebound.value().checked_as<std::int32_t>() == 200);
+        REQUIRE(rebound.modified());
+        CHECK(rebound.delta_is_sampled_rebind());
+        CHECK(rebound.delta_value().checked_as<std::int32_t>() == 200);
+
+        auto idle_root = input.view(nullptr, t3);
+        auto idle_list = idle_root.as_list();
+        auto idle = idle_list[1];
+        REQUIRE_FALSE(idle.modified());
+        CHECK_FALSE(idle.delta_is_sampled_rebind());
         CHECK_FALSE(idle.delta_value().has_value());
     }
 

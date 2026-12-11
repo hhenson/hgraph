@@ -64,6 +64,28 @@ namespace hgraph
                     stamped_in_cycle(ancestor_sample, evaluation_time));
         }
 
+        /** A sampled rebind of this cycle seen through the position's own
+            target link. At the target root the link's stamp is the
+            position's. A descendant shares the root link, whose stamp every
+            sibling's tick advances, so with an evaluation time it needs an
+            in-cycle sample of that link or a sampled ancestor transition
+            (hgraph#2057). A read without an evaluation time keeps the link
+            clock. */
+        [[nodiscard]] bool link_rebind_in_cycle(const detail::TSInputTargetLinkStorage &link,
+                                                bool target_root,
+                                                DateTime ancestor_sample,
+                                                DateTime data_modified,
+                                                DateTime evaluation_time) noexcept
+        {
+            if (target_root || evaluation_time == MIN_DT)
+            {
+                return sampled_rebind_in_cycle(link.tracking.last_modified_time, ancestor_sample, data_modified,
+                                               evaluation_time);
+            }
+            return data_modified < evaluation_time &&
+                   (sampled_through_chain(&link, evaluation_time) || ancestor_sample == evaluation_time);
+        }
+
         [[nodiscard]] detail::TSInputTargetActiveNode *target_root_marker() noexcept
         {
             static detail::TSInputTargetActiveNode marker{};
@@ -1025,8 +1047,8 @@ namespace hgraph
                 // modified with no delta. Scalars, bundles and fixed lists
                 // keep the sampled-rebind value delta.
                 if (link != nullptr &&
-                    sampled_rebind_in_cycle(link->tracking.last_modified_time, ancestor_sample,
-                                            data.last_modified_time(), evaluation_time_) &&
+                    link_rebind_in_cycle(*link, data_.is_target_root(), ancestor_sample,
+                                         data.last_modified_time(), evaluation_time_) &&
                     data.has_current_value() &&
                     data.ops().kind != TSTypeKind::TSW &&
                     !(data.ops().kind == TSTypeKind::TSL && schema() != nullptr &&
@@ -1087,8 +1109,8 @@ namespace hgraph
         // stamped the producer at the same evaluation time.
         return link != nullptr &&
                ((evaluation_time_ != MIN_DT && sampled_through_chain(link, evaluation_time_)) ||
-                sampled_rebind_in_cycle(link->tracking.last_modified_time, MIN_DT,
-                                        data.last_modified_time(), evaluation_time_) ||
+                link_rebind_in_cycle(*link, data_.is_target_root(), MIN_DT,
+                                     data.last_modified_time(), evaluation_time_) ||
                 (evaluation_time_ != MIN_DT &&
                  ancestor_structural_sample_time(data_.raw_data, link, data_.target_path_node()) == evaluation_time_));
     }
