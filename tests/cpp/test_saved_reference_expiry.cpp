@@ -63,17 +63,17 @@ namespace
     };
 
     /** A node whose output forwards to the output bound to its input. */
-    struct SavedRefExpiryForwardingBook
+    template <typename T> struct SavedRefExpiryForwarding
     {
-        static Port<Book> compose(Wiring &w, Port<Book> source)
+        static Port<T> compose(Wiring &w, Port<T> source)
         {
-            const auto      *book   = ts_type<Book>();
-            const auto      *inputs = TypeRegistry::instance().un_named_tsb({{"source", book}});
+            const auto      *type   = ts_type<T>();
+            const auto      *inputs = TypeRegistry::instance().un_named_tsb({{"source", type}});
             NodeTypeMetaData meta;
-            meta.display_name           = "saved_ref_expiry_forwarding_book";
+            meta.display_name           = "saved_ref_expiry_forwarding";
             meta.input_schema           = inputs;
-            meta.output_schema          = book;
-            meta.output_endpoint_schema = TSEndpointSchema::peered(book);
+            meta.output_schema          = type;
+            meta.output_endpoint_schema = TSEndpointSchema::peered(type);
             NodeCallbacks callbacks;
             callbacks.start = [](const NodeView &node, DateTime time) {
                 auto input     = node.input(time);
@@ -83,37 +83,65 @@ namespace
             callbacks.stop = [](const NodeView &node, DateTime) { node.output(MIN_DT).clear_forwarding_target(); };
             const std::array arguments{source.erased()};
             auto builder = NodeBuilder::native(std::move(meta), std::move(callbacks),
-                                               TSEndpointSchema::non_peered(inputs, {TSEndpointSchema::peered(book)}));
-            return {w, w.add_node(typeid(SavedRefExpiryForwardingBook), std::move(builder), arguments, Value{})};
+                                               TSEndpointSchema::non_peered(inputs, {TSEndpointSchema::peered(type)}));
+            return {w, w.add_node(typeid(SavedRefExpiryForwarding), std::move(builder), arguments, Value{})};
         }
     };
 
     /** Each outer branch returns a REF to a forwarding output it owns. */
-    struct SavedRefToForwardingBranch
+    template <typename T, typename Observe> struct SavedRefToForwardingBranchOf
     {
         template <bool Right> struct Branch
         {
-            static Port<REF<Book>> compose(Wiring &w, Port<Book> a, Port<Book> b)
+            static Port<REF<T>> compose(Wiring &w, Port<T> a, Port<T> b)
             {
                 const auto zero       = wire<stdlib::const_, N>(w, Int{0});
-                const auto forwarding = SavedRefExpiryForwardingBook::compose(w, Right ? b : a);
-                return wire<SavedRefExpirySelect<Book>>(w, zero, forwarding).as<REF<Book>>();
+                const auto forwarding = SavedRefExpiryForwarding<T>::compose(w, Right ? b : a);
+                return wire<SavedRefExpirySelect<T>>(w, zero, forwarding).template as<REF<T>>();
             }
         };
 
-        static Port<N> compose(Wiring &w, Port<N> select, Port<Book> a, Port<Book> b, Port<TS<Bool>> save,
+        static Port<N> compose(Wiring &w, Port<N> select, Port<T> a, Port<T> b, Port<TS<Bool>> save,
                                Port<N> clock)
         {
             std::vector<SwitchBranchGraph> cases{
                 {Value{Int{0}}, compile_subgraph<Branch<false>>(w)},
                 {Value{Int{1}}, compile_subgraph<Branch<true>>(w)},
             };
-            const std::array      inputs{a.erased(), b.erased()};
-            const Port<REF<Book>> selected{w, compiled::switch_(w, select.erased(), inputs, std::move(cases))};
-            const auto            saved = wire<SavedRefExpirySave<Book>>(w, save, selected).as<REF<Book>>();
-            return wire<SavedRefExpiryObserve>(w, clock, saved.as<Book>());
+            const std::array   inputs{a.erased(), b.erased()};
+            const Port<REF<T>> selected{w, compiled::switch_(w, select.erased(), inputs, std::move(cases))};
+            const auto         saved = wire<SavedRefExpirySave<T>>(w, save, selected).template as<REF<T>>();
+            return wire<Observe>(w, clock, saved.template as<T>());
         }
     };
+
+    using SavedRefToForwardingBranch = SavedRefToForwardingBranchOf<Book, SavedRefExpiryObserve>;
+
+    using Pair = TSL<N, 2>;
+
+    /** The sum of the valid items the saved REF names, or -1 while none is. */
+    struct SavedRefExpiryObservePair
+    {
+        static void eval(In<"clock", N> clock,
+                         In<"saved", Pair, InputActivity::Passive, InputValidity::Unchecked> saved, Out<N> out)
+        {
+            static_cast<void>(clock);
+            Int  sum   = 0;
+            bool valid = false;
+            for (std::size_t index = 0; index < 2; ++index)
+            {
+                const auto item = saved.base().indexed_child_at(index);
+                if (!item.valid()) { continue; }
+                valid = true;
+                sum += item.value().checked_as<Int>();
+            }
+            out.set(valid ? sum : Int{-1});
+        }
+    };
+
+    /** A REF to a fixed list expands into per-item links that bind past the
+        forwarding output to the outer list (hgraph#2051). */
+    using SavedRefToForwardingPairBranch = SavedRefToForwardingBranchOf<Pair, SavedRefExpiryObservePair>;
 
     /** The value the saved REF names, or -1 while it names none. */
     struct SavedRefExpiryObserveSum
@@ -183,6 +211,36 @@ TEST_CASE("Saved REF to a forwarding branch output survives branch slot reuse an
                      values<Bool>(true, false, false, true, false),
                      values<Int>(0, 1, 2, 3, 4)),
                  values<Int>(1, 1, -1, 1, 2));
+}
+
+TEST_CASE("Saved REF to a forwarding branch list stops reading the outer list once the branch expires",
+          "[reference][switch][hgraph#2051]")
+{
+    stdlib::register_standard_operators();
+    // Branch 0's forwarding list forwards to the live outer list a. The saved
+    // REF expires at 2, so a's tick at 2 must not reach it; the overwrite at
+    // 3 names branch 1's list.
+    CHECK_OUTPUT(eval_node<SavedRefToForwardingPairBranch>(
+                     values<Int>(0, 1, none, none, none),
+                     values<Value>(list_delta<N>({10, 11}), none, list_delta<N>({{0, 12}}), none, none),
+                     values<Value>(list_delta<N>({20, 21}), none, none, none, none),
+                     values<Bool>(true, false, false, true, false),
+                     values<Int>(0, 1, 2, 3, 4)),
+                 values<Int>(21, 21, -1, 41, 41));
+}
+
+TEST_CASE("Saved REF to a forwarding branch list stays expired across branch slot reuse",
+          "[reference][switch][hgraph#2051]")
+{
+    stdlib::register_standard_operators();
+    // Reusing branch 0's slot at 2 cannot retarget the expired REF (TS-23).
+    CHECK_OUTPUT(eval_node<SavedRefToForwardingPairBranch>(
+                     values<Int>(0, 1, 0, none, none),
+                     values<Value>(list_delta<N>({10, 11}), none, list_delta<N>({{0, 12}}), none, none),
+                     values<Value>(list_delta<N>({20, 21}), none, none, none, none),
+                     values<Bool>(true, false, false, true, false),
+                     values<Int>(0, 1, 2, 3, 4)),
+                 values<Int>(21, 21, -1, 23, 23));
 }
 
 TEST_CASE("Saved REF to a reduce_ output survives branch retirement and an overwrite",
