@@ -1195,6 +1195,8 @@ namespace hgraph
                                                          NodeView failed = child.failed_node();
                                                          write_map_error(view, failed, entry->key.view(),
                                                                          evaluation_time, error);
+                                                         // The normal child completion path publishes its own deadline.
+                                                         child.as_nested().propagate_schedule();
                                                      })
                                                : child.evaluate(evaluation_time);
                     if (!completed)

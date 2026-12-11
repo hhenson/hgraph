@@ -255,6 +255,7 @@ TEST_CASE("node scheduler: withdrawing an alarm preserves independent graph wake
         CAPTURE(action);
         CHECK_OUTPUT(run(action, 0), values<Int>(0));
         CHECK_OUTPUT(run(action, 3), values<Int>(0, std::nullopt, std::nullopt, 3));
+        CHECK_OUTPUT(run(action, 5), values<Int>(0, std::nullopt, std::nullopt, std::nullopt, std::nullopt, 5));
     }
 }
 

@@ -259,8 +259,9 @@ struct GraphRuntimeBaseStorage {
   bool stopping{false};
   bool evaluating{false};
   bool evaluation_failed{false};
-  // One registration per scheduled child, ordered by owner and deadline.
-  ChildWakes child_wakes{};
+  // Graphs with scheduled children keep one registration per child, ordered
+  // by owner and deadline. Leaf graphs do not construct the tree.
+  std::optional<ChildWakes> child_wakes{};
   // Restore-only cold state: marked before start so activation cannot
   // overwrite a selected node's saved REF observation clocks.
   std::vector<bool> restored_reference_nodes{};
@@ -558,8 +559,10 @@ template <typename Header>
 
 [[nodiscard]] DateTime next_child_wake(const GraphRuntimeBaseStorage &state, std::size_t index,
                                       DateTime from) noexcept {
-  const auto it = state.child_wakes.lower_bound({index, from});
-  return it != state.child_wakes.end() && it->first.first == index ? it->first.second : MAX_DT;
+  if (!state.child_wakes) { return MAX_DT; }
+  const auto &wakes = *state.child_wakes;
+  const auto it = wakes.lower_bound({index, from});
+  return it != wakes.end() && it->first.first == index ? it->first.second : MAX_DT;
 }
 
 [[nodiscard]] DateTime next_node_wake(const GraphRuntimeBaseStorage &state, const GraphNodeSchedule &schedule,
@@ -581,15 +584,16 @@ template <typename Header>
 void consume_node_wake(GraphRuntimeBaseStorage &state, GraphNodeSchedule &schedule, std::size_t index) noexcept {
   const auto now = state.evaluation_time;
   if (schedule.notification == now) { schedule.notification = MIN_DT; }
-  if (schedule.children > now) { return; }
-  auto it = state.child_wakes.lower_bound({index, MIN_DT});
-  while (it != state.child_wakes.end() && it->first.first == index && it->first.second <= now) {
+  if (schedule.children > now || !state.child_wakes) { return; }
+  auto &wakes = *state.child_wakes;
+  auto it = wakes.lower_bound({index, MIN_DT});
+  while (it != wakes.end() && it->first.first == index && it->first.second <= now) {
     const auto wake = it++;
     auto &child = *wake->second;
     child.parent_wake.reset();
-    child.detached_parent_wake = state.child_wakes.extract(wake);
+    child.detached_parent_wake = wakes.extract(wake);
   }
-  schedule.children = it != state.child_wakes.end() && it->first.first == index ? it->first.second : MAX_DT;
+  schedule.children = it != wakes.end() && it->first.first == index ? it->first.second : MAX_DT;
 }
 
 void bind_edges(const GraphRuntimeContext &context, void *memory,
@@ -1089,16 +1093,17 @@ void set_parent_child_wake(NestedGraphRuntimeStorage &child, const GraphView &pa
   const DateTime from = state.evaluating ? state.evaluation_time + MIN_TD : state.evaluation_time;
   const DateTime old_next = next_node_wake(state, schedule, parent_index, from);
 
+  auto &wakes = state.child_wakes ? *state.child_wakes : state.child_wakes.emplace();
   if (child.parent_wake) {
-    child.detached_parent_wake = state.child_wakes.extract(*child.parent_wake);
+    child.detached_parent_wake = wakes.extract(*child.parent_wake);
     child.parent_wake.reset();
   }
   if (when != MAX_DT) {
     if (child.detached_parent_wake.empty()) {
-      child.parent_wake = state.child_wakes.emplace(std::pair{parent_index, when}, &child);
+      child.parent_wake = wakes.emplace(std::pair{parent_index, when}, &child);
     } else {
       child.detached_parent_wake.key().second = when;
-      child.parent_wake = state.child_wakes.insert(std::move(child.detached_parent_wake));
+      child.parent_wake = wakes.insert(std::move(child.detached_parent_wake));
     }
   }
   schedule.children = next_child_wake(state, parent_index, MIN_DT);
@@ -1126,7 +1131,7 @@ void propagate_nested_parent_schedule(NestedGraphRuntimeStorage &state, bool not
 // The **push** half of nested scheduling delegation (the RFC clock
 // invariant, executor-ops style): any schedule recorded on a child graph
 // immediately wakes the parent node no later than that time. The **pull**
-// half (``single_nested_graph_propagate_schedule`` after start/evaluate)
+// half (publishing after start or evaluation)
 // covers schedules created while the parent is already driving the child,
 // so the push is gated to out-of-band calls only — a notification or
 // scheduler arriving while the child is idle (``started && !evaluating``).
@@ -2450,7 +2455,7 @@ bool GraphView::has_child_wake(std::size_t node_index, DateTime when) const {
   const GraphRuntimeBaseStorage &state = operation.parent_kind == GraphParentKind::Nested
       ? static_cast<const GraphRuntimeBaseStorage &>(graph_header<NestedGraphRuntimeStorage>(runtime, data()))
       : graph_header<RootGraphRuntimeStorage>(runtime, data());
-  return state.child_wakes.contains({node_index, when});
+  return state.child_wakes && state.child_wakes->contains({node_index, when});
 }
 
 void GraphView::set_child_schedule_observer(void (*observer)(void *, DateTime, bool),
