@@ -962,6 +962,24 @@ resolving path and its rules. The dictionary apply also converts each key
 into one scratch payload through the key binding's strategy instead of
 re-validating the scratch view per key.
 
+**A failed conversion writes nothing.** The output route, the element tier
+and the atomic ``from_python_impl`` strategies all convert into the
+published slot and record the modification only after the conversion
+returns. A ``ValueOps::from_python`` strategy therefore leaves its
+destination unchanged when it throws, or a consumer would read a changed
+value with an old modification time. A scalar or a compact container is
+assigned only once it has been built. A Tuple, a Bundle and a fixed or
+bounded array convert into a staged value of their own binding and
+move-assign it on success (``convert_then_commit``,
+``realized_conversions.cpp``). A closed Bundle changing alternative converts
+before it destroys the one it holds. Owned entries and ``Optional`` inherit
+the guarantee from their payload's strategy; shared and pooled entries
+already built a fresh allocation. The cost is one staged value per composite
+or array converted; scalar writes are unchanged. A new strategy that
+converts more than one part owes the same guarantee. The guarantee is per
+value: a dictionary, list or bundle *time series* applied child by child
+keeps the children it had already written and recorded.
+
 Platform notes
 --------------
 

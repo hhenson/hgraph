@@ -1409,22 +1409,30 @@ void union_entry_assign(const void *context, void *memory,
                         void *fill_context) {
   const auto &self = UnionEntry::entry(context);
   const auto current = self.active_type(memory);
-  if (current != requested) {
-    if (current) {
-      current.destroy_at(UnionEntry::payload(self, memory));
-    }
-    UnionEntry::set_active_record(memory, nullptr);
-    auto restore = make_scope_exit([&]() noexcept {
-      if (UnionEntry::active_record(memory) == nullptr) {
-        self.default_type.default_construct_at(UnionEntry::payload(self, memory));
-        UnionEntry::set_active_record(memory, self.default_type.record());
-      }
-    });
-    requested.default_construct_at(UnionEntry::payload(self, memory));
-    UnionEntry::set_active_record(memory, requested.record());
-    restore.release();
+  if (current == requested) {
+    // The alternative's own conversion commits only on success.
+    fill(fill_context, requested, UnionEntry::payload(self, memory));
+    return;
   }
-  fill(fill_context, requested, UnionEntry::payload(self, memory));
+  // Switching alternatives: convert before the held one is destroyed.
+  Value staged{requested};
+  void *converted = const_cast<void *>(staged.view().data());
+  fill(fill_context, requested, converted);
+  if (current) {
+    current.destroy_at(UnionEntry::payload(self, memory));
+  }
+  UnionEntry::set_active_record(memory, nullptr);
+  auto restore = make_scope_exit([&]() noexcept {
+    if (UnionEntry::active_record(memory) == nullptr) {
+      self.default_type.default_construct_at(UnionEntry::payload(self, memory));
+      UnionEntry::set_active_record(memory, self.default_type.record());
+    }
+  });
+  requested.default_construct_at(UnionEntry::payload(self, memory));
+  UnionEntry::set_active_record(memory, requested.record());
+  restore.release();
+  requested.checked_plan().move_assign(UnionEntry::payload(self, memory),
+                                       converted);
 }
 
 } // namespace realized_detail

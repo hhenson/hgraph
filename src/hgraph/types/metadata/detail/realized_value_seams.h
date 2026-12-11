@@ -81,8 +81,8 @@ namespace hgraph::realized_detail
     [[nodiscard]] ValueTypeRef union_entry_active_type(const void *context, const void *memory) noexcept;
     [[nodiscard]] const void *union_entry_payload(const void *context, const void *memory) noexcept;
     [[nodiscard]] const PolymorphicAlternatives &union_entry_alternatives(const void *context) noexcept;
-    /** Switch the active alternative to ``requested`` (restoring the default on
-        failure) and fill it. */
+    /** Fill the ``requested`` alternative and make it the active one. A failed
+        fill leaves the held alternative and its value unchanged. */
     void union_entry_assign(const void *context, void *memory, ValueTypeRef requested, FillFn fill,
                             void *fill_context);
 
