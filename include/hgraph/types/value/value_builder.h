@@ -598,11 +598,7 @@ namespace hgraph
 
         void push_copy(const void *src)
         {
-            ensure_not_built();
-            if (max_capacity_ != 0 && accumulator_.size() >= max_capacity_)
-            {
-                throw std::overflow_error("QueueBuilder: bounded queue is full");
-            }
+            ensure_can_push();
             accumulator_.push_back_copy(src);
         }
 
@@ -610,18 +606,18 @@ namespace hgraph
             binding. */
         void push(const ValueView &value)
         {
-            ensure_not_built();
-            if (max_capacity_ != 0 && accumulator_.size() >= max_capacity_)
-            {
-                throw std::overflow_error("QueueBuilder: bounded queue is full");
-            }
+            ensure_can_push();
             accumulator_.push_back_from(element_binding_, value);
         }
 
         template <typename T>
         void push(const T &value)
         {
-            if constexpr (NativeMappedValue<T>) { push(Value{value}.view()); }
+            if constexpr (NativeMappedValue<T>)
+            {
+                ensure_can_push();
+                accumulator_.push_back_from(element_binding_, Value{value}.view());
+            }
             else { push_copy(static_cast<const void *>(std::addressof(value))); }
         }
 
@@ -644,6 +640,15 @@ namespace hgraph
         }
 
       private:
+        void ensure_can_push() const
+        {
+            ensure_not_built();
+            if (max_capacity_ != 0 && accumulator_.size() >= max_capacity_)
+            {
+                throw std::overflow_error("QueueBuilder: bounded queue is full");
+            }
+        }
+
         void ensure_not_built() const
         {
             if (built_) { throw std::logic_error("QueueBuilder is single-use"); }
@@ -986,7 +991,7 @@ namespace hgraph
                 storage = Value{item};
                 return std::as_const(storage).view();
             }
-            else if constexpr (std::same_as<T, ValueView>) { return (item); }
+            else if constexpr (std::derived_from<T, ValueView>) { return static_cast<const ValueView &>(item); }
             else { return ValueView{binding, static_cast<const void *>(std::addressof(item))}; }
         }
 

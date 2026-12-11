@@ -19,8 +19,36 @@ namespace polymorphic_value_builder_repro
     };
 }
 
+namespace
+{
+    struct RejectingCopy
+    {
+        bool reject_copy{false};
+
+        RejectingCopy() = default;
+        RejectingCopy(const RejectingCopy &other) { *this = other; }
+
+        RejectingCopy &operator=(const RejectingCopy &other)
+        {
+            if (other.reject_copy) { throw std::runtime_error("test element rejects copying"); }
+            reject_copy = other.reject_copy;
+            return *this;
+        }
+    };
+}
+
 namespace hgraph
 {
+    template <>
+    struct scalar_descriptor<RejectingCopy>
+    {
+        [[nodiscard]] static constexpr bool is_concrete() noexcept { return true; }
+        [[nodiscard]] static const ValueTypeMetaData *value_meta()
+        {
+            return TypeRegistry::instance().register_scalar<RejectingCopy>("tests.value_builder.RejectingCopy");
+        }
+    };
+
     template <>
     struct scalar_descriptor<polymorphic_value_builder_repro::Event>
     {
@@ -184,11 +212,30 @@ TEST_CASE("typed value builders convert mapped container arguments", "[value-bui
     {
         MapBuilder builder{direct_key.binding(), boxed_first.binding()};
         builder.set_item(Int{7}, first);
-        builder.set_item(direct_key.view(), second);
+        builder.set_item(direct_key.as_atomic(), second);
         const Value result = builder.build();
         CHECK(result.as_map().size() == 1);
         CHECK(result.as_map().at(direct_key.view()).checked_as<Row>() == second);
     }
+}
+
+TEST_CASE("bounded queue rejects mapped rows before copying their elements", "[value-builders]")
+{
+    using namespace hgraph;
+    using Row = std::vector<RejectingCopy>;
+    const Row empty;
+    const Value boxed_empty{empty};
+    QueueBuilder builder{boxed_empty.binding(), 1};
+    builder.push(empty);
+
+    Row rejected(1);
+    rejected.front().reject_copy = true;
+    REQUIRE_THROWS_AS(Value{rejected}, std::runtime_error);
+    CHECK_THROWS_AS(builder.push(rejected), std::overflow_error);
+
+    const Value result = builder.build();
+    REQUIRE(result.as_queue().size() == 1);
+    CHECK(result.as_queue().front().as_list().empty());
 }
 
 TEST_CASE("value builders convert concrete Bundle leaves into a declared polymorphic binding")
