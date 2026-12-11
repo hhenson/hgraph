@@ -23,12 +23,12 @@ namespace hgraph::python_bridge
     HGRAPH_EXPORT void register_python_storage_provider() noexcept;
 
     /**
-     * Validate and, where the canonical Python read shape requires it,
-     * normalize an object before it is retained in Python-aware storage
-     * (a list returned for ``TS[tuple[T, ...]]`` is retained as a tuple).
+     * Whether ``source`` already is what the native value converted from it
+     * reads back, and so may be kept beside that value as its cached Python
+     * form: exact builtins all the way down (reading them runs no user code),
+     * or a Python-owned Bundle instance, kept by identity.
      */
-    [[nodiscard]] HGRAPH_EXPORT nb::object prepare_python_storage_value(const ValueTypeMetaData *schema,
-                                                                         nb::handle source);
+    [[nodiscard]] HGRAPH_EXPORT bool is_canonical_python_value(const ValueTypeMetaData *schema, nb::handle source);
 }  // namespace hgraph::python_bridge
 
 #endif  // HGRAPH_PYTHON_RETAINED_VALUE_H

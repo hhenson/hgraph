@@ -281,3 +281,137 @@ def test_switch_teardown_destroys_nested_python_only_storage():
         204,
         105,
     ]
+
+
+class _ChangingSequence:
+    """An accepted tuple source whose every field read gives a new answer."""
+
+    def __init__(self, size: int):
+        self.reads = [0] * size
+
+    def __len__(self):
+        return len(self.reads)
+
+    def __getitem__(self, index):
+        if index >= len(self.reads):
+            raise IndexError(index)
+        self.reads[index] += 1
+        return index * 100 + self.reads[index]
+
+
+class _ChangingTuple(tuple):
+    """A tuple subclass, so that reading it can run user code."""
+
+    reads: list
+
+    def __getitem__(self, index):
+        self.reads[index] += 1
+        return index * 100 + self.reads[index]
+
+    def __iter__(self):
+        return iter([self[index] for index in range(len(self))])
+
+
+def _changing_tuple():
+    value = _ChangingTuple((0, 0))
+    value.reads = [0, 0]
+    return value
+
+
+class _ChangingList(list):
+    """A list subclass, so that iterating it can run user code."""
+
+    def __init__(self):
+        super().__init__((0, 0))
+        self.reads = [0, 0]
+
+    def __iter__(self):
+        for index in range(len(self)):
+            self.reads[index] += 1
+            yield index * 100 + self.reads[index]
+
+
+@pytest.mark.parametrize(
+    "tp, make_source",
+    [
+        (tuple[int, int], lambda: _ChangingSequence(2)),
+        (tuple[int, int], _changing_tuple),
+        (tuple[int, ...], _changing_tuple),
+        (tuple[int, ...], _ChangingList),
+    ],
+    ids=["fixed-sequence", "fixed-subclass", "variadic-tuple", "variadic-list"],
+)
+def test_mixed_readers_agree_and_each_field_is_read_once(tp, make_source):
+    sources = []
+    python_seen = []
+
+    @compute_node
+    def produce(t: TS[int]) -> TS[tp]:
+        sources.append(make_source())
+        return sources[-1]
+
+    @compute_node
+    def read_python(value: TS[tp]) -> TS[bool]:
+        python_seen.append(value.value)
+        return True
+
+    @graph
+    def g(t: TS[int]) -> TS[int]:
+        value = produce(t)
+        hg.null_sink(read_python(value))
+        return value[0] * 1000 + value[1]  # Native readers.
+
+    assert eval_node(g, [1]) == [1 * 1000 + 101]
+    assert python_seen == [(1, 101)]
+    assert type(python_seen[0]) is tuple
+    assert sources[0].reads == [1, 1]
+
+
+def test_mixed_readers_agree_on_a_changing_sequence_inside_a_tuple():
+    inner = _ChangingSequence(2)
+    python_seen = []
+
+    @compute_node
+    def produce(t: TS[int]) -> TS[tuple[tuple[int, int], int]]:
+        return (inner, t.value)
+
+    @compute_node
+    def read_python(value: TS[tuple[tuple[int, int], int]]) -> TS[bool]:
+        python_seen.append(value.value)
+        return True
+
+    @graph
+    def g(t: TS[int]) -> TS[int]:
+        value = produce(t)
+        hg.null_sink(read_python(value))
+        return value[0][0] * 1000 + value[0][1]
+
+    assert eval_node(g, [7]) == [1 * 1000 + 101]
+    assert python_seen == [((1, 101), 7)]
+    assert inner.reads == [1, 1]
+
+
+def test_mixed_storage_drops_the_cached_object_for_a_source_it_cannot_keep():
+    # A tick that keeps its source by identity is followed by one that cannot:
+    # the Python reader must see the new value in its declared read shape.
+    sources = [(1, 2), [3, 4], (5, 6)]
+    python_seen = []
+
+    @compute_node
+    def produce(t: TS[int]) -> TS[tuple[int, ...]]:
+        return sources[t.value]
+
+    @compute_node
+    def read_python(value: TS[tuple[int, ...]]) -> TS[bool]:
+        python_seen.append(value.value)
+        return True
+
+    @graph
+    def g(t: TS[int]) -> TS[int]:
+        value = produce(t)
+        hg.null_sink(read_python(value))
+        return value[0]
+
+    assert eval_node(g, [0, 1, 2]) == [1, 3, 5]
+    assert python_seen == [(1, 2), (3, 4), (5, 6)]
+    assert python_seen[0] is sources[0] and python_seen[2] is sources[2]
