@@ -682,6 +682,7 @@ namespace hgraph
                 &entry.schedule_context);
             schedule_sampled_input_consumers(
                 entry.graph.view(), evaluation_time, child_spec.input_bindings);
+            entry.graph.view().as_nested().propagate_schedule();
             rollback.release();
         }
 
@@ -1256,15 +1257,6 @@ namespace hgraph
                     }
                 }
             }
-            if (!storage.child_schedule_queue.empty())
-            {
-                // The heap, rather than the sparse candidate set, owns the
-                // earliest child wake-up. Re-arm from its minimum so a
-                // future child that was not input-driven this cycle cannot be
-                // hidden by another candidate's later deadline.
-                view.graph().schedule_node(
-                    view.node_index(), storage.child_schedule_queue.front().when);
-            }
             return true;
         }
 
@@ -1618,6 +1610,7 @@ namespace hgraph
                 // ``>=``: a child restored only in part (RFC 0039) starts its
                 // other nodes fresh, and one of those may be due at the start.
                 const auto next = entry->graph.view().next_scheduled_time();
+                entry->graph.view().as_nested().propagate_schedule();
                 if (next != MAX_DT && next >= time)
                     storage.push_pulled_child_schedule(next, entry->schedule_context);
             }

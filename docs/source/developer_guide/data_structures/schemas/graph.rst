@@ -179,9 +179,12 @@ The schedule table is different because it is homogeneous:
 
 .. code-block:: text
 
-   scheduled_time = graph.storage_base
+   schedule_entry = graph.storage_base
                   + context.layout.schedule_offset
                   + i * context.layout.schedule_stride
+
+Each ``GraphNodeSchedule`` entry holds the graph notification, scheduler
+deadline, and earliest child deadline for its node.
 
 No ``NodeValue`` is stored inside a graph. ``NodeValue`` remains useful as a
 standalone owning node wrapper for focused tests and direct node construction,

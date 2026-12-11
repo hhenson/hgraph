@@ -111,7 +111,7 @@ Core elements:
 ``GraphStorage``
     Memory owned by the graph instance. A compiled graph type record carries a
     fixed-size storage plan with a graph header, a heterogeneous node-storage
-    tuple, and a parallel ``DateTime`` schedule array sized from the graph
+    tuple, and a parallel ``GraphNodeSchedule`` array sized from the graph
     topology. The graph record's ops context also carries the node-location table that maps
     ``node_index`` to ``(NodeTypeRef, storage_offset)``. Creating a graph
     instance therefore performs one graph storage allocation rather than
@@ -122,7 +122,7 @@ The graph's most important paired structure is:
 .. code-block:: text
 
    FlattenedNodeArray[index] -> Node
-   GraphScheduleTable[index] -> scheduled_time
+   GraphScheduleTable[index] -> notification, scheduler, earliest child deadline
 
 Together these form the scheduled time-node relationship used by evaluation. The schedule table does not own scheduler events; it only exposes the next time each node may need to run.
 
@@ -219,5 +219,7 @@ The intended relationship is:
       GraphNext --> Clock
 
 The node scheduler owns the complete set of pending events. The graph schedule
-table owns only the next visible time for the node; the graph-level cache owns
-the next real evaluation time exposed to the executor or parent graph.
+table keeps the deadlines that determine the node's next evaluation. A graph
+stores each scheduled child's deadline by owner so a child's alarm change can
+update its contribution. The graph-level cache exposes the next evaluation
+time to the executor or parent graph.

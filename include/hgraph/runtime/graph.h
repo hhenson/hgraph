@@ -28,6 +28,7 @@ namespace spdlog
 namespace hgraph
 {
     class GraphBuilder;
+    class GraphCheckpointCoordinator;
     class GraphExecutorView;
     class GraphValue;
     class LifecycleObserverList;
@@ -162,6 +163,7 @@ struct HGRAPH_CLASS_EXPORT GraphEdge
     {
         DateTime notification{MIN_DT};
         DateTime scheduler{MIN_DT};
+        DateTime children{MAX_DT};
     };
 
     /** Type-erased graph operation table. */
@@ -337,9 +339,11 @@ struct HGRAPH_CLASS_EXPORT GraphEdge
 
       private:
         friend class NodeScheduler;
+        friend class GraphCheckpointCoordinator;
 
         /** Update only the node scheduler's contribution (``MIN_DT`` withdraws it). */
         void set_scheduler_wake(std::size_t node_index, DateTime when) const;
+        [[nodiscard]] bool has_child_wake(std::size_t node_index, DateTime when) const;
         GraphPtr pointer_{};
     };
 
@@ -364,6 +368,8 @@ struct HGRAPH_CLASS_EXPORT GraphEdge
         explicit NestedGraphView(GraphView graph);
 
         [[nodiscard]] NodeView parent_node() const;
+        /** Publish this child's current deadline to its owning node. */
+        void propagate_schedule() const;
     };
 
     /**

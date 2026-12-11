@@ -2106,6 +2106,7 @@ namespace hgraph
                 {
                     auto child = storage.combiners[*it]->graph.view();
                     child.start(evaluation_time);
+                    child.as_nested().propagate_schedule();
                     schedule_sampled_input_consumers(
                         child, evaluation_time, context.spec.child.input_bindings);
                 }
@@ -2349,7 +2350,7 @@ namespace hgraph
             storage.has_future_combiner_schedule = false;
         }
 
-        bool evaluate_combiner(const NodeView &view, ReduceNodeStorage &storage, std::size_t position,
+        bool evaluate_combiner(ReduceNodeStorage &storage, std::size_t position,
                                DateTime evaluation_time, bool resuming)
         {
             const auto *entry = storage.combiners[position];
@@ -2362,16 +2363,15 @@ namespace hgraph
             if (const DateTime next = child.next_scheduled_time(); next != MAX_DT && next > evaluation_time)
             {
                 storage.has_future_combiner_schedule = true;
-                view.graph().schedule_node(view.node_index(), next);
             }
             return true;
         }
 
-        bool evaluate_captured_combiners(const NodeView &view, ReduceNodeStorage &storage, DateTime evaluation_time)
+        bool evaluate_captured_combiners(ReduceNodeStorage &storage, DateTime evaluation_time)
         {
             if (storage.resume_candidate_plus_one != 0)
             {
-                if (!evaluate_combiner(view, storage, storage.resume_candidate_plus_one - 1, evaluation_time, true))
+                if (!evaluate_combiner(storage, storage.resume_candidate_plus_one - 1, evaluation_time, true))
                 {
                     return false;
                 }
@@ -2388,7 +2388,7 @@ namespace hgraph
                 } while (!due.empty() && due.front() == position);
                 // A child's output may schedule its parent during this call.
                 // The observer adds it to the same heap at its lower index.
-                if (!evaluate_combiner(view, storage, position, evaluation_time, false))
+                if (!evaluate_combiner(storage, position, evaluation_time, false))
                 {
                     storage.resume_candidate_plus_one = position + 1;
                     return false;
@@ -2446,7 +2446,7 @@ namespace hgraph
                     std::make_heap(due.begin(), due.end());
                     storage.evaluation_positions.clear();
                 }
-                if (!evaluate_captured_combiners(view, storage, evaluation_time)) { return false; }
+                if (!evaluate_captured_combiners(storage, evaluation_time)) { return false; }
                 finish_reduce_publication(view, storage, evaluation_time);
                 return true;
             }
@@ -2462,7 +2462,7 @@ namespace hgraph
                  candidate < storage.evaluation_positions.size(); ++candidate)
             {
                 const bool resume_this = resuming && candidate == start_candidate;
-                if (!evaluate_combiner(view, storage, storage.evaluation_positions[candidate], evaluation_time,
+                if (!evaluate_combiner(storage, storage.evaluation_positions[candidate], evaluation_time,
                                        resume_this))
                 {
                     storage.resume_candidate_plus_one = candidate + 1;
@@ -2959,6 +2959,7 @@ namespace hgraph
                     const auto child = entry->graph.view();
                     if (!storage.capture_sources.empty()) { storage.observe(*entry, position); }
                     child.start(time);
+                    child.as_nested().propagate_schedule();
                     if (!storage.capture_sources.empty() && child.next_scheduled_time() != MAX_DT)
                     {
                         storage.has_future_combiner_schedule = true;

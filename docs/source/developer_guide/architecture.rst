@@ -210,10 +210,10 @@ Graph Scheduler
 ~~~~~~~~~~~~~~~
 
 The graph owns the schedule table used by the evaluation loop. This table
-stores two deadlines per flattened node, one for graph notifications and one
-for its earliest scheduler event. The earliest eligible deadline is the
-visible scheduled time. Each deadline starts at ``MIN_DT``, the smallest
-runtime time below ``MIN_ST``.
+tracks graph notifications, the earliest node scheduler event, and the
+earliest owned child-graph deadline for each node. The earliest eligible
+deadline is the visible scheduled time. A child can update its contribution
+independently of sibling deadlines and other wakes on the owner.
 
 Graph notifications follow these rules:
 
@@ -237,7 +237,9 @@ cached value rather than scanning the full schedule table on every executor
 query. After graph start, the cache is seeded from the schedule table so
 ``schedule(now())`` can drive the first cycle. During evaluation, the cache is
 reset and rebuilt by folding only schedule entries strictly after the current
-``evaluation_time``. The scheduler does not rewrite a same-cycle request to a
+``evaluation_time``. Successful dispatch consumes the node's current-cycle
+notification and due child registrations before its after-node observers run.
+The scheduler does not rewrite a same-cycle request to a
 future time; ordering errors are graph/scheduler bugs, not implicit deferrals.
 The runtime trusts the compiled wiring topology to prevent invalid same-cycle
 backward scheduling. That contract should be protected with wiring/compiler
