@@ -28,6 +28,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -327,10 +328,16 @@ struct LoopbackGraph {
   static constexpr auto name = "web_loopback_test_graph";
 
   static void compose(Wiring &w) {
+    // The two route-serving servers bind only once their route sinks have
+    // run (#2088): the port the test waits for then implies the routes are
+    // live. Binding at start let a slow first cycle publish the port before
+    // the routes, and a request or WS handshake answered 404. The static
+    // server serves only listener configuration, present from start.
     const auto path = service::path("web-loopback");
     register_server(w, path,
                     server_config()
                         .port(0)
+                        .bind_deferred(true)
                         .request_timeout(500ms)
                         .stats_interval(50ms)
                         .build());
@@ -375,6 +382,7 @@ struct LoopbackGraph {
     register_server(w, close_path,
                     server_config()
                         .port(0)
+                        .bind_deferred(true)
                         .ws_ingress_limits(1, 64 * 1024 * 1024)
                         .stats_interval(50ms)
                         .build());
@@ -705,6 +713,8 @@ inline std::atomic<int> shared_teardown_port{0};
 inline std::atomic<int> shared_teardown_drain_ms{0};
 inline std::atomic<int> shared_a_listening_port{0};
 inline std::atomic<int> shared_b_listening_port{0};
+// Shared listeners require identical configurations, so A and B read one flag.
+inline std::atomic<bool> shared_bind_deferred{false};
 
 struct NullWsSink {
   static constexpr auto name = "web_loopback_null_ws_sink";
@@ -760,6 +770,7 @@ struct SharedPortGraphA {
         server_config()
             .bind_address("127.0.0.1")
             .port(shared_teardown_port.load(std::memory_order_acquire))
+            .bind_deferred(shared_bind_deferred.load(std::memory_order_acquire))
             .io_threads(2)
             .stats_interval(10ms)
             .shutdown_drain_timeout(std::chrono::milliseconds{
@@ -785,6 +796,7 @@ struct SharedPortGraphB {
         server_config()
             .bind_address("127.0.0.1")
             .port(shared_teardown_port.load(std::memory_order_acquire))
+            .bind_deferred(shared_bind_deferred.load(std::memory_order_acquire))
             .io_threads(2)
             .stats_interval(10ms)
             .shutdown_drain_timeout(std::chrono::milliseconds{
@@ -845,8 +857,9 @@ struct SharedReadyResult {
 [[nodiscard]] SharedReadyResult
 wait_for_shared_ready(int expected_port, GraphExecutorView &view_a,
                       TrackedExecutorRun &runner_a, GraphExecutorView &view_b,
-                      TrackedExecutorRun &runner_b) {
-  const auto deadline = std::chrono::steady_clock::now() + 5s;
+                      TrackedExecutorRun &runner_b,
+                      std::chrono::steady_clock::time_point deadline =
+                          std::chrono::steady_clock::now() + 5s) {
   SharedReadyOutcome outcome = SharedReadyOutcome::TimedOut;
   while (std::chrono::steady_clock::now() < deadline) {
     if (runner_a.finished() || runner_b.finished()) {
@@ -898,6 +911,39 @@ wait_for_shared_ready(int expected_port, GraphExecutorView &view_a,
   };
 }
 
+// Waits for A alone to report the bound port. With a deferred bind and B not
+// yet started, only A's route sinks can bind the shared listener, so the port
+// implies A's HTTP and WS routes are installed.
+[[nodiscard]] SharedReadyResult
+wait_for_shared_a_ready(int expected_port, GraphExecutorView &view_a,
+                        TrackedExecutorRun &runner_a,
+                        std::chrono::steady_clock::time_point deadline) {
+  SharedReadyOutcome outcome = SharedReadyOutcome::TimedOut;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (runner_a.finished()) {
+      outcome = SharedReadyOutcome::RunnerExited;
+      break;
+    }
+    if (shared_a_listening_port.load(std::memory_order_acquire) ==
+        expected_port) {
+      return SharedReadyResult{
+          .outcome = SharedReadyOutcome::Ready,
+          .observed_a = expected_port,
+      };
+    }
+    std::this_thread::sleep_for(5ms);
+  }
+  const bool a_finished = runner_a.finished();
+  const int port_a = shared_a_listening_port.load(std::memory_order_acquire);
+  view_a.request_stop();
+  return SharedReadyResult{
+      .outcome = outcome,
+      .error = runner_a.join_and_capture(),
+      .observed_a = port_a,
+      .a_finished = a_finished,
+  };
+}
+
 void require_shared_ready(int expected_port, const SharedReadyResult &result) {
   if (result.outcome == SharedReadyOutcome::Ready) {
     return;
@@ -930,6 +976,16 @@ void test_shared_port_concurrent_teardown() {
   // while B (the last detacher, with no connections of its own) stops. Closing
   // the client mid-drain across phases lets B finish draining and reach
   // teardown_io() while A's stop frame is still asleep holding its timers.
+  //
+  // The client's handshake needs A's /shared-ws-a route installed (#2088).
+  // Both servers defer their bind to their route sinks and B starts only
+  // after A reports the port, so no stats sample can publish the port before
+  // A's routes are live.
+  shared_bind_deferred.store(true, std::memory_order_release);
+  const auto restore_bind =
+      hgraph::make_scope_exit([] {
+        shared_bind_deferred.store(false, std::memory_order_release);
+      });
   for (int iteration = 0; iteration != 6; ++iteration) {
     for (int attempt = 0;; ++attempt) {
       ReservedLoopbackPort reserved_port;
@@ -948,10 +1004,17 @@ void test_shared_port_concurrent_teardown() {
       auto view_a = exec_a.view();
       auto view_b = exec_b.view();
       reserved_port.release();
+      // One readiness deadline spans both waits.
+      const auto ready_deadline = std::chrono::steady_clock::now() + 5s;
       TrackedExecutorRun runner_a{view_a};
-      TrackedExecutorRun runner_b{view_b};
-      const SharedReadyResult ready =
-          wait_for_shared_ready(port, view_a, runner_a, view_b, runner_b);
+      SharedReadyResult ready =
+          wait_for_shared_a_ready(port, view_a, runner_a, ready_deadline);
+      std::optional<TrackedExecutorRun> runner_b;
+      if (ready.outcome == SharedReadyOutcome::Ready) {
+        runner_b.emplace(view_b);
+        ready = wait_for_shared_ready(port, view_a, runner_a, view_b,
+                                      *runner_b, ready_deadline);
+      }
       if (ready.outcome != SharedReadyOutcome::Ready) {
         if (attempt + 1 < kMaxBindAttempts &&
             is_confirmed_bind_collision(ready.error)) {
@@ -984,7 +1047,7 @@ void test_shared_port_concurrent_teardown() {
           beast::get_lowest_layer(stalled_ws).socket().close(ec));
 
       runner_a.join();
-      runner_b.join();
+      runner_b->join();
       break;
     }
   }
@@ -1214,11 +1277,14 @@ struct NaturalExpiryBodyGraph {
   static constexpr auto name = "web_loopback_natural_expiry_body_graph";
 
   static void compose(Wiring &w) {
+    // The stalled bodies must reach read_body() with /late-body matched, so
+    // the port is published only after the route sink has run (#2088).
     const auto path = service::path("web-loopback-natural-expiry-body");
     register_server(
         w, path,
         server_config()
             .port(0)
+            .bind_deferred(true)
             .io_threads(2)
             .stats_interval(10ms)
             .shutdown_drain_timeout(std::chrono::milliseconds{
