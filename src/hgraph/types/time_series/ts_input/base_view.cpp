@@ -32,6 +32,38 @@ namespace hgraph
             return link != nullptr && link->last_sample_time == time;
         }
 
+        /** True when ``stamp`` belongs to the cycle a view reads (hgraph#2057).
+            A view without an evaluation time keeps the link's own clock, so
+            every stamp applies to it. */
+        [[nodiscard]] bool stamped_in_cycle(DateTime stamp, DateTime evaluation_time) noexcept
+        {
+            return evaluation_time == MIN_DT || stamp == evaluation_time;
+        }
+
+        /** The time a target position reads its producer's delta at: the
+            link's own stamp (the input's observation clock), but only when
+            that stamp is the evaluation cycle the view reads. A link last
+            stamped in an earlier cycle answers ``MIN_DT``, at which every
+            delta view reads no delta, so an idle evaluation never exposes a
+            previous cycle's delta (hgraph#2057). */
+        [[nodiscard]] DateTime target_delta_time(DateTime link_stamp, DateTime evaluation_time) noexcept
+        {
+            return stamped_in_cycle(link_stamp, evaluation_time) ? link_stamp : MIN_DT;
+        }
+
+        /** A sampled rebind of this cycle: the link (or a forwarding ancestor)
+            moved to an already-valid target after its last tick. A move
+            recorded in an earlier cycle is not this cycle's delta. */
+        [[nodiscard]] bool sampled_rebind_in_cycle(DateTime link_stamp,
+                                                   DateTime ancestor_sample,
+                                                   DateTime data_modified,
+                                                   DateTime evaluation_time) noexcept
+        {
+            return (link_stamp > data_modified && stamped_in_cycle(link_stamp, evaluation_time)) ||
+                   (ancestor_sample != MIN_DT && ancestor_sample > data_modified &&
+                    stamped_in_cycle(ancestor_sample, evaluation_time));
+        }
+
         [[nodiscard]] detail::TSInputTargetActiveNode *target_root_marker() noexcept
         {
             static detail::TSInputTargetActiveNode marker{};
@@ -922,7 +954,8 @@ namespace hgraph
                         }
                         return {};
                     }
-                    return endpoint.delta_value(fl->tracking.last_modified_time);
+                    return endpoint.delta_value(
+                        target_delta_time(fl->tracking.last_modified_time, evaluation_time_));
                 }
             }
             // A follower with nothing to show has no delta (a withdrawal per
@@ -960,8 +993,8 @@ namespace hgraph
                         const DateTime ancestor_sample =
                             ancestor_structural_sample_time(data_.raw_data, data_.link_storage(),
                                                             data_.target_path_node());
-                        if ((fl->tracking.last_modified_time > data.last_modified_time() ||
-                             (ancestor_sample != MIN_DT && ancestor_sample > data.last_modified_time())) &&
+                        if (sampled_rebind_in_cycle(fl->tracking.last_modified_time, ancestor_sample,
+                                                    data.last_modified_time(), evaluation_time_) &&
                             data.has_current_value() &&
                             data.ops().kind != TSTypeKind::TSW &&
                             !(data.ops().kind == TSTypeKind::TSL && schema() != nullptr &&
@@ -969,7 +1002,8 @@ namespace hgraph
                         {
                             return data.value();
                         }
-                        ValueView delta = endpoint.delta_value(fl->tracking.last_modified_time);
+                        ValueView delta = endpoint.delta_value(
+                            target_delta_time(fl->tracking.last_modified_time, evaluation_time_));
                         if (delta.has_value()) { return delta; }
                         const auto *view_schema = schema();
                         if (view_schema != nullptr && view_schema->kind == TSTypeKind::TS && modified() &&
@@ -991,8 +1025,8 @@ namespace hgraph
                 // modified with no delta. Scalars, bundles and fixed lists
                 // keep the sampled-rebind value delta.
                 if (link != nullptr &&
-                    (link->tracking.last_modified_time > data.last_modified_time() ||
-                     (ancestor_sample != MIN_DT && ancestor_sample > data.last_modified_time())) &&
+                    sampled_rebind_in_cycle(link->tracking.last_modified_time, ancestor_sample,
+                                            data.last_modified_time(), evaluation_time_) &&
                     data.has_current_value() &&
                     data.ops().kind != TSTypeKind::TSW &&
                     !(data.ops().kind == TSTypeKind::TSL && schema() != nullptr &&
@@ -1003,11 +1037,12 @@ namespace hgraph
             }
             // The producer's delta at the link's own stamp: the input's
             // observation time is its own clock, not the evaluation time, so
-            // a value that was removed or never sampled reads no delta.
+            // a value that was removed or never sampled reads no delta. A
+            // stamp from an earlier cycle reads no delta either (hgraph#2057).
             const auto *stamp_link = data_.link_storage();
             const DateTime delta_time =
                 is_target_position() && stamp_link != nullptr
-                    ? stamp_link->tracking.last_modified_time
+                    ? target_delta_time(stamp_link->tracking.last_modified_time, evaluation_time_)
                     : evaluation_time_;
             ValueView delta = data.delta_value(delta_time);
             if (delta.has_value()) { return delta; }
@@ -1040,7 +1075,8 @@ namespace hgraph
             if (const auto *fl = detail::target_link_storage(endpoint); fl != nullptr)
             {
                 if ((evaluation_time_ != MIN_DT && sampled_through_chain(fl, evaluation_time_)) ||
-                    fl->tracking.last_modified_time > data.last_modified_time() ||
+                    sampled_rebind_in_cycle(fl->tracking.last_modified_time, MIN_DT,
+                                            data.last_modified_time(), evaluation_time_) ||
                     (evaluation_time_ != MIN_DT && structural_sample_time(fl) == evaluation_time_))
                 {
                     return true;
@@ -1051,7 +1087,8 @@ namespace hgraph
         // stamped the producer at the same evaluation time.
         return link != nullptr &&
                ((evaluation_time_ != MIN_DT && sampled_through_chain(link, evaluation_time_)) ||
-                link->tracking.last_modified_time > data.last_modified_time() ||
+                sampled_rebind_in_cycle(link->tracking.last_modified_time, MIN_DT,
+                                        data.last_modified_time(), evaluation_time_) ||
                 (evaluation_time_ != MIN_DT &&
                  ancestor_structural_sample_time(data_.raw_data, link, data_.target_path_node()) == evaluation_time_));
     }
