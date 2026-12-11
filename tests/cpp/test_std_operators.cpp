@@ -383,6 +383,16 @@ namespace
         }
     };
 
+    struct TupleToFixedEmptyTslGraph
+    {
+        static constexpr auto name = "tuple_to_fixed_empty_tsl_graph";
+
+        static Port<TSL<TS<Int>, 0>> compose(Wiring &w, Port<TS<HomogeneousTuple<Int>>> ts)
+        {
+            return wire<stdlib::convert, TSL<TS<Int>, 0>>(w, ts);
+        }
+    };
+
     struct SetToVariadicTupleGraph
     {
         static constexpr auto name = "set_to_variadic_tuple_graph";
@@ -975,6 +985,36 @@ namespace
         static Port<TSL<TS<Str>, 3>> compose(Wiring &w, Port<TS<Str>> s)
         {
             return wire<stdlib::split, TSL<TS<Str>, 3>>(w, s, Str{","});
+        }
+    };
+
+    /** The default split target: ``tuple[str, ...]``. */
+    struct SplitToTupleGraph
+    {
+        static constexpr auto  name = "split_to_tuple_graph";
+        static Port<TS<HomogeneousTuple<Str>>> compose(Wiring &w, Port<TS<Str>> s, Scalar<"separator", Str> separator)
+        {
+            return wire<stdlib::split, TS<HomogeneousTuple<Str>>>(w, s, separator.value());
+        }
+    };
+
+    /** A fixed tuple target of two strings. */
+    struct SplitToTuplePairGraph
+    {
+        static constexpr auto  name = "split_to_tuple_pair_graph";
+        static Port<TS<FixedTuple<Str, Str>>> compose(Wiring &w, Port<TS<Str>> s, Scalar<"separator", Str> separator)
+        {
+            return wire<stdlib::split, TS<FixedTuple<Str, Str>>>(w, s, separator.value());
+        }
+    };
+
+    /** A fixed tuple target of one: it never searches for the separator. */
+    struct SplitToTupleSingleGraph
+    {
+        static constexpr auto  name = "split_to_tuple_single_graph";
+        static Port<TS<FixedTuple<Str>>> compose(Wiring &w, Port<TS<Str>> s, Scalar<"separator", Str> separator)
+        {
+            return wire<stdlib::split, TS<FixedTuple<Str>>>(w, s, separator.value());
         }
     };
 
@@ -4150,6 +4190,15 @@ TEST_CASE("std operators: replace honours the Python replacement template")
         CHECK_OUTPUT(replaced("(a)", "\\\\", "a"), values<Str>(Str{"\\"}));
         // Three octal digits are a character; one or two are a group.
         CHECK_OUTPUT(replaced("(a)", "\\012", "a"), values<Str>(Str{"\n"}));
+        // An octal escape is a character, written as UTF-8: ASCII is one
+        // byte, U+0080..U+00FF two, never the raw code-point byte.
+        CHECK_OUTPUT(replaced("(a)", "\\101", "a"), values<Str>(Str{"A"}));
+        CHECK_OUTPUT(replaced("(a)", "\\177", "a"), values<Str>(Str{"\x7f"}));
+        CHECK_OUTPUT(replaced("(a)", "\\200", "a"), values<Str>(Str{"\xc2\x80"}));
+        CHECK_OUTPUT(replaced("(a)", "[\\351]", "a"), values<Str>(Str{"[\xc3\xa9]"}));
+        CHECK_OUTPUT(replaced("(a)", "\\377", "a"), values<Str>(Str{"\xc3\xbf"}));
+        // A leading zero takes at most two more digits: \035 then '1'.
+        CHECK_OUTPUT(replaced("(a)", "\\0351", "a"), values<Str>(Str{"\x1d" "1"}));
         // A backslash before a non-alphanumeric stays two characters.
         CHECK_OUTPUT(replaced("(a)", "\\-", "a"), values<Str>(Str{"\\-"}));
     }
@@ -4658,6 +4707,15 @@ TEST_CASE("std operators: convert rebuilds a homogeneous fixed tuple as a variad
 
     CHECK_OUTPUT(eval_node<FixedToVariadicTupleGraph>(values<Value>(input.build())),
                  values<Value>(int_tuple({Int{3}, Int{5}})));
+}
+
+TEST_CASE("std operators: convert publishes the first empty tuple as a fixed-empty TSL")
+{
+    stdlib::register_standard_operators();
+
+    const auto empty = int_tuple({});
+    CHECK_OUTPUT(eval_node<TupleToFixedEmptyTslGraph>(values<Value>(none, empty, empty)),
+                 values<Value>(none, list_delta<TS<Int>>({}), none));
 }
 
 TEST_CASE("std operators: Arrow Series arithmetic and access use public typed wiring")
@@ -5519,6 +5577,57 @@ TEST_CASE("std operators: date component operators extract day month year and ex
                                list_delta<TS<Int>>({{2, 2}}),
                                list_delta<TS<Int>>({{1, 2}}),
                                list_delta<TS<Int>>({{0, 2025}})));
+}
+
+namespace
+{
+    [[nodiscard]] Value str_tuple(std::initializer_list<Str> values)
+    {
+        const auto *meta = scalar_descriptor<HomogeneousTuple<Str>>::value_meta();
+        const auto binding = ValuePlanFactory::instance().type_for(scalar_descriptor<Str>::value_meta());
+        ListBuilder builder{binding};
+        for (const Str &value : values) { builder.push_back(value); }
+        ListStorage storage = builder.build_storage();
+        return Value{compact_list_type(binding, *meta), &storage};
+    }
+
+    [[nodiscard]] Value str_pair(Str first, Str second)
+    {
+        Value value{ValuePlanFactory::instance().type_for(scalar_descriptor<FixedTuple<Str, Str>>::value_meta())};
+        auto tuple = value.as_tuple().begin_mutation();
+        tuple.at(0).checked_mutable_as<Str>() = std::move(first);
+        tuple.at(1).checked_mutable_as<Str>() = std::move(second);
+        return value;
+    }
+}  // namespace
+
+TEST_CASE("std operators: tuple split rejects an empty separator")
+{
+    stdlib::register_standard_operators();
+    const auto rejected = Catch::Matchers::ContainsSubstring("split: separator must not be empty");
+
+    // The fixed targets come first: before the fix they returned wrong parts,
+    // while the default target never terminated.
+    CHECK_THROWS_WITH(eval_node<SplitToTuplePairGraph>(values<Str>(Str{"abc"}), Str{}), rejected);
+    CHECK_THROWS_WITH(eval_node<SplitToTupleSingleGraph>(values<Str>(Str{"abc"}), Str{}), rejected);
+    CHECK_THROWS_WITH(eval_node<SplitToTupleGraph>(values<Str>(Str{"abc"}), Str{}), rejected);
+    CHECK_THROWS_WITH(eval_node<SplitToTupleGraph>(values<Str>(Str{}), Str{}), rejected);
+}
+
+TEST_CASE("std operators: tuple split keeps its parts for a non-empty separator")
+{
+    stdlib::register_standard_operators();
+
+    CHECK_OUTPUT(eval_node<SplitToTupleGraph>(
+                     values<Str>(Str{"a::b::c"}, Str{"::a::"}, Str{"x"}, Str{}), Str{"::"}),
+                 values<Value>(str_tuple({"a", "b", "c"}), str_tuple({"", "a", ""}),
+                               str_tuple({"x"}), str_tuple({""})));
+
+    // A fixed target keeps the remainder in the last slot and rejects too few parts.
+    CHECK_OUTPUT(eval_node<SplitToTuplePairGraph>(values<Str>(Str{"a::b::c"}, Str{"a::"}), Str{"::"}),
+                 values<Value>(str_pair("a", "b::c"), str_pair("a", "")));
+    CHECK_THROWS_WITH(eval_node<SplitToTuplePairGraph>(values<Str>(Str{"abc"}), Str{"::"}),
+                      Catch::Matchers::ContainsSubstring("split: input does not produce the fixed tuple arity"));
 }
 
 TEST_CASE("std operators: the split target's shape chooses its arity contract")

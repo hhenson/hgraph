@@ -38,6 +38,14 @@ def test_convert_tuple_to_tsl():
     assert eval_node(g, [(1, 2)]) == [{0: 1, 1: 2}]
 
 
+def test_convert_empty_tuple_to_fixed_empty_tsl_publishes_once():
+    @graph
+    def g(a: TS[Tuple[int, ...]]) -> TSL[TS[int], Size[0]]:
+        return convert[TSL[TS[int], Size[0]]](a)
+
+    assert eval_node(g, [None, (), ()]) == [None, {}, None]
+
+
 def test_convert_tuple_to_bare_tsl():
     @graph
     def g(a: TS[Tuple[int, int]]) -> TSL[TS[int], Size[2]]:

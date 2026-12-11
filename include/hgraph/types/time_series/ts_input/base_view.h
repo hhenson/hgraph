@@ -295,6 +295,7 @@ namespace hgraph
         void as_window() const && = delete;
 
       private:
+        friend class GraphView;
         friend class TSInput;
         friend TSOutputView detail::declared_source_view(
             TSInputView &, TSOutputView, const TSValueTypeMetaData *);

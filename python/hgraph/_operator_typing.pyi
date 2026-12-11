@@ -6183,7 +6183,7 @@ rekey: _rekey_Operator
 class _replace_Operator(_Protocol):
     """Replace regular-expression matches in each input string.
 
-    The replacement template follows Python's ``re.sub``, which is the released implementation: a capture is ``\\1`` or ``\\g<1>``, the whole match is ``\\g<0>``, ``\\\\`` is a literal backslash, the usual string escapes are processed, and ``$`` is an ordinary character. A reference to a group the pattern does not define is an error, as is a named group, which ECMAScript regular expressions cannot declare.
+    The replacement template follows Python's ``re.sub``, which is the released implementation: a capture is ``\\1`` or ``\\g<1>``, the whole match is ``\\g<0>``, ``\\\\`` is a literal backslash, the usual string escapes are processed, and ``$`` is an ordinary character. An octal escape such as ``\\351`` is the character with that code point, written as UTF-8. A reference to a group the pattern does not define is an error, as is a named group, which ECMAScript regular expressions cannot declare.
 
     Parameters
     ~~~~~~~~~~
@@ -6906,7 +6906,7 @@ class _split_Operator(_Protocol):
        String to split.
 
     ``separator`` : scalar; ``str``
-       Wiring-time separator; it is fixed for the graph's lifetime.
+       Wiring-time separator; it is fixed for the graph's lifetime. An empty separator raises when the node evaluates.
 
     Returns
     ~~~~~~~

@@ -1,3 +1,4 @@
+import re
 from typing import Tuple
 
 from hgraph import match_
@@ -47,6 +48,17 @@ def test_match():
 def test_replace():
     assert eval_node(replace, ["a"], ["z"], ["abcabcabc"]) == ["zbczbczbc"]
     assert eval_node(replace, ["^a"], ["z"], ["abcabcabc"]) == ["zbcabcabc"]
+
+
+@pytest.mark.parametrize(
+    "repl",
+    [r"\101", r"\177", r"\200", r"[\351]", r"\377", r"\0351", r"x\351\1y"],
+)
+def test_replace_octal_escape_is_a_character(repl):
+    # An octal escape names a character, as in re.sub; a non-ASCII one must
+    # come back as that character, not as a raw byte.
+    expected = re.sub("(a)", repl, "bab")
+    assert eval_node(replace, ["(a)"], [repl], ["bab"]) == [expected]
 
 
 def test_split():
@@ -103,6 +115,23 @@ def test_split_target_shape_chooses_the_arity_contract():
         {0: "a", 1: "b", 2: "c"},
         {0: "x", 1: REMOVE, 2: REMOVE},
     ]
+
+
+def test_split_tuple_targets_reject_an_empty_separator():
+    """The default and fixed tuple targets share the TSL target's separator check (#2028)."""
+    import pytest
+
+    @graph
+    def variadic(s: TS[str], separator: str) -> TS[Tuple[str, ...]]:
+        return split(s, separator)
+
+    @graph
+    def pair(s: TS[str], separator: str) -> TS[Tuple[str, str]]:
+        return split[TS[Tuple[str, str]]](s, separator)
+
+    for g in (pair, variadic):
+        with pytest.raises(Exception, match="separator must not be empty"):
+            eval_node(g, ["abc"], "")
 
 
 def test_join():
