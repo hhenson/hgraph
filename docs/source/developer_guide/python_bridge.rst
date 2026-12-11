@@ -300,8 +300,8 @@ or a Python-owned Bundle instance, kept by identity. Any other source leaves
 the cache empty.
 
 Native writes invalidate the inline cache, and a Python read lazily fills an
-empty cache after converting the native value. The holder is destroyed with the output's normal planned storage, so
-nested graph deletion, slot reuse, exceptions, and run teardown all follow the
+empty cache after converting the native value. The holder is destroyed with the
+output's normal planned storage, so nested graph deletion, slot reuse, exceptions, and run teardown all follow the
 existing output lifetime protocol; no TLS lookup, per-tick hash probe, or
 node-stop cleanup hook is involved. Returning the same object is within
 contract because output values are immutable by graph semantics (mutating one
