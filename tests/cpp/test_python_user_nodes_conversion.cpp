@@ -17,6 +17,7 @@
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/python/bridge_state.h>
 #include <hgraph/python/conversion.h>
+#include <hgraph/python/ts_data_conversion.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/primitive_types.h>
@@ -47,6 +48,8 @@ namespace
     using hgraph::TypeRegistry;
     using hgraph::Value;
     using hgraph::ValuePlanFactory;
+    using hgraph::ValueStorageVariant;
+    using hgraph::python_bridge::apply_python_result;
     using hgraph::python_bridge::bundle_class_info_registry;
     using hgraph::python_bridge::delta_value_to_python;
     using hgraph::python_bridge::from_python;
@@ -456,6 +459,59 @@ TEST_CASE("python-user-nodes: the stdlib enums' conversions stay the module's", 
     hgraph::stdlib::register_standard_operators();
     const Value policy{hgraph::stdlib::DivideByZero::Nan};
     CHECK_THROWS_WITH(to_python(policy), Catch::Matchers::ContainsSubstring("no Python conversion is registered"));
+
+    CHECK_FALSE(module_loaded("_hgraph"));
+}
+
+TEST_CASE("python-user-nodes: a failed composite conversion leaves the published output unchanged",
+          "[python_user_nodes][conversion]")
+{
+    // hgraph#2043: both atomic write routes convert into the published slot
+    // and record the modification afterwards, so a conversion that fails part
+    // way must not have written anything.
+    ensure_interpreter();
+    auto &registry = TypeRegistry::instance();
+    for (const auto *value_schema : {registry.tuple({int_meta(), int_meta()}), registry.fixed_list(int_meta(), 2)})
+    {
+        for (const auto storage : {ValueStorageVariant::Native, ValueStorageVariant::NativeWithPythonCache})
+        {
+            CAPTURE(value_schema->is_fixed_size(), static_cast<int>(storage));
+            TSOutput       output{*registry.ts(value_schema), storage};
+            const DateTime t1 = tick(1), t2 = tick(2), t3 = tick(3), t4 = tick(4);
+            apply_python_result(output.view(t1), nb::make_tuple(1, 2));
+
+            const auto check_published = [&](DateTime now) {
+                const auto view = output.view(now);
+                CHECK(view.data_view().last_modified_time() == t1);
+                CHECK_FALSE(view.modified());
+                // The native payload, then the (possibly retained) Python read.
+                const nb::object native = to_python(view.data_view().value());
+                CHECK(nb::cast<std::int64_t>(native[0]) == 1);
+                CHECK(nb::cast<std::int64_t>(native[1]) == 2);
+                const nb::object read = value_to_python(view.data_view());
+                CHECK(nb::cast<std::int64_t>(read[0]) == 1);
+                CHECK(nb::cast<std::int64_t>(read[1]) == 2);
+            };
+
+            // The first field converts and the second does not.
+            const nb::tuple bad = nb::make_tuple(3, "four");
+
+            // The result-apply route (the native atomic tier).
+            CHECK_THROWS(apply_python_result(output.view(t2), bad));
+            check_published(t2);
+
+            // The mutation route (``from_python_impl``).
+            CHECK_THROWS([&] {
+                auto mutation = output.view(t3).begin_mutation(t3);
+                static_cast<void>(from_python(mutation, bad));
+            }());
+            check_published(t3);
+
+            apply_python_result(output.view(t4), nb::make_tuple(5, 6));
+            CHECK(output.view(t4).data_view().last_modified_time() == t4);
+            CHECK(nb::cast<std::int64_t>(value_to_python(output.view(t4).data_view())[1]) == 6);
+        }
+    }
 
     CHECK_FALSE(module_loaded("_hgraph"));
 }

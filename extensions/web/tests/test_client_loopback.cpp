@@ -287,9 +287,15 @@ struct ClientLoopbackGraph {
   static Port<HttpCallResult> compose(Wiring &w) {
     const auto server_path = service::path("web-loopback-server");
     const auto client_path = service::path("web-loopback-client");
+    // Bind only once the route sinks have installed /echo/{name} and /live
+    // (#2085): both sinks run in one cycle, so a stats sample carrying a
+    // non-zero port reaches the triggers in a later cycle with both routes
+    // live. Binding at start let a slow first cycle publish the port while
+    // the routes were still missing, and the client call answered 404.
     register_server(w, server_path,
                     server_config()
                         .port(0)
+                        .bind_deferred(true)
                         .request_timeout(2'000ms)
                         .stats_interval(50ms)
                         .build());

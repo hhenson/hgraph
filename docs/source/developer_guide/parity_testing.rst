@@ -324,6 +324,14 @@ remain ordinary compatibility or fixed coverage.  This keeps overload, churn,
 branch lifecycle, service, and reduction coverage while reserving random
 examples for previously unruled behavior.
 
+The generator's own tests treat reachability and sampling separately.  That
+a template can produce a value (an operation, a policy, a zero divisor) is
+asserted by searching for it alone, with a derandomized ``hypothesis.find``
+over the template's strategy.  It is never read off one seeded sample: which
+values a fixed sample draws changes with the Hypothesis release (6.171.0's
+seed-41 sample of 256 scalar operator recipes drew no ``floordiv``, #2084).
+Seeded samples check only properties every recipe must have.
+
 Coverage is semantic rather than only line-based.  Reports count templates,
 time-series shapes, scalar types, operator families, topology, lifecycle
 events, tick lengths, and feature pairs.  They also compare the template

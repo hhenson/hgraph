@@ -451,6 +451,11 @@ direct reference and through ``ordered_reduce`` (owner ruling on hgraph#1932).
 When a fixed-list or bundle follower is itself withdrawn, it also reports no
 public delta, including removals from its keyed children (hgraph_spec#183).
 A keyed child bound through its own reference follows the keyed rules.
+The delta of an assembled parent follows its children. A withdrawn set or
+dictionary child has an entry with its removals. Any other withdrawn child has
+no entry, although its link's withdrawal stamp still modifies a parent that
+stays valid (`TS-17`_, hgraph#2058). The C++ projection decides this in
+``input_child_modified_for_parent_time``.
 
 A direct ``REF<TSW>`` or dynamic ``REF<TSL>``, with no reduce, used to read
 invalid and *modified*, and the window published an empty replacement
