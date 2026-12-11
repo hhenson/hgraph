@@ -1,4 +1,5 @@
-from hgraph import (REMOVE, NodeError, Removed, TSD, TS, TSB, TSS, TimeSeriesSchema,
+from hgraph import (MIN_ST, MIN_TD, REMOVE, SCHEDULER, EvaluationClock, NodeError,
+                    Removed, TSD, TS, TSB, TSS, TimeSeriesSchema,
                     TryExceptResult, TryExceptTsdMapResult, compute_node, exception_time_series,
                     combine, graph, if_, map_, sink_node, switch_, try_except)
 from hgraph.test import eval_node
@@ -27,6 +28,49 @@ def test_mapped_python_child_errors_are_keyed_and_erased_with_the_child():
     assert "division by zero" in result[1][1]
     assert result[2] is None
     assert result[3] == {1: REMOVE}
+
+
+def test_captured_map_child_failure_preserves_a_later_alarm():
+    callbacks = []
+
+    @compute_node
+    def fail_on_alarm(value: TS[int], _scheduler: SCHEDULER = None) -> TS[int]:
+        if _scheduler.is_scheduled_now:
+            raise RuntimeError("alarm failure")
+        _scheduler.schedule(3 * MIN_TD)
+        return value.value
+
+    @compute_node
+    def later_alarm(trigger: TS[int], _scheduler: SCHEDULER = None,
+                    _clock: EvaluationClock = None) -> TS[int]:
+        if trigger.modified:
+            _scheduler.schedule(5 * MIN_TD)
+        else:
+            assert _scheduler.is_scheduled_now
+        offset = (_clock.evaluation_time - MIN_ST) // MIN_TD
+        callbacks.append(offset)
+        return offset
+
+    @graph
+    def child(value: TS[int]) -> TS[int]:
+        return later_alarm(fail_on_alarm(value))
+
+    class MappedAlarmResult(TimeSeriesSchema):
+        out: TSD[int, TS[int]]
+        errors: TSD[int, TS[NodeError]]
+
+    @graph
+    def protected(value: TSD[int, TS[int]]) -> TSB[MappedAlarmResult]:
+        mapped = map_(child, value)
+        return combine[TSB[MappedAlarmResult]](out=mapped, errors=exception_time_series(mapped))
+
+    result = eval_node(protected, [{17: 42}])
+
+    assert callbacks == [0, 5]
+    assert len(result) == 6
+    assert result[3]["errors"].keys() == {17}
+    assert "alarm failure" in result[3]["errors"][17].error_msg
+    assert result[5]["out"] == {17: 5}
 
 
 def test_try_except_wraps_python_value_graph():
