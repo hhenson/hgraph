@@ -668,3 +668,85 @@ TEST_CASE("python-user-nodes: a keyed TSD update with pooled keys lands on the k
     CHECK(nb::cast<std::int64_t>(value[heartbeat]) == 5);
     CHECK(nb::cast<std::int64_t>(value[created]) == 2);
 }
+
+TEST_CASE("python-user-nodes: a composite or fixed list with pooled polymorphic children stages in its own layout",
+          "[python_user_nodes][conversion]")
+{
+    // hgraph#2042: the staged copy of a multi-child import was allocated as
+    // ``Value{binding}``, the owning representation, while the fill used the
+    // graph realization's offsets and child bindings and the commit moved it
+    // through the graph plan. The atomic import of a tuple, a bundle or a fixed
+    // list holding a pooled polymorphic child therefore wrote one layout and
+    // read another.
+    ensure_interpreter();
+    const auto family      = pooled_event_family();
+    const auto realization = hgraph::TypeRealizationSnapshot::capture(
+        TypeRegistry::instance(), hgraph::TypeRealizationOptions{
+                                      .polymorphic_compound_storage =
+                                          hgraph::PolymorphicCompoundStoragePolicy::Pooled});
+    hgraph::TypeRealizationScope             realization_scope{realization.get()};
+    const hgraph::GraphValueRealizationScope graph_storage;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *tuple_schema  = registry.tuple({family.event, int_meta()});
+    const auto *bundle_schema = registry.bundle("PooledEventEnvelope", {{"item", family.event}, {"count", int_meta()}});
+    const auto *list_schema   = registry.fixed_list(family.event, 2);
+
+    // The realization must differ from the owning one, or the case proves nothing.
+    for (const auto *schema : {tuple_schema, bundle_schema, list_schema})
+    {
+        const auto graph = realization->graph_type_for(schema);
+        REQUIRE(graph);
+        REQUIRE(hgraph::value_owning_type(graph) != graph);
+    }
+
+    const nb::object heartbeat = heartbeat_object(family, "h");
+    const nb::object created   = created_object(family, "c");
+
+    const auto check_event = [](const nb::object &read, const nb::object &expected) {
+        CHECK(read.type().is(expected.type()));
+        CHECK(read.equal(expected));
+    };
+
+    SECTION("tuple")
+    {
+        TSOutput output{*registry.ts(tuple_schema)};
+        const DateTime t1 = tick(1), t2 = tick(2);
+        apply_python_result(output.view(t1), nb::make_tuple(created, 7));
+        nb::object read = value_to_python(output.view(t1).data_view());
+        check_event(read[0], created);
+        CHECK(nb::cast<std::int64_t>(read[1]) == 7);
+        apply_python_result(output.view(t2), nb::make_tuple(heartbeat, 8));
+        read = value_to_python(output.view(t2).data_view());
+        check_event(read[0], heartbeat);
+        CHECK(nb::cast<std::int64_t>(read[1]) == 8);
+    }
+
+    SECTION("bundle")
+    {
+        TSOutput output{*registry.ts(bundle_schema)};
+        const DateTime t1 = tick(1);
+        nb::dict       source;
+        source["item"]  = created;
+        source["count"] = 3;
+        apply_python_result(output.view(t1), source);
+        const nb::object read = value_to_python(output.view(t1).data_view());
+        check_event(read["item"], created);
+        CHECK(nb::cast<std::int64_t>(read["count"]) == 3);
+    }
+
+    SECTION("fixed list")
+    {
+        TSOutput output{*registry.ts(list_schema)};
+        const DateTime t1 = tick(1), t2 = tick(2);
+        apply_python_result(output.view(t1), nb::make_tuple(created, heartbeat));
+        nb::object read = value_to_python(output.view(t1).data_view());
+        check_event(read[0], created);
+        check_event(read[1], heartbeat);
+        // A failed conversion leaves the published value untouched.
+        CHECK_THROWS(apply_python_result(output.view(t2), nb::make_tuple(heartbeat, 5)));
+        read = value_to_python(output.view(t2).data_view());
+        check_event(read[0], created);
+        check_event(read[1], heartbeat);
+    }
+}
