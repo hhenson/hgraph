@@ -1,12 +1,16 @@
+#include <hgraph/types/value/value_builder.h>
+
 #include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/primitive_types.h>
 #include <hgraph/types/static_schema.h>
 #include <hgraph/types/value/mutable_container_ops.h>
 #include <hgraph/types/value/specialized_views.h>
-#include <hgraph/types/value/value_builder.h>
 
 #include <catch2/catch_test_macros.hpp>
+
+#include <stdexcept>
+#include <vector>
 
 namespace polymorphic_value_builder_repro
 {
@@ -15,8 +19,36 @@ namespace polymorphic_value_builder_repro
     };
 }
 
+namespace
+{
+    struct RejectingCopy
+    {
+        bool reject_copy{false};
+
+        RejectingCopy() = default;
+        RejectingCopy(const RejectingCopy &other) { *this = other; }
+
+        RejectingCopy &operator=(const RejectingCopy &other)
+        {
+            if (other.reject_copy) { throw std::runtime_error("test element rejects copying"); }
+            reject_copy = other.reject_copy;
+            return *this;
+        }
+    };
+}
+
 namespace hgraph
 {
+    template <>
+    struct scalar_descriptor<RejectingCopy>
+    {
+        [[nodiscard]] static constexpr bool is_concrete() noexcept { return true; }
+        [[nodiscard]] static const ValueTypeMetaData *value_meta()
+        {
+            return TypeRegistry::instance().register_scalar<RejectingCopy>("tests.value_builder.RejectingCopy");
+        }
+    };
+
     template <>
     struct scalar_descriptor<polymorphic_value_builder_repro::Event>
     {
@@ -99,6 +131,111 @@ namespace
         CHECK(concrete.as_bundle().field("event_id").checked_as<Str>() ==
               Str{expected_id});
     }
+}
+
+TEST_CASE("typed value builders convert mapped container arguments", "[value-builders]")
+{
+    using namespace hgraph;
+    using Row = std::vector<Int>;
+    const Row first{1, 2};
+    const Row second{3, 4, 5};
+    const Row third{};
+    const Value boxed_first{first};
+    const Value direct_key{Int{7}};
+
+    SECTION("list appends mapped elements")
+    {
+        ListBuilder builder{boxed_first.binding()};
+        builder.push_back(first);
+        builder.push_back(second);
+        const Value result = builder.build();
+        REQUIRE(result.as_list().size() == 2);
+        CHECK(result.as_list().at(0).checked_as<Row>() == first);
+        CHECK(result.as_list().at(1).checked_as<Row>() == second);
+    }
+
+    SECTION("cyclic buffer replaces the oldest mapped element")
+    {
+        CyclicBufferBuilder builder{boxed_first.binding(), 2};
+        builder.push_back(first);
+        builder.push_back(second);
+        builder.push_back(third);
+        const Value result = builder.build();
+        REQUIRE(result.as_cyclic_buffer().size() == 2);
+        CHECK(result.as_cyclic_buffer().front().checked_as<Row>() == second);
+        CHECK(result.as_cyclic_buffer().back().checked_as<Row>() == third);
+    }
+
+    SECTION("queue preserves mapped elements in order")
+    {
+        QueueBuilder builder{boxed_first.binding(), 2};
+        builder.push(first);
+        builder.push(second);
+        CHECK_THROWS_AS(builder.push(third), std::overflow_error);
+        const Value result = builder.build();
+        REQUIRE(result.as_queue().size() == 2);
+        CHECK(result.as_queue().front().checked_as<Row>() == first);
+        CHECK(result.as_queue().back().checked_as<Row>() == second);
+    }
+
+    SECTION("set deduplicates mapped elements")
+    {
+        SetBuilder builder{boxed_first.binding()};
+        CHECK(builder.insert(first));
+        CHECK_FALSE(builder.insert(Row{1, 2}));
+        CHECK(builder.insert(second));
+        const Value result = builder.build();
+        CHECK(result.as_set().size() == 2);
+        CHECK(result.as_set().contains(boxed_first.view()));
+        CHECK(result.as_set().contains(Value{second}.view()));
+    }
+
+    SECTION("map accepts a mapped key and value")
+    {
+        MapBuilder builder{boxed_first.binding(), boxed_first.binding()};
+        builder.set_item(first, second);
+        builder.set_item(Row{1, 2}, third);
+        const Value result = builder.build();
+        CHECK(result.as_map().size() == 1);
+        CHECK(result.as_map().at(boxed_first.view()).checked_as<Row>() == third);
+    }
+
+    SECTION("map accepts a mapped key with a direct value")
+    {
+        MapBuilder builder{boxed_first.binding(), direct_key.binding()};
+        builder.set_item(first, Int{42});
+        const Value result = builder.build();
+        CHECK(result.as_map().at(boxed_first.view()).checked_as<Int>() == 42);
+    }
+
+    SECTION("map accepts a mapped value with a direct key")
+    {
+        MapBuilder builder{direct_key.binding(), boxed_first.binding()};
+        builder.set_item(Int{7}, first);
+        builder.set_item(direct_key.as_atomic(), second);
+        const Value result = builder.build();
+        CHECK(result.as_map().size() == 1);
+        CHECK(result.as_map().at(direct_key.view()).checked_as<Row>() == second);
+    }
+}
+
+TEST_CASE("bounded queue rejects mapped rows before copying their elements", "[value-builders]")
+{
+    using namespace hgraph;
+    using Row = std::vector<RejectingCopy>;
+    const Row empty;
+    const Value boxed_empty{empty};
+    QueueBuilder builder{boxed_empty.binding(), 1};
+    builder.push(empty);
+
+    Row rejected(1);
+    rejected.front().reject_copy = true;
+    REQUIRE_THROWS_AS(Value{rejected}, std::runtime_error);
+    CHECK_THROWS_AS(builder.push(rejected), std::overflow_error);
+
+    const Value result = builder.build();
+    REQUIRE(result.as_queue().size() == 1);
+    CHECK(result.as_queue().front().as_list().empty());
 }
 
 TEST_CASE("value builders convert concrete Bundle leaves into a declared polymorphic binding")

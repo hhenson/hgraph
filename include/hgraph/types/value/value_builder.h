@@ -4,10 +4,12 @@
 #include <hgraph/types/value/bundle_builder.h>
 #include <hgraph/types/value/compact_container_ops.h>
 #include <hgraph/types/value/compact_storage.h>
+#include <hgraph/types/value/native_value_impl.h>
 #include <hgraph/types/value/value.h>
 #include <hgraph/util/scope.h>
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -383,7 +385,8 @@ namespace hgraph
         template <typename T>
         void push_back(const T &value)
         {
-            push_back_copy(static_cast<const void *>(std::addressof(value)));
+            if constexpr (NativeMappedValue<T>) { push_back(Value{value}.view()); }
+            else { push_back_copy(static_cast<const void *>(std::addressof(value))); }
         }
 
         /** Append ``count`` default-constructed, set elements to be filled in
@@ -538,7 +541,8 @@ namespace hgraph
         template <typename T>
         void push_back(const T &value)
         {
-            push_back_copy(static_cast<const void *>(std::addressof(value)));
+            if constexpr (NativeMappedValue<T>) { push_back(Value{value}.view()); }
+            else { push_back_copy(static_cast<const void *>(std::addressof(value))); }
         }
 
         [[nodiscard]] std::size_t size() const noexcept { return accumulator_.size(); }
@@ -594,11 +598,7 @@ namespace hgraph
 
         void push_copy(const void *src)
         {
-            ensure_not_built();
-            if (max_capacity_ != 0 && accumulator_.size() >= max_capacity_)
-            {
-                throw std::overflow_error("QueueBuilder: bounded queue is full");
-            }
+            ensure_can_push();
             accumulator_.push_back_copy(src);
         }
 
@@ -606,18 +606,19 @@ namespace hgraph
             binding. */
         void push(const ValueView &value)
         {
-            ensure_not_built();
-            if (max_capacity_ != 0 && accumulator_.size() >= max_capacity_)
-            {
-                throw std::overflow_error("QueueBuilder: bounded queue is full");
-            }
+            ensure_can_push();
             accumulator_.push_back_from(element_binding_, value);
         }
 
         template <typename T>
         void push(const T &value)
         {
-            push_copy(static_cast<const void *>(std::addressof(value)));
+            if constexpr (NativeMappedValue<T>)
+            {
+                ensure_can_push();
+                accumulator_.push_back_from(element_binding_, Value{value}.view());
+            }
+            else { push_copy(static_cast<const void *>(std::addressof(value))); }
         }
 
         [[nodiscard]] std::size_t size() const noexcept { return accumulator_.size(); }
@@ -639,6 +640,15 @@ namespace hgraph
         }
 
       private:
+        void ensure_can_push() const
+        {
+            ensure_not_built();
+            if (max_capacity_ != 0 && accumulator_.size() >= max_capacity_)
+            {
+                throw std::overflow_error("QueueBuilder: bounded queue is full");
+            }
+        }
+
         void ensure_not_built() const
         {
             if (built_) { throw std::logic_error("QueueBuilder is single-use"); }
@@ -732,7 +742,8 @@ namespace hgraph
         template <typename T>
         bool insert(const T &value)
         {
-            return insert_copy(static_cast<const void *>(std::addressof(value)));
+            if constexpr (NativeMappedValue<T>) { return insert(Value{value}.view()); }
+            else { return insert_copy(static_cast<const void *>(std::addressof(value))); }
         }
 
         [[nodiscard]] bool contains(const void *src) const
@@ -895,8 +906,18 @@ namespace hgraph
         template <typename K, typename V>
         void set_item(const K &key, const V &value)
         {
-            set_item_copy(static_cast<const void *>(std::addressof(key)),
-                          static_cast<const void *>(std::addressof(value)));
+            if constexpr (NativeMappedValue<K> || NativeMappedValue<V>)
+            {
+                Value key_storage;
+                Value value_storage;
+                set_item(typed_item_view(key_binding_, key, key_storage),
+                         typed_item_view(value_binding_, value, value_storage));
+            }
+            else
+            {
+                set_item_copy(static_cast<const void *>(std::addressof(key)),
+                              static_cast<const void *>(std::addressof(value)));
+            }
         }
 
         [[nodiscard]] bool contains(const void *key) const { return find_slot(key).has_value(); }
@@ -960,6 +981,20 @@ namespace hgraph
         }
 
       private:
+        // The caller owns converted arguments until the view write returns.
+        // A direct argument already occupies storage for the supplied binding.
+        template <typename T>
+        static decltype(auto) typed_item_view(ValueTypeRef binding, const T &item, Value &storage)
+        {
+            if constexpr (NativeMappedValue<T>)
+            {
+                storage = Value{item};
+                return std::as_const(storage).view();
+            }
+            else if constexpr (std::derived_from<T, ValueView>) { return static_cast<const ValueView &>(item); }
+            else { return ValueView{binding, static_cast<const void *>(std::addressof(item))}; }
+        }
+
         void ensure_not_built() const
         {
             if (built_) { throw std::logic_error("MapBuilder is single-use"); }
