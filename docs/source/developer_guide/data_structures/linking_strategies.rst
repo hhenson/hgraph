@@ -189,7 +189,19 @@ detaches the observer set before it calls ``source_invalidated``, so the
 subscriber drops the handle whose tracking record is invalidating then
 and never unsubscribes through it again. Without that, a later ``REF``
 tick unsubscribes through a stale handle, which is a use-after-free once
-the branch slot is reused. After rebinding, the subscriber rereads the
+the branch slot is reused. Dropping the handle is not enough when the
+peer is a fixed ``TSL`` or ``TSB``: an expanded endpoint binds its child
+links past the forwarding peer, to the forwarded container's children,
+so the peer's own follower expiry never reaches them. The subscriber
+therefore walks the endpoint plan against the current reference and
+tears down each expanded subtree the reference routes through the
+invalidated peer. The walk reads the peer as already expired or as still
+naming the invalidating record, because the saved reference's lifetime
+guard and the subscriber observe the same record in no fixed order. A
+peered endpoint bound to the peer itself is left to the follower expiry.
+When the ``REF`` source itself is invalidated, the subscriber also
+unsubscribes from the remaining forwarding peers and tears down the
+whole endpoint, as at stop. After rebinding, the subscriber rereads the
 current reference because a child rebind can invalidate a sibling's
 peer. A live forwarding output stays observed while its current target
 is unavailable, so its next retarget wakes the subscriber. In an

@@ -2247,6 +2247,125 @@ TEST_CASE("A REF refresh leaves peers invalidated during rebinding detached", "[
     CHECK(forwarding.data_view().tracking().observers.empty());
 }
 
+namespace
+{
+    struct ExpandedPeerNotifications final : hgraph::Notifiable
+    {
+        std::size_t count{0};
+        void notify(hgraph::DateTime) override { ++count; }
+        void source_invalidated(const hgraph::TSDataTracking *) noexcept override {}
+    };
+
+    void set_indexed_child_value(hgraph::TSOutput &output, std::size_t index, int value, hgraph::DateTime time)
+    {
+        hgraph::Value stored{value};
+        auto mutation = output.view(time).indexed_child_at(index).begin_mutation(time);
+        REQUIRE(mutation.copy_value_from(stored.view()));
+    }
+}
+
+// hgraph#2051: a REF to a fixed TSL or TSB expands into child links. Behind a
+// forwarding peer those links bind to the forwarded container's children, so
+// the peer's own follower expiry never reaches them.
+TEST_CASE("An expanded REF projection detaches when its forwarding fixed-container peer expires", "[reference]")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *scalar = registry.ts(registry.register_scalar<std::int32_t>("int32"));
+    const auto *pair = registry.tsl(scalar, 2);
+    const auto *bundle = registry.tsb("ExpandedRefPeerExpiryBundle", {{"a", scalar}, {"b", scalar}});
+    const auto *pairs = registry.tsl(pair, 2);
+
+    // Nested: the peer is one item of a non-peered REF<TSL<TSL<TS, 2>, 2>>;
+    // its sibling names a live container and must stay bound.
+    enum class Shape { List, Bundle, Nested };
+    const auto shape = GENERATE(Shape::List, Shape::Bundle, Shape::Nested);
+    // Observers hear an invalidation in subscription order. With a placeholder
+    // removed first, the alternative is told before the saved REF expires.
+    const bool alternative_first = GENERATE(false, true);
+    CAPTURE(shape, alternative_first);
+
+    const auto *container = shape == Shape::Bundle ? bundle : pair;
+    const auto *requested = shape == Shape::Nested ? pairs : container;
+    const auto [start, tick] = sequential_times<2>();
+
+    TSOutput outer{*container}, sibling{*container};
+    TSOutput forwarding{TSEndpointSchema::peered(container)}, selected{registry.ref(requested)};
+    set_indexed_child_value(outer, 0, 10, start);
+    set_indexed_child_value(outer, 1, 20, start);
+    set_indexed_child_value(sibling, 0, 30, start);
+    set_indexed_child_value(sibling, 1, 40, start);
+    forwarding.view(start).bind_forwarding_target(outer.view(start));
+
+    ExpandedPeerNotifications placeholder;
+    if (alternative_first) { forwarding.data_view().subscribe(&placeholder); }
+    const TimeSeriesReference peer{forwarding.view(start)};
+    set_output_reference(selected,
+                         shape == Shape::Nested
+                             ? TimeSeriesReference::non_peered(requested, {peer, TimeSeriesReference{sibling.view(start)}})
+                             : peer,
+                         start);
+    const auto projected = selected.view(start).binding_for(*requested);
+    if (alternative_first) { forwarding.data_view().unsubscribe(&placeholder); }
+
+    const auto expanded = [&](DateTime time) -> TSOutputView {
+        auto view = projected.view(time);
+        if (shape == Shape::Nested) { return view.indexed_child_at(0); }
+        return view;
+    };
+    REQUIRE(expanded(start).indexed_child_at(0).value().checked_as<int>() == 10);
+    ExpandedPeerNotifications relayed;
+    expanded(start).indexed_child_at(0).data_view().subscribe(&relayed);
+
+    detail::invalidate_owned_ts_data_tree(forwarding.data_view().borrowed_ref());
+    REQUIRE(peer.is_empty());
+    CHECK(forwarding.data_view().tracking().observers.empty());
+
+    set_indexed_child_value(outer, 0, 11, tick);
+    CHECK(relayed.count == 0);
+    for (std::size_t index = 0; index < 2; ++index)
+    {
+        CHECK_FALSE(expanded(tick).indexed_child_at(index).valid());
+    }
+    if (shape == Shape::Nested)
+    {
+        const auto kept = projected.view(tick).indexed_child_at(1).indexed_child_at(0);
+        REQUIRE(kept.valid());
+        CHECK(kept.value().checked_as<int>() == 30);
+    }
+    expanded(tick).indexed_child_at(0).data_view().unsubscribe(&relayed);
+}
+
+// hgraph#2051: when the REF itself is invalidated (a REF slot retired while
+// the owning output lives) the alternative releases everything it holds.
+TEST_CASE("An expanded REF projection releases its peers when the REF source is invalidated", "[reference]")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *scalar = registry.ts(registry.register_scalar<std::int32_t>("int32"));
+    const auto *pair = registry.tsl(scalar, 2);
+    const auto [start, retire, tick] = sequential_times<3>();
+
+    TSOutput outer{*pair}, forwarding{TSEndpointSchema::peered(pair)}, selected{registry.ref(pair)};
+    set_indexed_child_value(outer, 0, 10, start);
+    set_indexed_child_value(outer, 1, 20, start);
+    forwarding.view(start).bind_forwarding_target(outer.view(start));
+    set_output_reference(selected, TimeSeriesReference{forwarding.view(start)}, start);
+    const auto projected = selected.view(start).binding_for(*pair);
+    REQUIRE(projected.view(start).indexed_child_at(0).value().checked_as<int>() == 10);
+
+    detail::invalidate_owned_ts_data_tree(selected.data_view().borrowed_ref());
+    for (std::size_t index = 0; index < 2; ++index)
+    {
+        CHECK_FALSE(projected.view(retire).indexed_child_at(index).valid());
+    }
+    // Drop the saved REF's own lifetime guard: only the alternative remains.
+    set_output_reference(selected, TimeSeriesReference::empty(), retire);
+    CHECK(forwarding.data_view().tracking().observers.empty());
+    set_indexed_child_value(outer, 0, 11, tick);
+    CHECK_FALSE(projected.view(tick).indexed_child_at(0).valid());
+}
+
 TEST_CASE("TimeSeriesReference: from-REF alternative expands non-peered fixed-list references")
 {
     using namespace hgraph;
