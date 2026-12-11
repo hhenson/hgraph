@@ -68,6 +68,32 @@ Pair = hg.TSL[hg.TS[int], hg.Size[2]]
 Positions = hg.TSL[hg.REF[hg.TS[int]], hg.Size[2]]
 
 
+@hg.compute_node(valid=("right",))
+def select_first(right: hg.TS[bool], a: hg.REF[hg.TS[int]], b: hg.REF[hg.TS[int]],
+                 sibling: hg.REF[hg.TS[int]]) -> Positions:
+    return {0: b.value if right.value else a.value, 1: sibling.value}
+
+
+def test_a_position_moved_to_an_unpublished_output_leaves_the_list_delta():
+    @hg.sink_node
+    def observe(items: hg.TSL[hg.TS[int], hg.Size[2]]):
+        observations.append(dict(items.delta_value))
+
+    @hg.graph
+    def run(right: hg.TS[bool], a: hg.TS[int], b: hg.TS[int], sibling: hg.TS[int]) -> hg.TS[str]:
+        items = select_first(right, a, b, sibling)
+        observe(items)
+        return hg.to_json(items, delta=True)
+
+    observations = []
+    assert hg.eval_node(run, [False, True, None], [1], [None, None, 3], [5, 6, None]) == [
+        '{"removed": [], "modified": {"0": 1, "1": 5}}',
+        '{"removed": [], "modified": {"1": 6}}',
+        '{"removed": [], "modified": {"0": 3}}',
+    ]
+    assert observations == [{0: 1, 1: 5}, {1: 6}, {0: 3}]
+
+
 def test_withdrawing_the_last_child_clears_the_assembled_list_observations():
     @hg.compute_node(active=("clock",), valid=("clock",))
     def inspect(clock: hg.TS[int], items: Pair) -> hg.TS[str]:
