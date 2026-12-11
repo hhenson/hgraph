@@ -676,6 +676,7 @@ void start_restored_switch(const NodeView &view, DateTime time) {
       view.as<SwitchNodeView>().internal_storage());
   if (GraphValue *active = storage.active_graph(); active != nullptr && active->has_value()) {
     active->view().start(time);
+    active->view().as_nested().propagate_schedule();
   }
 }
 

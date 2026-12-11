@@ -1,7 +1,7 @@
 // runtime/graph.h — the flattened, rank-ordered runtime graph: GraphBuilder /
 // GraphValue / GraphView plus the per-node schedule table, which is the ONLY
 // activation gate (input notification, node schedulers, schedule_on_start and
-// nested delegation all funnel into schedule_node). Scheduling invariants —
+// nested delegation all update this table). Scheduling invariants —
 // MIN_DT = never-scheduled sentinel, MAX_DT = idle, lazy cleanup — are
 // documented in docs/source/developer_guide/architecture.rst.
 #ifndef HGRAPH_RUNTIME_GRAPH_H
@@ -28,9 +28,11 @@ namespace spdlog
 namespace hgraph
 {
     class GraphBuilder;
+    class GraphCheckpointCoordinator;
     class GraphExecutorView;
     class GraphValue;
     class LifecycleObserverList;
+    class NodeScheduler;
     class NestedGraphView;
     class RootGraphView;
     class GraphView;
@@ -156,6 +158,14 @@ struct HGRAPH_CLASS_EXPORT GraphEdge
         [[nodiscard]] std::string_view name() const noexcept;
     };
 
+    /** Data-only inspection entry in the graph's planned schedule array. */
+    struct GraphNodeSchedule
+    {
+        DateTime notification{MIN_DT};
+        DateTime scheduler{MIN_DT};
+        DateTime children{MAX_DT};
+    };
+
     /** Type-erased graph operation table. */
     struct HGRAPH_CLASS_EXPORT GraphOps
     {
@@ -171,7 +181,6 @@ struct HGRAPH_CLASS_EXPORT GraphEdge
         bool (*evaluate_impl)(const void *context, const GraphView &graph, DateTime evaluation_time) = nullptr;
         void (*schedule_node_impl)(const void *context, const GraphView &graph, std::size_t node_index,
                                    DateTime when) = nullptr;
-
         bool (*started_impl)(const void *context, const void *memory) noexcept = nullptr;
         bool (*starting_impl)(const void *context, const void *memory) noexcept = nullptr;
         bool (*stopping_impl)(const void *context, const void *memory) noexcept = nullptr;
@@ -329,6 +338,12 @@ struct HGRAPH_CLASS_EXPORT GraphEdge
         [[nodiscard]] const GraphOps &ops() const;
 
       private:
+        friend class NodeScheduler;
+        friend class GraphCheckpointCoordinator;
+
+        /** Update only the node scheduler's contribution (``MIN_DT`` withdraws it). */
+        void set_scheduler_wake(std::size_t node_index, DateTime when) const;
+        [[nodiscard]] bool has_child_wake(std::size_t node_index, DateTime when) const;
         GraphPtr pointer_{};
     };
 
@@ -353,6 +368,8 @@ struct HGRAPH_CLASS_EXPORT GraphEdge
         explicit NestedGraphView(GraphView graph);
 
         [[nodiscard]] NodeView parent_node() const;
+        /** Publish this child's current deadline to its owning node. */
+        void propagate_schedule() const;
     };
 
     /**

@@ -985,6 +985,7 @@ MeshEntry &create_instance(const NodeView &view, const MeshNodeContext &context,
   entry.graph.view().start(evaluation_time);
   schedule_sampled_input_consumers(entry.graph.view(), evaluation_time,
                                    spec.child.input_bindings);
+  entry.graph.view().as_nested().propagate_schedule();
   add_mesh_evaluation_slot(storage, slot);
   rollback.release();
 
@@ -1359,13 +1360,9 @@ bool mesh_evaluate_impl(const void *, const NodeView &view,
 
   // Current-cycle observer callbacks can arrive after the queue was drained at
   // the start of a pass (for example while a new child samples valid config).
-  // Purge them before the minimum future deadline re-arms the mesh parent.
+  // Purge them before returning. Child deadlines are tracked by the graph.
   static_cast<void>(drain_due_mesh_schedules(storage, evaluation_time));
   storage.evaluation_candidates.reset();
-  if (!storage.child_schedule_queue.empty()) {
-    view.graph().schedule_node(view.node_index(),
-                               storage.child_schedule_queue.front().when);
-  }
   return true;
 }
 
@@ -1947,6 +1944,7 @@ void start_restored_mesh(const NodeView &view, DateTime time) {
     auto *entry = storage.entries.entry_at(slot);
     if (entry == nullptr) { continue; }
     const auto next = entry->graph.view().next_scheduled_time();
+    entry->graph.view().as_nested().propagate_schedule();
     if (next <= time) { storage.evaluation_candidates.set(slot); }
     else if (next != MAX_DT) { storage.push_pulled_child_schedule(next, entry->schedule_context); }
   }

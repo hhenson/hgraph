@@ -554,10 +554,7 @@ namespace hgraph
                 // Start hooks schedule before the graph reports to its observer.
                 const DateTime next = entry.graph.view().next_scheduled_time();
                 storage.note_schedule(index, next);
-                if (next != MAX_DT && next > evaluation_time)
-                {
-                    view.graph().schedule_node(view.node_index(), next);
-                }
+                entry.graph.view().as_nested().propagate_schedule();
             }
             storage.live_count = next_count;
             rollback.release();
@@ -712,10 +709,6 @@ namespace hgraph
                 // same zero after a switch between two empty collections.
                 sample_published_tail(view.output(evaluation_time));
                 storage.sample_tail_after_retarget = false;
-            }
-            if (!storage.future.empty())
-            {
-                view.graph().schedule_node(view.node_index(), storage.future.begin()->first);
             }
             return true;
         }
@@ -882,12 +875,12 @@ namespace hgraph
                 entry.future_when = MAX_DT;
                 auto child = entry.graph.view();
                 child.start(time);
+                child.as_nested().propagate_schedule();
                 // Whatever a restored link still has scheduled is not reported
                 // to the observer by start; pick it up once here.
                 if (const DateTime next = child.next_scheduled_time(); next != MAX_DT)
                 {
                     storage.note_schedule(index, next);
-                    view.graph().schedule_node(view.node_index(), next);
                 }
             }
         }

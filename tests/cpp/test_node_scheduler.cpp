@@ -12,11 +12,14 @@
 #include <hgraph/runtime/node_scheduler.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
+#include <hgraph/runtime/lifecycle_observer.h>
 #include <hgraph/util/date_time.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -142,7 +145,230 @@ namespace
             out.set(report);
         }
     };
+
+    struct WithdrawWakeSource
+    {
+        static constexpr bool schedule_on_start = true;
+
+        static void eval(NodeView node, NodeScheduler scheduler, Scalar<"action", Str> action,
+                         Scalar<"independent", Int> independent, Out<TS<Int>> out)
+        {
+            const auto offset = (scheduler.now() - MIN_ST) / MIN_TD;
+            const bool replace = action.value() == "replace";
+            if (offset == 0)
+            {
+                const auto original = scheduler.now() + MIN_TD * 3;
+                REQUIRE(scheduler.schedule(original, "alarm"));
+                REQUIRE(scheduler.has_tag("alarm"));
+                REQUIRE(scheduler.tag_time("alarm") == original);
+                if (independent.value() > 0)
+                {
+                    node.graph().schedule_node(node.node_index(), scheduler.now() + MIN_TD * independent.value());
+                }
+                if (replace) { REQUIRE(scheduler.schedule(MIN_TD * 5, "alarm")); }
+                else if (action.value() == "pop") { CHECK(scheduler.pop_tag("alarm") == original); }
+                else if (action.value() == "tag") { scheduler.un_schedule("alarm"); }
+                else if (action.value() == "next") { scheduler.un_schedule(); }
+                else { scheduler.reset(); }
+            }
+            const auto deadline = MIN_ST + MIN_TD * 5;
+            CHECK(scheduler.has_tag("alarm") == (replace && offset <= 5));
+            CHECK(scheduler.tag_time("alarm") == (replace && offset <= 5 ? deadline : MIN_DT));
+            CHECK(scheduler.tag_is_scheduled_now("alarm") == (replace && offset == 5));
+            CHECK(scheduler.is_scheduled_now() == (replace && offset == 5));
+            CHECK(scheduler.next_scheduled_time() == (replace && offset < 5 ? deadline : MIN_DT));
+            out.set(offset);
+        }
+    };
+
+    struct ReplaceStartWakeSource
+    {
+        static void start(NodeScheduler scheduler)
+        {
+            REQUIRE(scheduler.schedule(scheduler.now(), "alarm"));
+            REQUIRE(scheduler.schedule(MIN_TD * 2, "alarm"));
+        }
+
+        static void eval(NodeScheduler scheduler, Out<TS<Int>> out)
+        {
+            CHECK(scheduler.tag_is_scheduled_now("alarm"));
+            out.set((scheduler.now() - MIN_ST) / MIN_TD);
+        }
+    };
+
+    struct AlarmTrigger
+    {
+        static constexpr bool schedule_on_start = true;
+        static void eval(Out<TS<Int>> out) { out.set(Int{1}); }
+    };
+
+    struct AlarmOnInput
+    {
+        static void eval(In<"trigger", TS<Int>> trigger, NodeScheduler scheduler, Out<TS<Int>> out)
+        {
+            if (trigger.modified()) { REQUIRE(scheduler.schedule(MIN_TD * 3, "alarm")); }
+            out.set((scheduler.now() - MIN_ST) / MIN_TD);
+        }
+    };
+
+    struct InspectAlarmAfterNode : LifecycleObserver
+    {
+        std::vector<std::pair<DateTime, DateTime>> observations;
+
+        void on_after_node_evaluation(const NodeView &node) override
+        {
+            if (!node.has_scheduler()) { return; }
+            const auto graph = node.graph();
+            observations.emplace_back(graph.evaluation_time(), graph.node_scheduled_time(node.node_index()));
+        }
+    };
+
+    NodeBuilder record_schedule_callbacks(std::vector<DateTime> &calls, bool uses_scheduler,
+                                          std::span<GraphView> children = {})
+    {
+        NodeTypeMetaData schema;
+        schema.display_name = uses_scheduler ? "record_child_alarm" : "record_parent_wake";
+        schema.node_kind = NodeKind::PullSource;
+        schema.output_schema = ts_type<TS<Int>>();
+        schema.uses_scheduler = uses_scheduler;
+        NodeCallbacks callbacks;
+        callbacks.evaluate = [&calls, children](const NodeView &, DateTime now) {
+            calls.push_back(now);
+            for (const auto &child : children)
+                if (child.next_scheduled_time() == now) { REQUIRE(child.evaluate(now)); }
+        };
+        return NodeBuilder::native(std::move(schema), std::move(callbacks));
+    }
 }  // namespace
+
+TEST_CASE("node scheduler: withdrawing an alarm preserves independent graph wakes", "[scheduler]")
+{
+    using testing::values;
+    auto run = [](const Str &action, Int independent) {
+        return testing::eval_node<WithdrawWakeSource>(arg<"action">(action), arg<"independent">(independent));
+    };
+    CHECK_OUTPUT(run("replace", 0), values<Int>(0, std::nullopt, std::nullopt, std::nullopt, std::nullopt, 5));
+    CHECK_OUTPUT(run("replace", 3), values<Int>(0, std::nullopt, std::nullopt, 3, std::nullopt, 5));
+    CHECK_OUTPUT(run("replace", 6), values<Int>(0, std::nullopt, std::nullopt, std::nullopt, std::nullopt, 5, 6));
+    for (const char *action : {"pop", "tag", "next", "reset"})
+    {
+        CAPTURE(action);
+        CHECK_OUTPUT(run(action, 0), values<Int>(0));
+        CHECK_OUTPUT(run(action, 3), values<Int>(0, std::nullopt, std::nullopt, 3));
+        CHECK_OUTPUT(run(action, 5), values<Int>(0, std::nullopt, std::nullopt, std::nullopt, std::nullopt, 5));
+    }
+}
+
+TEST_CASE("node scheduler: replacing a tagged start-cycle alarm withdraws the first wake", "[scheduler]")
+{
+    CHECK_OUTPUT(testing::eval_node<ReplaceStartWakeSource>(), testing::values<Int>(std::nullopt, std::nullopt, 2));
+}
+
+TEST_CASE("node scheduler: after-evaluation mutations preserve the next live deadline", "[scheduler]")
+{
+    const auto original = base + MIN_TD * 3;
+    const auto replacement = base + MIN_TD * 5;
+    for (const bool cancel : {false, true})
+    {
+        CAPTURE(cancel);
+        InspectAlarmAfterNode observer;
+        GraphBuilder graph_builder;
+        graph_builder.add_node(NodeBuilder{}.implementation<AlarmTrigger>())
+            .add_node(NodeBuilder{}.implementation<AlarmOnInput>())
+            .add_edge(GraphEdge{.source_node = 0, .target_node = 1, .target_path = {0}});
+        GraphExecutorBuilder builder;
+        auto executor = builder.graph_builder(std::move(graph_builder)).mode(GraphExecutorMode::ExternallyDriven)
+            .end_time(base + MIN_TD * 10).add_lifecycle_observer(&observer).make_executor();
+        const auto engine = executor.view();
+        engine.start_external(base);
+        const auto graph = engine.graph();
+        REQUIRE(graph.next_scheduled_time() == base);
+        engine.engine_control().add_after_evaluation_notification([&] {
+            const auto node = graph.node_at(1);
+            NodeScheduler scheduler{node.scheduler_state(), node.graph_value(), node.node_index(), base};
+            REQUIRE(scheduler.tag_time("alarm") == original);
+            if (cancel) { scheduler.un_schedule("alarm"); }
+            else { REQUIRE(scheduler.schedule(replacement, "alarm")); }
+        });
+
+        REQUIRE(engine.step(base));
+        REQUIRE(graph.next_scheduled_time() == (cancel ? MAX_DT : replacement));
+        REQUIRE(observer.observations == std::vector{std::pair{base, original}});
+        if (!cancel)
+        {
+            REQUIRE(engine.step(replacement));
+            CHECK(observer.observations.back() == std::pair{replacement, MIN_DT});
+        }
+        CHECK(observer.observations.size() == (cancel ? 1 : 2));
+        CHECK(graph.next_scheduled_time() == MAX_DT);
+        engine.stop_external();
+    }
+}
+
+TEST_CASE("node scheduler: idle child withdrawal preserves parent and sibling wakes", "[scheduler]")
+{
+    const auto original = base + MIN_TD * 3;
+    const auto replacement = base + MIN_TD * 5;
+    for (const bool cancel : {false, true})
+    {
+        // Exercise each source of independent work and the scheduler-only case.
+        for (const bool parent_wake : {false, true})
+        for (const bool sibling_wake : {false, true})
+        {
+            CAPTURE(cancel, parent_wake, sibling_wake);
+            std::vector<DateTime> parent_calls, child_calls, sibling_calls;
+            std::array<GraphView, 2> children;
+            GraphBuilder graph_builder;
+            graph_builder.add_node(record_schedule_callbacks(parent_calls, false, children));
+            GraphExecutorBuilder builder;
+            auto executor = builder.graph_builder(std::move(graph_builder)).mode(GraphExecutorMode::ExternallyDriven)
+                .end_time(base + MIN_TD * 10).make_executor();
+            const auto engine = executor.view();
+            engine.start_external(base);
+            const auto graph = engine.graph();
+            const auto owner = graph.node_at(0);
+            GraphBuilder child_builder, sibling_builder;
+            child_builder.add_node(record_schedule_callbacks(child_calls, true));
+            sibling_builder.add_node(record_schedule_callbacks(sibling_calls, true));
+            auto child = child_builder.make_nested_graph(owner.pointer());
+            auto sibling = sibling_builder.make_nested_graph(owner.pointer());
+            children = {child.view(), sibling.view()};
+            for (const auto &nested : children) { nested.start(base); }
+            const auto alarm_node = children[0].node_at(0);
+            const auto sibling_node = children[1].node_at(0);
+            NodeScheduler alarm{alarm_node.scheduler_state(), &child, 0, base};
+            NodeScheduler sibling_alarm{sibling_node.scheduler_state(), &sibling, 0, base};
+
+            REQUIRE(alarm.schedule(original, "alarm"));
+            REQUIRE(graph.next_scheduled_time() == original);
+            if (parent_wake) { graph.schedule_node(owner.node_index(), original); }
+            if (sibling_wake) { REQUIRE(sibling_alarm.schedule(original, "sibling")); }
+            if (cancel) { alarm.un_schedule("alarm"); }
+            else { REQUIRE(alarm.schedule(replacement, "alarm")); }
+            const auto next = cancel ? MAX_DT : replacement;
+            REQUIRE(children[0].next_scheduled_time() == next);
+            REQUIRE(graph.next_scheduled_time() == (parent_wake || sibling_wake ? original : next));
+
+            std::vector<DateTime> expected_parent;
+            if (parent_wake || sibling_wake)
+            {
+                REQUIRE(engine.step(original));
+                expected_parent.push_back(original);
+            }
+            if (!cancel)
+            {
+                REQUIRE(engine.step(replacement));
+                expected_parent.push_back(replacement);
+            }
+            CHECK(parent_calls == expected_parent);
+            CHECK(child_calls == (cancel ? std::vector<DateTime>{} : std::vector{replacement}));
+            CHECK(sibling_calls == (sibling_wake ? std::vector{original} : std::vector<DateTime>{}));
+            CHECK(graph.next_scheduled_time() == MAX_DT);
+            for (const auto &nested : children) { nested.stop(); }
+            engine.stop_external();
+        }
+    }
+}
 
 TEST_CASE("node scheduler: a default (state-less) view is empty and refuses mutation")
 {

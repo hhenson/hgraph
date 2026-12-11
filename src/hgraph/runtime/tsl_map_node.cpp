@@ -282,6 +282,7 @@ namespace hgraph
                                                      entry_output_binding_mode(spec, child_spec));
             entry.graph.view().start(evaluation_time);
             schedule_sampled_input_consumers(entry.graph.view(), evaluation_time, child_spec.input_bindings);
+            entry.graph.view().as_nested().propagate_schedule();
             rollback.release();
         }
 
@@ -450,8 +451,6 @@ namespace hgraph
                             entry->index.view());
                     }
                 }
-                const DateTime next = child.next_scheduled_time();
-                if (next != MAX_DT && next > evaluation_time) { view.graph().schedule_node(view.node_index(), next); }
             }
             storage.resume_index = TslMapNodeStorage::npos;
             return true;
@@ -686,8 +685,11 @@ namespace hgraph
         void start_restored_tsl_map(const NodeView &view, DateTime time)
         {
             auto &storage = *MemoryUtils::cast<TslMapNodeStorage>(view.as<TslMapNodeView>().internal_storage());
-            for (std::size_t slot = 0; slot < storage.live_count; ++slot)
-                storage.entries.entry_at(slot)->graph.view().start(time);
+            for (std::size_t slot = 0; slot < storage.live_count; ++slot) {
+                const auto child = storage.entries.entry_at(slot)->graph.view();
+                child.start(time);
+                child.as_nested().propagate_schedule();
+            }
         }
 
         [[nodiscard]] DateTime live_tsl_map_schedule(const NodeView &view)

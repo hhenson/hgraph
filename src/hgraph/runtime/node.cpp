@@ -54,8 +54,13 @@ namespace hgraph
         require_state("restore_checkpoint");
         auto restored = checkpoint_state(image, now_);
         *state_ = std::move(restored);
-        if (graph_ != nullptr && !state_->pending_events().empty())
-            graph_->schedule_node(node_index_, state_->pending_events().front().first);
+        const auto events = state_->pending_events();
+        update_graph_wake(events.empty() ? MIN_DT : events.front().first);
+    }
+
+    void NodeScheduler::update_graph_wake(DateTime when) const
+    {
+        if (graph_ != nullptr) { graph_->view().set_scheduler_wake(node_index_, when); }
     }
 
     namespace
@@ -107,8 +112,10 @@ namespace hgraph
         const auto it = state_->tags.find(std::string{tag});
         if (it == state_->tags.end()) { return default_time; }
         const DateTime when = it->second;
-        if (!started_ || when != now_) { state_->erase_event({when, it->first}); }
+        const bool pending = !started_ || when != now_;
+        if (pending) { state_->erase_event({when, it->first}); }
         state_->tags.erase(it);
+        if (pending) { update_graph_wake(next_scheduled_time()); }
         return when;
     }
 
@@ -151,12 +158,9 @@ namespace hgraph
             }
         }
 
-        const auto events = state_->pending_events();
-        const DateTime prev_first = events.empty() ? MAX_DT : events.front().first;
         if (tag.has_value()) { state_->tags[*tag] = when; }  // only tagged events are indexed
         state_->insert_event({when, std::move(tag)});
-        const DateTime next = state_->pending_events().front().first;
-        if (graph_ != nullptr && next < prev_first) { graph_->schedule_node(node_index_, next); }
+        update_graph_wake(next_scheduled_time());
         return true;
     }
 
@@ -175,6 +179,7 @@ namespace hgraph
         if (next.second.has_value()) { state_->tags.erase(*next.second); }
         if (&next == &state_->pending_events().front()) { state_->pop_event(); }
         else { state_->erase_event(next); }
+        update_graph_wake(next_scheduled_time());
     }
 
     void NodeScheduler::reset() const
@@ -187,6 +192,7 @@ namespace hgraph
         }
         else { state_->clear_events(); }
         state_->tags.clear();
+        update_graph_wake(MIN_DT);
     }
 
     void NodeScheduler::advance() const
@@ -204,10 +210,7 @@ namespace hgraph
             }
             state_->pop_event();
         }
-        if (graph_ != nullptr && !state_->pending_events().empty())
-        {
-            graph_->schedule_node(node_index_, state_->pending_events().front().first);
-        }
+        update_graph_wake(next_scheduled_time());
     }
 
     NodeSchedulerState NodeScheduler::checkpoint_state(const NodeSchedulerCheckpoint &image, DateTime restart)
@@ -1396,19 +1399,9 @@ namespace hgraph
                 }
             }
 
-            if (has_scheduler)
+            if (scheduled_now)
             {
-                auto         &graph = *view.graph_value();
-                NodeScheduler sched{*scheduler, &graph, view.node_index(), evaluation_time};
-                if (scheduled_now)
-                {
-                    sched.advance();  // consume the fired event(s) and re-arm the next
-                }
-                else if (sched.is_scheduled())
-                {
-                    // Ran for another reason (an input ticked): just re-arm the timer.
-                    graph.schedule_node(view.node_index(), sched.next_scheduled_time());
-                }
+                NodeScheduler{*scheduler, view.graph_value(), view.node_index(), evaluation_time}.advance();
             }
             return true;
         }
