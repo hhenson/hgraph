@@ -1369,8 +1369,12 @@ namespace hgraph
             if (index >= state->children.size()) { return false; }
             const DateTime time = input_tracking(context, memory)->last_modified_time;
             const auto    *link = child_target_storage(state->children[index], memory);
+            // A link's stamp also records its withdrawal. Only a set or
+            // dictionary child reports that, as removals (TS-15); any other
+            // child without a value has no delta (TS-17, hgraph#2058).
             if (link != nullptr && link->tracking.last_modified_time == time &&
-                (link->producer_view().has_current_value() || link->structural_transition_active()))
+                (link->producer_view().has_current_value() ||
+                 (link->tracks_keyed_producer() && link->structural_transition_active())))
             {
                 return true;
             }

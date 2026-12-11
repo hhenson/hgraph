@@ -8,10 +8,12 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -291,5 +293,180 @@ namespace
                       << " tick_ns_per_link=" << ticks
                       << " move_ns_per_link=" << moves << '\n';
         }
+    }
+
+    struct WithdrawnChild
+    {
+        const char                *name;
+        const TSValueTypeMetaData *schema;
+        Value                      first;
+        Value                      second;
+    };
+
+    [[nodiscard]] std::vector<WithdrawnChild> withdrawn_children()
+    {
+        using Fixed     = TSL<N, 2>;
+        using KeyedList = TSL<TSD<Int, N>, 1>;
+        auto       &registry = TypeRegistry::instance();
+        const auto *scalar   = ts_type<N>();
+        const auto *bundle   = registry.tsb("WithdrawnChildPoint", {{"x", scalar}, {"y", scalar}});
+        const auto  point    = [&](Int x, Int y) {
+            BundleBuilder builder{ValuePlanFactory::instance().type_for(bundle->delta_value_schema)};
+            builder.set(0, Value{x});
+            builder.set(1, Value{y});
+            return builder.build();
+        };
+        std::vector<WithdrawnChild> children;
+        children.push_back({"scalar", scalar, Value{Int{1}}, Value{Int{2}}});
+        children.push_back({"window", ts_type<TSW<Int, 3, 1>>(), window_delta<Int>(1), window_delta<Int>(2)});
+        children.push_back({"growing list", ts_type<DynList>(), list_of(2), list_of(3)});
+        children.push_back({"fixed list", ts_type<Fixed>(), list_delta<N>({{0, 1}, {1, 2}}),
+                            list_delta<N>({{0, 3}, {1, 4}})});
+        children.push_back({"bundle", bundle, point(1, 2), point(3, 4)});
+        // TS-17: no removals pass through a withdrawn fixed list.
+        children.push_back({"fixed list of dictionaries", ts_type<KeyedList>(),
+                            list_delta<TSD<Int, N>>({{0, dict_delta<Int, N>({{1, 10}})}}),
+                            list_delta<TSD<Int, N>>({{0, dict_delta<Int, N>({{2, 20}})}})});
+        return children;
+    }
+
+    /** The positions an assembled fixed list's ``modified`` map reports, after
+        checking that every reading of the delta names the same positions. */
+    [[nodiscard]] std::vector<Int> modified_positions(const TSInputView &list)
+    {
+        const auto       delta    = list.delta_value().as_bundle();
+        const auto       modified = delta.at("modified").as_map();
+        std::vector<Int> positions;
+        for (const auto &[key, value] : modified)
+        {
+            static_cast<void>(value);
+            positions.push_back(key.checked_as<Int>());
+        }
+        CHECK(modified.size() == positions.size());
+
+        const Value snapshot{delta.at("modified")};
+        const auto  snapshot_map = snapshot.view().as_map();
+        CHECK(snapshot_map.size() == positions.size());
+        const Value keys{modified.key_set()};
+        CHECK(keys.view().as_set().size() == positions.size());
+        for (Int index = 0; index < 2; ++index)
+        {
+            const Value key{index};
+            const bool  reported = std::ranges::find(positions, index) != positions.end();
+            CHECK(modified.contains(key.view()) == reported);
+            CHECK(snapshot_map.contains(key.view()) == reported);
+            CHECK(keys.view().as_set().contains(key.view()) == reported);
+        }
+        return positions;
+    }
+
+    TEST_CASE("Assembled fixed-list delta omits a withdrawn non-keyed child", "[non-keyed-forwarding]")
+    {
+        // hgraph#2058: a non-keyed follower that loses its value reads
+        // unmodified with no delta (TS-17), so its parent's delta has no entry
+        // for it. The link's withdrawal stamp used to add an unset one.
+        auto      &registry = TypeRegistry::instance();
+        const auto next     = MIN_ST + MIN_TD;
+        for (const auto &kind : withdrawn_children())
+        {
+            CAPTURE(kind.name);
+            const auto endpoint = TSEndpointSchema::peered(kind.schema);
+            const auto *list    = registry.tsl(kind.schema, 2);
+            const auto *root    = registry.un_named_tsb({{"items", list}});
+            TSOutput first{kind.schema}, second{kind.schema}, sibling{kind.schema}, unpublished{kind.schema};
+            apply_delta(first.view(MIN_ST), kind.first.view());
+            apply_delta(second.view(MIN_ST), kind.second.view());
+            apply_delta(sibling.view(MIN_ST), kind.first.view());
+
+            TSInput input{TSInputBuilderFactory::checked_builder_for(
+                *root, TSEndpointSchema::non_peered(root, {TSEndpointSchema::non_peered_list(list, endpoint)}))};
+            const auto items = [&](DateTime time) {
+                const auto parent = input.view(nullptr, time);
+                const auto bundle = parent.as_bundle();
+                return bundle.field("items");
+            };
+            const auto bind = [&](std::size_t index, TSOutput &output, DateTime time) {
+                const auto view     = items(time);
+                const auto children = view.as_list();
+                children[index].bind_output_sampled(output.view(time), time);
+            };
+            bind(0, first, MIN_ST);
+            bind(1, sibling, MIN_ST);
+            REQUIRE(modified_positions(items(MIN_ST)) == std::vector<Int>{0, 1});
+
+            SECTION(std::string{kind.name} + ": withdrawn alone")
+            {
+                bind(0, unpublished, next);
+                const auto view     = items(next);
+                const auto children = view.as_list();
+                REQUIRE_FALSE(children[0].valid());
+                REQUIRE_FALSE(children[0].modified());
+                CHECK(modified_positions(view).empty());
+            }
+            SECTION(std::string{kind.name} + ": withdrawn while its sibling ticks")
+            {
+                bind(0, unpublished, next);
+                apply_delta(sibling.view(next), kind.second.view());
+                const auto view = items(next);
+                REQUIRE(modified_positions(view) == std::vector<Int>{1});
+                const Value one{Int{1}};
+                CHECK(view.delta_value().as_bundle().at("modified").as_map().at(one.view()).has_value());
+            }
+            SECTION(std::string{kind.name} + ": moved to a published output")
+            {
+                bind(0, second, next);
+                CHECK(modified_positions(items(next)) == std::vector<Int>{0});
+            }
+            SECTION(std::string{kind.name} + ": withdrawn, then moved to a published output")
+            {
+                bind(0, unpublished, next);
+                bind(0, second, next);
+                CHECK(modified_positions(items(next)) == std::vector<Int>{0});
+            }
+            SECTION(std::string{kind.name} + ": the new output publishes in the withdrawal cycle")
+            {
+                bind(0, unpublished, next);
+                apply_delta(unpublished.view(next), kind.second.view());
+                CHECK(modified_positions(items(next)) == std::vector<Int>{0});
+            }
+        }
+    }
+
+    /** Publishes a list of references whose first position designates either
+        source, whether or not it has published. The follower's list gets one
+        link per position, and each link binds its designation directly. */
+    struct SelectedReferenceList
+    {
+        static void eval(In<"select_right", TS<Bool>> select_right,
+                         In<"left", N, InputActivity::Passive, InputValidity::Unchecked> left,
+                         In<"right", N, InputActivity::Passive, InputValidity::Unchecked> right,
+                         In<"sibling", N, InputActivity::Passive, InputValidity::Unchecked> sibling,
+                         Out<TSL<REF<N>, 2>> out)
+        {
+            out[0].set(select_right.value() ? right.reference() : left.reference());
+            out[1].set(sibling.reference());
+        }
+    };
+
+    /** ``to_json(delta=True)`` writes an assembled list's delta as it reads. */
+    struct SelectedListDeltaJson
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<N> left, Port<N> right, Port<TS<Bool>> select_right,
+                                     Port<N> sibling)
+        {
+            const auto items = wire<SelectedReferenceList>(w, select_right, left, right, sibling);
+            return wire<stdlib::to_json>(w, items, Bool{true}).as<TS<Str>>();
+        }
+    };
+
+    TEST_CASE("A reference moved to an unpublished output leaves no entry in a list delta", "[non-keyed-forwarding]")
+    {
+        stdlib::register_standard_operators();
+        // Cycle 2 selects ``right`` before it has published; cycle 3 is its
+        // first publication.
+        CHECK_OUTPUT(eval_node<SelectedListDeltaJson>(values<Int>(1), values<Int>(none, none, 3),
+                                                      values<Bool>(false, true), values<Int>(5, 6)),
+                     values<Str>(Str{"{\"removed\": [], \"modified\": {\"0\": 1, \"1\": 5}}"}, Str{"{\"removed\": [], \"modified\": {\"1\": 6}}"},
+                                 Str{"{\"removed\": [], \"modified\": {\"0\": 3}}"}));
     }
 }  // namespace
