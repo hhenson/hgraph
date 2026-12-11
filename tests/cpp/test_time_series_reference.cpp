@@ -3291,3 +3291,43 @@ TEST_CASE("TimeSeriesReference: interior from-REF construction failure rolls bac
     // Subsequent mutations and destruction of refs must not touch any freed observer.
     set_list_child_reference(refs, 0, TimeSeriesReference::empty(), t2);
 }
+
+TEST_CASE("peered reference over a non-output-role handle hashes without the checked output role",
+          "[reference][identity]")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *scalar = registry.ts(registry.register_scalar<std::int32_t>("int32"));
+    const auto *list = registry.tsl(scalar, 2);
+    const auto data_type = TSDataPlanFactory::instance().data_type_for(scalar);
+
+    // A handle may wrap storage tagged with another role. Its checked
+    // output-role accessor throws; identity (same_as) and hash must not
+    // depend on it.
+    TSOutput owner{scalar}, other_owner{scalar};
+    TSData data{data_type}, other_data{data_type};
+    REQUIRE(data.type_ref().role() == TypeRole::Data);
+    const TSOutputHandle handle{&owner, data.view()};
+    const TSOutputHandle same_handle{&owner, data.view()};
+    const TSOutputHandle other_handle{&other_owner, other_data.view()};
+    REQUIRE(handle.storage_type().role() == TypeRole::Data);
+    REQUIRE_THROWS_AS(handle.type_ref(), std::invalid_argument);
+    REQUIRE(handle.same_as(same_handle));
+    REQUIRE_FALSE(handle.same_as(other_handle));
+
+    const auto first = TimeSeriesReference::peered(handle);
+    const auto same = TimeSeriesReference::peered(same_handle);
+    const auto other = TimeSeriesReference::peered(other_handle);
+    STATIC_REQUIRE(noexcept(first.hash()));
+    REQUIRE(first.kind() == TimeSeriesReference::Kind::PEERED);
+
+    // hash() is noexcept, so the checked accessor terminates the process here.
+    CHECK(first == same);
+    CHECK(first.hash() == same.hash());
+    CHECK_FALSE(first == other);
+
+    const auto composite_a = TimeSeriesReference::non_peered(list, {first, other});
+    const auto composite_b = TimeSeriesReference::non_peered(list, {same, other});
+    CHECK(composite_a == composite_b);
+    CHECK(composite_a.hash() == composite_b.hash());
+}
