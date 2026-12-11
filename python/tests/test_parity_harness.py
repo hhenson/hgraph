@@ -648,30 +648,69 @@ def test_generator_covers_realistic_python_structural_and_polymorphic_workflows(
 
 def test_generator_covers_scalar_operator_arguments_and_valid_reference_space():
     pytest.importorskip("hypothesis")
-    from tools.parity.generate import generate_recipes
+    from hypothesis import HealthCheck, Phase, find, settings
 
+    from tools.parity.generate import (
+        _recipe_from_payload,
+        generate_recipes,
+        recipe_payload_strategy,
+    )
+
+    # Every operation, side, divide-by-zero policy and the zero-divisor case
+    # must be reachable. Each is searched for on its own rather than read off
+    # one seeded sample: which values a fixed 256-draw sample reaches is a
+    # property of the hypothesis release (6.171.0 drew no floordiv and no ZERO
+    # policy from seed 41), not of the generator (#2084).
+    scalar_payloads = recipe_payload_strategy(
+        templates=("scalar_operator_arguments",),
+    )
+    reachability = settings(
+        database=None,
+        deadline=None,
+        derandomize=True,
+        max_examples=2_000,
+        phases=(Phase.generate,),
+        suppress_health_check=(HealthCheck.too_slow,),
+    )
+
+    def reachable(predicate):
+        payload = find(scalar_payloads, predicate, settings=reachability)
+        return _recipe_from_payload(payload, 0).parameters
+
+    for operation in (
+        "add", "sub", "mul", "div", "floordiv", "mod", "pow",
+        "eq", "ne", "lt", "le", "gt", "ge",
+    ):
+        assert reachable(
+            lambda payload, operation=operation:
+                payload["parameters"]["operation"] == operation
+        )["operation"] == operation
+    for side in ("lhs", "rhs"):
+        assert reachable(
+            lambda payload, side=side:
+                payload["parameters"]["scalar_side"] == side
+        )["scalar_side"] == side
+    for policy in ("ERROR", "NAN", "INF", "NONE", "ZERO", "ONE"):
+        assert reachable(
+            lambda payload, policy=policy:
+                payload["parameters"].get("divide_by_zero") == policy
+        )["divide_by_zero"] == policy
+    zero_divisor = reachable(
+        lambda payload: payload["parameters"]["operation"] in {
+            "div", "floordiv", "mod",
+        }
+        and payload["parameters"]["scalar_value"] == 0
+        and payload["parameters"]["scalar_side"] == "rhs"
+    )
+    assert zero_divisor["operation"] in {"div", "floordiv", "mod"}
+    assert zero_divisor["scalar_value"] == 0
+    assert zero_divisor["scalar_side"] == "rhs"
+
+    # Universal properties hold for any sample, so a seeded one checks them.
     scalar_arguments = generate_recipes(
         256,
         seed=41,
         templates=("scalar_operator_arguments",),
-    )
-    assert {
-        "add", "sub", "mul", "div", "floordiv", "mod", "pow",
-        "eq", "ne", "lt", "le", "gt", "ge",
-    } == {recipe.parameters["operation"] for recipe in scalar_arguments}
-    assert {"lhs", "rhs"} == {
-        recipe.parameters["scalar_side"] for recipe in scalar_arguments
-    }
-    assert {"ERROR", "NAN", "INF", "NONE", "ZERO", "ONE"} == {
-        policy
-        for recipe in scalar_arguments
-        if (policy := recipe.parameters.get("divide_by_zero")) is not None
-    }
-    assert any(
-        recipe.parameters["operation"] in {"div", "floordiv", "mod"}
-        and recipe.parameters["scalar_value"] == 0
-        and recipe.parameters["scalar_side"] == "rhs"
-        for recipe in scalar_arguments
     )
     assert all(
         "argument:scalar" in recipe.features
