@@ -6090,7 +6090,7 @@ Accepted native overloads
 
 Replace regular-expression matches in each input string.
 
-The replacement template follows Python's ``re.sub``, which is the released implementation: a capture is ``\1`` or ``\g<1>``, the whole match is ``\g<0>``, ``\\`` is a literal backslash, the usual string escapes are processed, and ``$`` is an ordinary character. A reference to a group the pattern does not define is an error, as is a named group, which ECMAScript regular expressions cannot declare.
+The replacement template follows Python's ``re.sub``, which is the released implementation: a capture is ``\1`` or ``\g<1>``, the whole match is ``\g<0>``, ``\\`` is a literal backslash, the usual string escapes are processed, and ``$`` is an ordinary character. An octal escape such as ``\351`` is the character with that code point, written as UTF-8. A reference to a group the pattern does not define is an error, as is a named group, which ECMAScript regular expressions cannot declare.
 
 Python exposure: lazy native operator proxy.
 

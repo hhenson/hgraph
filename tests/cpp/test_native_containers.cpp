@@ -74,6 +74,18 @@ namespace
 {
     struct DerivedSet : std::set<Int> {};
 
+    struct CompareByDecade {
+        bool operator()(Int lhs, Int rhs) const { return lhs / 10 < rhs / 10; }
+    };
+
+    struct HashByDecade {
+        std::size_t operator()(Int key) const { return std::hash<Int>{}(key / 10); }
+    };
+
+    struct EqualByDecade {
+        bool operator()(Int lhs, Int rhs) const { return lhs / 10 == rhs / 10; }
+    };
+
     template <typename T>
     T round_trip(const T &value)
     {
@@ -452,6 +464,37 @@ TEST_CASE("standard containers round trip through their native values", "[native
     using OneInt = std::array<Int, 1>;
     CHECK_THROWS_AS(ints.view().checked_as<OneInt>(), std::logic_error);
     CHECK_THROWS_AS(Value{Int{1}}.view().checked_as<std::vector<Int>>(), std::logic_error);
+}
+
+TEST_CASE("typed set reads reject equivalent destination keys", "[native-containers]")
+{
+    using Ordered = std::set<Int, CompareByDecade>;
+    using Unordered = std::unordered_set<Int, HashByDecade, EqualByDecade>;
+    const Value source{std::set<Int>{11, 12}};
+
+    CHECK_THROWS_AS(source.view().checked_as<Ordered>(), std::logic_error);
+    CHECK_THROWS_AS(source.view().checked_as<Unordered>(), std::logic_error);
+    CHECK(source.view().checked_as<std::set<Int>>() == std::set<Int>{11, 12});
+
+    const Value distinct{std::set<Int>{11, 21}};
+    CHECK(distinct.view().checked_as<Ordered>() == Ordered{11, 21});
+    CHECK(distinct.view().checked_as<Unordered>() == Unordered{11, 21});
+}
+
+TEST_CASE("typed map reads reject equivalent destination keys", "[native-containers]")
+{
+    using Ordered = std::map<Int, Str, CompareByDecade>;
+    using Unordered = std::unordered_map<Int, Str, HashByDecade, EqualByDecade>;
+    const std::map<Int, Str> entries{{11, "first"}, {12, "second"}};
+    const Value source{entries};
+
+    CHECK_THROWS_AS(source.view().checked_as<Ordered>(), std::logic_error);
+    CHECK_THROWS_AS(source.view().checked_as<Unordered>(), std::logic_error);
+    CHECK(source.view().checked_as<std::map<Int, Str>>() == entries);
+
+    const Value distinct{std::map<Int, Str>{{11, "first"}, {21, "second"}}};
+    CHECK(distinct.view().checked_as<Ordered>() == Ordered{{11, "first"}, {21, "second"}});
+    CHECK(distinct.view().checked_as<Unordered>() == Unordered{{11, "first"}, {21, "second"}});
 }
 
 TEST_CASE("standard containers use the native hash and equality of their value kind", "[native-containers]")

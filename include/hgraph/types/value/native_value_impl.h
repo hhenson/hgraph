@@ -19,7 +19,8 @@ namespace hgraph
      * containers"). ``box`` builds an owning ``Value`` of the type's
      * canonical schema; ``unbox`` copies a live value of exactly that schema
      * into the C++ type and throws ``std::logic_error`` for another schema,
-     * an unset field or an unset element.
+     * an unset field or element, or distinct keys that compare equal in the
+     * destination container.
      */
     namespace native_value_detail
     {
@@ -254,7 +255,11 @@ namespace hgraph
             static Set unpack(const ValueView &value)
             {
                 Set result;
-                for (const auto item : value.as_set()) { result.insert(unbox<E>(item)); }
+                for (const auto item : value.as_set()) {
+                    if (!result.insert(unbox<E>(item)).second) {
+                        throw std::logic_error("checked_as<T> would collapse distinct set elements");
+                    }
+                }
                 return result;
             }
         };
@@ -288,7 +293,11 @@ namespace hgraph
             static Map unpack(const ValueView &value)
             {
                 Map result;
-                for (const auto &[key, item] : value.as_map()) { result.emplace(unbox<K>(key), unbox<V>(item)); }
+                for (const auto &[key, item] : value.as_map()) {
+                    if (!result.emplace(unbox<K>(key), unbox<V>(item)).second) {
+                        throw std::logic_error("checked_as<T> would collapse distinct map keys");
+                    }
+                }
                 return result;
             }
         };

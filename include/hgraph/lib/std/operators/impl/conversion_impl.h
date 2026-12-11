@@ -2290,8 +2290,17 @@ namespace hgraph::stdlib
         {
             const auto &erased = static_cast<const TSOutputView &>(out);
             auto        items  = ts.base().value().as_indexed_view();
+            const std::size_t size = erased.schema()->fixed_size();
+            if (size == 0)
+            {
+                if (items.size() == 0 && !erased.valid())
+                {
+                    erased.data_view().begin_mutation(erased.evaluation_time()).mark_empty_delta();
+                }
+                return;
+            }
             auto        list   = erased.as_list();
-            const std::size_t count = std::min<std::size_t>(items.size(), erased.schema()->fixed_size());
+            const std::size_t count = std::min(items.size(), size);
             for (std::size_t index = 0; index < count; ++index)
             {
                 auto child = list.at(index);

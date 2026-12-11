@@ -383,6 +383,16 @@ namespace
         }
     };
 
+    struct TupleToFixedEmptyTslGraph
+    {
+        static constexpr auto name = "tuple_to_fixed_empty_tsl_graph";
+
+        static Port<TSL<TS<Int>, 0>> compose(Wiring &w, Port<TS<HomogeneousTuple<Int>>> ts)
+        {
+            return wire<stdlib::convert, TSL<TS<Int>, 0>>(w, ts);
+        }
+    };
+
     struct SetToVariadicTupleGraph
     {
         static constexpr auto name = "set_to_variadic_tuple_graph";
@@ -4180,6 +4190,15 @@ TEST_CASE("std operators: replace honours the Python replacement template")
         CHECK_OUTPUT(replaced("(a)", "\\\\", "a"), values<Str>(Str{"\\"}));
         // Three octal digits are a character; one or two are a group.
         CHECK_OUTPUT(replaced("(a)", "\\012", "a"), values<Str>(Str{"\n"}));
+        // An octal escape is a character, written as UTF-8: ASCII is one
+        // byte, U+0080..U+00FF two, never the raw code-point byte.
+        CHECK_OUTPUT(replaced("(a)", "\\101", "a"), values<Str>(Str{"A"}));
+        CHECK_OUTPUT(replaced("(a)", "\\177", "a"), values<Str>(Str{"\x7f"}));
+        CHECK_OUTPUT(replaced("(a)", "\\200", "a"), values<Str>(Str{"\xc2\x80"}));
+        CHECK_OUTPUT(replaced("(a)", "[\\351]", "a"), values<Str>(Str{"[\xc3\xa9]"}));
+        CHECK_OUTPUT(replaced("(a)", "\\377", "a"), values<Str>(Str{"\xc3\xbf"}));
+        // A leading zero takes at most two more digits: \035 then '1'.
+        CHECK_OUTPUT(replaced("(a)", "\\0351", "a"), values<Str>(Str{"\x1d" "1"}));
         // A backslash before a non-alphanumeric stays two characters.
         CHECK_OUTPUT(replaced("(a)", "\\-", "a"), values<Str>(Str{"\\-"}));
     }
@@ -4688,6 +4707,15 @@ TEST_CASE("std operators: convert rebuilds a homogeneous fixed tuple as a variad
 
     CHECK_OUTPUT(eval_node<FixedToVariadicTupleGraph>(values<Value>(input.build())),
                  values<Value>(int_tuple({Int{3}, Int{5}})));
+}
+
+TEST_CASE("std operators: convert publishes the first empty tuple as a fixed-empty TSL")
+{
+    stdlib::register_standard_operators();
+
+    const auto empty = int_tuple({});
+    CHECK_OUTPUT(eval_node<TupleToFixedEmptyTslGraph>(values<Value>(none, empty, empty)),
+                 values<Value>(none, list_delta<TS<Int>>({}), none));
 }
 
 TEST_CASE("std operators: Arrow Series arithmetic and access use public typed wiring")

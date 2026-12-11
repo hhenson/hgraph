@@ -823,6 +823,12 @@ WiringPortRef compiled::reduce_(Wiring &w, WiringPortRef collection, CompiledSub
 
 WiringPortRef compiled::tsl_element(Wiring &w, WiringPortRef collection, std::size_t index)
 {
+    return subgraph_wiring_detail::project_tsl_element(&w, std::move(collection), index);
+}
+
+WiringPortRef subgraph_wiring_detail::project_tsl_element(Wiring *wiring, WiringPortRef collection,
+                                                        std::size_t index)
+{
     if (collection.is_unbound_source() || collection.schema == nullptr)
     {
         throw std::logic_error("tsl_element: the TSL port is unbound");
@@ -830,39 +836,36 @@ WiringPortRef compiled::tsl_element(Wiring &w, WiringPortRef collection, std::si
     collection.arg_tag = WiringPortRef::ArgTag::None;
 
     auto &registry = TypeRegistry::instance();
-    const auto *tsl_schema = collection.schema->kind == TSTypeKind::REF
-        ? collection.schema->referenced_ts()
-        : collection.schema;
+    const bool reference_backed = collection.schema->kind == TSTypeKind::REF;
+    const auto *tsl_schema = reference_backed ? collection.schema->referenced_ts() : collection.schema;
     if (tsl_schema == nullptr || tsl_schema->kind != TSTypeKind::TSL)
     {
         throw std::invalid_argument("tsl_element: collection must be a TSL");
     }
     const auto *element_schema = tsl_schema->element_ts();
 
-    if (!tsl_schema->is_unbounded_tsl())
+    const bool fixed_size = !tsl_schema->is_unbounded_tsl();
+    if (fixed_size && index >= tsl_schema->fixed_size())
     {
-        if (index >= tsl_schema->fixed_size())
-        {
-            throw std::out_of_range("tsl_element: index is out of range for the fixed TSL");
-        }
-        if (collection.is_null_source())
-        {
-            return WiringPortRef::null_source(
-                collection.schema->kind == TSTypeKind::REF ? registry.ref(element_schema) : element_schema);
-        }
-        if (collection.schema->kind == TSTypeKind::REF)
-        {
-            return graph_wiring_detail::project_reference_child(w, collection, index, element_schema);
-        }
-        return subgraph_wiring_detail::tsl_element_ref(collection, index, element_schema);
+        throw std::out_of_range("tsl_element: index is out of range for the fixed TSL");
     }
-
-    if (index > static_cast<std::size_t>(std::numeric_limits<Int>::max()))
+    if (!fixed_size && index > static_cast<std::size_t>(std::numeric_limits<Int>::max()))
     {
         throw std::out_of_range("tsl_element: index exceeds supported range");
     }
+    if (fixed_size && !reference_backed)
+    {
+        return tsl_element_ref(collection, index, element_schema);
+    }
+
     const auto *output_schema = registry.ref(element_schema);
     if (collection.is_null_source()) { return WiringPortRef::null_source(output_schema); }
+    if (wiring == nullptr) { throw std::logic_error("Port does not carry a wiring context"); }
+    Wiring &w = *wiring;
+    if (fixed_size)
+    {
+        return graph_wiring_detail::project_reference_child(w, collection, index, element_schema);
+    }
     if (collection.is_structural_source())
     {
         throw std::invalid_argument("tsl_element: growing TSL cannot be a structural source");
