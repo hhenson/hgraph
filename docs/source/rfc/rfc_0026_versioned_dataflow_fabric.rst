@@ -1,7 +1,8 @@
 RFC 0026: Versioned Dataflow Fabric
 ===================================
 
-:Status: Superseded by a new fabric design (owner, 2026-12-11; hgraph#2092)
+:Status: Superseded by the standalone `hgraph-fabric <https://github.com/hhenson/hgraph-fabric>`_
+         project (owner, 2026-12-11; hgraph#2092)
 :Author: Howard Henson
 :Created: 2026-08-18
 :Updated: 2026-12-11
@@ -19,8 +20,13 @@ Summary
    can save some effort and build time." The ``extensions/fabric`` tree, its
    ``HGRAPH_BUILD_FABRIC_EXTENSION`` option, CI jobs, release packaging and
    install consumers are gone; ``hgraph-persistence``, which Fabric built on,
-   remains. The new design will be recorded in its own RFC, which will link
-   back here. The text below is kept as history.
+   remains.
+
+   The replacement design is the standalone, Python-first project
+   https://github.com/hhenson/hgraph-fabric (versioned dataflow fabric:
+   revision metadata, lineage, subscription graph, consistent cuts). Nothing
+   in hgraph depends on it, and nothing from this extension was ported into
+   it. The text below is kept as history.
 
 Create ``hgraph-fabric``, a first-party extension for building distributed
 computations whose independently running hgraph components communicate through
