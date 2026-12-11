@@ -3422,3 +3422,160 @@ TEST_CASE("TSInput key activity survives binding checkpoint and source teardown"
     }
     CHECK(notifications.notified.size() == 2);
 }
+
+TEST_CASE("TSInput delta is limited to the evaluation cycle that modified it", "[input][delta]")
+{
+    // hgraph#2057: an input read at an idle evaluation (another input woke
+    // the node) has no delta, even though the link's own stamp still names
+    // the producer's earlier modification.
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *int_meta = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts_int = registry.ts(int_meta);
+
+    const auto t1 = MIN_ST + TimeDelta{10};
+    const auto t2 = t1 + TimeDelta{1};
+    const auto t3 = t2 + TimeDelta{1};
+
+    SECTION("a scalar root")
+    {
+        TSOutput output{*ts_int};
+        TSInput input{TSInputBuilderFactory::checked_builder_for(*ts_int, TSEndpointSchema::peered(ts_int))};
+        input.view(nullptr, t1).bind_output(output.view(t1));
+        set_output(output, 5, t1);
+
+        auto current = input.view(nullptr, t1);
+        REQUIRE(current.modified());
+        REQUIRE(current.delta_value().checked_as<std::int32_t>() == 5);
+
+        auto idle = input.view(nullptr, t2);
+        REQUIRE_FALSE(idle.modified());
+        REQUIRE(idle.value().checked_as<std::int32_t>() == 5);
+        CHECK_FALSE(idle.delta_value().has_value());
+
+        // A view without an evaluation time keeps reading at the link's clock.
+        CHECK(input.view(nullptr, MIN_DT).delta_value().checked_as<std::int32_t>() == 5);
+    }
+
+    SECTION("a sampled rebind root")
+    {
+        TSOutput first{*ts_int};
+        TSOutput second{*ts_int};
+        TSInput input{TSInputBuilderFactory::checked_builder_for(*ts_int, TSEndpointSchema::peered(ts_int))};
+        set_output(first, 1, t1);
+        set_output(second, 2, t1);
+        input.view(nullptr, t1).bind_output(first.view(t1));
+
+        input.view(nullptr, t2).bind_output_sampled(second.view(t2), t2);
+        auto sampled = input.view(nullptr, t2);
+        REQUIRE(sampled.modified());
+        REQUIRE(sampled.delta_value().checked_as<std::int32_t>() == 2);
+        REQUIRE(sampled.delta_is_sampled_rebind());
+
+        auto idle = input.view(nullptr, t3);
+        REQUIRE_FALSE(idle.modified());
+        REQUIRE(idle.value().checked_as<std::int32_t>() == 2);
+        CHECK_FALSE(idle.delta_is_sampled_rebind());
+        CHECK_FALSE(idle.delta_value().has_value());
+    }
+
+    SECTION("a peered list descendant")
+    {
+        const auto *list = registry.tsl(ts_int, 2);
+        TSOutput output{*list};
+        TSInput input{TSInputBuilderFactory::checked_builder_for(*list, TSEndpointSchema::peered(list))};
+        input.view(nullptr, t1).bind_output(output.view(t1));
+        set_list_output(output, 0, 10, t1);
+        set_list_output(output, 1, 20, t1);
+
+        auto current_root = input.view(nullptr, t1);
+        auto current_list = current_root.as_list();
+        auto current = current_list[1];
+        REQUIRE(current.modified());
+        REQUIRE(current.delta_value().checked_as<std::int32_t>() == 20);
+
+        // A sibling's write advances the shared root link's stamp; the
+        // unchanged child was neither modified nor sampled (r22 on #2086).
+        set_list_output(output, 0, 11, t2);
+        auto sibling_root = input.view(nullptr, t2);
+        auto sibling_list = sibling_root.as_list();
+        auto ticked = sibling_list[0];
+        REQUIRE(ticked.modified());
+        REQUIRE(ticked.delta_value().checked_as<std::int32_t>() == 11);
+        CHECK_FALSE(ticked.delta_is_sampled_rebind());
+        auto unchanged = sibling_list[1];
+        REQUIRE_FALSE(unchanged.modified());
+        REQUIRE(unchanged.value().checked_as<std::int32_t>() == 20);
+        CHECK_FALSE(unchanged.delta_is_sampled_rebind());
+        CHECK_FALSE(unchanged.delta_value().has_value());
+
+        auto idle_root = input.view(nullptr, t3);
+        auto idle_list = idle_root.as_list();
+        auto idle = idle_list[1];
+        REQUIRE_FALSE(idle.modified());
+        REQUIRE(idle.value().checked_as<std::int32_t>() == 20);
+        CHECK_FALSE(idle.delta_is_sampled_rebind());
+        CHECK_FALSE(idle.delta_value().has_value());
+    }
+
+    SECTION("a peered list descendant after a sampled root rebind")
+    {
+        const auto *list = registry.tsl(ts_int, 2);
+        TSOutput first{*list};
+        TSOutput second{*list};
+        TSInput input{TSInputBuilderFactory::checked_builder_for(*list, TSEndpointSchema::peered(list))};
+        set_list_output(first, 0, 10, t1);
+        set_list_output(first, 1, 20, t1);
+        set_list_output(second, 0, 100, t1);
+        set_list_output(second, 1, 200, t1);
+        input.view(nullptr, t1).bind_output(first.view(t1));
+
+        input.view(nullptr, t2).bind_output_sampled(second.view(t2), t2);
+        auto rebound_root = input.view(nullptr, t2);
+        auto rebound_list = rebound_root.as_list();
+        auto rebound = rebound_list[1];
+        REQUIRE(rebound.value().checked_as<std::int32_t>() == 200);
+        REQUIRE(rebound.modified());
+        CHECK(rebound.delta_is_sampled_rebind());
+        CHECK(rebound.delta_value().checked_as<std::int32_t>() == 200);
+
+        auto idle_root = input.view(nullptr, t3);
+        auto idle_list = idle_root.as_list();
+        auto idle = idle_list[1];
+        REQUIRE_FALSE(idle.modified());
+        CHECK_FALSE(idle.delta_is_sampled_rebind());
+        CHECK_FALSE(idle.delta_value().has_value());
+    }
+
+    SECTION("a descendant that reads through a forwarding endpoint")
+    {
+        const auto *list = registry.tsl(ts_int, 2);
+        TSOutput producer{*ts_int};
+        TSOutput forwarding_list{TSEndpointSchema::non_peered(
+            list, {TSEndpointSchema::peered(ts_int), TSEndpointSchema::peered(ts_int)})};
+        TSInput input{TSInputBuilderFactory::checked_builder_for(*list, TSEndpointSchema::peered(list))};
+        set_output(producer, 7, t1);
+        {
+            auto forwarding_view = forwarding_list.view(t1);
+            auto element_list = forwarding_view.as_list();
+            auto element = element_list[1];
+            REQUIRE(element.forwarding());
+            element.bind_forwarding_target(producer.view(t1));
+        }
+        input.view(nullptr, t1).bind_output(forwarding_list.view(t1));
+
+        set_output(producer, 8, t2);
+        auto current_root = input.view(nullptr, t2);
+        auto current_list = current_root.as_list();
+        auto current = current_list[1];
+        REQUIRE(current.modified());
+        REQUIRE(current.delta_value().checked_as<std::int32_t>() == 8);
+
+        auto idle_root = input.view(nullptr, t3);
+        auto idle_list = idle_root.as_list();
+        auto idle = idle_list[1];
+        REQUIRE_FALSE(idle.modified());
+        REQUIRE(idle.value().checked_as<std::int32_t>() == 8);
+        CHECK_FALSE(idle.delta_value().has_value());
+    }
+}
