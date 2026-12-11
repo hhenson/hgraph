@@ -299,7 +299,6 @@ jobs:
           -DHGRAPH_BUILD_ANALYTICS_EXTENSION=OFF
           -DHGRAPH_BUILD_WEB_EXTENSION=OFF
           -DHGRAPH_BUILD_PERSISTENCE_EXTENSION=OFF
-          -DHGRAPH_BUILD_FABRIC_EXTENSION=OFF
       - name: Build the benchmark
         run: cmake --build build-benchmark --parallel 2 --target hgraph_unit_tests hgraph_distributed_worker_host
       # Hidden from the ordinary suite ([.]). It saves and restores map_ and

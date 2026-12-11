@@ -130,10 +130,9 @@ def test_ci_builds_and_tests_separate_persistence_artifacts():
     assert "Build and test installed persistence consumer" in native_workflow
     assert "hgraph-persistence-v_" not in release_workflow
     assert "pattern: persistence-distribution-*" in wheel_workflows
-    assert "libhgraph_persistence.so" in wheel_workflows
     assert release_workflow.count(
         'python tools/restamp_distribution.py dist "$RELEASE_TAG"'
-    ) == 6
+    ) == 5
     for dependency in (
         '"scikit-build-core==1.0.3"',
         '"nanobind==2.13.0"',

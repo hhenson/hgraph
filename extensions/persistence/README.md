@@ -5,8 +5,8 @@ FrameStore (memory / local filesystem / S3, Arrow IPC / Parquet), the
 frame-backed record/replay/compare overloads for the core operator
 markers, and the DataFrameStorage compatibility surface.
 
-The public C++ `ObjectStore` is the durable metadata substrate shared by
-checkpoint/recovery and the versioned dataflow fabric. It provides:
+The public C++ `ObjectStore` is the durable metadata substrate used by
+checkpoint/recovery and by extensions that keep durable metadata. It provides:
 
 - immutable create-if-absent with distinct created, idempotent, and conflict
   outcomes;

@@ -41,13 +41,13 @@ def test_core_tests_and_extensions_start_after_only_the_matching_core():
         }
 
 
-def test_only_fabric_waits_for_persistence():
+def test_extension_wheels_build_independently():
     jobs = workflow("release-extension-wheels.yml")["jobs"]
     assert set(jobs) == set(BUILDER.PACKAGES)
     for package, job in jobs.items():
         assert job["with"]["package"] == package
         assert job["uses"] == "./.github/workflows/build-extension-wheel.yml"
-        assert needs(job) == ({"persistence"} if package == "fabric" else set())
+        assert needs(job) == set()
 
 
 def test_each_extension_is_tested_before_its_artifact_is_uploaded():
@@ -122,9 +122,9 @@ def test_repair_keeps_arrow_and_sdk_libraries_with_their_owners(package):
             "libarrow_acero.so.2600", "libhgraph_runtime.so",
             "libhgraph_wiring.so", "libhgraph_stdlib.so",
             "libnanobind-abi3.so"} <= set(excluded)
-    assert ("libarrow_s3.so.2600" in excluded) == (package in ("persistence", "fabric"))
-    assert ("libparquet.so.2600" in excluded) == (package in ("persistence", "fabric"))
-    assert ("libhgraph_persistence.so" in excluded) == (package == "fabric")
+    assert ("libarrow_s3.so.2600" in excluded) == (package == "persistence")
+    assert ("libparquet.so.2600" in excluded) == (package == "persistence")
+    assert "libhgraph_persistence.so" not in excluded
 
 
 def test_unrepaired_linux_wheel_is_not_accepted():

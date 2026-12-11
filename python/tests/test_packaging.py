@@ -205,7 +205,7 @@ def test_release_metadata_uses_untagged_sentinel():
     assert "v_*.*.*" not in workflow
     assert workflow.count(
         'python tools/restamp_distribution.py dist "$RELEASE_TAG"'
-    ) == 6
+    ) == 5
     assert 'python tools/validate_release.py "$RELEASE_TAG"' in workflow
 
 
@@ -350,7 +350,7 @@ def test_release_workflow_targets_supported_platforms():
     assert '- "3.14"' in test_workflow
     # All extension suites share one interpreter so duplicate test basenames
     # and cross-extension lifecycle contamination are exercised in CI.
-    assert test_workflow.count("uv run --no-sync --no-build") == 6
+    assert test_workflow.count("uv run --no-sync --no-build") == 5
 
 
 def test_platform_wheel_builds_use_stable_cacheable_paths():
@@ -362,7 +362,7 @@ def test_platform_wheel_builds_use_stable_cacheable_paths():
     assert '"-Cbuild-dir=.ci-build/core/{wheel_tag}"' in platform_workflow
     extension_builder = (ROOT / "tools/build_extension_wheel.py").read_text()
     assert "-Cbuild-dir=.ci-build/kafka/{wheel_tag}" in extension_builder
-    assert "-Cbuild-dir=.ci-build/fabric/{wheel_tag}" in extension_builder
+    assert "-Cbuild-dir=.ci-build/persistence/{wheel_tag}" in extension_builder
     assert "Install Kafka wheel build tools" not in platform_workflow
     for dependency in (
         '"scikit-build-core==1.0.3"',
@@ -399,7 +399,6 @@ def test_platform_wheel_tests_start_after_only_their_matching_build():
         "publish-kafka",
         "publish-web",
         "publish-persistence",
-        "publish-fabric",
     ):
         publish_job = workflow_job(workflow, publish_name)
         for test_name in dependencies:
@@ -428,7 +427,6 @@ def test_native_cpp_validation_is_independent_of_wheel_publication():
     assert "Build and test installed analytics consumer" in shared_job
     assert "Build and test installed web consumer" in shared_job
     assert "Build and test installed persistence consumer" in shared_job
-    assert "Build and test installed fabric consumer" in shared_job
 
     for publish_name in (
         "publish",
@@ -436,7 +434,6 @@ def test_native_cpp_validation_is_independent_of_wheel_publication():
         "publish-analytics",
         "publish-web",
         "publish-persistence",
-        "publish-fabric",
     ):
         publish_job = workflow_job(release_workflow, publish_name)
         assert "native-cpp" not in publish_job
@@ -475,7 +472,6 @@ def test_release_workflow_audits_distribution_contents():
     # Source archives are audited here; isolated extension jobs audit their
     # wheel through the shared builder before running the package suite.
     assert "extensions/kafka/tools/audit_distribution.py" in workflow
-    assert "extensions/fabric/tools/audit_distribution.py" in workflow
     builder = (ROOT / "tools/build_extension_wheel.py").read_text()
     assert '"tools/audit_distribution.py"' in builder
     assert '"dist/*.whl"' in workflow

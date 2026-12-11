@@ -150,7 +150,6 @@ def _built_candidate_wheel(source_fingerprint: str) -> Path:
 #: environment beside the core wheel (the workspace's native members).
 FIRST_PARTY_EXTENSIONS = frozenset({
     "hgraph-analytics",
-    "hgraph-fabric",
     "hgraph-kafka",
     "hgraph-persistence",
     "hgraph-web",
