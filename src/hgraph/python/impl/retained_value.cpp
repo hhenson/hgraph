@@ -277,6 +277,70 @@ namespace hgraph::python_bridge
           invalid_retained_python_value(*schema, "has no Python-only storage policy");
         }
 
+        /** The recursion behind ``is_canonical_python_value``: exact builtin
+            types only, so nothing it inspects can run user code. */
+        [[nodiscard]] bool canonical_python_value(const ValueTypeMetaData *schema,
+                                                  nb::handle source) {
+          PyObject *object = source.ptr();
+          switch (schema->value_kind()) {
+          case ValueTypeKind::Atomic:
+            if (schema == scalar_descriptor<Bool>::value_meta()) {
+              return PyBool_Check(object);
+            }
+            if (schema == scalar_descriptor<Int>::value_meta()) {
+              return PyLong_CheckExact(object);
+            }
+            if (schema == scalar_descriptor<Float>::value_meta()) {
+              return PyFloat_CheckExact(object);
+            }
+            if (schema == scalar_descriptor<Str>::value_meta()) {
+              return PyUnicode_CheckExact(object);
+            }
+            return schema == scalar_descriptor<Bytes>::value_meta() &&
+                   PyBytes_CheckExact(object);
+          case ValueTypeKind::Tuple: {
+            const auto count = static_cast<Py_ssize_t>(schema->field_count);
+            if (!PyTuple_CheckExact(object) || PyTuple_Size(object) != count) {
+              return false;
+            }
+            for (Py_ssize_t index = 0; index < count; ++index) {
+              const nb::handle item{PyTuple_GetItem(object, index)};
+              if (!item.is_none() &&
+                  !canonical_python_value(
+                      schema->fields[static_cast<std::size_t>(index)].type, item)) {
+                return false;
+              }
+            }
+            return true;
+          }
+          case ValueTypeKind::List: {
+            const bool tuple = schema->has(ValueTypeFlags::VariadicTuple);
+            if (tuple ? !PyTuple_CheckExact(object) : !PyList_CheckExact(object)) {
+              return false;
+            }
+            const Py_ssize_t count =
+                tuple ? PyTuple_Size(object) : PyList_Size(object);
+            for (Py_ssize_t index = 0; index < count; ++index) {
+              const nb::handle item{tuple ? PyTuple_GetItem(object, index)
+                                          : PyList_GetItem(object, index)};
+              if (item.is_none() ||
+                  !canonical_python_value(schema->element_type, item)) {
+                return false;
+              }
+            }
+            return true;
+          }
+          case ValueTypeKind::Bundle: {
+            // A Python-owned instance is kept by identity (RFC 0004).
+            const auto *info = retained_bundle_info(schema);
+            return info != nullptr && info->type.is_valid() &&
+                   nb::isinstance(source, info->type);
+          }
+          default:
+            return false;
+          }
+        }
+
         struct PythonRetainedBindingEntry {
           const ValueTypeMetaData *schema{nullptr};
           ValueOps ops{};
@@ -457,12 +521,12 @@ namespace hgraph::python_bridge
         }();
     }  // namespace
 
-    nb::object prepare_python_storage_value(const ValueTypeMetaData *schema, nb::handle source)
+    bool is_canonical_python_value(const ValueTypeMetaData *schema, nb::handle source)
     {
         if (!retained_python_supported(schema))
         {
             throw std::logic_error("ValuePlanFactory has no retained-Python policy for this schema");
         }
-        return prepare_retained_python_value(schema, source);
+        return canonical_python_value(schema, source);
     }
 }  // namespace hgraph::python_bridge

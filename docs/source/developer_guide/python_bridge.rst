@@ -285,11 +285,22 @@ storage. A mixed output leaves its ordinary value binding canonical so typed
 C++ ``ValueView`` checks remain valid; its retained object is an adjacent field
 in the same planned allocation.
 
-Writes validate and normalize the Python read shape before retaining the
-object. For example, a list returned for ``TS[tuple[T, ...]]`` is retained as a
-tuple. Mixed writes populate both fields, native writes invalidate the inline
-cache, and a Python read lazily fills an empty cache after converting a native
-value. The holder is destroyed with the output's normal planned storage, so
+Python-only writes validate and normalize the Python read shape before
+retaining the object. For example, a list returned for ``TS[tuple[T, ...]]`` is
+retained as a tuple.
+
+**Mixed outputs read their source once.** A mixed write converts the source
+into the native value, which is the one canonical value: both representations
+come from it, so a source whose reads change cannot make Python and native
+readers disagree, and the output accepts exactly what native storage accepts.
+The write keeps the source object in the inline cache only when it already is
+what the native value reads back (``is_canonical_python_value``): exact builtin
+scalars, tuples and lists all the way down, checked without running user code,
+or a Python-owned Bundle instance, kept by identity. Any other source leaves
+the cache empty.
+
+Native writes invalidate the inline cache, and a Python read lazily fills an
+empty cache after converting the native value. The holder is destroyed with the output's normal planned storage, so
 nested graph deletion, slot reuse, exceptions, and run teardown all follow the
 existing output lifetime protocol; no TLS lookup, per-tick hash probe, or
 node-stop cleanup hook is involved. Returning the same object is within
