@@ -433,10 +433,6 @@ namespace hgraph
     {
         if (!nested.context().options.propagate_child_schedule || !nested.child_graph_value().has_value()) { return; }
 
-        const DateTime next = nested.child_graph().next_scheduled_time();
-        if (next != MAX_DT)
-        {
-            nested.node().graph().schedule_node(nested.node().node_index(), next);
-        }
+        nested.child_graph().as_nested().propagate_schedule();
     }
 }  // namespace hgraph

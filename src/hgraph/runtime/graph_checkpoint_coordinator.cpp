@@ -894,10 +894,14 @@ namespace hgraph
                 .restore_checkpoint(*saved->scheduler);
         // Owners also report live child work discovered during restored start.
         const auto live = node.checkpoint_ops().live_schedule_impl(node);
-        if (live != MAX_DT) { node.graph().schedule_node(node.node_index(), std::max(live, impl_->start)); }
-        // Scheduling a future alarm can replace a slot already marked for the
-        // current cycle. Fresh active inputs must run first; evaluation then
-        // advances/re-arms the restored scheduler through its normal path.
+        if (live != MAX_DT)
+        {
+            const auto graph = node.graph();
+            const auto when = std::max(live, impl_->start);
+            if (!graph.has_child_wake(node.node_index(), when)) { graph.schedule_node(node.node_index(), when); }
+        }
+        // Admit changed active inputs in the first resumed cycle. This wake
+        // is independent of the restored scheduler's earliest alarm.
         if (saved->scheduler && active_input_changed)
             node.graph().schedule_node(node.node_index(), impl_->start);
     }

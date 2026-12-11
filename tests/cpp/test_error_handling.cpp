@@ -8,6 +8,7 @@
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/runtime/nested_bindings.h>
 #include <hgraph/runtime/node_error.h>
+#include <hgraph/runtime/node_scheduler.h>
 #include <hgraph/types/graph_wiring.h>
 #include <hgraph/types/static_node.h>
 #include <hgraph/types/subgraph_wiring.h>
@@ -226,6 +227,50 @@ namespace
             auto errors = exception_time_series(
                 mapped, ErrorCaptureOptions{.trace_back_depth = 2, .capture_values = true});
             return wire<stdlib::map_>(w, fn<ErrorTraceG>(), errors).as<TSD<Int, TS<Str>>>();
+        }
+    };
+
+    struct FailOnAlarm
+    {
+        static void eval(In<"input", TS<Int>> input, NodeScheduler scheduler, Out<TS<Int>> out)
+        {
+            if (scheduler.is_scheduled_now()) { throw std::runtime_error("alarm failure"); }
+            scheduler.schedule(3 * MIN_TD);
+            out.set(input.value());
+        }
+    };
+
+    struct CountAlarmCallbacks
+    {
+        static void eval(In<"trigger", TS<Int>> trigger, NodeScheduler scheduler,
+                         State<Int> calls, Out<TS<Int>> out)
+        {
+            if (trigger.modified()) { scheduler.schedule(5 * MIN_TD); }
+            else { CHECK(scheduler.is_scheduled_now()); }
+            calls.set(calls.get() + 1);
+            out.set(calls.get());
+        }
+    };
+
+    struct ChildWithTwoAlarms
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> input)
+        {
+            // The dependency ranks the second alarm after the failing node.
+            return wire<CountAlarmCallbacks>(w, wire<FailOnAlarm>(w, input));
+        }
+    };
+
+    using MappedAlarmResult = UnNamedTSB<Field<"out", TSD<Int, TS<Int>>>,
+                                         Field<"errors", TSD<Int, TS<Str>>>>;
+
+    struct MappedAlarmAfterFailure
+    {
+        static Port<MappedAlarmResult> compose(Wiring &w, Port<TSD<Int, TS<Int>>> input)
+        {
+            auto values = wire<stdlib::map_>(w, fn<ChildWithTwoAlarms>(), input).as<TSD<Int, TS<Int>>>();
+            auto errors = wire<stdlib::map_>(w, fn<ErrorMsgG>(), exception_time_series(values)).as<TSD<Int, TS<Str>>>();
+            return stdlib::to_tsb<MappedAlarmResult>(w, values, errors);
         }
     };
 
@@ -1019,6 +1064,26 @@ TEST_CASE("error handling: mapped child errors are keyed and erased with child l
     const std::string trace_delta = traces[1]->to_string();
     CHECK(trace_delta.find("divide_or_throw") != std::string::npos);
     CHECK(trace_delta.find("*rhs*: value=0, delta=0") != std::string::npos);
+}
+
+TEST_CASE("error handling: a captured map child failure preserves a later node's alarm")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+
+    stdlib::register_standard_operators();
+
+    const auto result = eval_node<MappedAlarmAfterFailure>(values<Value>(dict_delta<Int, TS<Int>>({{17, 42}})));
+    REQUIRE(result.size() == 6);
+    REQUIRE(result[0].has_value());
+    REQUIRE(result[3].has_value());
+    REQUIRE(result[5].has_value());
+    CHECK(result[0]->as_bundle().at("out").equals(dict_delta<Int, TS<Int>>({{17, 1}}).view()));
+    CHECK(result[3]->as_bundle().at("errors").equals(dict_delta<Int, TS<Str>>({{17, "alarm failure"s}}).view()));
+    CHECK(result[5]->as_bundle().at("out").equals(dict_delta<Int, TS<Int>>({{17, 2}}).view()));
+    CHECK_FALSE(result[1]);
+    CHECK_FALSE(result[2]);
+    CHECK_FALSE(result[4]);
 }
 
 TEST_CASE("error handling: a clean run never ticks the error output")
