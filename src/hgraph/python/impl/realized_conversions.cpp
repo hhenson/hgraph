@@ -25,6 +25,10 @@
  * families' private contexts through ``realized_value_seams.h``; allocation
  * replacement and active-type switching stay in the type layer behind the
  * ``*_assign`` seams, which hand this unit the payload to convert into.
+ *
+ * Every strategy here leaves its destination unchanged when the conversion
+ * fails: the destination may be a published time-series slot, whose
+ * modification is recorded only after the conversion returns.
  */
 namespace hgraph::python_bridge
 {
@@ -61,6 +65,20 @@ namespace hgraph::python_bridge
         {
             const nb::handle source = *static_cast<const nb::handle *>(fill_context);
             from_python(target.ops_ref(), target, payload, source);
+        }
+
+        /**
+         * For the strategies that convert several children: ``fill`` converts
+         * into a value of ``binding`` nothing else can see, and ``memory`` is
+         * assigned only once every child has converted.
+         */
+        template <typename Fill>
+        void convert_then_commit(const ValueTypeRef &binding, void *memory, Fill &&fill)
+        {
+            Value staged{binding};
+            void *payload = const_cast<void *>(staged.view().data());
+            fill(payload);
+            binding.checked_plan().move_assign(memory, payload);
         }
 
         // -- composite (Tuple / Bundle) -------------------------------------------
@@ -191,12 +209,9 @@ namespace hgraph::python_bridge
             }
         }
 
-        void composite_value_from_python(const void *context, const ValueTypeRef &, void *memory, nb::handle source)
+        /** Fill a default-constructed composite from ``source``. */
+        void fill_composite(const CompositeIndexedContext *state, void *memory, nb::handle source)
         {
-            if (memory == nullptr) { throw std::runtime_error("composite from_python requires live value memory"); }
-            require_python_source(source, "Composite value");
-
-            const auto *state  = static_cast<const CompositeIndexedContext *>(context);
             const bool  bundle = state->schema != nullptr && state->schema->value_kind() == ValueTypeKind::Bundle;
             if (!bundle)
             {
@@ -288,6 +303,15 @@ namespace hgraph::python_bridge
             }
         }
 
+        void composite_value_from_python(const void *context, const ValueTypeRef &binding, void *memory,
+                                         nb::handle source)
+        {
+            if (memory == nullptr) { throw std::runtime_error("composite from_python requires live value memory"); }
+            require_python_source(source, "Composite value");
+            const auto *state = static_cast<const CompositeIndexedContext *>(context);
+            convert_then_commit(binding, memory, [&](void *staged) { fill_composite(state, staged, source); });
+        }
+
         // -- fixed / bounded arrays -------------------------------------------------
         [[nodiscard]] nb::object array_value_to_python(const void *context, const void *memory)
         {
@@ -337,7 +361,7 @@ namespace hgraph::python_bridge
             return nb::module_::import_("numpy").attr("asarray")(std::move(value));
         }
 
-        void array_value_from_python(const void *context, const ValueTypeRef &, void *memory, nb::handle source)
+        void array_value_from_python(const void *context, const ValueTypeRef &binding, void *memory, nb::handle source)
         {
             if (memory == nullptr) { throw std::runtime_error("array from_python requires live value memory"); }
             require_python_source(source, "Fixed List value");
@@ -357,14 +381,15 @@ namespace hgraph::python_bridge
                 throw std::invalid_argument(
                     fmt::format("Fixed List value expects {} elements, got {}", state->capacity, count));
             }
-            if (state->bounded) { realized_detail::array_resize(context, memory, count); }
-
-            for (std::size_t index = 0; index < count; ++index)
-            {
-                nb::object element = sequence[index];
-                auto      *child   = static_cast<std::byte *>(memory) + state->data_offset + index * state->stride;
-                assign_child_from_python(state->element_binding, child, element, "Fixed List value");
-            }
+            convert_then_commit(binding, memory, [&](void *staged) {
+                if (state->bounded) { realized_detail::array_resize(context, staged, count); }
+                for (std::size_t index = 0; index < count; ++index)
+                {
+                    nb::object element = sequence[index];
+                    auto      *child   = static_cast<std::byte *>(staged) + state->data_offset + index * state->stride;
+                    assign_child_from_python(state->element_binding, child, element, "Fixed List value");
+                }
+            });
         }
 
         // -- Optional (RFC 0050) --------------------------------------------------
