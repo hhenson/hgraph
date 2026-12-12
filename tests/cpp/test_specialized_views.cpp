@@ -395,6 +395,45 @@ TEST_CASE("SetView: contains, size, iteration; ops are order-independent")
     REQUIRE(std::is_gt(ops.compare(&storage_a, &storage_small)));
 }
 
+TEST_CASE("MapBuilder: replacing an unset entry marks it set, through both set_item paths")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    (void)registry.register_scalar<std::string>("string");
+    (void)registry.register_scalar<std::int32_t>("int32");
+    const auto key_binding   = registry.scalar_type<std::string>();
+    const auto value_binding = registry.scalar_type<std::int32_t>();
+    const auto binding       = compact_map_type(key_binding, value_binding);
+
+    // Raw-pointer path: set_item_copy over a hole.
+    {
+        MapBuilder        builder{key_binding, value_binding};
+        const std::string key{"k"};
+        const std::int32_t value = 7;
+        builder.set_item_unset(static_cast<const void *>(&key));
+        builder.set_item_copy(static_cast<const void *>(&key), static_cast<const void *>(&value));
+        auto storage = builder.build_storage();
+        MapView view{ValueView{binding, &storage}};
+        REQUIRE(view.size() == 1);
+        CHECK(storage.value_set(0));
+        CHECK(view.at(ValueView{key_binding, const_cast<std::string *>(&key)}).checked_as<std::int32_t>() == 7);
+    }
+
+    // Converting ValueView path: set_item over a hole.
+    {
+        MapBuilder builder{key_binding, value_binding};
+        const Value key{std::string{"k"}};
+        const Value value{std::int32_t{9}};
+        builder.set_item_unset(key.view());
+        builder.set_item(key.view(), value.view());
+        auto storage = builder.build_storage();
+        MapView view{ValueView{binding, &storage}};
+        REQUIRE(view.size() == 1);
+        CHECK(storage.value_set(0));
+        CHECK(view.at(key.view()).checked_as<std::int32_t>() == 9);
+    }
+}
+
 TEST_CASE("MapView: contains, at, iteration; ops are order-independent over keys")
 {
     using namespace hgraph;

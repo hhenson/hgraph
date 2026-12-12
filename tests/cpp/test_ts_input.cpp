@@ -3579,3 +3579,158 @@ TEST_CASE("TSInput delta is limited to the evaluation cycle that modified it", "
         CHECK_FALSE(idle.delta_value().has_value());
     }
 }
+
+// hgraph#2056: an active path keeps no handle to a source that has gone, and
+// a path that observes another source keeps its own.
+TEST_CASE("Target link clears only the active paths of an invalidated source", "[input][teardown]")
+{
+    using namespace hgraph;
+    using detail::TSInputObservationKind;
+    using detail::TSInputTargetLinkStorage;
+    auto &registry = TypeRegistry::instance();
+    const auto *scalar = registry.ts(registry.register_scalar<Int>("int"));
+    const auto *dict = registry.tsd(registry.register_scalar<Int>("int"), scalar);
+
+    TSOutput output{*dict};
+    const auto t1 = MIN_ST;
+    const auto t2 = MIN_ST + MIN_TD;
+    const auto t3 = MIN_ST + 2 * MIN_TD;
+    const auto key_one = Value{Int{1}};
+    const auto key_two = Value{Int{2}};
+    {
+        auto view = output.view(t1);
+        auto mutation = view.as_dict().begin_mutation(t1);
+        static_cast<void>(mutation.at(key_one.view()));
+        static_cast<void>(mutation.at(key_two.view()));
+    }
+
+    TSInputTargetLinkStorage link;
+    link.bind(*dict, output.view(t1));
+    RecordingNotifiable recorder;
+    auto &doomed = link.child_node(nullptr, 0);
+    auto &survivor = link.child_node(nullptr, 1);
+    {
+        auto root = output.view(t1);
+        auto entries = root.data_view().as_dict();
+        link.make_active(&doomed, entries.at(key_one.view()), TSInputObservationKind::Value, &recorder);
+        link.make_active(&survivor, entries.at(key_two.view()), TSInputObservationKind::Value, &recorder);
+    }
+    REQUIRE(doomed.scheduling_subscribed);
+    REQUIRE(doomed.observed.bound());
+    REQUIRE(survivor.scheduling_subscribed);
+
+    {
+        auto view = output.view(t2);
+        auto mutation = view.as_dict().begin_mutation(t2);
+        REQUIRE(mutation.erase(key_one.view()));
+    }
+    // The erased element's storage is released once the cycle has passed.
+    {
+        auto view = output.view(t3);
+        auto mutation = view.as_dict().begin_mutation(t3);
+        static_cast<void>(mutation.at(Value{Int{3}}.view()));
+    }
+
+    CHECK_FALSE(doomed.observed.bound());
+    CHECK_FALSE(doomed.scheduling_subscribed);
+    CHECK(doomed.resolved.tracking == nullptr);
+    CHECK(doomed.locally_active);
+    CHECK(survivor.observed.bound());
+    CHECK(survivor.scheduling_subscribed);
+    CHECK(survivor.resolved.tracking != nullptr);
+
+    // Teardown of the cleared path is a no-op and the survivor still releases.
+    link.make_passive(&doomed);
+    link.make_passive(&survivor);
+    CHECK_FALSE(survivor.observed.bound());
+}
+
+TEST_CASE("Target link keyed activity survives its source being invalidated", "[input][teardown][keyed]")
+{
+    using namespace hgraph;
+    using detail::TSInputObservationKind;
+    using detail::TSInputTargetLinkStorage;
+    auto &registry = TypeRegistry::instance();
+    const auto *scalar = registry.ts(registry.register_scalar<Int>("int"));
+    const auto *dict = registry.tsd(registry.register_scalar<Int>("int"), scalar);
+
+    RecordingNotifiable recorder;
+    TSInputTargetLinkStorage link;
+    {
+        TSOutput transient{*dict};
+        link.bind(*dict, transient.view(MIN_ST));
+        auto &node = link.child_node(nullptr, 0);
+        link.make_key_active(&node, transient.view(MIN_ST).data_view(), Value{Int{7}}.view(), &recorder);
+        REQUIRE(node.scheduling_subscribed);
+        REQUIRE(link.active(&node));
+    }
+    // The producer is gone: releasing the dead keyed subscription is safe.
+    CHECK_FALSE(link.bound());
+    link.make_passive(&link.child_node(nullptr, 0));
+    CHECK_FALSE(link.active(&link.child_node(nullptr, 0)));
+}
+
+// hgraph#2056: activity is released before the data it observes is replaced.
+TEST_CASE("TSInput releases its activity before replacing its data", "[input][teardown]")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *ts_int = registry.ts(registry.register_scalar<std::int32_t>("int32"));
+    const auto *list = registry.tsl(ts_int, 2);
+    const auto *root = registry.tsb("TSInputTeardownRoot", {{"items", list}});
+    const auto schema = TSEndpointSchema::non_peered(
+        root, {TSEndpointSchema::non_peered_list(list, TSEndpointSchema::peered(ts_int))});
+    const auto &builder = TSInputBuilderFactory::checked_builder_for(*root, schema);
+
+    // The active prefix lives in the input's own storage, so its observer
+    // entry is released against data the assignment is about to replace.
+    const auto activate = [](TSInput &input, Notifiable *notifier) {
+        auto view = input.view(notifier);
+        auto bundle = view.as_bundle();
+        bundle.field("items").make_active();
+    };
+    const auto active = [](TSInput &input) {
+        auto view = input.view(nullptr);
+        auto bundle = view.as_bundle();
+        return bundle.field("items").active();
+    };
+
+    RecordingNotifiable first;
+    RecordingNotifiable second;
+    TSInput target{builder};
+    activate(target, &first);
+    REQUIRE(active(target));
+
+    SECTION("copy assignment")
+    {
+        TSInput source{builder};
+        target = source;
+        CHECK(target.has_value());
+        CHECK_FALSE(active(target));
+        activate(target, &second);
+        CHECK(active(target));
+    }
+
+    SECTION("move assignment")
+    {
+        TSInput source{builder};
+        activate(source, &second);
+        target = std::move(source);
+        CHECK(target.has_value());
+        CHECK_FALSE(source.has_value());
+        REQUIRE(active(target));
+
+        TSOutput lhs{*ts_int};
+        {
+            auto view = target.view(nullptr);
+            auto bundle = view.as_bundle();
+            auto items = bundle.field("items");
+            auto children = items.as_list();
+            children[0].bind_output(lhs.view());
+        }
+        const auto t1 = MIN_ST + TimeDelta{1};
+        set_output(lhs, 1, t1);
+        CHECK(first.notified.empty());
+        CHECK(second.notified == std::vector<DateTime>{t1});
+    }
+}

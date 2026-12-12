@@ -475,6 +475,34 @@ namespace hgraph::detail
             link->bind_current_value(*schema, output, modified_time);
         }
 
+        /**
+         * The fixed container (TSL / TSB) that ``source`` shows: bound
+         * forwarding links are followed to their target. The result is
+         * unbound when ``source`` is, or when the chain ends at an unbound
+         * forwarding link: such a container has no children to project, and
+         * its projection stays unbound until the link binds (hgraph#2053).
+         */
+        [[nodiscard]] TSOutputView fixed_structural_source(const TSOutputView &source)
+        {
+            if (!source.bound()) { return {}; }
+            auto structural = source.borrowed_ref();
+            std::vector<TSOutputHandle> forwarding_path;
+            while (structural.forwarding())
+            {
+                if (!structural.forwarding_bound()) { return {}; }
+                auto target = structural.forwarding_target();
+                if (std::ranges::any_of(forwarding_path, [&](const TSOutputHandle &visited) {
+                        return visited.same_as(target);
+                    }))
+                {
+                    throw std::logic_error("TSOutput from-REF output child projection encountered a forwarding cycle");
+                }
+                forwarding_path.push_back(target);
+                structural = target.view(source.evaluation_time());
+            }
+            return structural;
+        }
+
         [[nodiscard]] TSOutputView output_child_view(const TSOutputView &parent,
                                                      const TSValueTypeMetaData &parent_schema,
                                                      std::size_t index)
@@ -483,19 +511,13 @@ namespace hgraph::detail
             {
                 throw std::logic_error("TSOutput from-REF cannot project a child from this output schema");
             }
-            auto structural_parent = parent.borrowed_ref();
-            std::vector<TSOutputHandle> forwarding_path;
-            while (structural_parent.forwarding() && structural_parent.forwarding_bound())
+            const auto structural_parent = fixed_structural_source(parent);
+            if (!structural_parent.bound())
             {
-                auto target = structural_parent.forwarding_target();
-                if (std::ranges::any_of(forwarding_path, [&](const TSOutputHandle &visited) {
-                        return visited.same_as(target);
-                    }))
-                {
-                    throw std::logic_error("TSOutput from-REF output child projection encountered a forwarding cycle");
-                }
-                forwarding_path.push_back(target);
-                structural_parent = target.view(parent.evaluation_time());
+                throw std::logic_error("TSOutput from-REF output child projection for schema '" +
+                                       std::string{parent_schema.name()} +
+                                       "' requires a bound source; callers resolve an unbound forwarding "
+                                       "source first (fixed_child_source)");
             }
 
             TSOutputView child;
@@ -532,6 +554,23 @@ namespace hgraph::detail
                     ")");
             }
             return child;
+        }
+
+        /**
+         * The source child at ``index`` of a fixed container, or an unbound
+         * view when the container is unavailable (see
+         * fixed_structural_source). Interior from-REF traversals pass the
+         * unbound view down, and each plan node below a fixed one reads it
+         * as "no source": apply unbinds, identity compares with the unbound
+         * tree. Keyed (TSD) nodes occur only at the plan root
+         * (is_from_ref_interior_shape), so they never receive it.
+         */
+        [[nodiscard]] TSOutputView fixed_child_source(const TSOutputView &parent,
+                                                      const TSValueTypeMetaData &parent_schema,
+                                                      std::size_t index)
+        {
+            const auto structural = fixed_structural_source(parent);
+            return structural.bound() ? output_child_view(structural, parent_schema, index) : TSOutputView{};
         }
 
         struct FromRefEndpointPlan;
@@ -1121,7 +1160,7 @@ namespace hgraph::detail
                                                const TSOutputView &source_view,
                                                DateTime modified_time)
         {
-            if (!source_view.data_view().has_current_value())
+            if (!source_view.bound() || !source_view.data_view().has_current_value())
             {
                 unbind_from_ref_data(*plan.endpoint, target, modified_time);
                 return;
@@ -1138,6 +1177,11 @@ namespace hgraph::detail
                                                 const TSOutputView &source_view,
                                                 DateTime modified_time)
         {
+            if (!source_view.bound())
+            {
+                unbind_from_ref_data(*plan.endpoint, target, modified_time);
+                return;
+            }
             apply_output_to_from_ref_data(*plan.endpoint, target, source_view, modified_time);
         }
 
@@ -1157,12 +1201,14 @@ namespace hgraph::detail
                                            const TSOutputView &source_view,
                                            DateTime modified_time)
         {
+            // An unavailable source passes an unbound view to every child.
+            const auto structural = fixed_structural_source(source_view);
             for (std::size_t index = 0; index < plan.children.size(); ++index)
             {
                 const auto &child_plan = plan.children[index];
                 apply_from_ref_interior(child_plan, endpoint_child_view(target, index),
-                                        output_child_view(source_view, *plan.source_schema,
-                                                          child_plan.source_index),
+                                        fixed_child_source(structural, *plan.source_schema,
+                                                           child_plan.source_index),
                                         modified_time);
             }
         }
@@ -1178,7 +1224,7 @@ namespace hgraph::detail
                                                                 const TSDataView &target,
                                                                 const TSOutputView &source_view)
         {
-            if (!source_view.data_view().has_current_value())
+            if (!source_view.bound() || !source_view.data_view().has_current_value())
             {
                 return plan.endpoint->ops->tree_unbound(*plan.endpoint, target);
             }
@@ -1190,6 +1236,7 @@ namespace hgraph::detail
                                                                  const TSDataView &target,
                                                                  const TSOutputView &source_view)
         {
+            if (!source_view.bound()) { return plan.endpoint->ops->tree_unbound(*plan.endpoint, target); }
             const auto *link = target_link_storage(target);
             return link != nullptr && link->bound() &&
                    (link->target_output().same_as(source_view.handle()) ||
@@ -1210,13 +1257,14 @@ namespace hgraph::detail
                                                             const TSDataView &target,
                                                             const TSOutputView &source_view)
         {
+            const auto structural = fixed_structural_source(source_view);
             for (std::size_t index = 0; index < plan.children.size(); ++index)
             {
                 const auto &child_plan = plan.children[index];
                 if (!child_plan.ops->identity_matches(
                         child_plan, endpoint_child_view(target, index),
-                        output_child_view(source_view, *plan.source_schema,
-                                          child_plan.source_index)))
+                        fixed_child_source(structural, *plan.source_schema,
+                                           child_plan.source_index)))
                 {
                     return false;
                 }
@@ -1856,7 +1904,11 @@ namespace hgraph::detail
             {
                 if (plan.source_schema->kind == TSTypeKind::REF)
                 {
-                    if (!source.valid()) { restore_from_ref_output(*plan.endpoint, target, {}, image); return; }
+                    if (!source.bound() || !source.valid())
+                    {
+                        restore_from_ref_output(*plan.endpoint, target, {}, image);
+                        return;
+                    }
                     const auto value = source.value();
                     restore_from_ref_reference(*plan.endpoint, target,
                         value.checked_as<TimeSeriesReference>(), image, time);
@@ -1864,10 +1916,11 @@ namespace hgraph::detail
                 else { restore_from_ref_output(*plan.endpoint, target, source, image); }
                 return;
             }
+            const auto structural = fixed_structural_source(source);
             for (std::size_t i = 0; i < plan.children.size(); ++i)
             {
                 restore_interior_adapter(plan.children[i], endpoint_child_view(target, i),
-                    output_child_view(source, *plan.source_schema, i), image.children[i], time);
+                    fixed_child_source(structural, *plan.source_schema, i), image.children[i], time);
             }
             restore_adapter_clock(target, image.last_modified_time);
         }
@@ -2314,10 +2367,13 @@ namespace hgraph::detail
          * modified only once per cycle; a leaf's own notification follows its
          * write, so each changed reference is applied with its new value.
          */
+        struct LeafRoute;
+
         struct LeafNotifier final : Notifiable
         {
-            LeafNotifier(InteriorFromRefAlternativeState &owner, std::vector<std::size_t> path) noexcept
-                : owner{&owner}, path{std::move(path)}
+            LeafNotifier(InteriorFromRefAlternativeState &owner, LeafRoute &route,
+                         std::vector<std::size_t> path) noexcept
+                : owner{&owner}, route{&route}, path{std::move(path)}
             {
             }
 
@@ -2329,15 +2385,66 @@ namespace hgraph::detail
             void source_invalidated(const TSDataTracking *) noexcept override
             {
                 subscribed.reset();
-                // A rebuilt bundle or list can occupy the same address.
-                owner->leaf_root.reset();
+                // A rebuilt bundle or list can occupy the same address, so
+                // an unchanged route does not prove the leaves are observed.
+                route->stale = true;
             }
 
             InteriorFromRefAlternativeState *owner{nullptr};
+            /// The fixed node whose reference child this leaf is.
+            LeafRoute *route{nullptr};
             /// Child positions from the plan root to the reference leaf.
             std::vector<std::size_t> path;
             /// The leaf's source endpoint this notifier observes.
             TSOutputHandle subscribed{};
+        };
+
+        /**
+         * One fixed plan node of an observed source: the container it resolved
+         * to when its leaves were collected, its reference leaves, and its
+         * fixed children. A node whose source is a forwarding link observes
+         * that link (hgraph#2052): a parent notifies only at its first child
+         * change of a cycle, so a second child retargeted or bound in the same
+         * cycle is seen through its own link. A notification re-checks the
+         * node's ancestors and its subtree only, and re-collects and re-applies
+         * the highest node that moved.
+         */
+        struct LeafRoute final : Notifiable
+        {
+            LeafRoute(InteriorFromRefAlternativeState &owner, LeafRoute *parent, const FromRefInteriorPlan &plan,
+                      std::size_t index, std::vector<std::size_t> path) noexcept
+                : owner{&owner}, parent{parent}, plan{&plan}, index{index}, path{std::move(path)}
+            {
+            }
+
+            /** May destroy this route (an ancestor moved); touches nothing after. */
+            void notify(DateTime modified_time) override
+            {
+                if (owner != nullptr) { owner->refresh_route(*this, modified_time); }
+            }
+
+            void source_invalidated(const TSDataTracking *) noexcept override
+            {
+                watched.reset();
+                stale = true;
+            }
+
+            InteriorFromRefAlternativeState *owner{nullptr};
+            LeafRoute                       *parent{nullptr};
+            const FromRefInteriorPlan       *plan{nullptr};
+            /// Position of this node in the parent plan's children.
+            std::size_t                      index{0};
+            /// Child positions from the plan root to this node.
+            std::vector<std::size_t>         path;
+            /// The forwarding link this node's source is, when it is one.
+            TSOutputHandle                   watched{};
+            /// The container the source resolved to; unbound when unavailable.
+            TSOutputHandle                   resolved{};
+            /// An observed leaf was destroyed; collect again.
+            bool                             stale{false};
+            std::vector<std::unique_ptr<LeafNotifier>> leaves{};
+            /// Indexed by plan child; null for a non-fixed child.
+            std::vector<std::unique_ptr<LeafRoute>>    children{};
         };
 
         InteriorFromRefAlternativeState(const TSValueTypeMetaData &requested_schema, const TSOutputView &source,
@@ -2376,9 +2483,8 @@ namespace hgraph::detail
         TSData                     data{};
         TSOutputHandle             source{};
         SourceNotifier             notifier;
-        std::vector<std::unique_ptr<LeafNotifier>> leaf_notifiers{};
-        /// The non-forwarding output whose reference leaves are observed.
-        TSOutputHandle             leaf_root{};
+        /// The observed fixed source, when the plan root is fixed (see LeafRoute).
+        std::unique_ptr<LeafRoute> leaf_route{};
 
         /** Apply the reference leaf at ``path`` from its current source value. */
         void refresh_leaf(const std::vector<std::size_t> &path, DateTime modified_time)
@@ -2391,7 +2497,7 @@ namespace hgraph::detail
             {
                 const auto &child_plan = leaf->children[index];
                 target      = endpoint_child_view(target, index);
-                source_view = output_child_view(source_view, *leaf->source_schema, child_plan.source_index);
+                source_view = fixed_child_source(source_view, *leaf->source_schema, child_plan.source_index);
                 leaf        = &child_plan;
             }
             apply_from_ref_interior(*leaf, target, source_view, modified_time);
@@ -2402,18 +2508,31 @@ namespace hgraph::detail
             return TSOutputHandle{output, data.view()};
         }
 
-        /** Heap owned by the leaf observers: the vector, each notifier, and its path. */
+        /** Heap owned by the leaf observers: each route and notifier, their vectors and paths. */
         [[nodiscard]] DynamicStorageMetrics leaf_storage_metrics() const noexcept
         {
             DynamicStorageMetrics result;
-            result.live_bytes     = leaf_notifiers.size() * sizeof(std::unique_ptr<LeafNotifier>);
-            result.reserved_bytes = leaf_notifiers.capacity() * sizeof(std::unique_ptr<LeafNotifier>);
-            for (const auto &leaf : leaf_notifiers)
+            if (leaf_route) { add_route_metrics(*leaf_route, result); }
+            return result;
+        }
+
+        static void add_route_metrics(const LeafRoute &route, DynamicStorageMetrics &result) noexcept
+        {
+            result.live_bytes += sizeof(LeafRoute) + route.path.size() * sizeof(std::size_t) +
+                                 route.leaves.size() * sizeof(std::unique_ptr<LeafNotifier>) +
+                                 route.children.size() * sizeof(std::unique_ptr<LeafRoute>);
+            result.reserved_bytes += sizeof(LeafRoute) + route.path.capacity() * sizeof(std::size_t) +
+                                     route.leaves.capacity() * sizeof(std::unique_ptr<LeafNotifier>) +
+                                     route.children.capacity() * sizeof(std::unique_ptr<LeafRoute>);
+            for (const auto &leaf : route.leaves)
             {
                 result.live_bytes += sizeof(LeafNotifier) + leaf->path.size() * sizeof(std::size_t);
                 result.reserved_bytes += sizeof(LeafNotifier) + leaf->path.capacity() * sizeof(std::size_t);
             }
-            return result;
+            for (const auto &child : route.children)
+            {
+                if (child) { add_route_metrics(*child, result); }
+            }
         }
 
         [[nodiscard]] bool proxy_backed() const noexcept
@@ -2494,73 +2613,183 @@ namespace hgraph::detail
             rollback.release();
         }
 
-        /** Observe each reference leaf of a fixed source (see LeafNotifier).
-            Behind a forwarding source the leaves are those of its current
-            target, re-observed when the target changes (follow_leaf_root).
-            Reference and keyed roots keep the root notification alone: their
-            own notification already follows the write. */
+        /** Observe each reference leaf of a fixed source (see LeafNotifier
+            and LeafRoute). A fixed container reached through forwarding
+            links shows the leaves of its current target, at the root or
+            below a non-forwarding root whose children forward (a
+            nested-graph boundary). An unavailable container (unbound
+            forwarding) has no leaves until its link binds. Reference and
+            keyed roots keep the root notification alone: their own
+            notification already follows the write. */
         void subscribe_leaves()
         {
             if (plan.ops != &from_ref_interior_fixed_ops()) { return; }
-            const auto root = resolve_forwarding_source(source.view(MIN_DT));
-            leaf_root       = root.handle();
-            if (!root.bound() || root.forwarding()) { return; }
-            std::vector<std::size_t> path;
-            collect_leaves(plan, root, path);
+            leaf_route = std::make_unique<LeafRoute>(*this, nullptr, plan, 0, std::vector<std::size_t>{});
+            collect_route(*leaf_route, source.view(MIN_DT));
         }
 
-        /** Re-observe the leaves when a forwarding source now resolves to a
-            different output. Runs on the root notification, which a target
-            change raises, before the children are re-applied. */
-        void follow_leaf_root()
+        /** Re-observe the leaves of every fixed node that moved (hgraph#2052).
+            Runs on the root notification, before the whole projection is
+            re-applied, so a moved node is only re-collected here. The walk
+            visits the fixed nodes, as the re-application does. */
+        void follow_leaf_root(DateTime modified_time)
         {
-            if (plan.ops != &from_ref_interior_fixed_ops()) { return; }
-            const auto root = source.view(MIN_DT);
-            if (!root.forwarding() || resolve_forwarding_source(root.borrowed_ref()).handle().same_as(leaf_root)) { return; }
-            unsubscribe_leaves(false);
-            subscribe_leaves();
+            if (!leaf_route) { return; }
+            refresh_routes(*leaf_route, source.view(modified_time), data.view(), modified_time, false);
         }
 
-        void collect_leaves(const FromRefInteriorPlan &node, const TSOutputView &node_source, std::vector<std::size_t> &path)
+        /** A forwarding fixed node's link changed or relayed a change. */
+        void refresh_route(LeafRoute &route, DateTime modified_time)
         {
+            if (modified_time == MIN_DT || requested_schema == nullptr || !source.bound()) { return; }
+            TSOutputView node_source;
+            TSDataView   target;
+            if (!locate_route(route, modified_time, node_source, target)) { return; }
+            refresh_routes(route, node_source, target, modified_time, true);
+        }
+
+        [[nodiscard]] static bool route_moved(const LeafRoute &route, const TSOutputView &node_source)
+        {
+            if (route.stale) { return true; }
+            const bool forwarding = route.parent != nullptr && node_source.bound() && node_source.forwarding();
+            if (forwarding != route.watched.bound() ||
+                (forwarding && !route.watched.same_as(node_source.handle())))
+            {
+                return true;
+            }
+            const auto structural = fixed_structural_source(node_source);
+            return structural.bound() ? !route.resolved.same_as(structural.handle()) : route.resolved.bound();
+        }
+
+        /** The source and projected target of ``route``, after checking
+            that none of its ancestors moved. A moved ancestor is re-collected
+            and re-applied, which destroys ``route``: return false and leave
+            it alone. */
+        bool locate_route(LeafRoute &route, DateTime modified_time, TSOutputView &node_source, TSDataView &target)
+        {
+            if (route.parent == nullptr)
+            {
+                node_source = source.view(modified_time);
+                target      = data.view();
+                return true;
+            }
+            auto &parent = *route.parent;
+            if (!locate_route(parent, modified_time, node_source, target)) { return false; }
+            if (route_moved(parent, node_source))
+            {
+                recollect_route(parent, node_source);
+                apply_from_ref_interior(*parent.plan, target, node_source, modified_time);
+                return false;
+            }
+            node_source = fixed_child_source(node_source, *parent.plan->source_schema, route.plan->source_index);
+            target      = endpoint_child_view(target, route.index);
+            return true;
+        }
+
+        /** Re-collect each node of the subtree at ``route`` that moved, and
+            re-apply it when ``apply`` (the root notification re-applies
+            everything itself). */
+        void refresh_routes(LeafRoute &route, const TSOutputView &node_source, const TSDataView &target,
+                            DateTime modified_time, bool apply)
+        {
+            if (route_moved(route, node_source))
+            {
+                recollect_route(route, node_source);
+                if (apply) { apply_from_ref_interior(*route.plan, target, node_source, modified_time); }
+                return;
+            }
+            if (!route.resolved.bound()) { return; }
+            const auto structural = fixed_structural_source(node_source);
+            for (auto &child : route.children)
+            {
+                if (!child) { continue; }
+                refresh_routes(*child,
+                               output_child_view(structural, *route.plan->source_schema, child->plan->source_index),
+                               endpoint_child_view(target, child->index), modified_time, apply);
+            }
+        }
+
+        void recollect_route(LeafRoute &route, const TSOutputView &node_source)
+        {
+            release_route(route, false);
+            collect_route(route, node_source);
+        }
+
+        void collect_route(LeafRoute &route, const TSOutputView &node_source)
+        {
+            route.stale = false;
+            if (route.parent != nullptr && node_source.bound() && node_source.forwarding())
+            {
+                auto link = node_source.handle();
+                link.data_view().subscribe(&route);
+                route.watched = std::move(link);
+            }
+            const auto structural = fixed_structural_source(node_source);
+            if (!structural.bound()) { return; }
+            route.resolved = structural.handle();
+            const auto &node = *route.plan;
+            route.children.resize(node.children.size());
             for (std::size_t index = 0; index < node.children.size(); ++index)
             {
                 const auto &child_plan = node.children[index];
                 const bool  reference  = child_plan.ops == &from_ref_interior_reference_ops();
                 const bool  fixed      = child_plan.ops == &from_ref_interior_fixed_ops();
                 if (!reference && !fixed) { continue; }
-                auto child_source = output_child_view(node_source, *node.source_schema, child_plan.source_index);
+                auto child_source = output_child_view(structural, *node.source_schema, child_plan.source_index);
+                auto path         = route.path;
                 path.push_back(index);
-                if (fixed) { collect_leaves(child_plan, child_source, path); }
+                if (fixed)
+                {
+                    route.children[index] =
+                        std::make_unique<LeafRoute>(*this, &route, child_plan, index, std::move(path));
+                    collect_route(*route.children[index], child_source);
+                }
                 else
                 {
-                    auto leaf         = std::make_unique<LeafNotifier>(*this, path);
-                    auto child_handle = child_source.handle();
-                    leaf_notifiers.push_back(std::move(leaf));
-                    auto &inserted = *leaf_notifiers.back();
+                    route.leaves.push_back(std::make_unique<LeafNotifier>(*this, route, std::move(path)));
+                    auto &inserted     = *route.leaves.back();
+                    auto  child_handle = child_source.handle();
                     child_handle.data_view().subscribe(&inserted);
                     inserted.subscribed = std::move(child_handle);
                 }
-                path.pop_back();
             }
+        }
+
+        template <typename Observer>
+        static void unsubscribe_observer(TSOutputHandle &subscribed, Observer *observer, bool strict) noexcept
+        {
+            if (!subscribed.bound()) { return; }
+            static_cast<void>(fallback_on_exception(false, [&] {
+                auto view = subscribed.data_view();
+                if (strict || (view.valid() && view.tracking().observers.contains(observer)))
+                {
+                    view.unsubscribe(observer);
+                }
+                return true;
+            }));
+            subscribed.reset();
+        }
+
+        /** Unsubscribe and drop everything ``route`` observes, keeping the
+            route itself (it may be the notifier running now). */
+        static void release_route(LeafRoute &route, bool strict) noexcept
+        {
+            for (auto &leaf : route.leaves) { unsubscribe_observer(leaf->subscribed, leaf.get(), strict); }
+            route.leaves.clear();
+            for (auto &child : route.children)
+            {
+                if (child) { release_route(*child, strict); }
+            }
+            route.children.clear();
+            unsubscribe_observer(route.watched, &route, strict);
+            route.resolved.reset();
+            route.stale = false;
         }
 
         void unsubscribe_leaves(bool strict) noexcept
         {
-            for (auto &leaf : leaf_notifiers)
-            {
-                if (!leaf->subscribed.bound()) { continue; }
-                static_cast<void>(fallback_on_exception(false, [&] {
-                    auto view = leaf->subscribed.data_view();
-                    if (strict || (view.valid() && view.tracking().observers.contains(leaf.get())))
-                    {
-                        view.unsubscribe(leaf.get());
-                    }
-                    return true;
-                }));
-            }
-            leaf_notifiers.clear();
-            leaf_root.reset();
+            if (leaf_route) { release_route(*leaf_route, strict); }
+            leaf_route.reset();
         }
 
         void unsubscribe_source(bool strict = true) noexcept
@@ -2580,7 +2809,7 @@ namespace hgraph::detail
         void refresh(DateTime modified_time)
         {
             if (modified_time == MIN_DT || requested_schema == nullptr || !source.bound()) { return; }
-            follow_leaf_root();
+            follow_leaf_root(modified_time);
             apply_from_ref_interior(plan, data.view(), source.view(modified_time), modified_time);
         }
     };

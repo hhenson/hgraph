@@ -76,12 +76,16 @@ namespace hgraph::detail
     {
         struct SchedulingNotifier final : Notifiable
         {
-            SchedulingNotifier() noexcept = default;
+            explicit SchedulingNotifier(TSInputTargetLinkState &state) noexcept : state_(&state) {}
             void set_target(Notifiable *target_) noexcept;
             [[nodiscard]] Notifiable *target() const noexcept;
             void notify(DateTime modified_time) override;
+            /** A path observed through this notifier lost its source: the
+                observer entry is already gone, so clear that path's handles. */
+            void source_invalidated(const TSDataTracking *source) noexcept override;
 
           private:
+            TSInputTargetLinkState *state_{nullptr};
             Notifiable             *target_{nullptr};
         };
 
@@ -96,6 +100,10 @@ namespace hgraph::detail
         [[nodiscard]] TSInputTargetActiveNode *active_root() const noexcept;
         [[nodiscard]] TSInputTargetActiveNode &ensure_active_root();
         void clear_active_observed() noexcept;
+        /** Forget the observed / resolved handles of every active path
+            observing ``source`` (which has already detached its observers);
+            paths observing other sources keep theirs. */
+        void clear_active_observed(const TSDataTracking *source) noexcept;
         void unsubscribe_active_tree() noexcept;
         [[nodiscard]] const TSOutputHandle &producer() const noexcept;
         [[nodiscard]] TSOutputHandle tracking_source() const;

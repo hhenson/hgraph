@@ -122,11 +122,17 @@ namespace hgraph::detail
         to_python_fn       value_as_delta_to_python{nullptr};
     };
 
+    struct TSInputActiveTarget;
+
     struct TSInputSchedulingNotifier final : Notifiable
     {
         Notifiable *target{nullptr};
+        TSInputActiveTarget *owner{nullptr};
 
         void notify(DateTime modified_time) override;
+        /** The observed data is going away and has dropped this observer:
+            forget the dead handle so teardown does not unsubscribe from it. */
+        void source_invalidated(const TSDataTracking *source) noexcept override;
     };
 
     struct TSInputActiveTarget

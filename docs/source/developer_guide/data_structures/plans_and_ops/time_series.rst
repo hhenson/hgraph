@@ -108,12 +108,36 @@ TSW intentionally uses ``all_valid`` for minimum-window readiness instead.
     Notification and deferred compaction remain O(n). Index growth is
     transactional; removal, replacement and compaction never allocate.
     Observers added during a notification pass are appended but are not
-    notified for the already in-flight modification. Producer invalidation
-    is a distinct detached traversal: the set becomes empty before callbacks
-    run, callbacks receive
+    notified for the already in-flight modification. The heap vector records
+    its owning set; a pass's cleanup reads that record and never the set, so
+    a callback may destroy or move the set it is being notified from
+    (hgraph#2064). ``clear`` (and so destruction) during a pass detaches the
+    vector, which the outermost pass then frees; a move hands it, and its
+    deferred compaction, to the new owner. Producer invalidation
+    is a distinct detached traversal: the set reports only registrations made
+    during the pass (it is ``empty()`` when callbacks start), callbacks receive
     ``source_invalidated``, and the detached storage is reclaimed after the
-    outermost pass. This path performs no allocation and observers must not
-    use ordinary unsubscribe against the invalidating source.
+    outermost pass. While the pass runs the one-word handle points at a
+    stack ``InvalidationFrame`` holding the detached vector (keyed buckets and
+    relays included) and a fresh set for new registrations, restored to the
+    owner when the pass ends. Each observer leaves the pending vector just
+    before its callback, so a callback that tears down a sibling still owed
+    a delivery withdraws it with ordinary ``unsubscribe`` /
+    ``unsubscribe_key`` / ``unsubscribe_key_relay``; ``contains`` and
+    ``contains_key`` report such pending observers. Unsubscribing an
+    observer already delivered is still an error. Keyed buckets are walked
+    in place and a withdrawal leaves the key until the pass ends. The pass
+    performs no allocation. An input's
+    scheduling notifiers (the target link's shared notifier and the
+    per-path notifier of an input-owned active path) answer
+    ``source_invalidated`` by forgetting the observed and resolved handles
+    of exactly the active paths that observed the invalidating record, and
+    keep the path's activity and every other path's subscription. A later
+    teardown then has no dead handle to release through, and keyed
+    teardown (``unsubscribe_key``) only releases a registration that is
+    still present (``contains_key``). ``TSInput`` copy assignment, move
+    assignment and construction from a plan release the activity tree before
+    the data it observes is replaced (hgraph#2056).
 
 ``TSDataLayout``
     The common layout prefix for every TSData kind. It records only the
