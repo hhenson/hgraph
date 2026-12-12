@@ -68,6 +68,9 @@ namespace hgraph::detail
             keys{0, ValueHash{}, ValueEqual{}, Allocator<Entry>{&allocated_bytes}};
         ObserverListStorage<KeyedNotifiable> relays;
         std::size_t registrations{0};
+        /** True while ``invalidate`` walks ``keys``: withdrawals leave keys in
+            place so the walk never sees the map reshaped. */
+        bool invalidating{false};
 
         template <typename F> void visit_relays(F &&fn)
         {
@@ -90,14 +93,34 @@ namespace hgraph::detail
             ++registrations;
             rollback.release();
         }
-        void unsubscribe(const ValueView &key, Notifiable *observer)
+        [[nodiscard]] bool contains(const ValueView &key, const Notifiable *observer) const noexcept
+        {
+            const auto it = keys.find(key);
+            return it != keys.end() && it->second->observers.contains(observer);
+        }
+        /** Remove a registration, or a delivery still pending in an invalidation
+            pass; false when ``observer`` is neither. */
+        [[nodiscard]] bool withdraw(const ValueView &key, Notifiable *observer)
         {
             auto it = keys.find(key);
-            assert(it != keys.end());
-            if (it == keys.end()) { return; }
+            if (it == keys.end() || !it->second->observers.contains(observer)) { return false; }
             it->second->observers.unsubscribe(observer);
-            --registrations;
-            if (it->second->observers.empty()) { keys.erase(it); }
+            if (registrations != 0) { --registrations; }
+            if (!invalidating && it->second->observers.empty()) { keys.erase(it); }
+            return true;
+        }
+        [[nodiscard]] bool replace(const ValueView &key, Notifiable *observer, Notifiable *replacement) noexcept
+        {
+            auto it = keys.find(key);
+            if (it == keys.end() || !it->second->observers.contains(observer)) { return false; }
+            it->second->observers.replace(observer, replacement);
+            return true;
+        }
+        void unsubscribe(const ValueView &key, Notifiable *observer)
+        {
+            const bool removed = withdraw(key, observer);
+            assert(removed);
+            static_cast<void>(removed);
         }
         void notify(const ValueView &key, DateTime time)
         {
@@ -118,12 +141,26 @@ namespace hgraph::detail
             for (const auto &pin : snapshot) { static_cast<void>(pin.bucket->record_modified(time)); }
             visit_relays([&](KeyedNotifiable &relay) { relay.keys_replaced(time); });
         }
+        /** Runs on a spill already detached from its set (hgraph#2064): new
+            registrations go elsewhere, so ``keys`` is walked in place and a
+            callback can still withdraw a sibling's pending delivery. */
         void invalidate(const TSDataTracking *source) noexcept
         {
-            auto detached = std::move(keys);
+            invalidating = true;
+            for (auto &[key, bucket] : keys) { bucket->observers.invalidate(source); }
+            ++relays.notify_depth;
+            const auto limit = relays.entries.size();
+            for (std::size_t i = 0; i < limit; ++i)
+            {
+                auto *relay = relays.entries[i];
+                if (relay == nullptr) { continue; }
+                static_cast<void>(relays.remove(relay));
+                relay->source_invalidated(source);
+            }
+            --relays.notify_depth;
+            invalidating = false;
+            keys.clear();
             registrations = 0;
-            for (auto &[key, bucket] : detached) { bucket->observers.invalidate(source); }
-            visit_relays([&](KeyedNotifiable &relay) { relay.source_invalidated(source); });
             relays.clear_entries();
         }
         [[nodiscard]] DynamicStorageMetrics dynamic_storage_metrics() const noexcept

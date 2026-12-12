@@ -18,8 +18,42 @@
 
 namespace hgraph
 {
+    /**
+     * An invalidation pass in flight (hgraph#2064). ``invalidate`` detaches the
+     * spill into ``pending`` and points the set at this stack record, so the
+     * set stays one word. Registrations made by callbacks land in ``current``
+     * and are restored to ``owner`` when the pass ends; observers still in
+     * ``pending`` (not yet delivered) can be withdrawn. ``owner`` is cleared if
+     * a callback destroys or reassigns the set.
+     */
+    struct alignas(alignof(void *)) TSDataObserverSet::InvalidationFrame
+    {
+        TSDataObserverSet *owner;
+        ObserverList      *pending;
+        TSDataObserverSet  current{};
+    };
+
     TSDataObserverSet::ObserverList::ObserverList() = default;
     TSDataObserverSet::ObserverList::~ObserverList() = default;
+
+    TSDataObserverSet::InvalidationFrame *TSDataObserverSet::invalidation_frame() const noexcept
+    {
+        return observers_.get<InvalidationFrame>();
+    }
+
+    void TSDataObserverSet::rebind_owner() noexcept
+    {
+        if (auto *entries = many(); entries != nullptr) { entries->owner = this; }
+        else if (auto *frame = invalidation_frame(); frame != nullptr) { frame->owner = this; }
+    }
+
+    void TSDataObserverSet::finish_dispatch(ObserverList *entries, bool always_compact) noexcept
+    {
+        if (--entries->notify_depth != 0) { return; }
+        // Read only the spill: a callback may have destroyed the owning set.
+        if (auto *owner = entries->owner; owner == nullptr) { delete entries; }
+        else if (always_compact || entries->compact_pending) { owner->compact_many(*entries); }
+    }
 
     TSDataObserverSet::ObserverList &TSDataObserverSet::ensure_keyed()
     {
@@ -38,19 +72,31 @@ namespace hgraph
 
     void TSDataObserverSet::subscribe_key(const ValueView &key, Notifiable *observer)
     {
-        if (observer) { ensure_keyed().keyed->subscribe(key, observer); }
+        if (!observer) { return; }
+        if (auto *frame = invalidation_frame()) { frame->current.subscribe_key(key, observer); }
+        else { ensure_keyed().keyed->subscribe(key, observer); }
     }
     bool TSDataObserverSet::contains_key(const ValueView &key, const Notifiable *observer) const noexcept
     {
         if (observer == nullptr) { return false; }
+        if (const auto *frame = invalidation_frame())
+        {
+            return (frame->pending->keyed && frame->pending->keyed->contains(key, observer)) ||
+                   frame->current.contains_key(key, observer);
+        }
         const auto *entries = many();
-        if (entries == nullptr || !entries->keyed) { return false; }
-        const auto it = entries->keyed->keys.find(key);
-        return it != entries->keyed->keys.end() && it->second->observers.contains(observer);
+        return entries != nullptr && entries->keyed && entries->keyed->contains(key, observer);
     }
     void TSDataObserverSet::unsubscribe_key(const ValueView &key, Notifiable *observer)
     {
         if (!observer) { return; }
+        if (auto *frame = invalidation_frame())
+        {
+            // Withdraw a pending delivery before treating it as a registration.
+            if (frame->pending->keyed && frame->pending->keyed->withdraw(key, observer)) { return; }
+            frame->current.unsubscribe_key(key, observer);
+            return;
+        }
         auto *entries = many();
         assert(entries && entries->keyed);
         if (!entries || !entries->keyed) { return; }
@@ -60,6 +106,12 @@ namespace hgraph
     void TSDataObserverSet::replace_key_observer(const ValueView &key, Notifiable *observer,
                                                Notifiable *replacement) noexcept
     {
+        if (auto *frame = invalidation_frame())
+        {
+            if (frame->pending->keyed && frame->pending->keyed->replace(key, observer, replacement)) { return; }
+            frame->current.replace_key_observer(key, observer, replacement);
+            return;
+        }
         auto *entries = many();
         assert(entries && entries->keyed);
         if (!entries || !entries->keyed) { return; }
@@ -69,16 +121,25 @@ namespace hgraph
     }
     void TSDataObserverSet::subscribe_key_relay(KeyedNotifiable *observer)
     {
-        if (observer)
+        if (!observer) { return; }
+        if (auto *frame = invalidation_frame())
         {
-            const bool added = ensure_keyed().keyed->relays.add(observer);
-            assert(added);
-            static_cast<void>(added);
+            frame->current.subscribe_key_relay(observer);
+            return;
         }
+        const bool added = ensure_keyed().keyed->relays.add(observer);
+        assert(added);
+        static_cast<void>(added);
     }
     void TSDataObserverSet::unsubscribe_key_relay(KeyedNotifiable *observer)
     {
         if (!observer) { return; }
+        if (auto *frame = invalidation_frame())
+        {
+            if (frame->pending->keyed && frame->pending->keyed->relays.remove(observer)) { return; }
+            frame->current.unsubscribe_key_relay(observer);
+            return;
+        }
         auto *entries = many();
         assert(entries && entries->keyed);
         if (!entries || !entries->keyed) { return; }
@@ -89,32 +150,28 @@ namespace hgraph
     }
     void TSDataObserverSet::notify_key(const ValueView &key, DateTime time) const
     {
+        if (const auto *frame = invalidation_frame())
+        {
+            frame->current.notify_key(key, time);
+            return;
+        }
         auto *entries = many();
         if (!entries || !entries->keyed) { return; }
         ++entries->notify_depth;
-        auto cleanup = make_scope_exit([&] {
-            if (--entries->notify_depth == 0)
-            {
-                auto *self = const_cast<TSDataObserverSet *>(this);
-                if (self->many() == entries) { self->compact_many(*entries); }
-                else { delete entries; }
-            }
-        });
+        auto cleanup = make_scope_exit([entries]() noexcept { finish_dispatch(entries, true); });
         entries->keyed->notify(key, time);
     }
     void TSDataObserverSet::notify_keys(DateTime time) const
     {
+        if (const auto *frame = invalidation_frame())
+        {
+            frame->current.notify_keys(time);
+            return;
+        }
         auto *entries = many();
         if (!entries || !entries->keyed) { return; }
         ++entries->notify_depth;
-        auto cleanup = make_scope_exit([&] {
-            if (--entries->notify_depth == 0)
-            {
-                auto *self = const_cast<TSDataObserverSet *>(this);
-                if (self->many() == entries) { self->compact_many(*entries); }
-                else { delete entries; }
-            }
-        });
+        auto cleanup = make_scope_exit([entries]() noexcept { finish_dispatch(entries, true); });
         entries->keyed->notify_all(time);
     }
 
@@ -131,6 +188,7 @@ namespace hgraph
     TSDataObserverSet::TSDataObserverSet(TSDataObserverSet &&other) noexcept
         : observers_(std::exchange(other.observers_, ObserverStorage{}))
     {
+        rebind_owner();
     }
 
     TSDataObserverSet &TSDataObserverSet::operator=(TSDataObserverSet &&other) noexcept
@@ -138,13 +196,26 @@ namespace hgraph
         if (this != &other)
         {
             clear();
+            // An in-flight pass must not restore its registrations over the
+            // storage adopted here.
+            if (auto *frame = invalidation_frame()) { frame->owner = nullptr; }
             observers_ = std::exchange(other.observers_, ObserverStorage{});
+            rebind_owner();
         }
         return *this;
     }
 
     TSDataObserverSet::~TSDataObserverSet() noexcept
     {
+        if (auto *frame = invalidation_frame())
+        {
+            // Destroyed by an invalidation callback: the pass keeps delivering
+            // to pending observers but must not restore into this set.
+            frame->owner = nullptr;
+            frame->current.clear();
+            observers_.clear();
+            return;
+        }
         clear();
     }
 
@@ -157,6 +228,10 @@ namespace hgraph
     {
         if (observer == nullptr) { return false; }
         if (const auto *entry = single(); entry != nullptr) { return entry == observer; }
+        if (const auto *frame = invalidation_frame())
+        {
+            return frame->pending->find(observer) != ObserverList::not_found || frame->current.contains(observer);
+        }
         const auto *entries = many();
         return entries != nullptr && entries->find(observer) != ObserverList::not_found;
     }
@@ -165,6 +240,7 @@ namespace hgraph
     {
         if (observers_.empty()) { return 0; }
         if (single() != nullptr) { return 1; }
+        if (const auto *frame = invalidation_frame()) { return frame->current.size(); }
         const auto *entries = many();
         if (entries == nullptr) { return 0; }
         return entries->size() + (entries->keyed ? entries->keyed->registrations + entries->keyed->relays.size() : 0);
@@ -172,6 +248,7 @@ namespace hgraph
 
     DynamicStorageMetrics TSDataObserverSet::dynamic_storage_metrics() const noexcept
     {
+        if (const auto *frame = invalidation_frame()) { return frame->current.dynamic_storage_metrics(); }
         const auto *entries = many();
         if (entries == nullptr) { return {}; }
         auto result = DynamicStorageMetrics{sizeof(ObserverList), sizeof(ObserverList)} + entries->buffer_metrics();
@@ -186,6 +263,12 @@ namespace hgraph
         if (observers_.empty())
         {
             set_single(observer);
+            return;
+        }
+
+        if (auto *frame = invalidation_frame())
+        {
+            frame->current.subscribe(observer);
             return;
         }
 
@@ -222,6 +305,14 @@ namespace hgraph
             return;
         }
 
+        if (auto *frame = invalidation_frame())
+        {
+            // A sibling torn down by an earlier callback: drop its delivery.
+            if (frame->pending->remove(observer)) { return; }
+            frame->current.unsubscribe(observer);
+            return;
+        }
+
         auto *entries = many();
         if (entries == nullptr)
         {
@@ -246,6 +337,19 @@ namespace hgraph
             return;
         }
 
+        if (auto *frame = invalidation_frame())
+        {
+            if (const auto position = frame->pending->find(observer); position != ObserverList::not_found)
+            {
+                const bool replaced = frame->pending->replace(position, replacement);
+                assert(replaced && "replacement TSData observer already registered");
+                static_cast<void>(replaced);
+                return;
+            }
+            frame->current.replace(observer, replacement);
+            return;
+        }
+
         auto *entries = many();
         if (entries == nullptr)
         {
@@ -264,18 +368,15 @@ namespace hgraph
 
     void TSDataObserverSet::notify_many(DateTime modified_time) const
     {
+        if (const auto *frame = invalidation_frame())
+        {
+            frame->current.notify(modified_time);
+            return;
+        }
         auto *entries = many();
         if (entries == nullptr) { return; }
         ++entries->notify_depth;
-        auto guard = make_scope_exit([this, entries]() noexcept {
-            --entries->notify_depth;
-            if (entries->notify_depth == 0 && entries->compact_pending)
-            {
-                auto *self = const_cast<TSDataObserverSet *>(this);
-                if (self->many() == entries) { self->compact_many(*entries); }
-                else { delete entries; }
-            }
-        });
+        auto guard = make_scope_exit([entries]() noexcept { finish_dispatch(entries, false); });
 
         const auto limit = entries->entries.size();
         for (std::size_t index = 0; index < limit; ++index)
@@ -289,6 +390,11 @@ namespace hgraph
     void TSDataObserverSet::invalidate(const TSDataTracking *source) noexcept
     {
         detail::DeferredTSDNotificationScope::cancel_tracking(source);
+        if (auto *frame = invalidation_frame())
+        {
+            frame->current.invalidate(source);
+            return;
+        }
         ObserverStorage detached = std::exchange(observers_, ObserverStorage{});
         if (detached.empty()) { return; }
 
@@ -301,22 +407,41 @@ namespace hgraph
         auto *entries = detached.get<ObserverList>();
         if (entries == nullptr) { return; }
 
+        entries->owner = nullptr;
+        InvalidationFrame frame{this, entries};
+        observers_.set(&frame);
+
         ++entries->notify_depth;
         const auto limit = entries->entries.size();
         for (std::size_t index = 0; index < limit; ++index)
         {
             auto *observer = entries->entries[index];
-            if (observer != nullptr) { observer->source_invalidated(source); }
+            if (observer == nullptr) { continue; }
+            // Delivered observers are no longer pending, so a later
+            // unsubscribe cannot be mistaken for a withdrawal.
+            static_cast<void>(entries->remove(observer));
+            observer->source_invalidated(source);
         }
-        --entries->notify_depth;
-
         if (entries->keyed) { entries->keyed->invalidate(source); }
+        --entries->notify_depth;
         entries->clear_entries();
+
+        if (auto *owner = frame.owner; owner != nullptr)
+        {
+            owner->observers_ = std::exchange(frame.current.observers_, ObserverStorage{});
+            owner->rebind_owner();
+        }
         if (entries->notify_depth == 0) { delete entries; }
     }
 
     void TSDataObserverSet::clear() noexcept
     {
+        if (auto *frame = invalidation_frame())
+        {
+            // Pending deliveries are not registrations; the pass completes.
+            frame->current.clear();
+            return;
+        }
         if (auto *entries = many(); entries != nullptr)
         {
             if (entries->notify_depth == 0) { delete entries; }
@@ -324,6 +449,7 @@ namespace hgraph
             {
                 entries->clear_entries();
                 if (entries->keyed) { entries->keyed->clear(); }
+                entries->owner = nullptr;
             }
         }
         observers_.clear();
@@ -346,6 +472,7 @@ namespace hgraph
 
     void TSDataObserverSet::set_many(ObserverList *observers) noexcept
     {
+        observers->owner = this;
         observers_.set(observers);
     }
 
