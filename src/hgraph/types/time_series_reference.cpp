@@ -262,6 +262,23 @@ namespace hgraph
         return result;
     }
 
+    bool TimeSeriesReference::release_expired_peers() noexcept
+    {
+        if (kind_ == Kind::PEERED && !has_output())
+        {
+            const auto *target_schema = target_schema_;
+            destroy();
+            target_schema_ = target_schema;
+            return true;
+        }
+        bool released = false;
+        if (kind_ == Kind::NON_PEERED)
+        {
+            for (auto &item : storage_.items) { released = item.release_expired_peers() || released; }
+        }
+        return released;
+    }
+
     bool TimeSeriesReference::operator==(const TimeSeriesReference &other) const noexcept
     {
         if (target_schema_ != other.target_schema_) { return false; }
