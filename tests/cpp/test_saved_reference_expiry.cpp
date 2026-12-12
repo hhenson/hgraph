@@ -269,3 +269,87 @@ TEST_CASE("Saved REF to a reduce_ output survives branch slot reuse and an overw
                      values<Int>(0, 1, 2, 3, 4)),
                  values<Int>(10, 10, -1, 10, 50));
 }
+
+// A saved REF to a dictionary child (hgraph#2126, TS-23).
+//
+// The removed slot is reclaimed lazily, by the dictionary's next write, but
+// the saved token must read as empty from the first cycle after the one
+// that removed the key, if the key was still removed at that cycle's end.
+// A key restored within the removal cycle never expires.
+namespace
+{
+    /** Writes key 1: 0 inserts it, 1 removes it, 2 removes and restores it in
+        one evaluation, 3 inserts it again. */
+    struct SavedKeyScript
+    {
+        static void eval(In<"command", N> command, Out<Book> out)
+        {
+            switch (command.value())
+            {
+                case 0: out.set(Int{1}, Int{10}); break;
+                case 1: REQUIRE(out.erase(Int{1})); break;
+                case 2:
+                    REQUIRE(out.erase(Int{1}));
+                    out.set(Int{1}, Int{11});
+                    break;
+                case 3: out.set(Int{1}, Int{12}); break;
+                default: break;
+            }
+        }
+    };
+
+    /** Saves key 1's designation at step 0. Each step then reports the value
+        the saved token designates, or -1 once it designates nothing. */
+    struct ReadSavedKey
+    {
+        static void eval(In<"step", N> step,
+                         In<"keyed", REF<N>, InputActivity::Passive, InputValidity::Unchecked> keyed,
+                         State<TimeSeriesReference> saved, Out<N> out)
+        {
+            if (step.value() == 0) { saved.set(keyed.value()); }
+            const TimeSeriesReference token = saved.get();
+            out.set(token.is_empty() ? Int{-1}
+                                     : token.target_output().view(out.evaluation_time()).value().checked_as<Int>());
+        }
+    };
+
+    struct SavedDictionaryKey
+    {
+        static Port<N> compose(Wiring &w, Port<N> command, Port<N> step)
+        {
+            const auto dict  = wire<SavedKeyScript>(w, command).as<Book>();
+            const auto keyed = wire<stdlib::getitem_>(w, dict, Int{1}).as<REF<N>>();
+            return wire<ReadSavedKey>(w, step, keyed);
+        }
+    };
+}  // namespace
+
+TEST_CASE("Saved REF to a removed dictionary key expires at the next cycle without a later write",
+          "[reference][expiry][hgraph#2126]")
+{
+    stdlib::register_standard_operators();
+    // Key 1 is removed at 1 and the dictionary is not written again. The
+    // removal cycle still reads the child; from 2 the token designates nothing.
+    CHECK_OUTPUT(eval_node<SavedDictionaryKey>(values<Int>(0, 1, none, none), values<Int>(0, 1, 2, 3)),
+                 values<Int>(10, 10, -1, -1));
+}
+
+TEST_CASE("Saved REF to a dictionary key restored within its removal cycle does not expire",
+          "[reference][expiry][hgraph#2126]")
+{
+    stdlib::register_standard_operators();
+    // Key 1 is removed and restored at 1, so it was not removed at that
+    // cycle's end: the token keeps designating the key's child.
+    CHECK_OUTPUT(eval_node<SavedDictionaryKey>(values<Int>(0, 2, none, none), values<Int>(0, 1, 2, 3)),
+                 values<Int>(10, 11, 11, 11));
+}
+
+TEST_CASE("Saved REF to a removed dictionary key is not retargeted when the key returns",
+          "[reference][expiry][hgraph#2126]")
+{
+    stdlib::register_standard_operators();
+    // Key 1 is removed at 1 and inserted again at 2. The token expired at 2
+    // and the new child is not the one it designated (TS-23).
+    CHECK_OUTPUT(eval_node<SavedDictionaryKey>(values<Int>(0, 1, 3, none), values<Int>(0, 1, 2, 3)),
+                 values<Int>(10, 10, -1, -1));
+}

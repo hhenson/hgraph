@@ -1716,6 +1716,21 @@ reset at ``t``). Because reads are cycle-gated, a stale delta is never
 observable in the window between the cycle it was produced and the producer's
 next mutation, so no eager reclamation pass is required.
 
+Lazy reclamation does not delay a saved reference's expiry (TS-23). Erasing a
+slot invalidates its subtree, which clears the lifetime guard a peered
+``TimeSeriesReference`` holds, but a dictionary that is not written again never
+erases. The liveness read (``TimeSeriesReference::has_output``) therefore also
+checks the slots that enclose its target, with the walk ``ts_data_alive_at``
+uses (``detail::ts_data_enclosing_slots_alive``). When every enclosing slot is
+live it reads no clock. When one is removed but not yet erased, it asks the
+slot's ``child_alive_at`` at the target executor's current cycle. The token then
+designates the child through the removal cycle and nothing from the next cycle
+on, written again or not. A key restored within its removal cycle is live
+again, so the token keeps designating it. A key inserted again in a later cycle
+finds its old slot erased, so the token stays expired. A free-standing output
+has no executor, and only erasure expires a reference to it. Implements TS-23
+for hgraph#2126.
+
 Delta clocks and delta windows are **monotonic**. A record that carries an
 *older* time than the current window — the canonical producer is a freshly
 bound link replaying its source's historical timestamp (plain ``bind``

@@ -1,6 +1,11 @@
 #include <hgraph/types/time_series_reference.h>
 
+#include "time_series/ts_data/ownership.h"
+
+#include <hgraph/runtime/executor.h>
+#include <hgraph/runtime/graph.h>
 #include <hgraph/types/time_series/ts_input.h>
+#include <hgraph/util/scope.h>
 
 #include <algorithm>
 #include <memory>
@@ -41,6 +46,29 @@ namespace hgraph
         }
         void notify(DateTime) override {}
         void source_invalidated(const TSDataTracking *) noexcept override { alive = false; }
+
+        /**
+         * Whether the target still exists (TS-23). Reclaiming its storage clears
+         * ``alive``, but a removed container slot is reclaimed lazily, on the
+         * container's next write. The slot expires earlier: from the first
+         * cycle after the one that removed it, if it was still removed at that
+         * cycle's end. A target whose enclosing slots are all live needs no
+         * clock. Otherwise the target's executor gives the current cycle.
+         * Without one (a free-standing output) only reclamation expires it.
+         */
+        [[nodiscard]] bool designates() const noexcept
+        {
+            if (!alive) { return false; }
+            const auto data = target.data_view();
+            if (detail::ts_data_enclosing_slots_alive(data, MAX_DT)) { return true; }
+            return fallback_on_exception(true, [&] {
+                const auto graph = data.owner_graph();
+                if (!graph.valid()) { return true; }
+                const DateTime now = graph.executor().evaluation_clock().evaluation_time();
+                return now == MIN_DT || detail::ts_data_enclosing_slots_alive(data, now);
+            });
+        }
+
         TSOutputHandle target;
         bool alive{true};
     };
@@ -207,7 +235,7 @@ namespace hgraph
 
     bool TimeSeriesReference::has_output() const noexcept
     {
-        return kind_ == Kind::PEERED && storage_.target && storage_.target->alive;
+        return kind_ == Kind::PEERED && storage_.target && storage_.target->designates();
     }
 
     bool TimeSeriesReference::is_valid(DateTime evaluation_time) const
