@@ -82,8 +82,9 @@ The follower list belongs to the link's content, not to its address. When a
 slot store relocates a link (move construction) or moves it into another slot
 (move assignment), keyed and non-keyed links alike take their followers'
 registrations with them and re-point each follower at the new address: its
-back-pointer, and its bound route, which names the endpoint's TSData and so
-moves by the same distance as the link inside it. Later moves therefore
+back-pointer, and its bound route, which names the endpoint's TSData. The
+storage contract places the link at a fixed offset inside that TSData, so the
+destination TSData is found from the destination link and that offset. Later moves therefore
 reach the followers and re-resolve at the new address, and a follower that
 detaches removes itself from the list that holds it. Replacing a link's
 content (move or copy assignment over it) retires the followers of the

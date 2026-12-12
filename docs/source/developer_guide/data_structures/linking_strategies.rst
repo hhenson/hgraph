@@ -152,8 +152,9 @@ A root link also caches the route it prepared for a declared source view
 (``declared_source_view``), so re-offering the same source does not rebuild
 it. The cache is keyed by the source handle and answers only while the
 prepared view is the link's bound route, which holds the source's lifetime:
-binding the prepared view adopts it, an offer prepared while the link is
-bound elsewhere does not answer until bound, and unbinding, source
+a bind of the prepared view adopts it once the bind succeeds (a rejected
+bind, such as a forwarding cycle, leaves it unadopted), an offer prepared
+while the link is bound elsewhere does not answer until bound, and unbinding, source
 invalidation, a move or copy, and a bind or checkpoint restore to any other
 route drop it.
 Otherwise a destroyed source could be matched by a new output at the same
