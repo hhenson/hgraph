@@ -1919,8 +1919,11 @@ namespace hgraph::detail
             const auto structural = fixed_structural_source(source);
             for (std::size_t i = 0; i < plan.children.size(); ++i)
             {
+                // Plan child ``i`` reads source field ``source_index``: a
+                // requested TSB pairs fields with the source by name.
                 restore_interior_adapter(plan.children[i], endpoint_child_view(target, i),
-                    fixed_child_source(structural, *plan.source_schema, i), image.children[i], time);
+                    fixed_child_source(structural, *plan.source_schema, plan.children[i].source_index),
+                    image.children[i], time);
             }
             restore_adapter_clock(target, image.last_modified_time);
         }
