@@ -145,6 +145,18 @@ namespace
                      values<Int>(20, -1, none, 20, 21));
     }
 
+    TEST_CASE("A nested merge samples the surviving inner key when its leading dictionary withdraws", "[forwarding-withdrawal]") {
+        stdlib::register_standard_operators();
+        using Inner = TSD<Int, TS<Int>>;
+        using Outer = TSD<Int, Inner>;
+        auto one    = [](Int v) { return dict_delta<Int, TS<Int>>({{1, v}}); };
+        CHECK_OUTPUT((eval_node<stdlib::merge, Outer, Outer>(
+                         values<Value>(dict_delta<Int, Inner>({{1, one(1)}}), none, dict_delta<Int, Inner>({}, {1}), none),
+                         values<Value>(dict_delta<Int, Inner>({{1, one(5)}}), none, none, dict_delta<Int, Inner>({}, {1})))),
+                     values<Value>(dict_delta<Int, Inner>({{1, one(1)}}), none, dict_delta<Int, Inner>({{1, one(5)}}),
+                                   dict_delta<Int, Inner>({}, {1})));
+    }
+
     template <typename T> struct OuterAfterInnerGraph
     {
         static Port<T> compose(Wiring &w, Port<N> inner_choice, Port<N> outer_choice, Port<T> a, Port<T> empty_or_other,
