@@ -982,19 +982,47 @@ namespace hgraph
         /** Record a converted key with an unset value. */
         void set_item_unset(const ValueView &key)
         {
+            if (!insert_item_unset(key))
+            {
+                throw std::logic_error("MapBuilder::set_item_unset cannot replace an existing entry");
+            }
+        }
+
+        /** Add an entry whose key is not yet present, converting both views
+            into this builder's bindings. Returns false, changing nothing, when
+            the converted key is already present -- the lookup is made on the
+            converted key, so a source in another representation (a compact
+            list for an inline fixed-list key) is compared correctly. A reader
+            that must refuse a repeat uses this rather than ``set_item``. */
+        [[nodiscard]] bool insert_item(const ValueView &key, const ValueView &value)
+        {
             ensure_not_built();
             const auto slot = key_acc_.size();
             key_acc_.push_back_from(key_binding_, key);
             auto key_rollback = make_scope_exit([&]() noexcept { key_acc_.pop_back(); });
-            if (find_slot(key_acc_.at(slot)).has_value())
-            {
-                throw std::logic_error("MapBuilder::set_item_unset cannot replace an existing entry");
-            }
+            if (find_slot(key_acc_.at(slot)).has_value()) { return false; }
+            value_acc_.push_back_from(value_binding_, value);
+            auto value_rollback = make_scope_exit([&]() noexcept { value_acc_.pop_back(); });
+            if (!index_.insert(slot)) { throw std::logic_error("MapBuilder index rejected a unique key"); }
+            value_rollback.release();
+            key_rollback.release();
+            return true;
+        }
+
+        /** As ``insert_item``, with the value unset. */
+        [[nodiscard]] bool insert_item_unset(const ValueView &key)
+        {
+            ensure_not_built();
+            const auto slot = key_acc_.size();
+            key_acc_.push_back_from(key_binding_, key);
+            auto key_rollback = make_scope_exit([&]() noexcept { key_acc_.pop_back(); });
+            if (find_slot(key_acc_.at(slot)).has_value()) { return false; }
             value_acc_.push_back_unset();
             auto value_rollback = make_scope_exit([&]() noexcept { value_acc_.pop_back(); });
             if (!index_.insert(slot)) { throw std::logic_error("MapBuilder index rejected a unique key"); }
             value_rollback.release();
             key_rollback.release();
+            return true;
         }
 
         [[nodiscard]] MapStorage build_storage()

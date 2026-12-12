@@ -335,7 +335,9 @@ that is mutable while it is being filled and produces an immutable
 
 - ``ListBuilder``    — ``push_back(element)`` / ``size`` / ``build``.
 - ``SetBuilder``     — ``insert(key)`` / ``build``.
-- ``MapBuilder``     — ``set_item(key, value)`` / ``build``.
+- ``MapBuilder``     — ``set_item(key, value)`` (replaces an existing key) /
+  ``insert_item(key, value)`` and ``insert_item_unset(key)`` (return
+  ``false``, changing nothing, for a key already present) / ``build``.
 - ``CyclicBufferBuilder`` — ``push_back(element)`` (overwrites
   oldest once the declared capacity is reached) / ``build``.
 - ``QueueBuilder``   — ``push(element)`` / ``build``.
@@ -371,7 +373,11 @@ reads an element: every list reader -- the field-wise form and the ``Fast``
 and ``Compact`` atom and row readers -- refuses a count the schema does not
 admit, and every set and map reader, field-wise included, refuses a repeated
 element or key, whether the repeated key's value is set or unset
-(hgraph#2025). The wire format is unchanged: a fixed list is still written as
+(hgraph#2025). The repeat is found on the element or key *after* it is
+converted into the builder's binding (``SetBuilder::insert``,
+``MapBuilder::insert_item``): a decoded value need not share that binding --
+a decoded fixed list is compact list storage, a fixed-list key binding the
+inline plan -- so its raw memory is never looked up directly. The wire format is unchanged: a fixed list is still written as
 its count and its elements.
 
 **Built storage is given to the ``Value``, not copied into it.** ``build()``

@@ -564,14 +564,16 @@ namespace hgraph
                 if (present > 1) throw std::runtime_error("binary codec: invalid map value presence tag");
                 // As the block readers do: a repeated key, set or unset either
                 // time, would otherwise replace the first entry or fail inside
-                // the builder.
-                if (builder.contains(k.view().data())) { throw std::runtime_error("binary codec: map repeats a key"); }
+                // the builder. The builder tests the key after converting it
+                // into its key binding, which a decoded key need not share.
+                bool inserted = false;
                 if (present)
                 {
                     Value v = self.children[1]->read(reader);
-                    builder.set_item(k.view(), v.view());
+                    inserted = builder.insert_item(k.view(), v.view());
                 }
-                else builder.set_item_unset(k.view());
+                else inserted = builder.insert_item_unset(k.view());
+                if (!inserted) { throw std::runtime_error("binary codec: map repeats a key"); }
             }
             MapStorage storage = builder.build_storage();
             return adopt_storage(self.realization_bound ? self.binding : compact_map_type(key, value), storage);
