@@ -766,6 +766,14 @@ Two rules keep that safe:
   (``key_at_slot``, ``slot_occupied``, ``slot_live``, ``slot_removed`` and the
   set surfaces) answer from the snapshot: occupied, not live, removed, with
   the retiring key, even when the slot is empty or reused in the source.
+  Key lookup (``contains``, ``find_slot``, ``find_stored_slot`` and the
+  surface membership tests) resolves the retiring key to its slot and never
+  resolves another key to it, so a later occupant is invisible until the slot
+  is re-inserted. Removed and added iteration, the membership delta
+  traversals, live size and slot capacity merge the retiring slot in or out
+  the same way. Removed-surface membership uses the stored-slot lookup,
+  because a removed key is not found by the live one. Other slots show the
+  source as it is.
 
 The added range cursor changes the erased value/TS return ABI; the bounded
 modified cursor changes the TS ops ABI. Downstream extensions must rebuild

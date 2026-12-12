@@ -2123,6 +2123,140 @@ namespace
     };
 }
 
+namespace
+{
+    // Reads the set and map surfaces from inside each retiring callback.
+    struct RetiringSurfaceReader final : hgraph::SlotObserver
+    {
+        explicit RetiringSurfaceReader(hgraph::TSDDataView dict_) : dict(std::move(dict_)) {}
+        struct Seen
+        {
+            std::vector<std::int32_t> removed_keys;
+            std::vector<std::int32_t> added_keys;
+            std::vector<std::int32_t> live_keys;
+            std::size_t live_size{0};
+            std::size_t removed_slot{hgraph::TS_DATA_NO_CHILD_ID};
+            bool live_contains{true};
+        };
+        static std::vector<std::int32_t> collect(const hgraph::Range<hgraph::ValueView> &range)
+        {
+            std::vector<std::int32_t> keys;
+            for (const auto key : range) { keys.push_back(key.checked_as<std::int32_t>()); }
+            return keys;
+        }
+        void read(std::map<std::size_t, Seen> &into, std::size_t slot, const hgraph::ValueView &retiring,
+                  const hgraph::ValueView &replacement)
+        {
+            auto set = dict.key_set();
+            Seen seen;
+            seen.removed_keys = collect(set.removed());
+            seen.added_keys = collect(set.added());
+            seen.live_keys = collect(set.values());
+            seen.live_size = set.size();
+            seen.removed_slot = set.find_stored_slot(retiring);
+            seen.live_contains = set.contains(retiring) || set.contains(replacement) ||
+                                 set.find_slot(retiring) == slot || set.find_slot(replacement) == slot;
+            // Map surfaces agree with the set surfaces.
+            REQUIRE(collect(dict.removed_keys()) == seen.removed_keys);
+            REQUIRE(collect(dict.keys()) == seen.live_keys);
+            into[slot] = std::move(seen);
+        }
+        void on_capacity(std::size_t, std::size_t) override {}
+        void on_insert(std::size_t) override {}
+        void on_remove(std::size_t slot) override { current(removes, slot); }
+        void on_erase(std::size_t slot) override { current(erases, slot); }
+        void on_clear() override {}
+        void current(std::map<std::size_t, Seen> &into, std::size_t slot)
+        {
+            if (!retiring.contains(slot)) { return; }
+            read(into, slot, retiring.at(slot).view(), replacement.at(slot).view());
+        }
+        hgraph::TSDDataView dict;
+        std::map<std::size_t, hgraph::Value> retiring;
+        std::map<std::size_t, hgraph::Value> replacement;
+        std::map<std::size_t, Seen> removes;
+        std::map<std::size_t, Seen> erases;
+    };
+}
+
+TEST_CASE("TSDProxy resume keeps the retiring key through set lookup and iteration")
+{
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto source_type = TSDataPlanFactory::instance().data_type_for(tsd);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    TSData source{source_type};
+    TSData proxy{proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()})};
+    Value k1{1}, k2{2}, k3{3}, k4{4};
+    const auto t1 = MIN_ST;
+    const auto at = [&](int n) { return t1 + TimeDelta{n}; };
+    {
+        auto view = source.view();
+        auto mutation = view.as_dict().begin_mutation(t1);
+        for (const auto *k : {&k1, &k2, &k3})
+            REQUIRE(mutation.at(k->view()).begin_mutation(t1).copy_value_from(k->view()));
+    }
+    auto proxy_view = proxy.view();
+    auto source_view = source.view();
+    bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, t1);
+    RetiringSurfaceReader reader{proxy_view.as_dict()};
+    proxy_view.as_dict().key_set().subscribe_slot_observer(&reader);
+    const auto slot1 = source_view.as_dict().find_slot(k1.view());
+    const auto slot2 = source_view.as_dict().find_slot(k2.view());
+
+    auto &storage = *static_cast<TSDProxy *>(const_cast<void *>(proxy_view.data()));
+    storage.suspend_source();
+    {
+        auto m = source_view.as_dict().begin_mutation(at(1));
+        REQUIRE(m.erase(k1.view()));
+        REQUIRE(m.erase(k2.view()));
+    }
+    {
+        auto m = source_view.as_dict().begin_mutation(at(2));
+        REQUIRE(m.at(k4.view()).begin_mutation(at(2)).copy_value_from(k4.view()));
+    }
+    // One freed slot is reused by k4, the other is empty.
+    const auto slot4 = source_view.as_dict().find_slot(k4.view());
+    REQUIRE((slot4 == slot1 || slot4 == slot2));
+    reader.retiring.emplace(slot1, k1);
+    reader.retiring.emplace(slot2, k2);
+    reader.replacement.emplace(slot1, slot4 == slot1 ? k4 : Value{99});
+    reader.replacement.emplace(slot2, slot4 == slot2 ? k4 : Value{99});
+
+    bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, at(2));
+
+    for (const auto &[slot, key] : {std::pair{slot1, 1}, std::pair{slot2, 2}})
+    {
+        INFO("slot " << slot << " key " << key);
+        REQUIRE(reader.removes.contains(slot));
+        REQUIRE(reader.erases.contains(slot));
+        for (const auto *seen : {&reader.removes[slot], &reader.erases[slot]})
+        {
+            // The retiring key is in the removed surface exactly once, found
+            // by stored lookup at its slot, and is not live; the slot's later
+            // occupant is not visible yet.
+            CHECK(std::ranges::count(seen->removed_keys, key) == 1);
+            CHECK(seen->removed_slot == slot);
+            CHECK_FALSE(seen->live_contains);
+            CHECK(std::ranges::count(seen->live_keys, key) == 0);
+            // Other slots show the source as it is; only the retiring slot
+            // hides its new occupant until it is re-inserted.
+            if (slot4 == slot)
+            {
+                CHECK(std::ranges::count(seen->live_keys, 4) == 0);
+                CHECK(std::ranges::count(seen->added_keys, 4) == 0);
+            }
+        }
+    }
+    // After resume the proxy shows the source again.
+    REQUIRE(proxy_view.as_dict().key_set().contains(k4.view()));
+    REQUIRE_FALSE(proxy_view.as_dict().key_set().contains(k1.view()));
+}
+
 TEST_CASE("TSDProxy resume callbacks read the retiring key and removed state")
 {
     using namespace hgraph;

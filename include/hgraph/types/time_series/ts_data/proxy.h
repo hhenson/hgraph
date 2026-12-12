@@ -135,6 +135,8 @@ namespace hgraph
         void record_child_modified(std::size_t slot, DateTime modified_time);
         /** Snapshot key of the slot being retired on resume, else null. */
         [[nodiscard]] const Value *retiring_key(std::size_t slot) const noexcept;
+        /** Slot being retired on resume, else ``TS_DATA_NO_CHILD_ID``. */
+        [[nodiscard]] std::size_t retiring_slot() const noexcept;
         void subscribe_slot_observer(SlotObserver *observer);
         void unsubscribe_slot_observer(SlotObserver *observer);
 
