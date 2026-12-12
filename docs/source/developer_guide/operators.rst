@@ -215,9 +215,12 @@ root's earlier refresh is harmless. A fixed container reached through a
 forwarding link, whether the source itself or a child of a non-forwarding
 source (a nested-graph boundary), shows the leaves of its current target. The
 alternative records the container each fixed node resolved to when it
-collected the leaves; the root notification, which a target change also
-raises, compares that route and re-observes the leaves when any container on
-it moved or an observed leaf was destroyed. A container behind an unbound
+collected the leaves, and observes every forwarding link on the way: the root
+notifies only at its first child change of a cycle, so a second child
+retargeted or bound in the same cycle is heard through its own link. A
+notification re-checks the node's ancestors and subtree, never the whole
+tree, and re-collects and re-applies the highest node whose container moved
+or whose observed leaf was destroyed. A container behind an unbound
 forwarding link has no children: its projected children read as unbound, and
 its leaves are observed once the link binds.
 
