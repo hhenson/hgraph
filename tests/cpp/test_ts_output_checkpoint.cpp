@@ -508,3 +508,71 @@ TEST_CASE("REF adapter checkpoint preserves direct and nested fixed-empty interi
         CHECK(recovered.view(resume).value().equals(adapted.view(resume).value()));
     }
 }
+
+// hgraph#2100: a requested bundle pairs its fields with the source by name, so
+// restoring an interior adapter whose requested TSB lists the fields in another
+// order must project each child from its own source field, not its plan position.
+TEST_CASE("REF adapter checkpoint restores an interior adapter over a reordered requested bundle",
+          "[checkpoint][reference]")
+{
+    auto       &registry  = TypeRegistry::instance();
+    const auto *scalar    = registry.ts(scalar_descriptor<Int>::value_meta());
+    const auto *reference = registry.ref(scalar);
+    const auto *source_ab = registry.tsb("CheckpointReorderedRefSrc", {{"a", reference}, {"b", reference}});
+    const auto *requested = registry.tsb("CheckpointReorderedRefDst", {{"b", scalar}, {"a", scalar}});
+    const auto  first     = MIN_ST;
+    const auto  resume    = MIN_ST + MIN_TD;
+
+    const auto point = [&](TSOutput &source, TSOutput &a, TSOutput &b) {
+        auto data   = source.data_view();
+        auto bundle = data.as_bundle();
+        static_cast<void>(bundle.field("a").begin_mutation(first).copy_value_from(
+            Value{TimeSeriesReference::peered(a.view(first))}.view()));
+        static_cast<void>(bundle.field("b").begin_mutation(first).copy_value_from(
+            Value{TimeSeriesReference::peered(b.view(first))}.view()));
+    };
+
+    TSOutput a{scalar}, b{scalar}, source{source_ab};
+    write(a.view(first), Value{Int{1}}, first);
+    write(b.view(first), Value{Int{2}}, first);
+    point(source, a, b);
+    const auto adapted = source.view(first).binding_for(*requested);
+    {
+        auto whole = adapted.view(first);
+        auto view  = whole.as_bundle();
+        REQUIRE(view.field("a").value().checked_as<Int>() == 1);
+        REQUIRE(view.field("b").value().checked_as<Int>() == 2);
+    }
+    const auto images = source.capture_checkpoint_alternatives();
+    REQUIRE(images.size() == 1);
+
+    TSOutput restored_a{scalar}, restored_b{scalar}, restored_source{source_ab};
+    restore_ts_checkpoint(restored_a.data_view(), capture_ts_checkpoint(a.data_view()));
+    restore_ts_checkpoint(restored_b.data_view(), capture_ts_checkpoint(b.data_view()));
+    point(restored_source, restored_a, restored_b);
+    const auto recovered = restored_source.checkpoint_binding_for(restored_source.view(resume), *requested);
+    AdapterObserver observer;
+    recovered.data_view().subscribe(&observer);
+    REQUIRE_NOTHROW(restored_source.restore_checkpoint_alternative(
+        restored_source.view(resume), *requested, images[0].clocks, resume));
+    CHECK(observer.notifications == 0);
+    {
+        auto whole = recovered.view(resume);
+        auto view  = whole.as_bundle();
+        CHECK(view.field("a").value().checked_as<Int>() == 1);
+        CHECK(view.field("b").value().checked_as<Int>() == 2);
+        CHECK_FALSE(view.field("a").modified());
+        CHECK_FALSE(view.field("b").modified());
+    }
+    // Each child stays bound to its own restored target.
+    write(restored_b.view(resume), Value{Int{3}}, resume);
+    {
+        auto whole = recovered.view(resume);
+        auto view  = whole.as_bundle();
+        CHECK(view.field("b").value().checked_as<Int>() == 3);
+        CHECK(view.field("b").modified());
+        CHECK(view.field("a").value().checked_as<Int>() == 1);
+        CHECK_FALSE(view.field("a").modified());
+    }
+    recovered.data_view().unsubscribe(&observer);
+}
