@@ -3465,7 +3465,7 @@ def test_generator_covers_the_2026_07_compat_issue_classes():
     # collection sizes (#81), lifecycle signature spellings (#79), the
     # recorded-frame surface and configured names (PR #92 and #417), and
     # postponed annotations (#83).
-    from hypothesis import find, settings
+    from hypothesis import HealthCheck, Phase, find, settings
 
     from tools.parity.generate import (
         generate_recipes,
@@ -3488,6 +3488,17 @@ def test_generator_covers_the_2026_07_compat_issue_classes():
     }
     assert generated_templates == required_templates
 
+    # Derandomized: a randomly seeded find could spend its budget without
+    # meeting the predicate and fail an unchanged generator (#2105).
+    reachability = settings(
+        database=None,
+        deadline=None,
+        derandomize=True,
+        max_examples=2_000,
+        phases=(Phase.generate,),
+        suppress_health_check=(HealthCheck.too_slow,),
+    )
+
     postponed = find(
         recipe_payload_strategy(
             min_ticks=8,
@@ -3497,7 +3508,7 @@ def test_generator_covers_the_2026_07_compat_issue_classes():
         lambda payload: payload["parameters"].get(
             "postponed_annotations", False
         ),
-        settings=settings(database=None, deadline=None),
+        settings=reachability,
     )
     assert postponed["parameters"]["postponed_annotations"]
 
@@ -3508,7 +3519,7 @@ def test_generator_covers_the_2026_07_compat_issue_classes():
             templates=("data_frame_recording",),
         ),
         lambda payload: payload["parameters"].get("column_names") == "configured",
-        settings=settings(database=None, deadline=None),
+        settings=reachability,
     )
     assert "configuration:custom-table-column-names" in configured_frame["features"]
 

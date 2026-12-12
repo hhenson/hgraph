@@ -495,6 +495,19 @@ foreach(_hgraph_test_domain IN LISTS HGRAPH_TEST_OBJECT_LIBS)
     )
 endforeach()
 
+# Integration tier: real worker processes under wall-clock deadlines. Kept out of
+# HGRAPH_TEST_OBJECT_LIBS, so no unit-test executable runs these cases. CTest
+# labels them: ``ctest -L integration`` selects them, ``-LE integration`` leaves
+# them out.
+hgraph_add_test_objects(hgraph_integration_test_objects
+    test_spawn_process_failures.cpp
+)
+target_compile_definitions(hgraph_integration_test_objects PRIVATE
+    HGRAPH_TEST_WORKER_PROGRAM="$<TARGET_FILE:hgraph_distributed_worker_host>"
+)
+add_dependencies(hgraph_integration_test_objects hgraph_distributed_worker_host)
+hgraph_add_test_executable(hgraph_integration_tests $<TARGET_OBJECTS:hgraph_integration_test_objects>)
+
 add_executable(hgraph_json_perf
     json_perf.cpp
 )
@@ -564,6 +577,11 @@ if(WIN32 AND HGRAPH_USE_PYARROW_ARROW)
     catch_discover_tests(hgraph_unit_tests
         DL_PATHS ${HGRAPH_PYARROW_RUNTIME_DIRS}
     )
+    catch_discover_tests(hgraph_integration_tests
+        PROPERTIES LABELS integration
+        DL_PATHS ${HGRAPH_PYARROW_RUNTIME_DIRS}
+    )
 else()
     catch_discover_tests(hgraph_unit_tests)
+    catch_discover_tests(hgraph_integration_tests PROPERTIES LABELS integration)
 endif()
