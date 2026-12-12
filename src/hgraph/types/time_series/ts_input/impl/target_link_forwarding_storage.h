@@ -24,11 +24,13 @@ namespace hgraph::detail
             void notify(DateTime time) override;
             void source_invalidated(const TSDataTracking *) noexcept override;
 
-            void begin(const TSOutputHandle &prior, DateTime move_time, DateTime link_time) noexcept;
+            void begin(const TSOutputHandle &prior, DateTime move_time, DateTime link_time, DateTime sample_time) noexcept;
+            void release_previous() noexcept;
             void clear() noexcept;
 
             TSOutputHandle previous_producer{};
             DateTime       prior_link_time{MIN_DT};
+            DateTime       prior_sample_time{MIN_DT};
             DateTime       modified_time{MIN_DT};
             bool           sampled_current{false};
         };
@@ -58,6 +60,8 @@ namespace hgraph::detail
         std::unique_ptr<MoveRecord> move_record{};
     };
 
+    /** Resolve the producer shown by a proposed non-keyed route. */
+    [[nodiscard]] TSOutputHandle forwarding_producer_for(const TSOutputHandle &target);
     /** P5: whether the recorded prior producer had published state. */
     [[nodiscard]] bool forwarding_prior_was_published(const TSInputTargetLinkStorage &owner,
                                                       DateTime time);

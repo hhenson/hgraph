@@ -212,6 +212,7 @@ namespace hgraph
          */
         [[nodiscard]] bool bound_target_is_reference() const noexcept;
 
+        /** Establish a route without scheduling the consumer (TS-14). */
         void bind_output(const TSOutputView &output);
         /**
          * Rebind a runtime-owned route without scheduling its active consumer.
@@ -219,8 +220,10 @@ namespace hgraph
          * input changed; this is only for migrating an unchanged endpoint.
          */
         void rebind_output_silent(const TSOutputView &output);
-        /** Bind an already-valid source as a lifecycle-owned sampled input. */
+        /** Publish a running boundary change. An empty source withdraws the
+            previous observation, as when a mapped key disappears. */
         void bind_output_sampled(const TSOutputView &output, DateTime modified_time);
+        /** Detach explicitly. Only keyed removals publish a change (TS-15). */
         void unbind_output();
 
         void make_active();

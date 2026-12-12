@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <chrono>
 #include <hgraph/lib/std/value_util.h>
+#include <hgraph/runtime/nested_bindings.h>
 #include <hgraph/types/metadata/ts_data_plan_factory.h>
 #include <hgraph/types/metadata/ts_data_plan_factory_detail.h>
 #include <hgraph/types/metadata/type_realization.h>
@@ -52,6 +53,21 @@ namespace
         {
             notified.push_back(modified_time);
         }
+    };
+
+    struct RerouteOnTick final : hgraph::Notifiable
+    {
+        RerouteOnTick(hgraph::TSOutputView source, hgraph::TSInputView &input, hgraph::TSOutput &route)
+            : source_(std::move(source)), input_(input), route_(route) {
+            source_.subscribe(this);
+        }
+        ~RerouteOnTick() override { source_.unsubscribe(this); }
+
+        void notify(hgraph::DateTime time) override { input_.borrowed_ref(time).bind_output_sampled(route_.view(time), time); }
+
+        hgraph::TSOutputView source_;
+        hgraph::TSInputView &input_;
+        hgraph::TSOutput    &route_;
     };
 
     [[nodiscard]] hgraph::TSEndpointSchema nested_input_schema(const hgraph::TSValueTypeMetaData *root,
@@ -1903,6 +1919,351 @@ TEST_CASE("TSInput peered collection descendants can be activated independently"
     second.make_passive();
     REQUIRE(output.data_view().observer_count() == 1);
     REQUIRE(output_list[1].data_view().observer_count() == 0);
+}
+
+TEST_CASE("A forwarded withdrawal reaches observers and the assembled parent and can cancel", "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto               &registry = TypeRegistry::instance();
+    const auto         *scalar   = registry.ts(registry.register_scalar<int>("int32"));
+    const auto         *list     = registry.tsl(scalar, 2);
+    const auto          endpoint = TSEndpointSchema::peered(scalar);
+    const auto          next     = MIN_ST + MIN_TD;
+    RecordingNotifiable observer, parent;
+    TSOutput            producer{scalar}, sibling{scalar}, unpublished{scalar}, inner{endpoint}, outer{endpoint};
+    set_output(producer, 7, MIN_ST);
+    set_output(sibling, 8, MIN_ST);
+    inner.view().bind_forwarding_target(producer.view());
+    outer.view().bind_forwarding_target(inner.view());
+    const auto *root = registry.un_named_tsb({{"items", list}});
+    TSInput     input{TSInputBuilderFactory::checked_builder_for(
+        *root, TSEndpointSchema::non_peered(root, {TSEndpointSchema::non_peered_list(list, endpoint)}))};
+    auto        args     = input.view(&parent, next);
+    auto        bundle   = args.as_bundle();
+    auto        items    = bundle.field("items");
+    auto        children = items.as_list();
+    auto        child    = children[0];
+    child.bind_output_sampled(outer.view(MIN_ST), MIN_ST);
+    children[1].bind_output_sampled(sibling.view(MIN_ST), MIN_ST);
+    REQUIRE(child.valid());
+    items.make_active();
+    outer.view().subscribe(&observer);
+
+    bool sibling_ticks = false, detached = false;
+    SECTION("a sampled child detach") {
+        child.bind_output_sampled({}, next);
+        detached = true;
+    }
+    SECTION("a live nested boundary loses its source") {
+        bind_sampled_input_to_source(child.borrowed_ref(next), {}, next);
+        detached = true;
+    }
+    SECTION("a second unpublished target cannot reveal the withdrawal time") {
+        TSOutput other{scalar};
+        inner.view(next).bind_forwarding_target_sampled(unpublished.view(next));
+        const auto later = next + MIN_TD;
+        inner.view(later).bind_forwarding_target_sampled(other.view(later));
+        CHECK_FALSE(outer.view(later).valid());
+        CHECK_FALSE(outer.view(later).modified());
+        CHECK(outer.view(later).last_modified_time() == MIN_DT);
+        CHECK_FALSE(outer.view(later).delta_value().has_value());
+        inner.view(later).bind_forwarding_target_sampled(unpublished.view(later));
+        CHECK(outer.view(later).last_modified_time() == MIN_DT);
+        outer.view().unsubscribe(&observer);
+        CHECK(observer.notified == std::vector<DateTime>{next});
+        CHECK(parent.notified == std::vector<DateTime>{next});
+        return;
+    }
+    SECTION("the inner endpoint stops forwarding") { inner.view(next).clear_forwarding_target_sampled(); }
+    SECTION("a sibling ticks before the return") {
+        inner.view(next).clear_forwarding_target_sampled();
+        sibling_ticks = true;
+    }
+    SECTION("the inner endpoint moves to an unpublished source") {
+        inner.view(next).bind_forwarding_target_sampled(unpublished.view(next));
+    }
+    outer.view().unsubscribe(&observer);
+    if (detached) {
+        CHECK(observer.notified.empty());
+        CHECK_FALSE(child.bound());
+    } else {
+        CHECK(observer.notified == std::vector<DateTime>{next});
+        CHECK_FALSE(outer.view(next).valid());
+        CHECK_FALSE(outer.view(next).modified());
+        CHECK(outer.view(next).last_modified_time() == MIN_DT);
+        CHECK_FALSE(outer.view(next).delta_value().has_value());
+    }
+    CHECK(parent.notified == std::vector<DateTime>{next});
+    CHECK(items.modified());
+    CHECK(args.modified());
+    CHECK_FALSE(child.valid());
+    CHECK_FALSE(child.modified());
+    CHECK_FALSE(child.delta_value().has_value());
+    const auto delta = items.delta_value();
+    CHECK(delta.has_value());
+    if (delta.has_value()) { CHECK(delta.as_bundle().at("modified").as_map().size() == 0); }
+
+    // Return through a direct bind so the follower must use its own
+    // record of the producer it showed before the withdrawal.
+    if (sibling_ticks) { set_output(sibling, 9, next); }
+    child.bind_output_sampled(producer.view(next), next);
+    CHECK(child.valid());
+    CHECK_FALSE(child.modified());
+    CHECK(child.last_modified_time() == MIN_ST);
+    CHECK(items.modified() == sibling_ticks);
+    CHECK(args.modified() == sibling_ticks);
+    CHECK(items.last_modified_time() == (sibling_ticks ? next : MIN_ST));
+    CHECK(args.last_modified_time() == (sibling_ticks ? next : MIN_ST));
+    CHECK(items.delta_value().has_value() == sibling_ticks);
+    CHECK(args.delta_value().has_value() == sibling_ticks);
+    const auto later = next + MIN_TD;
+    auto       again = child.borrowed_ref(later);
+    again.bind_output_sampled(producer.view(later), later);
+    CHECK_FALSE(again.modified());
+    CHECK(parent.notified == std::vector<DateTime>{next});
+    // A later tick releases the previous producer from the relay's move
+    // record. That must not expose the old withdrawal as a value time.
+    set_output(producer, 10, later);
+    CHECK(outer.view(later).last_modified_time() == (detached ? later : MIN_DT));
+}
+
+TEST_CASE("Moving a peered list wakes its active child once", "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto               &registry = TypeRegistry::instance();
+    const auto         *list     = registry.tsl(registry.ts(registry.register_scalar<int>("int32")), 2);
+    const auto          endpoint = TSEndpointSchema::peered(list);
+    const auto          next     = MIN_ST + MIN_TD;
+    RecordingNotifiable recorder;
+    TSOutput            first{list}, second{list}, relay{endpoint};
+    set_list_output(first, 1, 7, MIN_ST);
+    set_list_output(second, 1, 8, MIN_ST);
+    relay.view().bind_forwarding_target(first.view());
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*list, endpoint)};
+    input.view().bind_output(relay.view());
+    auto root  = input.view(&recorder, next);
+    auto items = root.as_list();
+    auto child = items[1];
+    child.make_active();
+    REQUIRE_FALSE(root.active());
+    REQUIRE(child.active());
+    REQUIRE(recorder.notified.empty());
+
+    SECTION("forwarded retarget") {
+        relay.view(next).bind_forwarding_target_sampled(second.view(next));
+        CHECK(child.value().checked_as<int>() == 8);
+        set_list_output(first, 1, 9, next + MIN_TD);
+        set_list_output(second, 0, 10, next + MIN_TD);
+    }
+    SECTION("forwarded withdrawal") {
+        relay.view(next).clear_forwarding_target_sampled();
+        CHECK_FALSE(root.valid());
+        CHECK_FALSE(root.modified());
+    }
+    SECTION("resample") { REQUIRE(relay.view(next).resample_forwarding_target()); }
+    SECTION("plain bind stays silent") {
+        root.bind_output(second.view(next));
+        CHECK(recorder.notified.empty());
+        CHECK_FALSE(root.modified());
+        return;
+    }
+    SECTION("plain binds between unpublished sources stay silent") {
+        TSOutput empty{list}, other{list};
+        root.bind_output(empty.view(next));
+        root.bind_output(other.view(next));
+        CHECK(recorder.notified.empty());
+        return;
+    }
+    SECTION("first sample after wiring still publishes") { root.bind_output_sampled(relay.view(next), next); }
+    SECTION("changing relays during a position tick preserves the active child observer") {
+        TSOutput from{endpoint}, to{endpoint};
+        from.view().bind_forwarding_target(second.view());
+        to.view().bind_forwarding_target(second.view());
+        auto          output    = second.view();
+        auto          positions = output.as_list();
+        RerouteOnTick reroute{positions[1], root, to};
+        root.bind_output_sampled(from.view(next), next);
+        const auto tick = next + MIN_TD;
+        set_list_output(second, 1, 9, tick);
+        CHECK(recorder.notified == std::vector<DateTime>{next, tick});
+        const auto idle = tick + MIN_TD;
+        from.view(idle).bind_forwarding_target_sampled(first.view(idle));
+        CHECK(child.borrowed_ref(idle).value().checked_as<int>() == 9);
+        const auto move = idle + MIN_TD;
+        to.view(move).bind_forwarding_target_sampled(first.view(move));
+        CHECK(child.borrowed_ref(move).value().checked_as<int>() == 7);
+        CHECK(recorder.notified == std::vector<DateTime>{next, tick, move});
+        return;
+    }
+    SECTION("a quiet route change still follows later moves of the new endpoint") {
+        TSOutput alternate{endpoint};
+        alternate.view().bind_forwarding_target(second.view());
+        root.bind_output_sampled(second.view(next), next);
+        const auto later = next + MIN_TD;
+        auto       again = input.view(&recorder, later);
+        again.bind_output_sampled(alternate.view(later), later);
+        CHECK_FALSE(again.modified());
+        CHECK_FALSE(again.delta_value().has_value());
+        CHECK(again.last_modified_time() == next);
+        CHECK(recorder.notified == std::vector<DateTime>{next});
+        const auto move = later + MIN_TD;
+        alternate.view(move).bind_forwarding_target_sampled(first.view(move));
+        CHECK(child.value().checked_as<int>() == 7);
+        CHECK(recorder.notified == std::vector<DateTime>{next, move});
+        return;
+    }
+    SECTION("repeated sampled offer is quiet") {
+        root.bind_output_sampled(second.view(next), next);
+        const auto later = next + MIN_TD;
+        auto       again = input.view(&recorder, later);
+        again.bind_output_sampled(second.view(later), later);
+        CHECK_FALSE(again.modified());
+        CHECK_FALSE(again.delta_value().has_value());
+        CHECK(again.last_modified_time() == next);
+    }
+    SECTION("sampled bind") { root.bind_output_sampled(second.view(next), next); }
+    SECTION("a running boundary loses its source") {
+        root.bind_output_sampled({}, next);
+        CHECK_FALSE(root.valid());
+        CHECK_FALSE(root.modified());
+    }
+    SECTION("explicit unbind stays silent") {
+        root.unbind_output();
+        CHECK(recorder.notified.empty());
+        return;
+    }
+    SECTION("unbind with both root and child active") {
+        root.make_active();
+        root.unbind_output();
+        CHECK(recorder.notified.empty());
+        return;
+    }
+    SECTION("a withdrawal and direct return in one cycle") {
+        relay.view(next).clear_forwarding_target_sampled();
+        root.bind_output_sampled(first.view(next), next);
+        CHECK_FALSE(root.modified());
+    }
+    SECTION("a tick of the original producer survives the return") {
+        relay.view(next).clear_forwarding_target_sampled();
+        set_list_output(first, 1, 9, next);
+        root.bind_output_sampled(first.view(next), next);
+        CHECK(root.modified());
+        CHECK(child.value().checked_as<int>() == 9);
+    }
+    SECTION("moving between unpublished producers after a withdrawal stays silent") {
+        TSOutput empty{list}, other{list};
+        relay.view(next).bind_forwarding_target_sampled(empty.view(next));
+        const auto later = next + MIN_TD;
+        input.view(&recorder, later).bind_output_sampled(other.view(later), later);
+    }
+    SECTION("a passive path stays silent") {
+        child.make_passive();
+        relay.view(next).bind_forwarding_target_sampled(second.view(next));
+        CHECK(recorder.notified.empty());
+        return;
+    }
+    CHECK(recorder.notified == std::vector<DateTime>{next});
+}
+
+TEST_CASE("A quiet route change preserves ordinary producer ticks and the assembled parent", "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto               &registry = TypeRegistry::instance();
+    const auto         *scalar   = registry.ts(registry.register_scalar<int>("int32"));
+    const auto         *bundle   = registry.un_named_tsb({{"item", scalar}});
+    const auto          endpoint = TSEndpointSchema::peered(scalar);
+    const auto          tick     = MIN_ST + MIN_TD;
+    const auto          idle     = tick + MIN_TD;
+    const auto          move     = idle + MIN_TD;
+    RecordingNotifiable recorder;
+    TSOutput            producer{scalar}, other{scalar}, alternate{endpoint};
+    set_output(other, 9, MIN_ST);
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*bundle, TSEndpointSchema::non_peered(bundle, {endpoint}))};
+    auto    args   = input.view(&recorder, tick);
+    auto    fields = args.as_bundle();
+    auto    child  = fields.field("item");
+
+    auto publish = [&] {
+        alternate.view().bind_forwarding_target(producer.view());
+        child.bind_output_sampled(producer.view(MIN_ST), MIN_ST);
+        child.make_active();
+        REQUIRE(recorder.notified.empty());
+        set_output(producer, 8, tick);
+        CHECK(recorder.notified == std::vector<DateTime>{tick});
+        CHECK(child.modified());
+        CHECK(args.modified());
+        CHECK(args.delta_value().has_value());
+    };
+    SECTION("the producer first publishes after a sampled bind") {
+        publish();
+        child.borrowed_ref(idle).bind_output_sampled(alternate.view(idle), idle);
+    }
+    SECTION("an earlier observer switches routes during the producer write") {
+        set_output(producer, 7, MIN_ST);
+        RerouteOnTick reroute{producer.view(), child, alternate};
+        publish();
+    }
+
+    auto again = child.borrowed_ref(idle);
+    CHECK(again.bound_to_source(alternate.view(idle)));
+    CHECK_FALSE(again.modified());
+    CHECK_FALSE(again.delta_value().has_value());
+    CHECK(again.last_modified_time() == tick);
+    CHECK_FALSE(args.borrowed_ref(idle).modified());
+    CHECK(recorder.notified == std::vector<DateTime>{tick});
+
+    alternate.view(move).bind_forwarding_target_sampled(other.view(move));
+    CHECK(child.borrowed_ref(move).value().checked_as<int>() == 9);
+    CHECK(recorder.notified == std::vector<DateTime>{tick, move});
+}
+
+TEST_CASE("A keyed withdrawal wakes an active dictionary child and retains removals", "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto               &registry = TypeRegistry::instance();
+    const auto         *integer  = registry.register_scalar<int>("int32");
+    const auto         *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto          endpoint = TSEndpointSchema::peered(dict);
+    const auto          next     = MIN_ST + MIN_TD;
+    RecordingNotifiable recorder;
+    TSOutput            producer{dict}, smaller{dict}, relay{endpoint};
+    Value               key{1}, value{7}, other{2};
+    {
+        auto output   = producer.view(MIN_ST);
+        auto mutation = output.as_dict().begin_mutation(MIN_ST);
+        mutation.set(key.view(), value.view());
+        mutation.set(other.view(), value.view());
+        auto replacement = smaller.view(MIN_ST);
+        replacement.as_dict().begin_mutation(MIN_ST).set(key.view(), value.view());
+    }
+    relay.view().bind_forwarding_target(producer.view());
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+    input.view().bind_output(relay.view());
+    auto root  = input.view(&recorder, next);
+    auto items = root.as_dict();
+    auto child = items.at(other.view());
+    child.make_active();
+    REQUIRE_FALSE(root.active());
+    REQUIRE(child.active());
+
+    SECTION("a missing slot remains active across a retarget and return") {
+        relay.view(next).bind_forwarding_target_sampled(smaller.view(next));
+        CHECK(recorder.notified == std::vector<DateTime>{next});
+        CHECK(child.active());
+        CHECK_FALSE(child.valid());
+        const auto back = next + MIN_TD;
+        relay.view(back).bind_forwarding_target_sampled(producer.view(back));
+        CHECK(child.active());
+        CHECK(child.value().checked_as<int>() == 7);
+        const auto tick = back + MIN_TD;
+        Value      changed{8};
+        auto       update = producer.view(tick);
+        update.as_dict().begin_mutation(tick).set(other.view(), changed.view());
+        CHECK(recorder.notified == std::vector<DateTime>{next, back, tick});
+        return;
+    }
+    SECTION("forwarded withdrawal") { relay.view(next).clear_forwarding_target_sampled(); }
+    SECTION("direct withdrawal") { root.unbind_output(); }
+    CHECK(recorder.notified == std::vector<DateTime>{next});
+    CHECK_FALSE(root.valid());
+    CHECK(root.modified());
+    CHECK(range_size(items.removed_keys()) == 2);
 }
 
 TEST_CASE("TSInput shape casts return endpoint views for slot collections")
