@@ -772,7 +772,8 @@ void bind_ports(nb::module_ &m) {
                    self.value.view().checked_as<TimeSeriesReference>().is_valid(
                        self.evaluation_time);
           },
-          "Whether the referenced output is valid at the observation time.")
+          "Whether the designated time-series is valid at the observation "
+          "time; a composite reference is valid while some child is.")
       .def_prop_ro(
           "items",
           [](const PyOpaqueRef &self) -> nb::object {

@@ -125,7 +125,14 @@ namespace hgraph
         [[nodiscard]] bool is_non_peered() const noexcept { return kind_ == Kind::NON_PEERED; }
         /** True when this PEERED reference carries a bound output handle. */
         [[nodiscard]] bool has_output() const noexcept;
-        /** True when the referenced output is currently valid, or a composite reference has at least one item. */
+        /**
+         * True when the designated time-series is valid at ``evaluation_time``.
+         * A PEERED reference asks its live output. A NON_PEERED reference
+         * designates a non-peered composite, which is valid while some child
+         * is valid (runtime spec ``time_series.md``, "Common state"; TS-9):
+         * it recurses, so unpublished or invalidated peers and nested
+         * composites with no valid leaf do not count. EMPTY is never valid.
+         */
         [[nodiscard]] bool is_valid(DateTime evaluation_time) const;
 
         /**
