@@ -1,6 +1,7 @@
 #include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/static_schema.h>
+#include <hgraph/types/time_series/endpoint_schema.h>
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/types/time_series_reference.h>
 #include <hgraph/types/value/value.h>
@@ -399,6 +400,32 @@ TEST_CASE("REF adapter checkpoint quietly restores a whole keyed target and its 
     auto view = restored.view(resume);
     CHECK(view.as_dict().size() == 2);
     restored.data_view().unsubscribe(&observer);
+}
+
+// hgraph#2053: a fixed interior adapter over an unbound forwarding list
+// restores as unbound instead of projecting children the list does not have.
+TEST_CASE("REF adapter checkpoint restores an interior adapter over an unbound forwarding list",
+          "[checkpoint][reference]")
+{
+    auto       &registry  = TypeRegistry::instance();
+    const auto *scalar    = registry.ts(scalar_descriptor<Int>::value_meta());
+    const auto *ref_list  = registry.tsl(registry.ref(scalar), 2);
+    const auto *val_list  = registry.tsl(scalar, 2);
+    const auto  resume    = MIN_ST + MIN_TD;
+
+    TSOutput source{TSEndpointSchema::peered(ref_list)};
+    REQUIRE_FALSE(source.view(MIN_ST).forwarding_bound());
+    const auto adapted = source.view(MIN_ST).binding_for(*val_list);
+    const auto images  = source.capture_checkpoint_alternatives();
+    REQUIRE(images.size() == 1);
+
+    TSOutput restored{TSEndpointSchema::peered(ref_list)};
+    const auto recovered = restored.checkpoint_binding_for(restored.view(resume), *val_list);
+    REQUIRE_NOTHROW(restored.restore_checkpoint_alternative(restored.view(resume), *val_list, images[0].clocks,
+                                                           resume));
+    auto view = recovered.view(resume);
+    for (std::size_t index = 0; index < 2; ++index) { CHECK_FALSE(view.indexed_child_at(index).valid()); }
+    static_cast<void>(adapted);
 }
 
 TEST_CASE("REF adapter checkpoint preserves direct and nested fixed-empty interior REF adapters",
