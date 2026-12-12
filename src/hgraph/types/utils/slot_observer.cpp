@@ -14,6 +14,10 @@ namespace hgraph
 {
     struct SlotObserverList::ObserverList : detail::ObserverListStorage<SlotObserver>
     {
+        /** The list holding this spill; null once ``clear`` detaches it during
+            a traversal. Traversal cleanup reads this, never the list it started
+            from, so a visitor may destroy or move that list (hgraph#2069). */
+        SlotObserverList *owner{nullptr};
     };
 
     SlotObserverList::SlotObserverList(const SlotObserverList &other)
@@ -36,6 +40,7 @@ namespace hgraph
     SlotObserverList::SlotObserverList(SlotObserverList &&other) noexcept
         : observers_(std::exchange(other.observers_, ObserverStorage{}))
     {
+        rebind_owner();
     }
 
     SlotObserverList &SlotObserverList::operator=(SlotObserverList &&other) noexcept
@@ -44,6 +49,7 @@ namespace hgraph
         {
             clear();
             observers_ = std::exchange(other.observers_, ObserverStorage{});
+            rebind_owner();
         }
         return *this;
     }
@@ -165,7 +171,9 @@ namespace hgraph
             if (entries->notify_depth == 0) { delete entries; }
             else
             {
+                // The outermost traversal frees the detached spill.
                 entries->clear_entries();
+                entries->owner = nullptr;
             }
         }
         observers_.clear();
@@ -217,7 +225,22 @@ namespace hgraph
 
     void SlotObserverList::set_many(ObserverList *observers) noexcept
     {
+        observers->owner = this;
         observers_.set(observers, Representation::many);
+    }
+
+    void SlotObserverList::rebind_owner() noexcept
+    {
+        if (auto *entries = many(); entries != nullptr) { entries->owner = this; }
+    }
+
+    void SlotObserverList::finish_traversal(ObserverList *entries) noexcept
+    {
+        if (--entries->notify_depth != 0) { return; }
+        // Read only the spill: a visitor may have destroyed or moved the list
+        // this traversal started from.
+        if (auto *owner = entries->owner; owner == nullptr) { delete entries; }
+        else if (entries->compact_pending) { owner->compact_many(*entries); }
     }
 
     void SlotObserverList::compact_many(ObserverList &observers) noexcept
@@ -259,15 +282,7 @@ namespace hgraph
         if (entries == nullptr) { return; }
 
         ++entries->notify_depth;
-        auto guard = make_scope_exit([this, entries]() noexcept {
-            --entries->notify_depth;
-            if (entries->notify_depth == 0 && entries->compact_pending)
-            {
-                auto *self = const_cast<SlotObserverList *>(this);
-                if (self->many() == entries) { self->compact_many(*entries); }
-                else { delete entries; }
-            }
-        });
+        auto guard = make_scope_exit([entries]() noexcept { finish_traversal(entries); });
 
         const auto limit = entries->entries.size();
         for (std::size_t index = 0; index < limit; ++index)

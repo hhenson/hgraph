@@ -81,7 +81,10 @@ namespace hgraph
         /**
          * Visit each observer without exposing the concrete storage strategy.
          * The visitor may re-enter this list and may add, remove, or clear
-         * observers. Cleanup remains exception-safe.
+         * observers; it may also destroy or move from this list. Deferred
+         * compaction then belongs to whichever list holds the spill when the
+         * outermost traversal ends, and a spill no list holds is freed.
+         * Cleanup remains exception-safe.
          */
         template <typename Visitor>
         void for_each(Visitor &&visitor) const
@@ -128,6 +131,8 @@ namespace hgraph
         void set_single(SlotObserver *observer) noexcept;
         void set_many(ObserverList *observers) noexcept;
         void compact_many(ObserverList &observers) noexcept;
+        void rebind_owner() noexcept;
+        static void finish_traversal(ObserverList *entries) noexcept;
         void for_each_erased(void *context, ErasedVisitor visitor) const;
 
         ObserverStorage observers_{};
