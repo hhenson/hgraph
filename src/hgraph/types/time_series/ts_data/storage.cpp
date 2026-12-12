@@ -24,7 +24,11 @@ namespace hgraph
 
         bool ts_data_enclosing_slots_alive(const TSDataView &endpoint, DateTime time) noexcept
         {
-            auto parent = endpoint.parent_link();
+            const auto &endpoint_ops = endpoint.ops();
+            const auto *ownership    = endpoint_ops.ownership_ops;
+            auto parent = ownership != nullptr && ownership->lifetime_parent != nullptr
+                              ? *ownership->lifetime_parent(endpoint_ops.context, endpoint.data())
+                              : endpoint.parent_link();
             while (parent.has_ts_data_parent())
             {
                 const TSDataView owner{parent.parent_storage_type(), parent.parent_data()};

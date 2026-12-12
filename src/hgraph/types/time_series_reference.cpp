@@ -53,7 +53,9 @@ namespace hgraph
          * container's next write. The slot expires earlier: from the first
          * cycle after the one that removed it, if it was still removed at that
          * cycle's end. A target whose enclosing slots are all live needs no
-         * clock. Otherwise the target's executor gives the current cycle.
+         * clock. Otherwise the target's executor gives the current cycle,
+         * found through its data path or, when that reaches no graph (an
+         * adapter's own root, a projection), through the owning output.
          * Without one (a free-standing output) only reclamation expires it.
          */
         [[nodiscard]] bool designates() const noexcept
@@ -62,7 +64,8 @@ namespace hgraph
             const auto data = target.data_view();
             if (detail::ts_data_enclosing_slots_alive(data, MAX_DT)) { return true; }
             return fallback_on_exception(true, [&] {
-                const auto graph = data.owner_graph();
+                auto graph = data.owner_graph();
+                if (!graph.valid() && target.output() != nullptr) { graph = target.output()->owner_graph(); }
                 if (!graph.valid()) { return true; }
                 const DateTime now = graph.executor().evaluation_clock().evaluation_time();
                 return now == MIN_DT || detail::ts_data_enclosing_slots_alive(data, now);

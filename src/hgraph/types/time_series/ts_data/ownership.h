@@ -49,6 +49,13 @@ namespace hgraph::detail
             at ``MAX_DT``: asked at ``MAX_DT`` it answers whether the slot is live. */
         bool (*child_alive_at)(const void *, const void *, std::size_t, DateTime) noexcept =
             [](const void *, const void *, std::size_t, DateTime) noexcept { return true; };
+        /** The parent link that bounds this endpoint's lifetime, when it is not
+            its tracking's parent. A projection over another endpoint's storage
+            (a dictionary's key set) keeps an unattached tracking parent, so its
+            notifications stay its own, and names the owner's parent here so a
+            liveness walk reaches the slots enclosing the owner. Null: the
+            tracking parent. */
+        const TSParentLink *(*lifetime_parent)(const void *context, const void *memory) noexcept = nullptr;
         /** Discard this owner's dynamic membership after invalidating its children.
             Fixed shapes and borrowed projections keep their storage topology. */
         void (*discard_contents)(const void *, void *, DateTime, bool publish_replacement) = nullptr;
