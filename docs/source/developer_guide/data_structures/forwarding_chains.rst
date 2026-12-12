@@ -135,10 +135,13 @@ link holds after the move. See `TS-15`_ and `REF-CHAINED`_.
 producer equals the recorded prior producer, the record is dropped. The link
 restores its own stamp and its key set's stamp to what they were before the
 first move, and re-attaches its slot observers to that producer. A tick of
-that producer in the cycle is kept (`TS-16`_). Re-offering a sampled
-producer through a different forwarding endpoint changes the route
-without another sample or notification. Subsequent moves of that
-endpoint reach the follower.
+that producer in the cycle is kept (`TS-16`_). A sampled bind can precede
+the producer's first publication. The link remembers the bind separately
+from the time of the last sample. Re-offering that producer through a
+different forwarding endpoint changes only which endpoint the link
+follows. The producer and active-path subscriptions stay in place so a
+tick already being delivered still reaches the follower. Subsequent moves
+of the new endpoint reach it too.
 Ordinary-to-REF edges sample their initial observation at graph start,
 when the input has no prior cycle. `TS-14`_ and `TS-17`_ apply the
 same-output rule to sampled binds. See `REF-ROUND-TRIP`_.

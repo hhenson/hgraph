@@ -354,14 +354,16 @@ namespace hgraph::detail
         const auto &endpoint = target_output();
         const auto data = endpoint.data_view();
         auto *link = mutable_target_link_storage(data);
-        if (link != nullptr && link->tracks_producer())
+        if (link != nullptr && !link->tracks_producer()) { link = nullptr; }
+        if (link != followed)
         {
+            // A route-only bind keeps the producer's live registrations.
+            // Attach the new route before dropping the old one.
+            if (link != nullptr) { link->structural_ops_->followers_list(*link).add(&follower); }
+            if (followed != nullptr) { followed->structural_ops_->followers_list(*followed).remove(&follower); }
             followed = link;
-            link->structural_ops_->followers_list(*link).add(&follower);
-            producer = link->tracks_keyed_producer() ? keyed_link_producer(data)
-                                                     : link->producer_output();
         }
-        else { producer = endpoint; }
+        producer = forwarding_producer_for(endpoint);
     }
 
     void TSInputTargetLinkForwardingStorage::unfollow_endpoint() noexcept
@@ -404,6 +406,7 @@ namespace hgraph::detail
         state_.tracks_structure = false;
         state_.tracks_key = false;
         producer = next;
+        state_.sampled_binding = running;
         last_sample_time = MIN_DT;
         if (next.bound()) { next.data_view().subscribe(&state_); }
         resubscribe_active_target(*target_output().schema());

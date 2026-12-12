@@ -55,6 +55,21 @@ namespace
         }
     };
 
+    struct RerouteOnTick final : hgraph::Notifiable
+    {
+        RerouteOnTick(hgraph::TSOutputView source, hgraph::TSInputView &input, hgraph::TSOutput &route)
+            : source_(std::move(source)), input_(input), route_(route) {
+            source_.subscribe(this);
+        }
+        ~RerouteOnTick() override { source_.unsubscribe(this); }
+
+        void notify(hgraph::DateTime time) override { input_.borrowed_ref(time).bind_output_sampled(route_.view(time), time); }
+
+        hgraph::TSOutputView source_;
+        hgraph::TSInputView &input_;
+        hgraph::TSOutput    &route_;
+    };
+
     [[nodiscard]] hgraph::TSEndpointSchema nested_input_schema(const hgraph::TSValueTypeMetaData *root,
                                                                const hgraph::TSValueTypeMetaData *nested,
                                                                const hgraph::TSValueTypeMetaData *scalar)
@@ -2058,6 +2073,26 @@ TEST_CASE("Moving a peered list wakes its active child once", "[forwarding-withd
         return;
     }
     SECTION("first sample after wiring still publishes") { root.bind_output_sampled(relay.view(next), next); }
+    SECTION("changing relays during a position tick preserves the active child observer") {
+        TSOutput from{endpoint}, to{endpoint};
+        from.view().bind_forwarding_target(second.view());
+        to.view().bind_forwarding_target(second.view());
+        auto          output    = second.view();
+        auto          positions = output.as_list();
+        RerouteOnTick reroute{positions[1], root, to};
+        root.bind_output_sampled(from.view(next), next);
+        const auto tick = next + MIN_TD;
+        set_list_output(second, 1, 9, tick);
+        CHECK(recorder.notified == std::vector<DateTime>{next, tick});
+        const auto idle = tick + MIN_TD;
+        from.view(idle).bind_forwarding_target_sampled(first.view(idle));
+        CHECK(child.borrowed_ref(idle).value().checked_as<int>() == 9);
+        const auto move = idle + MIN_TD;
+        to.view(move).bind_forwarding_target_sampled(first.view(move));
+        CHECK(child.borrowed_ref(move).value().checked_as<int>() == 7);
+        CHECK(recorder.notified == std::vector<DateTime>{next, tick, move});
+        return;
+    }
     SECTION("a quiet route change still follows later moves of the new endpoint") {
         TSOutput alternate{endpoint};
         alternate.view().bind_forwarding_target(second.view());
@@ -2126,6 +2161,57 @@ TEST_CASE("Moving a peered list wakes its active child once", "[forwarding-withd
         return;
     }
     CHECK(recorder.notified == std::vector<DateTime>{next});
+}
+
+TEST_CASE("A quiet route change preserves ordinary producer ticks and the assembled parent", "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto               &registry = TypeRegistry::instance();
+    const auto         *scalar   = registry.ts(registry.register_scalar<int>("int32"));
+    const auto         *bundle   = registry.un_named_tsb({{"item", scalar}});
+    const auto          endpoint = TSEndpointSchema::peered(scalar);
+    const auto          tick     = MIN_ST + MIN_TD;
+    const auto          idle     = tick + MIN_TD;
+    const auto          move     = idle + MIN_TD;
+    RecordingNotifiable recorder;
+    TSOutput            producer{scalar}, other{scalar}, alternate{endpoint};
+    set_output(other, 9, MIN_ST);
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*bundle, TSEndpointSchema::non_peered(bundle, {endpoint}))};
+    auto    args   = input.view(&recorder, tick);
+    auto    fields = args.as_bundle();
+    auto    child  = fields.field("item");
+
+    auto publish = [&] {
+        alternate.view().bind_forwarding_target(producer.view());
+        child.bind_output_sampled(producer.view(MIN_ST), MIN_ST);
+        child.make_active();
+        REQUIRE(recorder.notified.empty());
+        set_output(producer, 8, tick);
+        CHECK(recorder.notified == std::vector<DateTime>{tick});
+        CHECK(child.modified());
+        CHECK(args.modified());
+        CHECK(args.delta_value().has_value());
+    };
+    SECTION("the producer first publishes after a sampled bind") {
+        publish();
+        child.borrowed_ref(idle).bind_output_sampled(alternate.view(idle), idle);
+    }
+    SECTION("an earlier observer switches routes during the producer write") {
+        set_output(producer, 7, MIN_ST);
+        RerouteOnTick reroute{producer.view(), child, alternate};
+        publish();
+    }
+
+    auto again = child.borrowed_ref(idle);
+    CHECK(again.bound_to_source(alternate.view(idle)));
+    CHECK_FALSE(again.modified());
+    CHECK_FALSE(again.delta_value().has_value());
+    CHECK(again.last_modified_time() == tick);
+    CHECK_FALSE(args.borrowed_ref(idle).modified());
+    CHECK(recorder.notified == std::vector<DateTime>{tick});
+
+    alternate.view(move).bind_forwarding_target_sampled(other.view(move));
+    CHECK(child.borrowed_ref(move).value().checked_as<int>() == 9);
+    CHECK(recorder.notified == std::vector<DateTime>{tick, move});
 }
 
 TEST_CASE("A keyed withdrawal wakes an active dictionary child and retains removals", "[forwarding-withdrawal]") {

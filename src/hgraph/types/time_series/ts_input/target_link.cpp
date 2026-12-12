@@ -1108,6 +1108,7 @@ namespace hgraph::detail
 
         target = other.target;
         target_is_reference = std::exchange(other.target_is_reference, false);
+        sampled_binding = std::exchange(other.sampled_binding, false);
         writes_parent_output = std::exchange(other.writes_parent_output, false);
         tracks_structure = std::exchange(other.tracks_structure, false);
         tracks_key = std::exchange(other.tracks_key, false);
@@ -1603,6 +1604,7 @@ namespace hgraph::detail
             throw std::invalid_argument("Resampling a TSInput target requires an evaluation time");
         }
         if (!tracks_producer() || !producer_output().bound() || !producer_view().valid()) { return false; }
+        state_.sampled_binding = true;
         last_sample_time = modified_time;
         structural_ops_->publish_sampled_transition(*this, modified_time, true);
         record_target_modified(modified_time);
@@ -1677,17 +1679,17 @@ namespace hgraph::detail
         }
 
         const bool tracked = tracks_producer();
-        // A non-keyed wiring bind still needs its first sample. Once
-        // sampled, offering the same endpoint again is not a move (TS-17).
-        // An explicit republication goes through resample_current.
-        if (sampled && (tracks_keyed_producer() || last_sample_time != MIN_DT) &&
+        // A sampled bind can select an unpublished producer. Its first
+        // ordinary tick need not have set last_sample_time (TS-14, TS-17).
+        if (sampled && (tracks_keyed_producer() || state_.sampled_binding) &&
             state_.target.same_as(target)) { return false; }
         if (tracked) { check_forwarding_cycle(*this, target); }
         const auto previous_producer = producer_output();
-        // A new handle can show the same producer. Follow its future
-        // moves, preserving the current sample and any cycle anchor.
-        const bool same_sample = sampled && tracked && !tracks_keyed_producer() && last_sample_time != MIN_DT &&
-                                 previous_producer.same_as(forwarding_producer_for(target));
+        // A route change can happen inside the producer's own dispatch.
+        // Re-registering its observers would lose the pending tick. Only
+        // move the follower registration, leaving the active paths intact.
+        const bool same_producer = sampled && tracked && !tracks_keyed_producer() && state_.sampled_binding &&
+                                   previous_producer.same_as(forwarding_producer_for(target));
         const bool previous_was_valid = !tracked && sampled && state_.target.view(modified_time).valid();
         // P6: the cycle record must pre-date this bind for the round trip to
         // cancel. A record created by this bind's own detach (the producer
@@ -1696,12 +1698,15 @@ namespace hgraph::detail
         const bool prior_cycle_record =
             sampled && structural_ops_->transition_active(*this) &&
             structural_ops_->transition_time(*this) == modified_time;
-        if (same_sample) { detach_endpoint(); }
-        else if (state_.target.bound() || (sampled && tracked)) { detach_target(sampled && tracked, modified_time); }
-        else { structural_ops_->clear_transition(*this); }
+        if (!same_producer)
+        {
+            if (state_.target.bound() || (sampled && tracked)) { detach_target(sampled && tracked, modified_time); }
+            else { structural_ops_->clear_transition(*this); }
+        }
 
         auto &state = state_;
         state.target = target;
+        state.sampled_binding = sampled;
         auto rollback = make_scope_exit<true>([this] { unbind_noexcept(); expire_followers(); });
         structural_ops_->attach_endpoint(*this);
         // RFC 0036: whether the bound endpoint can move is a property of the
@@ -1710,6 +1715,12 @@ namespace hgraph::detail
         // reference ticks; an output itself reached through a target link (a
         // from-REF alternative, a chained adaptor's relay) retargets with it.
         state.target_is_reference = target_can_move(target);
+        if (same_producer)
+        {
+            state.writes_parent_output = false;
+            rollback.release();
+            return false;
+        }
         const auto &producer = producer_output();
         if (producer.bound()) { producer.data_view().subscribe(&state); }
         // A sampled rebind represents the source's current value at
@@ -1723,11 +1734,6 @@ namespace hgraph::detail
         structural_ops_->subscribe_key_set_tracking(*this);
         structural_ops_->subscribe_slot_observers(*this);
         resubscribe_active_target(schema);
-        if (same_sample)
-        {
-            rollback.release();
-            return false;
-        }
         // Keyed links cancel unconditionally (their transition's previous
         // producer is the cycle anchor); a non-keyed link cancels only when
         // the cycle record pre-dated this bind, so a wiring-time bind that
@@ -1791,15 +1797,11 @@ namespace hgraph::detail
     {
         structural_ops_->detach_target(*this, retain_structural_target, modified_time);
         last_sample_time = MIN_DT;
-        detach_endpoint();
-    }
-
-    void TSInputTargetLinkStorage::detach_endpoint()
-    {
         unsubscribe_active_target();
         state_.unsubscribe_tracking();
         structural_ops_->detach_endpoint(*this);
         state_.target.reset();
+        state_.sampled_binding = false;
         state_.writes_parent_output = false;
         state_.tracks_structure = false;
         state_.tracks_key = false;
@@ -1823,6 +1825,7 @@ namespace hgraph::detail
         }
         structural_ops_->detach_endpoint(*this);
         state_.target.reset();
+        state_.sampled_binding = false;
         state_.writes_parent_output = false;
         state_.tracks_structure = false;
         state_.tracks_key = false;
@@ -1848,6 +1851,7 @@ namespace hgraph::detail
         {
             clear_declared_source_view();
             state_.target.reset();
+            state_.sampled_binding = false;
             state_.writes_parent_output = false;
             state_.target_is_reference = false;
         }

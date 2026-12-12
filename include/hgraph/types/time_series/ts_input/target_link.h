@@ -118,6 +118,9 @@ namespace hgraph::detail
             can retarget without this link rebinding (a REF output, or an
             output itself reached through a target link). RFC 0036. */
         bool target_is_reference{false};
+        /** A running bind can precede the producer's first publication.
+            Only a wiring bind still needs an initial sample. */
+        bool sampled_binding{false};
         // A structural-only reader of a stable collection needs membership
         // and lifetime notifications, not every value tick in the collection.
         bool tracks_structure{false};
@@ -245,7 +248,6 @@ namespace hgraph::detail
         bool bind_impl(const TSValueTypeMetaData &schema, const TSOutputView &output,
                        DateTime modified_time, bool sampled, bool replay_source_time);
         void detach_target(bool retain_structural_target, DateTime modified_time);
-        void detach_endpoint();
 
         mutable const TSValueTypeMetaData *declared_schema_{nullptr};
         mutable TSOutputHandle declared_source_{};
