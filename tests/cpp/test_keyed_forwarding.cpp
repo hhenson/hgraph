@@ -106,21 +106,25 @@ namespace
         }
     };
 
-    struct WatchFirstPosition
+    template <std::size_t Position> struct WatchPosition
     {
         static void eval(In<"items", TSL<N>> items, Out<N> out) {
             // Wait for the switch's first producer before projecting the list.
-            auto first = items[0];
+            if (items.size() <= Position) {
+                out.set(Int{-1});
+                return;
+            }
+            auto position = items[Position];
             items.make_passive();
-            first.make_active();
-            out.set(first.value());
+            position.make_active();
+            out.set(position.value());
         }
     };
 
-    struct WatchSwitchedPosition
+    template <std::size_t Position> struct WatchSwitchedPosition
     {
         static Port<N> compose(Wiring &w, Port<N> choice, Port<TSL<N>> a, Port<TSL<N>> b) {
-            return wire<WatchFirstPosition>(w, ForwardingMux<TSL<N>>::compose(w, choice, a, b));
+            return wire<WatchPosition<Position>>(w, ForwardingMux<TSL<N>>::compose(w, choice, a, b));
         }
     };
 
@@ -129,7 +133,16 @@ namespace
         const auto left  = values<Value>(dynamic_list_delta<N>({{0, 10}, {1, 20}}, {}, 2));
         const auto right = values<Value>(dynamic_list_delta<N>({{0, 30}, {1, 40}}, {}, 2), none, dynamic_list_delta<N>({{1, 41}}),
                                          dynamic_list_delta<N>({{0, 31}}));
-        CHECK_OUTPUT(eval_node<WatchSwitchedPosition>(values<Int>(0, 1), left, right), values<Int>(10, 30, none, 31));
+        CHECK_OUTPUT(eval_node<WatchSwitchedPosition<0>>(values<Int>(0, 1), left, right), values<Int>(10, 30, none, 31));
+    }
+
+    TEST_CASE("A switch retains activity across a shorter list and back", "[forwarding-withdrawal]") {
+        stdlib::register_standard_operators();
+        const auto left =
+            values<Value>(dynamic_list_delta<N>({{0, 10}, {1, 20}}, {}, 2), none, none, none, dynamic_list_delta<N>({{1, 21}}));
+        const auto right = values<Value>(dynamic_list_delta<N>({{0, 30}}, {}, 1), none, dynamic_list_delta<N>({{0, 31}}));
+        CHECK_OUTPUT(eval_node<WatchSwitchedPosition<1>>(values<Int>(0, 1, none, 0), left, right),
+                     values<Int>(20, -1, none, 20, 21));
     }
 
     template <typename T> struct OuterAfterInnerGraph

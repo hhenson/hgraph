@@ -54,7 +54,7 @@ namespace hgraph::detail
                 if (record->modified_time != modified_time)
                 {
                     record->begin(owner.producer_output(), modified_time,
-                                  owner.tracking.last_modified_time);
+                                  owner.tracking.last_modified_time, owner.last_sample_time);
                 }
                 record->sampled_current = false;
             }
@@ -119,8 +119,9 @@ namespace hgraph::detail
             owner.tracking.last_modified_time =
                 producer.bound() && producer.data_view().modified(time)
                     ? time : storage.move_record->prior_link_time;
+            owner.last_sample_time = storage.move_record->prior_sample_time;
             storage.move_record->clear();
-            owner.last_sample_time = MIN_DT;
+            if (owner.tracking.last_modified_time != time) { owner.tracking.parent.notify_child_cancelled(time); }
             return true;
         }
 
@@ -217,7 +218,10 @@ namespace hgraph::detail
 
     void TSInputTargetLinkForwardingStorage::MoveRecord::notify(DateTime time)
     {
-        if (time > modified_time) { clear(); }
+        // The prior producer is no longer needed for cancellation. Its
+        // next tick must not erase the distinction between a withdrawal
+        // stamp and a value tick on the link that stopped showing it.
+        if (time > modified_time) { release_previous(); }
     }
 
     void TSInputTargetLinkForwardingStorage::MoveRecord::source_invalidated(
@@ -227,7 +231,7 @@ namespace hgraph::detail
     }
 
     void TSInputTargetLinkForwardingStorage::MoveRecord::begin(
-        const TSOutputHandle &prior, DateTime move_time, DateTime link_time) noexcept
+        const TSOutputHandle &prior, DateTime move_time, DateTime link_time, DateTime sample_time) noexcept
     {
         if (modified_time == move_time) { return; }
         clear();
@@ -235,10 +239,11 @@ namespace hgraph::detail
         previous_producer = prior;
         modified_time = move_time;
         prior_link_time = link_time;
+        prior_sample_time = sample_time;
         sampled_current = false;
     }
 
-    void TSInputTargetLinkForwardingStorage::MoveRecord::clear() noexcept
+    void TSInputTargetLinkForwardingStorage::MoveRecord::release_previous() noexcept
     {
         if (previous_producer.bound())
         {
@@ -246,8 +251,14 @@ namespace hgraph::detail
             if (prior.valid() && prior.tracking().observers.contains(this)) { prior.unsubscribe(this); }
         }
         previous_producer.reset();
+    }
+
+    void TSInputTargetLinkForwardingStorage::MoveRecord::clear() noexcept
+    {
+        release_previous();
         modified_time = MIN_DT;
         prior_link_time = MIN_DT;
+        prior_sample_time = MIN_DT;
         sampled_current = false;
     }
 

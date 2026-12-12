@@ -83,13 +83,21 @@ subscription, its key-set and slot observers and its active paths, keys and
 structure observations to the new producer. A published move or resample
 wakes the consumer if any path on the link is active, even when only a
 descendant is active and both producers are idle. Ordinary ticks still
-follow the individual path subscriptions.
+follow the individual path subscriptions. If the new producer lacks an
+active position or dictionary slot, the path stays active without a
+subscription there. A later move can attach it again.
+
+An explicit input bind is quiet, as is an explicit non-keyed detach.
+A running nested graph uses a sampled bind when its upstream source
+changes. An empty source in that operation withdraws the previous
+observation. See `TS-14`_ and `TS-15`_.
 
 When the follower loses a published value, it records the withdrawal on
 the link without marking it sampled. The stamp notifies observers and the
 assembled parent and keeps the cycle record available for a return to the
 original producer (P6). A keyed follower reports removals. A non-keyed
-follower reads unmodified and contributes no entry to a fixed-list delta.
+follower reads unmodified with time *never* and contributes no entry to a
+fixed-list delta. This also applies to intermediate forwarding outputs.
 See `TS-17`_, `REF-DICTIONARY-RETARGET`_ and `REF-WITHDRAWAL`_.
 
 The follower list is walked safely against change during the walk: a
@@ -99,7 +107,8 @@ protocol, with its indexed form for a large fan-out.
 
 **P4. One record per link per cycle, anchored at the first move.** On its
 first move of a cycle a link records the producer it was showing and its own
-modification stamp. Later moves in that cycle change only the current
+modification stamp. A non-keyed link also saves its last sample time.
+Later moves in that cycle change only the current
 producer. The record names a producer, never a link, and needs no walk: the
 link already holds it.
 This implements the specification's `cycle-boundary comparison`_.
@@ -126,12 +135,12 @@ Ordinary-to-REF edges sample their initial observation at graph start,
 when the input has no prior cycle. `TS-14`_ and `TS-17`_ apply the
 same-output rule to sampled binds. See `REF-ROUND-TRIP`_.
 
-What cannot be undone: the earlier move already notified. A parent of the
-link may have recorded a child change, and an active consumer of higher rank
-may already be scheduled. That consumer evaluates and reads
-``modified() == false``. The specification already allows a node to be
-scheduled with no modified input, and ``graph.md`` open point 8 records the
-same kind of wake for a cancelled request. It is accepted here.
+On cancellation, a non-keyed link restores its last sample time. Its
+assembled parent recomputes its clock from the children's own stamps.
+Cancellation continues up the tree until a sibling still has a change in
+the cycle. This preserves genuine ticks and sibling withdrawals. A consumer
+already scheduled by the earlier move can still evaluate and read
+``modified() == false`` when all changes cancelled.
 
 **P7. A stop is silent; followers last to the end of the stop cycle.**
 Stopping a link detaches the link itself and sends nothing. Its followers

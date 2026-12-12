@@ -1664,11 +1664,11 @@ namespace hgraph::detail
         }
 
         const bool tracked = tracks_producer();
-        // P6: a sampled re-offer of the endpoint a KEYED link already follows
-        // is not a move; a republish uses resample_current instead (T6). A
-        // non-keyed link re-samples: its wiring-time bind never sampled, and
-        // a re-selected branch samples again ("compiled switch: reselect").
-        if (tracks_keyed_producer() && sampled && state_.target.same_as(target)) { return false; }
+        // A non-keyed wiring bind still needs its first sample. Once
+        // sampled, offering the same endpoint again is not a move (TS-17).
+        // An explicit republication goes through resample_current.
+        if (sampled && (tracks_keyed_producer() || last_sample_time != MIN_DT) &&
+            state_.target.same_as(target)) { return false; }
         if (tracked) { check_forwarding_cycle(*this, target); }
         const auto previous_producer = producer_output();
         const bool previous_was_valid = !tracked && sampled && state_.target.view(modified_time).valid();
@@ -1767,8 +1767,8 @@ namespace hgraph::detail
 
     void TSInputTargetLinkStorage::detach_target(bool retain_structural_target, DateTime modified_time)
     {
-        last_sample_time = MIN_DT;
         structural_ops_->detach_target(*this, retain_structural_target, modified_time);
+        last_sample_time = MIN_DT;
         unsubscribe_active_target();
         state_.unsubscribe_tracking();
         structural_ops_->detach_endpoint(*this);

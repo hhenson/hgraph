@@ -165,15 +165,19 @@ inline void bind_input_to_source(TSInputView target,
                            "child input endpoint");
   }
 
-  if (!source.bound()) {
-    if (target.bound()) {
-      target.unbind_output();
-    }
+  if (source.bound() ? target.bound_to_source(source) : !target.bound()) {
     return;
   }
 
-  if (!target.bound_to_source(source)) {
+  // During evaluation a changed boundary publishes a sample or withdrawal.
+  // Wiring and teardown only establish or detach the route.
+  const auto consumer = target.consumer_node();
+  if (consumer.valid() && consumer.started() && !consumer.is_stopping()) {
+    target.bind_output_sampled(source, target.evaluation_time());
+  } else if (source.bound()) {
     target.bind_output(source);
+  } else {
+    target.unbind_output();
   }
 }
 
