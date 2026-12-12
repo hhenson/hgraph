@@ -967,7 +967,6 @@ namespace hgraph
                     else
                     {
                         std::size_t count = 0;
-                        auto        dict  = source_dict(memory);
                         for (auto slot = set_seek<Surface>(context, memory, 0); slot < slot_capacity(context, memory);
                              slot = set_seek<Surface>(context, memory, slot + 1)) { ++count; }
                         return count;
@@ -1154,7 +1153,6 @@ namespace hgraph
                     else
                     {
                         std::size_t count = 0;
-                        auto        dict  = source_dict(memory);
                         for (auto slot = map_seek<Surface>(context, memory, 0); slot < slot_capacity(context, memory);
                              slot = map_seek<Surface>(context, memory, slot + 1)) { ++count; }
                         return count;
@@ -2432,7 +2430,6 @@ namespace hgraph
     void TSDProxy::suspend_source()
     {
         if (!source_storage_.valid() || source_suspended_) { return; }
-        auto dict = source_dict();
         snapshot_suspended_slots();
         source_suspended_ = true;
         for (std::size_t slot = 0; slot < values_.slot_capacity(); ++slot)
