@@ -510,7 +510,15 @@ If the source reinserts the same key before physical erase, the proxy
 resurrects the retained child in place. The builder rebinds the stopped
 tree at the current lifecycle time before the proxy emits ``insert``.
 This ordering means downstream observers never see an inserted but stale
-child. It also preserves the child address and allocated slot capacity.
+child. The current lifecycle time is the newest concrete clock among the
+proxy, the source dictionary and the source child. The proxy's own clock
+alone is not enough: a node's evaluation defers the source's notifications,
+so the re-add can arrive before the proxy has heard of the removal and while
+its clock still holds an earlier cycle. The source records the cycle before
+it defers, so the rebuild, its build stamp and the proxy's modification all
+land in the current cycle. The removal and the re-add then tick the proxy in
+that cycle whichever order the notifications arrive in. Lazy retries of a
+pending build use the same time. It also preserves the child address and allocated slot capacity.
 An erase followed by insertion in the same delta therefore cancels the
 source added/removed delta bits while still producing exactly one
 ``remove`` and one ``insert`` lifecycle event.

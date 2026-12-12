@@ -1617,3 +1617,108 @@ TEST_CASE("switch_ branch reading single field of REF<TSB> follows retargets", "
     CHECK_OUTPUT(eval_node<SwitchReadsRefBundleField>(values<Int>(0), values<Int>(2, 0, 1), left, right),
                  values<Int>(none, 11, 36, none));
 }
+
+namespace
+{
+    using RetargetedRefs = TSD<Int, REF<TS<Int>>>;
+
+    // Command 0 publishes key 1 -> lhs. Command 1 retargets key 1 to rhs, then
+    // removes and re-adds it in the same evaluation: the retained slot comes
+    // back holding the rhs reference (GitHub issue #2066).
+    struct ResurrectRetargetedRef
+    {
+        static void eval(In<"command", TS<Int>> command,
+                         In<"lhs", REF<TS<Int>>, InputActivity::Passive, InputValidity::Unchecked> lhs,
+                         In<"rhs", REF<TS<Int>>, InputActivity::Passive, InputValidity::Unchecked> rhs,
+                         Out<RetargetedRefs> out)
+        {
+            if (command.value() == 0)
+            {
+                out.at(Int{1}).set(lhs.value());
+                return;
+            }
+            out.at(Int{1}).set(rhs.value());
+            REQUIRE(out.erase(Int{1}));
+            static_cast<void>(out.at(Int{1}));
+        }
+    };
+
+    struct DescribeDereferencedDelta
+    {
+        static void eval(In<"dict", TSD<Int, TS<Int>>> dict, Out<TS<Str>> out)
+        {
+            Str description;
+            for (const auto &[key, child] : dict.modified_items())
+            {
+                if (!description.empty()) { description += ","; }
+                description += std::to_string(key.checked_as<Int>()) + "=" + std::to_string(child.value());
+            }
+            out.set(description);
+        }
+    };
+
+    struct ResurrectRetargetedRefGraph
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> command, Port<TS<Int>> lhs, Port<TS<Int>> rhs)
+        {
+            return wire<DescribeDereferencedDelta>(w, wire<ResurrectRetargetedRef>(w, command, lhs, rhs));
+        }
+    };
+}
+
+TEST_CASE("REF rebinding: a key retargeted, removed and re-added in one cycle reports the new target")
+{
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(eval_node<ResurrectRetargetedRefGraph>(values<Int>(0, none, 1),
+                                                        values<Int>(10),
+                                                        values<Int>(20)),
+                 values<Str>("1=10", none, "1=20"));
+}
+
+namespace
+{
+    // Command 0 publishes key 1 = 10. Command 1 writes 11, then removes and
+    // re-adds key 1 in the same evaluation (GitHub issue #2066, to-REF view).
+    struct ResurrectWrittenValue
+    {
+        static void eval(In<"command", TS<Int>> command, Out<TSD<Int, TS<Int>>> out)
+        {
+            out.at(Int{1}).set(Int{command.value() == 0 ? 10 : 11});
+            if (command.value() == 0) { return; }
+            REQUIRE(out.erase(Int{1}));
+            static_cast<void>(out.at(Int{1}));
+        }
+    };
+
+    struct DescribeReferenceDelta
+    {
+        static void eval(In<"dict", TSD<Int, REF<TS<Int>>>> dict, Out<TS<Str>> out)
+        {
+            Str description;
+            for (const auto &[key, child] : dict.modified_items())
+            {
+                if (!description.empty()) { description += ","; }
+                description += std::to_string(key.checked_as<Int>()) + (child.valid() ? "=ref" : "=none");
+            }
+            out.set(description);
+        }
+    };
+
+    struct ResurrectWrittenValueGraph
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> command)
+        {
+            return wire<DescribeReferenceDelta>(w, wire<ResurrectWrittenValue>(w, command));
+        }
+    };
+}
+
+TEST_CASE("REF rebinding: a key removed and re-added in one cycle ticks its reference view in that cycle")
+{
+    // The retained reference is unchanged, so nothing is modified; the
+    // resurrection still ticks the view, as it does when the removal is
+    // delivered before the re-add.
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(eval_node<ResurrectWrittenValueGraph>(values<Int>(0, none, 1)),
+                 values<Str>("1=ref", none, ""));
+}
