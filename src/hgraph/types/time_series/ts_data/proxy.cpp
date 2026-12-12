@@ -868,7 +868,15 @@ namespace hgraph
                                                                 std::size_t previous, std::size_t limit)
             {
                 if (!source_available(memory)) { return TS_DATA_NO_CHILD_ID; }
-                return proxy_storage(memory).next_modified_child(previous, limit);
+                // The retiring slot is removed, not modified, whatever its
+                // source occupant or old child recorded.
+                const auto retiring = retiring_slot(memory);
+                for (;;)
+                {
+                    const auto found = proxy_storage(memory).next_modified_child(previous, limit);
+                    if (found == TS_DATA_NO_CHILD_ID || found != retiring) { return found; }
+                    previous = found;
+                }
             }
 
             [[nodiscard]] static const void *tsd_child_at_slot(const void *, const void *memory, std::size_t slot)

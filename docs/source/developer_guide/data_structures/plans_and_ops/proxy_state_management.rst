@@ -770,7 +770,8 @@ Two rules keep that safe:
   surface membership tests) resolves the retiring key to its slot and never
   resolves another key to it, so a later occupant is invisible until the slot
   is re-inserted. Removed and added iteration, the membership delta
-  traversals, live size and slot capacity merge the retiring slot in or out
+  traversals, modified traversal (and so the modified map's size), live size
+  and slot capacity merge the retiring slot in or out
   the same way. Removed-surface membership uses the stored-slot lookup,
   because a removed key is not found by the live one. Other slots show the
   source as it is.

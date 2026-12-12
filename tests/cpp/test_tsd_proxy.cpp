@@ -2137,6 +2137,7 @@ namespace
             std::size_t live_size{0};
             std::size_t removed_slot{hgraph::TS_DATA_NO_CHILD_ID};
             bool live_contains{true};
+            std::vector<std::size_t> modified_slots;
         };
         static std::vector<std::int32_t> collect(const hgraph::Range<hgraph::ValueView> &range)
         {
@@ -2159,6 +2160,9 @@ namespace
             // Map surfaces agree with the set surfaces.
             REQUIRE(collect(dict.removed_keys()) == seen.removed_keys);
             REQUIRE(collect(dict.keys()) == seen.live_keys);
+            for (auto next = dict.next_modified_slot(); next != hgraph::TS_DATA_NO_CHILD_ID;
+                 next = dict.next_modified_slot(next))
+                seen.modified_slots.push_back(next);
             into[slot] = std::move(seen);
         }
         void on_capacity(std::size_t, std::size_t) override {}
@@ -2208,16 +2212,23 @@ TEST_CASE("TSDProxy resume keeps the retiring key through set lookup and iterati
     const auto slot1 = source_view.as_dict().find_slot(k1.view());
     const auto slot2 = source_view.as_dict().find_slot(k2.view());
 
+    // Both children tick, so their slots are marked updated in the proxy.
+    {
+        auto m = source_view.as_dict().begin_mutation(at(1));
+        for (const auto *k : {&k1, &k2})
+            REQUIRE(m.at(k->view()).begin_mutation(at(1)).copy_value_from(Value{std::int32_t{10}}.view()));
+    }
+
     auto &storage = *static_cast<TSDProxy *>(const_cast<void *>(proxy_view.data()));
     storage.suspend_source();
     {
-        auto m = source_view.as_dict().begin_mutation(at(1));
+        auto m = source_view.as_dict().begin_mutation(at(2));
         REQUIRE(m.erase(k1.view()));
         REQUIRE(m.erase(k2.view()));
     }
     {
-        auto m = source_view.as_dict().begin_mutation(at(2));
-        REQUIRE(m.at(k4.view()).begin_mutation(at(2)).copy_value_from(k4.view()));
+        auto m = source_view.as_dict().begin_mutation(at(3));
+        REQUIRE(m.at(k4.view()).begin_mutation(at(3)).copy_value_from(k4.view()));
     }
     // One freed slot is reused by k4, the other is empty.
     const auto slot4 = source_view.as_dict().find_slot(k4.view());
@@ -2227,7 +2238,7 @@ TEST_CASE("TSDProxy resume keeps the retiring key through set lookup and iterati
     reader.replacement.emplace(slot1, slot4 == slot1 ? k4 : Value{99});
     reader.replacement.emplace(slot2, slot4 == slot2 ? k4 : Value{99});
 
-    bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, at(2));
+    bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, at(3));
 
     for (const auto &[slot, key] : {std::pair{slot1, 1}, std::pair{slot2, 2}})
     {
@@ -2236,6 +2247,9 @@ TEST_CASE("TSDProxy resume keeps the retiring key through set lookup and iterati
         REQUIRE(reader.erases.contains(slot));
         for (const auto *seen : {&reader.removes[slot], &reader.erases[slot]})
         {
+            // A removed slot is never reported as modified, whether it was
+            // updated before suspension or its source occupant is new.
+            CHECK(std::ranges::count(seen->modified_slots, slot) == 0);
             // The retiring key is in the removed surface exactly once, found
             // by stored lookup at its slot, and is not live; the slot's later
             // occupant is not visible yet.
