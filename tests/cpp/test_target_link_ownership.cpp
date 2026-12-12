@@ -305,11 +305,15 @@ TEST_CASE("A declared source view is not reused after the link rebinds elsewhere
     const auto *producer_address = &*producer;
     producer.reset();
     CHECK(target.bound());
+    // A new producer at the same address can match the cached source
+    // identity when the allocator reuses the dead producer's storage. The
+    // cache must not hand out the dead producer's adapter then. (ASan
+    // quarantines freed memory, so a sanitized run never reuses it and this
+    // guards the contract; an unsanitized run exercises the reuse.)
     producer.emplace(*ref);
     REQUIRE(&*producer == producer_address);
     designate(*producer, third, MIN_ST);
 
-    // The new producer at the same address gets its own prepared route.
     auto rebuilt = detail::declared_source_view(target, producer->view(MIN_ST), leaf);
     REQUIRE(rebuilt.bound());
     CHECK(rebuilt.value().checked_as<Int>() == 9);

@@ -78,6 +78,16 @@ starting is adopted quietly, and so is a checkpoint restore: links restore in
 no fixed order, so a restored link passes its producer to followers that
 restored before it.
 
+The follower list belongs to the link's content, not to its address. When a
+slot store relocates a link (move construction) or moves it into another slot
+(move assignment), keyed and non-keyed links alike take their followers'
+registrations with them and re-point each follower's back-pointer at the new
+address, so later moves still reach the followers and a follower that
+detaches removes itself from the list that holds it. Replacing a link's
+content (move or copy assignment over it) retires the followers of the
+replaced content: each is unbound, as when its endpoint is destroyed. A copy
+carries no followers (hgraph#2060).
+
 A re-pointed follower does what a rebind of that link does. It moves its tick
 subscription, its key-set and slot observers and its active paths, keys and
 structure observations to the new producer. A published move or resample
