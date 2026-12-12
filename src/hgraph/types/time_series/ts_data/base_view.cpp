@@ -159,8 +159,11 @@ namespace {
 // but no value tick. Keep keyed removals and in-place window clears distinct.
 bool withdrawn_link(const TSDataView &view) {
   const auto *link = detail::target_link_storage(view);
+  // A producer that was idle at binding can still publish later in the
+  // same cycle, including a valid empty list.
   return link != nullptr && !link->tracks_keyed_producer() &&
-         link->structural_transition_active() && !link->sampled_structural_transition();
+         link->structural_transition_active() && !link->sampled_structural_transition() &&
+         !view.has_current_value();
 }
 }  // namespace
 
