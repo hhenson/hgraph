@@ -19,6 +19,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstddef>
+#include <cstring>
 #include <new>
 #include <optional>
 #include <vector>
@@ -88,39 +90,53 @@ namespace
         return link.structural_ops().followers_list(link).size();
     }
 
-    /** Uninitialised storage for one link of ``plan``. */
-    struct RawLinkMemory
+    /**
+     * A zeroed block standing in for the endpoint's TSData at another
+     * address, with room for its link storage at the same offset. A
+     * follower's route names the TSData, not the link inside it, so the
+     * relocated link must keep its offset for a rebased route to reach it.
+     */
+    struct RelocatedEndpointMemory
     {
-        explicit RawLinkMemory(const MemoryUtils::StoragePlan &plan_)
-            : plan(plan_),
-              memory(::operator new(plan_.layout.size, std::align_val_t{plan_.layout.alignment}))
-        {}
-        ~RawLinkMemory() { ::operator delete(memory, std::align_val_t{plan.layout.alignment}); }
-        RawLinkMemory(const RawLinkMemory &) = delete;
-        RawLinkMemory &operator=(const RawLinkMemory &) = delete;
+        static constexpr std::size_t alignment = 64;
 
-        const MemoryUtils::StoragePlan &plan;
-        void *memory;
+        RelocatedEndpointMemory(const MemoryUtils::StoragePlan &plan, std::size_t link_offset)
+            : size(link_offset + plan.layout.size),
+              base(::operator new(size, std::align_val_t{alignment})),
+              link(static_cast<std::byte *>(base) + link_offset)
+        {
+            REQUIRE(plan.layout.alignment <= alignment);
+            std::memset(base, 0, size);
+        }
+        ~RelocatedEndpointMemory() { ::operator delete(base, std::align_val_t{alignment}); }
+        RelocatedEndpointMemory(const RelocatedEndpointMemory &) = delete;
+        RelocatedEndpointMemory &operator=(const RelocatedEndpointMemory &) = delete;
+
+        std::size_t size;
+        void *base;
+        void *link;
     };
 
     /**
      * Relocate the endpoint at the root of ``output`` out and back through
      * the storage plan's move construction and move assignment, as a slot
      * store does when it grows (hgraph#2060). ``while_away`` runs while the
-     * link lives at the temporary address.
+     * link lives at the other address.
      */
     template <typename F>
     void relocate_out_and_back(TSOutput &output, TSTypeKind kind, F &&while_away)
     {
         const auto &plan = detail::target_link_storage_plan_for(kind);
         auto &home = endpoint_link(output);
-        RawLinkMemory away{plan};
-        plan.lifecycle.move_construct_at(away.memory, &home, plan.lifecycle_context);
-        auto *moved = detail::target_link_storage_access_for(kind).get_mutable(away.memory);
+        const auto offset = static_cast<std::size_t>(reinterpret_cast<const std::byte *>(&home) -
+                                                     static_cast<const std::byte *>(output.data_view().data()));
+        RelocatedEndpointMemory away{plan, offset};
+        plan.lifecycle.move_construct_at(away.link, &home, plan.lifecycle_context);
+        auto *moved = detail::target_link_storage_access_for(kind).get_mutable(away.link);
         REQUIRE(moved != nullptr);
         while_away(*moved);
-        plan.lifecycle.move_assign_at(&home, away.memory, plan.lifecycle_context);
-        plan.lifecycle.destroy_at(away.memory, plan.lifecycle_context);
+        plan.lifecycle.move_assign_at(&home, away.link, plan.lifecycle_context);
+        plan.lifecycle.destroy_at(away.link, plan.lifecycle_context);
     }
 
     void check_followers_survive_relocation(const TSValueTypeMetaData *schema)
@@ -138,31 +154,39 @@ namespace
         input->view(&notifier, MIN_ST).make_active();
         REQUIRE(follower_count(endpoint_link(forwarding)) == 1);
 
+        // The producer moves while the endpoint lives at its new address: the
+        // follower re-resolves through its route, which must name that
+        // address, not the moved-from storage (whose producer is gone).
+        const auto moved_away = MIN_ST + MIN_TD;
         relocate_out_and_back(forwarding, kind, [&](detail::TSInputTargetLinkStorage &moved) {
-            // The registration moved with the endpoint and names it there.
             CHECK(follower_count(moved) == 1);
-            CHECK(input->view(&notifier, MIN_ST).bound());
+            REQUIRE(input->view(&notifier, MIN_ST).bound());
+            CHECK(read(input->view(&notifier, MIN_ST)) == 10);
+            moved.bind_sampled(*schema, second.view(moved_away), moved_away);
+            REQUIRE(input->view(&notifier, moved_away).valid());
+            CHECK(read(input->view(&notifier, moved_away)) == 20);
+            CHECK(input->view(&notifier, moved_away).modified());
+            CHECK(notifier.notified == std::vector<DateTime>{moved_away});
         });
         auto &home = endpoint_link(forwarding);
         CHECK(follower_count(home) == 1);
-        REQUIRE(input->view(&notifier, MIN_ST).bound());
-        CHECK(read(input->view(&notifier, MIN_ST)) == 10);
+        REQUIRE(input->view(&notifier, moved_away).bound());
+        CHECK(read(input->view(&notifier, moved_away)) == 20);
 
-        // A later producer move reaches the follower through the relocated
-        // endpoint, and wakes it.
-        const auto moved_at = MIN_ST + MIN_TD;
-        forwarding.view(moved_at).bind_forwarding_target_sampled(second.view(moved_at));
-        CHECK(read(input->view(&notifier, moved_at)) == 20);
-        CHECK(input->view(&notifier, moved_at).modified());
-        CHECK(notifier.notified == std::vector<DateTime>{moved_at});
+        // Back home, a later producer move reaches the follower too.
+        const auto moved_home = moved_away + MIN_TD;
+        forwarding.view(moved_home).bind_forwarding_target_sampled(first.view(moved_home));
+        CHECK(read(input->view(&notifier, moved_home)) == 10);
+        CHECK(input->view(&notifier, moved_home).modified());
+        CHECK(notifier.notified == std::vector<DateTime>{moved_away, moved_home});
 
         // Detaching removes the registration from the list that holds it, so
         // a destroyed follower is never re-pointed.
-        const auto detached_at = moved_at + MIN_TD;
+        const auto detached_at = moved_home + MIN_TD;
         input->view(&notifier, detached_at).unbind_output();
         CHECK(follower_count(home) == 0);
         input.reset();
-        forwarding.view(detached_at).bind_forwarding_target_sampled(first.view(detached_at));
+        forwarding.view(detached_at).bind_forwarding_target_sampled(second.view(detached_at));
         CHECK(forwarding.view(detached_at).valid());
     }
 
@@ -319,6 +343,83 @@ TEST_CASE("A declared source view is not reused after the link rebinds elsewhere
     CHECK(rebuilt.value().checked_as<Int>() == 9);
     target.bind_output(rebuilt);
     CHECK(target.bound_to_source(rebuilt));
+    CHECK(target.value().checked_as<Int>() == 9);
+    target.unbind_output();
+}
+
+TEST_CASE("A key first watched without a notifier schedules only its own key once one arrives",
+          "[target-link][keyed]")
+{
+    auto &registry = TypeRegistry::instance();
+    const auto *book = int_book();
+    const auto *bundle = registry.tsb("KeyedReaderLateNotifierParent", {{"dict", book}});
+    TSInput input{TSInputBuilderFactory::checked_builder_for(
+        *bundle, TSEndpointSchema::non_peered(bundle, {TSEndpointSchema::peered(book)}))};
+    TSOutput output{*book};
+    auto unscheduled = input.view(nullptr, MIN_ST).indexed_child_at(0);
+    unscheduled.bind_output(output.view(MIN_ST));
+    unscheduled.make_key_active(Value{Int{7}}.view());
+
+    // The same key, now with a notifier: under the assembled parent the link
+    // keeps observing every key, so the watched key needs its own
+    // subscription rather than the link's whole-producer one.
+    RecordingNotifiable notifier;
+    input.view(&notifier, MIN_ST).indexed_child_at(0).make_key_active(Value{Int{7}}.view());
+    write_book(output, MIN_ST, 1, 10);
+    CHECK(input.view(&notifier, MIN_ST).modified());
+    CHECK(notifier.notified.empty());
+    const auto watched = MIN_ST + MIN_TD;
+    write_book(output, watched, 7, 70);
+    CHECK(notifier.notified == std::vector<DateTime>{watched});
+    const auto other = watched + MIN_TD;
+    write_book(output, other, 2, 20);
+    CHECK(notifier.notified == std::vector<DateTime>{watched});
+}
+
+TEST_CASE("An abandoned declared offer is not reused while another route stays bound", "[target-link][signal]")
+{
+    auto &registry = TypeRegistry::instance();
+    const auto *leaf = int_ts();
+    const auto *ref = registry.ref(leaf);
+    const auto *signal = registry.signal();
+    TSOutput first{*leaf}, second{*leaf}, third{*leaf};
+    write_scalar(first, MIN_ST, 7);
+    write_scalar(second, MIN_ST, 8);
+    write_scalar(third, MIN_ST, 9);
+    const auto designate = [](TSOutput &reference, const TSOutput &target, DateTime time) {
+        auto mutation = reference.view(time).begin_mutation(time);
+        REQUIRE(mutation.copy_value_from(Value{TimeSeriesReference{target.view(time)}}.view()));
+    };
+
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*signal, TSEndpointSchema::peered(signal))};
+    auto target = input.view(nullptr, MIN_ST);
+    target.bind_output(second.view(MIN_ST));
+
+    // Prepare a declared view but never bind it: the link stays bound to
+    // `second`, so nothing holds the offered producer's lifetime.
+    std::optional<TSOutput> producer{std::in_place, *ref};
+    designate(*producer, first, MIN_ST);
+    auto offered = detail::declared_source_view(target, producer->view(MIN_ST), leaf);
+    REQUIRE(offered.bound());
+    const auto *producer_address = &*producer;
+    producer.reset();
+    REQUIRE(target.bound_to_source(second.view(MIN_ST)));
+
+    // A producer at the same address gets a fresh route, not the dead one.
+    // (Under ASan the allocator never reuses the dead storage, so this
+    // guards the contract; an unsanitized run exercises the reuse.)
+    producer.emplace(*ref);
+    REQUIRE(&*producer == producer_address);
+    designate(*producer, third, MIN_ST);
+    auto fresh = detail::declared_source_view(target, producer->view(MIN_ST), leaf);
+    REQUIRE(fresh.bound());
+    CHECK(fresh.value().checked_as<Int>() == 9);
+
+    // Binding the prepared view adopts it; a re-offer of the same source
+    // then reuses that bound route.
+    target.bind_output(fresh);
+    auto again = detail::declared_source_view(target, producer->view(MIN_ST), leaf);
+    CHECK(again.handle().same_as(fresh.handle()));
     CHECK(target.value().checked_as<Int>() == 9);
     target.unbind_output();
 }

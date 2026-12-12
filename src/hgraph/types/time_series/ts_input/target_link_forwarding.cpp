@@ -305,7 +305,7 @@ namespace hgraph::detail
         // links' back-pointers still name the moved-from storage. Re-point
         // each so a later unfollow removes from THIS list (the moved-from's
         // is empty) and the registration cannot outlive its follower.
-        repoint_followers(*this);
+        repoint_followers(other, *this);
         other.followers.clear();
     }
 
@@ -332,7 +332,7 @@ namespace hgraph::detail
             {
                 followed->structural_ops_->followers_list(*followed).replace(&other.follower, &follower);
             }
-            repoint_followers(*this);
+            repoint_followers(other, *this);
             other.followers.clear();
             move_record = std::move(other.move_record);
         }

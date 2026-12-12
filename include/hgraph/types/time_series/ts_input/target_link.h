@@ -154,6 +154,12 @@ namespace hgraph::detail
             const TSOutputView &source, const TSValueTypeMetaData &declared_schema,
             const TSValueTypeMetaData &consumer_schema) const;
         void clear_declared_source_view() const noexcept;
+        /** The endpoint this link follows moved from ``from`` to ``to`` (a
+            slot-store relocation or a move assignment). Re-point both the
+            followed back-pointer and the bound route, whose TSData moved by
+            the same distance as its link storage (hgraph#2060). */
+        void follow_moved_endpoint(const TSInputTargetLinkStorage &from,
+                                   TSInputTargetLinkStorage &to) noexcept;
         /** The bind-time record: true while bound to an output that can
             retarget without this link rebinding (RFC 0036). */
         [[nodiscard]] bool bound_target_is_reference() const noexcept;
@@ -258,6 +264,10 @@ namespace hgraph::detail
         mutable const TSValueTypeMetaData *declared_schema_{nullptr};
         mutable TSOutputHandle declared_source_{};
         mutable TSOutputHandle declared_view_{};
+        /** The bound route is the cached declared view. A view prepared while
+            the link is bound elsewhere holds no lifetime until it is bound,
+            so the cache answers only while this is set (hgraph#2061). */
+        mutable bool declared_view_bound_{false};
         const TSInputTargetLinkStructuralOps *structural_ops_{&target_link_no_structural_ops()};
     };
 
