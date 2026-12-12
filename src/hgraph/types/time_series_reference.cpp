@@ -217,8 +217,12 @@ namespace hgraph
             case Kind::EMPTY: return false;
             case Kind::PEERED: return has_output() && storage_.target->target.view(evaluation_time).valid();
             case Kind::NON_PEERED:
-                return std::ranges::any_of(storage_.items,
-                                           [](const TimeSeriesReference &item) { return !item.is_empty(); });
+                // A designated non-peered composite is valid while some child
+                // is valid (runtime spec time_series.md "Common state", TS-9):
+                // ask each leaf at the requested time, not whether it is set.
+                return std::ranges::any_of(storage_.items, [evaluation_time](const TimeSeriesReference &item) {
+                    return item.is_valid(evaluation_time);
+                });
         }
         return false;
     }

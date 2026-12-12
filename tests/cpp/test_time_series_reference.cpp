@@ -609,6 +609,53 @@ TEST_CASE("TimeSeriesReference: non-peered reference holds sub-references")
     REQUIRE(composite[1] == TimeSeriesReference{rhs.view()});
 }
 
+TEST_CASE("TimeSeriesReference: a composite reference is valid while some designated leaf is valid",
+          "[reference][hgraph#2071]")
+{
+    // hgraph#2071: a NON_PEERED reference designates a non-peered composite,
+    // which is valid exactly while some child is valid (runtime spec,
+    // time_series.md "Common state"; TS-9). Unpublished or invalidated peers,
+    // and nested composites with no valid leaf, do not count.
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *int_meta = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts_int   = registry.ts(int_meta);
+    const auto *pair     = registry.tsl(ts_int, /*fixed_size=*/2);
+    const auto *nested   = registry.tsl(pair, /*fixed_size=*/2);
+
+    TSOutput lhs{*ts_int};
+    TSOutput rhs{*ts_int};
+    const auto [t1, t2, t3] = sequential_times<3>();
+
+    const auto composite = TimeSeriesReference::non_peered(
+        pair, {TimeSeriesReference{lhs.view(t1)}, TimeSeriesReference{rhs.view(t1)}});
+    const auto partial = TimeSeriesReference::non_peered(
+        pair, {TimeSeriesReference{lhs.view(t1)}, TimeSeriesReference::empty(ts_int)});
+    const auto all_empty = TimeSeriesReference::non_peered(
+        pair, {TimeSeriesReference::empty(ts_int), TimeSeriesReference::empty(ts_int)});
+    const auto outer = TimeSeriesReference::non_peered(nested, {all_empty, partial});
+
+    // Never-published peers: designated, but nothing is valid yet.
+    CHECK_FALSE(composite.is_empty());
+    CHECK_FALSE(composite.is_valid(t1));
+    CHECK_FALSE(partial.is_valid(t1));
+    CHECK_FALSE(all_empty.is_valid(t1));
+    CHECK_FALSE(outer.is_valid(t1));
+
+    // One leaf publishes: every composite that reaches it is valid.
+    set_output_value(lhs, 1, t2);
+    CHECK(composite.is_valid(t2));
+    CHECK(partial.is_valid(t2));
+    CHECK(outer.is_valid(t2));
+    CHECK_FALSE(all_empty.is_valid(t2));
+
+    // That leaf is invalidated: validity follows it at the requested time.
+    static_cast<void>(lhs.view(t3).begin_mutation(t3).invalidate());
+    CHECK_FALSE(composite.is_valid(t3));
+    CHECK_FALSE(partial.is_valid(t3));
+    CHECK_FALSE(outer.is_valid(t3));
+}
+
 TEST_CASE("TimeSeriesReference: items() and operator[] throw for non-NON_PEERED references")
 {
     using namespace hgraph;

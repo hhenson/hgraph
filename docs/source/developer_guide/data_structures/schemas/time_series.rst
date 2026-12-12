@@ -302,6 +302,14 @@ token to obtain an output handle or output view. Internal binding and
 output-alternative machinery may access the handle through a restricted
 interface.
 
+``is_valid(evaluation_time)`` answers whether what the token designates is
+valid at that time. A peered token asks its live output. A non-peered token
+designates a non-peered composite, which is valid while some child is valid
+(``time_series.md``, "Common state", and TS-9). It therefore recurses into its
+child tokens: an unpublished or invalidated peer, or a nested composite with
+no valid leaf, does not make it valid (hgraph#2071). ``valid`` over a
+``REF``, ``race`` and the Python ``is_valid`` property read this answer.
+
 Equality observes the current designation (TS-16): an expired peered token
 compares as typed empty. Its equality and observational ``hash()`` digest can
 therefore change without assigning the token. ``TimeSeriesReference`` has no
