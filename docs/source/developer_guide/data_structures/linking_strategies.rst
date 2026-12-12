@@ -114,7 +114,10 @@ aggregate modified; there the watched key gets its own scheduling
 subscription beside the whole-producer one. A node's argument bundle is a
 scheduling container, not such a parent. Activating the key already watched
 keeps the subscription but adopts the caller's current scheduling notifier,
-as re-activating a value path does (hgraph#2061).
+as re-activating a value path does; if the first activation had no notifier
+and so installed no dedicated subscription, the re-activation installs it.
+The root key ticks through the link's own subscription only while that
+subscription is narrowed to the key (hgraph#2061).
 
 Proxies and structural target-link projections relay each membership change,
 including later changes at the same timestamp. Replacing the entire source
@@ -147,9 +150,12 @@ node.
 
 A root link also caches the route it prepared for a declared source view
 (``declared_source_view``), so re-offering the same source does not rebuild
-it. The cache is keyed by the source handle and is valid only while the
-link's binding holds that source's lifetime: unbinding, source invalidation,
-a move or copy, and a bind or checkpoint restore to any other route drop it.
+it. The cache is keyed by the source handle and answers only while the
+prepared view is the link's bound route, which holds the source's lifetime:
+binding the prepared view adopts it, an offer prepared while the link is
+bound elsewhere does not answer until bound, and unbinding, source
+invalidation, a move or copy, and a bind or checkpoint restore to any other
+route drop it.
 Otherwise a destroyed source could be matched by a new output at the same
 address and handed the dead route (hgraph#2061).
 
