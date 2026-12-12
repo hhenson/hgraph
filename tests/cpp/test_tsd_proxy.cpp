@@ -2142,6 +2142,12 @@ namespace
             // slot that is not retiring (hgraph#2111).
             bool retiring_modified{true};
             bool probe_modified{false};
+            // The retained child read through the removed items and by slot
+            // (hgraph#2067 review): reading must neither rebuild it from a
+            // later occupant nor announce an insert.
+            std::vector<std::int32_t> removed_child_values;
+            std::optional<std::int32_t> slot_child_value;
+            std::size_t inserts_while_reading{0};
         };
         static std::vector<std::int32_t> collect(const hgraph::Range<hgraph::ValueView> &range)
         {
@@ -2169,10 +2175,21 @@ namespace
                 seen.modified_slots.push_back(next);
             seen.retiring_modified = dict.slot_modified(slot);
             if (probe != hgraph::TS_DATA_NO_CHILD_ID) { seen.probe_modified = dict.slot_modified(probe); }
+            const auto inserts_before = inserts;
+            reading = true;
+            for (const auto [key, child] : dict.removed_items())
+            {
+                if (key.equals(retiring) && child.has_current_value())
+                    seen.removed_child_values.push_back(child.value().checked_as<std::int32_t>());
+            }
+            if (const auto child = dict.at_slot(slot); child.has_current_value())
+                seen.slot_child_value = child.value().checked_as<std::int32_t>();
+            reading = false;
+            seen.inserts_while_reading = inserts - inserts_before;
             into[slot] = std::move(seen);
         }
         void on_capacity(std::size_t, std::size_t) override {}
-        void on_insert(std::size_t) override {}
+        void on_insert(std::size_t) override { inserts += reading ? 1 : 0; }
         void on_remove(std::size_t slot) override { current(removes, slot); }
         void on_erase(std::size_t slot) override { current(erases, slot); }
         void on_clear() override {}
@@ -2183,6 +2200,8 @@ namespace
         }
         hgraph::TSDDataView dict;
         std::size_t probe{hgraph::TS_DATA_NO_CHILD_ID};
+        bool reading{false};
+        std::size_t inserts{0};
         std::map<std::size_t, hgraph::Value> retiring;
         std::map<std::size_t, hgraph::Value> replacement;
         std::map<std::size_t, Seen> removes;
@@ -2265,6 +2284,11 @@ TEST_CASE("TSDProxy resume keeps the retiring key through set lookup and iterati
             // A live, updated slot that is not retiring stays modified.
             CHECK(seen->probe_modified);
             CHECK(std::ranges::count(seen->modified_slots, slot3) == 1);
+            // The retired child keeps its own value, built from its own key,
+            // and reading it changes no lifecycle state.
+            CHECK(seen->removed_child_values == std::vector<std::int32_t>{key});
+            CHECK(seen->slot_child_value == std::optional<std::int32_t>{key});
+            CHECK(seen->inserts_while_reading == 0);
             // The retiring key is in the removed surface exactly once, found
             // by stored lookup at its slot, and is not live; the slot's later
             // occupant is not visible yet.
@@ -2534,5 +2558,96 @@ TEST_CASE("TSDProxy source invalidation resets both tracking records before rebi
     CHECK_FALSE(rebound.as_dict().key_set().base().has_current_value());
     CHECK(storage.tracking().last_modified_time == MIN_DT);
     CHECK(storage.key_set_tracking().last_modified_time == MIN_DT);
+    storage.stop();
+}
+
+namespace
+{
+    // Reads the removed child in every remove callback, as a downstream
+    // observer of the proxy's key set may.
+    struct RemovedChildInspector final : hgraph::SlotObserver
+    {
+        explicit RemovedChildInspector(hgraph::TSDDataView dict_) : dict(std::move(dict_)) {}
+        void on_capacity(std::size_t, std::size_t) override {}
+        void on_insert(std::size_t slot) override { events.push_back("insert:" + std::to_string(slot)); }
+        void on_remove(std::size_t slot) override
+        {
+            events.push_back("remove:" + std::to_string(slot));
+            static_cast<void>(dict.at_slot(slot));
+        }
+        void on_erase(std::size_t slot) override { events.push_back("erase:" + std::to_string(slot)); }
+        void on_clear() override { events.emplace_back("clear"); }
+        hgraph::TSDDataView dict;
+        std::vector<std::string> events;
+    };
+}
+
+TEST_CASE("TSDProxy failed initial bind forwards no slot events for keys it did not reach")
+{
+    // hgraph#2068 review: a bind whose first build throws keeps only the
+    // invalidation registration; removing a key it never built is not
+    // forwarded, and the retrying bind reconciles the source.
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto source_type = TSDataPlanFactory::instance().data_type_for(tsd);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    std::optional<TSData> source{std::in_place, source_type};
+    TSData proxy{proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()})};
+    Value k1{1}, k2{2}, k3{3};
+    const auto t1 = MIN_ST;
+    const auto at = [&](int n) { return t1 + TimeDelta{n}; };
+    auto source_view = source->view();
+    {
+        auto mutation = source_view.as_dict().begin_mutation(t1);
+        for (const auto *k : {&k1, &k2, &k3})
+            REQUIRE(mutation.at(k->view()).begin_mutation(t1).copy_value_from(k->view()));
+    }
+    const auto slot1 = source_view.as_dict().find_slot(k1.view());
+    const auto slot3 = source_view.as_dict().find_slot(k3.view());
+    // The initial sync visits slots in order, so the first build fails before
+    // k3's slot is reached.
+    REQUIRE(slot1 < slot3);
+
+    FailingValueBuilderContext builds{.failures_remaining = 1};
+    auto proxy_view = proxy.view();
+    auto &storage = *static_cast<TSDProxy *>(const_cast<void *>(proxy_view.data()));
+    RemovedChildInspector inspector{proxy_view.as_dict()};
+    proxy_view.as_dict().key_set().subscribe_slot_observer(&inspector);
+    REQUIRE_THROWS_AS(bind_tsd_proxy(proxy_view, source_view.as_dict(), &failing_value_ops, &builds, t1),
+                      std::runtime_error);
+    REQUIRE(builds.calls == 1);
+    REQUIRE_FALSE(storage.has_child(slot3));
+
+    // Removing the unvisited key and ticking a built one reach no observer
+    // and run no builder.
+    {
+        auto mutation = source_view.as_dict().begin_mutation(at(1));
+        REQUIRE(mutation.erase(k3.view()));
+        REQUIRE(mutation.at(k2.view()).begin_mutation(at(1)).copy_value_from(Value{20}.view()));
+    }
+    CHECK(inspector.events.empty());
+    CHECK(builds.calls == 1);
+
+    // The retry reconciles: the live keys are built and announced once each.
+    REQUIRE_NOTHROW(bind_tsd_proxy(proxy_view, source_view.as_dict(), &failing_value_ops, &builds, at(1)));
+    auto dict = proxy_view.as_dict();
+    CHECK(dict.size() == 2);
+    CHECK_FALSE(dict.contains(k3.view()));
+    CHECK(dict.at(k1.view()).value().checked_as<std::int32_t>() == 1);
+    CHECK(dict.at(k2.view()).value().checked_as<std::int32_t>() == 20);
+    CHECK(std::ranges::count_if(inspector.events, [](const auto &e) { return e.starts_with("insert:"); }) == 2);
+    CHECK(std::ranges::count_if(inspector.events, [](const auto &e) { return e.starts_with("remove:"); }) == 0);
+
+    // After the completed bind, slot events flow again.
+    {
+        auto mutation = source_view.as_dict().begin_mutation(at(2));
+        REQUIRE(mutation.erase(k1.view()));
+    }
+    CHECK(std::ranges::count(inspector.events, "remove:" + std::to_string(slot1)) == 1);
+    proxy_view.as_dict().key_set().unsubscribe_slot_observer(&inspector);
     storage.stop();
 }

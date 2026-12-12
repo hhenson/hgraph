@@ -166,6 +166,7 @@ namespace hgraph
         void on_source_modified(DateTime modified_time);
         void on_source_invalidated(const TSDataTracking *source) noexcept;
 
+        void subscribe_source_root();
         void subscribe_source();
         void subscribe_source_children();
         void snapshot_suspended_slots();
@@ -201,7 +202,12 @@ namespace hgraph
         mutable std::size_t            updated_search_begin_{TS_DATA_NO_CHILD_ID};
         mutable std::size_t            updated_search_next_{TS_DATA_NO_CHILD_ID};
         TSDProxyChildRefresh          child_refresh_{TSDProxyChildRefresh::StructureOnly};
+        // ``subscribed_``: slot observer, key relay and child observers are
+        // registered with the source. ``root_registered_``: the root observer
+        // is, which delivers source invalidation; it alone is held while an
+        // initial bind has not completed its first synchronisation.
         bool                          subscribed_{false};
+        bool                          root_registered_{false};
         bool                          source_suspended_{false};
         bool                          structure_pending_{false};
         // Per-slot identity of each constructed child at suspension, so that

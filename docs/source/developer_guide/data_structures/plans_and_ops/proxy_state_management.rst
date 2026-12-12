@@ -448,12 +448,14 @@ The relevant call stack for creating a dynamic to-``REF`` dictionary is:
                populate_to_ref_data(target, source_view, requested_schema)
                  bind_tsd_proxy(target, source_view.data_view().as_dict(), value_ops)
                    TSDProxy::bind(...)
-                     TSDProxy::subscribe_source()
-                       source.key_set().subscribe_slot_observer(source_sync_)
+                     TSDProxy::subscribe_source_root()
                        source.subscribe(source_sync_)
                      TSDProxy::sync_from_source(...)
                        TSDProxy::ensure_child_at_slot(slot)
                          TSDProxyValueOps::build(...)
+                     TSDProxy::subscribe_source()
+                       source.key_set().subscribe_slot_observer(source_sync_)
+                       source.key_set().subscribe_key_relay(source_sync_)
 
 The type factory work is shape-level and cached. ``TSDProxyContext``
 builds the type-erased ops that make the proxy look like a normal
@@ -600,14 +602,18 @@ applies even when the source is empty or has no child to build, so neither
 ``MIN_DT`` nor ``MAX_DT`` can partially configure a proxy or enter tracking
 state.
 
-``bind`` registers with the source before its first synchronisation. A
-builder that throws during that synchronisation propagates out of ``bind``
-and leaves the source handle and the owed builds in place for the retry
-above; the handle therefore already carries the root registration through
-which the source's destruction invalidates it. A retained source handle is
-never left without that registration: when the registration itself cannot be
-made, ``bind`` releases the handle before it propagates the failure
-(hgraph#2068).
+``bind`` registers the source root observer before its first
+synchronisation, and the slot observer, key relay and child observers only
+after it. A builder that throws during that synchronisation propagates out of
+``bind`` and leaves the source handle and the owed builds in place for the
+retry above; the handle therefore already carries the root registration
+through which the source's destruction invalidates it. A retained source
+handle is never left without that registration: when the registration itself
+cannot be made, ``bind`` releases the handle before it propagates the failure.
+Until a ``bind`` completes, the root registration serves invalidation only, as
+it does for a suspended proxy: source ticks are ignored and no slot event is
+forwarded, because the slots the failed synchronisation did not reach have no
+child. The retrying ``bind`` reconciles them (hgraph#2068).
 
 Source Invalidation and Rebind
 ------------------------------
@@ -806,8 +812,10 @@ Two rules keep that safe:
   traversals, modified traversal (and so the modified map's size), the direct
   ``slot_modified`` query, live size and slot capacity merge the retiring
   slot in or out the same way: the retiring slot is removed, never modified,
-  whatever its source occupant or old child recorded (hgraph#2111). Other
-  slots show the source as it is.
+  whatever its source occupant or old child recorded (hgraph#2111). Reading
+  the retiring child (by slot, or through the removed items and values) shows
+  the retained child as it is: it is never refreshed or rebuilt against the
+  slot's later occupant. Other slots show the source as it is.
 
 Key lookup compares keys by the declared key schema, not by binding
 identity: ``find_slot`` and ``find_stored_slot`` both accept any binding of
