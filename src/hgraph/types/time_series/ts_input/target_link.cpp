@@ -1150,14 +1150,14 @@ namespace hgraph::detail
 
     TSOutputHandle TSInputTargetLinkState::tracking_source() const
     {
-        const auto &target = producer();
-        if (!target.bound() || !tracks_structure) { return target; }
-        return TSOutputHandle{target.output(), structural_observation_for(target.data_view())};
+        const auto &source = producer();
+        if (!source.bound() || !tracks_structure) { return source; }
+        return TSOutputHandle{source.output(), structural_observation_for(source.data_view())};
     }
 
     void TSInputTargetLinkState::refresh_tracking_subscription()
     {
-        const auto &target = producer();
+        const auto &source = producer();
         const auto *root = active_root();
         const auto parent = owner != nullptr ? owner->tracking.parent : TSParentLink{};
         const auto outer = parent.parent_link();
@@ -1166,17 +1166,17 @@ namespace hgraph::detail
         // still need every child change to maintain their aggregate delta.
         const bool node_argument = outer.has_node_endpoint_parent() &&
                                    outer.port() == TSEndpointOwnerPort::Input;
-        const bool keyed = target.bound() && root != nullptr && root->locally_active &&
+        const bool keyed = source.bound() && root != nullptr && root->locally_active &&
                            root->observation_kind == TSInputObservationKind::Key;
-        const bool structural = keyed || (target.bound() && (!target_is_reference || owner->tracks_keyed_producer()) &&
+        const bool structural = keyed || (source.bound() && (!target_is_reference || owner->tracks_keyed_producer()) &&
                                 (!parent.has_ts_data_parent() || node_argument) &&
                                 root != nullptr && root->locally_active &&
                                 root->observation_kind == TSInputObservationKind::Structural);
         if (structural == tracks_structure && keyed == tracks_key) { return; }
         auto previous = tracking_source();
         const auto next = structural
-                              ? TSOutputHandle{target.output(), structural_observation_for(target.data_view())}
-                              : target;
+                              ? TSOutputHandle{source.output(), structural_observation_for(source.data_view())}
+                              : source;
         if (previous.same_as(next) && keyed == tracks_key) { tracks_structure = structural; return; }
         // Install first so a failed allocation leaves the old route intact.
         if (next.bound())
