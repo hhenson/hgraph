@@ -54,12 +54,3 @@ jobs:
       parallel: ${{ inputs.parallel }}
       cmake_args: ${{ inputs.cmake_args }}
 
-  fabric:
-    name: fabric
-    needs: persistence
-    uses: ./.github/workflows/build-extension-wheel.yml
-    with:
-      package: fabric
-      os: ${{ inputs.os }}
-      parallel: ${{ inputs.parallel }}
-      cmake_args: ${{ inputs.cmake_args }}

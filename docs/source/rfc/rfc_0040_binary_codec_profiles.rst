@@ -58,7 +58,8 @@ user encodes into a Kafka record's ``Bytes`` is the user's business.
 ``python/tests/test_architecture_ratchets.py`` gains two ratchets over the JSON
 codec's names: ``json-in-runtime`` (``src/hgraph/runtime``) and
 ``json-in-persistence-and-fabric`` (the persistence, Fabric and Kafka
-extensions). A count may only fall.
+extensions; renamed ``json-in-persistence-and-kafka`` when the Fabric
+extension was removed, hgraph#2092). A count may only fall.
 
 How JSON got in is recorded because it is the reason for the ratchet: the
 ruling existed only verbally. RFC 0030 made JSON "the required baseline and the

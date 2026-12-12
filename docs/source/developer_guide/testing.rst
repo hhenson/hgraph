@@ -293,13 +293,15 @@ Each entry names the layer that owns the rule:
 * JSON on a serialization path (RFC 0040, guardrail (v) in ``CLAUDE.md``): the
   JSON codec's names under ``runtime/``, where the floor is
   ``graph_diagnostics.cpp`` rendering values for a person, and under the
-  persistence, Fabric and Kafka extensions, where the floor is the named
-  ``json`` store codec -- for a store that is *meant* to hold JSON, never a
-  default -- the read-only version 1 checkpoint reader, and Fabric's
-  notification codec. That last one is the rule's other half: the binary
-  codecs are for internal communication and state storage, and what hgraph
-  encodes onto Kafka, an external boundary, is JSON, Avro or protobuf. The rule
-  was only ever spoken, and JSON reached the internal paths twice because of it.
+  persistence and Kafka extensions (``json-in-persistence-and-kafka``), where
+  the floor is the named ``json`` store codec -- for a store that is *meant*
+  to hold JSON, never a default -- and the read-only version 1 checkpoint
+  reader. The rule's other half: the binary codecs are for internal
+  communication and state storage, and what hgraph encodes onto Kafka, an
+  external boundary, is JSON, Avro or protobuf. The rule was only ever spoken,
+  and JSON reached the internal paths twice because of it. (The floor fell
+  from 10 to 9 when the RFC 0026 Fabric extension and its notification codec
+  were removed, hgraph#2092.)
 
 The test fails when a count moves in either direction. A rise is a new copy
 of a rule that already has an owner: fix it at the owning layer, or record the

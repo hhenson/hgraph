@@ -3,7 +3,6 @@ import importlib.util
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -12,7 +11,6 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-import yaml
 
 EXTENSION_ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY_ROOT = EXTENSION_ROOT.parents[1]
@@ -155,14 +153,12 @@ def test_ci_builds_and_tests_separate_kafka_artifacts():
     assert "extensions/kafka/python/tests" in test_workflow
     assert "-DHGRAPH_BUILD_KAFKA_EXTENSION=ON" in native_workflow
     assert "Build and test installed Kafka consumer" in native_workflow
-    assert "run_kafka_broker_conformance.py" in native_workflow
-    assert "hgraph_fabric_kafka_tests" in native_workflow
     assert '      - "*.*.*"' in release_workflow
     assert "hgraph-kafka-v_" not in release_workflow
     assert "pattern: kafka-distribution-*" in wheel_workflows
     assert release_workflow.count(
         'python tools/restamp_distribution.py dist "$RELEASE_TAG"'
-    ) == 6
+    ) == 5
     assert "--wheel --no-isolation" in wheel_workflows
     assert "--sdist --no-isolation" in wheel_workflows
     assert "--skip-dependency-check" in wheel_workflows
@@ -249,74 +245,6 @@ def test_kafka_integration_tier_is_path_gated_and_excluded_from_default_wheel_su
         '@pytest.mark.parametrize("assignment", ["INDEPENDENT", "GROUP"])\n'
         'def test_disconnect_preserves_initial_recovery_and_live_position('
     ) in runtime_tests
-
-
-def test_fabric_kafka_broker_conformance_is_path_gated_in_native_ci():
-    for selected_path in (
-        "CMakeLists.txt",
-        "extensions/fabric/src/kafka.cpp",
-        "extensions/fabric/tests/test_kafka.cpp",
-        "extensions/fabric/tools/run_kafka_broker_conformance.py",
-        "extensions/kafka/src/librdkafka_service.cpp",
-        "extensions/persistence/src/memory_store.cpp",
-        "include/hgraph/lib/std/operators/collection.h",
-        "include/hgraph/lib/std/operators/container.h",
-        "include/hgraph/lib/std/operators/control.h",
-        "include/hgraph/lib/std/operators/conversion.h",
-        "include/hgraph/lib/std/operators/impl/container_impl.h",
-        "include/hgraph/lib/std/operators/impl/conversion_impl.h",
-        "include/hgraph/lib/std/operators/registration.h",
-        "include/hgraph/lib/std/value_util.h",
-        "include/hgraph/lib/testing/runtime_support.h",
-        "include/hgraph/manifest/schema_descriptor.h",
-        "include/hgraph/runtime/push_source_node.h",
-        "src/hgraph/lib/std/operators/container_impl.cpp",
-        "src/hgraph/lib/std/operators/conversion_impl_scalar.cpp",
-        "src/hgraph/lib/std/operators/registration.cpp",
-        "src/hgraph/runtime/executor.cpp",
-        "include/hgraph/types/service_wiring.h",
-        "src/hgraph/types/service_runtime.cpp",
-        "include/hgraph/util/environment.h",
-        "include/hgraph/util/scope.h",
-        "include/hgraph/util/sha256.h",
-        "src/hgraph/util/sha256.cpp",
-        "tools/ci_path_gate.py",
-        ".github/workflows/native-cpp.yml",
-    ):
-        assert PATH_GATE_MODULE.should_run("fabric-kafka", [selected_path]), (
-            selected_path
-        )
-
-    assert not PATH_GATE_MODULE.should_run(
-        "fabric-kafka",
-        [
-            "extensions/web/src/client.cpp",
-            "extensions/analytics/src/module.cpp",
-            "tests/cpp/test_graph_executor.cpp",
-            "include/hgraph/lib/std/operators/math.h",
-            "src/hgraph/lib/std/math.cpp",
-            "docs/source/index.rst",
-        ],
-    )
-    assert not PATH_GATE_MODULE.should_run(
-        "fabric-kafka", ["extensions/fabric_other/README.md"]
-    )
-    assert PATH_GATE_MODULE.should_run("fabric-kafka", [])
-    assert PATH_GATE_MODULE.should_run(
-        "fabric-kafka", ["extensions/web/src/client.cpp"], event_name="push"
-    )
-    assert PATH_GATE_MODULE.should_run(
-        "fabric-kafka", ["extensions/web/src/client.cpp"], truncated=True
-    )
-
-    native_workflow = (
-        REPOSITORY_ROOT / ".github/workflows/native-cpp.yml"
-    ).read_text()
-    assert "pull-requests: read" in native_workflow
-    assert "--tier fabric-kafka" in native_workflow
-    assert '--github-event-stdin < "$GITHUB_EVENT_PATH"' in native_workflow
-    assert "steps.fabric-kafka-gate.outputs.run == 'true'" in native_workflow
-    assert "run_kafka_broker_conformance.py" in native_workflow
 
 
 def _run_collector_and_gate_cli(
@@ -406,7 +334,7 @@ def _run_collector_and_gate_cli(
                 sys.executable,
                 str(REPOSITORY_ROOT / "tools" / "ci_path_gate.py"),
                 "--tier",
-                "fabric-kafka",
+                "kafka",
                 "--event-name",
                 event_name,
                 "--github-event-stdin",
@@ -432,7 +360,7 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists():
     }
     base_live = {"changed_files": 1, "head": {"sha": "a" * 40}}
 
-    # Complete unrelated PR skips conformance.
+    # Complete unrelated PR skips the tier.
     assert (
         _run_collector_and_gate_cli(
             event_payload={"pull_request": base_pr},
@@ -442,15 +370,13 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists():
         == "false"
     )
 
-    # Direct build and execution inputs trigger conformance through collector + gate.
+    # Direct build and execution inputs trigger the tier through collector + gate.
     for path in (
-        "CMakeLists.txt",
-        "include/hgraph/lib/std/operators/conversion.h",
-        "src/hgraph/lib/std/operators/conversion_impl_scalar.cpp",
-        "include/hgraph/lib/testing/runtime_support.h",
-        "include/hgraph/util/environment.h",
-        "include/hgraph/util/scope.h",
-        "extensions/fabric/tests/test_kafka.cpp",
+        "pyproject.toml",
+        "include/hgraph/runtime/push_source_node.h",
+        "src/hgraph/types/service_runtime.cpp",
+        "python/hgraph/adaptors/kafka/__init__.py",
+        "extensions/kafka/src/librdkafka_service.cpp",
     ):
         assert (
             _run_collector_and_gate_cli(
@@ -461,7 +387,7 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists():
             == "true"
         )
 
-    # Short file list (2-file PR, 1-file docs response) fails safe to run conformance.
+    # Short file list (2-file PR, 1-file docs response) fails safe to run the tier.
     two_file_pr = {**base_pr, "changed_files": 2}
     two_file_live = {**base_live, "changed_files": 2}
     assert (
@@ -491,7 +417,7 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists():
         == "true"
     )
 
-    # Reviewed revision drift (newer PR push) fails safe to run conformance.
+    # Reviewed revision drift (newer PR push) fails safe to run the tier.
     assert (
         _run_collector_and_gate_cli(
             event_payload={"pull_request": base_pr},
@@ -502,7 +428,7 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists():
     )
 
     # Push during pagination (pre-check matches, file list replaced with 1 docs
-    # file, post-check observes the new head) fails safe to run conformance.
+    # file, post-check observes the new head) fails safe to run the tier.
     assert (
         _run_collector_and_gate_cli(
             event_payload={"pull_request": base_pr},
@@ -574,7 +500,7 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists():
         == "true"
     )
 
-    # Unavailable PR metadata or file list fails safe to run conformance.
+    # Unavailable PR metadata or file list fails safe to run the tier.
     assert (
         _run_collector_and_gate_cli(
             event_payload={"pull_request": base_pr},
@@ -591,7 +517,7 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists():
         == "true"
     )
 
-    # Multi-page complete unrelated PR skips conformance; short second page runs it.
+    # Multi-page complete unrelated PR skips the tier; short second page runs it.
     page1 = [{"filename": f"docs/page1_{i}.rst"} for i in range(100)]
     page2 = [{"filename": f"docs/page2_{i}.rst"} for i in range(20)]
     assert (
@@ -611,7 +537,7 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists():
         == "true"
     )
 
-    # 3,000-file GitHub API cap fails safe to run conformance.
+    # 3,000-file GitHub API cap fails safe to run the tier.
     assert (
         _run_collector_and_gate_cli(
             event_payload={"pull_request": {**base_pr, "changed_files": 3000}},
@@ -621,7 +547,7 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists():
         == "true"
     )
 
-    # Rename where previous_filename matches runs conformance.
+    # Rename where previous_filename matches runs the tier.
     assert (
         _run_collector_and_gate_cli(
             event_payload={"pull_request": base_pr},
@@ -630,7 +556,7 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists():
                 1: [
                     {
                         "filename": "docs/moved.rst",
-                        "previous_filename": "extensions/fabric/README.md",
+                        "previous_filename": "extensions/kafka/README.md",
                     }
                 ]
             },
@@ -638,7 +564,7 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists():
         == "true"
     )
 
-    # Non-PR events always run conformance without contacting the API.
+    # Non-PR events always run the tier without contacting the API.
     assert (
         _run_collector_and_gate_cli(
             event_payload={},
@@ -649,14 +575,14 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists():
         == "true"
     )
 
-    # Empty or malformed event JSON on stdin fails safe to run conformance.
+    # Empty or malformed event JSON on stdin fails safe to run the tier.
     for raw_event in ("", "{not-json"):
         malformed = subprocess.run(
             [
                 sys.executable,
                 str(REPOSITORY_ROOT / "tools" / "ci_path_gate.py"),
                 "--tier",
-                "fabric-kafka",
+                "kafka",
                 "--event-name",
                 "pull_request",
                 "--github-event-stdin",
@@ -667,113 +593,3 @@ def test_pr_collector_and_gate_fail_safe_on_incomplete_file_lists():
             text=True,
         )
         assert malformed.stdout.strip() == "true"
-
-
-def test_native_workflow_fabric_kafka_gate_handles_unreadable_event_file(
-    tmp_path: Path,
-):
-    if sys.platform == "win32":
-        pytest.skip("native-cpp fabric-kafka-gate step runs under Linux bash")
-    bash = shutil.which("bash")
-    assert bash is not None, "bash is required to execute the workflow step"
-
-    workflow = yaml.safe_load(
-        (REPOSITORY_ROOT / ".github/workflows/native-cpp.yml").read_text()
-    )
-    steps = workflow["jobs"]["native-cpp"]["steps"]
-    gate_step = next(
-        (step for step in steps if step.get("id") == "fabric-kafka-gate"),
-        None,
-    )
-    assert gate_step is not None
-    step_script = gate_step["run"]
-
-    base_pr = {
-        "number": 1960,
-        "changed_files": 1,
-        "head": {"sha": "a" * 40},
-        "base": {"sha": "0" * 40},
-    }
-
-    class _UnrelatedPRHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
-            parsed = urlsplit(self.path)
-            payload = (
-                [{"filename": "docs/source/index.rst"}]
-                if parsed.path.endswith("/files")
-                else base_pr
-            )
-            body = json.dumps(payload).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            return
-
-    shim_bin = tmp_path / "bin"
-    shim_bin.mkdir()
-    (shim_bin / "python3").symlink_to(sys.executable)
-
-    def run_step(event_path: Path) -> tuple[subprocess.CompletedProcess[str], str]:
-        output_file = tmp_path / f"github-output-{event_path.name}.txt"
-        output_file.write_text("", encoding="utf-8")
-        env = os.environ.copy()
-        env.update(
-            {
-                "PATH": f"{shim_bin}{os.pathsep}{env.get('PATH', '')}",
-                "EVENT_NAME": "pull_request",
-                "GITHUB_EVENT_PATH": str(event_path),
-                "GITHUB_OUTPUT": str(output_file),
-                "GITHUB_REPOSITORY": "hhenson/hgraph",
-                "GITHUB_API_URL": f"http://127.0.0.1:{server.server_port}",
-                "GITHUB_TOKEN": "test-token",
-            }
-        )
-        completed = subprocess.run(
-            [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", step_script],
-            cwd=REPOSITORY_ROOT,
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        return completed, output_file.read_text(encoding="utf-8")
-
-    server = HTTPServer(("127.0.0.1", 0), _UnrelatedPRHandler)
-    thread = threading.Thread(
-        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
-    )
-    thread.start()
-    try:
-        readable = tmp_path / "readable-event.json"
-        readable.write_text(
-            json.dumps({"pull_request": base_pr}), encoding="utf-8"
-        )
-        ok_proc, ok_out = run_step(readable)
-        assert ok_proc.returncode == 0, ok_proc.stderr
-        assert "run=false\n" in ok_out
-
-        missing_proc, missing_out = run_step(tmp_path / "missing-event.json")
-        assert missing_proc.returncode == 0, missing_proc.stderr
-        assert "run=true\n" in missing_out
-
-        unreadable = tmp_path / "unreadable-event.json"
-        unreadable.write_text(
-            json.dumps({"pull_request": base_pr}), encoding="utf-8"
-        )
-        unreadable.chmod(0o000)
-        try:
-            assert unreadable.is_file()
-            if os.geteuid() != 0:
-                with pytest.raises(PermissionError):
-                    unreadable.open("r", encoding="utf-8")
-                proc, out = run_step(unreadable)
-                assert proc.returncode == 0, proc.stderr
-                assert "run=true\n" in out
-        finally:
-            unreadable.chmod(0o600)
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()

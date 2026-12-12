@@ -165,7 +165,7 @@ Each platform publishes its core wheel first. Core compatibility tests start
 immediately under Python 3.12, 3.13, and 3.14, while independent Kafka,
 analytics, web, and persistence jobs build against that exact core SDK in
 parallel. Each extension job audits its wheel and runs its own suite before
-uploading the artifact. Fabric starts after persistence provides its SDK.
+uploading the artifact. No extension job waits for another.
 Build concurrency stays within each runner's existing compiler-memory budget;
 parallel extensions use separate jobs and runners.
 
