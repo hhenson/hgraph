@@ -105,6 +105,20 @@ subscriptions. Removing the last subscriber releases the retained key. Dispatch
 pins keep a removed bucket alive only until its current callbacks finish; they
 use no atomic reference counts or process-wide storage.
 
+A key watched at the root of a peered link reuses the link's own producer
+subscription: the link narrows it to the key's bucket instead of adding a
+second observer, as a structural-only root narrows it to the key set. Both
+narrowings are skipped under a real non-peered parent (a bundle or list
+assembled from its children), which needs every child change to keep its
+aggregate modified; there the watched key gets its own scheduling
+subscription beside the whole-producer one. A node's argument bundle is a
+scheduling container, not such a parent. Activating the key already watched
+keeps the subscription but adopts the caller's current scheduling notifier,
+as re-activating a value path does; if the first activation had no notifier
+and so installed no dedicated subscription, the re-activation installs it.
+The root key ticks through the link's own subscription only while that
+subscription is narrowed to the key (hgraph#2061).
+
 Proxies and structural target-link projections relay each membership change,
 including later changes at the same timestamp. Replacing the entire source
 notifies all watched keys. Source invalidation follows the existing observer
@@ -133,6 +147,18 @@ A subtle point: a peered input terminal carries **two** notification paths:
 Under a peered boundary, scheduling and modification flow through
 different identities even though both ultimately reach the same owning
 node.
+
+A root link also caches the route it prepared for a declared source view
+(``declared_source_view``), so re-offering the same source does not rebuild
+it. The cache is keyed by the source handle and answers only while the
+prepared view is the link's bound route, which holds the source's lifetime:
+a bind of the prepared view adopts it once the bind succeeds (a rejected
+bind, such as a forwarding cycle, leaves it unadopted), an offer prepared
+while the link is bound elsewhere does not answer until bound, and unbinding, source
+invalidation, a move or copy, and a bind or checkpoint restore to any other
+route drop it.
+Otherwise a destroyed source could be matched by a new output at the same
+address and handed the dead route (hgraph#2061).
 
 RefLink
 -------

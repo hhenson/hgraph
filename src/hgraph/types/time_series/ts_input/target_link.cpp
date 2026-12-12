@@ -12,6 +12,7 @@
 #include <hgraph/util/scope.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <string>
 #include <stdexcept>
 #include <unordered_map>
@@ -823,7 +824,10 @@ namespace hgraph::detail
 
             if (node.observation_kind == TSInputObservationKind::Key)
             {
-                if (state.active_root() == &node) { return; }
+                // The root's key is observed through the state's own keyed
+                // tracking subscription, unless a non-peered parent keeps
+                // that subscription on the whole producer (hgraph#2061).
+                if (state.active_root() == &node && state.may_narrow_tracking()) { return; }
                 node.observed.data_view().subscribe_key(
                     node.key.view(), &state.scheduling_notifier);
             }
@@ -1144,7 +1148,10 @@ namespace hgraph::detail
         root = active_root();
         const bool root_tick = root != nullptr && root->locally_active && !root->scheduling_subscribed &&
                                ((root->observation_kind == TSInputObservationKind::Value && root->observed.same_as(producer())) ||
-                                root->observation_kind == TSInputObservationKind::Key);
+                                // Only a key narrowed onto this state's own
+                                // subscription; otherwise the state observes
+                                // every key (hgraph#2061).
+                                (root->observation_kind == TSInputObservationKind::Key && tracks_key));
         if (appeared || root_tick) { scheduling_notifier.notify(modified_time); }
     }
 
@@ -1155,10 +1162,8 @@ namespace hgraph::detail
         return TSOutputHandle{source.output(), structural_observation_for(source.data_view())};
     }
 
-    void TSInputTargetLinkState::refresh_tracking_subscription()
+    bool TSInputTargetLinkState::may_narrow_tracking() const noexcept
     {
-        const auto &source = producer();
-        const auto *root = active_root();
         const auto parent = owner != nullptr ? owner->tracking.parent : TSParentLink{};
         const auto outer = parent.parent_link();
         // A node's argument bundle is a scheduling container, not an
@@ -1166,10 +1171,22 @@ namespace hgraph::detail
         // still need every child change to maintain their aggregate delta.
         const bool node_argument = outer.has_node_endpoint_parent() &&
                                    outer.port() == TSEndpointOwnerPort::Input;
-        const bool keyed = source.bound() && root != nullptr && root->locally_active &&
+        return !parent.has_ts_data_parent() || node_argument;
+    }
+
+    void TSInputTargetLinkState::refresh_tracking_subscription()
+    {
+        const auto &source = producer();
+        const auto *root = active_root();
+        // hgraph#2061: keyed coalescing narrows the producer subscription to
+        // one key bucket, so it is subject to the same parent guard as the
+        // structural narrowing. Under a real non-peered parent the root's key
+        // keeps a dedicated scheduling subscription instead
+        // (subscribe_scheduling_notifier).
+        const bool narrow = may_narrow_tracking();
+        const bool keyed = narrow && source.bound() && root != nullptr && root->locally_active &&
                            root->observation_kind == TSInputObservationKind::Key;
-        const bool structural = keyed || (source.bound() && (!target_is_reference || owner->tracks_keyed_producer()) &&
-                                (!parent.has_ts_data_parent() || node_argument) &&
+        const bool structural = keyed || (narrow && source.bound() && (!target_is_reference || owner->tracks_keyed_producer()) &&
                                 root != nullptr && root->locally_active &&
                                 root->observation_kind == TSInputObservationKind::Structural);
         if (structural == tracks_structure && keyed == tracks_key) { return; }
@@ -1355,6 +1372,10 @@ namespace hgraph::detail
     TSInputTargetLinkStructuralStorage &TSInputTargetLinkStructuralStorage::operator=(
         const TSInputTargetLinkStructuralStorage &other)
     {
+        // A copy carries no followers, and the links following THIS storage
+        // followed the content the copy replaces: they are dropped, exactly
+        // as move assignment drops them (hgraph#2060).
+        if (this != &other) { expire_followers(); }
         TSInputTargetLinkStorage::operator=(other);
         return *this;
     }
@@ -1364,11 +1385,12 @@ namespace hgraph::detail
         : TSInputTargetLinkStorage(target_link_structural_ops()),
           producer(std::exchange(other.producer, {})),
           followed(std::exchange(other.followed, nullptr)),
+          followers(std::move(other.followers)),
+          follower(*this),
           slot_observers(std::move(other.slot_observers)),
           slot_observers_subscribed(std::exchange(other.slot_observers_subscribed, false)),
           structural_transition(std::move(other.structural_transition))
     {
-        other.expire_followers();
         tracking = std::move(other.tracking);
         last_sample_time = std::exchange(other.last_sample_time, MIN_DT);
         other.clear_declared_source_view();
@@ -1377,6 +1399,11 @@ namespace hgraph::detail
         {
             followed->structural_ops().followers_list(*followed).replace(&other.follower, &follower);
         }
+        // hgraph#2060: a slot-store relocation keeps the links that follow
+        // this endpoint, as the non-keyed move does. Their registrations
+        // moved with the list; re-point each owner's back-pointer here.
+        repoint_followers(other, *this);
+        other.followers.clear();
         other.slot_observers.clear();
         if (structural_transition) { structural_transition->rebind_owner(*this); }
     }
@@ -1386,9 +1413,12 @@ namespace hgraph::detail
     {
         if (this != &other)
         {
+            // The links following THIS storage followed its old content;
+            // that content is replaced, so they are dropped. The links
+            // following OTHER transfer their registrations, exactly as the
+            // move constructor does (hgraph#2060).
             expire_followers();
             unbind_noexcept();
-            other.expire_followers();
             structural_before_move_assignment_source(other);
             state_.active_root_node.reset();
             tracking = std::move(other.tracking);
@@ -1396,11 +1426,14 @@ namespace hgraph::detail
             other.clear_declared_source_view();
             producer = std::exchange(other.producer, {});
             followed = std::exchange(other.followed, nullptr);
+            followers = std::move(other.followers);
             state_.move_from(other.state_);
             if (followed != nullptr)
             {
                 followed->structural_ops().followers_list(*followed).replace(&other.follower, &follower);
             }
+            repoint_followers(other, *this);
+            other.followers.clear();
             structural_transition = std::move(other.structural_transition);
             if (structural_transition) { structural_transition->rebind_owner(*this); }
             structural_resubscribe_after_move_assignment(*this);
@@ -1523,7 +1556,7 @@ namespace hgraph::detail
         }
         // The schema is an immutable binding-plan key, not a payload type
         // probe. A pending offer has no lifetime protection until bound.
-        if (state_.target.bound() && declared_schema_ == &declared_schema &&
+        if (declared_view_bound_ && state_.target.bound() && declared_schema_ == &declared_schema &&
             source.handle().same_as(declared_source_))
         {
             return declared_view_.view(source.evaluation_time());
@@ -1537,7 +1570,38 @@ namespace hgraph::detail
         declared_schema_ = &declared_schema;
         declared_source_ = source.handle();
         declared_view_ = view;
+        // A new offer has no lifetime protection until a bind adopts it.
+        declared_view_bound_ = false;
         return view.view(source.evaluation_time());
+    }
+
+    void TSInputTargetLinkStorage::follow_moved_endpoint(const TSInputTargetLinkStorage &from,
+                                                         TSInputTargetLinkStorage &to) noexcept
+    {
+        // The route names the endpoint's TSData. The storage contract places
+        // the link at its context's ``storage_offset`` inside that TSData, so
+        // the destination TSData starts that far before the destination link.
+        // Only addresses inside the destination allocation are formed.
+        structural_ops_->repoint_followed(*this, &to);
+        auto &route = state_.target;
+        const auto *context = route.bound() ? target_link_context_for_ops(route.storage_type().ops()) : nullptr;
+        if (context == nullptr || target_link_storage(route.data_view()) != &from) { return; }
+        clear_declared_source_view();
+        auto *destination = reinterpret_cast<std::byte *>(&to) - context->storage_offset;
+        if (target_link_storage_at(*context, static_cast<void *>(destination)) == &to)
+        {
+            route = TSOutputHandle{route.output(),
+                                   TSDataView{TSDataStorageRef<>{route.storage_type(), destination}}};
+            return;
+        }
+        // A destination that does not keep the storage contract cannot carry
+        // the route: retire this follower as the endpoint's destruction would.
+        unbind_noexcept();
+    }
+
+    bool TSInputTargetLinkStorage::declared_source_view_adopted() const noexcept
+    {
+        return declared_view_bound_;
     }
 
     void TSInputTargetLinkStorage::clear_declared_source_view() const noexcept
@@ -1545,6 +1609,7 @@ namespace hgraph::detail
         declared_schema_ = nullptr;
         declared_source_.reset();
         declared_view_.reset();
+        declared_view_bound_ = false;
     }
 
     bool TSInputTargetLinkStorage::bound() const noexcept
@@ -1636,6 +1701,10 @@ namespace hgraph::detail
             throw std::invalid_argument("checkpoint alias clocks are inconsistent");
         }
         TSOutputHandle target{};
+        // The declared-source cache is backed by the binding it prepared; it
+        // is adopted only once that binding exists.
+        const bool adopts_declared_view = declared_view_.bound() && output.handle().same_as(declared_view_);
+        if (!adopts_declared_view) { clear_declared_source_view(); }
         if (output.bound())
         {
             target = bind_target_handle(schema, output);
@@ -1657,6 +1726,7 @@ namespace hgraph::detail
         tracking.last_modified_time = modified_time;
         if (producer_output().bound()) { structural_ops_->producer_changed(*this, MIN_DT); }
         rollback.release();
+        if (adopts_declared_view) { declared_view_bound_ = true; }
     }
 
     bool TSInputTargetLinkStorage::bind_impl(const TSValueTypeMetaData &schema,
@@ -1683,6 +1753,15 @@ namespace hgraph::detail
         // ordinary tick need not have set last_sample_time (TS-14, TS-17).
         if (sampled && (tracks_keyed_producer() || state_.sampled_binding) &&
             state_.target.same_as(target)) { return false; }
+        // hgraph#2061: the declared-source cache is backed by the binding it
+        // prepared. It answers only while that binding holds the source's
+        // lifetime: a bind to any other route drops it, and binding the
+        // prepared view adopts it once the bind has succeeded (a rejected
+        // bind leaves the old route bound and the offer unadopted).
+        // Otherwise the source can be destroyed unobserved and a later
+        // source at the same address would read the dead route.
+        const bool adopts_declared_view = declared_view_.bound() && output.handle().same_as(declared_view_);
+        if (!adopts_declared_view && !state_.target.same_as(target)) { clear_declared_source_view(); }
         if (tracked) { check_forwarding_cycle(*this, target); }
         const auto previous_producer = producer_output();
         // A route change can happen inside the producer's own dispatch.
@@ -1719,6 +1798,7 @@ namespace hgraph::detail
         {
             state.writes_parent_output = false;
             rollback.release();
+            if (adopts_declared_view) { declared_view_bound_ = true; }
             return false;
         }
         const auto &producer = producer_output();
@@ -1753,6 +1833,7 @@ namespace hgraph::detail
         }
         else if (tracked && sampled && !cancelled) { suppress_unpublished_withdrawal(*this, modified_time); }
         rollback.release();
+        if (adopts_declared_view) { declared_view_bound_ = true; }
         // The view only schedules a sampled bind that published a transition.
         // A move between two unpublished producers just updates the route.
         return publish;
@@ -1936,6 +2017,9 @@ namespace hgraph::detail
         if (active_node.locally_active && active_node.observation_kind == observation_kind &&
             active_node.observed.same_as(observed_handle))
         {
+            // As for a key: a path activated without a notifier subscribes
+            // once one is available.
+            if (!active_node.scheduling_subscribed) { subscribe_scheduling_notifier(state, active_node); }
             return;
         }
 
@@ -1955,7 +2039,16 @@ namespace hgraph::detail
     {
         auto &active = node != nullptr ? *node : root_node();
         if (active.locally_active && active.observation_kind == TSInputObservationKind::Key &&
-            active.key.view().equals(key)) { return; }
+            active.key.view().equals(key))
+        {
+            // The subscription is unchanged, but the caller may schedule
+            // through a different notifier now, as make_active (hgraph#2061).
+            // An activation without a notifier installed no dedicated
+            // subscription; install it once a notifier is available.
+            state_.scheduling_notifier.set_target(target_notifier);
+            if (!active.scheduling_subscribed) { subscribe_scheduling_notifier(state_, active); }
+            return;
+        }
         Value retained{key};
         make_passive(&active); // detach the old key before replacing its owned value
         active.key = std::move(retained);
