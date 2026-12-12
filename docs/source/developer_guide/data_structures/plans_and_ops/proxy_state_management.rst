@@ -448,14 +448,12 @@ The relevant call stack for creating a dynamic to-``REF`` dictionary is:
                populate_to_ref_data(target, source_view, requested_schema)
                  bind_tsd_proxy(target, source_view.data_view().as_dict(), value_ops)
                    TSDProxy::bind(...)
-                     TSDProxy::subscribe_source_root()
+                     TSDProxy::subscribe_source()
+                       source.key_set().subscribe_slot_observer(source_sync_)
                        source.subscribe(source_sync_)
                      TSDProxy::sync_from_source(...)
                        TSDProxy::ensure_child_at_slot(slot)
                          TSDProxyValueOps::build(...)
-                     TSDProxy::subscribe_source()
-                       source.key_set().subscribe_slot_observer(source_sync_)
-                       source.key_set().subscribe_key_relay(source_sync_)
 
 The type factory work is shape-level and cached. ``TSDProxyContext``
 builds the type-erased ops that make the proxy look like a normal
@@ -602,18 +600,23 @@ applies even when the source is empty or has no child to build, so neither
 ``MIN_DT`` nor ``MAX_DT`` can partially configure a proxy or enter tracking
 state.
 
-``bind`` registers the source root observer before its first
-synchronisation, and the slot observer, key relay and child observers only
-after it. A builder that throws during that synchronisation propagates out of
-``bind`` and leaves the source handle and the owed builds in place for the
-retry above; the handle therefore already carries the root registration
-through which the source's destruction invalidates it. A retained source
-handle is never left without that registration: when the registration itself
-cannot be made, ``bind`` releases the handle before it propagates the failure.
-Until a ``bind`` completes, the root registration serves invalidation only, as
-it does for a suspended proxy: source ticks are ignored and no slot event is
-forwarded, because the slots the failed synchronisation did not reach have no
-child. The retrying ``bind`` reconciles them (hgraph#2068).
+``bind`` registers with the source before its first synchronisation, so the
+retained source handle always carries the root registration through which the
+source's destruction invalidates it. When the registration itself cannot be
+made, ``bind`` releases the handle before it propagates the failure.
+
+A builder (or observer) that throws during an initial, reconfiguring or
+resuming ``bind`` propagates out of it and leaves the proxy **suspended** (see
+"Suspended sources" below), so the retrying ``bind`` is a resume. Children whose
+``insert`` was never announced are discarded without a notification; the
+announced ones are snapshotted without being refreshed, which would run the
+builder again. While suspended no slot event is forwarded and source ticks are
+ignored, but physical erases are recorded, so the retry retires a slot that
+was erased (and possibly reused) since with ``remove`` / ``erase``, announces
+its later occupant and the slots the failed synchronisation did not reach with
+``insert``, and restores the per-child source observers. A ``bind`` that
+re-synchronises an already active proxy stays active when it fails: its
+owed builds are retried as above (hgraph#2068).
 
 Source Invalidation and Rebind
 ------------------------------
@@ -799,7 +802,10 @@ Two rules keep that safe:
   slot with no child gets ``insert``; and capacity growth is announced.
   Downstream slot observers therefore see the same retirement and insertion
   events they would have seen without the suspension, and the full
-  resynchronisation then builds the announced children.
+  resynchronisation then builds the announced children. Each completed step
+  is recorded in the snapshot entry, so a resume interrupted by a throwing
+  builder or observer stays suspended with what remains to replay, and the
+  proxy's modification is recorded for what was already published.
 * **Retiring identity.** The replayed callbacks run after the source has
   moved on, so while a slot is being retired the proxy's slot reads
   (``key_at_slot``, ``slot_occupied``, ``slot_live``, ``slot_removed`` and the

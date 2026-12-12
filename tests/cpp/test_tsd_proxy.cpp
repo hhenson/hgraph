@@ -2584,9 +2584,9 @@ namespace
 
 TEST_CASE("TSDProxy failed initial bind forwards no slot events for keys it did not reach")
 {
-    // hgraph#2068 review: a bind whose first build throws keeps only the
-    // invalidation registration; removing a key it never built is not
-    // forwarded, and the retrying bind reconciles the source.
+    // hgraph#2068 review: a bind whose first build throws leaves the proxy
+    // suspended; removing a key it never built is not forwarded, and the
+    // retrying bind reconciles the source.
     using namespace hgraph;
 
     auto &registry = TypeRegistry::instance();
@@ -2650,4 +2650,141 @@ TEST_CASE("TSDProxy failed initial bind forwards no slot events for keys it did 
     CHECK(std::ranges::count(inspector.events, "remove:" + std::to_string(slot1)) == 1);
     proxy_view.as_dict().key_set().unsubscribe_slot_observer(&inspector);
     storage.stop();
+}
+
+namespace
+{
+    // Materialises the source key, throwing on the ``fail_at``-th call.
+    struct KeyBuilderFailingAt
+    {
+        mutable std::size_t calls{0};
+        std::size_t fail_at{0};
+    };
+
+    void key_builder_failing_at(hgraph::TSDProxy &proxy, std::size_t slot, const hgraph::TSDataView &target,
+                                const hgraph::TSDataView &source, hgraph::DateTime modified_time,
+                                const void *context)
+    {
+        const auto *state = static_cast<const KeyBuilderFailingAt *>(context);
+        if (++state->calls == state->fail_at) { throw std::runtime_error("injected TSDProxy builder failure"); }
+        key_value_builder(proxy, slot, target, source, modified_time, nullptr);
+    }
+    const hgraph::TSDProxyValueOps key_failing_at_ops{&key_builder_failing_at, nullptr};
+}
+
+TEST_CASE("TSDProxy retry after a failed initial bind retires a built slot erased and reused meanwhile")
+{
+    // hgraph#2068 review round 2: the first sync announced k1's slot before a
+    // later build threw. k1 is erased and k3 takes its slot before the
+    // retry, which must retire k1's child and announce k3 as new.
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto source_type = TSDataPlanFactory::instance().data_type_for(tsd);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    TSData source{source_type};
+    TSData proxy{proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()})};
+    Value k1{1}, k2{2}, k3{3};
+    const auto t1 = MIN_ST;
+    const auto at = [&](int n) { return t1 + TimeDelta{n}; };
+    auto source_view = source.view();
+    {
+        auto mutation = source_view.as_dict().begin_mutation(t1);
+        for (const auto *k : {&k1, &k2})
+            REQUIRE(mutation.at(k->view()).begin_mutation(t1).copy_value_from(k->view()));
+    }
+    const auto slot1 = source_view.as_dict().find_slot(k1.view());
+    const auto slot2 = source_view.as_dict().find_slot(k2.view());
+    REQUIRE(slot1 < slot2);
+
+    KeyBuilderFailingAt builds{.fail_at = 2};
+    auto proxy_view = proxy.view();
+    RecordingSlotObserver slots;
+    proxy_view.as_dict().key_set().subscribe_slot_observer(&slots);
+    REQUIRE_THROWS_AS(bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_failing_at_ops, &builds, t1),
+                      std::runtime_error);
+    REQUIRE(slots.events == std::vector<std::string>{"insert:" + std::to_string(slot1)});
+
+    { auto m = source_view.as_dict().begin_mutation(at(1)); REQUIRE(m.erase(k1.view())); }
+    // Rolls the pending erase out.
+    { auto m = source_view.as_dict().begin_mutation(at(2)); m.set(k2.view(), k2.view()); }
+    {
+        auto m = source_view.as_dict().begin_mutation(at(3));
+        REQUIRE(m.at(k3.view()).begin_mutation(at(3)).copy_value_from(k3.view()));
+    }
+    REQUIRE(source_view.as_dict().find_slot(k3.view()) == slot1);
+    // Nothing reaches the observers before the retry.
+    REQUIRE(slots.events.size() == 1);
+
+    bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_failing_at_ops, &builds, at(3));
+    const std::vector<std::string> expected{
+        "insert:" + std::to_string(slot1), "remove:" + std::to_string(slot1), "erase:" + std::to_string(slot1),
+        "insert:" + std::to_string(slot1), "insert:" + std::to_string(slot2)};
+    CHECK(slots.events == expected);
+    auto dict = proxy_view.as_dict();
+    CHECK(dict.size() == 2);
+    CHECK_FALSE(dict.contains(k1.view()));
+    CHECK(dict.at(k3.view()).value().checked_as<std::int32_t>() == 3);
+    CHECK(dict.at(k2.view()).value().checked_as<std::int32_t>() == 2);
+    proxy_view.as_dict().key_set().unsubscribe_slot_observer(&slots);
+}
+
+TEST_CASE("TSDProxy retry after a failed resume restores the child observers")
+{
+    // hgraph#2068 review round 2: a resume whose sync throws stays
+    // suspended, so the retry is again a resume and observes source children.
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto source_type = TSDataPlanFactory::instance().data_type_for(tsd);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    TSData source{source_type};
+    TSData proxy{proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()})};
+    Value key{1};
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + TimeDelta{1};
+    auto source_view = source.view();
+    {
+        auto mutation = source_view.as_dict().begin_mutation(t1);
+        REQUIRE(mutation.at(key.view()).begin_mutation(t1).copy_value_from(Value{10}.view()));
+    }
+    const auto source_child_observers = [&] { return source_view.as_dict().at(key.view()).observer_count(); };
+    const auto unobserved = source_child_observers();
+
+    FailingValueBuilderContext builds;
+    auto proxy_view = proxy.view();
+    auto &storage = *static_cast<TSDProxy *>(const_cast<void *>(proxy_view.data()));
+    bind_tsd_proxy(proxy_view, source_view.as_dict(), &failing_value_refresh_ops, &builds, t1,
+                   TSDProxyChildRefresh::OnChildTick);
+    REQUIRE(builds.calls == 1);
+    REQUIRE(source_child_observers() == unobserved + 1);
+
+    storage.suspend_source();
+    REQUIRE(source_child_observers() == unobserved);
+    Value added{2};
+    {
+        auto mutation = source_view.as_dict().begin_mutation(t2);
+        REQUIRE(mutation.at(added.view()).begin_mutation(t2).copy_value_from(Value{20}.view()));
+    }
+    // The resume builds the key added while suspended, and that build throws.
+    builds.failures_remaining = 1;
+    REQUIRE_THROWS_AS(bind_tsd_proxy(proxy_view, source_view.as_dict(), &failing_value_refresh_ops, &builds, t2,
+                                     TSDProxyChildRefresh::OnChildTick),
+                      std::runtime_error);
+    REQUIRE(builds.calls == 2);
+
+    bind_tsd_proxy(proxy_view, source_view.as_dict(), &failing_value_refresh_ops, &builds, t2,
+                   TSDProxyChildRefresh::OnChildTick);
+    CHECK(source_child_observers() == unobserved + 1);
+    CHECK(source_view.as_dict().at(added.view()).observer_count() == 1);
+    CHECK(proxy_view.as_dict().at(key.view()).value().checked_as<std::int32_t>() == 10);
+    CHECK(proxy_view.as_dict().at(added.view()).value().checked_as<std::int32_t>() == 20);
+    storage.stop();
+    CHECK(source_child_observers() == unobserved);
 }

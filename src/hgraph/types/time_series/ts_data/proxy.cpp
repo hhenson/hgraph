@@ -1700,7 +1700,29 @@ namespace hgraph
             source_storage_ = TSDDataStorageRef{source.base().storage_ref(), TSTypeKind::TSD};
         }
 
-        if (was_suspended && !reconfigure)
+        // A bind that does not complete leaves an initial, reconfiguring or
+        // resuming bind suspended, so the retry is a resume: the snapshot
+        // keeps slot generations, and the retry replays what changed and
+        // restores the child observers. An already active proxy stays active
+        // (hgraph#2068).
+        const bool suspend_on_failure = was_suspended || !subscribed_;
+
+        // Register before the first sync: the retained handle must carry the
+        // root registration that delivers the source's invalidation, and the
+        // slot registration that records physical erases while suspended. A
+        // registration that cannot be made releases the handle instead.
+        // A resumed proxy kept its source registrations while suspended.
+        {
+            auto release_source = make_scope_exit([&]() noexcept { unsubscribe_source(false); });
+            subscribe_source();
+            release_source.release();
+        }
+        bool reconciled = !(was_suspended && !reconfigure);
+        auto suspend_failed = make_scope_exit([&]() noexcept {
+            if (suspend_on_failure) { suspend_after_failed_bind(!reconciled); }
+        });
+
+        if (!reconciled)
         {
             for (std::size_t slot = 0; slot < values_.slot_capacity(); ++slot)
             {
@@ -1711,34 +1733,19 @@ namespace hgraph
             }
             // Slots may have been removed, replaced or added while no slot
             // notifications were delivered: reconcile before the full sync.
-            auto clear_snapshot = make_scope_exit([&]() noexcept { suspended_slots_.clear(); });
             reconcile_suspended_slots(modified_time);
+            reconciled = true;
         }
         suspended_slots_.clear();
-
-        // Register the root observer before the first sync. A sync that
-        // throws (a failing builder) keeps the source handle and the pending
-        // children for the retry, so the handle must already carry the
-        // registration that delivers the source's invalidation; one that
-        // cannot be made releases the handle instead. Slot, key and tick
-        // traffic is registered only once the sync has completed: a partly
-        // synchronised proxy has no child for the slots it did not reach,
-        // and the retrying bind reconciles them (hgraph#2068).
-        {
-            auto release_source = make_scope_exit([&]() noexcept { unsubscribe_source(false); });
-            subscribe_source_root();
-            release_source.release();
-        }
+        // Suspension dropped the per-child observers.
+        if (was_suspended) { subscribe_source_children(); }
 
         // The initial sync only FORCES a modified mark when the source has
         // actually ticked - binding over a never-ticked source must not
         // fabricate an empty first tick for the alternative's consumers.
         sync_from_source(modified_time, source_view().has_current_value());
         if (modified_time != MIN_DT) { key_set_tracking_.observers.notify_keys(modified_time); }
-        // A resumed proxy kept its source registrations while suspended; only
-        // the per-child observers were dropped.
-        if (was_suspended && subscribed_) { subscribe_source_children(); }
-        subscribe_source();
+        suspend_failed.release();
     }
 
     void TSDProxy::on_slot_capacity(std::size_t old_capacity, std::size_t new_capacity)
@@ -1852,9 +1859,8 @@ namespace hgraph
     void TSDProxy::on_source_modified(DateTime modified_time)
     {
         if (!source_storage_.valid() || value_ops_ == nullptr) { return; }
-        // Suspended, or an initial bind that has not completed its sync: the
-        // root registration only serves invalidation; the next bind reconciles.
-        if (source_suspended_ || !subscribed_) { return; }
+        // Suspended: the root registration only serves invalidation; resume reconciles.
+        if (source_suspended_) { return; }
         require_concrete_build_time(modified_time);
 
         auto dict = source_dict();
@@ -2069,27 +2075,15 @@ namespace hgraph
         return values_.value_memory(slot);
     }
 
-    void TSDProxy::subscribe_source_root()
-    {
-        if (root_registered_ || !source_storage_.valid()) { return; }
-        source_view().subscribe(&source_sync_);
-        root_registered_ = true;
-    }
-
     void TSDProxy::subscribe_source()
     {
         if (subscribed_ || !source_storage_.valid()) { return; }
-        const bool had_root = root_registered_;
-        subscribe_source_root();
-        auto rollback_source = make_scope_exit<true>([&] {
-            if (had_root) { return; }
-            source_view().unsubscribe(&source_sync_);
-            root_registered_ = false;
-        });
         source_dict().key_set().subscribe_slot_observer(&source_sync_);
         auto rollback_slot_observer = make_scope_exit<true>([&] {
             source_dict().key_set().unsubscribe_slot_observer(&source_sync_);
         });
+        source_view().subscribe(&source_sync_);
+        auto rollback_source = make_scope_exit<true>([&] { source_view().unsubscribe(&source_sync_); });
         source_dict().key_set().base().subscribe_key_relay(&source_sync_);
         auto rollback_key_relay = make_scope_exit<true>([&] {
             source_dict().key_set().base().unsubscribe_key_relay(&source_sync_);
@@ -2116,29 +2110,26 @@ namespace hgraph
         if (!source_storage_.valid())
         {
             subscribed_ = false;
-            root_registered_ = false;
             return;
         }
         auto source = source_view();
-        FirstExceptionRecorder cleanup_errors;
-        if (root_registered_ &&
-            (strict || (source.valid() && source.tracking().observers.contains(&source_sync_))))
-            cleanup_errors.capture([&] { source.unsubscribe(&source_sync_); });
         if (subscribed_)
         {
+            FirstExceptionRecorder cleanup_errors;
+            if (strict || (source.valid() && source.tracking().observers.contains(&source_sync_)))
+                cleanup_errors.capture([&] { source.unsubscribe(&source_sync_); });
             cleanup_errors.capture([&] {
                 source.as_dict().key_set().base().unsubscribe_key_relay(&source_sync_);
                 source.as_dict().key_set().unsubscribe_slot_observer(&source_sync_);
             });
         }
         subscribed_ = false;
-        root_registered_ = false;
         source_storage_ = {};
     }
 
     void TSDProxy::on_source_invalidated(const TSDataTracking *source) noexcept
     {
-        if (!root_registered_ || source == nullptr || !source_storage_.valid()) { return; }
+        if (!subscribed_ || source == nullptr || !source_storage_.valid()) { return; }
         auto current = source_view();
         if (!current.valid() || &current.tracking() != source) { return; }
 
@@ -2146,17 +2137,12 @@ namespace hgraph
         const auto prior_refresh = child_refresh_;
         child_refresh_ = TSDProxyChildRefresh::Invalidating;
         auto restore_refresh = make_scope_exit([&]() noexcept { child_refresh_ = prior_refresh; });
-        const bool had_slot_registrations = subscribed_;
         subscribed_ = false;
-        root_registered_ = false;
-        if (had_slot_registrations)
-        {
-            static_cast<void>(fallback_on_exception(false, [&] {
-                current.as_dict().key_set().base().unsubscribe_key_relay(&source_sync_);
-                current.as_dict().key_set().unsubscribe_slot_observer(&source_sync_);
-                return true;
-            }));
-        }
+        static_cast<void>(fallback_on_exception(false, [&] {
+            current.as_dict().key_set().base().unsubscribe_key_relay(&source_sync_);
+            current.as_dict().key_set().unsubscribe_slot_observer(&source_sync_);
+            return true;
+        }));
         source_storage_ = {};
 
         for (std::size_t slot = 0; slot < values_.slot_capacity(); ++slot)
@@ -2502,7 +2488,47 @@ namespace hgraph
         source_children_.clear();
     }
 
-    void TSDProxy::snapshot_suspended_slots()
+    void TSDProxy::suspend_after_failed_bind(bool keep_snapshot) noexcept
+    {
+        if (!subscribed_ || !source_storage_.valid() || source_suspended_) { return; }
+        const bool snapshot_taken = fallback_on_exception(false, [&] {
+            // A child whose insert was never announced is dropped without a
+            // notification; the resume announces the slot as it then is.
+            auto dict = source_dict();
+            for (std::size_t slot = 0; slot < values_.slot_capacity(); ++slot)
+            {
+                if (!values_.has_slot(slot) || slot >= dict.slot_capacity() || !dict.slot_live(slot) ||
+                    slot >= built_times_.size() || !pending_owed(built_times_[slot]))
+                    continue;
+                detail::invalidate_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
+                values_.destroy_at(slot);
+                built_times_[slot] = MIN_DT;
+                pending_slots_.erase(slot);
+            }
+            updated_search_begin_ = TS_DATA_NO_CHILD_ID;
+            // An interrupted resume keeps its snapshot: reconciliation records
+            // each completed step in it. Refreshing would run the builder.
+            if (!keep_snapshot) { snapshot_suspended_slots(false); }
+            return true;
+        });
+        if (!snapshot_taken)
+        {
+            // Without a snapshot a resume cannot tell generations apart:
+            // release the source so the next bind reconfigures.
+            suspended_slots_.clear();
+            unsubscribe_source(false);
+            return;
+        }
+        source_suspended_ = true;
+        for (std::size_t slot = 0; slot < values_.slot_capacity(); ++slot)
+        {
+            if (!values_.has_slot(slot)) { continue; }
+            TSDataView{element_type_, values_.value_memory(slot)}.mutable_tracking().parent = {};
+        }
+        source_children_.clear();
+    }
+
+    void TSDProxy::snapshot_suspended_slots(bool refresh)
     {
         auto dict = source_dict();
         suspended_slots_.clear();
@@ -2511,7 +2537,7 @@ namespace hgraph
         {
             if (!dict.slot_occupied(slot)) { continue; }
             const bool live = dict.slot_live(slot);
-            if (live && has_child(slot)) { refresh_stale_child(slot); }
+            if (refresh && live && has_child(slot)) { refresh_stale_child(slot); }
             auto &entry = suspended_slots_[slot];
             entry.published = dict.slot_removed(slot) ||
                               (live && has_child(slot) &&
@@ -2532,7 +2558,17 @@ namespace hgraph
             on_slot_capacity(old_capacity, dict.slot_capacity());
         }
 
+        // Every callback sees the proxy as it was before the resume: the
+        // modification is recorded once, after the last one. A
+        // reconciliation interrupted by a throwing builder or observer still
+        // records what it published.
         bool changed = false;
+        const auto mark_changed = [&] {
+            if (!changed) { return; }
+            mark_modified(modified_time);
+            mark_structure_modified(modified_time);
+        };
+        auto mark_on_failure = make_scope_exit<true>(mark_changed);
         const auto limit = std::max(dict.slot_capacity(), values_.slot_capacity());
         for (std::size_t slot = 0; slot < limit; ++slot)
         {
@@ -2543,7 +2579,10 @@ namespace hgraph
 
             if (state != State::None && has_child(slot))
             {
-                const auto &entry = suspended_slots_[slot];
+                // Each completed step is recorded in the entry, so a resume
+                // interrupted by a throwing builder or observer can be
+                // retried without replaying it.
+                auto &entry = suspended_slots_[slot];
                 if (entry.erased || !occupied)
                 {
                     // The slot's payload generation ended (and possibly another
@@ -2552,8 +2591,14 @@ namespace hgraph
                     // key and removed state readable by the callbacks.
                     retiring_slot_ = slot;
                     auto clear_retiring = make_scope_exit([&]() noexcept { retiring_slot_ = TS_DATA_NO_CHILD_ID; });
-                    if (state == State::Live) { on_slot_removed(slot); }
+                    if (state == State::Live)
+                    {
+                        on_slot_removed(slot);
+                        entry.state = State::Removed;
+                    }
                     on_slot_erased(slot);
+                    // Retired: a later occupant is announced below as new.
+                    entry = SuspendedSlot{};
                     changed = true;
                 }
                 else if (state == State::Live && !live)
@@ -2561,12 +2606,14 @@ namespace hgraph
                     retiring_slot_ = slot;
                     auto clear_retiring = make_scope_exit([&]() noexcept { retiring_slot_ = TS_DATA_NO_CHILD_ID; });
                     on_slot_removed(slot);
+                    entry.state = State::Removed;
                     changed = true;
                     continue;
                 }
                 else if (state == State::Removed && live)
                 {
                     on_slot_inserted(slot);
+                    entry.state = State::Live;
                     changed = true;
                     continue;
                 }
@@ -2578,11 +2625,8 @@ namespace hgraph
                 changed = true;
             }
         }
-        if (changed)
-        {
-            mark_modified(modified_time);
-            mark_structure_modified(modified_time);
-        }
+        mark_on_failure.release();
+        mark_changed();
     }
 
     void TSDProxy::stop() noexcept
