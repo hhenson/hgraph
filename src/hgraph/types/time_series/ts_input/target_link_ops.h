@@ -18,6 +18,21 @@ namespace hgraph::detail
         return root != nullptr && root->has_any_active();
     }
 
+    /**
+     * Re-point every link following ``endpoint`` at it after the endpoint's
+     * storage moved (a slot-store relocation or a move assignment). The
+     * follower registrations travel with the moved list; each follower's
+     * own back-pointer still names the moved-from storage, so a later
+     * unfollow would remove from the wrong (now empty) list (hgraph#2060).
+     */
+    inline void repoint_followers(TSInputTargetLinkStorage &endpoint) noexcept
+    {
+        endpoint.structural_ops().followers_list(endpoint).for_each([&endpoint](SlotObserver *observer) {
+            auto &link = static_cast<TSInputTargetLinkFollower *>(observer)->owner;
+            link.structural_ops().repoint_followed(link, &endpoint);
+        });
+    }
+
     struct TSInputTargetLinkIndexedAccess;
     struct TSInputTargetLinkSlotAccess;
 

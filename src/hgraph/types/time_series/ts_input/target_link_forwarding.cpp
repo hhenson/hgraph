@@ -276,6 +276,10 @@ namespace hgraph::detail
     TSInputTargetLinkForwardingStorage &TSInputTargetLinkForwardingStorage::operator=(
         const TSInputTargetLinkForwardingStorage &other)
     {
+        // A copy carries no followers, and the links following THIS storage
+        // followed the content the copy replaces: they are dropped, exactly
+        // as move assignment drops them (hgraph#2060).
+        if (this != &other) { expire_followers(); }
         TSInputTargetLinkStorage::operator=(other);
         return *this;
     }
@@ -289,7 +293,6 @@ namespace hgraph::detail
           follower(*this),
           move_record(std::move(other.move_record))
     {
-        other.expire_followers();
         tracking = std::move(other.tracking);
         last_sample_time = std::exchange(other.last_sample_time, MIN_DT);
         other.clear_declared_source_view();
@@ -302,10 +305,7 @@ namespace hgraph::detail
         // links' back-pointers still name the moved-from storage. Re-point
         // each so a later unfollow removes from THIS list (the moved-from's
         // is empty) and the registration cannot outlive its follower.
-        followers.for_each([this](SlotObserver *observer) {
-            auto &owner_link = static_cast<TSInputTargetLinkFollower *>(observer)->owner;
-            owner_link.structural_ops_->repoint_followed(owner_link, this);
-        });
+        repoint_followers(*this);
         other.followers.clear();
     }
 
@@ -332,10 +332,7 @@ namespace hgraph::detail
             {
                 followed->structural_ops_->followers_list(*followed).replace(&other.follower, &follower);
             }
-            followers.for_each([this](SlotObserver *observer) {
-                auto &owner_link = static_cast<TSInputTargetLinkFollower *>(observer)->owner;
-                owner_link.structural_ops_->repoint_followed(owner_link, this);
-            });
+            repoint_followers(*this);
             other.followers.clear();
             move_record = std::move(other.move_record);
         }

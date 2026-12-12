@@ -111,6 +111,12 @@ namespace hgraph::detail
         [[nodiscard]] TSOutputHandle tracking_source() const;
         void refresh_tracking_subscription();
         void unsubscribe_tracking();
+        /** Whether the producer subscription may narrow to the root's own
+            structural or keyed observation. A real non-peered collection
+            parent needs every child change to maintain its aggregate delta,
+            so a link under one keeps observing the whole producer; a node's
+            argument bundle is a scheduling container and does not. */
+        [[nodiscard]] bool may_narrow_tracking() const noexcept;
 
         TSInputTargetLinkStorage *owner{nullptr};
         TSOutputHandle target{};
