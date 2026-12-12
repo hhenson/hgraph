@@ -613,6 +613,16 @@ policy's capture throws on a removal-only tick.
   (``resolved_value_data()``) unwraps to the live producer and data-level
   element ops intentionally keep resolving THROUGH to the target
   (value-plan copies need the raw target memory).
+- Projected access through a target-link alias is **non-owning**
+  (hgraph#2062). The child memory an alias returns (``at``, ``at_slot``,
+  ``indexed_child_at``, and the mutation views over them) belongs to the
+  producer, and the producer's own ``TSParentLink`` (its container, or its
+  endpoint) is the only route modification propagation may use.
+  ``TSDataView::bind_parent`` is the single enforcement point: when the
+  parent view's ops are ``is_target_link`` it leaves the child's stored
+  parent untouched, for const and mutable projections alike. Without that,
+  a projected child would be re-parented onto the consumer's storage and
+  keep a dangling parent after the input is unbound, rebound or destroyed.
 
 Deferral: embedded is_empty / contains outputs (ruling 2026-07-06)
 ------------------------------------------------------------------

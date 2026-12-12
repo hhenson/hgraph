@@ -401,6 +401,15 @@ void TSDataView::bind_parent(const TSDataView &parent,
   // from-REF child view (the restore's read-only projection) must not
   // re-parent it away. The tag test never dereferences the stored link.
   if (mutable_parent.has_endpoint_parent()) { return; }
+  // hgraph#2062: a target-link alias owns no children. Its projected child
+  // memory belongs to the producer, whose parent link (the producer's own
+  // container or endpoint) is the only route modification propagation may
+  // use. Stamping the alias here would misroute the producer's bubbling and
+  // leave a dangling parent once the input storage is unbound, rebound or
+  // destroyed. Projection through an alias is non-owning for every view
+  // flavour (const, mutable, indexed, dictionary); this is the one place
+  // that enforces it.
+  if (parent.ops().is_target_link) { return; }
   mutable_parent = TSParentLink{parent.storage_type(), parent.data(), child_id};
 }
 
