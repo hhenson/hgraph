@@ -40,6 +40,14 @@ namespace hgraph
     {
         if (observer) { ensure_keyed().keyed->subscribe(key, observer); }
     }
+    bool TSDataObserverSet::contains_key(const ValueView &key, const Notifiable *observer) const noexcept
+    {
+        if (observer == nullptr) { return false; }
+        const auto *entries = many();
+        if (entries == nullptr || !entries->keyed) { return false; }
+        const auto it = entries->keyed->keys.find(key);
+        return it != entries->keyed->keys.end() && it->second->observers.contains(observer);
+    }
     void TSDataObserverSet::unsubscribe_key(const ValueView &key, Notifiable *observer)
     {
         if (!observer) { return; }

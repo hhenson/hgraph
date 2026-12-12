@@ -2770,14 +2770,27 @@ namespace hgraph
             if (target != nullptr) { target->notify(modified_time); }
         }
 
+        void TSInputSchedulingNotifier::source_invalidated(const TSDataTracking *) noexcept
+        {
+            // The observed level dropped every observer before it dies, so
+            // there is nothing to unsubscribe; keep only the activity flags.
+            if (owner != nullptr)
+            {
+                owner->observed.reset();
+                owner->keyed_subscribed = false;
+            }
+        }
+
         TSInputActiveTarget::TSInputActiveTarget() noexcept
         {
+            notifier.owner = this;
         }
 
         TSInputActiveTarget::TSInputActiveTarget(TSInputActiveTarget *parent_, std::size_t slot_) noexcept
             : parent(parent_),
               slot(slot_)
         {
+            notifier.owner = this;
         }
 
         TSInputActiveTarget::~TSInputActiveTarget() noexcept
@@ -2851,9 +2864,15 @@ namespace hgraph
             });
             [[maybe_unused]] auto unsubscribe_observer =
                 make_scope_exit<true>([&] {
+                    // Tolerate an observer set that already released this
+                    // notifier (source invalidation, keyed bucket erased).
                     if (keyed_subscribed)
-                        observed_view.unsubscribe_key(key.view(), &notifier);
-                    else { observed_view.unsubscribe(&notifier); }
+                    {
+                        if (observed_view.tracking().observers.contains_key(key.view(), &notifier))
+                            observed_view.unsubscribe_key(key.view(), &notifier);
+                    }
+                    else if (observed_view.tracking().observers.contains(&notifier))
+                        observed_view.unsubscribe(&notifier);
                     keyed_subscribed = false;
                 });
         }
@@ -3016,10 +3035,12 @@ namespace hgraph
     TSInput &TSInput::operator=(const TSInput &other)
     {
         if (this == &other) { return *this; }
+        // Release every subscription that observes the current data before
+        // that data is replaced.
+        active_root_.reset();
         builder_ = other.builder_;
         schema_ = other.schema_;
         data_ = other.data_;
-        active_root_.reset();
         attach_root_parent();
         return *this;
     }
@@ -3037,6 +3058,9 @@ namespace hgraph
     {
         if (this != &other)
         {
+            // Release every subscription that observes the current data
+            // before that data is replaced.
+            active_root_.reset();
             builder_ = std::exchange(other.builder_, nullptr);
             schema_ = std::exchange(other.schema_, nullptr);
             data_ = std::move(other.data_);
@@ -3117,9 +3141,11 @@ namespace hgraph
         schema_ = &plan.schema();
         const auto type = input_storage_type_for(plan.endpoint_schema());
         if (!type) { throw std::logic_error("TSInput could not resolve input storage type"); }
+        // Release every subscription that observes the current data before
+        // that data is replaced.
+        active_root_.reset();
         data_ = TSData{type};
         attach_root_parent();
-        active_root_.reset();
     }
 
     void TSInput::attach_root_parent()

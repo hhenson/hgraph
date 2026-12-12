@@ -293,6 +293,8 @@ namespace hgraph
         /** Indexed membership subscriptions; keys may be absent from the set.
             Ordinary notify() does not visit these observers. */
         void subscribe_key(const ValueView &key, Notifiable *observer);
+        /** True while ``observer`` is registered for ``key``; never asserts. */
+        [[nodiscard]] bool contains_key(const ValueView &key, const Notifiable *observer) const noexcept;
         void unsubscribe_key(const ValueView &key, Notifiable *observer);
         void replace_key_observer(const ValueView &key, Notifiable *observer,
                                   Notifiable *replacement) noexcept;
