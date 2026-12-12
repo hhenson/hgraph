@@ -254,7 +254,9 @@ namespace hgraph
         /** True when this level has no registered observers. */
         [[nodiscard]] bool empty() const noexcept;
 
-        /** True when ``observer`` is currently registered. */
+        /** True when ``observer`` is currently registered, or is still owed a
+            ``source_invalidated`` delivery by an invalidation in progress
+            (``unsubscribe`` withdraws it). */
         [[nodiscard]] bool contains(const Notifiable *observer) const noexcept;
 
         /** Number of observers registered at this level. */
@@ -304,7 +306,11 @@ namespace hgraph
         void subscribe_key_relay(KeyedNotifiable *observer);
         void unsubscribe_key_relay(KeyedNotifiable *observer);
 
-        /** Detach and invalidate every observer before ``source`` is destroyed. */
+        /** Detach and invalidate every observer before ``source`` is destroyed.
+            While callbacks run the set reports only registrations made during
+            the pass; ``unsubscribe`` / ``unsubscribe_key`` /
+            ``unsubscribe_key_relay`` of an observer not yet delivered
+            withdraws its pending delivery. */
         void invalidate(const TSDataTracking *source) noexcept;
 
         /** Clear all observer registrations without notifying them. */
@@ -316,9 +322,15 @@ namespace hgraph
             ObserverList();
             ~ObserverList();
             std::unique_ptr<detail::KeyedObserverIndex> keyed{};
+            /** The set holding this spill; null once detached by ``clear`` or
+                ``invalidate``. Dispatch cleanup reads this, never the set, so
+                a callback may destroy the set (hgraph#2064). */
+            TSDataObserverSet *owner{nullptr};
         };
+        /** Stack record of an invalidation pass; see ``invalidate``. */
+        struct InvalidationFrame;
         ObserverList &ensure_keyed();
-        using ObserverStorage = discriminated_ptr<Notifiable, ObserverList>;
+        using ObserverStorage = pointer_aligned_discriminated_ptr<Notifiable, ObserverList, InvalidationFrame>;
 
         [[nodiscard]] Notifiable *single() const noexcept;
         [[nodiscard]] ObserverList *many() const noexcept;
@@ -326,6 +338,9 @@ namespace hgraph
         void set_many(ObserverList *observers) noexcept;
         void compact_many(ObserverList &observers) noexcept;
         void notify_many(DateTime modified_time) const;
+        [[nodiscard]] InvalidationFrame *invalidation_frame() const noexcept;
+        void rebind_owner() noexcept;
+        static void finish_dispatch(ObserverList *entries, bool always_compact) noexcept;
 
         ObserverStorage observers_{};
     };

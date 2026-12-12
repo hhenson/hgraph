@@ -297,3 +297,146 @@ TEST_CASE("keyed observer dispatch survives clearing and exceptions", "[observer
     CHECK(registry.empty());
     CHECK(registry.dynamic_storage_metrics().reserved_bytes == 0);
 }
+
+namespace
+{
+    struct Relay : KeyedNotifiable
+    {
+        std::size_t invalidations{0};
+        std::function<void()> invalidation_callback{};
+        void notify(DateTime) override {}
+        void keys_replaced(DateTime) override {}
+        void key_modified(const ValueView &, DateTime) override {}
+        void source_invalidated(const TSDataTracking *) noexcept override
+        {
+            ++invalidations;
+            if (invalidation_callback) { invalidation_callback(); }
+        }
+    };
+}
+
+// hgraph#2064: an invalidation callback that tears down a sibling observer of
+// the same source must withdraw the sibling's pending delivery, whether the
+// sibling is a plain, keyed or relay registration.
+TEST_CASE("TSData invalidation withdraws siblings unsubscribed by an earlier callback", "[observers][keyed]")
+{
+    const std::size_t count = GENERATE(2, 9, 64);
+    TSDataObserverSet registry;
+    TSDataTracking source;
+    std::vector<Observer> observers(count);
+    Observer keyed_first, keyed_sibling, keyed_other, late;
+    Relay relay;
+    const Value key{Int{1}}, other{Int{2}};
+    for (auto &observer : observers) { registry.subscribe(&observer); }
+    registry.subscribe_key(key.view(), &keyed_first);
+    registry.subscribe_key(key.view(), &keyed_sibling);
+    registry.subscribe_key(other.view(), &keyed_other);
+    registry.subscribe_key_relay(&relay);
+
+    observers[0].invalidation_callback = [&] {
+        CHECK(registry.empty());
+        // Pending deliveries remain withdrawable and are reported as such.
+        CHECK(registry.contains(&observers[count - 1]));
+        CHECK(registry.contains_key(key.view(), &keyed_sibling));
+        registry.unsubscribe(&observers[count - 1]);
+        registry.unsubscribe_key(other.view(), &keyed_other);
+        registry.unsubscribe_key_relay(&relay);
+        CHECK_FALSE(registry.contains(&observers[count - 1]));
+        CHECK_FALSE(registry.contains_key(other.view(), &keyed_other));
+        // Registrations made during the pass survive it.
+        registry.subscribe(&late);
+    };
+    keyed_first.invalidation_callback = [&] { registry.unsubscribe_key(key.view(), &keyed_sibling); };
+
+    registry.invalidate(&source);
+
+    for (std::size_t i = 0; i + 1 < count; ++i) { CHECK(observers[i].invalidations == 1); }
+    CHECK(observers[count - 1].invalidations == 0);
+    CHECK(keyed_first.invalidations == 1);
+    CHECK(keyed_sibling.invalidations == 0);
+    CHECK(keyed_other.invalidations == 0);
+    CHECK(relay.invalidations == 0);
+    CHECK(late.invalidations == 0);
+    CHECK(registry.size() == 1);
+    CHECK(registry.contains(&late));
+    registry.notify(MIN_ST);
+    CHECK(late.calls == 1);
+    registry.unsubscribe(&late);
+    CHECK(registry.empty());
+    CHECK(registry.dynamic_storage_metrics().reserved_bytes == 0);
+}
+
+// hgraph#2064: a callback may destroy the set it is dispatched from; cleanup
+// must read only the detached spill (ASan reports the old read of the set).
+TEST_CASE("TSData observer dispatch survives the set being destroyed by a callback", "[observers][keyed]")
+{
+    const int dispatch = GENERATE(0, 1, 2, 3);
+    auto registry = std::make_unique<TSDataObserverSet>();
+    TSDataTracking source;
+    Observer first, second;
+    const Value key{Int{1}};
+    if (dispatch == 0 || dispatch == 3)
+    {
+        registry->subscribe(&first);
+        registry->subscribe(&second);
+    }
+    else
+    {
+        registry->subscribe_key(key.view(), &first);
+        registry->subscribe_key(key.view(), &second);
+    }
+    auto destroy = [&] { registry.reset(); };
+    first.callback = destroy;
+    first.invalidation_callback = destroy;
+    switch (dispatch)
+    {
+        case 0: registry->notify(MIN_ST); break;
+        case 1: registry->notify_key(key.view(), MIN_ST); break;
+        case 2: registry->notify_keys(MIN_ST); break;
+        default: registry->invalidate(&source); break;
+    }
+    CHECK(registry == nullptr);
+    CHECK(first.calls + first.invalidations == 1);
+    // An invalidation pass still owes the sibling its delivery; a notification
+    // pass stops at the cleared registrations.
+    CHECK(second.invalidations == (dispatch == 3 ? 1U : 0U));
+    CHECK(second.calls == 0);
+}
+
+// hgraph#2064: moving the set during dispatch hands the spill to the new set;
+// the in-flight pass must not free it from under the new owner.
+TEST_CASE("TSData observer dispatch follows the set when a callback moves it", "[observers][keyed]")
+{
+    const bool keyed = GENERATE(false, true);
+    TSDataObserverSet registry, moved;
+    Observer first, second, third;
+    const Value key{Int{1}};
+    if (keyed)
+    {
+        for (auto *observer : {&first, &second, &third}) { registry.subscribe_key(key.view(), observer); }
+    }
+    else
+    {
+        for (auto *observer : {&first, &second, &third}) { registry.subscribe(observer); }
+    }
+    first.callback = [&] {
+        if (keyed) { registry.unsubscribe_key(key.view(), &third); }
+        else { registry.unsubscribe(&third); }
+        moved = std::move(registry);
+    };
+    if (keyed) { registry.notify_key(key.view(), MIN_ST); }
+    else { registry.notify(MIN_ST); }
+    CHECK(registry.empty());
+    CHECK(moved.size() == 2);
+    first.callback = nullptr;
+    if (keyed) { moved.notify_key(key.view(), MIN_ST + MIN_TD); }
+    else { moved.notify(MIN_ST + MIN_TD); }
+    CHECK(first.calls == 2);
+    CHECK(second.calls == 2);
+    CHECK(third.calls == 0);
+    TSDataTracking source;
+    moved.invalidate(&source);
+    CHECK(first.invalidations == 1);
+    CHECK(second.invalidations == 1);
+    CHECK(moved.empty());
+}
