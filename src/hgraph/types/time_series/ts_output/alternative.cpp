@@ -993,6 +993,33 @@ namespace hgraph::detail
             }
         }
 
+        /** Tear down each expanded fixed-container subtree that ``reference``
+            routes through the peer whose record is ``tracking`` (hgraph#2051).
+            A peer reads expired or still names the record, depending on which
+            observer heard the invalidation first. A peered endpoint binds to
+            the peer itself, so the peer's follower expiry releases it. */
+        void detach_expired_from_ref_peer(const FromRefEndpointPlan &plan,
+                                          const TSDataView &target,
+                                          const TimeSeriesReference &reference,
+                                          const TSDataTracking *tracking)
+        {
+            if (plan.schema.role() != TSEndpointRole::NonPeered) { return; }
+            if (reference.is_empty() ||
+                (reference.is_peered() &&
+                 handle_tracks(TSOutputAlternativeStore::peered_reference_target(reference), tracking)))
+            {
+                unbind_from_ref_data(plan, target, MIN_DT, true);
+                return;
+            }
+            if (!reference.is_non_peered() || reference.items().size() != plan.children.size()) { return; }
+            for (std::size_t index = 0; index < plan.children.size(); ++index)
+            {
+                const auto &child_plan = plan.children[index];
+                detach_expired_from_ref_peer(child_plan, endpoint_child_view(target, index),
+                                             reference[child_plan.source_index], tracking);
+            }
+        }
+
         // ----- interior from-REF (keyed / structural inverse conversion) -----
 
         struct FromRefBuildContext
@@ -2117,9 +2144,33 @@ namespace hgraph::detail
          */
         void source_invalidated(const TSDataTracking *tracking) noexcept
         {
-            std::erase_if(reference_sources,
-                          [&](const TSOutputHandle &observed) { return handle_tracks(observed, tracking); });
-            if (handle_tracks(source, tracking)) { source.reset(); }
+            const auto expired_peers = std::erase_if(
+                reference_sources, [&](const TSOutputHandle &observed) { return handle_tracks(observed, tracking); });
+            if (handle_tracks(source, tracking))
+            {
+                // hgraph#2051: the REF itself is going. Release the remaining
+                // forwarding peers and the links into what they forward to.
+                unsubscribe_reference_sources(false);
+                source.reset();
+                static_cast<void>(fallback_on_exception(false, [&] {
+                    unbind_from_ref_data(descriptor.plan, data.view(), MIN_DT, true);
+                    return true;
+                }));
+                return;
+            }
+            if (expired_peers == 0 || !source.bound()) { return; }
+            // hgraph#2051: an expanded fixed container binds its child links
+            // past a forwarding peer, to the forwarded container's children, so
+            // the peer's follower expiry does not reach them. The saved REF
+            // may or may not have expired yet: observers hear in list order.
+            static_cast<void>(fallback_on_exception(false, [&] {
+                const auto current = source.view(MIN_DT);
+                if (!current.valid()) { return true; }
+                const auto value = current.value();
+                detach_expired_from_ref_peer(descriptor.plan, data.view(),
+                                             value.checked_as<TimeSeriesReference>(), tracking);
+                return true;
+            }));
         }
 
         void subscribe_source()
