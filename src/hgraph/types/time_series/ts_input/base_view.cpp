@@ -1,6 +1,8 @@
 #include <hgraph/types/time_series/ts_input/base_view.h>
 #include <hgraph/types/time_series/ts_input/impl/reference_publication.h>
 
+#include "target_link_ops.h"
+
 #include <hgraph/runtime/graph.h>
 #include "../ts_data/ownership.h"
 #include <hgraph/runtime/node.h>
@@ -1581,15 +1583,8 @@ namespace hgraph
         {
             throw std::logic_error("TSInputView::bind_output requires a peered target-link input view");
         }
-        const bool was_bound = bound();
-        const bool was_active = active();
-        const bool source_valid = output.valid();
+        // A plain bind establishes a route without sampling it (TS-14).
         data_.bind_target(output);
-        if (was_active && scheduling_notifier_ != nullptr && evaluation_time_ != MIN_DT &&
-            (was_bound || source_valid || valid()))
-        {
-            scheduling_notifier_->notify(evaluation_time_);
-        }
     }
 
     void TSInputView::rebind_output_silent(const TSOutputView &output)
@@ -1609,12 +1604,16 @@ namespace hgraph
             throw std::logic_error(
                 "TSInputView::bind_output_sampled requires a peered target-link input view");
         }
-        const bool was_bound = bound();
-        const bool was_active = active();
-        const bool source_valid = output.valid();
+        // A running nested boundary can lose its producer altogether. That
+        // is a timed withdrawal, distinct from a caller detaching the input.
+        if (!output.bound() && modified_time != MIN_DT)
+        {
+            data_.unbind_target(modified_time);
+            return;
+        }
+        const bool was_active = detail::target_link_has_active_path(data_.link_storage());
         const bool notify = data_.bind_target_sampled(output, modified_time);
-        if (notify && was_active && scheduling_notifier_ != nullptr &&
-            (was_bound || source_valid || valid()))
+        if (notify && was_active && scheduling_notifier_ != nullptr)
         {
             scheduling_notifier_->notify(modified_time);
         }
@@ -1626,13 +1625,9 @@ namespace hgraph
         {
             throw std::logic_error("TSInputView::unbind_output requires a peered target-link input view");
         }
-        const bool was_valid = valid();
-        const bool was_active = active();
-        data_.unbind_target(evaluation_time_);
-        if (was_active && was_valid && scheduling_notifier_ != nullptr && evaluation_time_ != MIN_DT)
-        {
-            scheduling_notifier_->notify(evaluation_time_);
-        }
+        // Explicit detach is silent except for keyed removals (TS-15).
+        const auto *link = data_.link_storage();
+        data_.unbind_target(link != nullptr && link->tracks_keyed_producer() ? evaluation_time_ : MIN_DT);
     }
 
     void TSInputView::make_active()

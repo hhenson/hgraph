@@ -80,10 +80,30 @@ restored before it.
 
 A re-pointed follower does what a rebind of that link does. It moves its tick
 subscription, its key-set and slot observers and its active paths, keys and
-structure observations to the new producer, and it notifies the scheduling
-notifier of a locally active root, so a move between two idle published
-producers still wakes an active consumer. A follower re-pointed to nothing
-has withdrawn: it records removals and is never marked sampled.
+structure observations to the new producer. A published move or resample
+wakes the consumer if any path on the link is active, even when only a
+descendant is active and both producers are idle. Ordinary ticks still
+follow the individual path subscriptions. If the new producer lacks an
+active position or dictionary slot, the path stays active without a
+subscription there. A later move can attach it again. For a growing list,
+the link also marks the branches waiting for a position. A producer tick
+rechecks those branches and restores their subscriptions as positions
+return. If the returning position already has a value, the consumer wakes
+on that tick.
+
+An explicit input bind is quiet, as is an explicit non-keyed detach.
+A running nested graph uses a sampled bind when its upstream source
+changes. An empty source in that operation withdraws the previous
+observation and preserves the original producer for a same-cycle return.
+See `TS-14`_ and `TS-15`_.
+
+When the follower loses a published value, it records the withdrawal on
+the link without marking it sampled. The stamp notifies observers and the
+assembled parent and keeps the cycle record available for a return to the
+original producer (P6). A keyed follower reports removals. A non-keyed
+follower reads unmodified with time *never* and contributes no entry to a
+fixed-list delta. This also applies to intermediate forwarding outputs,
+including later moves between unpublished producers.
 See `TS-17`_, `REF-DICTIONARY-RETARGET`_ and `REF-WITHDRAWAL`_.
 
 The follower list is walked safely against change during the walk: a
@@ -93,7 +113,8 @@ protocol, with its indexed form for a large fan-out.
 
 **P4. One record per link per cycle, anchored at the first move.** On its
 first move of a cycle a link records the producer it was showing and its own
-modification stamp. Later moves in that cycle change only the current
+modification stamp. A non-keyed link also saves its last sample time.
+Later moves in that cycle change only the current
 producer. The record names a producer, never a link, and needs no walk: the
 link already holds it.
 This implements the specification's `cycle-boundary comparison`_.
@@ -114,18 +135,23 @@ link holds after the move. See `TS-15`_ and `REF-CHAINED`_.
 producer equals the recorded prior producer, the record is dropped. The link
 restores its own stamp and its key set's stamp to what they were before the
 first move, and re-attaches its slot observers to that producer. A tick of
-that producer in the cycle is kept (`TS-16`_). Re-offering the followed
-endpoint in a sampled bind produces no new sample or notification.
+that producer in the cycle is kept (`TS-16`_). A sampled bind can precede
+the producer's first publication. The link remembers the bind separately
+from the time of the last sample. Re-offering that producer through a
+different forwarding endpoint changes only which endpoint the link
+follows. The producer and active-path subscriptions stay in place so a
+tick already being delivered still reaches the follower. Subsequent moves
+of the new endpoint reach it too.
 Ordinary-to-REF edges sample their initial observation at graph start,
 when the input has no prior cycle. `TS-14`_ and `TS-17`_ apply the
 same-output rule to sampled binds. See `REF-ROUND-TRIP`_.
 
-What cannot be undone: the earlier move already notified. A parent of the
-link may have recorded a child change, and an active consumer of higher rank
-may already be scheduled. That consumer evaluates and reads
-``modified() == false``. The specification already allows a node to be
-scheduled with no modified input, and ``graph.md`` open point 8 records the
-same kind of wake for a cancelled request. It is accepted here.
+On cancellation, a non-keyed link restores its last sample time. Its
+assembled parent recomputes its clock from the children's own stamps.
+Cancellation continues up the tree until a sibling still has a change in
+the cycle. This preserves genuine ticks and sibling withdrawals. A consumer
+already scheduled by the earlier move can still evaluate and read
+``modified() == false`` when all changes cancelled.
 
 **P7. A stop is silent; followers last to the end of the stop cycle.**
 Stopping a link detaches the link itself and sends nothing. Its followers
@@ -148,6 +174,25 @@ its lifetime:
   link in a stopped branch therefore reads invalid from the next cycle, as a
   saved ``REF`` to an owned output of that branch does (`TS-23`_, `REF-EXPIRES`_),
   even when the producer behind it lives on.
+- *The slot holding the link is removed.* A link can be a child of a
+  container with per-slot lifetime: an entry of a from-``REF`` dictionary
+  proxy, a dynamic-list position, a field below one of them. Its storage may
+  outlive the removal, but the link is alive only while every slot above it
+  is. The liveness read (``ts_data_alive_at`` in ``ts_data/storage.cpp``)
+  checks the link's own enclosing slots first, for every link kind (keyed,
+  non-keyed forwarding, structural) and whether the link is bound or not,
+  and only then follows the producer or reports an unbound link live. From
+  the cycle after the removal, a saved ``REF`` to such a link reads invalid
+  even while its producer lives on (`TS-23`_, `REF-EXPIRES`_; hgraph#2065).
+  The check walks the link's container nesting, not the chain of links, so
+  it does not change P10.
+
+  *Known limitation* (hgraph#2119): `TS-11`_ keeps a removed child
+  readable for the rest of its removal cycle, but removing a from-``REF``
+  dictionary slot stops its link child at once (``TSDProxy::on_slot_removed``
+  calls ``stop_owned_ts_data_tree``), so the removed child already reads
+  unbound and invalid within the removal cycle. The next-cycle expiry above
+  is unaffected.
 
 Two use-after-free shapes are required cases under ASan: a chain three links
 deep whose producer is destroyed, and a link that is stopped and whose
@@ -254,6 +299,7 @@ counted in ``dynamic_storage_metrics``.
 
 .. _forwarding endpoint definition: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/time_series.md#L393-L424
 .. _cycle-boundary comparison: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/time_series.md#L426-L451
+.. _TS-11: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/time_series.md#L679-L690
 .. _TS-14: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/time_series.md#L700-L707
 .. _TS-15: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/time_series.md#L708-L722
 .. _TS-16: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/time_series.md#L723-L730

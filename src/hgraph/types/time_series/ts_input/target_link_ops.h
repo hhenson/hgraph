@@ -10,6 +10,14 @@
 
 namespace hgraph::detail
 {
+    // A move or sample affects the whole binding. Ordinary producer ticks
+    // still use the subscriptions of the individual active paths.
+    [[nodiscard]] inline bool target_link_has_active_path(const TSInputTargetLinkStorage *link) noexcept
+    {
+        const auto *root = link != nullptr ? link->state()->active_root() : nullptr;
+        return root != nullptr && root->has_any_active();
+    }
+
     struct TSInputTargetLinkIndexedAccess;
     struct TSInputTargetLinkSlotAccess;
 

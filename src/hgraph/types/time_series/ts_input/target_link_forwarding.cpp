@@ -24,22 +24,6 @@ namespace hgraph::detail
             return static_cast<const TSInputTargetLinkForwardingStorage &>(owner);
         }
 
-        /** The producer the bound target shows right now (P1, P2): the target
-            itself, or — when the target is another link — that link's
-            producer. */
-        [[nodiscard]] TSOutputHandle forwarding_next_producer(
-            const TSInputTargetLinkForwardingStorage &storage)
-        {
-            const auto target = storage.target_view();
-            const auto *link = target_link_storage(target);
-            if (link != nullptr && link->tracks_producer())
-            {
-                return link->tracks_keyed_producer() ? keyed_link_producer(target)
-                                                     : link->producer_output();
-            }
-            return storage.target_output();
-        }
-
         void forwarding_detach_target(TSInputTargetLinkStorage &owner,
                                       bool retain_structural_target,
                                       DateTime modified_time)
@@ -53,8 +37,16 @@ namespace hgraph::detail
                 if (!record) { record = std::make_unique<TSInputTargetLinkForwardingStorage::MoveRecord>(); }
                 if (record->modified_time != modified_time)
                 {
+                    // A withdrawal stamp only describes its own cycle. Do
+                    // not carry it into a new anchor as a value timestamp.
+                    if (record->modified_time != MIN_DT && !record->sampled_current &&
+                        owner.tracking.last_modified_time == record->modified_time &&
+                        !owner.producer_view().has_current_value())
+                    {
+                        owner.tracking.last_modified_time = MIN_DT;
+                    }
                     record->begin(owner.producer_output(), modified_time,
-                                  owner.tracking.last_modified_time);
+                                  owner.tracking.last_modified_time, owner.last_sample_time);
                 }
                 record->sampled_current = false;
             }
@@ -119,8 +111,9 @@ namespace hgraph::detail
             owner.tracking.last_modified_time =
                 producer.bound() && producer.data_view().modified(time)
                     ? time : storage.move_record->prior_link_time;
+            owner.last_sample_time = storage.move_record->prior_sample_time;
             storage.move_record->clear();
-            owner.last_sample_time = MIN_DT;
+            if (owner.tracking.last_modified_time != time) { owner.tracking.parent.notify_child_cancelled(time); }
             return true;
         }
 
@@ -191,6 +184,14 @@ namespace hgraph::detail
         }
     }  // namespace
 
+    TSOutputHandle forwarding_producer_for(const TSOutputHandle &target)
+    {
+        const auto data = target.data_view();
+        const auto *link = target_link_storage(data);
+        if (link == nullptr || !link->tracks_producer()) { return target; }
+        return link->tracks_keyed_producer() ? keyed_link_producer(data) : link->producer_output();
+    }
+
     [[nodiscard]] bool forwarding_prior_was_published(const TSInputTargetLinkStorage &owner,
                                                       DateTime time)
     {
@@ -217,7 +218,10 @@ namespace hgraph::detail
 
     void TSInputTargetLinkForwardingStorage::MoveRecord::notify(DateTime time)
     {
-        if (time > modified_time) { clear(); }
+        // The prior producer is no longer needed for cancellation. Its
+        // next tick must not erase the distinction between a withdrawal
+        // stamp and a value tick on the link that stopped showing it.
+        if (time > modified_time) { release_previous(); }
     }
 
     void TSInputTargetLinkForwardingStorage::MoveRecord::source_invalidated(
@@ -227,7 +231,7 @@ namespace hgraph::detail
     }
 
     void TSInputTargetLinkForwardingStorage::MoveRecord::begin(
-        const TSOutputHandle &prior, DateTime move_time, DateTime link_time) noexcept
+        const TSOutputHandle &prior, DateTime move_time, DateTime link_time, DateTime sample_time) noexcept
     {
         if (modified_time == move_time) { return; }
         clear();
@@ -235,10 +239,11 @@ namespace hgraph::detail
         previous_producer = prior;
         modified_time = move_time;
         prior_link_time = link_time;
+        prior_sample_time = sample_time;
         sampled_current = false;
     }
 
-    void TSInputTargetLinkForwardingStorage::MoveRecord::clear() noexcept
+    void TSInputTargetLinkForwardingStorage::MoveRecord::release_previous() noexcept
     {
         if (previous_producer.bound())
         {
@@ -246,8 +251,14 @@ namespace hgraph::detail
             if (prior.valid() && prior.tracking().observers.contains(this)) { prior.unsubscribe(this); }
         }
         previous_producer.reset();
+    }
+
+    void TSInputTargetLinkForwardingStorage::MoveRecord::clear() noexcept
+    {
+        release_previous();
         modified_time = MIN_DT;
         prior_link_time = MIN_DT;
+        prior_sample_time = MIN_DT;
         sampled_current = false;
     }
 
@@ -343,14 +354,16 @@ namespace hgraph::detail
         const auto &endpoint = target_output();
         const auto data = endpoint.data_view();
         auto *link = mutable_target_link_storage(data);
-        if (link != nullptr && link->tracks_producer())
+        if (link != nullptr && !link->tracks_producer()) { link = nullptr; }
+        if (link != followed)
         {
+            // A route-only bind keeps the producer's live registrations.
+            // Attach the new route before dropping the old one.
+            if (link != nullptr) { link->structural_ops_->followers_list(*link).add(&follower); }
+            if (followed != nullptr) { followed->structural_ops_->followers_list(*followed).remove(&follower); }
             followed = link;
-            link->structural_ops_->followers_list(*link).add(&follower);
-            producer = link->tracks_keyed_producer() ? keyed_link_producer(data)
-                                                     : link->producer_output();
         }
-        else { producer = endpoint; }
+        producer = forwarding_producer_for(endpoint);
     }
 
     void TSInputTargetLinkForwardingStorage::unfollow_endpoint() noexcept
@@ -379,7 +392,7 @@ namespace hgraph::detail
     void TSInputTargetLinkForwardingStorage::adopt_producer(TSInputTargetLinkProducerMove &move)
     {
         const auto time = move.time;
-        const auto next = forwarding_next_producer(*this);
+        const auto next = forwarding_producer_for(target_output());
         if (next.same_as(producer)) { return; }
 
         const bool running = time != MIN_DT;
@@ -393,6 +406,7 @@ namespace hgraph::detail
         state_.tracks_structure = false;
         state_.tracks_key = false;
         producer = next;
+        state_.sampled_binding = running;
         last_sample_time = MIN_DT;
         if (next.bound()) { next.data_view().subscribe(&state_); }
         resubscribe_active_target(*target_output().schema());
@@ -406,8 +420,10 @@ namespace hgraph::detail
         {
             if (sampled) { last_sample_time = time; }
             forwarding_publish_sampled_transition(*this, time, sampled);
-            if (sampled) { record_target_modified(time); }
-            if (active(nullptr)) { state_.scheduling_notifier.notify(time); }
+            // A withdrawal stamps the move for observers, the parent and
+            // same-cycle cancellation, even though it has no sampled value.
+            record_target_modified(time);
+            if (target_link_has_active_path(this)) { state_.scheduling_notifier.notify(time); }
         }
         else { forwarding_suppress_unpublished_withdrawal(*this, time); }
     }
