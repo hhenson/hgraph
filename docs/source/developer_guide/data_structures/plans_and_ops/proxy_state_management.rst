@@ -448,12 +448,12 @@ The relevant call stack for creating a dynamic to-``REF`` dictionary is:
                populate_to_ref_data(target, source_view, requested_schema)
                  bind_tsd_proxy(target, source_view.data_view().as_dict(), value_ops)
                    TSDProxy::bind(...)
-                     TSDProxy::sync_from_source(...)
-                       TSDProxy::ensure_child_at_slot(slot)
-                         TSDProxyValueOps::build(...)
                      TSDProxy::subscribe_source()
                        source.key_set().subscribe_slot_observer(source_sync_)
                        source.subscribe(source_sync_)
+                     TSDProxy::sync_from_source(...)
+                       TSDProxy::ensure_child_at_slot(slot)
+                         TSDProxyValueOps::build(...)
 
 The type factory work is shape-level and cached. ``TSDProxyContext``
 builds the type-erased ops that make the proxy look like a normal
@@ -600,6 +600,15 @@ applies even when the source is empty or has no child to build, so neither
 ``MIN_DT`` nor ``MAX_DT`` can partially configure a proxy or enter tracking
 state.
 
+``bind`` registers with the source before its first synchronisation. A
+builder that throws during that synchronisation propagates out of ``bind``
+and leaves the source handle and the owed builds in place for the retry
+above; the handle therefore already carries the root registration through
+which the source's destruction invalidates it. A retained source handle is
+never left without that registration: when the registration itself cannot be
+made, ``bind`` releases the handle before it propagates the failure
+(hgraph#2068).
+
 Source Invalidation and Rebind
 ------------------------------
 
@@ -611,8 +620,11 @@ attempt to unsubscribe the root observer from inside that observer's
 invalidation callback.
 
 The proxy then stops and invalidates every constructed child tree,
-invalidates its own root observers, emits one key-set ``clear``, destroys
-the value slots, and resets built/delta-window state. Nested proxies receive
+invalidates its own root and key-set observers, resets the modification and
+empty-delta times of both tracking records to ``MIN_DT``, emits one key-set
+``clear``, destroys the value slots, and resets built/delta-window state. No
+time of the old source survives: a later ``bind`` over a source that has never
+ticked shows neither a dictionary nor a key-set value (hgraph#2068). Nested proxies receive
 the same invalidation synchronously, so no descendant retains a cursor into
 dead source storage. Source-dependent views report unavailable/empty after
 this point rather than dereferencing the expired source.
@@ -791,11 +803,18 @@ Two rules keep that safe:
   surface membership tests) resolves the retiring key to its slot and never
   resolves another key to it, so a later occupant is invisible until the slot
   is re-inserted. Removed and added iteration, the membership delta
-  traversals, modified traversal (and so the modified map's size), live size
-  and slot capacity merge the retiring slot in or out
-  the same way. Removed-surface membership uses the stored-slot lookup,
-  because a removed key is not found by the live one. Other slots show the
-  source as it is.
+  traversals, modified traversal (and so the modified map's size), the direct
+  ``slot_modified`` query, live size and slot capacity merge the retiring
+  slot in or out the same way: the retiring slot is removed, never modified,
+  whatever its source occupant or old child recorded (hgraph#2111). Other
+  slots show the source as it is.
+
+Key lookup compares keys by the declared key schema, not by binding
+identity: ``find_slot`` and ``find_stored_slot`` both accept any binding of
+that schema and reject a key of another schema. Removed-surface membership and
+removed-surface value lookup use the stored-slot lookup, because a removed key
+is not found by the live one; only the live surface uses the live lookup
+(hgraph#2067).
 
 The added range cursor changes the erased value/TS return ABI; the bounded
 modified cursor changes the TS ops ABI. Downstream extensions must rebuild

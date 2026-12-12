@@ -234,7 +234,11 @@ namespace hgraph
             data_ = nullptr;
         });
         plan->default_construct(data_);
+        // Attachment can still throw: destroy what was constructed before
+        // the rollback releases its storage (hgraph#2068).
+        auto destroy_constructed = make_scope_exit([&]() noexcept { plan->destroy(data_); });
         detail::attach_owned_ts_data_parents(TSDataView{type_, data_});
+        destroy_constructed.release();
         rollback.release();
     }
 
@@ -254,7 +258,9 @@ namespace hgraph
             data_ = nullptr;
         });
         plan->copy_construct(data_, other.data_);
+        auto destroy_constructed = make_scope_exit([&]() noexcept { plan->destroy(data_); });
         detail::attach_owned_ts_data_parents(TSDataView{type_, data_});
+        destroy_constructed.release();
         rollback.release();
     }
 

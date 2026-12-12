@@ -824,7 +824,10 @@ namespace hgraph
             [[nodiscard]] static bool slot_modified(const void *context, const void *memory, std::size_t slot)
             {
                 const auto &store = proxy_storage(memory);
-                if (!source_available(memory) || !store.has_child(slot) || !source_dict(memory).slot_live(slot))
+                // The retiring slot is removed, not modified, whatever its
+                // source occupant or old child recorded (as in next_modified_slot).
+                if (!source_available(memory) || store.retiring_slot() == slot || !store.has_child(slot) ||
+                    !source_dict(memory).slot_live(slot))
                     return false;
                 if (store.child_updated(slot)) { return true; }
                 const auto source = source_dict(memory);
@@ -1011,11 +1014,11 @@ namespace hgraph
             [[nodiscard]] static std::size_t find_stored_slot(const void *context, const void *memory,
                                                               const ValueView &key)
             {
-                if (key.binding() != ctx(context)->layout.key_binding) { return TS_DATA_NO_CHILD_ID; }
-                if (!source_available(memory)) { return TS_DATA_NO_CHILD_ID; }
-                return resolve_slot(memory, key, [](const TSDDataView &d, const ValueView &k) {
-                    return d.find_stored_slot(k);
-                });
+                if (key.binding().schema() != ctx(context)->layout.key_binding.schema())
+                {
+                    return TS_DATA_NO_CHILD_ID;
+                }
+                return source_available(memory) ? resolve_stored_slot(memory, key) : TS_DATA_NO_CHILD_ID;
             }
 
             template <TSDProxySetSurface Surface>
@@ -1206,7 +1209,11 @@ namespace hgraph
             [[nodiscard]] static const void *map_value_at(const void *context, const void *memory, const void *key)
             {
                 if (!source_available(memory)) { return nullptr; }
-                const auto slot = resolve_live_slot(memory, ValueView{ctx(context)->layout.key_binding, key});
+                // A removed key is no longer live: only the live surface may
+                // use the live lookup. Surface membership filters the rest.
+                const ValueView key_view{ctx(context)->layout.key_binding, key};
+                const auto slot = Surface == TSDProxyMapSurface::Live ? resolve_live_slot(memory, key_view)
+                                                                      : resolve_stored_slot(memory, key_view);
                 if (slot == TS_DATA_NO_CHILD_ID || !map_slot_in_surface<Surface>(context, memory, slot))
                 {
                     return nullptr;
@@ -1709,15 +1716,25 @@ namespace hgraph
         }
         suspended_slots_.clear();
 
+        // Register before the first sync. A sync that throws (a failing
+        // builder) keeps the source handle and the pending children for the
+        // retry, so the handle must already carry the root registration that
+        // delivers the source's invalidation. A registration that cannot be
+        // made releases the handle instead (hgraph#2068).
+        // A resumed proxy kept its source registrations while suspended; only
+        // the per-child observers were dropped.
+        if (was_suspended && subscribed_) { subscribe_source_children(); }
+        {
+            auto release_source = make_scope_exit([&]() noexcept { unsubscribe_source(false); });
+            subscribe_source();
+            release_source.release();
+        }
+
         // The initial sync only FORCES a modified mark when the source has
         // actually ticked - binding over a never-ticked source must not
         // fabricate an empty first tick for the alternative's consumers.
         sync_from_source(modified_time, source_view().has_current_value());
         if (modified_time != MIN_DT) { key_set_tracking_.observers.notify_keys(modified_time); }
-        // A resumed proxy kept its source registrations while suspended; only
-        // the per-child observers were dropped.
-        if (was_suspended && subscribed_) { subscribe_source_children(); }
-        subscribe_source();
     }
 
     void TSDProxy::on_slot_capacity(std::size_t old_capacity, std::size_t new_capacity)
@@ -2129,6 +2146,13 @@ namespace hgraph
         }
         tracking_.observers.invalidate(&tracking_);
         key_set_tracking_.observers.invalidate(&key_set_tracking_);
+        // Nothing of the old source's times survives into a later bind: a
+        // rebind over a source that never ticked shows no value (hgraph#2068).
+        for (auto *record : {&tracking_, &key_set_tracking_})
+        {
+            record->last_modified_time = MIN_DT;
+            record->last_empty_delta_time = MIN_DT;
+        }
         static_cast<void>(fallback_on_exception(false, [&] {
             slot_observers_.notify_clear();
             return true;
