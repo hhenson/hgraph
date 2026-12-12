@@ -20,6 +20,19 @@ namespace hgraph
                 return ops.ownership_ops == nullptr ||
                        ops.ownership_ops->child_alive_at(ops.context, parent.data(), child, time);
             }
+
+            /** Whether every container slot above ``endpoint`` is alive at ``time``. */
+            [[nodiscard]] bool enclosing_slots_alive(const TSDataView &endpoint, DateTime time) noexcept
+            {
+                auto parent = endpoint.parent_link();
+                while (parent.has_ts_data_parent())
+                {
+                    const TSDataView owner{parent.parent_storage_type(), parent.parent_data()};
+                    if (!parent_slot_alive(owner, parent.child_id, time)) { return false; }
+                    parent = owner.parent_link();
+                }
+                return true;
+            }
         }
 
         bool ts_data_alive_at(TSDataView endpoint, DateTime time) noexcept
@@ -30,19 +43,12 @@ namespace hgraph
             {
                 if (const auto *link = target_link_storage(endpoint); link != nullptr)
                 {
-                    if (link->tracks_keyed_producer())
-                    {
-                        // An endpoint embedded in a retired slot still has its
-                        // own lifetime even when the producer is elsewhere.
-                        auto parent = endpoint.parent_link();
-                        while (parent.has_ts_data_parent())
-                        {
-                            const TSDataView owner{parent.parent_storage_type(), parent.parent_data()};
-                            if (!parent_slot_alive(owner, parent.child_id, time)) { return false; }
-                            parent = owner.parent_link();
-                        }
-                        endpoint = keyed_link_producer(endpoint).data_view();
-                    }
+                    // A link embedded in a retired slot has its own lifetime,
+                    // whatever it shows: check its enclosing slots before
+                    // following the producer, for every link kind, bound or
+                    // unbound (hgraph#2065).
+                    if (!enclosing_slots_alive(endpoint, time)) { return false; }
+                    if (link->tracks_keyed_producer()) { endpoint = keyed_link_producer(endpoint).data_view(); }
                     else if (link->tracks_producer())
                     {
                         // Non-keyed links jump to the recorded producer in one

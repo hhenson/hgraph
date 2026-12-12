@@ -148,6 +148,25 @@ its lifetime:
   link in a stopped branch therefore reads invalid from the next cycle, as a
   saved ``REF`` to an owned output of that branch does (`TS-23`_, `REF-EXPIRES`_),
   even when the producer behind it lives on.
+- *The slot holding the link is removed.* A link can be a child of a
+  container with per-slot lifetime: an entry of a from-``REF`` dictionary
+  proxy, a dynamic-list position, a field below one of them. Its storage may
+  outlive the removal, but the link is alive only while every slot above it
+  is. The liveness read (``ts_data_alive_at`` in ``ts_data/storage.cpp``)
+  checks the link's own enclosing slots first, for every link kind (keyed,
+  non-keyed forwarding, structural) and whether the link is bound or not,
+  and only then follows the producer or reports an unbound link live. From
+  the cycle after the removal, a saved ``REF`` to such a link reads invalid
+  even while its producer lives on (`TS-23`_, `REF-EXPIRES`_; hgraph#2065).
+  The check walks the link's container nesting, not the chain of links, so
+  it does not change P10.
+
+  *Known limitation* (hgraph#2119): `TS-11`_ keeps a removed child
+  readable for the rest of its removal cycle, but removing a from-``REF``
+  dictionary slot stops its link child at once (``TSDProxy::on_slot_removed``
+  calls ``stop_owned_ts_data_tree``), so the removed child already reads
+  unbound and invalid within the removal cycle. The next-cycle expiry above
+  is unaffected.
 
 Two use-after-free shapes are required cases under ASan: a chain three links
 deep whose producer is destroyed, and a link that is stopped and whose
@@ -254,6 +273,7 @@ counted in ``dynamic_storage_metrics``.
 
 .. _forwarding endpoint definition: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/time_series.md#L393-L424
 .. _cycle-boundary comparison: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/time_series.md#L426-L451
+.. _TS-11: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/time_series.md#L679-L690
 .. _TS-14: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/time_series.md#L700-L707
 .. _TS-15: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/time_series.md#L708-L722
 .. _TS-16: https://github.com/hhenson/hgraph_spec/blob/6f8adf3a3e274f3b6f96fb4183623519fd5d3fbf/runtime/time_series.md#L723-L730
