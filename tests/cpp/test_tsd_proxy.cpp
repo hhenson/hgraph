@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1984,4 +1985,202 @@ TEST_CASE("TSDProxy resume reconciles slots removed, replaced and added while su
     REQUIRE(dict.at(k4.view()).value().checked_as<std::int32_t>() == 4);
     REQUIRE(dict.at(k5.view()).value().checked_as<std::int32_t>() == 5);
     REQUIRE(dict.size() == 2);
+}
+
+TEST_CASE("TSDProxy resume retires a slot reused by the same key while suspended")
+{
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto source_type = TSDataPlanFactory::instance().data_type_for(tsd);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    TSData source{source_type};
+    TSData proxy{proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()})};
+    Value k1{1}, k2{2};
+    const auto t1 = MIN_ST;
+    const auto at = [&](int n) { return t1 + TimeDelta{n}; };
+    {
+        auto view = source.view();
+        auto mutation = view.as_dict().begin_mutation(t1);
+        for (const auto *k : {&k1, &k2})
+            REQUIRE(mutation.at(k->view()).begin_mutation(t1).copy_value_from(k->view()));
+    }
+    auto proxy_view = proxy.view();
+    auto source_view = source.view();
+    bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, t1);
+    RecordingSlotObserver slots;
+    proxy_view.as_dict().key_set().subscribe_slot_observer(&slots);
+    const auto slot1 = source_view.as_dict().find_slot(k1.view());
+
+    auto &storage = *static_cast<TSDProxy *>(const_cast<void *>(proxy_view.data()));
+    storage.suspend_source();
+    {
+        auto m = source_view.as_dict().begin_mutation(at(1));
+        REQUIRE(m.erase(k1.view()));
+    }
+    {
+        // Rolls the pending erase out.
+        auto m = source_view.as_dict().begin_mutation(at(2));
+        m.set(k2.view(), k2.view());
+    }
+    {
+        auto m = source_view.as_dict().begin_mutation(at(3));
+        REQUIRE(m.at(k1.view()).begin_mutation(at(3)).copy_value_from(k1.view()));
+    }
+    // The same key now occupies the same slot, but it is a new payload.
+    REQUIRE(source_view.as_dict().find_slot(k1.view()) == slot1);
+
+    bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, at(3));
+    const std::vector<std::string> expected{
+        "remove:" + std::to_string(slot1), "erase:" + std::to_string(slot1),
+        "insert:" + std::to_string(slot1)};
+    REQUIRE(slots.events == expected);
+    REQUIRE(proxy_view.as_dict().at(k1.view()).value().checked_as<std::int32_t>() == 1);
+    REQUIRE(proxy_view.as_dict().size() == 2);
+}
+
+TEST_CASE("TSDProxy resume retires every slot after a clear and refill with the same keys")
+{
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto source_type = TSDataPlanFactory::instance().data_type_for(tsd);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    TSData source{source_type};
+    TSData proxy{proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()})};
+    Value k1{1}, k2{2};
+    const auto t1 = MIN_ST;
+    const auto at = [&](int n) { return t1 + TimeDelta{n}; };
+    {
+        auto view = source.view();
+        auto mutation = view.as_dict().begin_mutation(t1);
+        for (const auto *k : {&k1, &k2})
+            REQUIRE(mutation.at(k->view()).begin_mutation(t1).copy_value_from(k->view()));
+    }
+    auto proxy_view = proxy.view();
+    auto source_view = source.view();
+    bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, t1);
+    RecordingSlotObserver slots;
+    proxy_view.as_dict().key_set().subscribe_slot_observer(&slots);
+    const auto slot1 = source_view.as_dict().find_slot(k1.view());
+    const auto slot2 = source_view.as_dict().find_slot(k2.view());
+
+    auto &storage = *static_cast<TSDProxy *>(const_cast<void *>(proxy_view.data()));
+    storage.suspend_source();
+    { auto m = source_view.as_dict().begin_mutation(at(1)); m.clear(); }
+    {
+        auto m = source_view.as_dict().begin_mutation(at(2));
+        for (const auto *k : {&k2, &k1})
+            REQUIRE(m.at(k->view()).begin_mutation(at(2)).copy_value_from(k->view()));
+    }
+    // Same keys in the same slots: only the payload generation differs.
+    if (source_view.as_dict().find_slot(k1.view()) != slot1 || source_view.as_dict().find_slot(k2.view()) != slot2)
+        WARN("slot assignment changed; the same-slot case is not exercised");
+    REQUIRE(source_view.as_dict().find_slot(k1.view()) == slot1);
+    REQUIRE(source_view.as_dict().find_slot(k2.view()) == slot2);
+
+    bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, at(2));
+    const auto count = [&](const char *prefix) {
+        return std::ranges::count_if(slots.events, [&](const std::string &e) { return e.starts_with(prefix); });
+    };
+    REQUIRE(count("remove:") == 2);
+    REQUIRE(count("erase:") == 2);
+    REQUIRE(count("insert:") == 2);
+    REQUIRE(proxy_view.as_dict().size() == 2);
+    REQUIRE(proxy_view.as_dict().at(k2.view()).value().checked_as<std::int32_t>() == 2);
+}
+
+namespace
+{
+    // Reads the retiring slot back through the proxy during each callback.
+    struct RetiringSlotReader final : hgraph::SlotObserver
+    {
+        explicit RetiringSlotReader(hgraph::TSDDataView dict_) : dict(std::move(dict_)) {}
+        struct Seen { std::int32_t key{0}; bool occupied{false}; bool live{true}; bool removed{false}; };
+        void read(std::map<std::size_t, Seen> &into, std::size_t slot)
+        {
+            Seen seen;
+            seen.occupied = dict.slot_occupied(slot);
+            seen.live = dict.slot_live(slot);
+            seen.removed = dict.slot_removed(slot);
+            if (seen.occupied) { seen.key = dict.key_at_slot(slot).checked_as<std::int32_t>(); }
+            into[slot] = seen;
+        }
+        void on_capacity(std::size_t, std::size_t) override {}
+        void on_insert(std::size_t) override {}
+        void on_remove(std::size_t slot) override { read(removes, slot); }
+        void on_erase(std::size_t slot) override { read(erases, slot); }
+        void on_clear() override {}
+        hgraph::TSDDataView dict;
+        std::map<std::size_t, Seen> removes;
+        std::map<std::size_t, Seen> erases;
+    };
+}
+
+TEST_CASE("TSDProxy resume callbacks read the retiring key and removed state")
+{
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto source_type = TSDataPlanFactory::instance().data_type_for(tsd);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    TSData source{source_type};
+    TSData proxy{proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()})};
+    Value k1{1}, k2{2}, k3{3}, k4{4};
+    const auto t1 = MIN_ST;
+    const auto at = [&](int n) { return t1 + TimeDelta{n}; };
+    {
+        auto view = source.view();
+        auto mutation = view.as_dict().begin_mutation(t1);
+        for (const auto *k : {&k1, &k2, &k3})
+            REQUIRE(mutation.at(k->view()).begin_mutation(t1).copy_value_from(k->view()));
+    }
+    auto proxy_view = proxy.view();
+    auto source_view = source.view();
+    bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, t1);
+    RetiringSlotReader reader{proxy_view.as_dict()};
+    proxy_view.as_dict().key_set().subscribe_slot_observer(&reader);
+    const auto slot1 = source_view.as_dict().find_slot(k1.view());
+    const auto slot2 = source_view.as_dict().find_slot(k2.view());
+
+    auto &storage = *static_cast<TSDProxy *>(const_cast<void *>(proxy_view.data()));
+    storage.suspend_source();
+    {
+        auto m = source_view.as_dict().begin_mutation(at(1));
+        REQUIRE(m.erase(k1.view()));
+        REQUIRE(m.erase(k2.view()));
+    }
+    {
+        // One freed slot is taken by another key; the other stays empty.
+        auto m = source_view.as_dict().begin_mutation(at(2));
+        REQUIRE(m.at(k4.view()).begin_mutation(at(2)).copy_value_from(k4.view()));
+    }
+    bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, at(2));
+
+    for (const auto &[slot, key] : {std::pair{slot1, 1}, std::pair{slot2, 2}})
+    {
+        INFO("slot " << slot);
+        REQUIRE(reader.removes.contains(slot));
+        REQUIRE(reader.erases.contains(slot));
+        for (const auto *seen : {&reader.removes[slot], &reader.erases[slot]})
+        {
+            CHECK(seen->occupied);
+            CHECK(seen->key == key);
+            CHECK(seen->removed);
+            CHECK_FALSE(seen->live);
+        }
+    }
+    // Outside the callbacks the slots show the source's actual state again.
+    const auto slot4 = source_view.as_dict().find_slot(k4.view());
+    REQUIRE(proxy_view.as_dict().key_at_slot(slot4).checked_as<std::int32_t>() == 4);
+    REQUIRE(proxy_view.as_dict().slot_live(slot4));
 }

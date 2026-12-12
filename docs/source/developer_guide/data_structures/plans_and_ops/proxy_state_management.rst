@@ -740,23 +740,32 @@ Suspended sources
 published surface stay as they were) but stops slot, key and tick traffic.
 Two rules keep that safe:
 
-* **Lifetime.** The proxy stays registered on the source root for
-  *invalidation only* (``observing_root_``), so destroying the source while the
-  proxy is suspended clears the handle and the children exactly as an active
-  proxy does; ticks received in that state are ignored. The registration is
-  dropped on ``stop``, reconfiguring ``bind`` and invalidation, and reused by
-  the resuming ``bind``.
+* **Lifetime.** The proxy keeps its source registrations while suspended, so
+  destroying the source clears the handle and the children exactly as an active
+  proxy does. Ticks, key traffic and slot insert/remove callbacks received in
+  that state are ignored; slot capacity growth and physical erases (including
+  clear) are recorded. Registrations are dropped on ``stop``, reconfiguring
+  ``bind`` and invalidation, and reused by the resuming ``bind``.
 * **Resume reconciliation.** Suspension snapshots, per constructed child, the
-  slot's lifecycle state (live or removed) and a copy of its key. The resuming
-  ``bind`` of the same source first compares that snapshot with the source's
-  current slots (one pass, O(slot capacity), no searching): a child whose key
-  left or was replaced is retired with the ordinary ``remove`` then ``erase``
-  slot callbacks; a live child that was removed gets ``remove``; a removed child
-  that came back gets the owed ``insert``; a live slot with no child gets
-  ``insert``; and capacity growth is announced. Downstream slot observers
-  therefore see the same retirement and insertion events they would have seen
-  without the suspension, and the full resynchronisation then builds the
-  announced children.
+  slot's lifecycle state (live or removed), its published flag and a copy of
+  its key. A key alone cannot identify a slot's payload (an erased key may
+  return to the same slot), so the payload *generation* is the recorded
+  physical erase: a snapshotted slot that was erased while suspended is a new
+  generation whatever occupies it now. The resuming ``bind`` of the same source
+  first compares that snapshot with the source's current slots (one pass,
+  O(slot capacity), no searching): an erased generation is retired with the
+  ordinary ``remove`` (if it was live) then ``erase`` callbacks and is
+  re-inserted if the slot is live; a live child that was removed gets
+  ``remove``; a removed child that came back gets the owed ``insert``; a live
+  slot with no child gets ``insert``; and capacity growth is announced.
+  Downstream slot observers therefore see the same retirement and insertion
+  events they would have seen without the suspension, and the full
+  resynchronisation then builds the announced children.
+* **Retiring identity.** The replayed callbacks run after the source has
+  moved on, so while a slot is being retired the proxy's slot reads
+  (``key_at_slot``, ``slot_occupied``, ``slot_live``, ``slot_removed`` and the
+  set surfaces) answer from the snapshot: occupied, not live, removed, with
+  the retiring key, even when the slot is empty or reused in the source.
 
 The added range cursor changes the erased value/TS return ABI; the bounded
 modified cursor changes the TS ops ABI. Downstream extensions must rebuild

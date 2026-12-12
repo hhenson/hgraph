@@ -133,6 +133,8 @@ namespace hgraph
 
         /** Ops hooks used by the proxy TSData binding. */
         void record_child_modified(std::size_t slot, DateTime modified_time);
+        /** Snapshot key of the slot being retired on resume, else null. */
+        [[nodiscard]] const Value *retiring_key(std::size_t slot) const noexcept;
         void subscribe_slot_observer(SlotObserver *observer);
         void unsubscribe_slot_observer(SlotObserver *observer);
 
@@ -163,6 +165,7 @@ namespace hgraph
         void on_source_invalidated(const TSDataTracking *source) noexcept;
 
         void subscribe_source();
+        void subscribe_source_children();
         void snapshot_suspended_slots();
         void reconcile_suspended_slots(DateTime modified_time);
         void unsubscribe_source(bool strict = true) noexcept;
@@ -197,9 +200,6 @@ namespace hgraph
         mutable std::size_t            updated_search_next_{TS_DATA_NO_CHILD_ID};
         TSDProxyChildRefresh          child_refresh_{TSDProxyChildRefresh::StructureOnly};
         bool                          subscribed_{false};
-        // ``source_sync_`` is registered on the source root. True whenever
-        // ``subscribed_``, and also while suspended (invalidation only).
-        bool                          observing_root_{false};
         bool                          source_suspended_{false};
         bool                          structure_pending_{false};
         // Per-slot identity of each constructed child at suspension, so that
@@ -209,9 +209,13 @@ namespace hgraph
             enum class State : std::uint8_t { None, Live, Removed };
             State state{State::None};
             bool  published{false};
+            bool  erased{false};   // physically erased while suspended
             Value key{};
         };
         std::vector<SuspendedSlot>    suspended_slots_{};
+        // Slot being retired by resume reconciliation: its snapshot key and
+        // removed state are what slot callbacks read.
+        std::size_t                   retiring_slot_{TS_DATA_NO_CHILD_ID};
         TSDataTracking                tracking_{};
         TSDataTracking                key_set_tracking_{};
         SlotObserverList              slot_observers_{};
