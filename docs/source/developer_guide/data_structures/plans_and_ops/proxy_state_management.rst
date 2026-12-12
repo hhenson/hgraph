@@ -733,6 +733,31 @@ erase, clear and source replacement discard obsolete entries. Initial bind
 and full source replacement still synchronise the whole collection. Resuming
 a suspended source also drops debt for slots removed while unsubscribed.
 
+Suspended sources
+-----------------
+
+``suspend_source`` keeps the source handle readable (children and the
+published surface stay as they were) but stops slot, key and tick traffic.
+Two rules keep that safe:
+
+* **Lifetime.** The proxy stays registered on the source root for
+  *invalidation only* (``observing_root_``), so destroying the source while the
+  proxy is suspended clears the handle and the children exactly as an active
+  proxy does; ticks received in that state are ignored. The registration is
+  dropped on ``stop``, reconfiguring ``bind`` and invalidation, and reused by
+  the resuming ``bind``.
+* **Resume reconciliation.** Suspension snapshots, per constructed child, the
+  slot's lifecycle state (live or removed) and a copy of its key. The resuming
+  ``bind`` of the same source first compares that snapshot with the source's
+  current slots (one pass, O(slot capacity), no searching): a child whose key
+  left or was replaced is retired with the ordinary ``remove`` then ``erase``
+  slot callbacks; a live child that was removed gets ``remove``; a removed child
+  that came back gets the owed ``insert``; a live slot with no child gets
+  ``insert``; and capacity growth is announced. Downstream slot observers
+  therefore see the same retirement and insertion events they would have seen
+  without the suspension, and the full resynchronisation then builds the
+  announced children.
+
 The added range cursor changes the erased value/TS return ABI; the bounded
 modified cursor changes the TS ops ABI. Downstream extensions must rebuild
 against value ABI 11 and TS ABI 28.

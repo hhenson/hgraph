@@ -5,6 +5,7 @@
 #include <hgraph/types/time_series/ts_data/dict_view.h>
 #include <hgraph/types/utils/slot_observer.h>
 #include <hgraph/types/utils/value_slot_store.h>
+#include <hgraph/types/value/value.h>
 
 #include <ankerl/unordered_dense.h>
 
@@ -162,7 +163,9 @@ namespace hgraph
         void on_source_invalidated(const TSDataTracking *source) noexcept;
 
         void subscribe_source();
-        void unsubscribe_source(bool strict = true, bool retain_source = false) noexcept;
+        void snapshot_suspended_slots();
+        void reconcile_suspended_slots(DateTime modified_time);
+        void unsubscribe_source(bool strict = true) noexcept;
         void sync_from_source(DateTime modified_time, bool force_modified);
         void construct_child_at_slot(std::size_t slot);
         bool retry_pending_child_at_slot(std::size_t slot, DateTime modified_time);
@@ -194,9 +197,21 @@ namespace hgraph
         mutable std::size_t            updated_search_next_{TS_DATA_NO_CHILD_ID};
         TSDProxyChildRefresh          child_refresh_{TSDProxyChildRefresh::StructureOnly};
         bool                          subscribed_{false};
+        // ``source_sync_`` is registered on the source root. True whenever
+        // ``subscribed_``, and also while suspended (invalidation only).
+        bool                          observing_root_{false};
         bool                          source_suspended_{false};
         bool                          structure_pending_{false};
-        std::vector<bool>             suspended_published_{};
+        // Per-slot identity of each constructed child at suspension, so that
+        // resume can retire or replace children whose source slot changed.
+        struct SuspendedSlot
+        {
+            enum class State : std::uint8_t { None, Live, Removed };
+            State state{State::None};
+            bool  published{false};
+            Value key{};
+        };
+        std::vector<SuspendedSlot>    suspended_slots_{};
         TSDataTracking                tracking_{};
         TSDataTracking                key_set_tracking_{};
         SlotObserverList              slot_observers_{};
