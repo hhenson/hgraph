@@ -627,3 +627,65 @@ TEST_CASE("binary profiles: framed work limits saturate and retain explicit host
     CHECK_THROWS_WITH(bind_binary_converter(schema).read(reader),
                       Catch::Matchers::ContainsSubstring("work limit exceeded"));
 }
+
+TEST_CASE("binary profiles: a list count must match a fixed extent under every reader", "[binary-profiles]")
+{
+    // hgraph#2024. A fixed list's wire form is the unbounded list's -- count,
+    // then the elements -- so the count is the writer's claim, and a fixed
+    // list refuses any count but its extent before it reads an element. A
+    // bounded shaped-array dimension holds at most its extent. Each profile
+    // has its own reader for a list of atoms and a list of rows, and the
+    // field-wise form (revision 0) one more: all of them are asked.
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<Int>("int");
+    const auto *rows = row_schema();
+    struct Form
+    {
+        BinaryProfile profile;
+        std::uint8_t  revision;
+    };
+    const std::vector<Form> forms{
+        {BinaryProfile::Compact, 0},
+        {BinaryProfile::Fast, binary_profile_revision(BinaryProfile::Fast)},
+        {BinaryProfile::Compact, binary_profile_revision(BinaryProfile::Compact)},
+    };
+    for (const auto *element : {integer, rows})
+    {
+        for (const std::size_t written : {std::size_t{0}, std::size_t{1}, std::size_t{2}, std::size_t{3}})
+        {
+            const Value source = element == integer ? int_list(written) : row_list(written);
+            for (const auto &form : forms)
+            {
+                std::string bytes;
+                bind_binary_converter(source.view().schema(), form.profile, form.revision).write(source.view(), bytes);
+                struct Target
+                {
+                    const ValueTypeMetaData *schema;
+                    bool                     admits;
+                };
+                const std::vector<Target> targets{
+                    {registry.list(element), true},
+                    {registry.fixed_list(element, 0), written == 0},
+                    {registry.fixed_list(element, 2), written == 2},
+                    {registry.array(element, 2), written <= 2},
+                };
+                for (const auto &[schema, admits] : targets)
+                {
+                    const auto  reader_for = bind_binary_converter(schema, form.profile, form.revision);
+                    BinaryReader reader{bytes};
+                    if (admits)
+                    {
+                        const Value decoded = reader_for.read(reader);
+                        CHECK(reader.remaining() == 0);
+                        CHECK(decoded.view().schema() == schema);
+                        CHECK(decoded.as_list().size() == written);
+                    }
+                    else
+                    {
+                        CHECK_THROWS_WITH(reader_for.read(reader), Catch::Matchers::ContainsSubstring("fixed extent"));
+                    }
+                }
+            }
+        }
+    }
+}

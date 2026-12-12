@@ -335,7 +335,9 @@ that is mutable while it is being filled and produces an immutable
 
 - ``ListBuilder``    — ``push_back(element)`` / ``size`` / ``build``.
 - ``SetBuilder``     — ``insert(key)`` / ``build``.
-- ``MapBuilder``     — ``set_item(key, value)`` / ``build``.
+- ``MapBuilder``     — ``set_item(key, value)`` (replaces an existing key) /
+  ``insert_item(key, value)`` and ``insert_item_unset(key)`` (return
+  ``false``, changing nothing, for a key already present) / ``build``.
 - ``CyclicBufferBuilder`` — ``push_back(element)`` (overwrites
   oldest once the declared capacity is reached) / ``build``.
 - ``QueueBuilder``   — ``push(element)`` / ``build``.
@@ -356,6 +358,27 @@ needed again, construct a new value builder or copy the resulting
 
 This keeps compact container storage immutable after construction
 while still letting callers build a value in stages.
+
+**A builder publishes only values its schema admits.** The length rule lives
+on the schema, ``ValueTypeMetaData::admits_list_length``: a fixed list
+``List[T, N]`` holds exactly ``N`` (the fixed empty list holds none), a
+bounded shaped-array dimension ``Array[T, Size[N]]`` holds at most ``N`` --
+its realized plan is ``N`` slots and a size -- and an unbounded list any
+length. The fixed-list plan's assignment applies the same rule. A
+``ListBuilder`` given a result schema refuses to build a length that schema
+does not admit, and so does ``build(target)`` for the target's schema; the
+refused builder stays unbuilt, so the caller may finish the list
+(hgraph#2024). The binary codec holds the same invariants on input, before it
+reads an element: every list reader -- the field-wise form and the ``Fast``
+and ``Compact`` atom and row readers -- refuses a count the schema does not
+admit, and every set and map reader, field-wise included, refuses a repeated
+element or key, whether the repeated key's value is set or unset
+(hgraph#2025). The repeat is found on the element or key *after* it is
+converted into the builder's binding (``SetBuilder::insert``,
+``MapBuilder::insert_item``): a decoded value need not share that binding --
+a decoded fixed list is compact list storage, a fixed-list key binding the
+inline plan -- so its raw memory is never looked up directly. The wire format is unchanged: a fixed list is still written as
+its count and its elements.
 
 **Built storage is given to the ``Value``, not copied into it.** ``build()``
 hands its storage over through ``Value(binding, storage, Value::AdoptStorage{})``,
