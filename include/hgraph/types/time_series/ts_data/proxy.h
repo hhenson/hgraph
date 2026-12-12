@@ -5,6 +5,7 @@
 #include <hgraph/types/time_series/ts_data/dict_view.h>
 #include <hgraph/types/utils/slot_observer.h>
 #include <hgraph/types/utils/value_slot_store.h>
+#include <hgraph/types/value/value.h>
 
 #include <ankerl/unordered_dense.h>
 
@@ -132,6 +133,10 @@ namespace hgraph
 
         /** Ops hooks used by the proxy TSData binding. */
         void record_child_modified(std::size_t slot, DateTime modified_time);
+        /** Snapshot key of the slot being retired on resume, else null. */
+        [[nodiscard]] const Value *retiring_key(std::size_t slot) const noexcept;
+        /** Slot being retired on resume, else ``TS_DATA_NO_CHILD_ID``. */
+        [[nodiscard]] std::size_t retiring_slot() const noexcept;
         void subscribe_slot_observer(SlotObserver *observer);
         void unsubscribe_slot_observer(SlotObserver *observer);
 
@@ -162,7 +167,10 @@ namespace hgraph
         void on_source_invalidated(const TSDataTracking *source) noexcept;
 
         void subscribe_source();
-        void unsubscribe_source(bool strict = true, bool retain_source = false) noexcept;
+        void subscribe_source_children();
+        void snapshot_suspended_slots();
+        void reconcile_suspended_slots(DateTime modified_time);
+        void unsubscribe_source(bool strict = true) noexcept;
         void sync_from_source(DateTime modified_time, bool force_modified);
         void construct_child_at_slot(std::size_t slot);
         bool retry_pending_child_at_slot(std::size_t slot, DateTime modified_time);
@@ -196,7 +204,20 @@ namespace hgraph
         bool                          subscribed_{false};
         bool                          source_suspended_{false};
         bool                          structure_pending_{false};
-        std::vector<bool>             suspended_published_{};
+        // Per-slot identity of each constructed child at suspension, so that
+        // resume can retire or replace children whose source slot changed.
+        struct SuspendedSlot
+        {
+            enum class State : std::uint8_t { None, Live, Removed };
+            State state{State::None};
+            bool  published{false};
+            bool  erased{false};   // physically erased while suspended
+            Value key{};
+        };
+        std::vector<SuspendedSlot>    suspended_slots_{};
+        // Slot being retired by resume reconciliation: its snapshot key and
+        // removed state are what slot callbacks read.
+        std::size_t                   retiring_slot_{TS_DATA_NO_CHILD_ID};
         TSDataTracking                tracking_{};
         TSDataTracking                key_set_tracking_{};
         SlotObserverList              slot_observers_{};

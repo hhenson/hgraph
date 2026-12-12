@@ -743,10 +743,78 @@ namespace hgraph
                 return memory != nullptr && proxy_storage(memory).source_available();
             }
 
+            [[nodiscard]] static std::size_t retiring_slot(const void *memory) noexcept
+            {
+                return memory != nullptr ? proxy_storage(memory).retiring_slot() : TS_DATA_NO_CHILD_ID;
+            }
+
+            // The slot ``key`` resolves to. While a slot is being retired its
+            // snapshot key owns it: that key resolves to it, and any other
+            // key found there is a later occupant, not yet visible.
+            template <typename Find>
+            [[nodiscard]] static std::size_t resolve_slot(const void *memory, const ValueView &key, Find find)
+            {
+                const auto &store = proxy_storage(memory);
+                const auto retiring = store.retiring_slot();
+                if (retiring != TS_DATA_NO_CHILD_ID)
+                {
+                    const auto *snapshot = store.retiring_key(retiring);
+                    if (snapshot != nullptr && snapshot->view().equals(key)) { return retiring; }
+                    const auto slot = find(source_dict(memory), key);
+                    return slot == retiring ? TS_DATA_NO_CHILD_ID : slot;
+                }
+                return find(source_dict(memory), key);
+            }
+
+            // Live lookup: the retiring slot is not live, so it never resolves.
+            [[nodiscard]] static std::size_t resolve_live_slot(const void *memory, const ValueView &key)
+            {
+                const auto slot = resolve_slot(memory, key, [](const TSDDataView &d, const ValueView &k) {
+                    return d.find_slot(k);
+                });
+                return slot == retiring_slot(memory) ? TS_DATA_NO_CHILD_ID : slot;
+            }
+
+            // Lookup that also finds keys removed and awaiting erase.
+            [[nodiscard]] static std::size_t resolve_stored_slot(const void *memory, const ValueView &key)
+            {
+                return resolve_slot(memory, key, [](const TSDDataView &d, const ValueView &k) {
+                    return d.find_stored_slot(k);
+                });
+            }
+
+            // Next slot after ``previous`` on a delta surface: the source's
+            // sequence, with the retiring slot excluded (``Removed`` false)
+            // or merged in at its position (``Removed`` true).
+            template <bool Removed, typename Next>
+            [[nodiscard]] static std::size_t next_with_retiring(const void *memory, std::size_t previous, Next next)
+            {
+                const auto retiring = retiring_slot(memory);
+                for (;;)
+                {
+                    const auto found = next(source_dict(memory), previous);
+                    if constexpr (Removed)
+                    {
+                        if (retiring != TS_DATA_NO_CHILD_ID &&
+                            (previous == TS_DATA_NO_CHILD_ID || retiring > previous) &&
+                            (found == TS_DATA_NO_CHILD_ID || retiring <= found))
+                            return retiring;
+                        return found;
+                    }
+                    else
+                    {
+                        if (found == TS_DATA_NO_CHILD_ID || found != retiring) { return found; }
+                        previous = found;
+                    }
+                }
+            }
+
             template <TSDProxySetSurface Surface>
             [[nodiscard]] static bool slot_in_set_surface(const void *, const void *memory, std::size_t slot)
             {
                 if (!source_available(memory)) { return false; }
+                if (proxy_storage(memory).retiring_key(slot) != nullptr)
+                    return Surface == TSDProxySetSurface::Removed;
                 auto dict = source_dict(memory);
                 if constexpr (Surface == TSDProxySetSurface::Live) { return dict.slot_live(slot); }
                 else if constexpr (Surface == TSDProxySetSurface::Added) { return dict.slot_added(slot); }
@@ -771,20 +839,44 @@ namespace hgraph
             }
 
             [[nodiscard]] static bool membership_removed(const void *, const void *memory, std::size_t slot)
-            { return source_available(memory) && source_dict(memory).membership_slot_removed(slot); }
+            {
+                if (retiring_slot(memory) == slot) { return true; }
+                return source_available(memory) && source_dict(memory).membership_slot_removed(slot);
+            }
             [[nodiscard]] static bool membership_added(const void *, const void *memory, std::size_t slot)
-            { return source_available(memory) && source_dict(memory).membership_slot_added(slot); }
+            {
+                if (retiring_slot(memory) == slot) { return false; }
+                return source_available(memory) && source_dict(memory).membership_slot_added(slot);
+            }
             [[nodiscard]] static std::size_t next_membership_added(const void *, const void *memory, std::size_t previous)
-            { return source_available(memory) ? source_dict(memory).next_membership_added_slot(previous) : TS_DATA_NO_CHILD_ID; }
+            {
+                if (!source_available(memory)) { return TS_DATA_NO_CHILD_ID; }
+                return next_with_retiring<false>(memory, previous, [](const TSDDataView &d, std::size_t p) {
+                    return d.next_membership_added_slot(p);
+                });
+            }
             [[nodiscard]] static std::size_t next_membership_removed(const void *, const void *memory, std::size_t previous)
-            { return source_available(memory) ? source_dict(memory).next_membership_removed_slot(previous) : TS_DATA_NO_CHILD_ID; }
+            {
+                if (!source_available(memory)) { return TS_DATA_NO_CHILD_ID; }
+                return next_with_retiring<true>(memory, previous, [](const TSDDataView &d, std::size_t p) {
+                    return d.next_membership_removed_slot(p);
+                });
+            }
 
             [[nodiscard]] static std::size_t next_modified_slot(const void *,
                                                                 const void *memory,
                                                                 std::size_t previous, std::size_t limit)
             {
                 if (!source_available(memory)) { return TS_DATA_NO_CHILD_ID; }
-                return proxy_storage(memory).next_modified_child(previous, limit);
+                // The retiring slot is removed, not modified, whatever its
+                // source occupant or old child recorded.
+                const auto retiring = retiring_slot(memory);
+                for (;;)
+                {
+                    const auto found = proxy_storage(memory).next_modified_child(previous, limit);
+                    if (found == TS_DATA_NO_CHILD_ID || found != retiring) { return found; }
+                    previous = found;
+                }
             }
 
             [[nodiscard]] static const void *tsd_child_at_slot(const void *, const void *memory, std::size_t slot)
@@ -794,21 +886,25 @@ namespace hgraph
 
             [[nodiscard]] static bool slot_occupied(const void *, const void *memory, std::size_t slot)
             {
+                if (memory != nullptr && proxy_storage(memory).retiring_key(slot) != nullptr) { return true; }
                 return source_available(memory) && source_dict(memory).slot_occupied(slot);
             }
 
             [[nodiscard]] static bool slot_live(const void *, const void *memory, std::size_t slot)
             {
+                if (memory != nullptr && proxy_storage(memory).retiring_key(slot) != nullptr) { return false; }
                 return source_available(memory) && source_dict(memory).slot_live(slot);
             }
 
             [[nodiscard]] static bool slot_added(const void *, const void *memory, std::size_t slot)
             {
+                if (retiring_slot(memory) == slot) { return false; }
                 return source_available(memory) && source_dict(memory).slot_added(slot);
             }
 
             [[nodiscard]] static bool slot_removed(const void *, const void *memory, std::size_t slot)
             {
+                if (memory != nullptr && proxy_storage(memory).retiring_key(slot) != nullptr) { return true; }
                 return source_available(memory) && source_dict(memory).slot_removed(slot);
             }
 
@@ -820,20 +916,38 @@ namespace hgraph
             [[nodiscard]] static std::size_t next_added_slot(const void *, const void *memory,
                                                              std::size_t previous)
             {
-                return source_available(memory) ? source_dict(memory).next_added_slot(previous)
-                                                : TS_DATA_NO_CHILD_ID;
+                if (!source_available(memory)) { return TS_DATA_NO_CHILD_ID; }
+                return next_with_retiring<false>(memory, previous, [](const TSDDataView &d, std::size_t p) {
+                    return d.next_added_slot(p);
+                });
             }
 
             [[nodiscard]] static std::size_t next_removed_slot(const void *, const void *memory,
                                                                std::size_t previous)
             {
-                return source_available(memory) ? source_dict(memory).next_removed_slot(previous)
-                                                : TS_DATA_NO_CHILD_ID;
+                if (!source_available(memory)) { return TS_DATA_NO_CHILD_ID; }
+                return next_with_retiring<true>(memory, previous, [](const TSDDataView &d, std::size_t p) {
+                    return d.next_removed_slot(p);
+                });
             }
 
             [[nodiscard]] static std::size_t slot_capacity(const void *, const void *memory)
             {
-                return source_available(memory) ? source_dict(memory).slot_capacity() : 0;
+                if (!source_available(memory)) { return 0; }
+                const auto retiring = retiring_slot(memory);
+                const auto capacity = source_dict(memory).slot_capacity();
+                return retiring != TS_DATA_NO_CHILD_ID && retiring >= capacity ? retiring + 1 : capacity;
+            }
+
+            // Live entries as the proxy currently shows them: the retiring
+            // slot's occupant in the source is not visible yet.
+            [[nodiscard]] static std::size_t live_size(const void *memory)
+            {
+                const auto dict = source_dict(memory);
+                const auto retiring = retiring_slot(memory);
+                const bool hidden = retiring != TS_DATA_NO_CHILD_ID && retiring < dict.slot_capacity() &&
+                                    dict.slot_live(retiring);
+                return dict.size() - (hidden ? 1 : 0);
             }
 
             template <TSDProxySetSurface Surface>
@@ -849,12 +963,11 @@ namespace hgraph
             [[nodiscard]] static std::size_t set_size(const void *context, const void *memory) noexcept
             {
                 return fallback_on_exception<std::size_t>(0, [&] {
-                    if constexpr (Surface == TSDProxySetSurface::Live) { return source_dict(memory).size(); }
+                    if constexpr (Surface == TSDProxySetSurface::Live) { return live_size(memory); }
                     else
                     {
                         std::size_t count = 0;
-                        auto        dict  = source_dict(memory);
-                        for (auto slot = set_seek<Surface>(context, memory, 0); slot < dict.slot_capacity();
+                        for (auto slot = set_seek<Surface>(context, memory, 0); slot < slot_capacity(context, memory);
                              slot = set_seek<Surface>(context, memory, slot + 1)) { ++count; }
                         return count;
                     }
@@ -866,20 +979,23 @@ namespace hgraph
             {
                 if (!source_available(memory))
                     throw std::logic_error("TSDProxy source is unavailable");
+                if (const auto *retiring = proxy_storage(memory).retiring_key(slot)) { return retiring->view(); }
                 return source_dict(memory).key_at_slot(slot);
             }
 
             [[nodiscard]] static bool set_contains(const void *context, const void *memory, const ValueView &key)
             {
                 if (key.binding().schema() != ctx(context)->layout.key_binding.schema()) { return false; }
-                return source_available(memory) && source_dict(memory).contains(key);
+                if (!source_available(memory)) { return false; }
+                const auto slot = resolve_live_slot(memory, key);
+                return slot != TS_DATA_NO_CHILD_ID && slot_in_set_surface<TSDProxySetSurface::Live>(context, memory, slot);
             }
 
             template <TSDProxySetSurface Surface>
             [[nodiscard]] static bool set_contains_raw(const void *context, const void *memory, const void *key)
             {
                 if (!source_available(memory)) { return false; }
-                const auto slot = source_dict(memory).find_slot(ValueView{ctx(context)->layout.key_binding, key});
+                const auto slot = resolve_stored_slot(memory, ValueView{ctx(context)->layout.key_binding, key});
                 return slot != TS_DATA_NO_CHILD_ID && slot_in_set_surface<Surface>(context, memory, slot);
             }
 
@@ -889,25 +1005,27 @@ namespace hgraph
                 {
                     return TS_DATA_NO_CHILD_ID;
                 }
-                return source_available(memory) ? source_dict(memory).find_slot(key) : TS_DATA_NO_CHILD_ID;
+                return source_available(memory) ? resolve_live_slot(memory, key) : TS_DATA_NO_CHILD_ID;
             }
 
             [[nodiscard]] static std::size_t find_stored_slot(const void *context, const void *memory,
                                                               const ValueView &key)
             {
                 if (key.binding() != ctx(context)->layout.key_binding) { return TS_DATA_NO_CHILD_ID; }
-                return source_available(memory) ? source_dict(memory).find_stored_slot(key) : TS_DATA_NO_CHILD_ID;
+                if (!source_available(memory)) { return TS_DATA_NO_CHILD_ID; }
+                return resolve_slot(memory, key, [](const TSDDataView &d, const ValueView &k) {
+                    return d.find_stored_slot(k);
+                });
             }
 
             template <TSDProxySetSurface Surface>
             [[nodiscard]] static const void *set_element_at(const void *context, const void *memory, std::size_t index)
             {
-                auto        dict = source_dict(memory);
                 std::size_t seen = 0;
-                for (std::size_t slot = 0; slot < dict.slot_capacity(); ++slot)
+                for (std::size_t slot = 0; slot < slot_capacity(context, memory); ++slot)
                 {
                     if (!slot_in_set_surface<Surface>(context, memory, slot)) { continue; }
-                    if (seen++ == index) { return dict.key_at_slot(slot).data(); }
+                    if (seen++ == index) { return key_at_slot(context, memory, slot).data(); }
                 }
                 throw std::out_of_range("TSDProxy set element index out of range");
             }
@@ -1001,6 +1119,7 @@ namespace hgraph
             [[nodiscard]] static bool map_slot_in_surface(const void *context, const void *memory, std::size_t slot)
             {
                 if (!source_available(memory)) { return false; }
+                if (retiring_slot(memory) == slot) { return Surface == TSDProxyMapSurface::Removed; }
                 if constexpr (Surface == TSDProxyMapSurface::Live)
                 {
                     return source_dict(memory).slot_live(slot);
@@ -1030,12 +1149,11 @@ namespace hgraph
             [[nodiscard]] static std::size_t map_size(const void *context, const void *memory) noexcept
             {
                 return fallback_on_exception<std::size_t>(0, [&] {
-                    if constexpr (Surface == TSDProxyMapSurface::Live) { return source_dict(memory).size(); }
+                    if constexpr (Surface == TSDProxyMapSurface::Live) { return live_size(memory); }
                     else
                     {
                         std::size_t count = 0;
-                        auto        dict  = source_dict(memory);
-                        for (auto slot = map_seek<Surface>(context, memory, 0); slot < dict.slot_capacity();
+                        for (auto slot = map_seek<Surface>(context, memory, 0); slot < slot_capacity(context, memory);
                              slot = map_seek<Surface>(context, memory, slot + 1)) { ++count; }
                         return count;
                     }
@@ -1047,12 +1165,11 @@ namespace hgraph
                                                               const void *memory,
                                                               std::size_t index)
             {
-                auto        dict = source_dict(memory);
                 std::size_t seen = 0;
-                for (std::size_t slot = 0; slot < dict.slot_capacity(); ++slot)
+                for (std::size_t slot = 0; slot < slot_capacity(context, memory); ++slot)
                 {
                     if (!map_slot_in_surface<Surface>(context, memory, slot)) { continue; }
-                    if (seen++ == index) { return dict.key_at_slot(slot).data(); }
+                    if (seen++ == index) { return key_at_slot(context, memory, slot).data(); }
                 }
                 throw std::out_of_range("TSDProxy map key index out of range");
             }
@@ -1061,7 +1178,7 @@ namespace hgraph
             [[nodiscard]] static bool map_contains_raw(const void *context, const void *memory, const void *key)
             {
                 if (!source_available(memory)) { return false; }
-                const auto slot = source_dict(memory).find_slot(ValueView{ctx(context)->layout.key_binding, key});
+                const auto slot = resolve_stored_slot(memory, ValueView{ctx(context)->layout.key_binding, key});
                 return slot != TS_DATA_NO_CHILD_ID && map_slot_in_surface<Surface>(context, memory, slot);
             }
 
@@ -1089,7 +1206,7 @@ namespace hgraph
             [[nodiscard]] static const void *map_value_at(const void *context, const void *memory, const void *key)
             {
                 if (!source_available(memory)) { return nullptr; }
-                const auto slot = source_dict(memory).find_slot(ValueView{ctx(context)->layout.key_binding, key});
+                const auto slot = resolve_live_slot(memory, ValueView{ctx(context)->layout.key_binding, key});
                 if (slot == TS_DATA_NO_CHILD_ID || !map_slot_in_surface<Surface>(context, memory, slot))
                 {
                     return nullptr;
@@ -1102,9 +1219,8 @@ namespace hgraph
                                                                 const void *memory,
                                                                 std::size_t index)
             {
-                auto        dict = source_dict(memory);
                 std::size_t seen = 0;
-                for (std::size_t slot = 0; slot < dict.slot_capacity(); ++slot)
+                for (std::size_t slot = 0; slot < slot_capacity(context, memory); ++slot)
                 {
                     if (!map_slot_in_surface<Surface>(context, memory, slot)) { continue; }
                     if (seen++ == index) { return map_value_at_slot<Surface>(context, memory, slot); }
@@ -1451,11 +1567,13 @@ namespace hgraph
 
     void TSDProxySlotSync::keys_replaced(DateTime modified_time)
     {
+        if (owner_->source_suspended_) { return; }
         owner_->key_set_tracking().observers.notify_keys(modified_time);
     }
 
     void TSDProxySlotSync::key_modified(const ValueView &key, DateTime modified_time)
     {
+        if (owner_->source_suspended_) { return; }
         owner_->key_set_tracking().observers.notify_key(key, modified_time);
     }
 
@@ -1548,7 +1666,6 @@ namespace hgraph
         updated_search_begin_ = TS_DATA_NO_CHILD_ID;
         child_refresh_ = child_refresh;
         source_suspended_ = false;
-        suspended_published_.clear();
         const auto &element_plan = element_type.checked_plan();
         const bool reconfigure =
             self_type_ != self_type ||
@@ -1576,7 +1693,7 @@ namespace hgraph
             source_storage_ = TSDDataStorageRef{source.base().storage_ref(), TSTypeKind::TSD};
         }
 
-        if (was_suspended)
+        if (was_suspended && !reconfigure)
         {
             for (std::size_t slot = 0; slot < values_.slot_capacity(); ++slot)
             {
@@ -1585,18 +1702,31 @@ namespace hgraph
                 child.mutable_tracking().parent = TSParentLink{self_type_, this, slot};
                 detail::attach_owned_ts_data_parents(child.borrowed_ref());
             }
+            // Slots may have been removed, replaced or added while no slot
+            // notifications were delivered: reconcile before the full sync.
+            auto clear_snapshot = make_scope_exit([&]() noexcept { suspended_slots_.clear(); });
+            reconcile_suspended_slots(modified_time);
         }
+        suspended_slots_.clear();
 
         // The initial sync only FORCES a modified mark when the source has
         // actually ticked - binding over a never-ticked source must not
         // fabricate an empty first tick for the alternative's consumers.
         sync_from_source(modified_time, source_view().has_current_value());
         if (modified_time != MIN_DT) { key_set_tracking_.observers.notify_keys(modified_time); }
+        // A resumed proxy kept its source registrations while suspended; only
+        // the per-child observers were dropped.
+        if (was_suspended && subscribed_) { subscribe_source_children(); }
         subscribe_source();
     }
 
     void TSDProxy::on_slot_capacity(std::size_t old_capacity, std::size_t new_capacity)
     {
+        if (source_suspended_)
+        {
+            if (suspended_slots_.size() < new_capacity) { suspended_slots_.resize(new_capacity); }
+            return;
+        }
         values_.reserve_to(new_capacity);
         if (built_times_.size() < new_capacity) { built_times_.resize(new_capacity, MIN_DT); }
         slot_observers_.notify_capacity(old_capacity, new_capacity);
@@ -1604,6 +1734,7 @@ namespace hgraph
 
     void TSDProxy::on_slot_inserted(std::size_t slot)
     {
+        if (source_suspended_) { return; }
         structure_pending_ = true;
         pending_slots_[slot] |= BuildPending;
         subscribe_source_child(slot);
@@ -1630,6 +1761,7 @@ namespace hgraph
 
     void TSDProxy::on_slot_removed(std::size_t slot)
     {
+        if (source_suspended_) { return; }
         if (slot < source_children_.size()) { source_children_[slot].reset(); }
         structure_pending_ = true;
         pending_slots_.erase(slot);
@@ -1645,6 +1777,13 @@ namespace hgraph
 
     void TSDProxy::on_slot_erased(std::size_t slot)
     {
+        if (source_suspended_)
+        {
+            // A physical erase ends the slot's payload generation: resume must
+            // not treat a later occupant, even with an equal key, as the same.
+            if (slot < suspended_slots_.size()) { suspended_slots_[slot].erased = true; }
+            return;
+        }
         pending_slots_.erase(slot);
         if (slot < source_children_.size()) { source_children_[slot].reset(); }
         if (values_.has_slot(slot))
@@ -1657,6 +1796,11 @@ namespace hgraph
 
     void TSDProxy::on_slots_cleared()
     {
+        if (source_suspended_)
+        {
+            for (auto &entry : suspended_slots_) { entry.erased = true; }
+            return;
+        }
         pending_slots_.clear();
         source_children_.clear();
         for (std::size_t slot = 0; slot < values_.slot_capacity(); ++slot)
@@ -1687,6 +1831,8 @@ namespace hgraph
     void TSDProxy::on_source_modified(DateTime modified_time)
     {
         if (!source_storage_.valid() || value_ops_ == nullptr) { return; }
+        // Suspended: the root registration only serves invalidation; resume reconciles.
+        if (source_suspended_) { return; }
         require_concrete_build_time(modified_time);
 
         auto dict = source_dict();
@@ -1878,7 +2024,7 @@ namespace hgraph
     {
         if (source_suspended_)
         {
-            return slot < suspended_published_.size() && suspended_published_[slot];
+            return slot < suspended_slots_.size() && suspended_slots_[slot].published;
         }
         if (!source_available()) { return false; }
         auto dict = source_dict();
@@ -1915,19 +2061,22 @@ namespace hgraph
             source_dict().key_set().base().unsubscribe_key_relay(&source_sync_);
             source_children_.clear();
         });
-        if (child_refresh_ == TSDProxyChildRefresh::OnChildTick)
-        {
-            auto dict = source_dict();
-            for (std::size_t slot = 0; slot < dict.slot_capacity(); ++slot)
-                if (dict.slot_live(slot)) { subscribe_source_child(slot); }
-        }
+        subscribe_source_children();
         rollback_key_relay.release();
         rollback_source.release();
         rollback_slot_observer.release();
         subscribed_ = true;
     }
 
-    void TSDProxy::unsubscribe_source(bool strict, bool retain_source) noexcept
+    void TSDProxy::subscribe_source_children()
+    {
+        if (child_refresh_ != TSDProxyChildRefresh::OnChildTick) { return; }
+        auto dict = source_dict();
+        for (std::size_t slot = 0; slot < dict.slot_capacity(); ++slot)
+            if (dict.slot_live(slot)) { subscribe_source_child(slot); }
+    }
+
+    void TSDProxy::unsubscribe_source(bool strict) noexcept
     {
         source_children_.clear();
         if (!source_storage_.valid())
@@ -1947,7 +2096,7 @@ namespace hgraph
             });
         }
         subscribed_ = false;
-        if (!retain_source) { source_storage_ = {}; }
+        source_storage_ = {};
     }
 
     void TSDProxy::on_source_invalidated(const TSDataTracking *source) noexcept
@@ -1987,7 +2136,7 @@ namespace hgraph
         values_.destroy_all();
         std::ranges::fill(built_times_, MIN_DT);
         pending_slots_.clear();
-        suspended_published_.clear();
+        suspended_slots_.clear();
         source_suspended_ = false;
         updated_window_ = MIN_DT;
         updated_search_begin_ = TS_DATA_NO_CHILD_ID;
@@ -2261,6 +2410,13 @@ namespace hgraph
         }
     }
 
+    std::size_t TSDProxy::retiring_slot() const noexcept { return retiring_slot_; }
+
+    const Value *TSDProxy::retiring_key(std::size_t slot) const noexcept
+    {
+        return slot == retiring_slot_ && slot < suspended_slots_.size() ? &suspended_slots_[slot].key : nullptr;
+    }
+
     void TSDProxy::subscribe_slot_observer(SlotObserver *observer)
     {
         slot_observers_.add(observer);
@@ -2274,31 +2430,108 @@ namespace hgraph
     void TSDProxy::suspend_source()
     {
         if (!source_storage_.valid() || source_suspended_) { return; }
-        auto dict = source_dict();
-        suspended_published_.assign(dict.slot_capacity(), false);
-        for (std::size_t slot = 0; slot < dict.slot_capacity(); ++slot)
-        {
-            if (!dict.slot_occupied(slot)) { continue; }
-            if (dict.slot_live(slot) && has_child(slot)) { refresh_stale_child(slot); }
-            suspended_published_[slot] =
-                dict.slot_removed(slot) ||
-                (dict.slot_live(slot) && has_child(slot) &&
-                 TSDataView{element_type_, values_.value_memory(slot)}.has_current_value());
-        }
+        snapshot_suspended_slots();
         source_suspended_ = true;
         for (std::size_t slot = 0; slot < values_.slot_capacity(); ++slot)
         {
             if (!values_.has_slot(slot)) { continue; }
             TSDataView{element_type_, values_.value_memory(slot)}.mutable_tracking().parent = {};
         }
-        unsubscribe_source(false, true);
+        // The source registrations stay: the root one delivers invalidation
+        // (the retained handle must not outlive the source), the slot one
+        // records physical erases so resume can tell a reused slot from the
+        // original. Everything else is ignored while suspended.
+        source_children_.clear();
+    }
+
+    void TSDProxy::snapshot_suspended_slots()
+    {
+        auto dict = source_dict();
+        suspended_slots_.clear();
+        suspended_slots_.resize(dict.slot_capacity());
+        for (std::size_t slot = 0; slot < suspended_slots_.size(); ++slot)
+        {
+            if (!dict.slot_occupied(slot)) { continue; }
+            const bool live = dict.slot_live(slot);
+            if (live && has_child(slot)) { refresh_stale_child(slot); }
+            auto &entry = suspended_slots_[slot];
+            entry.published = dict.slot_removed(slot) ||
+                              (live && has_child(slot) &&
+                               TSDataView{element_type_, values_.value_memory(slot)}.has_current_value());
+            if (!has_child(slot)) { continue; }
+            entry.state = live ? SuspendedSlot::State::Live : SuspendedSlot::State::Removed;
+            entry.key = Value{dict.key_at_slot(slot)};
+        }
+    }
+
+    void TSDProxy::reconcile_suspended_slots(DateTime modified_time)
+    {
+        if (!source_storage_.valid()) { return; }
+        auto dict = source_dict();
+        const auto old_capacity = values_.slot_capacity();
+        if (dict.slot_capacity() > old_capacity)
+        {
+            on_slot_capacity(old_capacity, dict.slot_capacity());
+        }
+
+        bool changed = false;
+        const auto limit = std::max(dict.slot_capacity(), values_.slot_capacity());
+        for (std::size_t slot = 0; slot < limit; ++slot)
+        {
+            using State = SuspendedSlot::State;
+            const auto state = slot < suspended_slots_.size() ? suspended_slots_[slot].state : State::None;
+            const bool occupied = slot < dict.slot_capacity() && dict.slot_occupied(slot);
+            const bool live = occupied && dict.slot_live(slot);
+
+            if (state != State::None && has_child(slot))
+            {
+                const auto &entry = suspended_slots_[slot];
+                if (entry.erased || !occupied)
+                {
+                    // The slot's payload generation ended (and possibly another
+                    // key, or the same key, took the slot): retire the old child
+                    // exactly as the live protocol would, with the retiring
+                    // key and removed state readable by the callbacks.
+                    retiring_slot_ = slot;
+                    auto clear_retiring = make_scope_exit([&]() noexcept { retiring_slot_ = TS_DATA_NO_CHILD_ID; });
+                    if (state == State::Live) { on_slot_removed(slot); }
+                    on_slot_erased(slot);
+                    changed = true;
+                }
+                else if (state == State::Live && !live)
+                {
+                    retiring_slot_ = slot;
+                    auto clear_retiring = make_scope_exit([&]() noexcept { retiring_slot_ = TS_DATA_NO_CHILD_ID; });
+                    on_slot_removed(slot);
+                    changed = true;
+                    continue;
+                }
+                else if (state == State::Removed && live)
+                {
+                    on_slot_inserted(slot);
+                    changed = true;
+                    continue;
+                }
+                else { continue; }
+            }
+            if (live && !has_child(slot))
+            {
+                on_slot_inserted(slot);
+                changed = true;
+            }
+        }
+        if (changed)
+        {
+            mark_modified(modified_time);
+            mark_structure_modified(modified_time);
+        }
     }
 
     void TSDProxy::stop() noexcept
     {
         unsubscribe_source(false);
         source_suspended_ = false;
-        suspended_published_.clear();
+        suspended_slots_.clear();
     }
 
     TSDataTypeRef tsd_proxy_data_type_for(const TSValueTypeMetaData &schema,
@@ -2400,12 +2633,12 @@ namespace hgraph
 
         std::size_t proxy_slot_capacity(const void *memory)
         {
-            return TSDProxyContext::source_dict(memory).slot_capacity();
+            return TSDProxyContext::slot_capacity(nullptr, memory);
         }
 
         bool proxy_slot_live(const void *memory, std::size_t slot)
         {
-            return TSDProxyContext::source_dict(memory).slot_live(slot);
+            return TSDProxyContext::slot_live(nullptr, memory, slot);
         }
 
         bool proxy_slot_modified(const void *context, const void *memory, std::size_t slot)
@@ -2422,7 +2655,7 @@ namespace hgraph
 
         ValueView proxy_key_at_slot(const void *memory, std::size_t slot)
         {
-            return TSDProxyContext::source_dict(memory).key_at_slot(slot);
+            return TSDProxyContext::key_at_slot(nullptr, memory, slot);
         }
 
         template <SetSurface Surface>
