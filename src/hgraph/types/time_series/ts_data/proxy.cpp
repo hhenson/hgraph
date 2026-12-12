@@ -2247,19 +2247,25 @@ namespace hgraph
 
     DateTime TSDProxy::current_lifecycle_time(std::size_t slot) const
     {
-        if (built(tracking_.last_modified_time)) { return tracking_.last_modified_time; }
+        // The newest concrete clock is the current cycle. A source written
+        // inside a node evaluation defers its notifications, so a
+        // resurrection callback can arrive while this proxy still carries an
+        // earlier cycle's time; the source records the cycle before deferring.
+        // Every clock is monotonic and none runs ahead of the evaluation.
+        auto lifecycle_time = MIN_DT;
+        const auto adopt = [&lifecycle_time](DateTime candidate) noexcept {
+            if (built(candidate) && candidate > lifecycle_time) { lifecycle_time = candidate; }
+        };
+        adopt(tracking_.last_modified_time);
         if (source_available())
         {
             auto dict = source_dict();
-            if (dict.slot_live(slot))
-            {
-                const auto source_child_time = dict.at_slot(slot).tracking().last_modified_time;
-                if (built(source_child_time)) { return source_child_time; }
-            }
-            const auto source_time = source_view().tracking().last_modified_time;
-            if (built(source_time)) { return source_time; }
+            if (dict.slot_live(slot)) { adopt(dict.at_slot(slot).tracking().last_modified_time); }
+            adopt(source_view().tracking().last_modified_time);
         }
-        throw std::logic_error("TSDProxy pending build requires a concrete lifecycle time");
+        if (lifecycle_time == MIN_DT)
+            throw std::logic_error("TSDProxy pending build requires a concrete lifecycle time");
+        return lifecycle_time;
     }
 
     void TSDProxy::refresh_child_at_slot(std::size_t slot, DateTime modified_time)
