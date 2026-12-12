@@ -19,7 +19,6 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -633,9 +632,10 @@ TEST_CASE("binary profiles: a list count must match a fixed extent under every r
 {
     // hgraph#2024. A fixed list's wire form is the unbounded list's -- count,
     // then the elements -- so the count is the writer's claim, and a fixed
-    // list refuses any count but its extent before it reads an element. Each
-    // profile has its own reader for a list of atoms and a list of rows, and
-    // the field-wise form (revision 0) one more: all of them are asked.
+    // list refuses any count but its extent before it reads an element. A
+    // bounded shaped-array dimension holds at most its extent. Each profile
+    // has its own reader for a list of atoms and a list of rows, and the
+    // field-wise form (revision 0) one more: all of them are asked.
     auto       &registry = TypeRegistry::instance();
     const auto *integer = registry.register_scalar<Int>("int");
     const auto *rows = row_schema();
@@ -658,13 +658,22 @@ TEST_CASE("binary profiles: a list count must match a fixed extent under every r
             {
                 std::string bytes;
                 bind_binary_converter(source.view().schema(), form.profile, form.revision).write(source.view(), bytes);
-                for (const std::optional<std::size_t> extent : {std::optional<std::size_t>{}, std::optional<std::size_t>{0},
-                                                                std::optional<std::size_t>{2}})
+                struct Target
                 {
-                    const auto *schema = extent.has_value() ? registry.fixed_list(element, *extent) : registry.list(element);
+                    const ValueTypeMetaData *schema;
+                    bool                     admits;
+                };
+                const std::vector<Target> targets{
+                    {registry.list(element), true},
+                    {registry.fixed_list(element, 0), written == 0},
+                    {registry.fixed_list(element, 2), written == 2},
+                    {registry.array(element, 2), written <= 2},
+                };
+                for (const auto &[schema, admits] : targets)
+                {
                     const auto  reader_for = bind_binary_converter(schema, form.profile, form.revision);
                     BinaryReader reader{bytes};
-                    if (!extent.has_value() || *extent == written)
+                    if (admits)
                     {
                         const Value decoded = reader_for.read(reader);
                         CHECK(reader.remaining() == 0);

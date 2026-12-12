@@ -654,7 +654,8 @@ TEST_CASE("list builders publish only the extent a fixed list declares", "[value
 
     // hgraph#2024: a fixed list has exactly its extent, so a builder given one
     // refuses to publish any other length -- and stays usable, so the caller
-    // may finish the list. An unbounded list takes any length.
+    // may finish the list. A bounded shaped array takes up to its extent and
+    // an unbounded list any length.
     auto       &registry = TypeRegistry::instance();
     const auto *int_meta = scalar_descriptor<Int>::value_meta();
     const auto  element = ValuePlanFactory::instance().type_for(int_meta);
@@ -685,6 +686,16 @@ TEST_CASE("list builders publish only the extent a fixed list declares", "[value
     const Value two = fixed.build();
     REQUIRE(two.as_list().size() == 2);
     CHECK(two.as_list().at(1).checked_as<Int>() == Int{2});
+
+    // A bounded shaped-array dimension holds at most its extent.
+    const auto *bounded = registry.array(int_meta, 2);
+    for (const std::size_t count : {std::size_t{0}, std::size_t{1}, std::size_t{2}, std::size_t{3}})
+    {
+        ListBuilder array{element, *bounded};
+        for (std::size_t index = 0; index < count; ++index) { array.push_back(Int{static_cast<Int>(index)}); }
+        if (count <= 2) { CHECK(array.build().as_list().size() == count); }
+        else { CHECK_THROWS_AS(array.build(), std::invalid_argument); }
+    }
 
     // An unschemed builder publishes an unbounded list, but it may not be
     // materialised into a fixed target of another length.

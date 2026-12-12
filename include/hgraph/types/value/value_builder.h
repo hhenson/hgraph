@@ -416,9 +416,11 @@ namespace hgraph
         [[nodiscard]] bool        empty() const noexcept { return accumulator_.empty(); }
 
         /** Publish the accumulated elements. A builder given a fixed-extent
-            ``result_schema`` refuses any other length -- including a fixed
-            empty list given an element -- and stays unbuilt, so a list never
-            claims an extent its storage lacks (hgraph#2024). */
+            ``result_schema`` refuses a length the schema does not admit
+            (``ValueTypeMetaData::admits_list_length``: exactly the extent of a
+            fixed list, including a fixed empty list given an element; at most
+            the extent of a bounded shaped array) and stays unbuilt, so a list
+            never claims an extent its storage lacks (hgraph#2024). */
         [[nodiscard]] ListStorage build_storage()
         {
             ensure_not_built();
@@ -456,7 +458,7 @@ namespace hgraph
                     "ListBuilder target binding must be bound");
             }
             // The target's extent binds too: a fixed target is never handed a
-            // list of another length to materialise.
+            // list of a length it does not admit to materialise.
             if (const auto *target = target_binding.schema();
                 target != nullptr && target->try_value_kind() == ValueTypeKind::List)
             {
@@ -482,11 +484,10 @@ namespace hgraph
 
         void ensure_extent(const ValueTypeMetaData &schema) const
         {
-            if (!schema.is_fixed_size()) { return; }
-            if (accumulator_.size() != schema.fixed_size)
+            if (!schema.admits_list_length(accumulator_.size()))
             {
                 throw std::invalid_argument("ListBuilder holds " + std::to_string(accumulator_.size()) +
-                                            " elements for a fixed list of extent " +
+                                            " elements, outside the fixed extent of " +
                                             std::to_string(schema.fixed_size));
             }
         }

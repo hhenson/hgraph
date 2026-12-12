@@ -413,6 +413,16 @@ namespace hgraph
         {
             return fixed_size > 0 || has(ValueTypeFlags::FixedEmpty);
         }
+        /** True when a List of this schema may hold ``length`` elements: exactly
+            the extent of a fixed list (zero for a fixed empty list), at most the
+            extent of a bounded shaped-array dimension, and any length when
+            unbounded. Builders and decoders ask this before publishing a list
+            (hgraph#2024); the fixed-list plan's assignment applies the same rule. */
+        [[nodiscard]] constexpr bool admits_list_length(std::size_t length) const noexcept
+        {
+            if (!is_fixed_size()) { return true; }
+            return has(ValueTypeFlags::ShapedArray) ? length <= fixed_size : length == fixed_size;
+        }
         /** True when ``flag`` is set in ``flags``. */
         [[nodiscard]] constexpr bool has(ValueTypeFlags flag) const noexcept { return has_flag(flags, flag); }
         /** True when the underlying C++ type is trivially default constructible. */

@@ -439,17 +439,18 @@ namespace hgraph
 
         // --- sequences -----------------------------------------------------
 
-        /** A list's count is the writer's claim; a fixed list has exactly its
-            extent (zero for a fixed empty list), so any other count is refused
-            before an element is read or allocated. An unbounded list takes
-            any count. Every list reader -- field-wise, ``Fast`` and
-            ``Compact`` -- asks this first (hgraph#2024). */
+        /** A list's count is the writer's claim. A fixed list has exactly its
+            extent (zero for a fixed empty list) and a bounded shaped-array
+            dimension at most its extent, so any other count is refused before
+            an element is read or allocated. An unbounded list takes any count.
+            Every list reader -- field-wise, ``Fast`` and ``Compact`` -- asks
+            this first (hgraph#2024). */
         void check_list_extent(const ValueTypeMetaData &meta, std::size_t count)
         {
-            if (meta.is_fixed_size() && count != meta.fixed_size)
+            if (!meta.admits_list_length(count))
             {
                 throw std::runtime_error("binary codec: list of " + std::to_string(count) +
-                                         " elements does not match its fixed extent of " +
+                                         " elements is outside its fixed extent of " +
                                          std::to_string(meta.fixed_size));
             }
         }
