@@ -202,6 +202,13 @@ namespace hgraph
 
             [[nodiscard]] const std::vector<bool> &validity() const noexcept { return validity_; }
 
+            /** Mark an existing slot set, after a caller assigned its value in
+                place over a hole. A dense accumulator has nothing to clear. */
+            void set_valid(std::size_t index) noexcept
+            {
+                if (!validity_.empty()) { validity_[index] = true; }
+            }
+
             void pop_back() noexcept
             {
                 if (size_ == 0) { return; }
@@ -870,6 +877,7 @@ namespace hgraph
                     throw std::logic_error("MapBuilder value replacement requires a copy-assignable value plan");
                 }
                 vp.copy_assign(value_acc_.at(*found), value);
+                value_acc_.set_valid(*found);
                 return;
             }
             const auto slot = key_acc_.size();
@@ -894,6 +902,7 @@ namespace hgraph
             {
                 value_binding_.ops_ref().copy_assign_from(
                     value_binding_, value_acc_.at(*found), value.binding(), value.data());
+                value_acc_.set_valid(*found);
                 return;
             }
             value_acc_.push_back_from(value_binding_, value);
