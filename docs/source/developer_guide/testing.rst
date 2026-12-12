@@ -27,6 +27,22 @@ interpreter and converts through the bridge with no ``_hgraph`` module
 (*Python Integration > Standalone conversions*); the "Linux
 python-user-nodes" job of ``native-cpp.yml`` is the leg that builds it.
 
+C++ integration tier
+~~~~~~~~~~~~~~~~~~~~
+
+Cases that start real worker processes and judge them against wall-clock
+deadlines build into ``hgraph_integration_tests``, not ``hgraph_unit_tests``.
+At present these are the ``spawn_`` process failures in
+``test_spawn_process_failures.cpp``: crash, hang, start and stop failure, and
+idle exit. CTest labels them ``integration``. An unfiltered ``ctest`` still runs
+them; ``ctest -LE integration`` leaves them out, and ``ctest -L integration``
+runs them alone, which is required for a change to ``spawn_``, the distributed
+transport or the worker host.
+
+``SpawnConfig::worker_timeout`` covers worker startup as well as each cycle. A
+case must therefore not set it below the suite's process deadline, and must
+start any elapsed-time limit at an event the worker records, not at launch.
+
 The Catch2 unit-test executable links ``registry_test_listener.cpp``. The
 listener resets all process-wide registries/factories before and after each
 test case. Because ``reset()`` clears the singleton's normal auto-seeded state,

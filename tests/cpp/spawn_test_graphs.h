@@ -34,6 +34,8 @@ namespace
         long long pid;
         std::vector<DateTime> window_times{};
     };
+    // Comparable across processes, so a test can time an event in a worker.
+    DateTime wall_now() { return std::chrono::time_point_cast<TimeDelta>(engine_clock::now()); }
     long long process_id()
     {
 #ifdef _WIN32
@@ -593,9 +595,19 @@ namespace
     {
         static void eval(In<"value", TS<Int>>) { std::_Exit(23); }
     };
+    // Records that the worker got as far as ``event``, and when.
+    void mark_worker(Trace &trace, std::string event)
+    {
+        trace.samples.push_back({wall_now(), std::move(event), "", true, process_id()});
+        trace.save();
+    }
     struct Hang
     {
-        static void eval(In<"value", TS<Int>>) { std::this_thread::sleep_for(std::chrono::seconds{30}); }
+        static void eval(In<"value", TS<Int>>, Scalar<"trace", Trace *> trace)
+        {
+            mark_worker(*trace.value(), "hang");
+            std::this_thread::sleep_for(std::chrono::seconds{30});
+        }
     };
     struct StartFailure
     {
@@ -617,6 +629,16 @@ namespace
             // must not be shorter than the suite's deadline: a slow start would
             // then fail before the child behaviour under test runs (#2108).
             wire_spawn(w, pipeline_({test_stage<Child>()}), arguments, process_config(1));
+            return input;
+        }
+    };
+    template <typename Child>
+    struct TracedFailureGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> input, Scalar<"trace", Trace *> trace)
+        {
+            std::array arguments{input_arg(input.erased())};
+            wire_spawn(w, pipeline_({test_stage<Child>(trace.value())}), arguments, process_config(1));
             return input;
         }
     };
@@ -666,14 +688,15 @@ namespace
     };
     struct IdleCrash
     {
-        static void start()
+        static void start(Scalar<"trace", Trace *> trace)
         {
             // Test-only asynchronous process death, after the startup reply.
-            std::thread([] {
+            std::thread([target = trace.value()] {
                 std::this_thread::sleep_for(std::chrono::milliseconds{200});
+                mark_worker(*target, "exit");
                 std::_Exit(31);
             }).detach();
         }
-        static void eval(In<"value", TS<Int>>) {}
+        static void eval(In<"value", TS<Int>>, Scalar<"trace", Trace *>) {}
     };
 }
