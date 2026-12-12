@@ -56,11 +56,11 @@ callables to that path rather than become a second runtime implementation.
   only when it is a documented false positive with a narrow suppression.
 - Report exactly what changed, what was validated, and any remaining risk. Do
   not describe code work as complete when a required gate was skipped or failed.
-- Runtime behavior rules belong in `external/hgraph_spec/runtime`, maintained
-  in the specification repository. Update the applicable rules, scenarios, and
-  expected traces alongside a behavior fix, and cross-link the specification
-  and implementation pull requests. Keep implementation details in this
-  repository's developer guide.
+- `hgl_spec` (the `hhenson/hgl_spec` repository) is the authoritative source
+  of hgraph behavior. `external/hgraph_spec` is a reference, not an authority:
+  file no `hgraph_spec` pull requests. Take a behavior question to `hgl_spec`,
+  and cross-link any `hgl_spec` issue or pull request a behavior fix depends
+  on. Keep implementation details in this repository's developer guide.
 
 ## Definition Of Done
 
