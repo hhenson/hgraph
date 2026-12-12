@@ -315,7 +315,9 @@ compares as typed empty. Its equality and observational ``hash()`` digest can
 therefore change without assigning the token. ``TimeSeriesReference`` has no
 ``std::hash`` specialization and its registered scalar binding is not hashable;
 it cannot be a persistent unordered-container key. The explicit digest is for
-an immediate observation, not a stable identity retained across cycles. See
+an immediate observation, not a stable identity retained across cycles. Nor
+does equality alone decide whether a REF write repeats the last one; see
+*Time-Series Plans and Ops* for how publishers detect an expired peer. See
 ``external/hgraph_spec/runtime/time_series.md`` and ``cases_references.md``.
 
 This is a deliberate design boundary. The runtime currently supports

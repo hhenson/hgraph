@@ -158,6 +158,16 @@ namespace hgraph
             const TSValueTypeMetaData *target_schema) const;
 
         /**
+         * Replace every expired peer in this retained token, including
+         * NON_PEERED children, with a typed EMPTY. Returns true when one was
+         * released. ``operator==`` cannot see that change (TS-16), so a REF
+         * publisher calls this before comparing: a released peer is a
+         * withdrawal that has not been published. It calls it again after
+         * storing, so that one withdrawal ticks once.
+         */
+        bool release_expired_peers() noexcept;
+
+        /**
          * Compare current designations with the same target schema. Expired
          * PEERED tokens compare as EMPTY; NON_PEERED child trees remain
          * structural and compare their children's current designations.

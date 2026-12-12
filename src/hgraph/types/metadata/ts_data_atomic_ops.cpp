@@ -7,6 +7,7 @@
 
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/python_ops.h>
+#include <hgraph/types/time_series_reference.h>
 
 #include "detail/ts_data_seams.h"
 
@@ -229,6 +230,23 @@ namespace hgraph::ts_data_plan_factory_detail
             return source.plan() == bound.plan();
         }
 
+        /** REF storage only. True when the release found an expired peer. */
+        static bool release_expired_designation_peers(const void *context, void *memory) noexcept
+        {
+            return static_cast<TimeSeriesReference *>(atomic_mutable_value_memory(context, memory))
+                ->release_expired_peers();
+        }
+
+        /** REF storage only: the retained designation already is ``source``
+            (TS-16). A retained peer that has expired since its publication
+            compares as empty, but writing over it is still a change. */
+        [[nodiscard]] static bool repeats_designation(const void *context, void *memory, const void *source)
+        {
+            return !release_expired_designation_peers(context, memory) &&
+                   atomic_layout(context)->value_binding.ops_ref().equals(
+                       atomic_value_memory(context, memory), source);
+        }
+
         template <bool InvalidatePythonCache, bool SuppressEqualDesignation = false>
         [[nodiscard]] static bool atomic_copy_value_from(
             const void *context, void *memory, const ValueView &source,
@@ -264,8 +282,8 @@ namespace hgraph::ts_data_plan_factory_detail
 
             if constexpr (SuppressEqualDesignation)
             {
-                if (tracking->last_modified_time != MIN_DT && layout->value_binding.ops_ref().equals(
-                        atomic_value_memory(context, memory), source.data())) { return false; }
+                if (tracking->last_modified_time != MIN_DT &&
+                    repeats_designation(context, memory, source.data())) { return false; }
             }
 
             if constexpr (InvalidatePythonCache)
@@ -277,6 +295,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 atomic_mutable_value_memory(context, memory),
                 source.binding(),
                 source.data());
+            if constexpr (SuppressEqualDesignation) { release_expired_designation_peers(context, memory); }
             return first_for_time;
         }
 
@@ -313,8 +332,8 @@ namespace hgraph::ts_data_plan_factory_detail
 
             if constexpr (SuppressEqualDesignation)
             {
-                if (tracking->last_modified_time != MIN_DT && layout->value_binding.ops_ref().equals(
-                        atomic_value_memory(context, memory), source.data())) { return false; }
+                if (tracking->last_modified_time != MIN_DT &&
+                    repeats_designation(context, memory, source.data())) { return false; }
             }
 
             if constexpr (InvalidatePythonCache)
@@ -326,6 +345,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 atomic_mutable_value_memory(context, memory),
                 source.binding(),
                 const_cast<void *>(source.data()));
+            if constexpr (SuppressEqualDesignation) { release_expired_designation_peers(context, memory); }
             return first_for_time;
         }
 
