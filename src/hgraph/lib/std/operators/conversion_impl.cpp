@@ -1,6 +1,14 @@
 #include <hgraph/lib/std/operators/impl/conversion_impl.h>
 
+// The fetched simdjson is not a system include (#2107), so MSVC /W4 reports
+// warnings inside its headers. Quiet them for this include only.
+#if defined(_MSC_VER)
+#pragma warning(push, 0)
+#endif
 #include <simdjson.h>
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 namespace hgraph::stdlib
 {
