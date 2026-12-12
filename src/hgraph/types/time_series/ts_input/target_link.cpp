@@ -1475,7 +1475,7 @@ namespace hgraph::detail
             if (sampled) { last_sample_time = time; }
             structural_publish_sampled_transition(*this, time, sampled);
             record_target_modified(time);
-            if (active(nullptr)) { state_.scheduling_notifier.notify(time); }
+            if (target_link_has_active_path(this)) { state_.scheduling_notifier.notify(time); }
         }
         else { structural_suppress_unpublished_withdrawal(*this, time); }
     }
@@ -1593,7 +1593,7 @@ namespace hgraph::detail
         last_sample_time = modified_time;
         structural_ops_->publish_sampled_transition(*this, modified_time, true);
         record_target_modified(modified_time);
-        if (active(nullptr)) { state_.scheduling_notifier.notify(modified_time); }
+        if (target_link_has_active_path(this)) { state_.scheduling_notifier.notify(modified_time); }
         // A link showing this one shows the same producer, so it reads the
         // same sample.
         structural_ops().followers_list(*this).for_each([&](SlotObserver *observer) {
@@ -1714,8 +1714,9 @@ namespace hgraph::detail
             structural_ops_->cancel_transition(*this, modified_time);
         if (!previous_producer.same_as(producer)) { structural_ops_->producer_changed(*this, modified_time); }
         const bool current_valid = sampled && (tracked ? producer.view(modified_time).valid() : output.valid());
-        if (sampled && !cancelled && (current_valid || previous_was_valid ||
-                                     (tracked && prior_was_published(*this, modified_time))))
+        const bool publish = sampled && !cancelled &&
+                             (current_valid || previous_was_valid || (tracked && prior_was_published(*this, modified_time)));
+        if (publish)
         {
             if (current_valid) { last_sample_time = modified_time; }
             structural_ops_->publish_sampled_transition(*this, modified_time, current_valid);
@@ -1723,7 +1724,9 @@ namespace hgraph::detail
         }
         else if (tracked && sampled && !cancelled) { suppress_unpublished_withdrawal(*this, modified_time); }
         rollback.release();
-        return !cancelled;
+        // The view only schedules a sampled bind that published a transition.
+        // A move between two unpublished producers just updates the route.
+        return publish;
     }
 
     void TSInputTargetLinkStorage::unbind(DateTime evaluation_time)
@@ -1752,11 +1755,8 @@ namespace hgraph::detail
         {
             structural_ops_->publish_sampled_transition(*this, modified_time, false);
             if (tracks_keyed_producer()) { record_target_modified(modified_time); }
-            else
-            {
-                tracking.observers.notify(modified_time);
-                if (active(nullptr)) { state_.scheduling_notifier.notify(modified_time); }
-            }
+            else { tracking.observers.notify(modified_time); }
+            if (target_link_has_active_path(this)) { state_.scheduling_notifier.notify(modified_time); }
         }
         else if (!cancelled) { suppress_unpublished_withdrawal(*this, modified_time); }
         // A non-keyed withdrawal is complete: the record served the cycle

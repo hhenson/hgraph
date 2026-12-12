@@ -80,10 +80,16 @@ restored before it.
 
 A re-pointed follower does what a rebind of that link does. It moves its tick
 subscription, its key-set and slot observers and its active paths, keys and
-structure observations to the new producer, and it notifies the scheduling
-notifier of a locally active root, so a move between two idle published
-producers still wakes an active consumer. A follower re-pointed to nothing
-has withdrawn: it records removals and is never marked sampled.
+structure observations to the new producer. A published move or resample
+wakes the consumer if any path on the link is active, even when only a
+descendant is active and both producers are idle. Ordinary ticks still
+follow the individual path subscriptions.
+
+When the follower loses a published value, it records the withdrawal on
+the link without marking it sampled. The stamp notifies observers and the
+assembled parent and keeps the cycle record available for a return to the
+original producer (P6). A keyed follower reports removals. A non-keyed
+follower reads unmodified and contributes no entry to a fixed-list delta.
 See `TS-17`_, `REF-DICTIONARY-RETARGET`_ and `REF-WITHDRAWAL`_.
 
 The follower list is walked safely against change during the walk: a

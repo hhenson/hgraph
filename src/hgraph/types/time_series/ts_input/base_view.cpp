@@ -1,6 +1,8 @@
 #include <hgraph/types/time_series/ts_input/base_view.h>
 #include <hgraph/types/time_series/ts_input/impl/reference_publication.h>
 
+#include "target_link_ops.h"
+
 #include <hgraph/runtime/graph.h>
 #include "../ts_data/ownership.h"
 #include <hgraph/runtime/node.h>
@@ -1582,7 +1584,7 @@ namespace hgraph
             throw std::logic_error("TSInputView::bind_output requires a peered target-link input view");
         }
         const bool was_bound = bound();
-        const bool was_active = active();
+        const bool was_active = detail::target_link_has_active_path(data_.link_storage());
         const bool source_valid = output.valid();
         data_.bind_target(output);
         if (was_active && scheduling_notifier_ != nullptr && evaluation_time_ != MIN_DT &&
@@ -1609,12 +1611,9 @@ namespace hgraph
             throw std::logic_error(
                 "TSInputView::bind_output_sampled requires a peered target-link input view");
         }
-        const bool was_bound = bound();
-        const bool was_active = active();
-        const bool source_valid = output.valid();
+        const bool was_active = detail::target_link_has_active_path(data_.link_storage());
         const bool notify = data_.bind_target_sampled(output, modified_time);
-        if (notify && was_active && scheduling_notifier_ != nullptr &&
-            (was_bound || source_valid || valid()))
+        if (notify && was_active && scheduling_notifier_ != nullptr)
         {
             scheduling_notifier_->notify(modified_time);
         }
@@ -1626,13 +1625,9 @@ namespace hgraph
         {
             throw std::logic_error("TSInputView::unbind_output requires a peered target-link input view");
         }
-        const bool was_valid = valid();
-        const bool was_active = active();
+        // The link schedules its active paths once when it publishes the
+        // withdrawal. Teardown and cancelled moves stay silent.
         data_.unbind_target(evaluation_time_);
-        if (was_active && was_valid && scheduling_notifier_ != nullptr && evaluation_time_ != MIN_DT)
-        {
-            scheduling_notifier_->notify(evaluation_time_);
-        }
     }
 
     void TSInputView::make_active()

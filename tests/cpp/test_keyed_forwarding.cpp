@@ -106,6 +106,32 @@ namespace
         }
     };
 
+    struct WatchFirstPosition
+    {
+        static void eval(In<"items", TSL<N>> items, Out<N> out) {
+            // Wait for the switch's first producer before projecting the list.
+            auto first = items[0];
+            items.make_passive();
+            first.make_active();
+            out.set(first.value());
+        }
+    };
+
+    struct WatchSwitchedPosition
+    {
+        static Port<N> compose(Wiring &w, Port<N> choice, Port<TSL<N>> a, Port<TSL<N>> b) {
+            return wire<WatchFirstPosition>(w, ForwardingMux<TSL<N>>::compose(w, choice, a, b));
+        }
+    };
+
+    TEST_CASE("A switch wakes a single active list position on an idle retarget", "[forwarding-withdrawal]") {
+        stdlib::register_standard_operators();
+        const auto left  = values<Value>(dynamic_list_delta<N>({{0, 10}, {1, 20}}, {}, 2));
+        const auto right = values<Value>(dynamic_list_delta<N>({{0, 30}, {1, 40}}, {}, 2), none, dynamic_list_delta<N>({{1, 41}}),
+                                         dynamic_list_delta<N>({{0, 31}}));
+        CHECK_OUTPUT(eval_node<WatchSwitchedPosition>(values<Int>(0, 1), left, right), values<Int>(10, 30, none, 31));
+    }
+
     template <typename T> struct OuterAfterInnerGraph
     {
         static Port<T> compose(Wiring &w, Port<N> inner_choice, Port<N> outer_choice, Port<T> a, Port<T> empty_or_other,

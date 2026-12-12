@@ -406,8 +406,10 @@ namespace hgraph::detail
         {
             if (sampled) { last_sample_time = time; }
             forwarding_publish_sampled_transition(*this, time, sampled);
-            if (sampled) { record_target_modified(time); }
-            if (active(nullptr)) { state_.scheduling_notifier.notify(time); }
+            // A withdrawal stamps the move for observers, the parent and
+            // same-cycle cancellation, even though it has no sampled value.
+            record_target_modified(time);
+            if (target_link_has_active_path(this)) { state_.scheduling_notifier.notify(time); }
         }
         else { forwarding_suppress_unpublished_withdrawal(*this, time); }
     }
