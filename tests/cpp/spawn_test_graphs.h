@@ -613,9 +613,10 @@ namespace
         static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> input)
         {
             std::array arguments{input_arg(input.erased())};
-            auto config = process_config(1);
-            config.worker_timeout = std::chrono::milliseconds{500};
-            wire_spawn(w, pipeline_({test_stage<Child>()}), arguments, config);
+            // worker_timeout covers worker startup as well as each cycle, so it
+            // must not be shorter than the suite's deadline: a slow start would
+            // then fail before the child behaviour under test runs (#2108).
+            wire_spawn(w, pipeline_({test_stage<Child>()}), arguments, process_config(1));
             return input;
         }
     };

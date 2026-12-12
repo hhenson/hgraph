@@ -240,9 +240,12 @@ TEST_CASE("spawn: crashed and unresponsive processes fail within the configured 
 {
     prepare();
     auto before = std::chrono::steady_clock::now();
-    CHECK_THROWS((eval_node<ProcessFailureGraph<Crash>>(values<Int>(1, 2))));
-    CHECK_THROWS((eval_node<ProcessFailureGraph<Hang>>(values<Int>(1, 2))));
-    CHECK(std::chrono::steady_clock::now() - before < std::chrono::seconds{10});
+    CHECK_THROWS_WITH((eval_node<ProcessFailureGraph<Crash>>(values<Int>(1, 2))),
+                      Catch::Matchers::ContainsSubstring("worker process exited before replying"));
+    CHECK_THROWS_WITH((eval_node<ProcessFailureGraph<Hang>>(values<Int>(1, 2))),
+                      Catch::Matchers::ContainsSubstring("worker deadline exceeded"));
+    // Below Hang's sleep: the hung worker was terminated, not waited for.
+    CHECK(std::chrono::steady_clock::now() - before < std::chrono::seconds{30});
 }
 
 TEST_CASE("spawn: start and stop failures cross the process boundary", "[spawn]")
