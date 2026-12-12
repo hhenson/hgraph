@@ -613,9 +613,14 @@ TEST_CASE("containers of an aggregate without operator== convert and lift", "[na
     const std::vector<std::vector<Plain>> nested{{Plain{1}, Plain{2}}, {}};
     const auto back = round_trip(nested);
     REQUIRE(back.size() == 2);
-    CHECK(back[0].size() == 2);
+    REQUIRE(back[0].size() == 2);
+    REQUIRE(back[1].empty());
+    CHECK(back[0][0].x == 1);
     CHECK(back[0][1].x == 2);
     const auto keyed = round_trip(std::map<Int, std::vector<Plain>>{{3, {Plain{4}}}});
+    REQUIRE(keyed.size() == 1);
+    REQUIRE(keyed.contains(3));
+    REQUIRE(keyed.at(3).size() == 1);
     CHECK(keyed.at(3).front().x == 4);
     static_cast<void>(scalar_descriptor<WiredFn>::value_meta());
     CHECK_OUTPUT(eval_node<LiftedPlains>({1, 3}), {1, 6});

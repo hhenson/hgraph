@@ -2,6 +2,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <utility>
+#include <vector>
+
 namespace
 {
     struct SelectorConfig { hgraph::Int key; };
@@ -175,6 +178,64 @@ namespace
             out.set(indices[static_cast<std::size_t>(current)]);
             step.set(current + 1);
             if (current + 1 < static_cast<Int>(indices.size())) { scheduler.schedule(now + MIN_TD); }
+        }
+    };
+
+    // Populates two elements once, then ticks single elements while the list
+    // keeps its size. Cycles 1 and 4 leave the list untouched.
+    struct ScriptedSteadyNumbers
+    {
+        static constexpr bool schedule_on_start = true;
+        static void eval(Out<GrowingNumbers> out, State<Int> step, NodeScheduler scheduler, DateTime now)
+        {
+            const Int current = step.get();
+            step.set(current + 1);
+            switch (current)
+            {
+                case 0:
+                    out.resize(2);
+                    out[0].set(Int{10});
+                    out[1].set(Int{20});
+                    break;
+                case 2: out[0].set(Int{11}); break;
+                case 3: out[1].set(Int{21}); break;
+                case 5: out[1].set(Int{22}); break;
+                default: break;
+            }
+            if (current < 5) { scheduler.schedule(now + MIN_TD); }
+        }
+    };
+
+    // Publishes only when the index changes.
+    struct ScriptedIndexChanges
+    {
+        static constexpr bool schedule_on_start = true;
+        static void eval(Out<Number> out, State<Int> step, NodeScheduler scheduler, DateTime now)
+        {
+            const Int current = step.get();
+            step.set(current + 1);
+            if (current == 0) { out.set(Int{0}); }
+            else if (current == 1) { out.set(Int{1}); }
+            else if (current == 4) { out.set(Int{-2}); }
+            if (current < 4) { scheduler.schedule(now + MIN_TD); }
+        }
+    };
+
+    struct RecordSelectedWakes
+    {
+        static inline std::vector<std::pair<Int, Int>> values{};  // (cycle, value)
+        static void eval(In<"item", Number> item, DateTime now)
+        {
+            values.emplace_back(static_cast<Int>((now - MIN_ST) / MIN_TD), item.value());
+        }
+    };
+
+    struct RecordListWakes
+    {
+        static inline std::vector<Int> cycles{};
+        static void eval(In<"items", GrowingNumbers>, DateTime now)
+        {
+            cycles.push_back(static_cast<Int>((now - MIN_ST) / MIN_TD));
         }
     };
 
@@ -471,6 +532,34 @@ TEST_CASE("generated front end projects growing TSL with live index including ne
     // Tick 4: size 1 (elem0=11), index 1 -> out of range (-1)
     // Tick 5: size 2 (elem0=11, elem1=77), index -1 -> 77
     REQUIRE(RecordOptionalNumber::values == std::vector<Int>{-1, -1, 20, 11, -1, 77});
+}
+
+TEST_CASE("generated front end live index wakes on an index-only change and ignores deselected elements")
+{
+    RecordSelectedWakes::values.clear();
+    RecordListWakes::cycles.clear();
+
+    Wiring wiring;
+    auto list = wire<ScriptedSteadyNumbers>(wiring);
+    auto index = wire<ScriptedIndexChanges>(wiring);
+    auto selected = tsl_element(list, index);
+
+    // Each sink is driven by its one port only; no clock wakes it.
+    wire<RecordSelectedWakes>(wiring, selected);
+    wire<RecordListWakes>(wiring, list);
+
+    GraphExecutorBuilder builder;
+    builder.graph_builder(std::move(wiring).finish()).start_time(MIN_ST).end_time(MIN_ST + 10 * MIN_TD);
+    auto executor = builder.make_executor();
+    executor.view().run();
+
+    // Cycles 1 and 4 change the index alone; cycle 4 uses a negative index.
+    REQUIRE(RecordListWakes::cycles == std::vector<Int>{0, 2, 3, 5});
+    // Cycle 0: index 0 -> 10. Cycle 1: index 1 -> 20. Cycle 2: element 0 is
+    // deselected -> quiet. Cycle 3: element 1 -> 21. Cycle 4: index -2 -> 11.
+    // Cycle 5: element 1 is deselected -> quiet.
+    REQUIRE(RecordSelectedWakes::values ==
+            std::vector<std::pair<Int, Int>>{{0, 10}, {1, 20}, {3, 21}, {4, 11}});
 }
 
 TEST_CASE("generated front end projects structured, nested growing, and REF-element growing TSLs")
