@@ -211,9 +211,15 @@ write of a cycle. The alternative therefore observes every reference leaf as
 well as the root: a leaf's notification follows its own write, so each
 retargeted child is sampled with its new reference in the cycle it changes
 (runtime spec TS-17). Re-applying an unchanged reference is a no-op, so the
-root's earlier refresh is harmless. Behind a forwarding source the observed
-leaves are those of its current target; the root notification, which a
-target change also raises, re-observes them when the target changes.
+root's earlier refresh is harmless. A fixed container reached through a
+forwarding link, whether the source itself or a child of a non-forwarding
+source (a nested-graph boundary), shows the leaves of its current target. The
+alternative records the container each fixed node resolved to when it
+collected the leaves; the root notification, which a target change also
+raises, compares that route and re-observes the leaves when any container on
+it moved or an observed leaf was destroyed. A container behind an unbound
+forwarding link has no children: its projected children read as unbound, and
+its leaves are observed once the link binds.
 
 **SIGNAL input compatibility.** In input position, ``SIGNAL`` follows the same
 rule as ordinary node / graph wiring: an ``In<..., SIGNAL>`` or ``Port<SIGNAL>``

@@ -204,10 +204,18 @@ unsubscribes from the remaining forwarding peers and tears down the
 whole endpoint, as at stop. After rebinding, the subscriber rereads the
 current reference because a child rebind can invalidate a sibling's
 peer. A live forwarding output stays observed while its current target
-is unavailable, so its next retarget wakes the subscriber. In an
-interior from-``REF`` alternative, leaf invalidation also clears the
-cached root identity so a rebuilt bundle or list at the same address
-gets fresh leaf subscriptions.
+is unavailable, so its next retarget wakes the subscriber. An interior
+from-``REF`` alternative over a fixed ``TSL`` or ``TSB`` of references
+also observes each reference leaf (see ``operators.rst``, "A structure of
+references refreshes per leaf"). It records the container every fixed
+plan node resolved to, through forwarding links at any depth, and
+re-collects the leaves on the root notification when one of those
+containers moved or an observed leaf was invalidated, since a rebuilt
+bundle or list can reuse the same address. A fixed container behind an
+unbound forwarding link is unavailable rather than an error: the
+interior projection unbinds its children, identity compares against the
+unbound tree, and checkpoint restore reads its children as unbound.
+Binding the link re-applies the projection and observes its leaves.
 
 The target endpoint is not necessarily a single link. A
 ``TimeSeriesReference`` can describe a non-peered structure whose
