@@ -113,7 +113,17 @@ TSW intentionally uses ``all_valid`` for minimum-window readiness instead.
     run, callbacks receive
     ``source_invalidated``, and the detached storage is reclaimed after the
     outermost pass. This path performs no allocation and observers must not
-    use ordinary unsubscribe against the invalidating source.
+    use ordinary unsubscribe against the invalidating source. An input's
+    scheduling notifiers (the target link's shared notifier and the
+    per-path notifier of an input-owned active path) answer
+    ``source_invalidated`` by forgetting the observed and resolved handles
+    of exactly the active paths that observed the invalidating record, and
+    keep the path's activity and every other path's subscription. A later
+    teardown then has no dead handle to release through, and keyed
+    teardown (``unsubscribe_key``) only releases a registration that is
+    still present (``contains_key``). ``TSInput`` copy assignment, move
+    assignment and construction from a plan release the activity tree before
+    the data it observes is replaced (hgraph#2056).
 
 ``TSDataLayout``
     The common layout prefix for every TSData kind. It records only the

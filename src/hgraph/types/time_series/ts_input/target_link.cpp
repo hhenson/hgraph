@@ -173,7 +173,13 @@ namespace hgraph::detail
             auto view = node.observed.data_view();
             if (node.observation_kind == TSInputObservationKind::Key)
             {
-                view.unsubscribe_key(node.key.view(), &notifier);
+                // The key bucket is gone once the source invalidated or the
+                // key was never registered: nothing to release then.
+                if (view.valid() && view.tracking().observers.contains_key(node.key.view(), &notifier))
+                {
+                    [[maybe_unused]] auto unsubscribe_observer =
+                        make_scope_exit<true>([&] { view.unsubscribe_key(node.key.view(), &notifier); });
+                }
                 return;
             }
             if (view.valid() && view.tracking().observers.contains(&notifier))
@@ -1064,8 +1070,14 @@ namespace hgraph::detail
         if (target_ != nullptr) { target_->notify(modified_time); }
     }
 
+    void TSInputTargetLinkState::SchedulingNotifier::source_invalidated(const TSDataTracking *source) noexcept
+    {
+        if (state_ != nullptr) { state_->clear_active_observed(source); }
+    }
+
     TSInputTargetLinkState::TSInputTargetLinkState(TSInputTargetLinkStorage &owner) noexcept
-        : owner(&owner)
+        : owner(&owner),
+          scheduling_notifier(*this)
     {
     }
 
@@ -1167,9 +1179,14 @@ namespace hgraph::detail
     {
         auto previous = tracking_source();
         if (!previous.bound()) { return; }
+        const auto view = previous.data_view();
+        if (!view.valid()) { return; }
         if (tracks_key)
-            previous.data_view().unsubscribe_key(active_root()->key.view(), this);
-        else { previous.data_view().unsubscribe(this); }
+        {
+            if (view.tracking().observers.contains_key(active_root()->key.view(), this))
+                view.unsubscribe_key(active_root()->key.view(), this);
+        }
+        else if (view.tracking().observers.contains(this)) { view.unsubscribe(this); }
     }
 
     void TSInputTargetLinkState::source_invalidated(const TSDataTracking *source) noexcept
@@ -1191,6 +1208,25 @@ namespace hgraph::detail
     void TSInputTargetLinkState::clear_active_observed() noexcept
     {
         if (active_root_node) { active_root_node->clear_observed(); }
+    }
+
+    void TSInputTargetLinkState::clear_active_observed(const TSDataTracking *source) noexcept
+    {
+        if (active_root_node == nullptr || source == nullptr) { return; }
+        // The observer set that reported the invalidation has already dropped
+        // every entry, so a matching node forgets its handles without
+        // unsubscribing: nothing is left to release, and the dead handle
+        // must not be dereferenced by a later teardown.
+        const auto clear = [&](auto &&self, TSInputTargetActiveNode &node) noexcept -> void {
+            if (node.resolved.tracking == source)
+            {
+                node.scheduling_subscribed = false;
+                node.observed.reset();
+                node.resolved = {};
+            }
+            node.children.for_each([&](std::size_t, TSInputTargetActiveNode &child) { self(self, child); });
+        };
+        clear(clear, *active_root_node);
     }
 
     void TSInputTargetLinkState::unsubscribe_active_tree() noexcept
