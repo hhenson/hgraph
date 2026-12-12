@@ -357,6 +357,19 @@ needed again, construct a new value builder or copy the resulting
 This keeps compact container storage immutable after construction
 while still letting callers build a value in stages.
 
+**A builder publishes only values its schema admits.** A ``ListBuilder``
+given a fixed-extent result schema -- ``List[T, N]``, including the fixed
+empty list -- refuses to build any length but ``N``, and so does
+``build(target)`` for a fixed target; the refused builder stays unbuilt, so
+the caller may finish the list. An unbounded list takes any length
+(hgraph#2024). The binary codec holds the same invariants on input, before it
+reads an element: every list reader -- the field-wise form and the ``Fast``
+and ``Compact`` atom and row readers -- refuses a count other than a fixed
+list's extent, and every set and map reader, field-wise included, refuses a
+repeated element or key, whether the repeated key's value is set or unset
+(hgraph#2025). The wire format is unchanged: a fixed list is still written
+as its count and its elements.
+
 **Built storage is given to the ``Value``, not copied into it.** ``build()``
 hands its storage over through ``Value(binding, storage, Value::AdoptStorage{})``,
 which move-constructs the payload. ``Value(binding, source)`` copies, and a

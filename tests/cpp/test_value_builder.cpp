@@ -647,3 +647,55 @@ TEST_CASE("compact containers convert elements between polymorphic realizations"
     check_conversion(inline_values, *pooled_realization);
     check_conversion(pooled_values, *inline_realization);
 }
+
+TEST_CASE("list builders publish only the extent a fixed list declares", "[value-builders]")
+{
+    using namespace hgraph;
+
+    // hgraph#2024: a fixed list has exactly its extent, so a builder given one
+    // refuses to publish any other length -- and stays usable, so the caller
+    // may finish the list. An unbounded list takes any length.
+    auto       &registry = TypeRegistry::instance();
+    const auto *int_meta = scalar_descriptor<Int>::value_meta();
+    const auto  element = ValuePlanFactory::instance().type_for(int_meta);
+    const auto *fixed_zero = registry.fixed_list(int_meta, 0);
+    const auto *fixed_two = registry.fixed_list(int_meta, 2);
+    const auto *unbounded = registry.list(int_meta);
+    REQUIRE(fixed_zero->is_fixed_size());
+    REQUIRE_FALSE(unbounded->is_fixed_size());
+
+    ListBuilder empty{element, *fixed_zero};
+    CHECK(empty.build().as_list().size() == 0);
+
+    ListBuilder overfull_empty{element, *fixed_zero};
+    overfull_empty.push_back(Int{1});
+    CHECK_THROWS_AS(overfull_empty.build(), std::invalid_argument);
+
+    for (const std::size_t count : {std::size_t{0}, std::size_t{1}, std::size_t{3}})
+    {
+        ListBuilder wrong{element, *fixed_two};
+        for (std::size_t index = 0; index < count; ++index) { wrong.push_back(Int{static_cast<Int>(index)}); }
+        CHECK_THROWS_AS(wrong.build_storage(), std::invalid_argument);
+    }
+
+    ListBuilder fixed{element, *fixed_two};
+    fixed.push_back(Int{1});
+    CHECK_THROWS_AS(fixed.build(), std::invalid_argument);
+    fixed.push_back(Int{2});
+    const Value two = fixed.build();
+    REQUIRE(two.as_list().size() == 2);
+    CHECK(two.as_list().at(1).checked_as<Int>() == Int{2});
+
+    // An unschemed builder publishes an unbounded list, but it may not be
+    // materialised into a fixed target of another length.
+    ListBuilder untyped{element};
+    untyped.push_back(Int{1});
+    CHECK_THROWS_AS(untyped.build(ValuePlanFactory::instance().type_for(fixed_two)), std::invalid_argument);
+
+    for (const std::size_t count : {std::size_t{0}, std::size_t{1}, std::size_t{5}})
+    {
+        ListBuilder any{element, *unbounded};
+        for (std::size_t index = 0; index < count; ++index) { any.push_back(Int{static_cast<Int>(index)}); }
+        CHECK(any.build().as_list().size() == count);
+    }
+}

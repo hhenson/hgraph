@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -626,4 +627,56 @@ TEST_CASE("binary profiles: framed work limits saturate and retain explicit host
     BinaryReader reader{bytes, 0, binary_decode_limits_for_bytes(bytes.size())};
     CHECK_THROWS_WITH(bind_binary_converter(schema).read(reader),
                       Catch::Matchers::ContainsSubstring("work limit exceeded"));
+}
+
+TEST_CASE("binary profiles: a list count must match a fixed extent under every reader", "[binary-profiles]")
+{
+    // hgraph#2024. A fixed list's wire form is the unbounded list's -- count,
+    // then the elements -- so the count is the writer's claim, and a fixed
+    // list refuses any count but its extent before it reads an element. Each
+    // profile has its own reader for a list of atoms and a list of rows, and
+    // the field-wise form (revision 0) one more: all of them are asked.
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<Int>("int");
+    const auto *rows = row_schema();
+    struct Form
+    {
+        BinaryProfile profile;
+        std::uint8_t  revision;
+    };
+    const std::vector<Form> forms{
+        {BinaryProfile::Compact, 0},
+        {BinaryProfile::Fast, binary_profile_revision(BinaryProfile::Fast)},
+        {BinaryProfile::Compact, binary_profile_revision(BinaryProfile::Compact)},
+    };
+    for (const auto *element : {integer, rows})
+    {
+        for (const std::size_t written : {std::size_t{0}, std::size_t{1}, std::size_t{2}, std::size_t{3}})
+        {
+            const Value source = element == integer ? int_list(written) : row_list(written);
+            for (const auto &form : forms)
+            {
+                std::string bytes;
+                bind_binary_converter(source.view().schema(), form.profile, form.revision).write(source.view(), bytes);
+                for (const std::optional<std::size_t> extent : {std::optional<std::size_t>{}, std::optional<std::size_t>{0},
+                                                                std::optional<std::size_t>{2}})
+                {
+                    const auto *schema = extent.has_value() ? registry.fixed_list(element, *extent) : registry.list(element);
+                    const auto  reader_for = bind_binary_converter(schema, form.profile, form.revision);
+                    BinaryReader reader{bytes};
+                    if (!extent.has_value() || *extent == written)
+                    {
+                        const Value decoded = reader_for.read(reader);
+                        CHECK(reader.remaining() == 0);
+                        CHECK(decoded.view().schema() == schema);
+                        CHECK(decoded.as_list().size() == written);
+                    }
+                    else
+                    {
+                        CHECK_THROWS_WITH(reader_for.read(reader), Catch::Matchers::ContainsSubstring("fixed extent"));
+                    }
+                }
+            }
+        }
+    }
 }

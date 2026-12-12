@@ -19,6 +19,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -414,9 +415,14 @@ namespace hgraph
         [[nodiscard]] std::size_t size() const noexcept { return accumulator_.size(); }
         [[nodiscard]] bool        empty() const noexcept { return accumulator_.empty(); }
 
+        /** Publish the accumulated elements. A builder given a fixed-extent
+            ``result_schema`` refuses any other length -- including a fixed
+            empty list given an element -- and stays unbuilt, so a list never
+            claims an extent its storage lacks (hgraph#2024). */
         [[nodiscard]] ListStorage build_storage()
         {
             ensure_not_built();
+            if (result_schema_ != nullptr) { ensure_extent(*result_schema_); }
             auto elements = accumulator_.release();
             ListStorage storage{
                 ListStorage::AdoptElementsTag{}, element_binding_, elements.bytes,
@@ -449,6 +455,14 @@ namespace hgraph
                 throw std::invalid_argument(
                     "ListBuilder target binding must be bound");
             }
+            // The target's extent binds too: a fixed target is never handed a
+            // list of another length to materialise.
+            if (const auto *target = target_binding.schema();
+                target != nullptr && target->try_value_kind() == ValueTypeKind::List)
+            {
+                ensure_not_built();
+                ensure_extent(*target);
+            }
             const auto owning_binding = value_owning_type(target_binding);
             Value source = build();
             if (source.binding() == owning_binding) { return source; }
@@ -464,6 +478,17 @@ namespace hgraph
         void ensure_not_built() const
         {
             if (built_) { throw std::logic_error("ListBuilder is single-use"); }
+        }
+
+        void ensure_extent(const ValueTypeMetaData &schema) const
+        {
+            if (!schema.is_fixed_size()) { return; }
+            if (accumulator_.size() != schema.fixed_size)
+            {
+                throw std::invalid_argument("ListBuilder holds " + std::to_string(accumulator_.size()) +
+                                            " elements for a fixed list of extent " +
+                                            std::to_string(schema.fixed_size));
+            }
         }
 
         ValueTypeRef element_binding_{nullptr};

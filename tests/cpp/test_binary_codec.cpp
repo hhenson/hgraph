@@ -482,3 +482,50 @@ TEST_CASE("binary codec: default and moved-from converters refuse safely")
     BinaryReader again{bytes};
     CHECK(source.read(again).view().checked_as<Int>() == 42);
 }
+
+TEST_CASE("binary codec: field-wise sets and maps refuse a repeated element or key")
+{
+    // hgraph#2025. The block readers already refuse a repeat; the field-wise
+    // reader (revision 0) used to collapse it into one element, or replace
+    // the first entry, or fail inside the builder when the repeat was unset.
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<Int>("int");
+    const auto  atom = [](Int value) { return to_binary_string(Value{value}.view()); };
+
+    const auto *set = registry.set(integer);
+    std::string set_bytes;
+    write_varint(2, set_bytes);
+    set_bytes += atom(5);
+    set_bytes += atom(5);
+    CHECK_THROWS_WITH(from_binary_string(set, set_bytes), Catch::Matchers::ContainsSubstring("set repeats an element"));
+    std::string distinct;
+    write_varint(2, distinct);
+    distinct += atom(5);
+    distinct += atom(6);
+    CHECK(from_binary_string(set, distinct).view().as_set().size() == 2);
+
+    // A key repeated with its value set or unset either time.
+    const auto *map = registry.map(integer, integer);
+    const auto  entry = [&](std::string &out, Int key, bool present) {
+        out += atom(key);
+        out.push_back(present ? '\1' : '\0');
+        if (present) { out += atom(key * 10); }
+    };
+    for (const bool first : {true, false})
+    {
+        for (const bool second : {true, false})
+        {
+            std::string bytes;
+            write_varint(2, bytes);
+            entry(bytes, 3, first);
+            entry(bytes, 3, second);
+            CHECK_THROWS_WITH(from_binary_string(map, bytes), Catch::Matchers::ContainsSubstring("map repeats a key"));
+
+            std::string unique;
+            write_varint(2, unique);
+            entry(unique, 3, first);
+            entry(unique, 4, second);
+            CHECK(from_binary_string(map, unique).view().as_map().size() == 2);
+        }
+    }
+}
