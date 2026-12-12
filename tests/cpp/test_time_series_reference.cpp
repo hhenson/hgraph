@@ -1667,6 +1667,79 @@ TEST_CASE("TimeSeriesReference: same-cycle interior-REF resurrection eagerly res
     after_new_target_tick.as_dict().key_set().data_view().as_set().unsubscribe_slot_observer(&observer);
 }
 
+TEST_CASE("TimeSeriesReference: interior from-REF link children expire with their removed slot",
+          "[reference][expiry]")
+{
+    // hgraph#2065: a from-REF dictionary's children are non-keyed target
+    // links. Removing the slot that holds one stops it, and from the next
+    // cycle the link is expired whatever it showed: a saved REF to it names no
+    // endpoint, even though the producer lives on. A live slot's link, bound or
+    // unbound, stays an endpoint.
+    using namespace hgraph;
+    auto       &registry         = TypeRegistry::instance();
+    const auto *integer          = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts               = registry.ts(integer);
+    const auto *ref              = registry.ref(ts);
+    const auto *source_schema    = registry.tsd(integer, ref);
+    const auto *requested_schema = registry.tsd(integer, ts);
+
+    TSOutput target{ts};
+    TSOutput source{source_schema};
+    const auto [t1, t2, t3] = sequential_times<3>();
+    Value bound_key{std::int32_t{1}};
+    Value unbound_key{std::int32_t{2}};
+    Value kept_key{std::int32_t{3}};
+    Value kept_unbound_key{std::int32_t{4}};
+    set_output_value(target, 11, t1);
+    {
+        auto  source_data = source.data_view();
+        auto  mutation    = source_data.as_dict().begin_mutation(t1);
+        Value peered{TimeSeriesReference{target.view(t1)}};
+        Value empty{TimeSeriesReference::empty(ts)};
+        REQUIRE(mutation.at(bound_key.view()).begin_mutation(t1).copy_value_from(peered.view()));
+        REQUIRE(mutation.at(unbound_key.view()).begin_mutation(t1).copy_value_from(empty.view()));
+        REQUIRE(mutation.at(kept_key.view()).begin_mutation(t1).copy_value_from(peered.view()));
+        REQUIRE(mutation.at(kept_unbound_key.view()).begin_mutation(t1).copy_value_from(empty.view()));
+    }
+
+    auto handle       = source.view(t1).binding_for(*requested_schema);
+    auto initial_view = handle.view(t1);
+    auto initial      = initial_view.as_dict();
+    REQUIRE(initial.at(bound_key.view()).forwarding());
+    REQUIRE(initial.at(bound_key.view()).forwarding_bound());
+    REQUIRE(initial.at(unbound_key.view()).forwarding());
+    REQUIRE_FALSE(initial.at(unbound_key.view()).forwarding_bound());
+    TimeSeriesReference saved_bound{initial.at(bound_key.view())};
+    TimeSeriesReference saved_unbound{initial.at(unbound_key.view())};
+    TimeSeriesReference saved_kept{initial.at(kept_key.view())};
+    TimeSeriesReference saved_kept_unbound{initial.at(kept_unbound_key.view())};
+    REQUIRE(saved_bound.is_valid(t1));
+    REQUIRE(saved_kept.is_valid(t1));
+
+    {
+        auto source_data = source.data_view();
+        auto mutation    = source_data.as_dict().begin_mutation(t2);
+        REQUIRE(mutation.erase(bound_key.view()));
+        REQUIRE(mutation.erase(unbound_key.view()));
+    }
+    // The producer outlives the slot and ticks again.
+    set_output_value(target, 12, t3);
+    CHECK_FALSE(saved_bound.is_valid(t3));
+    CHECK(saved_kept.is_valid(t3));
+
+    // A from-REF consumer of a saved REF binds only to a live endpoint
+    // (apply_reference_to_from_ref_data asks ts_data_alive_at).
+    const auto follow = [&](const TimeSeriesReference &reference) {
+        TSOutput ref_output{ref};
+        set_output_reference(ref_output, reference, t3);
+        return ref_output.view(t3).binding_for(*ts).view(t3).forwarding_bound();
+    };
+    CHECK_FALSE(follow(saved_unbound));
+    CHECK(follow(saved_kept_unbound));
+    CHECK_FALSE(follow(saved_bound));
+    CHECK(follow(saved_kept));
+}
+
 TEST_CASE("TimeSeriesReference: same-time resurrected REF identity reconciles before target forwarding")
 {
     using namespace hgraph;
