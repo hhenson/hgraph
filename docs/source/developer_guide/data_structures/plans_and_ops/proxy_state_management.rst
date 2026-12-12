@@ -291,6 +291,19 @@ registers through the ``TSS`` view returned by
    source_dict.key_set().subscribe_slot_observer(&observer);
    source_dict.key_set().unsubscribe_slot_observer(&observer);
 
+A store keeps its slot observers in a one-word ``SlotObserverList``:
+empty, one inline observer, or a heap spill for two or more. A callback
+may re-enter the list that is notifying it: it may add, remove or clear
+observers, and it may destroy or move from the list (for example by
+tearing down the storage that owns it). Removals during a pass leave
+tombstones and additions are not notified until the next pass; compaction
+waits for the outermost pass. The spill records the list that currently
+holds it, and the pass's cleanup reads only that record (hgraph#2069). A
+move hands the spill, and any compaction still owed, to the destination;
+``clear`` or destruction during a pass detaches the spill, and the
+outermost pass frees it. ``TSDataObserverSet`` follows the same rule for
+modification observers (``time_series.rst``).
+
 ``TSDProxy`` follows this pattern internally through its
 ``TSDProxySlotSync`` member. The sync adapter subscribes to the source
 key-set, then forwards source slot events to the proxy storage, which

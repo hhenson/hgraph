@@ -12,6 +12,7 @@
 #include <array>
 #include <chrono>
 #include <iostream>
+#include <memory>
 #include <cstdint>
 #include <functional>
 #include <stdexcept>
@@ -938,6 +939,167 @@ TEST_CASE("slot observers compact nested removals before ordinary removal", "[v2
     CHECK(observers.dynamic_storage_metrics().reserved_bytes == 0);
     observers.remove(&survivor);
     CHECK(observers.empty());
+}
+
+// hgraph#2069: a traversal's cleanup must follow the spill's current owner,
+// never the list object the traversal started from.
+TEST_CASE("slot observer traversal survives destruction of its list", "[v2 slot utils][observers]") {
+    auto                 observers = std::make_unique<SlotObserverList>();
+    CallbackSlotObserver destroyer;
+    CallbackSlotObserver skipped;
+    CallbackSlotObserver tail;
+
+    observers->add(&destroyer);
+    observers->add(&skipped);
+    observers->add(&tail);
+
+    bool remove_first = false;
+    SECTION("plain destruction") {}
+    SECTION("destruction with compaction pending") { remove_first = true; }
+
+    destroyer.insert = [&](std::size_t) {
+        if (remove_first) { observers->remove(&tail); }
+        observers.reset();
+    };
+    observers->notify_insert(1);
+
+    CHECK(destroyer.calls == 1);
+    // Destruction clears the registrations; observers not yet visited are skipped.
+    CHECK(skipped.calls == 0);
+    CHECK(tail.calls == 0);
+    CHECK(observers == nullptr);
+}
+
+TEST_CASE("slot observer traversal hands its spill to a list moved out mid-pass", "[v2 slot utils][observers]") {
+    SlotObserverList     source;
+    SlotObserverList     destination;
+    CallbackSlotObserver mover;
+    CallbackSlotObserver removed;
+    CallbackSlotObserver survivor;
+    CallbackSlotObserver added;
+
+    source.add(&mover);
+    source.add(&removed);
+    source.add(&survivor);
+
+    bool construct = false;
+    SECTION("move assignment") {}
+    SECTION("move construction") { construct = true; }
+
+    std::unique_ptr<SlotObserverList> constructed;
+    SlotObserverList                 *owner = &destination;
+    mover.insert = [&](std::size_t) {
+        if (construct)
+        {
+            constructed = std::make_unique<SlotObserverList>(std::move(source));
+            owner       = constructed.get();
+        }
+        else { destination = std::move(source); }
+        CHECK(source.empty());
+        // Deferred compaction is now owed to the destination.
+        owner->remove(&removed);
+        owner->add(&added);
+    };
+    source.notify_insert(1);
+
+    CHECK(mover.calls == 1);
+    CHECK(removed.calls == 0);
+    CHECK(survivor.calls == 1);
+    CHECK(added.calls == 0);
+    CHECK(source.empty());
+    CHECK(source.dynamic_storage_metrics().reserved_bytes == 0);
+    REQUIRE(owner->size() == 3);
+    CHECK(owner->contains(&mover));
+    CHECK(owner->contains(&survivor));
+    CHECK(owner->contains(&added));
+    CHECK_FALSE(owner->contains(&removed));
+
+    // The destination compacted the tombstone and still owns live storage.
+    mover.insert = {};
+    owner->notify_insert(2);
+    CHECK(mover.calls == 2);
+    CHECK(survivor.calls == 2);
+    CHECK(added.calls == 1);
+    CHECK(removed.calls == 0);
+
+    owner->remove(&mover);
+    owner->remove(&added);
+    CHECK(owner->size() == 1);
+    CHECK(owner->contains(&survivor));
+    CHECK(owner->dynamic_storage_metrics().reserved_bytes == 0);
+}
+
+TEST_CASE("slot observer traversal collapses a moved-out spill on its new owner", "[v2 slot utils][observers]") {
+    SlotObserverList     source;
+    SlotObserverList     destination;
+    CallbackSlotObserver mover;
+    CallbackSlotObserver survivor;
+
+    source.add(&mover);
+    source.add(&survivor);
+
+    mover.insert = [&](std::size_t) {
+        destination = std::move(source);
+        destination.remove(&mover);
+    };
+    source.notify_insert(1);
+
+    CHECK(survivor.calls == 1);
+    REQUIRE(destination.size() == 1);
+    CHECK(destination.contains(&survivor));
+    // Compaction collapsed the spill to the inline single-observer form.
+    CHECK(destination.dynamic_storage_metrics().reserved_bytes == 0);
+    CHECK(source.empty());
+}
+
+TEST_CASE("slot observer traversal frees a moved-out spill when its new owner dies", "[v2 slot utils][observers]") {
+    SlotObserverList     source;
+    CallbackSlotObserver mover;
+    CallbackSlotObserver tail;
+
+    source.add(&mover);
+    source.add(&tail);
+
+    mover.insert = [&](std::size_t slot) {
+        auto destination = std::make_unique<SlotObserverList>(std::move(source));
+        // A nested pass on the new owner must not release the outer pass's spill.
+        destination->notify_erase(slot);
+        destination.reset();
+    };
+    source.notify_insert(1);
+
+    CHECK(mover.calls == 1);
+    CHECK(tail.calls == 0);
+    CHECK(source.empty());
+}
+
+TEST_CASE("slot observer traversal frees the spill a list replaces mid-pass", "[v2 slot utils][observers]") {
+    SlotObserverList     observers;
+    SlotObserverList     replacement;
+    CallbackSlotObserver replacer;
+    CallbackSlotObserver skipped;
+    CallbackSlotObserver adopted_first;
+    CallbackSlotObserver adopted_second;
+
+    observers.add(&replacer);
+    observers.add(&skipped);
+    replacement.add(&adopted_first);
+    replacement.add(&adopted_second);
+
+    replacer.insert = [&](std::size_t) { observers = std::move(replacement); };
+    observers.notify_insert(1);
+
+    CHECK(replacer.calls == 1);
+    CHECK(skipped.calls == 0);
+    CHECK(adopted_first.calls == 0);
+    REQUIRE(observers.size() == 2);
+    CHECK(observers.contains(&adopted_first));
+    CHECK(observers.contains(&adopted_second));
+
+    observers.notify_insert(2);
+    CHECK(adopted_first.calls == 1);
+    CHECK(adopted_second.calls == 1);
+    CHECK(replacer.calls == 1);
 }
 
 TEST_CASE("value slot store supports default construction before plan binding", "[v2 slot utils]") {
