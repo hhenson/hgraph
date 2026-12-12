@@ -20,6 +20,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <optional>
 #include <vector>
 
 namespace
@@ -268,4 +269,257 @@ TEST_CASE("Saved REF to a reduce_ output survives branch slot reuse and an overw
                      values<Bool>(true, false, false, true, false),
                      values<Int>(0, 1, 2, 3, 4)),
                  values<Int>(10, 10, -1, 10, 50));
+}
+
+// A saved REF to a dictionary child (hgraph#2126, TS-23).
+//
+// The removed slot is reclaimed lazily, by the dictionary's next write, but
+// the saved token must read as empty from the first cycle after the one
+// that removed the key, if the key was still removed at that cycle's end.
+// A key restored within the removal cycle never expires.
+namespace
+{
+    /** Writes key 1: 0 inserts it, 1 removes it, 2 removes and restores it in
+        one evaluation, 3 inserts it again. */
+    struct SavedKeyScript
+    {
+        static void eval(In<"command", N> command, Out<Book> out)
+        {
+            switch (command.value())
+            {
+                case 0: out.set(Int{1}, Int{10}); break;
+                case 1: REQUIRE(out.erase(Int{1})); break;
+                case 2:
+                    REQUIRE(out.erase(Int{1}));
+                    out.set(Int{1}, Int{11});
+                    break;
+                case 3: out.set(Int{1}, Int{12}); break;
+                default: break;
+            }
+        }
+    };
+
+    /** Saves key 1's designation at step 0. Each step then reports the value
+        the saved token designates, -2 while that output has no value, or -1
+        once the token designates nothing. */
+    struct ReadSavedKey
+    {
+        static void eval(In<"step", N> step,
+                         In<"keyed", REF<N>, InputActivity::Passive, InputValidity::Unchecked> keyed,
+                         State<TimeSeriesReference> saved, Out<N> out)
+        {
+            if (step.value() == 0) { saved.set(keyed.value()); }
+            const TimeSeriesReference token = saved.get();
+            if (token.is_empty())
+            {
+                out.set(Int{-1});
+                return;
+            }
+            const auto target = token.target_output().view(out.evaluation_time());
+            out.set(target.valid() ? target.value().checked_as<Int>() : Int{-2});
+        }
+    };
+
+    struct SavedDictionaryKey
+    {
+        static Port<N> compose(Wiring &w, Port<N> command, Port<N> step)
+        {
+            const auto dict  = wire<SavedKeyScript>(w, command).as<Book>();
+            const auto keyed = wire<stdlib::getitem_>(w, dict, Int{1}).as<REF<N>>();
+            return wire<ReadSavedKey>(w, step, keyed);
+        }
+    };
+}  // namespace
+
+TEST_CASE("Saved REF to a removed dictionary key expires at the next cycle without a later write",
+          "[reference][expiry][hgraph#2126]")
+{
+    stdlib::register_standard_operators();
+    // Key 1 is removed at 1 and the dictionary is not written again. The
+    // removal cycle still reads the child; from 2 the token designates nothing.
+    CHECK_OUTPUT(eval_node<SavedDictionaryKey>(values<Int>(0, 1, none, none), values<Int>(0, 1, 2, 3)),
+                 values<Int>(10, 10, -1, -1));
+}
+
+TEST_CASE("Saved REF to a dictionary key restored within its removal cycle does not expire",
+          "[reference][expiry][hgraph#2126]")
+{
+    stdlib::register_standard_operators();
+    // Key 1 is removed and restored at 1, so it was not removed at that
+    // cycle's end: the token keeps designating the key's child.
+    CHECK_OUTPUT(eval_node<SavedDictionaryKey>(values<Int>(0, 2, none, none), values<Int>(0, 1, 2, 3)),
+                 values<Int>(10, 11, 11, 11));
+}
+
+TEST_CASE("Saved REF to a removed dictionary key is not retargeted when the key returns",
+          "[reference][expiry][hgraph#2126]")
+{
+    stdlib::register_standard_operators();
+    // Key 1 is removed at 1 and inserted again at 2. The token expired at 2
+    // and the new child is not the one it designated (TS-23).
+    CHECK_OUTPUT(eval_node<SavedDictionaryKey>(values<Int>(0, 1, 3, none), values<Int>(0, 1, 2, 3)),
+                 values<Int>(10, 10, -1, -1));
+}
+
+// Review of hgraph#2126: a whole-dictionary replacement, an adapted child and
+// a nested key set expire at the same boundary.
+namespace
+{
+    /** Branch 0 writes key 1 at step 0; branch 1 writes it from step 5 on. */
+    template <Int From, Int To> struct WriteKeyOneBetween
+    {
+        static void eval(In<"step", N> step, Out<Book> out)
+        {
+            if (step.value() >= From && step.value() <= To) { out.set(Int{1}, Int{10} + step.value()); }
+        }
+    };
+
+    template <Int From, Int To> struct WriteKeyOneBranch
+    {
+        static Port<Book> compose(Wiring &w, Port<N> step) { return wire<WriteKeyOneBetween<From, To>>(w, step); }
+    };
+
+    /** A local dictionary-valued switch_: selecting a branch replaces the
+        whole dictionary, which retains the removed slots until its next write. */
+    struct SwitchedDictionaryKey
+    {
+        static Port<N> compose(Wiring &w, Port<N> select, Port<N> step)
+        {
+            std::vector<SwitchBranchGraph> cases{
+                {Value{Int{0}}, compile_subgraph<WriteKeyOneBranch<0, 0>>(w)},
+                {Value{Int{1}}, compile_subgraph<WriteKeyOneBranch<5, 99>>(w)},
+            };
+            const std::array inputs{step.erased()};
+            const Port<Book> book{w, compiled::switch_(w, select.erased(), inputs, std::move(cases))};
+            const auto       keyed = wire<stdlib::getitem_>(w, book, Int{1}).as<REF<N>>();
+            return wire<ReadSavedKey>(w, step, keyed);
+        }
+    };
+
+    using RefBook = TSD<Int, REF<N>>;
+
+    struct RefDictScript
+    {
+        static void eval(In<"command", N> command, In<"value", REF<N>, InputActivity::Passive> value,
+                         Out<RefBook> out)
+        {
+            if (command.value() == 0) { out.set(Int{1}, value.value()); }
+            if (command.value() == 1) { REQUIRE(out.erase(Int{1})); }
+        }
+    };
+
+    /** Saves a REF to key 1 of the dictionary its input adapts from REF
+        values; reports 1 while it designates an output and 0 after. */
+    struct ReadSavedAdaptedKey
+    {
+        static void eval(In<"step", N> step, In<"dict", Book, InputActivity::Passive, InputValidity::Unchecked> dict,
+                         State<TimeSeriesReference> saved, Out<N> out)
+        {
+            if (step.value() == 0) { saved.set(TimeSeriesReference{dict.at(Int{1}).base()}); }
+            out.set(saved.get().is_empty() ? Int{0} : Int{1});
+        }
+    };
+
+    struct SavedAdaptedKey
+    {
+        static Port<N> compose(Wiring &w, Port<N> command, Port<N> value, Port<N> step)
+        {
+            const auto refs = wire<RefDictScript>(w, command, value);
+            return wire<ReadSavedAdaptedKey>(w, step, refs);
+        }
+    };
+
+    using Nested = TSD<Int, Book>;
+
+    /** Writes outer key 1 at 0 and saves a REF to its dictionary's key set;
+        removes outer key 1 at 1. */
+    struct NestedKeySetScript
+    {
+        static inline std::optional<TimeSeriesReference> saved{};
+
+        static void eval(In<"command", N> command, Out<Nested> out)
+        {
+            if (command.value() == 0)
+            {
+                auto inner = out.at(Int{1});
+                inner.set(Int{2}, Int{5});
+                saved = TimeSeriesReference{inner.key_set()};
+            }
+            if (command.value() == 1) { REQUIRE(out.erase(Int{1})); }
+        }
+    };
+
+    /** Reports 1 while the saved key-set REF designates an output, 0 after. */
+    struct ReadNestedKeySet
+    {
+        static void eval(In<"step", N> step, In<"outer", Nested, InputActivity::Passive, InputValidity::Unchecked>,
+                         Out<N> out)
+        {
+            static_cast<void>(step);
+            REQUIRE(NestedKeySetScript::saved.has_value());
+            out.set(NestedKeySetScript::saved->is_empty() ? Int{0} : Int{1});
+        }
+    };
+
+    struct SavedNestedKeySet
+    {
+        static Port<N> compose(Wiring &w, Port<N> command, Port<N> step)
+        {
+            const auto outer = wire<NestedKeySetScript>(w, command);
+            return wire<ReadNestedKeySet>(w, step, outer);
+        }
+    };
+}  // namespace
+
+TEST_CASE("Saved REF to a key of a replaced dictionary is not revived by a later write of the key",
+          "[reference][expiry][switch][hgraph#2126]")
+{
+    stdlib::register_standard_operators();
+    // Selecting branch 1 at 1 replaces the dictionary: the token still
+    // designates key 1's child in that cycle, whose value the replacement
+    // withdrew (-2). Branch 1 is silent until it writes key 1 at 3, which
+    // reuses the retained slot: the token expired at 2 and stays expired,
+    // read at 2 or not.
+    SECTION("read in the cycle between")
+    {
+        CHECK_OUTPUT(eval_node<SwitchedDictionaryKey>(values<Int>(0, 1, none, none), values<Int>(0, 1, 2, 9)),
+                     values<Int>(10, -2, -1, -1));
+    }
+    SECTION("not read in the cycle between")
+    {
+        CHECK_OUTPUT(eval_node<SwitchedDictionaryKey>(values<Int>(0, 1, none, none), values<Int>(0, 1, none, 9)),
+                     values<Int>(10, -2, none, -1));
+    }
+}
+
+TEST_CASE("Saved REF to a key of a replaced dictionary survives a rewrite in the replacing cycle",
+          "[reference][expiry][switch][hgraph#2126]")
+{
+    stdlib::register_standard_operators();
+    // Branch 1 writes key 1 in the cycle that selects it, so the key was not
+    // removed at that cycle's end and the token keeps designating its child.
+    CHECK_OUTPUT(eval_node<SwitchedDictionaryKey>(values<Int>(0, 1, none, none), values<Int>(0, 5, 6, 7)),
+                 values<Int>(10, 15, 16, 17));
+}
+
+TEST_CASE("Saved REF to a key of an adapted REF dictionary expires at the next cycle",
+          "[reference][expiry][hgraph#2126]")
+{
+    stdlib::register_standard_operators();
+    // The input adapts TSD<Int, REF<N>> to TSD<Int, N>; the saved REF names
+    // the adapter's child, whose root has no node of its own.
+    CHECK_OUTPUT(eval_node<SavedAdaptedKey>(values<Int>(0, 1, none, none), values<Int>(7),
+                                            values<Int>(0, 1, 2, 3)),
+                 values<Int>(1, 1, 0, 0));
+}
+
+TEST_CASE("Saved REF to a nested dictionary's key set expires with its outer key",
+          "[reference][expiry][hgraph#2126]")
+{
+    stdlib::register_standard_operators();
+    // The key set has its own tracking and no parent link; its lifetime still
+    // follows the outer slot that holds its dictionary.
+    CHECK_OUTPUT(eval_node<SavedNestedKeySet>(values<Int>(0, 1, none, none), values<Int>(0, 1, 2, 3)),
+                 values<Int>(1, 1, 0, 0));
+    NestedKeySetScript::saved.reset();
 }

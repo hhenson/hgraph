@@ -44,9 +44,18 @@ namespace hgraph::detail
         child_at_fn child_at = [](const void *, void *, std::size_t) noexcept { return TSDataOwnedChild{}; };
         stop_fn        stop{nullptr};
         auxiliary_metrics_fn auxiliary_dynamic_storage{nullptr};
-        /** Logical lifetime of a child slot; storage may remain allocated after expiry. */
+        /** Logical lifetime of a child slot; storage may remain allocated after expiry.
+            A live slot answers true at any time, and no removal cycle is current
+            at ``MAX_DT``: asked at ``MAX_DT`` it answers whether the slot is live. */
         bool (*child_alive_at)(const void *, const void *, std::size_t, DateTime) noexcept =
             [](const void *, const void *, std::size_t, DateTime) noexcept { return true; };
+        /** The parent link that bounds this endpoint's lifetime, when it is not
+            its tracking's parent. A projection over another endpoint's storage
+            (a dictionary's key set) keeps an unattached tracking parent, so its
+            notifications stay its own, and names the owner's parent here so a
+            liveness walk reaches the slots enclosing the owner. Null: the
+            tracking parent. */
+        const TSParentLink *(*lifetime_parent)(const void *context, const void *memory) noexcept = nullptr;
         /** Discard this owner's dynamic membership after invalidating its children.
             Fixed shapes and borrowed projections keep their storage topology. */
         void (*discard_contents)(const void *, void *, DateTime, bool publish_replacement) = nullptr;
@@ -74,6 +83,9 @@ namespace hgraph::detail
         same-cycle retired-child checkpoint normalization without mutating ``source``. */
     void prepare_retired_clone(const TSDataView &source, const TSDataView &scratch, DateTime cycle_time);
     [[nodiscard]] bool ts_data_alive_at(TSDataView endpoint, DateTime time) noexcept;
+    /** Whether every container slot above ``endpoint`` is alive at ``time``: the
+        endpoint's own container nesting, never a link it follows. */
+    [[nodiscard]] bool ts_data_enclosing_slots_alive(const TSDataView &endpoint, DateTime time) noexcept;
     void attach_owned_ts_data_parents(TSDataView root);
     void attach_owned_ts_data_parent(TSDataView child, const TSDataView &parent, std::size_t child_id);
     void stop_owned_ts_data_tree(TSDataView root) noexcept;

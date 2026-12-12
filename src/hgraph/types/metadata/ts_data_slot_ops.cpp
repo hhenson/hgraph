@@ -1057,14 +1057,24 @@ namespace hgraph::ts_data_plan_factory_detail
                     // carry the retired slots and removal mask into the first
                     // publication cycle so reused keys replace child history
                     // and unrewritten keys are removed from delta-carried copies.
+                    //
+                    // The retained storage is not a retained endpoint: this is the
+                    // first write after the removal cycle, so each retired child's
+                    // lifetime ends here, as an erase would end it (TS-23). A key
+                    // inserted again reuses the slot as a new child; references
+                    // and followers of the old one stay expired.
                     const auto retired_time = delta_time_ != MIN_DT ? delta_time_ : modified_time;
                     for (const std::size_t slot : keys_.pending_erase_slots())
                     {
-                        if (!keys_.slot_pending_erase(slot) || !slot_value_published(slot)) { continue; }
-                        detail::invalidate_replaced_value(
-                            TSDataView{element_type_, values_.value_memory(slot)},
-                            retired_time, /*publish_replacement=*/slot_removed(slot));
-                        value_published_.reset(slot);
+                        if (!keys_.slot_pending_erase(slot)) { continue; }
+                        TSDataView child{element_type_, values_.value_memory(slot)};
+                        if (slot_value_published(slot))
+                        {
+                            detail::invalidate_replaced_value(child, retired_time,
+                                                              /*publish_replacement=*/slot_removed(slot));
+                            value_published_.reset(slot);
+                        }
+                        detail::invalidate_owned_ts_data_tree(std::move(child));
                     }
                     added_.reset();
                     modified_.reset();
@@ -2565,6 +2575,14 @@ namespace hgraph::ts_data_plan_factory_detail
                 return &storage<TSDSlotStorage>(memory).mutable_key_set_tracking();
             }
 
+            /** The key set lives and dies with its dictionary (TS-23): its lifetime
+                walk continues from the dictionary's parent link. */
+            [[nodiscard]] static const TSParentLink *tsd_key_set_lifetime_parent(const void *,
+                                                                                 const void *memory) noexcept
+            {
+                return &storage<TSDSlotStorage>(memory).tracking().parent;
+            }
+
             [[nodiscard]] static bool tsd_key_set_has_current_value(const void *, const void *memory) noexcept
             {
                 return storage<TSDSlotStorage>(memory).key_set_tracking().last_modified_time != MIN_DT;
@@ -2759,6 +2777,11 @@ namespace hgraph::ts_data_plan_factory_detail
                 strip_to_read_only(key_set_ts_ops);
                 key_set_ts_ops.tracking_impl          = &tsd_key_set_tracking;
                 key_set_ts_ops.mutable_tracking_impl  = &tsd_key_set_mutable_tracking;  // subscriptions only
+                // Owns nothing; only names the dictionary's parent as its lifetime parent.
+                static const detail::TSDataOwnershipOps key_set_ownership{
+                    .lifetime_parent = &tsd_key_set_lifetime_parent,
+                };
+                key_set_ts_ops.ownership_ops          = &key_set_ownership;
                 key_set_ts_ops.has_current_value_impl = &tsd_key_set_has_current_value;
                 // The key-set projection captures as a TSS: its layout records
                 // the key set's own canonical delta, not the dictionary's.
