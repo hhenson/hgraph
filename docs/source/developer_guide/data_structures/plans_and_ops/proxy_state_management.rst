@@ -733,6 +733,49 @@ erase, clear and source replacement discard obsolete entries. Initial bind
 and full source replacement still synchronise the whole collection. Resuming
 a suspended source also drops debt for slots removed while unsubscribed.
 
+Suspended sources
+-----------------
+
+``suspend_source`` keeps the source handle readable (children and the
+published surface stay as they were) but stops slot, key and tick traffic.
+Two rules keep that safe:
+
+* **Lifetime.** The proxy keeps its source registrations while suspended, so
+  destroying the source clears the handle and the children exactly as an active
+  proxy does. Ticks, key traffic and slot insert/remove callbacks received in
+  that state are ignored; slot capacity growth and physical erases (including
+  clear) are recorded. Registrations are dropped on ``stop``, reconfiguring
+  ``bind`` and invalidation, and reused by the resuming ``bind``.
+* **Resume reconciliation.** Suspension snapshots, per constructed child, the
+  slot's lifecycle state (live or removed), its published flag and a copy of
+  its key. A key alone cannot identify a slot's payload (an erased key may
+  return to the same slot), so the payload *generation* is the recorded
+  physical erase: a snapshotted slot that was erased while suspended is a new
+  generation whatever occupies it now. The resuming ``bind`` of the same source
+  first compares that snapshot with the source's current slots (one pass,
+  O(slot capacity), no searching): an erased generation is retired with the
+  ordinary ``remove`` (if it was live) then ``erase`` callbacks and is
+  re-inserted if the slot is live; a live child that was removed gets
+  ``remove``; a removed child that came back gets the owed ``insert``; a live
+  slot with no child gets ``insert``; and capacity growth is announced.
+  Downstream slot observers therefore see the same retirement and insertion
+  events they would have seen without the suspension, and the full
+  resynchronisation then builds the announced children.
+* **Retiring identity.** The replayed callbacks run after the source has
+  moved on, so while a slot is being retired the proxy's slot reads
+  (``key_at_slot``, ``slot_occupied``, ``slot_live``, ``slot_removed`` and the
+  set surfaces) answer from the snapshot: occupied, not live, removed, with
+  the retiring key, even when the slot is empty or reused in the source.
+  Key lookup (``contains``, ``find_slot``, ``find_stored_slot`` and the
+  surface membership tests) resolves the retiring key to its slot and never
+  resolves another key to it, so a later occupant is invisible until the slot
+  is re-inserted. Removed and added iteration, the membership delta
+  traversals, modified traversal (and so the modified map's size), live size
+  and slot capacity merge the retiring slot in or out
+  the same way. Removed-surface membership uses the stored-slot lookup,
+  because a removed key is not found by the live one. Other slots show the
+  source as it is.
+
 The added range cursor changes the erased value/TS return ABI; the bounded
 modified cursor changes the TS ops ABI. Downstream extensions must rebuild
 against value ABI 11 and TS ABI 28.
