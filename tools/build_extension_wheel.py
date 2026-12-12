@@ -19,7 +19,6 @@ BUILD_PLANS = {
     "analytics": ("analytics", "-Cbuild-dir=.ci-build/analytics/{wheel_tag}"),
     "web": ("web", "-Cbuild-dir=.ci-build/web/{wheel_tag}"),
     "persistence": ("persistence", "-Cbuild-dir=.ci-build/persistence/{wheel_tag}"),
-    "fabric": ("fabric", "-Cbuild-dir=.ci-build/fabric/{wheel_tag}"),
 }
 PACKAGES = tuple(BUILD_PLANS)
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,10 +30,8 @@ def manylinux_excludes(package: str, arrow_major: int) -> list[str]:
                 ("libarrow", "libarrow_compute", "libarrow_acero")]
     excluded += ["libhgraph_runtime.so", "libhgraph_wiring.so",
                  "libhgraph_stdlib.so", "libnanobind-abi3.so"]
-    if package in ("persistence", "fabric"):
+    if package == "persistence":
         excluded += ["libarrow_s3" + suffix, "libparquet" + suffix]
-    if package == "fabric":
-        excluded.append("libhgraph_persistence.so")
     return excluded
 
 

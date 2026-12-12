@@ -91,7 +91,6 @@ option(HGRAPH_BUILD_KAFKA_EXTENSION "Build the first-party Kafka extension" OFF)
 option(HGRAPH_BUILD_ANALYTICS_EXTENSION "Build the first-party analytics extension" OFF)
 option(HGRAPH_BUILD_WEB_EXTENSION "Build the first-party web extension" OFF)
 option(HGRAPH_BUILD_PERSISTENCE_EXTENSION "Build the first-party persistence extension" OFF)
-option(HGRAPH_BUILD_FABRIC_EXTENSION "Build the first-party versioned dataflow fabric extension" OFF)
 
 if(HGRAPH_BUILD_PYTHON_BINDINGS OR HGRAPH_BUILD_SHARED)
     # Every static library linked into the extension must provide PIC on ELF
@@ -451,7 +450,7 @@ else()
     target_compile_definitions(hgraph_options INTERFACE HGRAPH_NO_ARROW)
     if(HGRAPH_BUILD_PYTHON_BINDINGS OR HGRAPH_ENABLE_PYTHON_USER_NODES OR
        HGRAPH_BUILD_KAFKA_EXTENSION OR HGRAPH_BUILD_ANALYTICS_EXTENSION OR
-       HGRAPH_BUILD_WEB_EXTENSION OR HGRAPH_BUILD_PERSISTENCE_EXTENSION OR HGRAPH_BUILD_FABRIC_EXTENSION)
+       HGRAPH_BUILD_WEB_EXTENSION OR HGRAPH_BUILD_PERSISTENCE_EXTENSION)
         message(FATAL_ERROR "The Python bridge and bundled extensions require the standard library. Set HGRAPH_WITH_ARROW=ON.")
     endif()
 endif()
@@ -684,14 +683,6 @@ endif()
 
 if(HGRAPH_BUILD_PERSISTENCE_EXTENSION)
     add_subdirectory(extensions/persistence)
-endif()
-
-if(HGRAPH_BUILD_FABRIC_EXTENSION)
-    if(NOT TARGET hgraph::persistence)
-        message(FATAL_ERROR
-            "HGRAPH_BUILD_FABRIC_EXTENSION requires HGRAPH_BUILD_PERSISTENCE_EXTENSION=ON")
-    endif()
-    add_subdirectory(extensions/fabric)
 endif()
 
 if(BUILD_TESTING AND EXISTS "${PROJECT_SOURCE_DIR}/tests/CMakeLists.txt")

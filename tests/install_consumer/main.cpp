@@ -1,5 +1,3 @@
-#include "fabric_extension_probe.h"
-
 #include <hgraph/lib/std/standard_types.h>
 #include <hgraph/lib/std/operators/io.h>
 #include <hgraph/lib/std/operators/json.h>
@@ -1014,7 +1012,6 @@ int main(int argc, char **argv)
     check_push_source_queue_contract();
     check_value_hash_contract();
     check_observer_lookup_contract();
-    hgraph_install_consumer::check_fabric_core_extension_seam();
 
     return 0;
 }

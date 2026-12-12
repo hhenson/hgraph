@@ -23,33 +23,6 @@ _REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 TIER_PATTERNS: dict[str, tuple[str, ...]] = {
-    "fabric-kafka": (
-        "CMakeLists.txt",
-        "extensions/fabric/**",
-        "extensions/kafka/**",
-        "extensions/persistence/**",
-        "include/hgraph/lib/std/operators/collection.h",
-        "include/hgraph/lib/std/operators/container.h",
-        "include/hgraph/lib/std/operators/control.h",
-        "include/hgraph/lib/std/operators/conversion.h",
-        "include/hgraph/lib/std/operators/impl/container_impl.h",
-        "include/hgraph/lib/std/operators/impl/conversion_impl.h",
-        "include/hgraph/lib/std/operators/registration.h",
-        "include/hgraph/lib/std/value_util.h",
-        "include/hgraph/lib/testing/runtime_support.h",
-        "include/hgraph/manifest/schema_descriptor.h",
-        "include/hgraph/runtime/**",
-        "include/hgraph/types/**",
-        "include/hgraph/util/**",
-        "src/hgraph/lib/std/operators/container_impl.cpp",
-        "src/hgraph/lib/std/operators/conversion_impl_scalar.cpp",
-        "src/hgraph/lib/std/operators/registration.cpp",
-        "src/hgraph/runtime/**",
-        "src/hgraph/types/**",
-        "src/hgraph/util/**",
-        "tools/ci_path_gate.py",
-        ".github/workflows/native-cpp.yml",
-    ),
     "kafka": (
         "extensions/kafka/**",
         "include/hgraph/runtime/**",

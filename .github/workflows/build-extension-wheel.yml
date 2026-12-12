@@ -100,23 +100,6 @@ jobs:
           subprocess.check_call([
               sys.executable, "-m", "pip", "install", f"{wheels[0]}[test]",
           ])
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        if: inputs.package == 'fabric'
-        with:
-          name: persistence-distribution-wheel-${{ inputs.os }}
-          path: persistence-dist
-      - name: Install matching persistence SDK
-        if: inputs.package == 'fabric'
-        shell: python
-        run: |
-          from pathlib import Path
-          import subprocess
-          import sys
-          wheels = list(Path("persistence-dist").glob("*.whl"))
-          assert len(wheels) == 1, wheels
-          subprocess.check_call([
-              sys.executable, "-m", "pip", "install", "--no-deps", str(wheels[0]),
-          ])
       - name: Build, audit, and test selected extension
         shell: python
         env:
@@ -239,23 +222,6 @@ jobs:
           assert len(wheels) == 1, wheels
           subprocess.check_call([
               sys.executable, "-m", "pip", "install", f"{wheels[0]}[test]",
-          ])
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        if: inputs.package == 'fabric'
-        with:
-          name: persistence-distribution-wheel-${{ inputs.os }}
-          path: persistence-dist
-      - name: Install matching persistence SDK
-        if: inputs.package == 'fabric'
-        shell: python
-        run: |
-          from pathlib import Path
-          import subprocess
-          import sys
-          wheels = list(Path("persistence-dist").glob("*.whl"))
-          assert len(wheels) == 1, wheels
-          subprocess.check_call([
-              sys.executable, "-m", "pip", "install", "--no-deps", str(wheels[0]),
           ])
       - name: Build, audit, and test selected extension
         shell: python

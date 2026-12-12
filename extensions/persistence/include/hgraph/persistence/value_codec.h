@@ -84,8 +84,8 @@ namespace hgraph::persistence::store
             json -- has nothing to bound and leaves this null. One that
             compresses must supply it: the size of the stored object then says
             nothing about what decoding it allocates, so an owner's limit on
-            the stored bytes (fabric's 16 MiB of metadata) would otherwise be a
-            limit on nothing. */
+            the stored bytes (a metadata store's size cap, say) would otherwise
+            be a limit on nothing. */
         Value (*decode_limited)(void *context, const void *bound,
                                 std::span<const std::byte> encoded,
                                 std::size_t max_decoded_bytes){nullptr};
