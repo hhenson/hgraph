@@ -756,14 +756,19 @@ namespace hgraph::detail
 
         [[nodiscard]] bool project_target_path(TSDataView &current,
                                                const TSValueTypeMetaData *&current_schema,
-                                               const TSInputTargetActiveNode *node)
+                                               const TSInputTargetActiveNode *node,
+                                               bool *missing_position)
         {
             if (node == nullptr || node->parent == nullptr) { return current.valid() && current_schema != nullptr; }
-            if (!project_target_path(current, current_schema, node->parent)) { return false; }
+            if (!project_target_path(current, current_schema, node->parent, missing_position)) { return false; }
 
             const auto &ops = input_endpoint_ops_for(current_schema);
             if (ops.target_child == nullptr || ops.child_schema == nullptr) { return false; }
             current = ops.target_child(current, node->slot);
+            if (missing_position != nullptr && !current.valid() && current_schema->is_unbounded_tsl())
+            {
+                *missing_position = true;
+            }
             current_schema = ops.child_schema(current_schema, node->slot);
             return current.valid() && current_schema != nullptr;
         }
@@ -784,9 +789,10 @@ namespace hgraph::detail
         [[nodiscard]] TSOutputHandle observation_at_path(
             const TSInputTargetLinkStorage &link,
             const TSValueTypeMetaData &schema,
-            const TSInputTargetActiveNode &node)
+            const TSInputTargetActiveNode &node,
+            bool &missing_position)
         {
-            auto observed = link.target_output_at_path(schema, &node);
+            auto observed = link.target_output_at_path(schema, &node, &missing_position);
             if (!observed.bound() || node.observation_kind == TSInputObservationKind::Value)
             {
                 return observed;
@@ -825,27 +831,32 @@ namespace hgraph::detail
             node.scheduling_subscribed = true;
         }
 
-        void resubscribe_tree(TSInputTargetLinkStorage &link,
+        bool resubscribe_tree(TSInputTargetLinkStorage &link,
                               const TSValueTypeMetaData &schema,
-                              TSInputTargetActiveNode &node)
+                              TSInputTargetActiveNode &node, bool retry_missing = false)
         {
             auto &state = link.state_;
-
-            if (node.locally_active)
+            bool appeared = false;
+            node.awaiting_position = false;
+            if (node.locally_active && (!retry_missing || !node.observed.bound()))
             {
-                const auto observed = observation_at_path(link, schema, node);
+                const auto observed = observation_at_path(link, schema, node, node.awaiting_position);
                 if (!node.observed.same_as(observed))
                 {
                     unsubscribe_node(node, state.scheduling_notifier);
                     node.observed = observed;
                     node.refresh_resolved();
                     subscribe_scheduling_notifier(state, node);
+                    appeared = retry_missing && observed.bound() && observed.data_view().has_current_value();
                 }
             }
 
             node.children.for_each([&](std::size_t, TSInputTargetActiveNode &child) {
-                resubscribe_tree(link, schema, child);
+                if (retry_missing && !child.awaiting_position) { return; }
+                if (resubscribe_tree(link, schema, child, retry_missing)) { appeared = true; }
+                node.awaiting_position |= child.awaiting_position;
             });
+            return appeared;
         }
     }  // namespace
 
@@ -1121,17 +1132,19 @@ namespace hgraph::detail
 
     void TSInputTargetLinkState::notify(DateTime modified_time)
     {
+        // A retarget may have left active positions out of range. Only
+        // revisit those branches until their normal observers take over.
+        auto *root = active_root();
+        const bool appeared = root != nullptr && root->awaiting_position && target.bound() &&
+                              resubscribe_tree(*owner, *target.schema(), *root, true);
         if (owner != nullptr) {
             owner->record_target_modified(modified_time);
         }
-        const auto *root = active_root();
-        if (root != nullptr && root->locally_active &&
-            !root->scheduling_subscribed &&
-            ((root->observation_kind == TSInputObservationKind::Value && root->observed.same_as(producer())) ||
-             root->observation_kind == TSInputObservationKind::Key))
-        {
-            scheduling_notifier.notify(modified_time);
-        }
+        root = active_root();
+        const bool root_tick = root != nullptr && root->locally_active && !root->scheduling_subscribed &&
+                               ((root->observation_kind == TSInputObservationKind::Value && root->observed.same_as(producer())) ||
+                                root->observation_kind == TSInputObservationKind::Key);
+        if (appeared || root_tick) { scheduling_notifier.notify(modified_time); }
     }
 
     TSOutputHandle TSInputTargetLinkState::tracking_source() const
@@ -1671,6 +1684,10 @@ namespace hgraph::detail
             state_.target.same_as(target)) { return false; }
         if (tracked) { check_forwarding_cycle(*this, target); }
         const auto previous_producer = producer_output();
+        // A new handle can show the same producer. Follow its future
+        // moves, preserving the current sample and any cycle anchor.
+        const bool same_sample = sampled && tracked && !tracks_keyed_producer() && last_sample_time != MIN_DT &&
+                                 previous_producer.same_as(forwarding_producer_for(target));
         const bool previous_was_valid = !tracked && sampled && state_.target.view(modified_time).valid();
         // P6: the cycle record must pre-date this bind for the round trip to
         // cancel. A record created by this bind's own detach (the producer
@@ -1679,7 +1696,8 @@ namespace hgraph::detail
         const bool prior_cycle_record =
             sampled && structural_ops_->transition_active(*this) &&
             structural_ops_->transition_time(*this) == modified_time;
-        if (state_.target.bound() || (sampled && tracked)) { detach_target(sampled && tracked, modified_time); }
+        if (same_sample) { detach_endpoint(); }
+        else if (state_.target.bound() || (sampled && tracked)) { detach_target(sampled && tracked, modified_time); }
         else { structural_ops_->clear_transition(*this); }
 
         auto &state = state_;
@@ -1705,6 +1723,11 @@ namespace hgraph::detail
         structural_ops_->subscribe_key_set_tracking(*this);
         structural_ops_->subscribe_slot_observers(*this);
         resubscribe_active_target(schema);
+        if (same_sample)
+        {
+            rollback.release();
+            return false;
+        }
         // Keyed links cancel unconditionally (their transition's previous
         // producer is the cycle anchor); a non-keyed link cancels only when
         // the cycle record pre-dated this bind, so a wiring-time bind that
@@ -1739,7 +1762,7 @@ namespace hgraph::detail
         else { detach_target(false, MIN_DT); }
     }
 
-    void TSInputTargetLinkStorage::unbind_structural(DateTime modified_time)
+    void TSInputTargetLinkStorage::unbind_structural(DateTime modified_time, bool sampled_input)
     {
         clear_declared_source_view();
         if (modified_time == MIN_DT)
@@ -1754,21 +1777,25 @@ namespace hgraph::detail
         if (!cancelled && prior_was_published(*this, modified_time))
         {
             structural_ops_->publish_sampled_transition(*this, modified_time, false);
-            if (tracks_keyed_producer()) { record_target_modified(modified_time); }
+            if (sampled_input || tracks_keyed_producer()) { record_target_modified(modified_time); }
             else { tracking.observers.notify(modified_time); }
             if (target_link_has_active_path(this)) { state_.scheduling_notifier.notify(modified_time); }
         }
         else if (!cancelled) { suppress_unpublished_withdrawal(*this, modified_time); }
-        // A non-keyed withdrawal is complete: the record served the cycle
-        // boundary (P4, P5) and must not keep observing the prior producer
-        // after the link is unbound.
-        if (!tracks_keyed_producer()) { structural_ops_->clear_transition(*this); }
+        // A sampled input may return to the original producer this cycle.
+        // Keep its anchor just as for a move through a forwarding endpoint.
+        if (!sampled_input && !tracks_keyed_producer()) { structural_ops_->clear_transition(*this); }
     }
 
     void TSInputTargetLinkStorage::detach_target(bool retain_structural_target, DateTime modified_time)
     {
         structural_ops_->detach_target(*this, retain_structural_target, modified_time);
         last_sample_time = MIN_DT;
+        detach_endpoint();
+    }
+
+    void TSInputTargetLinkStorage::detach_endpoint()
+    {
         unsubscribe_active_target();
         state_.unsubscribe_tracking();
         structural_ops_->detach_endpoint(*this);
@@ -1948,11 +1975,12 @@ namespace hgraph::detail
     }
 
     TSOutputHandle TSInputTargetLinkStorage::target_output_at_path(const TSValueTypeMetaData &schema,
-                                                                   const TSInputTargetActiveNode *node) const
+                                                                   const TSInputTargetActiveNode *node,
+                                                                   bool *missing_position) const
     {
         TSDataView current = producer_view();
         const auto *current_schema = &schema;
-        if (!project_target_path(current, current_schema, node)) { return {}; }
+        if (!project_target_path(current, current_schema, node, missing_position)) { return {}; }
         return TSOutputHandle{producer_output().output(), current};
     }
 
@@ -2171,7 +2199,11 @@ namespace hgraph::detail
     {
         auto *link = mutable_target_link_storage(view);
         if (link == nullptr) { throw std::logic_error("TSInput target unbinding requires TargetLink storage"); }
-        link->unbind(evaluation_time);
+        if (evaluation_time != MIN_DT && link->tracks_producer() && view.storage_type().role() == TypeRole::Input)
+        {
+            link->unbind_structural(evaluation_time, true);
+        }
+        else { link->unbind(evaluation_time); }
     }
 
     void make_target_link_active(const TSDataView &view,

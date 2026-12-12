@@ -115,8 +115,12 @@ namespace
                 return;
             }
             auto position = items[Position];
-            items.make_passive();
-            position.make_active();
+            // Activate once. The link must restore this subscription
+            // itself after a move to a list that lacks the position.
+            if (items.active()) {
+                items.make_passive();
+                position.make_active();
+            }
             out.set(position.value());
         }
     };
@@ -143,6 +147,16 @@ namespace
         const auto right = values<Value>(dynamic_list_delta<N>({{0, 30}}, {}, 1), none, dynamic_list_delta<N>({{0, 31}}));
         CHECK_OUTPUT(eval_node<WatchSwitchedPosition<1>>(values<Int>(0, 1, none, 0), left, right),
                      values<Int>(20, -1, none, 20, 21));
+    }
+
+    TEST_CASE("An active position returns when the selected shorter list grows", "[forwarding-withdrawal]") {
+        stdlib::register_standard_operators();
+        const auto left  = values<Value>(dynamic_list_delta<N>({{0, 10}, {1, 20}}, {}, 2));
+        const auto right = values<Value>(dynamic_list_delta<N>({{0, 30}}, {}, 1), none, dynamic_list_delta<N>({{0, 31}}),
+                                         dynamic_list_delta<N>({{1, 40}}, {}, 2), dynamic_list_delta<N>({{1, 41}}),
+                                         dynamic_list_delta<N>({{0, 32}}), dynamic_list_delta<N>({{1, 42}}));
+        CHECK_OUTPUT(eval_node<WatchSwitchedPosition<1>>(values<Int>(0, 1), left, right),
+                     values<Int>(20, -1, none, 40, 41, none, 42));
     }
 
     TEST_CASE("A nested merge samples the surviving inner key when its leading dictionary withdraws", "[forwarding-withdrawal]") {

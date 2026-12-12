@@ -60,6 +60,8 @@ namespace hgraph::detail
         std::unique_ptr<MoveRecord> move_record{};
     };
 
+    /** Resolve the producer shown by a proposed non-keyed route. */
+    [[nodiscard]] TSOutputHandle forwarding_producer_for(const TSOutputHandle &target);
     /** P5: whether the recorded prior producer had published state. */
     [[nodiscard]] bool forwarding_prior_was_published(const TSInputTargetLinkStorage &owner,
                                                       DateTime time);

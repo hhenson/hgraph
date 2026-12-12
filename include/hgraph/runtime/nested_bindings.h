@@ -200,8 +200,7 @@ inline void rebind_input_to_source_silent(TSInputView target,
   }
 }
 
-/** Bind a newly constructed child boundary and expose the source's current
-    value as a sampled delta for this lifecycle transition. */
+/** Sample a new or running child boundary, including loss of its source. */
 inline void bind_sampled_input_to_source(TSInputView target,
                                          const TSOutputView &source,
                                          DateTime evaluation_time) {
@@ -210,14 +209,9 @@ inline void bind_sampled_input_to_source(TSInputView target,
                            "a peered child input endpoint");
   }
 
-  if (!source.bound()) {
-    if (target.bound()) {
-      target.unbind_output();
-    }
-    return;
+  if (source.bound() || target.bound()) {
+    target.bind_output_sampled(source, evaluation_time);
   }
-
-  target.bind_output_sampled(source, evaluation_time);
 }
 
 /**

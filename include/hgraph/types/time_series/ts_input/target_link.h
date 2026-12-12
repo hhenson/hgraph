@@ -45,6 +45,8 @@ namespace hgraph::detail
             Value observation at the exact target root is coalesced through
             the target-link state observer instead. */
         bool scheduling_subscribed{false};
+        /** This branch contains an active path waiting for a list to grow. */
+        bool awaiting_position{false};
         TSOutputHandle observed{};
         Value key{};
         /**
@@ -162,7 +164,7 @@ namespace hgraph::detail
                              DateTime modified_time, DateTime key_set_time);
         [[nodiscard]] DateTime checkpoint_key_set_time() const;
         void unbind(DateTime evaluation_time = MIN_DT);
-        void unbind_structural(DateTime modified_time);
+        void unbind_structural(DateTime modified_time, bool sampled_input = false);
         void unbind_noexcept() noexcept;
         void expire_followers() noexcept;
         void source_invalidated(const TSDataTracking *source) noexcept;
@@ -181,7 +183,8 @@ namespace hgraph::detail
         void make_passive(TSInputTargetActiveNode *node);
         [[nodiscard]] bool active(const TSInputTargetActiveNode *node) const noexcept;
         [[nodiscard]] TSOutputHandle target_output_at_path(const TSValueTypeMetaData &schema,
-                                                           const TSInputTargetActiveNode *node) const;
+                                                           const TSInputTargetActiveNode *node,
+                                                           bool *missing_position = nullptr) const;
         [[nodiscard]] TSOutputHandle resolved_target_at_path(
             const TSValueTypeMetaData &schema,
             const TSInputTargetActiveNode *node) const;
@@ -242,6 +245,7 @@ namespace hgraph::detail
         bool bind_impl(const TSValueTypeMetaData &schema, const TSOutputView &output,
                        DateTime modified_time, bool sampled, bool replay_source_time);
         void detach_target(bool retain_structural_target, DateTime modified_time);
+        void detach_endpoint();
 
         mutable const TSValueTypeMetaData *declared_schema_{nullptr};
         mutable TSOutputHandle declared_source_{};

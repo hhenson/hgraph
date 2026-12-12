@@ -24,22 +24,6 @@ namespace hgraph::detail
             return static_cast<const TSInputTargetLinkForwardingStorage &>(owner);
         }
 
-        /** The producer the bound target shows right now (P1, P2): the target
-            itself, or — when the target is another link — that link's
-            producer. */
-        [[nodiscard]] TSOutputHandle forwarding_next_producer(
-            const TSInputTargetLinkForwardingStorage &storage)
-        {
-            const auto target = storage.target_view();
-            const auto *link = target_link_storage(target);
-            if (link != nullptr && link->tracks_producer())
-            {
-                return link->tracks_keyed_producer() ? keyed_link_producer(target)
-                                                     : link->producer_output();
-            }
-            return storage.target_output();
-        }
-
         void forwarding_detach_target(TSInputTargetLinkStorage &owner,
                                       bool retain_structural_target,
                                       DateTime modified_time)
@@ -53,6 +37,14 @@ namespace hgraph::detail
                 if (!record) { record = std::make_unique<TSInputTargetLinkForwardingStorage::MoveRecord>(); }
                 if (record->modified_time != modified_time)
                 {
+                    // A withdrawal stamp only describes its own cycle. Do
+                    // not carry it into a new anchor as a value timestamp.
+                    if (record->modified_time != MIN_DT && !record->sampled_current &&
+                        owner.tracking.last_modified_time == record->modified_time &&
+                        !owner.producer_view().has_current_value())
+                    {
+                        owner.tracking.last_modified_time = MIN_DT;
+                    }
                     record->begin(owner.producer_output(), modified_time,
                                   owner.tracking.last_modified_time, owner.last_sample_time);
                 }
@@ -191,6 +183,14 @@ namespace hgraph::detail
             }
         }
     }  // namespace
+
+    TSOutputHandle forwarding_producer_for(const TSOutputHandle &target)
+    {
+        const auto data = target.data_view();
+        const auto *link = target_link_storage(data);
+        if (link == nullptr || !link->tracks_producer()) { return target; }
+        return link->tracks_keyed_producer() ? keyed_link_producer(data) : link->producer_output();
+    }
 
     [[nodiscard]] bool forwarding_prior_was_published(const TSInputTargetLinkStorage &owner,
                                                       DateTime time)
@@ -390,7 +390,7 @@ namespace hgraph::detail
     void TSInputTargetLinkForwardingStorage::adopt_producer(TSInputTargetLinkProducerMove &move)
     {
         const auto time = move.time;
-        const auto next = forwarding_next_producer(*this);
+        const auto next = forwarding_producer_for(target_output());
         if (next.same_as(producer)) { return; }
 
         const bool running = time != MIN_DT;

@@ -85,19 +85,25 @@ wakes the consumer if any path on the link is active, even when only a
 descendant is active and both producers are idle. Ordinary ticks still
 follow the individual path subscriptions. If the new producer lacks an
 active position or dictionary slot, the path stays active without a
-subscription there. A later move can attach it again.
+subscription there. A later move can attach it again. For a growing list,
+the link also marks the branches waiting for a position. A producer tick
+rechecks those branches and restores their subscriptions as positions
+return. If the returning position already has a value, the consumer wakes
+on that tick.
 
 An explicit input bind is quiet, as is an explicit non-keyed detach.
 A running nested graph uses a sampled bind when its upstream source
 changes. An empty source in that operation withdraws the previous
-observation. See `TS-14`_ and `TS-15`_.
+observation and preserves the original producer for a same-cycle return.
+See `TS-14`_ and `TS-15`_.
 
 When the follower loses a published value, it records the withdrawal on
 the link without marking it sampled. The stamp notifies observers and the
 assembled parent and keeps the cycle record available for a return to the
 original producer (P6). A keyed follower reports removals. A non-keyed
 follower reads unmodified with time *never* and contributes no entry to a
-fixed-list delta. This also applies to intermediate forwarding outputs.
+fixed-list delta. This also applies to intermediate forwarding outputs,
+including later moves between unpublished producers.
 See `TS-17`_, `REF-DICTIONARY-RETARGET`_ and `REF-WITHDRAWAL`_.
 
 The follower list is walked safely against change during the walk: a
@@ -129,8 +135,10 @@ link holds after the move. See `TS-15`_ and `REF-CHAINED`_.
 producer equals the recorded prior producer, the record is dropped. The link
 restores its own stamp and its key set's stamp to what they were before the
 first move, and re-attaches its slot observers to that producer. A tick of
-that producer in the cycle is kept (`TS-16`_). Re-offering the followed
-endpoint in a sampled bind produces no new sample or notification.
+that producer in the cycle is kept (`TS-16`_). Re-offering a sampled
+producer through a different forwarding endpoint changes the route
+without another sample or notification. Subsequent moves of that
+endpoint reach the follower.
 Ordinary-to-REF edges sample their initial observation at graph start,
 when the input has no prior cycle. `TS-14`_ and `TS-17`_ apply the
 same-output rule to sampled binds. See `REF-ROUND-TRIP`_.

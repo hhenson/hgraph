@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <chrono>
 #include <hgraph/lib/std/value_util.h>
+#include <hgraph/runtime/nested_bindings.h>
 #include <hgraph/types/metadata/ts_data_plan_factory.h>
 #include <hgraph/types/metadata/ts_data_plan_factory_detail.h>
 #include <hgraph/types/metadata/type_realization.h>
@@ -1932,7 +1933,31 @@ TEST_CASE("A forwarded withdrawal reaches observers and the assembled parent and
     items.make_active();
     outer.view().subscribe(&observer);
 
-    bool sibling_ticks = false;
+    bool sibling_ticks = false, detached = false;
+    SECTION("a sampled child detach") {
+        child.bind_output_sampled({}, next);
+        detached = true;
+    }
+    SECTION("a live nested boundary loses its source") {
+        bind_sampled_input_to_source(child.borrowed_ref(next), {}, next);
+        detached = true;
+    }
+    SECTION("a second unpublished target cannot reveal the withdrawal time") {
+        TSOutput other{scalar};
+        inner.view(next).bind_forwarding_target_sampled(unpublished.view(next));
+        const auto later = next + MIN_TD;
+        inner.view(later).bind_forwarding_target_sampled(other.view(later));
+        CHECK_FALSE(outer.view(later).valid());
+        CHECK_FALSE(outer.view(later).modified());
+        CHECK(outer.view(later).last_modified_time() == MIN_DT);
+        CHECK_FALSE(outer.view(later).delta_value().has_value());
+        inner.view(later).bind_forwarding_target_sampled(unpublished.view(later));
+        CHECK(outer.view(later).last_modified_time() == MIN_DT);
+        outer.view().unsubscribe(&observer);
+        CHECK(observer.notified == std::vector<DateTime>{next});
+        CHECK(parent.notified == std::vector<DateTime>{next});
+        return;
+    }
     SECTION("the inner endpoint stops forwarding") { inner.view(next).clear_forwarding_target_sampled(); }
     SECTION("a sibling ticks before the return") {
         inner.view(next).clear_forwarding_target_sampled();
@@ -1942,11 +1967,16 @@ TEST_CASE("A forwarded withdrawal reaches observers and the assembled parent and
         inner.view(next).bind_forwarding_target_sampled(unpublished.view(next));
     }
     outer.view().unsubscribe(&observer);
-    CHECK(observer.notified == std::vector<DateTime>{next});
-    CHECK_FALSE(outer.view(next).valid());
-    CHECK_FALSE(outer.view(next).modified());
-    CHECK(outer.view(next).last_modified_time() == MIN_DT);
-    CHECK_FALSE(outer.view(next).delta_value().has_value());
+    if (detached) {
+        CHECK(observer.notified.empty());
+        CHECK_FALSE(child.bound());
+    } else {
+        CHECK(observer.notified == std::vector<DateTime>{next});
+        CHECK_FALSE(outer.view(next).valid());
+        CHECK_FALSE(outer.view(next).modified());
+        CHECK(outer.view(next).last_modified_time() == MIN_DT);
+        CHECK_FALSE(outer.view(next).delta_value().has_value());
+    }
     CHECK(parent.notified == std::vector<DateTime>{next});
     CHECK(items.modified());
     CHECK(args.modified());
@@ -1978,7 +2008,7 @@ TEST_CASE("A forwarded withdrawal reaches observers and the assembled parent and
     // A later tick releases the previous producer from the relay's move
     // record. That must not expose the old withdrawal as a value time.
     set_output(producer, 10, later);
-    CHECK(outer.view(later).last_modified_time() == MIN_DT);
+    CHECK(outer.view(later).last_modified_time() == (detached ? later : MIN_DT));
 }
 
 TEST_CASE("Moving a peered list wakes its active child once", "[forwarding-withdrawal]") {
@@ -2028,6 +2058,23 @@ TEST_CASE("Moving a peered list wakes its active child once", "[forwarding-withd
         return;
     }
     SECTION("first sample after wiring still publishes") { root.bind_output_sampled(relay.view(next), next); }
+    SECTION("a quiet route change still follows later moves of the new endpoint") {
+        TSOutput alternate{endpoint};
+        alternate.view().bind_forwarding_target(second.view());
+        root.bind_output_sampled(second.view(next), next);
+        const auto later = next + MIN_TD;
+        auto       again = input.view(&recorder, later);
+        again.bind_output_sampled(alternate.view(later), later);
+        CHECK_FALSE(again.modified());
+        CHECK_FALSE(again.delta_value().has_value());
+        CHECK(again.last_modified_time() == next);
+        CHECK(recorder.notified == std::vector<DateTime>{next});
+        const auto move = later + MIN_TD;
+        alternate.view(move).bind_forwarding_target_sampled(first.view(move));
+        CHECK(child.value().checked_as<int>() == 7);
+        CHECK(recorder.notified == std::vector<DateTime>{next, move});
+        return;
+    }
     SECTION("repeated sampled offer is quiet") {
         root.bind_output_sampled(second.view(next), next);
         const auto later = next + MIN_TD;
