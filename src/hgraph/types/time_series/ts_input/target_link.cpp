@@ -1578,19 +1578,30 @@ namespace hgraph::detail
     void TSInputTargetLinkStorage::follow_moved_endpoint(const TSInputTargetLinkStorage &from,
                                                          TSInputTargetLinkStorage &to) noexcept
     {
-        // The route names the endpoint's TSData; the link storage sits at a
-        // fixed offset inside it, so the TSData moved by the same distance.
-        auto &route = state_.target;
-        if (route.bound() && target_link_storage(route.data_view()) == &from)
-        {
-            const auto distance = reinterpret_cast<const std::byte *>(&to) -
-                                  reinterpret_cast<const std::byte *>(&from);
-            const auto *moved = static_cast<const std::byte *>(route.data_view().data()) + distance;
-            route = TSOutputHandle{route.output(),
-                                   TSDataView{TSDataStorageRef<>{route.storage_type(), moved}}};
-            clear_declared_source_view();
-        }
+        // The route names the endpoint's TSData. The storage contract places
+        // the link at its context's ``storage_offset`` inside that TSData, so
+        // the destination TSData starts that far before the destination link.
+        // Only addresses inside the destination allocation are formed.
         structural_ops_->repoint_followed(*this, &to);
+        auto &route = state_.target;
+        const auto *context = route.bound() ? target_link_context_for_ops(route.storage_type().ops()) : nullptr;
+        if (context == nullptr || target_link_storage(route.data_view()) != &from) { return; }
+        clear_declared_source_view();
+        auto *destination = reinterpret_cast<std::byte *>(&to) - context->storage_offset;
+        if (target_link_storage_at(*context, static_cast<void *>(destination)) == &to)
+        {
+            route = TSOutputHandle{route.output(),
+                                   TSDataView{TSDataStorageRef<>{route.storage_type(), destination}}};
+            return;
+        }
+        // A destination that does not keep the storage contract cannot carry
+        // the route: retire this follower as the endpoint's destruction would.
+        unbind_noexcept();
+    }
+
+    bool TSInputTargetLinkStorage::declared_source_view_adopted() const noexcept
+    {
+        return declared_view_bound_;
     }
 
     void TSInputTargetLinkStorage::clear_declared_source_view() const noexcept
@@ -1690,9 +1701,10 @@ namespace hgraph::detail
             throw std::invalid_argument("checkpoint alias clocks are inconsistent");
         }
         TSOutputHandle target{};
-        // The declared-source cache is backed by the binding it prepared.
-        if (declared_view_.bound() && output.handle().same_as(declared_view_)) { declared_view_bound_ = true; }
-        else { clear_declared_source_view(); }
+        // The declared-source cache is backed by the binding it prepared; it
+        // is adopted only once that binding exists.
+        const bool adopts_declared_view = declared_view_.bound() && output.handle().same_as(declared_view_);
+        if (!adopts_declared_view) { clear_declared_source_view(); }
         if (output.bound())
         {
             target = bind_target_handle(schema, output);
@@ -1714,6 +1726,7 @@ namespace hgraph::detail
         tracking.last_modified_time = modified_time;
         if (producer_output().bound()) { structural_ops_->producer_changed(*this, MIN_DT); }
         rollback.release();
+        if (adopts_declared_view) { declared_view_bound_ = true; }
     }
 
     bool TSInputTargetLinkStorage::bind_impl(const TSValueTypeMetaData &schema,
@@ -1742,12 +1755,13 @@ namespace hgraph::detail
             state_.target.same_as(target)) { return false; }
         // hgraph#2061: the declared-source cache is backed by the binding it
         // prepared. It answers only while that binding holds the source's
-        // lifetime: binding the prepared view adopts it, and a bind to any
-        // other route drops it. Otherwise the source can be destroyed
-        // unobserved and a later source at the same address would read the
-        // dead route.
-        if (declared_view_.bound() && output.handle().same_as(declared_view_)) { declared_view_bound_ = true; }
-        else if (!state_.target.same_as(target)) { clear_declared_source_view(); }
+        // lifetime: a bind to any other route drops it, and binding the
+        // prepared view adopts it once the bind has succeeded (a rejected
+        // bind leaves the old route bound and the offer unadopted).
+        // Otherwise the source can be destroyed unobserved and a later
+        // source at the same address would read the dead route.
+        const bool adopts_declared_view = declared_view_.bound() && output.handle().same_as(declared_view_);
+        if (!adopts_declared_view && !state_.target.same_as(target)) { clear_declared_source_view(); }
         if (tracked) { check_forwarding_cycle(*this, target); }
         const auto previous_producer = producer_output();
         // A route change can happen inside the producer's own dispatch.
@@ -1784,6 +1798,7 @@ namespace hgraph::detail
         {
             state.writes_parent_output = false;
             rollback.release();
+            if (adopts_declared_view) { declared_view_bound_ = true; }
             return false;
         }
         const auto &producer = producer_output();
@@ -1818,6 +1833,7 @@ namespace hgraph::detail
         }
         else if (tracked && sampled && !cancelled) { suppress_unpublished_withdrawal(*this, modified_time); }
         rollback.release();
+        if (adopts_declared_view) { declared_view_bound_ = true; }
         // The view only schedules a sampled bind that published a transition.
         // A move between two unpublished producers just updates the route.
         return publish;

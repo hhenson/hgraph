@@ -154,6 +154,9 @@ namespace hgraph::detail
             const TSOutputView &source, const TSValueTypeMetaData &declared_schema,
             const TSValueTypeMetaData &consumer_schema) const;
         void clear_declared_source_view() const noexcept;
+        /** Diagnostic: whether the cached declared view is the bound route,
+            the only state in which the cache answers (hgraph#2061). */
+        [[nodiscard]] bool declared_source_view_adopted() const noexcept;
         /** The endpoint this link follows moved from ``from`` to ``to`` (a
             slot-store relocation or a move assignment). Re-point both the
             followed back-pointer and the bound route, whose TSData moved by

@@ -423,3 +423,37 @@ TEST_CASE("An abandoned declared offer is not reused while another route stays b
     CHECK(target.value().checked_as<Int>() == 9);
     target.unbind_output();
 }
+
+TEST_CASE("A rejected cyclic bind leaves the declared offer unadopted", "[target-link][signal]")
+{
+    const auto *leaf = int_ts();
+    const auto endpoint = TSEndpointSchema::peered(leaf);
+    TSOutput source{*leaf}, other{*leaf}, upstream{endpoint}, downstream{endpoint};
+    write_scalar(source, MIN_ST, 5);
+    write_scalar(other, MIN_ST, 6);
+    upstream.view(MIN_ST).bind_forwarding_target(source.view(MIN_ST));
+    downstream.view(MIN_ST).bind_forwarding_target(upstream.view(MIN_ST));
+    auto &link = endpoint_link(upstream);
+
+    // A prepared view is adopted by the bind that uses it ...
+    auto prepared = link.declared_source_view(other.view(MIN_ST), *leaf, *leaf);
+    CHECK_FALSE(link.declared_source_view_adopted());
+    link.bind(*leaf, prepared);
+    CHECK(link.declared_source_view_adopted());
+    // ... and dropped by a bind to any other route.
+    link.bind(*leaf, source.view(MIN_ST));
+    CHECK_FALSE(link.declared_source_view_adopted());
+
+    // `downstream` follows `upstream`: binding upstream to it is a cycle.
+    // The rejected bind leaves the old route bound and the offer unadopted,
+    // so a repeated offer is prepared again rather than answered from a
+    // cache that no binding protects.
+    auto cyclic = link.declared_source_view(downstream.view(MIN_ST), *leaf, *leaf);
+    CHECK_THROWS_AS(link.bind(*leaf, cyclic), std::logic_error);
+    CHECK_FALSE(link.declared_source_view_adopted());
+    CHECK(upstream.view(MIN_ST).forwarding_target().same_as(source.view(MIN_ST).handle()));
+    auto repeated = link.declared_source_view(downstream.view(MIN_ST), *leaf, *leaf);
+    CHECK(repeated.handle().same_as(downstream.view(MIN_ST).handle()));
+    CHECK_FALSE(link.declared_source_view_adopted());
+    CHECK(downstream.view(MIN_ST).value().checked_as<Int>() == 5);
+}
