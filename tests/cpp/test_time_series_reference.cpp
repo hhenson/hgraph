@@ -28,7 +28,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <iostream>
+#include <memory>
 #include <initializer_list>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <unordered_set>
@@ -2474,6 +2478,330 @@ TEST_CASE("TimeSeriesReference: interior from-REF applies every list child retar
         CHECK(list[0].value().checked_as<std::int32_t>() == 5);
         CHECK_FALSE(list[1].valid());
     }
+}
+
+namespace
+{
+    /** Child ``index`` of a fixed list or bundle output, as a forwarding endpoint to bind. */
+    [[nodiscard]] hgraph::TSOutputView fixed_output_child(hgraph::TSOutput &output, bool bundle, std::size_t index,
+                                                          hgraph::DateTime time)
+    {
+        auto view = output.view(time);
+        if (bundle)
+        {
+            auto fields = view.as_bundle();
+            return fields.at(index);
+        }
+        auto items = view.as_list();
+        return items.at(index);
+    }
+
+    [[nodiscard]] std::optional<int> projected_int(const hgraph::TSOutputView &view)
+    {
+        if (!view.valid()) { return std::nullopt; }
+        return view.value().checked_as<std::int32_t>();
+    }
+}  // namespace
+
+// hgraph#2052: a non-forwarding fixed source whose child forwards to a list
+// of references, as at a nested-graph boundary. The leaves observed are those
+// of the child's current target, across a live retarget and across
+// invalidation and reuse of the target; both leaves written in one cycle are
+// applied.
+TEST_CASE("TimeSeriesReference: interior from-REF follows leaves through a forwarding child", "[reference]")
+{
+    using namespace hgraph;
+    auto       &registry   = TypeRegistry::instance();
+    const auto *ts_int     = registry.ts(registry.register_scalar<std::int32_t>("int32"));
+    const auto *ref_list   = registry.tsl(registry.ref(ts_int), 2);
+    const auto *value_list = registry.tsl(ts_int, 2);
+
+    enum class Shape { List, Bundle };
+    enum class Change { Retarget, Reused };
+    const auto shape  = GENERATE(Shape::List, Shape::Bundle);
+    const auto change = GENERATE(Change::Retarget, Change::Reused);
+    CAPTURE(shape, change);
+    const bool bundle = shape == Shape::Bundle;
+
+    const auto *source_schema =
+        bundle ? registry.tsb("InteriorRefForwardingChildSource", {{"items", ref_list}, {"spare", ref_list}})
+               : registry.tsl(ref_list, 2);
+    const auto *requested =
+        bundle ? registry.tsb("InteriorRefForwardingChildValues", {{"items", value_list}, {"spare", value_list}})
+               : registry.tsl(value_list, 2);
+    const auto endpoint = TSEndpointSchema::non_peered(
+        source_schema, {TSEndpointSchema::peered(ref_list), TSEndpointSchema::peered(ref_list)});
+    const auto [t1, t2, t3, t4] = sequential_times<4>();
+
+    TSOutput x{*ts_int}, y{*ts_int};
+    TSOutput refs_a{*ref_list}, refs_b{*ref_list}, refs_spare{*ref_list};
+    TSOutput container{endpoint};
+    set_output_value(x, 1, t1);
+    set_output_value(y, 2, t1);
+    set_list_child_reference(refs_a, 0, TimeSeriesReference{x.view(t1)}, t1);
+    set_list_child_reference(refs_a, 1, TimeSeriesReference::empty(), t1);
+    set_list_child_reference(refs_spare, 0, TimeSeriesReference{y.view(t1)}, t1);
+    set_list_child_reference(refs_spare, 1, TimeSeriesReference{y.view(t1)}, t1);
+    fixed_output_child(container, bundle, 0, t1).bind_forwarding_target(refs_a.view(t1));
+    fixed_output_child(container, bundle, 1, t1).bind_forwarding_target(refs_spare.view(t1));
+    REQUIRE_FALSE(container.view(t1).forwarding());
+
+    const auto handle    = container.view(t1).binding_for(*requested);
+    const auto projected = [&](std::size_t outer, std::size_t inner, DateTime time) {
+        return projected_int(handle.view(time).indexed_child_at(outer).indexed_child_at(inner));
+    };
+    CHECK(projected(0, 0, t1) == 1);
+    CHECK_FALSE(projected(0, 1, t1).has_value());
+    CHECK(projected(1, 0, t1) == 2);
+
+    TSOutput &items = change == Change::Retarget ? refs_b : refs_a;
+    if (change == Change::Retarget)
+    {
+        fixed_output_child(container, bundle, 0, t2).bind_forwarding_target(refs_b.view(t2));
+    }
+    else
+    {
+        detail::invalidate_owned_ts_data_tree(refs_a.data_view().borrowed_ref());
+        fixed_output_child(container, bundle, 0, t2).bind_forwarding_target_sampled(refs_a.view(t2));
+    }
+
+    // Both leaves of the new target written in one cycle, leaf 0 first.
+    set_list_child_reference(items, 0, TimeSeriesReference{y.view(t3)}, t3);
+    set_list_child_reference(items, 1, TimeSeriesReference{x.view(t3)}, t3);
+    CHECK(projected(0, 0, t3) == 2);
+    CHECK(projected(0, 1, t3) == 1);
+    CHECK(projected(1, 0, t3) == 2);
+
+    set_list_child_reference(items, 0, TimeSeriesReference::empty(), t4);
+    set_list_child_reference(items, 1, TimeSeriesReference{y.view(t4)}, t4);
+    CHECK_FALSE(projected(0, 0, t4).has_value());
+    CHECK(projected(0, 1, t4) == 2);
+
+    if (change == Change::Retarget)
+    {
+        // The leaves of the previous target are no longer observed.
+        auto previous = refs_a.data_view();
+        auto leaves   = previous.as_list();
+        for (std::size_t index = 0; index < 2; ++index)
+        {
+            CHECK(leaves.at(index).tracking().observers.empty());
+        }
+    }
+}
+
+// hgraph#2052 (review): a fixed parent notifies only at its first child change
+// of a cycle. Every forwarding child that moves in that cycle is followed:
+// both children retargeted at one time, or a sibling written before a child
+// binds. Leaves of the moved children are observed from then on.
+TEST_CASE("TimeSeriesReference: interior from-REF follows every forwarding child moved in one cycle",
+          "[reference]")
+{
+    using namespace hgraph;
+    auto       &registry   = TypeRegistry::instance();
+    const auto *ts_int     = registry.ts(registry.register_scalar<std::int32_t>("int32"));
+    const auto *ref_list   = registry.tsl(registry.ref(ts_int), 2);
+    const auto *value_list = registry.tsl(ts_int, 2);
+
+    enum class Shape { List, Bundle };
+    enum class Change { RetargetBoth, WriteThenBind };
+    const auto shape  = GENERATE(Shape::List, Shape::Bundle);
+    const auto change = GENERATE(Change::RetargetBoth, Change::WriteThenBind);
+    CAPTURE(shape, change);
+    const bool bundle = shape == Shape::Bundle;
+
+    const auto *source_schema =
+        bundle ? registry.tsb("InteriorRefForwardingChildSource", {{"items", ref_list}, {"spare", ref_list}})
+               : registry.tsl(ref_list, 2);
+    const auto *requested =
+        bundle ? registry.tsb("InteriorRefForwardingChildValues", {{"items", value_list}, {"spare", value_list}})
+               : registry.tsl(value_list, 2);
+    const auto endpoint = TSEndpointSchema::non_peered(
+        source_schema, {TSEndpointSchema::peered(ref_list), TSEndpointSchema::peered(ref_list)});
+    const auto [t1, t2, t3] = sequential_times<3>();
+
+    TSOutput w{*ts_int}, x{*ts_int}, y{*ts_int}, z{*ts_int};
+    TSOutput first_a{*ref_list}, first_b{*ref_list}, second_a{*ref_list}, second_b{*ref_list};
+    TSOutput container{endpoint};
+    set_output_value(w, 1, t1);
+    set_output_value(x, 2, t1);
+    set_output_value(y, 3, t1);
+    set_output_value(z, 4, t1);
+    const auto fill = [&](TSOutput &refs, TSOutput &lhs, TSOutput &rhs) {
+        set_list_child_reference(refs, 0, TimeSeriesReference{lhs.view(t1)}, t1);
+        set_list_child_reference(refs, 1, TimeSeriesReference{rhs.view(t1)}, t1);
+    };
+    fill(first_a, w, w);
+    fill(first_b, x, y);
+    fill(second_a, w, w);
+    fill(second_b, y, z);
+    fixed_output_child(container, bundle, 0, t1).bind_forwarding_target(first_a.view(t1));
+    if (change == Change::RetargetBoth)
+    {
+        fixed_output_child(container, bundle, 1, t1).bind_forwarding_target(second_a.view(t1));
+    }
+
+    const auto handle    = container.view(t1).binding_for(*requested);
+    const auto projected = [&](std::size_t outer, std::size_t inner, DateTime time) {
+        return projected_int(handle.view(time).indexed_child_at(outer).indexed_child_at(inner));
+    };
+    CHECK(projected(0, 0, t1) == 1);
+    if (change == Change::RetargetBoth) { CHECK(projected(1, 1, t1) == 1); }
+    else { CHECK_FALSE(projected(1, 0, t1).has_value()); }
+
+    // One cycle: the first child moves (or its target is written), then the
+    // second child moves. The parent has already notified for this cycle.
+    if (change == Change::RetargetBoth)
+    {
+        fixed_output_child(container, bundle, 0, t2).bind_forwarding_target_sampled(first_b.view(t2));
+    }
+    else { set_list_child_reference(first_a, 1, TimeSeriesReference{x.view(t2)}, t2); }
+    fixed_output_child(container, bundle, 1, t2).bind_forwarding_target_sampled(second_b.view(t2));
+
+    if (change == Change::RetargetBoth)
+    {
+        CHECK(projected(0, 0, t2) == 2);
+        CHECK(projected(0, 1, t2) == 3);
+    }
+    else
+    {
+        CHECK(projected(0, 0, t2) == 1);
+        CHECK(projected(0, 1, t2) == 2);
+    }
+    CHECK(projected(1, 0, t2) == 3);
+    CHECK(projected(1, 1, t2) == 4);
+
+    // The second child's new leaves are observed: both written in one cycle.
+    set_list_child_reference(second_b, 0, TimeSeriesReference{z.view(t3)}, t3);
+    set_list_child_reference(second_b, 1, TimeSeriesReference{x.view(t3)}, t3);
+    CHECK(projected(1, 0, t3) == 4);
+    CHECK(projected(1, 1, t3) == 2);
+
+    // Nothing observes the leaves of the targets the children left.
+    for (TSOutput *left : {&first_a, &second_a})
+    {
+        if (left == &first_a && change == Change::WriteThenBind) { continue; }
+        auto previous = left->data_view();
+        auto leaves   = previous.as_list();
+        for (std::size_t index = 0; index < 2; ++index)
+        {
+            CHECK(leaves.at(index).tracking().observers.empty());
+        }
+    }
+}
+
+// Guardrail (iv): moving every forwarding child of a large list in one cycle,
+// then writing one leaf of each, costs the same per child at every size.
+// Run with: hgraph_unit_tests "[interior-ref-scaling]"
+TEST_CASE("TimeSeriesReference: interior from-REF forwarding-child scaling", "[.][interior-ref-scaling]")
+{
+    using namespace hgraph;
+    auto       &registry   = TypeRegistry::instance();
+    const auto *ts_int     = registry.ts(registry.register_scalar<std::int32_t>("int32"));
+    const auto *ref_list   = registry.tsl(registry.ref(ts_int), 2);
+    const auto *value_list = registry.tsl(ts_int, 2);
+    for (const std::size_t count : {1000, 2000, 4000, 8000})
+    {
+        const auto [t1, t2, t3] = sequential_times<3>();
+        TSOutput target{*ts_int};
+        set_output_value(target, 1, t1);
+        std::vector<std::unique_ptr<TSOutput>> before, after;
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            before.push_back(std::make_unique<TSOutput>(*ref_list));
+            after.push_back(std::make_unique<TSOutput>(*ref_list));
+        }
+        TSOutput container{TSEndpointSchema::non_peered_list(registry.tsl(ref_list, count),
+                                                             TSEndpointSchema::peered(ref_list))};
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            fixed_output_child(container, false, index, t1).bind_forwarding_target(before[index]->view(t1));
+        }
+        const auto handle = container.view(t1).binding_for(*registry.tsl(value_list, count));
+
+        const auto start = std::chrono::steady_clock::now();
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            fixed_output_child(container, false, index, t2).bind_forwarding_target_sampled(after[index]->view(t2));
+        }
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            set_list_child_reference(*after[index], 0, TimeSeriesReference{target.view(t3)}, t3);
+        }
+        const auto elapsed = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count();
+        REQUIRE(projected_int(handle.view(t3).indexed_child_at(count - 1).indexed_child_at(0)) == 1);
+        std::cout << "interior_ref_forwarding_children count=" << count
+                  << " ns_per_child=" << elapsed / static_cast<double>(count) << '\n';
+    }
+}
+
+// hgraph#2053: a fixed container behind an unbound forwarding link has no
+// children yet. The interior projection reads as unbound instead of throwing,
+// follows the container leaf by leaf once the link binds, and unbinds again
+// when the link is cleared.
+TEST_CASE("TimeSeriesReference: interior from-REF over an unbound forwarding container stays unbound",
+          "[reference]")
+{
+    using namespace hgraph;
+    auto       &registry   = TypeRegistry::instance();
+    const auto *ts_int     = registry.ts(registry.register_scalar<std::int32_t>("int32"));
+    const auto *ref_list   = registry.tsl(registry.ref(ts_int), 2);
+    const auto *value_list = registry.tsl(ts_int, 2);
+
+    // Root: the source is the forwarding list. Child: the source is a
+    // non-forwarding list whose first child forwards.
+    enum class Route { Root, Child };
+    const auto route = GENERATE(Route::Root, Route::Child);
+    CAPTURE(route);
+    const bool nested = route == Route::Child;
+    const auto [t1, t2, t3, t4] = sequential_times<4>();
+
+    TSOutput x{*ts_int}, y{*ts_int};
+    TSOutput refs{*ref_list}, refs_spare{*ref_list};
+    set_output_value(x, 1, t1);
+    set_output_value(y, 2, t1);
+    set_list_child_reference(refs, 0, TimeSeriesReference{x.view(t1)}, t1);
+    set_list_child_reference(refs, 1, TimeSeriesReference::empty(), t1);
+    set_list_child_reference(refs_spare, 0, TimeSeriesReference{y.view(t1)}, t1);
+    set_list_child_reference(refs_spare, 1, TimeSeriesReference::empty(), t1);
+
+    TSOutput source{nested ? TSEndpointSchema::non_peered_list(registry.tsl(ref_list, 2),
+                                                               TSEndpointSchema::peered(ref_list))
+                           : TSEndpointSchema::peered(ref_list)};
+    const auto link = [&](DateTime time) {
+        return nested ? fixed_output_child(source, false, 0, time) : source.view(time);
+    };
+    if (nested) { fixed_output_child(source, false, 1, t1).bind_forwarding_target(refs_spare.view(t1)); }
+    REQUIRE(link(t1).forwarding());
+    REQUIRE_FALSE(link(t1).forwarding_bound());
+
+    std::optional<TSOutputHandle> handle;
+    REQUIRE_NOTHROW(handle.emplace(source.view(t1).binding_for(nested ? *registry.tsl(value_list, 2) : *value_list)));
+    const auto projected = [&](std::size_t index, DateTime time) {
+        auto view = handle->view(time);
+        if (nested) { view = view.indexed_child_at(0); }
+        return projected_int(view.indexed_child_at(index));
+    };
+    CHECK_FALSE(projected(0, t1).has_value());
+    CHECK_FALSE(projected(1, t1).has_value());
+    if (nested) { CHECK(projected_int(handle->view(t1).indexed_child_at(1).indexed_child_at(0)) == 2); }
+
+    link(t2).bind_forwarding_target_sampled(refs.view(t2));
+    CHECK(projected(0, t2) == 1);
+    CHECK_FALSE(projected(1, t2).has_value());
+
+    // The leaves are observed once bound: both written in one cycle apply.
+    set_list_child_reference(refs, 0, TimeSeriesReference::empty(), t3);
+    set_list_child_reference(refs, 1, TimeSeriesReference{y.view(t3)}, t3);
+    CHECK_FALSE(projected(0, t3).has_value());
+    CHECK(projected(1, t3) == 2);
+
+    link(t4).clear_forwarding_target();
+    REQUIRE_FALSE(link(t4).forwarding_bound());
+    CHECK_FALSE(projected(0, t4).has_value());
+    CHECK_FALSE(projected(1, t4).has_value());
+    auto observed = refs.data_view();
+    auto leaves   = observed.as_list();
+    for (std::size_t index = 0; index < 2; ++index) { CHECK(leaves.at(index).tracking().observers.empty()); }
 }
 
 TEST_CASE("TimeSeriesReference: from-REF alternative splits peered bundle references into child links")
