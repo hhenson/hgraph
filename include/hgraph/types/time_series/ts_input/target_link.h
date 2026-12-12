@@ -45,6 +45,8 @@ namespace hgraph::detail
             Value observation at the exact target root is coalesced through
             the target-link state observer instead. */
         bool scheduling_subscribed{false};
+        /** This branch contains an active path waiting for a list to grow. */
+        bool awaiting_position{false};
         TSOutputHandle observed{};
         Value key{};
         /**
@@ -116,6 +118,9 @@ namespace hgraph::detail
             can retarget without this link rebinding (a REF output, or an
             output itself reached through a target link). RFC 0036. */
         bool target_is_reference{false};
+        /** A running bind can precede the producer's first publication.
+            Only a wiring bind still needs an initial sample. */
+        bool sampled_binding{false};
         // A structural-only reader of a stable collection needs membership
         // and lifetime notifications, not every value tick in the collection.
         bool tracks_structure{false};
@@ -162,7 +167,7 @@ namespace hgraph::detail
                              DateTime modified_time, DateTime key_set_time);
         [[nodiscard]] DateTime checkpoint_key_set_time() const;
         void unbind(DateTime evaluation_time = MIN_DT);
-        void unbind_structural(DateTime modified_time);
+        void unbind_structural(DateTime modified_time, bool sampled_input = false);
         void unbind_noexcept() noexcept;
         void expire_followers() noexcept;
         void source_invalidated(const TSDataTracking *source) noexcept;
@@ -181,7 +186,8 @@ namespace hgraph::detail
         void make_passive(TSInputTargetActiveNode *node);
         [[nodiscard]] bool active(const TSInputTargetActiveNode *node) const noexcept;
         [[nodiscard]] TSOutputHandle target_output_at_path(const TSValueTypeMetaData &schema,
-                                                           const TSInputTargetActiveNode *node) const;
+                                                           const TSInputTargetActiveNode *node,
+                                                           bool *missing_position = nullptr) const;
         [[nodiscard]] TSOutputHandle resolved_target_at_path(
             const TSValueTypeMetaData &schema,
             const TSInputTargetActiveNode *node) const;

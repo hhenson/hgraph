@@ -1366,9 +1366,11 @@ TEST_CASE("compiled ordered reduce follows withdrawal of a structural reference 
                      values<Value>(list_delta<N>({10, 20}), none, list_delta<N>({11, 21})),
                      values<Value>(list_delta<N>({30, 40}))),
                  values<Str>("tick:10!:20!", "invalid", "invalid", "tick:30!:40!"));
+    // Only b withdraws. The still-valid bundle observes the change (TS-7),
+    // while neither the held a nor the withdrawn b ticks (TS-17).
     CHECK_OUTPUT(eval_node<ObservePartialZero>(clock, quiet, values<Int>(0, 1),
                      values<Int>(10, none, none, 11), values<Int>(20, none, 21)),
-                 values<Str>("tick:10!:20!", "quiet:10:-", "quiet:10:-", "tick:11!:-"));
+                 values<Str>("tick:10!:20!", "tick:10:-", "quiet:10:-", "tick:11!:-"));
 }
 
 TEST_CASE("compiled ordered reduce forwards keyed zero removals on REF changes", "[ordered-reduce-review-r4]") {

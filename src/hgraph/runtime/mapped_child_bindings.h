@@ -459,7 +459,10 @@ namespace hgraph::runtime_detail
                 bind_sampled_input_to_source(std::move(target), source,
                                              evaluation_time);
             }
-            else if (silent_repoint)
+            // A surviving map key can lose one of its producers when an
+            // entire outer dictionary disappears. That is a withdrawal,
+            // even if the route migration for its other inputs is silent.
+            else if (silent_repoint && source.bound())
             {
                 rebind_input_to_source_silent(std::move(target), source);
             }

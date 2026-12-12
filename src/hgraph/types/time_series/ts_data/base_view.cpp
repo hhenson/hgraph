@@ -154,10 +154,24 @@ ValueView TSDataView::delta_value(DateTime evaluation_time) const {
 }
 
 
+namespace {
+// A non-keyed withdrawal has a move stamp for observers and cancellation,
+// but no value tick. Keep keyed removals and in-place window clears distinct.
+bool withdrawn_link(const TSDataView &view) {
+  const auto *link = detail::target_link_storage(view);
+  // A producer that was idle at binding can still publish later in the
+  // same cycle, including a valid empty list.
+  return link != nullptr && !link->tracks_keyed_producer() &&
+         link->structural_transition_active() && !link->sampled_structural_transition() &&
+         !view.has_current_value();
+}
+}  // namespace
+
 DateTime TSDataView::last_modified_time() const {
   const auto &table = ops();
   // An assembled input or owned list may keep structural notifications
   // after losing its last value. A target link also tracks REF withdrawals.
+  if (table.is_target_link && withdrawn_link(*this)) { return MIN_DT; }
   if ((table.is_input_binding || (table.kind == TSTypeKind::TSL && !table.is_target_link)) &&
       !table.has_current_value_impl(table.context, data())) { return MIN_DT; }
   return table.tracking_impl(table.context, data())->last_modified_time;
@@ -165,10 +179,11 @@ DateTime TSDataView::last_modified_time() const {
 
 bool TSDataView::modified(DateTime evaluation_time) const {
   const auto &table = ops();
-  return evaluation_time != MIN_DT &&
-         table.tracking_impl(table.context, data())->last_modified_time == evaluation_time &&
-         ((!table.is_input_binding && (table.kind != TSTypeKind::TSL || table.is_target_link)) ||
-          table.has_current_value_impl(table.context, data()));
+  if (evaluation_time == MIN_DT ||
+      table.tracking_impl(table.context, data())->last_modified_time != evaluation_time) { return false; }
+  if (table.is_target_link) { return !withdrawn_link(*this); }
+  return (!table.is_input_binding && table.kind != TSTypeKind::TSL) ||
+         table.has_current_value_impl(table.context, data());
 }
 
 bool TSDataView::invalidated(DateTime evaluation_time) const {

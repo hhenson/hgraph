@@ -106,6 +106,71 @@ namespace
         }
     };
 
+    template <std::size_t Position> struct WatchPosition
+    {
+        static void eval(In<"items", TSL<N>> items, Out<N> out) {
+            // Wait for the switch's first producer before projecting the list.
+            if (items.size() <= Position) {
+                out.set(Int{-1});
+                return;
+            }
+            auto position = items[Position];
+            // Activate once. The link must restore this subscription
+            // itself after a move to a list that lacks the position.
+            if (items.active()) {
+                items.make_passive();
+                position.make_active();
+            }
+            out.set(position.value());
+        }
+    };
+
+    template <std::size_t Position> struct WatchSwitchedPosition
+    {
+        static Port<N> compose(Wiring &w, Port<N> choice, Port<TSL<N>> a, Port<TSL<N>> b) {
+            return wire<WatchPosition<Position>>(w, ForwardingMux<TSL<N>>::compose(w, choice, a, b));
+        }
+    };
+
+    TEST_CASE("A switch wakes a single active list position on an idle retarget", "[forwarding-withdrawal]") {
+        stdlib::register_standard_operators();
+        const auto left  = values<Value>(dynamic_list_delta<N>({{0, 10}, {1, 20}}, {}, 2));
+        const auto right = values<Value>(dynamic_list_delta<N>({{0, 30}, {1, 40}}, {}, 2), none, dynamic_list_delta<N>({{1, 41}}),
+                                         dynamic_list_delta<N>({{0, 31}}));
+        CHECK_OUTPUT(eval_node<WatchSwitchedPosition<0>>(values<Int>(0, 1), left, right), values<Int>(10, 30, none, 31));
+    }
+
+    TEST_CASE("A switch retains activity across a shorter list and back", "[forwarding-withdrawal]") {
+        stdlib::register_standard_operators();
+        const auto left =
+            values<Value>(dynamic_list_delta<N>({{0, 10}, {1, 20}}, {}, 2), none, none, none, dynamic_list_delta<N>({{1, 21}}));
+        const auto right = values<Value>(dynamic_list_delta<N>({{0, 30}}, {}, 1), none, dynamic_list_delta<N>({{0, 31}}));
+        CHECK_OUTPUT(eval_node<WatchSwitchedPosition<1>>(values<Int>(0, 1, none, 0), left, right),
+                     values<Int>(20, -1, none, 20, 21));
+    }
+
+    TEST_CASE("An active position returns when the selected shorter list grows", "[forwarding-withdrawal]") {
+        stdlib::register_standard_operators();
+        const auto left  = values<Value>(dynamic_list_delta<N>({{0, 10}, {1, 20}}, {}, 2));
+        const auto right = values<Value>(dynamic_list_delta<N>({{0, 30}}, {}, 1), none, dynamic_list_delta<N>({{0, 31}}),
+                                         dynamic_list_delta<N>({{1, 40}}, {}, 2), dynamic_list_delta<N>({{1, 41}}),
+                                         dynamic_list_delta<N>({{0, 32}}), dynamic_list_delta<N>({{1, 42}}));
+        CHECK_OUTPUT(eval_node<WatchSwitchedPosition<1>>(values<Int>(0, 1), left, right),
+                     values<Int>(20, -1, none, 40, 41, none, 42));
+    }
+
+    TEST_CASE("A nested merge samples the surviving inner key when its leading dictionary withdraws", "[forwarding-withdrawal]") {
+        stdlib::register_standard_operators();
+        using Inner = TSD<Int, TS<Int>>;
+        using Outer = TSD<Int, Inner>;
+        auto one    = [](Int v) { return dict_delta<Int, TS<Int>>({{1, v}}); };
+        CHECK_OUTPUT((eval_node<stdlib::merge, Outer, Outer>(
+                         values<Value>(dict_delta<Int, Inner>({{1, one(1)}}), none, dict_delta<Int, Inner>({}, {1}), none),
+                         values<Value>(dict_delta<Int, Inner>({{1, one(5)}}), none, none, dict_delta<Int, Inner>({}, {1})))),
+                     values<Value>(dict_delta<Int, Inner>({{1, one(1)}}), none, dict_delta<Int, Inner>({{1, one(5)}}),
+                                   dict_delta<Int, Inner>({}, {1})));
+    }
+
     template <typename T> struct OuterAfterInnerGraph
     {
         static Port<T> compose(Wiring &w, Port<N> inner_choice, Port<N> outer_choice, Port<T> a, Port<T> empty_or_other,

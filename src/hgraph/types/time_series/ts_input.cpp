@@ -260,13 +260,16 @@ namespace hgraph
                 return detail::target_child_from_input_storage(effective, index);
             }
             auto list = effective.as_list();
-            return list.at(index);
+            // An active position can outlive the extent of a growing list.
+            // Leave the path active but unobserved until it exists again.
+            return index < list.size() ? list.at(index) : TSDataView{};
         }
 
         [[nodiscard]] TSDataView tsd_target_child_at(const TSDataView &parent, std::size_t slot)
         {
             auto dict = parent.as_dict();
-            return dict.at_slot(slot);
+            // A removed slot can still hold the current cycle's delta.
+            return dict.slot_occupied(slot) ? dict.at_slot(slot) : TSDataView{};
         }
 
         [[nodiscard]] TSDataView tss_structural_observation(const TSDataView &source)
@@ -1042,11 +1045,36 @@ namespace hgraph
             };
         }
 
+        [[nodiscard]] bool input_cancel_child_modified(const void *context, void *memory, std::size_t,
+                                                       DateTime time)
+        {
+            auto &tracking = *input_mutable_tracking(context, memory);
+            if (time == MIN_DT || tracking.last_modified_time != time) { return false; }
+
+            // An assembled input derives its clock from its children. Read
+            // their own tracking, including a sibling's withdrawal stamp
+            // even when that sibling contributes no value to the delta.
+            DateTime latest = MIN_DT;
+            const auto count = input_owned_child_count(context, memory);
+            for (std::size_t index = 0; index < count; ++index)
+            {
+                const auto child = input_owned_child_at(context, memory, index);
+                const auto &ops = *child.type.ops();
+                const auto &state = *ops.tracking_impl(ops.context, child.data);
+                if (state.last_modified_time == time || state.cleared_at(time)) { return false; }
+                latest = std::max(latest, state.last_modified_time);
+            }
+            tracking.last_modified_time = latest;
+            if (tracking.last_empty_delta_time == time) { tracking.last_empty_delta_time = MIN_DT; }
+            return true;
+        }
+
         [[nodiscard]] const detail::TSDataOwnershipOps &input_ownership_ops() noexcept
         {
             static const detail::TSDataOwnershipOps ops{
                 .child_count = &input_owned_child_count,
                 .child_at = &input_owned_child_at,
+                .cancel_child_modified = &input_cancel_child_modified,
             };
             return ops;
         }
