@@ -131,7 +131,8 @@ values below are the ones the headers declare.
 
 Nullable ticks require Value ops ABI 10 (``IndexedValueOps::clear_element``)
 and TSData ops ABI 25 (``value_as_delta_to_python_impl``). TSData ABI 29
-adds the TSL range of cleared and truncated positions.
+adds the TSL range of cleared and truncated positions. Value ops ABI 12
+adds ``MapValueOps::value_view_at`` (hgraph#2148).
 Rebuild native extensions against the updated headers.
 Registration takes the caller's ABI version as a header-supplied default
 argument and rejects mismatches before reading the table. The changed
@@ -145,7 +146,7 @@ registration signatures also prevent older unversioned callers from linking.
      - Value
      - Declared in
    * - ``VALUE_OPS_ABI_VERSION``
-     - 11
+     - 12
      - ``include/hgraph/types/value/value_type_ref.h``
    * - ``TS_DATA_OPS_ABI_VERSION``
      - 30
@@ -307,6 +308,7 @@ against the compatibility lattice before the downcast:
       class MapValueOps {
         contains · value_at · value_binding
         keys/values/kv ranges · key_set
+        value_view_at
       }
       class MutableMapValueOps {
         insert · erase · clear · value_or_emplace
