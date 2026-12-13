@@ -4112,13 +4112,20 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     const DateTime t1 = MIN_ST + MIN_TD;
     const DateTime t2 = MIN_ST + 2 * MIN_TD;
 
+    const auto set_item = [](TSOutput &target, std::size_t index, Int val, DateTime time) {
+        auto view = target.view(time);
+        auto l    = view.as_list();
+        auto mut  = l[index].begin_mutation(time);
+        REQUIRE(mut.copy_value_from(Value{val}.view()));
+    };
+
     // Finding 3: if a producer already published child 0 at t1 before the
     // sampled link reads delta_value at t1, a subsequent publication to child 1
     // in the same cycle must still appear on the next delta read at t1.
-    set_output(producer.view(t0).as_list()[0], 1, t0);
-    set_output(producer.view(t0).as_list()[1], 2, t0);
+    set_item(producer, 0, 1, t0);
+    set_item(producer, 1, 2, t0);
 
-    set_output(producer.view(t1).as_list()[0], 10, t1);
+    set_item(producer, 0, 10, t1);
     sampled.view(nullptr, t1).bind_output_sampled(producer.view(t1), t1);
 
     const Value k0{Int{0}};
@@ -4132,7 +4139,7 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
         CHECK(mod_map.at(k1.view()).checked_as<Int>() == 2);
     }
 
-    set_output(producer.view(t1).as_list()[1], 20, t1);
+    set_item(producer, 1, 20, t1);
     {
         const auto d2      = sampled.view(nullptr, t1).delta_value();
         const auto mod_map = d2.view().as_indexed().at(1).as_map();
@@ -4158,14 +4165,20 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     const auto *outer_list = registry.tsl(list, 2);
     const auto &outer_builder = TSInputBuilderFactory::checked_builder_for(
         *outer_list, TSEndpointSchema::non_peered_list(outer_list, TSEndpointSchema::peered(list)));
-    TSInput  outer_a{outer_builder};
-    TSInput  outer_b{outer_builder};
-    TSOutput other_producer{*list};
+    TSInput             outer_a{outer_builder};
+    TSInput             outer_b{outer_builder};
+    TSOutput            other_producer{*list};
     RecordingNotifiable obs_b;
-    outer_a.view(nullptr, t2).as_list()[0].bind_output_sampled(producer.view(t2), t2);
+    {
+        auto oa_view = outer_a.view(nullptr, t2);
+        oa_view.as_list()[0].bind_output_sampled(producer.view(t2), t2);
+    }
     outer_b.view(&obs_b, t2).make_active();
-    outer_b.view(nullptr, t2).as_list()[0].bind_output(other_producer.view(t2));
-    set_output(other_producer.view(t2).as_list()[0], 1, t2);
+    {
+        auto ob_view = outer_b.view(nullptr, t2);
+        ob_view.as_list()[0].bind_output(other_producer.view(t2));
+    }
+    set_item(other_producer, 0, 1, t2);
     const auto outer_a_delta = outer_a.view(nullptr, t2).delta_value();
     const auto outer_b_delta = outer_b.view(nullptr, t2).delta_value();
     const auto a_entry       = outer_a_delta.view().as_indexed().at(1).as_map().at(k0.view());

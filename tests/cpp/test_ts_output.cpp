@@ -15,6 +15,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <array>
 #include <cstdint>
 
 #include <functional>
@@ -2264,7 +2265,8 @@ TEST_CASE("TSW window_replace stages copy-only and throwing lifecycles without c
             initial.push_back(v2.view());
             const auto                    built = initial.build();
             const std::array<DateTime, 2> times{t1, t1};
-            output.view(t1).as_window().begin_mutation(t1).replace_samples(built.view(), times);
+            auto                          out1 = output.view(t1);
+            out1.as_window().begin_mutation(t1).replace_samples(built.view(), times);
         }
 
         // Element 0 constructs into staged buffer, element 1 throws:

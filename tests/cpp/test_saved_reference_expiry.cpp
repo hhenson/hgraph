@@ -657,22 +657,29 @@ TEST_CASE("Removed from-REF dictionary child observer receives no ticks after ex
     TSInput  reader{TSInputBuilderFactory::checked_builder_for(*book, TSEndpointSchema::peered(book))};
     reader.view(nullptr, t0).bind_output(refs.view(t0));
 
-    producer.view(t0).begin_mutation(t0).copy_value_from(Value{Int{7}}.view());
+    auto producer_t0 = producer.view(t0);
+    REQUIRE(producer_t0.begin_mutation(t0).copy_value_from(Value{Int{7}}.view()));
     {
-        auto ref_val = TimeSeriesReference{producer.view(t0)};
-        refs.view(t0).as_dict().begin_mutation(t0).at(key.view()).begin_mutation(t0).move_value_from(
-            Value{std::move(ref_val)}.view());
+        auto ref_val = TimeSeriesReference{producer_t0};
+        auto refs_t0 = refs.view(t0);
+        auto dict_w  = refs_t0.as_dict().begin_mutation(t0);
+        REQUIRE(dict_w.at(key.view()).begin_mutation(t0).move_value_from(Value{std::move(ref_val)}.view()));
     }
 
-    auto          child = reader.view(nullptr, t0).as_dict().at(key.view());
+    auto          reader_t0 = reader.view(nullptr, t0);
+    auto          child     = reader_t0.as_dict().at(key.view());
     ChildObserver observer;
     child.data_view().subscribe(&observer);
     CHECK(child.value().checked_as<Int>() == 7);
 
     // Remove the dictionary key at t1 with NO subsequent dictionary write.
-    REQUIRE(refs.view(t1).as_dict().begin_mutation(t1).erase(key.view()));
     {
-        auto dict_t1 = reader.view(nullptr, t1).as_dict();
+        auto refs_t1 = refs.view(t1);
+        REQUIRE(refs_t1.as_dict().begin_mutation(t1).erase(key.view()));
+    }
+    {
+        auto reader_t1 = reader.view(nullptr, t1);
+        auto dict_t1   = reader_t1.as_dict();
         Int  removed_value{-1};
         for (const auto &[k, removed_child] : dict_t1.removed_items())
         {
@@ -683,7 +690,8 @@ TEST_CASE("Removed from-REF dictionary child observer receives no ticks after ex
 
     // Producer publishes at t2: the retained child endpoint stays alive only
     // as a removed placeholder and must gate producer ticks past expiry.
-    producer.view(t2).begin_mutation(t2).copy_value_from(Value{Int{99}}.view());
+    auto producer_t2 = producer.view(t2);
+    REQUIRE(producer_t2.begin_mutation(t2).copy_value_from(Value{Int{99}}.view()));
     CHECK(std::find(observer.notified.begin(), observer.notified.end(), t2) == observer.notified.end());
     CHECK_FALSE(refs.view(t2).modified());
     child.data_view().unsubscribe(&observer);
