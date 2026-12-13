@@ -31,8 +31,8 @@ namespace hgraph
     {
         if (this != &other)
         {
-            clear();
-            other.for_each([this](SlotObserver *observer) { add(observer); });
+            SlotObserverList copy{other};
+            *this = std::move(copy);
         }
         return *this;
     }
@@ -138,7 +138,7 @@ namespace hgraph
 
     bool SlotObserverList::empty() const noexcept
     {
-        return !observers_;
+        return size() == 0;
     }
 
     std::size_t SlotObserverList::size() const noexcept
