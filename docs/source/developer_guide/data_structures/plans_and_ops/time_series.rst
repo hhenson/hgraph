@@ -597,8 +597,12 @@ runtime implementation identifier. Consequently attach, reparent,
 invalidation, and auxiliary-memory accounting cannot follow a visible
 TargetLink projection into producer-owned storage. The ownership table reports
 TargetLink trie/observer storage at the owning endpoint and traverses only
-owned children. This projection is private lifecycle infrastructure; it adds no
-storage-layout cost, and its ops-table ABI contribution is tracked by
+owned children. Owned TSData storage attaches parents through this traversal
+right after it constructs or copy-constructs the root. Attachment can throw (a
+parent whose ops forbid mutation); the storage then destroys the constructed
+root before it releases the allocation, so a failed construction leaves no
+live and no leaked value (hgraph#2068). This projection is private lifecycle
+infrastructure; it adds no storage-layout cost, and its ops-table ABI contribution is tracked by
 ``TS_DATA_OPS_ABI_VERSION`` (the ops-ABI ledger in :doc:`ops_catalogue` has
 the current value).
 

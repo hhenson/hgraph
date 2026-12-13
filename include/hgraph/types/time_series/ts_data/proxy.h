@@ -168,7 +168,8 @@ namespace hgraph
 
         void subscribe_source();
         void subscribe_source_children();
-        void snapshot_suspended_slots();
+        void snapshot_suspended_slots(bool refresh = true);
+        void suspend_after_failed_bind(bool keep_snapshot) noexcept;
         void reconcile_suspended_slots(DateTime modified_time);
         void unsubscribe_source(bool strict = true) noexcept;
         void sync_from_source(DateTime modified_time, bool force_modified);

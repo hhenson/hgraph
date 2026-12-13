@@ -1730,3 +1730,88 @@ TEST_CASE("fixed role caches reset after owners are destroyed and reseed cleanly
     static_cast<void>(old_input_record == input.type_ref().record());
     static_cast<void>(old_output_record == output.type_ref().record());
 }
+
+namespace
+{
+    // A bundle storage plan that counts constructions and destructions of
+    // the wrapped built-in plan (hgraph#2068).
+    struct CountingBundlePlan
+    {
+        static inline const hgraph::MemoryUtils::StoragePlan *wrapped{nullptr};
+        static inline std::size_t constructed{0};
+        static inline std::size_t destroyed{0};
+
+        static void construct(void *memory, const void *)
+        {
+            wrapped->default_construct(memory);
+            ++constructed;
+        }
+        static void copy_construct(void *dst, const void *src, const void *)
+        {
+            wrapped->copy_construct(dst, src);
+            ++constructed;
+        }
+        static void destroy(void *memory, const void *) noexcept
+        {
+            wrapped->destroy(memory);
+            ++destroyed;
+        }
+    };
+}
+
+TEST_CASE("owned TSData storage destroys a constructed value when parent attachment fails")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    auto &factory = TSDataPlanFactory::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *bundle = registry.tsb("hgraph.test.g2068::AttachFailure", {{"value", ts}});
+    const auto built_in = factory.data_type_for(bundle).as_role();
+
+    static MemoryUtils::StoragePlan plan = [&] {
+        CountingBundlePlan::wrapped = &built_in.checked_plan();
+        auto counting = built_in.checked_plan();
+        counting.lifecycle.construct = &CountingBundlePlan::construct;
+        counting.lifecycle.copy_construct = &CountingBundlePlan::copy_construct;
+        counting.lifecycle.destroy = &CountingBundlePlan::destroy;
+        counting.trivially_destructible = false;
+        return counting;
+    }();
+    // Attaching the field to its parent requires mutable parent ops; turning
+    // that off makes attachment throw after the bundle was constructed.
+    static IndexedTSDataOps ops = static_cast<const IndexedTSDataOps &>(built_in.ops_ref());
+    ops.allows_mutation = true;
+    const auto type = intern_ts_type(*bundle, TypeRole::Data, plan, ops, "test.g2068.attach_failure.data");
+    REQUIRE(type.ops() == &ops);
+    CountingBundlePlan::constructed = 0;
+    CountingBundlePlan::destroyed = 0;
+
+    SECTION("default construction")
+    {
+        ops.allows_mutation = false;
+        REQUIRE_THROWS_AS(TSData{type}, std::logic_error);
+        ops.allows_mutation = true;
+        CHECK(CountingBundlePlan::constructed == 1);
+        CHECK(CountingBundlePlan::destroyed == 1);
+    }
+    SECTION("copy construction")
+    {
+        {
+            TSData original{type};
+            REQUIRE(CountingBundlePlan::constructed == 1);
+            ops.allows_mutation = false;
+            REQUIRE_THROWS_AS(TSData{original}, std::logic_error);
+            ops.allows_mutation = true;
+            CHECK(CountingBundlePlan::constructed == 2);
+            CHECK(CountingBundlePlan::destroyed == 1);
+        }
+        CHECK(CountingBundlePlan::destroyed == 2);
+    }
+    // A successful construction still attaches the field to its bundle.
+    TSData attached{type};
+    auto attached_view = attached.view();
+    auto attached_bundle = attached_view.as_bundle();
+    auto field = attached_bundle.at(0);
+    CHECK(field.parent_link().has_ts_data_parent());
+}
