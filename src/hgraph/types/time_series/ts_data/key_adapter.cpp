@@ -652,13 +652,16 @@ namespace hgraph
             {
                 return fallback_on_exception<std::size_t>(0, [&] {
                     if constexpr (Surface == AdapterSetSurface::Live) { return size(context, memory); }
-                    std::size_t count = 0;
-                    for (auto slot = set_seek<Surface>(context, memory, 0); slot < slot_capacity(context, memory);
-                         slot      = set_seek<Surface>(context, memory, slot + 1))
+                    else
                     {
-                        ++count;
+                        std::size_t count = 0;
+                        for (auto slot = set_seek<Surface>(context, memory, 0); slot < slot_capacity(context, memory);
+                             slot      = set_seek<Surface>(context, memory, slot + 1))
+                        {
+                            ++count;
+                        }
+                        return count;
                     }
-                    return count;
                 });
             }
 
@@ -1577,14 +1580,17 @@ namespace hgraph
             {
                 return fallback_on_exception<std::size_t>(0, [&] {
                     if constexpr (Surface == AdapterSetSurface::Live) { return size(context, memory); }
-                    std::size_t count = 0;
-                    for (auto slot = set_seek<Surface, Membership>(context, memory, 0);
-                         slot < slot_capacity(context, memory);
-                         slot = set_seek<Surface, Membership>(context, memory, slot + 1))
+                    else
                     {
-                        ++count;
+                        std::size_t count = 0;
+                        for (auto slot = set_seek<Surface, Membership>(context, memory, 0);
+                             slot < slot_capacity(context, memory);
+                             slot = set_seek<Surface, Membership>(context, memory, slot + 1))
+                        {
+                            ++count;
+                        }
+                        return count;
                     }
-                    return count;
                 });
             }
 
@@ -1795,13 +1801,16 @@ namespace hgraph
             {
                 return fallback_on_exception<std::size_t>(0, [&] {
                     if constexpr (Surface == AdapterMapSurface::Live) { return size(context, memory); }
-                    std::size_t count = 0;
-                    for (auto slot = map_seek<Surface>(context, memory, 0); slot < slot_capacity(context, memory);
-                         slot      = map_seek<Surface>(context, memory, slot + 1))
+                    else
                     {
-                        ++count;
+                        std::size_t count = 0;
+                        for (auto slot = map_seek<Surface>(context, memory, 0); slot < slot_capacity(context, memory);
+                             slot      = map_seek<Surface>(context, memory, slot + 1))
+                        {
+                            ++count;
+                        }
+                        return count;
                     }
-                    return count;
                 });
             }
 
