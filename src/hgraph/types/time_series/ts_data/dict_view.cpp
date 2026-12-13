@@ -492,7 +492,7 @@ namespace hgraph
         auto source_map = source.as_map();
         const auto *map_ops = specialized_view_detail::checked_map_ops(source.binding(), "TSD replacement");
         const auto source_key = map_ops->element_binding(map_ops->context, source.data(), 0);
-        detail::validate_replacement_keys(source_key, layout().key_binding.schema(), source_map.keys());
+        detail::validate_replacement_keys(source.schema()->key_type, layout().key_binding.schema(), source_map.keys());
         if (source_map.empty() && empty() && base().has_current_value()) { return false; }
         const bool newly_touched = !modified(current_mutation_time());
         if (source_map.empty() && empty()) { touch(); }
@@ -534,7 +534,7 @@ namespace hgraph
         auto source_map = source.as_map();
         const auto *map_ops = specialized_view_detail::checked_map_ops(source.binding(), "TSD replacement");
         const auto source_key = map_ops->element_binding(map_ops->context, source.data(), 0);
-        detail::validate_replacement_keys(source_key, layout().key_binding.schema(), source_map.keys());
+        detail::validate_replacement_keys(source.schema()->key_type, layout().key_binding.schema(), source_map.keys());
         const auto &child_ops = layout().element_type.ops_ref();
         if (child_ops.move_value_from_impl == &ts_data_detail::missing_move_value_from)
         {

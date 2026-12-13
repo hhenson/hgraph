@@ -1721,7 +1721,8 @@ namespace hgraph::ts_data_plan_factory_detail
                 auto source_set = source.as_set();
                 const auto *ops = specialized_view_detail::checked_set_ops(source.binding(), "TSS copy");
                 const auto source_key = ops->element_binding(ops->context, source.data(), 0);
-                detail::validate_replacement_keys(source_key, target.key_binding().schema(), source_set.values());
+                detail::validate_replacement_keys(source.schema()->element_type, target.key_binding().schema(),
+                                                  source_set.values());
                 const bool first_write = target.touch(modified_time);
                 bool changed = target.tracking().last_modified_time == MIN_DT;
                 for (const auto key : source_set.values())
@@ -1763,7 +1764,8 @@ namespace hgraph::ts_data_plan_factory_detail
                 auto        source_set = source.as_set();
                 const auto *ops = specialized_view_detail::checked_set_ops(source.binding(), "TSS move");
                 const auto source_key = ops->element_binding(ops->context, source.data(), 0);
-                detail::validate_replacement_keys(source_key, target.key_binding().schema(), source_set.values());
+                detail::validate_replacement_keys(source.schema()->element_type, target.key_binding().schema(),
+                                                  source_set.values());
                 const auto *state      = ctx(context);
 
                 std::vector<std::size_t> removal_slots;

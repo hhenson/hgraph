@@ -20,6 +20,13 @@ namespace hgraph::detail
         }
         else
         {
+            // A window's public delta is its arrival. A dictionary carries
+            // the canonical window change, including removals and clears.
+            if (ops.kind == TSTypeKind::TSW)
+            {
+                const auto &window = static_cast<const TSWDataOps &>(ops);
+                return window.change_view_impl(ops.context, child.data(), child.tracking().last_modified_time, false);
+            }
             if (ops.delta_view_impl != nullptr) { return child.delta_value(child.tracking().last_modified_time); }
             return ValueView{child.layout().delta_binding, ops.delta_memory_impl(ops.context, child.data())};
         }
@@ -28,10 +35,12 @@ namespace hgraph::detail
     // The schema check at the replacement boundary proves compatibility,
     // except that an empty handle has no plain key. Reject those before
     // touching the target or moving any entry out of the source.
-    inline void validate_replacement_keys(ValueTypeRef source, const ValueTypeMetaData *target,
+    // Inspect the declared key type. An empty collection need not supply
+    // an element binding for index zero.
+    inline void validate_replacement_keys(const ValueTypeMetaData *source, const ValueTypeMetaData *target,
                                           Range<ValueView> keys)
     {
-        if (!source.schema()->is_indirect() || target->is_indirect()) { return; }
+        if (!source->is_indirect() || target->is_indirect()) { return; }
         for (const auto key : keys)
         {
             const auto concrete = key.concrete();

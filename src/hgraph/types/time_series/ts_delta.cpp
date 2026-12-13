@@ -515,7 +515,7 @@ namespace hgraph
             if (source_map.empty() && dict_out.empty() && out.valid()) { return; }
             const auto *ops = specialized_view_detail::checked_map_ops(source_map.binding(), "apply_current_value");
             const auto source_key = ops->element_binding(ops->context, source_map.data(), 0);
-            detail::validate_replacement_keys(source_key, out.schema()->key_type(), source_map.keys());
+            detail::validate_replacement_keys(value.schema()->key_type, out.schema()->key_type(), source_map.keys());
             mutation.touch();
             for (const auto &[key, child_value] : source_map)
             {
