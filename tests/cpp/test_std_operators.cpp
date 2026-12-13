@@ -5966,3 +5966,84 @@ TEST_CASE("std operators: dictionary lookup follows missing changing and recover
         values<Int>(1, none, none, none, none, none, 5, none)),
         values<Int>(none, none, 10, 11, none, 12, none, 50));
 }
+
+TEST_CASE("std operators: TSL-to-tuple conversion requires matching fixed arities while keeping variadic tuples",
+          "[conversion][tsl]")
+{
+    stdlib::register_standard_operators();
+
+    const auto try_wire_strict = []<std::size_t InN, typename OutValue>() {
+        Wiring w;
+        auto in = wire<stdlib::replay_impl, TSL<TS<Int>, InN>>(w, Str{"in"});
+        static_cast<void>(wire<stdlib::convert, TS<OutValue>>(w, in));
+    };
+    const auto try_wire_lenient = []<std::size_t InN, typename OutValue>() {
+        Wiring w;
+        auto in = wire<stdlib::replay_impl, TSL<TS<Int>, InN>>(w, Str{"in"});
+        static_cast<void>(wire<stdlib::convert, TS<OutValue>>(w, in, arg<"__strict__">(false)));
+    };
+
+    // Both directions of fixed tuple arity mismatch are rejected in strict and lenient modes.
+    CHECK_THROWS((try_wire_strict.template operator()<3, Tuple<Int, Int>>()));
+    CHECK_THROWS((try_wire_lenient.template operator()<3, Tuple<Int, Int>>()));
+    CHECK_THROWS((try_wire_strict.template operator()<2, Tuple<Int, Int, Int>>()));
+    CHECK_THROWS((try_wire_lenient.template operator()<2, Tuple<Int, Int, Int>>()));
+
+    // Fixed list arity mismatches are rejected in both directions too.
+    CHECK_THROWS((try_wire_strict.template operator()<3, std::array<Int, 2>>()));
+    CHECK_THROWS((try_wire_lenient.template operator()<3, std::array<Int, 2>>()));
+    CHECK_THROWS((try_wire_strict.template operator()<2, std::array<Int, 3>>()));
+    CHECK_THROWS((try_wire_lenient.template operator()<2, std::array<Int, 3>>()));
+
+    // Equal fixed arity control (strict and lenient).
+    struct StrictFixedTslToTuple2
+    {
+        static Port<TS<Tuple<Int, Int>>> compose(Wiring &w, Port<TSL<TS<Int>, 2>> ts)
+        {
+            return wire<stdlib::convert, TS<Tuple<Int, Int>>>(w, ts);
+        }
+    };
+    struct LenientFixedTslToTuple2
+    {
+        static Port<TS<Tuple<Int, Int>>> compose(Wiring &w, Port<TSL<TS<Int>, 2>> ts)
+        {
+            return wire<stdlib::convert, TS<Tuple<Int, Int>>>(w, ts, arg<"__strict__">(false));
+        }
+    };
+    struct StrictFixedTslToArray2
+    {
+        static Port<TS<std::array<Int, 2>>> compose(Wiring &w, Port<TSL<TS<Int>, 2>> ts)
+        {
+            return wire<stdlib::convert, TS<std::array<Int, 2>>>(w, ts);
+        }
+    };
+    // Variadic tuple conversion remains available for any fixed TSL length.
+    struct StrictFixedTslToVariadicTuple
+    {
+        static Port<TS<HomogeneousTuple<Int>>> compose(Wiring &w, Port<TSL<TS<Int>, 3>> ts)
+        {
+            return wire<stdlib::convert, TS<HomogeneousTuple<Int>>>(w, ts);
+        }
+    };
+    struct LenientFixedTslToVariadicTuple
+    {
+        static Port<TS<HomogeneousTuple<Int>>> compose(Wiring &w, Port<TSL<TS<Int>, 3>> ts)
+        {
+            return wire<stdlib::convert, TS<HomogeneousTuple<Int>>>(w, ts, arg<"__strict__">(false));
+        }
+    };
+
+    const auto pair_tick = list_delta<TS<Int>>({{0, Int{10}}, {1, Int{20}}});
+    const Value expected_pair{std::tuple<Int, Int>{10, 20}};
+    CHECK_OUTPUT(eval_node<StrictFixedTslToTuple2>(values<Value>(pair_tick)), values<Value>(expected_pair));
+    CHECK_OUTPUT(eval_node<LenientFixedTslToTuple2>(values<Value>(pair_tick)), values<Value>(expected_pair));
+    CHECK_OUTPUT(eval_node<StrictFixedTslToArray2>(values<Value>(pair_tick)),
+                 values<std::array<Int, 2>>(std::array<Int, 2>{10, 20}));
+
+    const auto triple_tick = list_delta<TS<Int>>({{0, Int{1}}, {1, Int{2}}, {2, Int{3}}});
+    const Value expected_variadic{std::vector<Int>{1, 2, 3}};
+    CHECK_OUTPUT(eval_node<StrictFixedTslToVariadicTuple>(values<Value>(triple_tick)),
+                 values<Value>(expected_variadic));
+    CHECK_OUTPUT(eval_node<LenientFixedTslToVariadicTuple>(values<Value>(triple_tick)),
+                 values<Value>(expected_variadic));
+}

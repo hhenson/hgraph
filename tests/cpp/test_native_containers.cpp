@@ -668,3 +668,55 @@ TEST_CASE("mutable child access still refuses an unset element", "[native-contai
     mutation.push_back_unset();
     CHECK_THROWS_AS(mutation.at(0), std::logic_error);
 }
+
+TEST_CASE("const wiring Scalar exposes read-only views for directly supplied and borrowed values",
+          "[native-containers]")
+{
+    using namespace hgraph::testing;
+    using Table = std::map<Str, std::vector<Int>>;
+
+    struct InspectScalarViewNode
+    {
+        static void eval(In<"x", TS<Int>> x, Scalar<"table", Table> table, Out<TS<Int>> out)
+        {
+            const ValueView view = table.view();
+            CHECK(view.is_map());
+            CHECK_FALSE(view.writable_payload());
+            CHECK_FALSE(view.can_begin_mutation());
+            CHECK_THROWS_AS(view.begin_mutation(), std::logic_error);
+            out.set(x.value() + static_cast<Int>(table.value().at("a").size()));
+        }
+    };
+
+    struct InspectDirectScalarGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x, Scalar<"table", Table> table)
+        {
+            const ValueView view = table.view();
+            CHECK(view.is_map());
+            CHECK_FALSE(view.writable_payload());
+            CHECK_FALSE(view.can_begin_mutation());
+            CHECK_THROWS_AS(view.begin_mutation(), std::logic_error);
+            return wire<InspectScalarViewNode>(w, x, table.value());
+        }
+    };
+
+    const Table sample{{"a", {1, 2}}, {"b", {3}}};
+
+    const Scalar<"table", Table> direct{sample};
+    const ValueView direct_view = direct.view();
+    CHECK(direct_view.is_map());
+    CHECK_FALSE(direct_view.writable_payload());
+    CHECK_FALSE(direct_view.can_begin_mutation());
+    CHECK_THROWS_AS(direct_view.begin_mutation(), std::logic_error);
+
+    const Value boxed{sample};
+    const Scalar<"table", Table> borrowed{boxed.view()};
+    const ValueView borrowed_view = borrowed.view();
+    CHECK(borrowed_view.is_map());
+    CHECK_FALSE(borrowed_view.writable_payload());
+    CHECK_FALSE(borrowed_view.can_begin_mutation());
+    CHECK_THROWS_AS(borrowed_view.begin_mutation(), std::logic_error);
+
+    CHECK_OUTPUT(eval_node<InspectDirectScalarGraph>(values<Int>(10), sample), values<Int>(12));
+}

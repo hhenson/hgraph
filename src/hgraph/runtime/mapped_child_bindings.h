@@ -425,6 +425,10 @@ namespace hgraph::runtime_detail
         auto root_input = parent.input(evaluation_time);
         for (const NestedGraphInputBinding &binding : spec.input_bindings)
         {
+            if (binding.source_path.empty())
+            {
+                throw std::invalid_argument("mapped child input binding requires a boundary argument ordinal");
+            }
             const std::size_t source_index = binding.source_path[0];
             if (source_index >= access.args.size())
             {

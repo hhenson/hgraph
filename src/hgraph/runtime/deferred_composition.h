@@ -10,7 +10,9 @@
 #include <hgraph/types/value/mutable_container_ops.h>
 #include <hgraph/types/value/value_builder.h>
 
+#include <cstddef>
 #include <functional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -20,6 +22,70 @@
 
 namespace hgraph::runtime_detail
 {
+    [[nodiscard]] inline const TSValueTypeMetaData *walk_schema_path(
+        const TSValueTypeMetaData *schema,
+        std::span<const std::size_t> path,
+        bool is_output)
+    {
+        for (const std::size_t component : path)
+        {
+            if (is_output)
+            {
+                schema = TypeRegistry::instance().dereference(schema);
+            }
+            if (schema == nullptr) { return nullptr; }
+            if (is_output && component == ts_key_set_path_component)
+            {
+                schema = schema->kind == TSTypeKind::TSD
+                             ? TypeRegistry::instance().tss(schema->key_type())
+                             : nullptr;
+                continue;
+            }
+            if (component == ts_key_set_path_component) { return nullptr; }
+            if (schema->kind == TSTypeKind::TSB)
+            {
+                schema = component < schema->field_count() ? schema->fields()[component].type : nullptr;
+            }
+            else if (schema->kind == TSTypeKind::TSL)
+            {
+                if (!schema->is_unbounded_tsl() && component >= schema->fixed_size())
+                {
+                    return nullptr;
+                }
+                schema = schema->element_ts();
+            }
+            else
+            {
+                return nullptr;
+            }
+        }
+        return schema;
+    }
+
+    [[nodiscard]] inline const TSValueTypeMetaData *walk_input_source_schema_path(
+        const TSValueTypeMetaData *schema,
+        std::span<const std::size_t> path)
+    {
+        if (!path.empty() && path.back() == ts_key_set_path_component)
+        {
+            const TSValueTypeMetaData *dict_schema = TypeRegistry::instance().dereference(
+                walk_schema_path(schema, path.first(path.size() - 1), false));
+            if (dict_schema == nullptr || dict_schema->kind != TSTypeKind::TSD) { return nullptr; }
+            return TypeRegistry::instance().tss(dict_schema->key_type());
+        }
+        return walk_schema_path(schema, path, false);
+    }
+
+    inline void apply_deferred_prepared_entries(
+        const NodeView &view,
+        const SingleNestedGraphNodeSpec &spec)
+    {
+        for (const auto &[key, binding] : spec.prepared_global_entries)
+        {
+            static_cast<void>(view.graph().global_state().prepare(key, binding));
+        }
+    }
+
     struct DeferredCompositionResult
     {
         SingleNestedGraphNodeSpec spec{};
@@ -49,10 +115,6 @@ namespace hgraph::runtime_detail
             }
             Value captured_state{state.as_value()};
             auto spec = compose(state.view());
-            for (const auto &[key, binding] : spec.prepared_global_entries)
-            {
-                static_cast<void>(view.graph().global_state().prepare(key, binding));
-            }
             return DeferredCompositionResult{
                 .spec              = std::move(spec),
                 .composition_state = std::move(captured_state),
