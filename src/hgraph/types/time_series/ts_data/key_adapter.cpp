@@ -7,7 +7,7 @@
 
 #include <hgraph/types/metadata/ts_data_plan_factory_detail.h>
 #include <hgraph/types/metadata/type_registry.h>
-#include <hgraph/types/metadata/value_plan_factory.h>
+#include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/time_series/ts_data/impl/current_state_ops.h>
 #include <hgraph/types/utils/counted_mutex.h>
 #include <hgraph/types/value/specialized_views.h>
@@ -36,7 +36,8 @@ namespace hgraph
         [[nodiscard]] bool same_value_representation(const ValueTypeRef &lhs, const ValueTypeRef &rhs) noexcept
         {
             return lhs == rhs ||
-                   (lhs && rhs && lhs.schema() == rhs.schema() && lhs.plan() == rhs.plan() && lhs.ops() == rhs.ops());
+                   (lhs && rhs && lhs.schema() == rhs.schema() && lhs.plan() == rhs.plan() && lhs.ops() == rhs.ops() &&
+                    lhs.record()->ops_abi_version == rhs.record()->ops_abi_version);
         }
 
         [[nodiscard]] const ValueTypeMetaData *tss_element_schema(const TSValueTypeMetaData *schema) noexcept
@@ -82,7 +83,7 @@ namespace hgraph
 
         if (same_value_representation(key.binding(), target_binding))
         {
-            out.view = ValueView{key.binding(), key.data()};
+            out.view = ValueView{target_binding, key.data()};
             return true;
         }
         if (!key_schemas_storage_equivalent(key.schema(), target_binding.schema()))
@@ -109,7 +110,7 @@ namespace hgraph
         if (!target_indirect && same_value_representation(concrete.binding(), target_binding))
         {
             // Populated wrapped -> plain: borrow concrete payload bytes in place.
-            out.view = ValueView{concrete.binding(), concrete.data()};
+            out.view = ValueView{target_binding, concrete.data()};
             return true;
         }
 
@@ -168,7 +169,7 @@ namespace hgraph
     {
         source_binding_ = source_key_binding;
         target_binding_ = target_key_binding;
-        cache_.clear();
+        cache_.reset();
 
         if (!source_binding_ || !target_binding_)
         {
@@ -191,7 +192,8 @@ namespace hgraph
         else
         {
             mode_ = Mode::MaterializeSlot;
-            cache_.resize(slot_capacity);
+            cache_ = std::make_unique<ValueSlotStore>(MemoryUtils::plan_for<Value>());
+            reserve(slot_capacity);
         }
     }
 
@@ -200,26 +202,22 @@ namespace hgraph
         mode_           = Mode::Identity;
         source_binding_ = {};
         target_binding_ = {};
-        cache_.clear();
+        cache_.reset();
     }
 
     void SlotKeyAdapter::reserve(std::size_t capacity)
     {
-        if (mode_ == Mode::Identity) { return; }
-        if (mode_ == Mode::MaterializeSlot || !cache_.empty())
-        {
-            if (cache_.size() < capacity) { cache_.resize(capacity); }
-        }
+        if (cache_ && capacity > cache_->slot_capacity()) { cache_->reserve_to(capacity); }
     }
 
     void SlotKeyAdapter::invalidate_slot(std::size_t slot) noexcept
     {
-        if (slot < cache_.size()) { cache_[slot].reset(); }
+        if (cache_) { cache_->destroy_at(slot); }
     }
 
     void SlotKeyAdapter::clear() noexcept
     {
-        cache_.clear();
+        if (cache_) { cache_->destroy_all(); }
     }
 
     ValueView SlotKeyAdapter::project_slot(std::size_t slot, const ValueView &source_key) const
@@ -238,19 +236,15 @@ namespace hgraph
             }
             if (same_value_representation(concrete.binding(), target_binding_))
             {
-                return ValueView{concrete.binding(), concrete.data()};
+                return ValueView{target_binding_, concrete.data()};
             }
-            if (slot >= cache_.size()) { cache_.resize(slot + 1); }
-            if (!cache_[slot].has_value()) { cache_[slot].emplace(target_binding_, concrete); }
-            return cache_[slot]->view();
         }
 
-        if (slot >= cache_.size()) { cache_.resize(slot + 1); }
-        if (!cache_[slot].has_value())
-        {
-            cache_[slot].emplace(materialize_key_as(target_binding_, source_key, "SlotKeyAdapter"));
-        }
-        return cache_[slot]->view();
+        if (!cache_) { cache_ = std::make_unique<ValueSlotStore>(MemoryUtils::plan_for<Value>()); }
+        if (slot >= cache_->slot_capacity()) { cache_->reserve_to(slot + 1); }
+        if (const auto *key = cache_->try_value<Value>(slot)) { return key->view(); }
+        const auto &key = cache_->construct_at<Value>(slot, materialize_key_as(target_binding_, source_key, "SlotKeyAdapter"));
+        return key.view();
     }
 
     bool SlotKeyAdapter::convert_lookup(ConvertedKeyView &out, const ValueView &lookup_key) const
@@ -271,12 +265,13 @@ namespace hgraph
 
     DynamicStorageMetrics SlotKeyAdapter::dynamic_storage_metrics() const noexcept
     {
-        DynamicStorageMetrics result{};
-        result.live_bytes += cache_.size() * sizeof(std::optional<Value>);
-        result.reserved_bytes += cache_.capacity() * sizeof(std::optional<Value>);
-        for (const auto &entry : cache_)
+        if (!cache_) { return {}; }
+        auto result = cache_->dynamic_storage_metrics();
+        result.live_bytes += sizeof(ValueSlotStore);
+        result.reserved_bytes += sizeof(ValueSlotStore);
+        for (std::size_t i = 0; i < cache_->slot_capacity(); ++i)
         {
-            if (entry.has_value()) { result += entry->dynamic_storage_metrics(); }
+            if (const auto *key = cache_->try_value<Value>(i)) { result += key->dynamic_storage_metrics(); }
         }
         return result;
     }
@@ -751,7 +746,7 @@ namespace hgraph
                 }
                 const auto key_binding = Surface == AdapterSetSurface::Live
                                              ? state->live_key_owning_binding
-                                             : ValuePlanFactory::instance().type_for(binding.schema()->element_type);
+                                             : value_type_for_active_realization(binding.schema()->element_type);
                 SetBuilder builder{key_binding};
                 for (const auto key : set_range<Surface>(context, memory))
                 {
@@ -1000,7 +995,9 @@ namespace hgraph
 
                 live_key_owning_binding     = value_owning_type(key_binding_);
                 live_set_owning_binding     = compact_set_type(live_key_owning_binding);
-                live_element_owning_binding = value_owning_type(element_layout->value_binding);
+                live_element_owning_binding = element_type.schema() == schema->element_ts()
+                    ? value_owning_type(element_layout->value_binding)
+                    : value_type_for_active_realization(schema->value_schema->element_type);
                 live_map_owning_binding     = compact_map_type(live_key_owning_binding, live_element_owning_binding);
 
                 key_set_value_ops             = make_set_value_ops<AdapterSetSurface::Live, true>();
@@ -1693,7 +1690,7 @@ namespace hgraph
                 }
                 const auto key_binding = Surface == AdapterSetSurface::Live
                                              ? state->live_key_owning_binding
-                                             : ValuePlanFactory::instance().type_for(binding.schema()->element_type);
+                                             : value_type_for_active_realization(binding.schema()->element_type);
                 SetBuilder builder{key_binding};
                 for (const auto key : set_range<Surface, Membership>(context, memory))
                 {
@@ -1796,18 +1793,19 @@ namespace hgraph
                                                                   std::size_t slot)
             {
                 const auto child = tsd_adapter_storage(memory).source_dict().at_slot(slot);
+                // The MapValueOps pointer accessors return bytes paired with
+                // map_value_binding. A TSDataView::value() would unwrap an
+                // indirect child, leaving its payload tagged as a handle.
+                const auto &ops = child.ops();
+                const auto binding = map_value_binding<Surface>(context, memory);
                 if constexpr (Surface == AdapterMapSurface::Live)
                 {
-                    if (!child.has_current_value())
-                    {
-                        return ValueView{ctx(context)->layout.element_value_binding, nullptr};
-                    }
-                    return child.value();
+                    return ValueView{binding, child.has_current_value()
+                        ? ops.value_memory_impl(ops.context, child.data()) : nullptr};
                 }
                 else
                 {
-                    const auto now = tsd_adapter_storage(memory).tracking().last_modified_time;
-                    return child.delta_value(now);
+                    return ValueView{binding, ops.delta_memory_impl(ops.context, child.data())};
                 }
             }
 
@@ -1998,10 +1996,10 @@ namespace hgraph
                 const auto *state = ctx(context);
                 const auto key_binding = Surface == AdapterMapSurface::Live
                                              ? state->live_key_owning_binding
-                                             : ValuePlanFactory::instance().type_for(binding.schema()->key_type);
+                                             : value_type_for_active_realization(binding.schema()->key_type);
                 const auto value_binding = Surface == AdapterMapSurface::Live
                                                ? state->live_element_owning_binding
-                                               : ValuePlanFactory::instance().type_for(binding.schema()->element_type);
+                                               : value_type_for_active_realization(binding.schema()->element_type);
                 MapBuilder builder{key_binding, value_binding};
                 for (const auto &[key, value] : map_kv_range<Surface>(context, memory))
                 {
@@ -2062,7 +2060,16 @@ namespace hgraph
                     &map_kv_range<Surface>,
                     &map_key_set,
                 };
-                ops.owning_type_impl         = &canonical_map_owning_binding;
+                if constexpr (Surface == AdapterMapSurface::Live)
+                {
+                    ops.owning_type_impl = &canonical_map_owning_binding;
+                }
+                else
+                {
+                    ops.owning_type_impl = [](const void *, ValueTypeRef view) {
+                        return value_type_for_active_realization(view.schema());
+                    };
+                }
                 ops.copy_construct_view_impl = &map_copy_construct_view<Surface>;
                 ops.copy_assign_view_impl    = &map_copy_assign_view<Surface>;
                 return ops;

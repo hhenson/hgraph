@@ -140,7 +140,6 @@ namespace hgraph
         [[nodiscard]] std::size_t retiring_slot() const noexcept;
         [[nodiscard]] const SlotKeyAdapter &key_adapter() const noexcept { return key_adapter_; }
         [[nodiscard]] ValueView adapt_slot_key(std::size_t slot, const ValueView &source_key) const;
-        [[nodiscard]] ValueView adapt_retiring_key(const Value &retiring_source_key) const;
         void subscribe_slot_observer(SlotObserver *observer);
         void unsubscribe_slot_observer(SlotObserver *observer);
 
@@ -223,7 +222,6 @@ namespace hgraph
         // Slot being retired by resume reconciliation: its snapshot key and
         // removed state are what slot callbacks read.
         std::size_t                   retiring_slot_{TS_DATA_NO_CHILD_ID};
-        mutable std::optional<Value>  retiring_adapted_key_{};
         SlotKeyAdapter                key_adapter_{};
         TSDataTracking                tracking_{};
         TSDataTracking                key_set_tracking_{};

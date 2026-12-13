@@ -7,6 +7,7 @@
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/static_node.h>
+#include <hgraph/types/time_series/ts_data/checkpoint.h>
 #include <hgraph/types/time_series/ts_delta.h>
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/types/value/value_builder.h>
@@ -927,6 +928,8 @@ TEST_CASE("TSD storage-category transparency: Owned<Int> <-> Int and bundle keys
 TEST_CASE("TSDProxy and interior REF routes preserve key storage-category transparency in both directions",
           "[key_storage_transparency][reference]")
 {
+    // A removed child stays bound for the removal cycle (TS-11), including
+    // the last update of its reference target in that cycle.
     // 1. From-REF interior: TSD<K1, REF<TS<Int>>> -> TSD<K2, TS<Int>>
     {
         const auto steps = values<Int>(1, 2, 3);
@@ -935,7 +938,7 @@ TEST_CASE("TSDProxy and interior REF routes preserve key storage-category transp
         const auto expected = values<Str>(
             Str{"i=[1:10,2:20] m=[1:10,2:20] r=[] ks=[1,2] ka=[1,2] kr=[]"},
             Str{"i=[1:21,2:21] m=[1:21,2:21] r=[] ks=[1,2] ka=[] kr=[]"},
-            Str{"i=[1:22] m=[1:22] r=[2:-1] ks=[1] ka=[] kr=[2]"});
+            Str{"i=[1:22] m=[1:22] r=[2:22] ks=[1] ka=[] kr=[2]"});
 
         CHECK_OUTPUT((testing::eval_node<FromRefInteriorDictGraph<Owned<Int>, Int>>(steps, a, b)), expected);
         CHECK_OUTPUT((testing::eval_node<FromRefInteriorDictGraph<Int, Owned<Int>>>(steps, a, b)), expected);
@@ -951,8 +954,8 @@ TEST_CASE("TSDProxy and interior REF routes preserve key storage-category transp
         const auto expected = values<Str>(
             Str{"i=[1:100,2:200] m=[1:100,2:200] r=[] ks=[1,2] ka=[1,2] kr=[]"},
             Str{"i=[1:100,2:205,3:300] m=[2:205,3:300] r=[] ks=[1,2,3] ka=[3] kr=[]"},
-            Str{"i=[2:205,3:310] m=[3:310] r=[1:-1] ks=[2,3] ka=[] kr=[1]"},
-            Str{"i=[] m=[] r=[2:-1,3:-1] ks=[] ka=[] kr=[2,3]"});
+            Str{"i=[2:205,3:310] m=[3:310] r=[1:100] ks=[2,3] ka=[] kr=[1]"},
+            Str{"i=[] m=[] r=[2:205,3:310] ks=[] ka=[] kr=[2,3]"});
 
         CHECK_OUTPUT((testing::eval_node<ToRefDictRoundTripGraph<Owned<Int>, Int, Int>>(steps)), expected);
         CHECK_OUTPUT((testing::eval_node<ToRefDictRoundTripGraph<Int, Owned<Int>, Int>>(steps)), expected);
@@ -1114,4 +1117,108 @@ TEST_CASE("Unrelated keys are rejected and with_typed_view never aliases raw byt
         });
         CHECK(checked);
     }
+}
+
+TEST_CASE("Projected keys keep their addresses when the source grows", "[key_storage_transparency]")
+{
+    TSOutput source{schema_descriptor<TSS<Int>>::ts_meta()};
+    auto output = source.view(MIN_ST);
+    const auto projected = output.binding_for(*schema_descriptor<TSS<Owned<Int>>>::ts_meta());
+    const Value first{Int{123}};
+    {
+        auto writer = output.as_set().begin_mutation(MIN_ST);
+        REQUIRE(writer.add(first.view()));
+    }
+    const auto data = projected.data_view();
+    const auto keys = data.as_set();
+    const auto lookup = make_key_value<Owned<Int>>(123);
+    const auto slot = keys.find_slot(lookup.view());
+    REQUIRE(slot != TS_DATA_NO_CHILD_ID);
+    const auto held = keys.at_slot(slot);
+    const auto before = keys.slot_capacity();
+    {
+        auto writer = output.as_set().begin_mutation(MIN_ST);
+        for (std::size_t i = 0; i <= before; ++i)
+        {
+            REQUIRE(writer.add(Value{static_cast<Int>(i + 500)}.view()));
+        }
+    }
+    REQUIRE(keys.slot_capacity() > before);
+    REQUIRE(keys.at_slot(slot).data() == held.data());
+    CHECK(held.concrete().checked_as<Int>() == 123);
+    CHECK(held.hash() == lookup.view().hash());
+}
+
+TEST_CASE("Whole-value replacement tests membership in the source key layout", "[key_storage_transparency]")
+{
+    const auto replace = []<typename From, typename To>() {
+        TSOutput incoming_set{schema_descriptor<TSS<From>>::ts_meta()};
+        TSOutput incoming_dict{schema_descriptor<TSD<From, TS<Int>>>::ts_meta()};
+        TSOutput target_set{schema_descriptor<TSS<To>>::ts_meta()};
+        TSOutput target_dict{schema_descriptor<TSD<To, TS<Int>>>::ts_meta()};
+        const auto a = make_key_value<From>(1);
+        const auto b = make_key_value<To>(2);
+        const auto expected = make_key_value<To>(1);
+        const Value value{Int{42}};
+        {
+            auto s = incoming_set.view(MIN_ST);
+            auto d = incoming_dict.view(MIN_ST);
+            auto old_s = target_set.view(MIN_ST);
+            auto old_d = target_dict.view(MIN_ST);
+            REQUIRE(s.as_set().begin_mutation(MIN_ST).add(a.view()));
+            d.as_dict().begin_mutation(MIN_ST).set(a.view(), value.view());
+            REQUIRE(old_s.as_set().begin_mutation(MIN_ST).add(b.view()));
+            old_d.as_dict().begin_mutation(MIN_ST).set(b.view(), value.view());
+        }
+        auto s = target_set.view(MIN_ST + MIN_TD);
+        auto d = target_dict.view(MIN_ST + MIN_TD);
+        apply_current_value(s, incoming_set.view(MIN_ST).value());
+        apply_current_value(d, incoming_dict.view(MIN_ST).value());
+        REQUIRE(s.as_set().size() == 1);
+        CHECK(s.as_set().contains(expected.view()));
+        REQUIRE(d.as_dict().size() == 1);
+        CHECK(d.value().as_map().at(expected.view()).template checked_as<Int>() == 42);
+    };
+    replace.operator()<Int, Owned<Int>>();
+    replace.operator()<Owned<Int>, Int>();
+    replace.operator()<SharedKeyBundle, OwnedKeyBundle>();
+}
+
+TEST_CASE("Forwarding checkpoints require the declared storage category", "[key_storage_transparency][checkpoint]")
+{
+    const auto check = [](const TSValueTypeMetaData *plain, const TSValueTypeMetaData *wrapped) {
+        REQUIRE(TSOutput::binding_compatible(plain, *wrapped));
+        TSOutput saved{TSEndpointSchema::peered(plain)};
+        TSOutput exact{TSEndpointSchema::peered(plain)};
+        TSOutput different{TSEndpointSchema::peered(wrapped)};
+        const auto image = saved.view(MIN_ST).checkpoint_forwarding();
+        CHECK_NOTHROW(exact.view(MIN_ST).restore_checkpoint_forwarding({}, image));
+        CHECK_THROWS_AS(different.view(MIN_ST).restore_checkpoint_forwarding({}, image), std::invalid_argument);
+    };
+    check(schema_descriptor<TSS<Int>>::ts_meta(), schema_descriptor<TSS<Owned<Int>>>::ts_meta());
+    check(schema_descriptor<TSD<KeyBundle, TS<Int>>>::ts_meta(),
+          schema_descriptor<TSD<SharedKeyBundle, TS<Int>>>::ts_meta());
+}
+
+TEST_CASE("A borrowed map child keeps its physical binding when keys and values both differ",
+          "[key_storage_transparency]")
+{
+    const auto check = []<typename From, typename To>() {
+        TSOutput source{schema_descriptor<TSD<From, TS<From>>>::ts_meta()};
+        auto output = source.view(MIN_ST);
+        const auto key = make_key_value<From>(1);
+        const auto value = make_key_value<From>(42);
+        output.as_dict().begin_mutation(MIN_ST).set(key.view(), value.view());
+        const auto *requested = schema_descriptor<TSD<To, TS<To>>>::ts_meta();
+        const auto data = output.binding_for(*requested).data_view();
+        const auto lookup = make_key_value<To>(1);
+        const auto borrowed = data.value().as_map().at(lookup.view());
+        REQUIRE(borrowed.binding() == value.binding());
+        CHECK(borrowed.concrete().template checked_as<Int>() == 42);
+        const Value owned{data.value()};
+        REQUIRE(owned.schema() == requested->value_schema);
+        CHECK(owned.view().as_map().at(lookup.view()).concrete().template checked_as<Int>() == 42);
+    };
+    check.operator()<Int, Owned<Int>>();
+    check.operator()<Owned<Int>, Int>();
 }

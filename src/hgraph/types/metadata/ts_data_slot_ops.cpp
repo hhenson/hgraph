@@ -1707,13 +1707,17 @@ namespace hgraph::ts_data_plan_factory_detail
                                                           DateTime modified_time)
             {
                 if (!source.has_value()) { throw std::invalid_argument("TSS copy requires a live source value"); }
-                if (source.schema() != ctx(context)->schema->value_schema)
+                auto &target = storage<Storage>(memory);
+                if (source.schema() != ctx(context)->schema->value_schema &&
+                    (source.schema()->try_value_kind() != ValueTypeKind::Set ||
+                     !key_schemas_storage_equivalent(source.schema()->element_type, target.key_binding().schema())))
                 {
                     throw std::invalid_argument("TSS copy requires the set value schema");
                 }
 
-                auto &target = storage<Storage>(memory);
                 auto source_set = source.as_set();
+                const auto *ops = specialized_view_detail::checked_set_ops(source.binding(), "TSS copy");
+                const auto source_key = ops->element_binding(ops->context, source.data(), 0);
                 const bool first_write = target.touch(modified_time);
                 bool changed = target.tracking().last_modified_time == MIN_DT;
                 for (const auto key : source_set.values())
@@ -1724,7 +1728,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 std::vector<Value> removals;
                 for (const auto key : set_make_range<SlotSetSurface::Live>(context, memory))
                 {
-                    if (!source_set.contains(key)) { removals.emplace_back(key); }
+                    if (!key_collection_contains(source_set, source_key, key)) { removals.emplace_back(key); }
                 }
                 for (const auto &key : removals)
                 {

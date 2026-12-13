@@ -1898,7 +1898,7 @@ namespace hgraph::detail
         void validate_adapter_clocks(const TSDataView &data, const TSCheckpointImage &image)
         {
             if (image.version != TSCheckpointImage::current_version ||
-                !time_series_schema_equivalent(data.schema(), image.schema) ||
+                data.schema() != image.schema ||
                 !image.keys.empty() || !image.slots.empty() || !image.free_slots.empty() ||
                 !image.published.empty() || !image.window_times.empty() || image.slot_capacity != 0 ||
                 image.reference.has_value())
@@ -2136,10 +2136,9 @@ namespace hgraph::detail
             else if (requested.kind == TSTypeKind::TSD)
             {
                 const auto key_binding  = realized_tsd_key_binding(requested);
-                const auto element_type =
-                    view.schema()->element_ts() == requested.element_ts()
-                        ? view.data_view().as_dict().layout().element_type
-                        : TSDataPlanFactory::instance().data_type_for(requested.element_ts()).as_role();
+                // MapView::at pairs a borrowed child pointer with the layout's
+                // binding. Always use the actual producer layout for those bytes.
+                const auto element_type = view.data_view().as_dict().layout().element_type;
                 data        = TSData{tsd_key_adapter_data_type_for(requested, element_type, key_binding).as_role()};
                 output_type = tsd_key_adapter_output_type_for(requested, element_type, key_binding);
                 bind_tsd_key_adapter(data.view(), view.data_view().as_dict());

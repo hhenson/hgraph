@@ -5,6 +5,7 @@
 #include "../../runtime/window_removals.h"
 
 #include <hgraph/types/time_series/endpoint_schema.h>
+#include <hgraph/types/time_series/ts_data/key_adapter.h>
 
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/type_realization.h>
@@ -322,13 +323,8 @@ namespace hgraph
             const ValueTypeMetaData &value_schema) noexcept
         {
             if (schema.value_schema == &value_schema) { return true; }
-            const auto *lhs = value_schema_without_storage(schema.value_schema);
-            const auto *rhs = value_schema_without_storage(&value_schema);
-            return lhs != nullptr && rhs != nullptr &&
-                   lhs->try_value_kind() == ValueTypeKind::Set &&
-                   rhs->try_value_kind() == ValueTypeKind::Set &&
-                   value_schema_without_storage(lhs->element_type) ==
-                       value_schema_without_storage(rhs->element_type);
+            return schema.value_schema != nullptr && value_schema.try_value_kind() == ValueTypeKind::Set &&
+                   key_schemas_storage_equivalent(schema.value_schema->element_type, value_schema.element_type);
         }
 
         [[nodiscard]] bool current_value_schema_compatible_dict(
@@ -525,10 +521,14 @@ namespace hgraph
                 else { static_cast<void>(child.begin_mutation(out.evaluation_time()).invalidate()); }
             }
 
+            // MapView::contains accepts only the map's physical key binding.
+            // The mutation hands out target keys, including the ones just inserted.
+            const auto *ops = specialized_view_detail::checked_map_ops(source_map.binding(), "apply_current_value");
+            const auto source_key = ops->element_binding(ops->context, source_map.data(), 0);
             std::vector<Value> removals;
             for (const auto key : mutation.keys())
             {
-                if (!source_map.contains(key)) { removals.emplace_back(key); }
+                if (!key_collection_contains(source_map, source_key, key)) { removals.emplace_back(key); }
             }
             for (const auto &key : removals) { static_cast<void>(mutation.erase(key.view())); }
         }

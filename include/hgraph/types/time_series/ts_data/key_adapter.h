@@ -6,12 +6,13 @@
 #include <hgraph/types/time_series/ts_data/dict_view.h>
 #include <hgraph/types/time_series/ts_data/set_view.h>
 #include <hgraph/types/utils/slot_observer.h>
+#include <hgraph/types/utils/value_slot_store.h>
 #include <hgraph/types/value/value.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <vector>
+#include <memory>
 
 namespace hgraph
 {
@@ -52,6 +53,15 @@ namespace hgraph
     [[nodiscard]] HGRAPH_EXPORT bool try_convert_key_for_lookup(ConvertedKeyView &out,
                                                                 ValueTypeRef      target_binding,
                                                                 const ValueView  &key);
+
+    /** Test a target key against a source SetView or MapView during whole-value replacement. */
+    template <typename Collection>
+    [[nodiscard]] bool key_collection_contains(const Collection &source, ValueTypeRef binding, const ValueView &key)
+    {
+        if (key.binding() == binding) { return source.contains(key); }
+        ConvertedKeyView converted;
+        return try_convert_key_for_lookup(converted, binding, key) && source.contains(converted.view);
+    }
 
     /**
      * Materialize ``key`` as an owning ``Value`` in ``target_binding``.
@@ -114,7 +124,9 @@ namespace hgraph
         Mode                                 mode_{Mode::Identity};
         ValueTypeRef                         source_binding_{};
         ValueTypeRef                         target_binding_{};
-        mutable std::vector<std::optional<Value>> cache_{};
+        // A Value can hold its bytes inline. Growing a vector of Values
+        // would invalidate previously returned views of other live keys.
+        mutable std::unique_ptr<ValueSlotStore> cache_{};
     };
 
     /**

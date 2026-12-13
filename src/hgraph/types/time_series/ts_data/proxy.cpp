@@ -993,7 +993,7 @@ namespace hgraph
                 if (!source_available(memory))
                     throw std::logic_error("TSDProxy source is unavailable");
                 const auto &store = proxy_storage(memory);
-                if (const auto *retiring = store.retiring_key(slot)) { return store.adapt_retiring_key(*retiring); }
+                if (const auto *retiring = store.retiring_key(slot)) { return store.adapt_slot_key(slot, retiring->view()); }
                 return store.adapt_slot_key(slot, source_dict(memory).key_at_slot(slot));
             }
 
@@ -1716,7 +1716,6 @@ namespace hgraph
             value_ops_             = value_ops;
             value_builder_context_ = builder_context;
             values_.bind_plan(element_plan);
-            retiring_adapted_key_.reset();
         }
         else
         {
@@ -2508,26 +2507,6 @@ namespace hgraph
     ValueView TSDProxy::adapt_slot_key(std::size_t slot, const ValueView &source_key) const
     {
         return key_adapter_.project_slot(slot, source_key);
-    }
-
-    ValueView TSDProxy::adapt_retiring_key(const Value &retiring_source_key) const
-    {
-        if (key_adapter_.is_identity()) { return retiring_source_key.view(); }
-        if (key_adapter_.mode() == SlotKeyAdapter::Mode::BorrowConcrete)
-        {
-            const ValueView concrete = retiring_source_key.view().concrete();
-            if (!concrete.has_value() || concrete.schema() == nullptr || concrete.schema()->is_indirect())
-            {
-                throw std::invalid_argument("TSDProxy: cannot project unset indirect retiring key as plain key");
-            }
-            if (concrete.binding() == key_adapter_.target_binding())
-            {
-                return ValueView{concrete.binding(), concrete.data()};
-            }
-        }
-        retiring_adapted_key_.emplace(
-            materialize_key_as(key_adapter_.target_binding(), retiring_source_key.view(), "TSDProxy"));
-        return retiring_adapted_key_->view();
     }
 
     void TSDProxy::subscribe_slot_observer(SlotObserver *observer)

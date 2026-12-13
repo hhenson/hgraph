@@ -155,10 +155,10 @@ namespace hgraph
      * resolution ignores them everywhere** — the same transparency REF already
      * has when schemas are compared.
      *
-     * They differ from REF in one way that matters: a storage category is not
-     * an *alternative*. There is nothing to bind, present, or choose between,
-     * because the two schemas are the same type. Comparison normalises through
-     * the category and the question never arises.
+     * Binding still respects the physical layout. A keyed consumer whose
+     * element or key storage differs sees a read-only projection in its own
+     * representation. An unset handle has no plain key: a lookup misses,
+     * and projecting that handle as a plain value throws.
      *
      * Stripping loops, so a category stacked over another reduces to the type
      * underneath. Returns ``schema`` unchanged when it carries no category.
