@@ -586,7 +586,7 @@ TEST_CASE("SmallDensePtrMap duplicate insert does not read a key borrowed from t
         const std::string_view key_from_loser{*loser};
         const auto [existing, inserted] = map.insert(key_from_loser, std::move(loser));
         CHECK_FALSE(inserted);
-        CHECK(existing == winner);
+        REQUIRE(existing == winner);
         CHECK(*existing == "winner");
         CHECK(map.size() == initial_count + 1);
     }
