@@ -1102,6 +1102,112 @@ TEST_CASE("slot observer traversal frees the spill a list replaces mid-pass", "[
     CHECK(replacer.calls == 1);
 }
 
+// hgraph#2073: empty() must agree with size() == 0 during deferred compaction,
+// and copy assignment must preserve prior state on copy failure / handle re-entrancy cleanly.
+TEST_CASE("slot observer empty agrees with size during reentrant removal of all observers",
+          "[v2 slot utils][observers]") {
+    for (const std::size_t count : {std::size_t{2}, std::size_t{12}})
+    {
+        for (const bool readd_after_empty : {false, true})
+        {
+            SlotObserverList                  observers;
+            std::vector<CallbackSlotObserver> items(count);
+            CallbackSlotObserver              added_late;
+            bool                              saw_empty_mid_pass = false;
+            bool                              saw_non_empty_after_readd = false;
+
+            for (auto &item : items) { observers.add(&item); }
+            REQUIRE(observers.size() == count);
+            REQUIRE_FALSE(observers.empty());
+
+            items[0].insert = [&](std::size_t) {
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    observers.remove(&items[i]);
+                    if (i + 1 < count)
+                    {
+                        CHECK(observers.size() == count - i - 1);
+                        CHECK_FALSE(observers.empty());
+                    }
+                }
+                CHECK(observers.size() == 0);
+                CHECK(observers.empty());
+                saw_empty_mid_pass = observers.empty();
+                if (readd_after_empty)
+                {
+                    observers.add(&added_late);
+                    CHECK(observers.size() == 1);
+                    CHECK_FALSE(observers.empty());
+                    saw_non_empty_after_readd = !observers.empty();
+                }
+            };
+
+            observers.notify_insert(7);
+
+            CHECK(saw_empty_mid_pass);
+            CHECK(items[0].calls == 1);
+            for (std::size_t i = 1; i < count; ++i) { CHECK(items[i].calls == 0); }
+            CHECK(added_late.calls == 0);
+
+            if (readd_after_empty)
+            {
+                CHECK(saw_non_empty_after_readd);
+                CHECK_FALSE(observers.empty());
+                CHECK(observers.size() == 1);
+                CHECK(observers.contains(&added_late));
+                CHECK(observers.dynamic_storage_metrics().reserved_bytes == 0);
+            }
+            else
+            {
+                CHECK(observers.empty());
+                CHECK(observers.size() == 0);
+                CHECK(observers.dynamic_storage_metrics().reserved_bytes == 0);
+            }
+        }
+    }
+}
+
+TEST_CASE("slot observer copy assignment replaces cleanly including during traversal",
+          "[v2 slot utils][observers]") {
+    SlotObserverList     observers;
+    SlotObserverList     source;
+    CallbackSlotObserver first;
+    CallbackSlotObserver second;
+    CallbackSlotObserver replacement_a;
+    CallbackSlotObserver replacement_b;
+
+    observers.add(&first);
+    observers.add(&second);
+    source.add(&replacement_a);
+    source.add(&replacement_b);
+
+    // Self-assignment leaves observers intact.
+    auto &self_ref = observers;
+    observers      = self_ref;
+    REQUIRE(observers.size() == 2);
+    CHECK(observers.contains(&first));
+    CHECK(observers.contains(&second));
+
+    // Re-entrant copy assignment during traversal detaches the active spill cleanly.
+    first.insert = [&](std::size_t) { observers = source; };
+    observers.notify_insert(1);
+
+    CHECK(first.calls == 1);
+    CHECK(second.calls == 0);
+    CHECK(replacement_a.calls == 0);
+    CHECK(replacement_b.calls == 0);
+    REQUIRE(observers.size() == 2);
+    CHECK(observers.contains(&replacement_a));
+    CHECK(observers.contains(&replacement_b));
+    REQUIRE(source.size() == 2);
+    CHECK(source.contains(&replacement_a));
+    CHECK(source.contains(&replacement_b));
+
+    observers.notify_insert(2);
+    CHECK(replacement_a.calls == 1);
+    CHECK(replacement_b.calls == 1);
+}
+
 TEST_CASE("value slot store supports default construction before plan binding", "[v2 slot utils]") {
     ValueSlotStore store;
 

@@ -76,6 +76,51 @@ namespace
         }
     }
 
+    void check_failed_copy_assignment()
+    {
+        for (const std::size_t dst_count : {std::size_t{1}, std::size_t{3}, std::size_t{12}})
+        {
+            for (const std::size_t src_count : {std::size_t{3}, std::size_t{12}})
+            {
+                bool saw_failure = false;
+                bool succeeded = false;
+                for (std::size_t allowance = 0; allowance < 16; ++allowance)
+                {
+                    hgraph::SlotObserverList dst;
+                    hgraph::SlotObserverList src;
+                    std::vector<Observer> dst_observers(dst_count);
+                    std::vector<Observer> src_observers(src_count);
+                    for (auto &observer : dst_observers) { dst.add(&observer); }
+                    for (auto &observer : src_observers) { src.add(&observer); }
+
+                    allocations_before_failure = allowance;
+                    try
+                    {
+                        dst = src;
+                        succeeded = true;
+                    }
+                    catch (const std::bad_alloc &) { saw_failure = true; }
+                    allocations_before_failure = unlimited;
+
+                    if (succeeded)
+                    {
+                        require(dst.size() == src_count);
+                        for (auto &observer : src_observers) { require(dst.contains(&observer)); }
+                        for (auto &observer : dst_observers) { require(!dst.contains(&observer)); }
+                        break;
+                    }
+                    // Strong exception safety: original destination registrations are intact.
+                    require(dst.size() == dst_count);
+                    require(!dst.empty());
+                    for (auto &observer : dst_observers) { require(dst.contains(&observer)); }
+                    for (auto &observer : src_observers) { require(!dst.contains(&observer)); }
+                }
+                require(saw_failure);
+                require(succeeded);
+            }
+        }
+    }
+
     void check_no_allocation_during_replacement_and_compaction()
     {
         hgraph::TSDataObserverSet registry;
@@ -172,6 +217,7 @@ int main()
     for (std::size_t count : {4000, 8000, 16000, 32000}) { measure_keyed(count); }
     check_failed_growth<hgraph::TSDataObserverSet>();
     check_failed_growth<hgraph::SlotObserverList>();
+    check_failed_copy_assignment();
     check_no_allocation_during_replacement_and_compaction();
     std::puts("container,order,observers,registration_us,removal_us");
     for (const std::size_t count : {8, 64, 1000, 2000, 4000, 8000, 16000})

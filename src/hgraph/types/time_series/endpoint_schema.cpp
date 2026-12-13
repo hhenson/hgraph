@@ -182,18 +182,39 @@ namespace hgraph
         switch (lhs->kind)
         {
             case TSTypeKind::TS:
-            case TSTypeKind::TSS:
-            case TSTypeKind::TSW:
             case TSTypeKind::SIGNAL:
                 return value_schema_without_storage(lhs->value_type) ==
+                       value_schema_without_storage(rhs->value_type);
+
+            case TSTypeKind::TSS:
+            {
+                const auto *lset = value_schema_without_storage(lhs->value_type);
+                const auto *rset = value_schema_without_storage(rhs->value_type);
+                if (lset == rset) { return true; }
+                if (lset == nullptr || rset == nullptr ||
+                    lset->try_value_kind() != ValueTypeKind::Set ||
+                    rset->try_value_kind() != ValueTypeKind::Set ||
+                    lset->is_mutable() != rset->is_mutable())
+                {
+                    return false;
+                }
+                return value_schema_without_storage(lset->element_type) ==
+                       value_schema_without_storage(rset->element_type);
+            }
+
+            case TSTypeKind::TSW:
+                return value_schema_without_storage(lhs->value_type) ==
                            value_schema_without_storage(rhs->value_type) &&
-                       lhs->period() == rhs->period() &&
-                       lhs->min_period() == rhs->min_period() &&
-                       lhs->time_range() == rhs->time_range() &&
-                       lhs->min_time_range() == rhs->min_time_range();
+                       lhs->is_duration_based() == rhs->is_duration_based() &&
+                       (lhs->is_duration_based()
+                            ? (lhs->time_range() == rhs->time_range() &&
+                               lhs->min_time_range() == rhs->min_time_range())
+                            : (lhs->period() == rhs->period() &&
+                               lhs->min_period() == rhs->min_period()));
 
             case TSTypeKind::TSD:
-                return lhs->key_type() == rhs->key_type() &&
+                return value_schema_without_storage(lhs->key_type()) ==
+                           value_schema_without_storage(rhs->key_type()) &&
                        time_series_schema_equivalent(lhs->element_ts(), rhs->element_ts());
 
             case TSTypeKind::TSL:

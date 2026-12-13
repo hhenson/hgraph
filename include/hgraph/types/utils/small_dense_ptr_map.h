@@ -131,6 +131,9 @@ namespace hgraph::detail
             void erase_at(std::size_t index) noexcept
             {
                 assert(index < size);
+                // Publish the shifted layout before destroying the erased pointee
+                // so a re-entrant destructor callback never sees a null slot or stale size.
+                pointer_type removed = std::move(entries()[index].second);
                 for (std::size_t current = index; current + 1 < size; ++current)
                 {
                     entries()[current] = std::move(entries()[current + 1]);
@@ -174,13 +177,24 @@ namespace hgraph::detail
         {
             if (this != &other)
             {
-                destroy_representation(representation(), storage());
+                const Representation old_representation = representation();
+                void *old_storage = storage();
                 tagged_storage_ = std::exchange(other.tagged_storage_, 0);
+                destroy_representation(old_representation, old_storage);
             }
             return *this;
         }
 
-        ~SmallDensePtrMap() { destroy_representation(representation(), storage()); }
+        ~SmallDensePtrMap()
+        {
+            while (tagged_storage_ != 0)
+            {
+                const Representation old_representation = representation();
+                void *old_storage = storage();
+                tagged_storage_ = 0;
+                destroy_representation(old_representation, old_storage);
+            }
+        }
 
         [[nodiscard]] bool empty() const noexcept { return size() == 0; }
         [[nodiscard]] std::size_t size() const noexcept
@@ -236,9 +250,12 @@ namespace hgraph::detail
         [[nodiscard]] Pointee &ensure(const Key &key, Factory &&factory)
         {
             if (auto *existing = find(key); existing != nullptr) { return *existing; }
+            Key key_copy{key};
             auto value = std::invoke(std::forward<Factory>(factory));
             assert(value != nullptr && "SmallDensePtrMap owns non-null pointees");
-            return *insert_absent(Key{key}, std::move(value));
+            auto [entry, inserted] = insert(std::move(key_copy), std::move(value));
+            static_cast<void>(inserted);
+            return *entry;
         }
 
         [[nodiscard]] bool erase(const Key &key) noexcept
@@ -334,22 +351,6 @@ namespace hgraph::detail
             case Representation::Dense: return dense_entries(storage());
             }
             return {};
-        }
-
-        [[nodiscard]] Pointee *insert_absent(Key key, pointer_type value)
-        {
-            switch (representation())
-            {
-            case Representation::Empty:
-                return nop_insert_absent(*this, std::move(key), std::move(value));
-            case Representation::Single:
-                return single_insert_absent(*this, std::move(key), std::move(value));
-            case Representation::Small:
-                return small_insert_absent(*this, std::move(key), std::move(value));
-            case Representation::Dense:
-                return dense_insert_absent(*this, std::move(key), std::move(value));
-            }
-            throw std::logic_error("SmallDensePtrMap has an invalid representation");
         }
 
         [[nodiscard]] static Pointee *linear_find(std::span<const value_type> values,
@@ -610,7 +611,13 @@ namespace hgraph::detail
 
         [[nodiscard]] static bool dense_erase(SmallDensePtrMap &owner, const Key &key) noexcept
         {
-            return static_cast<DenseStorage *>(owner.storage())->erase(key) != 0;
+            auto *dense = static_cast<DenseStorage *>(owner.storage());
+            const auto found = dense->find(key);
+            if (found == dense->end()) { return false; }
+            // Detach the erased pointee before unordered_dense shifts buckets and values.
+            pointer_type removed = std::move(found->second);
+            dense->erase(found);
+            return true;
         }
 
         std::uintptr_t tagged_storage_{0};

@@ -500,6 +500,97 @@ TEST_CASE("a storage category takes no part in type resolution") {
   CHECK_FALSE(input_accepts_output_schema(ts_unrelated, ts_owned_base));
 }
 
+TEST_CASE("storage-category transparency applies to TSD keys, TSS elements, and TSW mode equivalence") {
+  using namespace hgraph;
+  auto &registry = TypeRegistry::instance();
+  const auto *integer = registry.value_type("int");
+  const auto *text = registry.value_type("str");
+  REQUIRE(integer != nullptr);
+  REQUIRE(text != nullptr);
+
+  const auto *base = registry.bundle("tests.storage_category", "KeyBase",
+                                     {{"symbol", text}}, {}, true);
+  const auto *middle =
+      registry.bundle("tests.storage_category", "KeyMiddle",
+                      {{"symbol", text}, {"tenor", text}}, {base});
+  const auto *unrelated = registry.bundle(
+      "tests.storage_category", "KeyUnrelated", {{"symbol", text}}, {});
+
+  const auto *owned_base = registry.owned(base);
+  const auto *shared_base = registry.shared(base);
+  const auto *stacked_base = registry.owned(shared_base);
+  const auto *owned_middle = registry.owned(middle);
+  const auto *ts_int = registry.ts(integer);
+
+  // TSS element storage-category transparency.
+  const auto *tss_base = registry.tss(base);
+  const auto *tss_owned_base = registry.tss(owned_base);
+  const auto *tss_shared_base = registry.tss(shared_base);
+  const auto *tss_stacked_base = registry.tss(stacked_base);
+  const auto *tss_middle = registry.tss(middle);
+  const auto *tss_owned_middle = registry.tss(owned_middle);
+  const auto *tss_unrelated = registry.tss(unrelated);
+  const auto *tss_empty = registry.tss(nullptr);
+
+  CHECK(time_series_schema_equivalent(tss_base, tss_owned_base));
+  CHECK(time_series_schema_equivalent(tss_owned_base, tss_base));
+  CHECK(time_series_schema_equivalent(tss_base, tss_shared_base));
+  CHECK(time_series_schema_equivalent(tss_owned_base, tss_shared_base));
+  CHECK(time_series_schema_equivalent(tss_base, tss_stacked_base));
+  CHECK_FALSE(time_series_schema_equivalent(tss_base, tss_middle));
+  CHECK_FALSE(time_series_schema_equivalent(tss_owned_base, tss_owned_middle));
+  CHECK_FALSE(time_series_schema_equivalent(tss_base, tss_unrelated));
+  CHECK_FALSE(time_series_schema_equivalent(tss_empty, tss_base));
+  CHECK_FALSE(time_series_schema_equivalent(tss_base, tss_empty));
+
+  // TSD key (and value) storage-category transparency.
+  const auto *tsd_base = registry.tsd(base, ts_int);
+  const auto *tsd_owned_base = registry.tsd(owned_base, ts_int);
+  const auto *tsd_shared_base = registry.tsd(shared_base, ts_int);
+  const auto *tsd_stacked_base = registry.tsd(stacked_base, ts_int);
+  const auto *tsd_middle = registry.tsd(middle, ts_int);
+  const auto *tsd_owned_middle = registry.tsd(owned_middle, ts_int);
+  const auto *tsd_unrelated = registry.tsd(unrelated, ts_int);
+  const auto *tsd_null_key = registry.tsd(nullptr, ts_int);
+  const auto *tsd_owned_kv = registry.tsd(owned_base, registry.ts(shared_base));
+  const auto *tsd_plain_kv = registry.tsd(base, registry.ts(base));
+
+  CHECK(time_series_schema_equivalent(tsd_base, tsd_owned_base));
+  CHECK(time_series_schema_equivalent(tsd_owned_base, tsd_base));
+  CHECK(time_series_schema_equivalent(tsd_base, tsd_shared_base));
+  CHECK(time_series_schema_equivalent(tsd_owned_base, tsd_shared_base));
+  CHECK(time_series_schema_equivalent(tsd_base, tsd_stacked_base));
+  CHECK(time_series_schema_equivalent(tsd_owned_kv, tsd_plain_kv));
+  CHECK_FALSE(time_series_schema_equivalent(tsd_base, tsd_middle));
+  CHECK_FALSE(time_series_schema_equivalent(tsd_owned_base, tsd_owned_middle));
+  CHECK_FALSE(time_series_schema_equivalent(tsd_base, tsd_unrelated));
+  CHECK_FALSE(time_series_schema_equivalent(tsd_null_key, tsd_base));
+  CHECK_FALSE(time_series_schema_equivalent(tsd_base, tsd_null_key));
+
+  // TSW duration mode vs tick mode equivalence (including zero parameters).
+  const auto *tsw_tick_zero = registry.tsw(integer, 0, 0);
+  const auto *tsw_dur_zero = registry.tsw_duration(integer, TimeDelta{0}, TimeDelta{0});
+  CHECK_FALSE(time_series_schema_equivalent(tsw_tick_zero, tsw_dur_zero));
+  CHECK_FALSE(time_series_schema_equivalent(tsw_dur_zero, tsw_tick_zero));
+
+  const auto *tsw_tick_base = registry.tsw(base, 3, 1);
+  const auto *tsw_tick_owned = registry.tsw(owned_base, 3, 1);
+  const auto *tsw_tick_shared = registry.tsw(shared_base, 3, 1);
+  const auto *tsw_tick_other_min = registry.tsw(base, 3, 2);
+  const auto *tsw_dur_base = registry.tsw_duration(base, TimeDelta{3}, TimeDelta{1});
+  const auto *tsw_dur_owned = registry.tsw_duration(owned_base, TimeDelta{3}, TimeDelta{1});
+  const auto *tsw_dur_shared = registry.tsw_duration(shared_base, TimeDelta{3}, TimeDelta{1});
+  const auto *tsw_dur_other_min = registry.tsw_duration(base, TimeDelta{3}, TimeDelta{2});
+
+  CHECK(time_series_schema_equivalent(tsw_tick_base, tsw_tick_owned));
+  CHECK(time_series_schema_equivalent(tsw_tick_owned, tsw_tick_shared));
+  CHECK_FALSE(time_series_schema_equivalent(tsw_tick_base, tsw_tick_other_min));
+  CHECK(time_series_schema_equivalent(tsw_dur_base, tsw_dur_owned));
+  CHECK(time_series_schema_equivalent(tsw_dur_owned, tsw_dur_shared));
+  CHECK_FALSE(time_series_schema_equivalent(tsw_dur_base, tsw_dur_other_min));
+  CHECK_FALSE(time_series_schema_equivalent(tsw_tick_base, tsw_dur_base));
+}
+
 TEST_CASE(
     "TypeRegistry records closed multiple-inheritance bundle hierarchies") {
   using namespace hgraph;
