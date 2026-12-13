@@ -2695,8 +2695,8 @@ TEST_CASE("Projected keyed inputs through an output-role bundle keep withdrawal 
             bm0.set(k2.view(), v20.view());
             auto kp0 = keys_prod.view(t0);
             auto km0 = kp0.as_set().begin_mutation(t0);
-            km0.add(k1.view());
-            km0.add(k2.view());
+            REQUIRE(km0.add(k1.view()));
+            REQUIRE(km0.add(k2.view()));
             REQUIRE(live_prod.view(t0).begin_mutation(t0).copy_value_from(Value{100}.view()));
         }
 
@@ -2774,8 +2774,9 @@ TEST_CASE("Projected keyed inputs through an output-role bundle keep withdrawal 
         CHECK(book_removed == std::set<int>{1, 2});
 
         const Value direct_book_delta = capture_delta(in_book_view);
+        const auto  direct_book_removed = direct_book_delta.view().as_bundle().at(0).as_set();
         std::set<int> direct_book_captured;
-        for (const auto key : direct_book_delta.view().as_bundle().at(0).as_set()) {
+        for (const auto key : direct_book_removed.values()) {
             direct_book_captured.insert(key.checked_as<int>());
         }
         CHECK(direct_book_captured == std::set<int>{1, 2});
@@ -2790,8 +2791,9 @@ TEST_CASE("Projected keyed inputs through an output-role bundle keep withdrawal 
         CHECK(keys_removed == std::set<int>{1, 2});
 
         const Value direct_keys_delta = capture_delta(in_keys_view);
+        const auto  direct_keys_removed = direct_keys_delta.view().as_bundle().at(1).as_set();
         std::set<int> direct_keys_captured;
-        for (const auto key : direct_keys_delta.view().as_bundle().at(1).as_set()) {
+        for (const auto key : direct_keys_removed.values()) {
             direct_keys_captured.insert(key.checked_as<int>());
         }
         CHECK(direct_keys_captured == std::set<int>{1, 2});
@@ -2800,15 +2802,17 @@ TEST_CASE("Projected keyed inputs through an output-role bundle keep withdrawal 
         const Value agg_delta = capture_delta(in_view);
         const auto  agg_bundle = agg_delta.view().as_bundle();
         REQUIRE(agg_bundle.at(0).has_value());
+        const auto agg_book_set = agg_bundle.at(0).as_bundle().at(0).as_set();
         std::set<int> agg_book_removed;
-        for (const auto key : agg_bundle.at(0).as_bundle().at(0).as_set()) {
+        for (const auto key : agg_book_set.values()) {
             agg_book_removed.insert(key.checked_as<int>());
         }
         CHECK(agg_book_removed == std::set<int>{1, 2});
 
         REQUIRE(agg_bundle.at(1).has_value());
+        const auto agg_keys_set = agg_bundle.at(1).as_bundle().at(1).as_set();
         std::set<int> agg_keys_removed;
-        for (const auto key : agg_bundle.at(1).as_bundle().at(1).as_set()) {
+        for (const auto key : agg_keys_set.values()) {
             agg_keys_removed.insert(key.checked_as<int>());
         }
         CHECK(agg_keys_removed == std::set<int>{1, 2});
@@ -2846,7 +2850,8 @@ TEST_CASE("Idle forwarding output over a sparse non-peered bundle checks stamp b
     TSOutput assembled{endpoint};
     {
         auto av0 = assembled.view(t0);
-        av0.as_bundle().at(field_count - 1).bind_forwarding_target_sampled(last_prod.view(t0));
+        auto ab0 = av0.as_bundle();
+        ab0.at(field_count - 1).bind_forwarding_target_sampled(last_prod.view(t0));
     }
 
     TSOutput relay{TSEndpointSchema::peered(bundle)};
