@@ -403,7 +403,9 @@ namespace hgraph::detail
         state_.tracks_structure = false;
         state_.tracks_key = false;
         producer = next;
-        state_.sampled_binding = running;
+        // Preserve restored sampled_binding when an endpoint restores after
+        // its follower and pushes its producer quietly (time == MIN_DT).
+        if (running) { state_.sampled_binding = true; }
         last_sample_time = MIN_DT;
         if (next.bound()) { next.data_view().subscribe(&state_); }
         resubscribe_active_target(*target_output().schema());

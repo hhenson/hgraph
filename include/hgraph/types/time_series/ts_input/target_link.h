@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 
 namespace hgraph::detail
@@ -45,8 +46,13 @@ namespace hgraph::detail
             Value observation at the exact target root is coalesced through
             the target-link state observer instead. */
         bool scheduling_subscribed{false};
+        static constexpr std::size_t no_awaiting_extent = std::numeric_limits<std::size_t>::max();
         /** This branch contains an active path waiting for a list to grow. */
         bool awaiting_position{false};
+        /** Root growing-list extent at which ``awaiting_position`` was last
+            checked, or ``no_awaiting_extent`` when a recheck is due or a
+            nested growing list is waiting. */
+        std::size_t awaiting_extent{no_awaiting_extent};
         TSOutputHandle observed{};
         Value key{};
         /**
@@ -179,7 +185,8 @@ namespace hgraph::detail
         bool resample_current(DateTime modified_time);
         /** Quiet import of an owner-reconstructed alias into a fresh link. */
         void restore_binding(const TSValueTypeMetaData &schema, const TSOutputView &output,
-                             DateTime modified_time, DateTime key_set_time);
+                             DateTime modified_time, DateTime key_set_time,
+                             bool sampled_binding = false);
         [[nodiscard]] DateTime checkpoint_key_set_time() const;
         void unbind(DateTime evaluation_time = MIN_DT);
         void unbind_structural(DateTime modified_time, bool sampled_input = false);
@@ -187,6 +194,7 @@ namespace hgraph::detail
         void expire_followers() noexcept;
         void source_invalidated(const TSDataTracking *source) noexcept;
         void record_target_modified(DateTime modified_time);
+        void sync_target_modified_quiet(DateTime modified_time);
         [[nodiscard]] const TSDataTracking &key_set_tracking() const;
         [[nodiscard]] TSDataTracking &mutable_key_set_tracking();
         void record_key_set_modified(DateTime modified_time);
@@ -202,7 +210,8 @@ namespace hgraph::detail
         [[nodiscard]] bool active(const TSInputTargetActiveNode *node) const noexcept;
         [[nodiscard]] TSOutputHandle target_output_at_path(const TSValueTypeMetaData &schema,
                                                            const TSInputTargetActiveNode *node,
-                                                           bool *missing_position = nullptr) const;
+                                                           bool *missing_position = nullptr,
+                                                           bool *missing_nested_position = nullptr) const;
         [[nodiscard]] TSOutputHandle resolved_target_at_path(
             const TSValueTypeMetaData &schema,
             const TSInputTargetActiveNode *node) const;

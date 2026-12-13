@@ -620,6 +620,15 @@ TEST_CASE("Forwarding checkpoint preserves sampled-bind state and withdrawn rela
         CHECK(outer.view(t3).last_modified_time() == MIN_DT);
         CHECK(restored_outer.view(t3).last_modified_time() == MIN_DT);
     }
+
+    SECTION("unbound forwarding leaf rejects sampled_binding metadata")
+    {
+        TSOutput empty{endpoint};
+        auto bad = empty.view(t0).checkpoint_forwarding();
+        bad.sampled_binding = true;
+        TSOutput fresh{endpoint};
+        CHECK_THROWS_AS(fresh.view(t1).validate_checkpoint_forwarding(bad), std::invalid_argument);
+    }
 }
 
 namespace

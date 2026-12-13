@@ -1065,7 +1065,11 @@ namespace hgraph
                 latest = std::max(latest, state.last_modified_time);
             }
             tracking.last_modified_time = latest;
-            if (tracking.last_empty_delta_time == time) { tracking.last_empty_delta_time = MIN_DT; }
+            if (tracking.last_empty_delta_time == time ||
+                tracking.last_empty_delta_time == TSDataTracking::quiet_modified_sentinel)
+            {
+                tracking.last_empty_delta_time = MIN_DT;
+            }
             return true;
         }
 

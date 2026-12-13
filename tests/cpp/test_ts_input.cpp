@@ -2258,7 +2258,16 @@ TEST_CASE("A keyed withdrawal wakes an active dictionary child and retains remov
     REQUIRE_FALSE(root.active());
     REQUIRE(child.active());
 
+    RecordingNotifiable relay_observer;
+    relay.view().subscribe(&relay_observer);
+    bool relay_cleared = false;
+    SECTION("forwarded withdrawal") {
+        relay.view(next).clear_forwarding_target_sampled();
+        relay_cleared = true;
+    }
+    SECTION("direct withdrawal") { root.unbind_output(); }
     SECTION("a missing slot remains active across a retarget and return") {
+        relay.view().unsubscribe(&relay_observer);
         relay.view(next).bind_forwarding_target_sampled(smaller.view(next));
         CHECK(recorder.notified == std::vector<DateTime>{next});
         CHECK(child.active());
@@ -2274,14 +2283,6 @@ TEST_CASE("A keyed withdrawal wakes an active dictionary child and retains remov
         CHECK(recorder.notified == std::vector<DateTime>{next, back, tick});
         return;
     }
-    RecordingNotifiable relay_observer;
-    relay.view().subscribe(&relay_observer);
-    bool relay_cleared = false;
-    SECTION("forwarded withdrawal") {
-        relay.view(next).clear_forwarding_target_sampled();
-        relay_cleared = true;
-    }
-    SECTION("direct withdrawal") { root.unbind_output(); }
     relay.view().unsubscribe(&relay_observer);
     if (relay_cleared) {
         CHECK(relay_observer.notified == std::vector<DateTime>{next});
@@ -2401,6 +2402,75 @@ TEST_CASE("A route-only bind refreshes the tracking subscription in both directi
     CHECK_FALSE(input.view(&recorder, t2).bound_target_is_reference());
     CHECK(producer.data_view().observer_count() == base_producer_observers);
     CHECK(key_set.observer_count() == base_key_set_observers + 2);
+}
+
+TEST_CASE("Growing-list recovery gates retries on extent changes", "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto               &registry = TypeRegistry::instance();
+    const auto         *scalar   = registry.ts(registry.register_scalar<int>("int32"));
+    const auto         *list     = registry.tsl(scalar);
+    const auto          endpoint = TSEndpointSchema::peered(list);
+    const auto          t0       = MIN_ST;
+    const auto          t1       = t0 + MIN_TD;
+    const auto          t2       = t1 + MIN_TD;
+    const auto          t3       = t2 + MIN_TD;
+    const auto          t4       = t3 + MIN_TD;
+    RecordingNotifiable recorder;
+    TSOutput            wide{list}, narrow{list}, relay{endpoint};
+    {
+        auto wv = wide.view(t0);
+        wv.as_list().resize(2);
+        auto wl = wv.as_list();
+        REQUIRE(wl[0].begin_mutation(t0).copy_value_from(Value{10}.view()));
+        REQUIRE(wl[1].begin_mutation(t0).copy_value_from(Value{20}.view()));
+        auto nv = narrow.view(t0);
+        nv.as_list().resize(1);
+        auto nl = nv.as_list();
+        REQUIRE(nl[0].begin_mutation(t0).copy_value_from(Value{30}.view()));
+    }
+    relay.view().bind_forwarding_target(wide.view());
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*list, endpoint)};
+    auto    root  = input.view(&recorder, t0);
+    root.bind_output_sampled(relay.view(t0), t0);
+    auto    items = root.as_list();
+    auto    pos1  = items[1];
+    pos1.make_active();
+    const auto *link = detail::target_link_storage(relay.data_view());
+    REQUIRE(link != nullptr);
+    (void)link;
+    REQUIRE(recorder.notified.empty());
+
+    // Retarget to shorter list: position 1 waits at extent 1.
+    relay.view(t1).bind_forwarding_target_sampled(narrow.view(t1));
+    CHECK(recorder.notified == std::vector<DateTime>{t1});
+    CHECK_FALSE(pos1.borrowed_ref(t1).valid());
+
+    // Same-extent tick keeps position 1 quiet and waiting.
+    {
+        auto nv = narrow.view(t2);
+        auto nl = nv.as_list();
+        REQUIRE(nl[0].begin_mutation(t2).copy_value_from(Value{31}.view()));
+    }
+    CHECK(recorder.notified == std::vector<DateTime>{t1});
+
+    // Growing the list past extent 1 reattaches position 1 and delivers its value and next tick.
+    {
+        auto nv = narrow.view(t3);
+        nv.as_list().resize(2);
+        auto nl = nv.as_list();
+        REQUIRE(nl[1].begin_mutation(t3).copy_value_from(Value{40}.view()));
+    }
+    CHECK(recorder.notified == std::vector<DateTime>{t1, t3});
+    CHECK(pos1.borrowed_ref(t3).valid());
+    CHECK(pos1.borrowed_ref(t3).value().checked_as<int>() == 40);
+
+    {
+        auto nv = narrow.view(t4);
+        auto nl = nv.as_list();
+        REQUIRE(nl[1].begin_mutation(t4).copy_value_from(Value{41}.view()));
+    }
+    CHECK(recorder.notified == std::vector<DateTime>{t1, t3, t4});
+    CHECK(pos1.borrowed_ref(t4).value().checked_as<int>() == 41);
 }
 
 TEST_CASE("TSInput shape casts return endpoint views for slot collections")
