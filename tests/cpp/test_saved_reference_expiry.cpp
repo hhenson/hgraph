@@ -697,4 +697,65 @@ TEST_CASE("Removed from-REF dictionary child observer receives no ticks after ex
     CHECK(std::find(observer.notified.begin(), observer.notified.end(), t2) == observer.notified.end());
     CHECK_FALSE(refs.view(t2).modified());
     proxy_child.unsubscribe(&observer);
+
+    // Same retained from-REF dictionary child referencing a scalar forwarding
+    // output: removing the key at t1 and clearing the upstream forwarding
+    // output at t2 must likewise gate the withdrawal notification past expiry.
+    TSOutput fwd_producer{*scalar};
+    TSOutput upstream_ref{*ref};
+    {
+        auto p_t0 = fwd_producer.view(t0);
+        REQUIRE(p_t0.begin_mutation(t0).copy_value_from(Value{Int{7}}.view()));
+        auto u_t0 = upstream_ref.view(t0);
+        REQUIRE(u_t0.begin_mutation(t0).move_value_from(
+            Value{TimeSeriesReference{fwd_producer.view(t0)}}.view()));
+    }
+    auto     forwarding = upstream_ref.view(t0).binding_for(*scalar);
+    TSOutput fwd_refs{*ref_book};
+    TSInput  fwd_reader{
+        TSInputBuilderFactory::checked_builder_for(*book, TSEndpointSchema::peered(book))};
+    fwd_reader.view(nullptr, t0).bind_output(fwd_refs.view(t0));
+    {
+        auto fwd_ref_val = TimeSeriesReference{forwarding.view(t0)};
+        auto fwd_refs_t0 = fwd_refs.view(t0);
+        auto dict_w      = fwd_refs_t0.as_dict().begin_mutation(t0);
+        REQUIRE(dict_w.at(key.view()).begin_mutation(t0).move_value_from(
+            Value{std::move(fwd_ref_val)}.view()));
+    }
+    auto          fwd_proxy_handle = fwd_refs.view(t0).binding_for(*book);
+    auto          fwd_proxy_data   = fwd_proxy_handle.data_view();
+    auto          fwd_proxy_dict   = fwd_proxy_data.as_dict();
+    auto          fwd_proxy_child  = fwd_proxy_dict.at(key.view());
+    ChildObserver fwd_observer;
+    fwd_proxy_child.subscribe(&fwd_observer);
+    CHECK(fwd_proxy_child.value().checked_as<Int>() == 7);
+
+    {
+        auto fwd_refs_t1 = fwd_refs.view(t1);
+        REQUIRE(fwd_refs_t1.as_dict().begin_mutation(t1).erase(key.view()));
+    }
+    {
+        auto fwd_reader_t1 = fwd_reader.view(nullptr, t1);
+        auto fwd_dict_t1   = fwd_reader_t1.as_dict();
+        Int  removed_value{-1};
+        for (const auto &[k, removed_child] : fwd_dict_t1.removed_items())
+        {
+            if (k.checked_as<Int>() == Int{1} && removed_child.valid())
+            {
+                removed_value = removed_child.value().checked_as<Int>();
+            }
+        }
+        CHECK(removed_value == 7);
+    }
+
+    // Clear upstream forwarding output at t2 while fwd_refs remains idle.
+    {
+        auto u_t2 = upstream_ref.view(t2);
+        REQUIRE(u_t2.begin_mutation(t2).move_value_from(
+            Value{TimeSeriesReference::empty(scalar)}.view()));
+    }
+    CHECK(std::find(fwd_observer.notified.begin(), fwd_observer.notified.end(), t2) ==
+          fwd_observer.notified.end());
+    CHECK_FALSE(fwd_refs.view(t2).modified());
+    fwd_proxy_child.unsubscribe(&fwd_observer);
 }

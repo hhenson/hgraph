@@ -2102,6 +2102,7 @@ namespace hgraph::detail
     void TSInputTargetLinkStorage::record_target_withdrawal(DateTime modified_time)
     {
         invalidate_sampled_delta();
+        if (!detail::enclosing_slots_alive(tracking.parent, modified_time)) { return; }
         if (!tracking.record_modified(modified_time))
         {
             // A producer tick earlier in this cycle may already have stamped
