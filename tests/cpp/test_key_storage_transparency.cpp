@@ -24,6 +24,7 @@
 namespace
 {
     using namespace hgraph;
+    using testing::none;
     using testing::values;
 
     using KeyBundle       = Bundle<"KeyStorageBundle", Field<"id", Int>, Field<"tag", Str>>;
@@ -118,16 +119,16 @@ namespace
             switch (step.value())
             {
                 case 1:
-                    mut.add(make_key_value<TKeySchema>(10).view());
-                    mut.add(make_key_value<TKeySchema>(20).view());
+                    static_cast<void>(mut.add(make_key_value<TKeySchema>(10).view()));
+                    static_cast<void>(mut.add(make_key_value<TKeySchema>(20).view()));
                     break;
                 case 2:
-                    mut.add(make_key_value<TKeySchema>(30).view());
-                    mut.remove(make_key_value<TKeySchema>(10).view());
+                    static_cast<void>(mut.add(make_key_value<TKeySchema>(30).view()));
+                    static_cast<void>(mut.remove(make_key_value<TKeySchema>(10).view()));
                     break;
                 case 3:
-                    mut.remove(make_key_value<TKeySchema>(20).view());
-                    mut.add(make_key_value<TKeySchema>(40).view());
+                    static_cast<void>(mut.remove(make_key_value<TKeySchema>(20).view()));
+                    static_cast<void>(mut.add(make_key_value<TKeySchema>(40).view()));
                     break;
                 case 4:
                     mut.clear();
@@ -144,7 +145,7 @@ namespace
         static void eval(In<"s", TSS<Int>> s, Out<TS<Str>> out)
         {
             const auto *int_schema = scalar_descriptor<Int>::value_meta();
-            REQUIRE(s.layout().key_binding.schema() == int_schema);
+            REQUIRE(s.data_view().layout().key_binding.schema() == int_schema);
 
             const auto vals = s.values();
             const auto add  = s.added();
@@ -165,8 +166,8 @@ namespace
                 const Value kv{v};
                 REQUIRE(val_view.as_set().contains(kv.view()));
             }
-            const Value captured = capture_delta(s);
-            REQUIRE(captured.valid());
+            const Value captured = capture_delta(s.base());
+            REQUIRE(captured.has_value());
 
             out.set(Str{fmt::format("v={} a={} r={} c={}{}{}",
                                     format_ids(vals), format_ids(add), format_ids(rem),
@@ -180,7 +181,7 @@ namespace
         static void eval(In<"s", TSS<TConsumerKey>> s, Out<TS<Str>> out)
         {
             const auto *expected = scalar_descriptor<TConsumerKey>::value_meta();
-            REQUIRE(s.layout().key_binding.schema() == expected);
+            REQUIRE(s.data_view().layout().key_binding.schema() == expected);
 
             std::vector<Int> vals;
             for (const ValueView v : s.TSSInputView::values()) { vals.push_back(extract_key_id(v, expected)); }
@@ -200,17 +201,19 @@ namespace
 
             // Aggregate Value materialization & delta capture must preserve consumer key schema.
             const Value materialized{s.value()};
-            REQUIRE(materialized.valid());
-            REQUIRE(materialized.view().as_set().size() == vals.size());
-            for (const ValueView elem : materialized.view().as_set().values())
+            REQUIRE(materialized.has_value());
+            const auto mat_view = materialized.view();
+            const auto mat_set  = mat_view.as_set();
+            REQUIRE(mat_set.size() == vals.size());
+            for (const auto elem : mat_set.values())
             {
                 REQUIRE(elem.schema() == expected);
             }
 
             const ValueView delta_view = s.delta_value();
             REQUIRE(delta_view.valid());
-            const Value captured = capture_delta(s);
-            REQUIRE(captured.valid());
+            const Value captured = capture_delta(s.base());
+            REQUIRE(captured.has_value());
             REQUIRE(captured.view().as_bundle().at(0).as_set().size() == add.size());
             REQUIRE(captured.view().as_bundle().at(1).as_set().size() == rem.size());
 
@@ -225,8 +228,8 @@ namespace
     {
         static void eval(In<"s", TSS<TInKey>> s, Out<TSS<TOutKey>> out)
         {
-            const Value delta = capture_delta(s);
-            apply_delta(out, delta.view());
+            const Value delta = capture_delta(s.base());
+            apply_delta(out.base(), delta.view());
         }
     };
 
@@ -309,7 +312,7 @@ namespace
         static void eval(In<"d", TSD<Int, TS<Int>>> d, Out<TS<Str>> out)
         {
             const auto *int_schema = scalar_descriptor<Int>::value_meta();
-            REQUIRE(d.layout().key_binding.schema() == int_schema);
+            REQUIRE(d.data_view().layout().key_binding.schema() == int_schema);
 
             std::vector<std::pair<Int, Int>> items;
             for (const auto &[k, v] : d.items())
@@ -330,13 +333,14 @@ namespace
                 removed.emplace_back(extract_key_id(k, int_schema), v.value());
             }
             std::vector<Int> ks;
-            for (const ValueView k : d.key_set().values()) { ks.push_back(extract_key_id(k, int_schema)); }
+            const auto key_set = d.data_view().key_set();
+            for (const auto k : key_set.values()) { ks.push_back(extract_key_id(k, int_schema)); }
 
             const Value mat{d.value()};
-            REQUIRE(mat.valid());
+            REQUIRE(mat.has_value());
             REQUIRE(mat.view().as_map().size() == items.size());
-            const Value captured = capture_delta(d);
-            REQUIRE(captured.valid());
+            const Value captured = capture_delta(d.base());
+            REQUIRE(captured.has_value());
 
             out.set(Str{fmt::format("i={} m={} r={} ks={}",
                                     format_pairs(items), format_pairs(modified),
@@ -350,7 +354,7 @@ namespace
         static void eval(In<"d", TSD<TConsumerKey, TS<Int>>> d, Out<TS<Str>> out)
         {
             const auto *expected = scalar_descriptor<TConsumerKey>::value_meta();
-            REQUIRE(d.layout().key_binding.schema() == expected);
+            REQUIRE(d.data_view().layout().key_binding.schema() == expected);
 
             std::vector<std::pair<Int, Int>> items;
             for (const auto &[k, v] : d.TSDInputView::items())
@@ -373,21 +377,24 @@ namespace
             {
                 removed.emplace_back(extract_key_id(k, expected), v.value().template checked_as<Int>());
             }
+            const auto key_set = d.data_view().key_set();
             std::vector<Int> ks;
-            for (const ValueView k : d.key_set().values()) { ks.push_back(extract_key_id(k, expected)); }
+            for (const auto k : key_set.values()) { ks.push_back(extract_key_id(k, expected)); }
             std::vector<Int> ks_add;
-            for (const ValueView k : d.key_set().added()) { ks_add.push_back(extract_key_id(k, expected)); }
+            for (const auto k : key_set.added()) { ks_add.push_back(extract_key_id(k, expected)); }
             std::vector<Int> ks_rem;
-            for (const ValueView k : d.key_set().removed()) { ks_rem.push_back(extract_key_id(k, expected)); }
+            for (const auto k : key_set.removed()) { ks_rem.push_back(extract_key_id(k, expected)); }
 
             // Materialize aggregate value & delta, checking key schema preservation.
             const Value mat{d.value()};
-            REQUIRE(mat.valid());
-            REQUIRE(mat.view().as_map().size() == items.size());
-            for (const ValueView k : mat.view().as_map().keys()) { REQUIRE(k.schema() == expected); }
+            REQUIRE(mat.has_value());
+            const auto mat_view = mat.view();
+            const auto mat_map  = mat_view.as_map();
+            REQUIRE(mat_map.size() == items.size());
+            for (const auto k : mat_map.keys()) { REQUIRE(k.schema() == expected); }
 
-            const Value captured = capture_delta(d);
-            REQUIRE(captured.valid());
+            const Value captured = capture_delta(d.base());
+            REQUIRE(captured.has_value());
             REQUIRE(captured.view().as_bundle().at(0).as_set().size() == removed.size());
             REQUIRE(captured.view().as_bundle().at(1).as_map().size() == modified.size());
 
@@ -402,8 +409,8 @@ namespace
     {
         static void eval(In<"d", TSD<TInKey, TS<Int>>> d, Out<TSD<TOutKey, TS<Int>>> out)
         {
-            const Value delta = capture_delta(d);
-            apply_delta(out, delta.view());
+            const Value delta = capture_delta(d.base());
+            apply_delta(out.base(), delta.view());
         }
     };
 
@@ -444,7 +451,7 @@ namespace
         static void start(In<"d", TSD<TConsumerKey, TS<Int>>, InputActivity::Passive, InputValidity::Unchecked> d)
         {
             const Value watched = make_key_value<TConsumerKey>(2);
-            d.make_key_active(watched.view());
+            d.base().make_key_active(watched.view());
         }
 
         static void eval(In<"d", TSD<TConsumerKey, TS<Int>>, InputActivity::Passive, InputValidity::Unchecked> d,
@@ -533,12 +540,13 @@ namespace
                          Out<TSD<TRefKey, REF<TS<Int>>>> out)
         {
             const auto *expected = scalar_descriptor<TRefKey>::value_meta();
-            REQUIRE(d.layout().key_binding.schema() == expected);
-            REQUIRE(d.key_set().layout().key_binding.schema() == expected);
+            const auto key_set   = d.data_view().key_set();
+            REQUIRE(d.data_view().layout().key_binding.schema() == expected);
+            REQUIRE(key_set.layout().key_binding.schema() == expected);
 
             // Verify TSDProxy key_set() yields keys in TRefKey schema and lookup matches.
             std::size_t ks_count = 0;
-            for (const ValueView k : d.key_set().values())
+            for (const auto k : key_set.values())
             {
                 REQUIRE(k.schema() == expected);
                 REQUIRE(d.TSDInputView::contains(k));
@@ -546,8 +554,8 @@ namespace
             }
             REQUIRE(ks_count == d.size());
 
-            const Value delta = capture_delta(d);
-            apply_delta(out, delta.view());
+            const Value delta = capture_delta(d.base());
+            apply_delta(out.base(), delta.view());
         }
     };
 
@@ -573,7 +581,7 @@ namespace
                          In<"wrapped", TSS<Owned<Int>>, InputActivity::Passive, InputValidity::Unchecked> wrapped,
                          Out<REF<TSS<Owned<Int>>>> out)
         {
-            out.set(pick.value() ? wrapped.reference() : plain.reference());
+            out.set(pick.value() ? wrapped.base().reference() : plain.base().reference());
         }
     };
 
@@ -606,7 +614,7 @@ namespace
             auto dm = out.template field<"d">().begin_mutation(out.evaluation_time());
             const Value k = make_key_value<Owned<Int>>(step.value());
             const Value v{step.value() * 10};
-            sm.add(k.view());
+            static_cast<void>(sm.add(k.view()));
             auto child = dm.at(k.view());
             static_cast<void>(child.begin_mutation(out.evaluation_time()).copy_value_from(v.view()));
         }
@@ -645,7 +653,7 @@ namespace
             const auto binding = ValuePlanFactory::instance().type_for(scalar_descriptor<TIndirectKey>::value_meta());
             const Value unset_key{binding};  // default-constructed indirect handle is unset
             auto mut = out.begin_mutation(out.evaluation_time());
-            mut.add(unset_key.view());
+            static_cast<void>(mut.add(unset_key.view()));
         }
     };
 
@@ -729,7 +737,7 @@ namespace
             bool threw_on_capture = false;
             try
             {
-                const Value c = capture_delta(d);
+                const Value c = capture_delta(d.base());
                 static_cast<void>(c);
             }
             catch (const std::invalid_argument &)
@@ -758,7 +766,7 @@ namespace
         static void eval(In<"trigger", TS<Bool>>, Out<TSS<TPlainKey>> out)
         {
             auto mut = out.begin_mutation(out.evaluation_time());
-            mut.add(make_key_value<TPlainKey>(0).view());
+            static_cast<void>(mut.add(make_key_value<TPlainKey>(0).view()));
         }
     };
 
@@ -801,7 +809,7 @@ namespace
                 if (v.concrete().schema()->is_indirect()) { ++unset_seen; }
             }
             const Value mat{s.value()};
-            REQUIRE(mat.valid());
+            REQUIRE(mat.has_value());
             REQUIRE(mat.view().as_set().size() == 1);
             out.set(Str{fmt::format("has={} seen={}", has_unset ? 1 : 0, unset_seen)});
         }
@@ -1019,8 +1027,10 @@ TEST_CASE("Unset indirect keys never invent plain default keys and stay safe acr
 
         auto plain_set_view  = plain_set.view(t1);
         auto plain_dict_view = plain_dict.view(t1);
-        CHECK_THROWS_AS(plain_set_view.as_set().begin_mutation(t1).add(unset_owned.view()), std::invalid_argument);
-        CHECK_THROWS_AS(plain_dict_view.as_dict().begin_mutation(t1).at(unset_owned.view()), std::invalid_argument);
+        CHECK_THROWS_AS(static_cast<void>(plain_set_view.as_set().begin_mutation(t1).add(unset_owned.view())),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(static_cast<void>(plain_dict_view.as_dict().begin_mutation(t1).at(unset_owned.view())),
+                        std::invalid_argument);
     }
 }
 
@@ -1079,7 +1089,7 @@ TEST_CASE("Unrelated keys are rejected and with_typed_view never aliases raw byt
         const DateTime t1{std::chrono::microseconds{1}};
         TSOutput out_owned_int{schema_descriptor<TSS<Owned<Int>>>::ts_meta()};
         auto out_view = out_owned_int.view(t1);
-        out_view.as_set().begin_mutation(t1).add(make_key_value<Owned<Int>>(42).view());
+        static_cast<void>(out_view.as_set().begin_mutation(t1).add(make_key_value<Owned<Int>>(42).view()));
 
         auto adapted_handle = out_owned_int.binding_for(out_view, *tss_int);
         auto adapted_data   = adapted_handle.data_view();
