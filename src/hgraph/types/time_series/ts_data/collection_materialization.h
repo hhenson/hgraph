@@ -5,6 +5,41 @@
 
 namespace hgraph::detail
 {
+    // A forwarding child can select its representation at read time. Use
+    // its typed accessors for both live and sampled reads. Ordinary slots
+    // retain the physical handle so a borrowed view still owns no payload.
+    template <bool Live>
+    inline ValueView dictionary_child_view(const TSDataView &child)
+    {
+        const auto &ops = child.ops();
+        if constexpr (Live)
+        {
+            if (!child.has_current_value()) { return ValueView{child.layout().value_binding, nullptr}; }
+            if (ops.value_view_impl != nullptr) { return child.value(); }
+            return ValueView{child.layout().value_binding, ops.value_memory_impl(ops.context, child.data())};
+        }
+        else
+        {
+            if (ops.delta_view_impl != nullptr) { return child.delta_value(child.tracking().last_modified_time); }
+            return ValueView{child.layout().delta_binding, ops.delta_memory_impl(ops.context, child.data())};
+        }
+    }
+
+    // The schema check at the replacement boundary proves compatibility,
+    // except that an empty handle has no plain key. Reject those before
+    // touching the target or moving any entry out of the source.
+    inline void validate_replacement_keys(ValueTypeRef source, const ValueTypeMetaData *target,
+                                          Range<ValueView> keys)
+    {
+        if (!source.schema()->is_indirect() || target->is_indirect()) { return; }
+        for (const auto key : keys)
+        {
+            const auto concrete = key.concrete();
+            if (!concrete.has_value() || concrete.schema()->is_indirect())
+                throw std::invalid_argument("cannot replace a plain collection with an unset indirect key");
+        }
+    }
+
     // Builders consume bytes under their own plan. A Value may choose an
     // external owning representation instead of that graph-local plan.
     inline void insert_projected_key(SetBuilder &builder, ValueTypeRef binding, const ValueView &key)

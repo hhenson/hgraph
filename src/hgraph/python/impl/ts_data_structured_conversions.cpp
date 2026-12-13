@@ -818,7 +818,6 @@ namespace hgraph::python_bridge
         template <seams::ProxyMapSurface Surface>
         [[nodiscard]] nb::object proxy_map_to_python(const void *context, const void *memory)
         {
-            const auto value_type = seams::proxy_map_value_binding<Surface>(context, memory);
             nb::dict   result;
             for (auto slot = seams::proxy_next_map_slot<Surface>(context, memory, 0);
                  slot < seams::proxy_slot_capacity(memory);
@@ -828,10 +827,10 @@ namespace hgraph::python_bridge
                 {
                     continue;
                 }
-                const auto *value_memory = seams::proxy_map_value_at_slot<Surface>(context, memory, slot);
-                auto        key          = seams::proxy_key_at_slot(memory, slot);
-                const auto  py_key       = to_python(key.binding(), key.data());
-                result[py_key] = value_memory != nullptr ? to_python(value_type, value_memory) : nb::none();
+                const auto value  = seams::proxy_map_value_at_slot<Surface>(context, memory, slot);
+                const auto key    = seams::proxy_key_at_slot(memory, slot);
+                const auto py_key = to_python(key.binding(), key.data());
+                result[py_key] = value.has_value() ? to_python(value.binding(), value.data()) : nb::none();
             }
             return result;
         }

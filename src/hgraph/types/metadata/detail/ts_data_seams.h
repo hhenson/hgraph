@@ -160,9 +160,7 @@ namespace hgraph::ts_data_seams
     template <ProxyMapSurface Surface>
     [[nodiscard]] bool proxy_slot_in_map_surface(const void *context, const void *memory, std::size_t slot);
     template <ProxyMapSurface Surface>
-    [[nodiscard]] ValueTypeRef proxy_map_value_binding(const void *context, const void *memory) noexcept;
-    template <ProxyMapSurface Surface>
-    [[nodiscard]] const void *proxy_map_value_at_slot(const void *context, const void *memory, std::size_t slot);
+    [[nodiscard]] ValueView proxy_map_value_at_slot(const void *context, const void *memory, std::size_t slot);
 
     // -- key-layout adapters (src/hgraph/types/time_series/ts_data/key_adapter.cpp) --
     [[nodiscard]] const TSSDataLayout &key_adapter_set_layout(const void *context) noexcept;

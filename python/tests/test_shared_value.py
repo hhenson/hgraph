@@ -151,3 +151,25 @@ def test_shared_tsd_key_storage_category_transparency_both_directions():
     ]
     assert hg.eval_node(shared_to_plain, [1, 2]) == expected
     assert hg.eval_node(plain_to_shared, [1, 2]) == expected
+
+
+def test_shared_reference_dictionary_exports_live_and_sampled_child_values():
+    key = SharedQuote("key", 0.0)
+    left = SharedQuote("left", 1.25)
+    right = SharedQuote("right", 2.5)
+
+    @hg.compute_node
+    def refs(
+        choose_left: TS[bool], a: hg.REF[TS[Shared[SharedQuote]]], b: hg.REF[TS[Shared[SharedQuote]]]
+    ) -> hg.TSD[Shared[SharedQuote], hg.REF[TS[Shared[SharedQuote]]]]:
+        return {key: a.value if choose_left.value else b.value}
+
+    @hg.compute_node
+    def observe(items: hg.TSD[SharedQuote, TS[Shared[SharedQuote]]]) -> TS[str]:
+        return f"{items.value[key].instrument}/{items.delta_value[key].instrument}"
+
+    @hg.graph
+    def app(choose_left: TS[bool], a: TS[Shared[SharedQuote]], b: TS[Shared[SharedQuote]]) -> TS[str]:
+        return observe(refs(choose_left, a, b))
+
+    assert hg.eval_node(app, [True, False], [left, None], [right, None]) == ["left/left", "right/right"]

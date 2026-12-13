@@ -11,6 +11,7 @@
 #include <hgraph/types/time_series/ts_data/impl/current_state_ops.h>
 #include <hgraph/types/time_series/ts_data/impl/checkpoint.h>
 #include <hgraph/types/time_series/ts_data/storage.h>
+#include "../time_series/ts_data/collection_materialization.h"
 #include "../time_series/ts_data/deferred_publish.h"
 #include "../time_series/ts_data/ownership.h"
 #include <hgraph/types/utils/key_slot_store.h>
@@ -1720,6 +1721,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 auto source_set = source.as_set();
                 const auto *ops = specialized_view_detail::checked_set_ops(source.binding(), "TSS copy");
                 const auto source_key = ops->element_binding(ops->context, source.data(), 0);
+                detail::validate_replacement_keys(source_key, target.key_binding().schema(), source_set.values());
                 const bool first_write = target.touch(modified_time);
                 bool changed = target.tracking().last_modified_time == MIN_DT;
                 for (const auto key : source_set.values())
@@ -1761,6 +1763,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 auto        source_set = source.as_set();
                 const auto *ops = specialized_view_detail::checked_set_ops(source.binding(), "TSS move");
                 const auto source_key = ops->element_binding(ops->context, source.data(), 0);
+                detail::validate_replacement_keys(source_key, target.key_binding().schema(), source_set.values());
                 const auto *state      = ctx(context);
 
                 std::vector<std::size_t> removal_slots;
@@ -2661,10 +2664,9 @@ namespace hgraph::ts_data_plan_factory_detail
 
             /** The key set lives and dies with its dictionary (TS-23): its lifetime
                 walk continues from the dictionary's parent link. */
-            [[nodiscard]] static const TSParentLink *tsd_key_set_lifetime_parent(const void *,
-                                                                                 const void *memory) noexcept
+            [[nodiscard]] static TSParentLink tsd_key_set_lifetime_parent(const void *, const void *memory) noexcept
             {
-                return &storage<TSDSlotStorage>(memory).tracking().parent;
+                return storage<TSDSlotStorage>(memory).tracking().parent;
             }
 
             [[nodiscard]] static bool tsd_key_set_has_current_value(const void *, const void *memory) noexcept

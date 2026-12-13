@@ -1491,15 +1491,19 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
                                   source.schema->element_ts());
   // A growing list has no fixed child endpoints on which to install
   // projections. Wire a converter that follows its structural delta.
+  const bool follows_reference = consumes_value && source.schema != nullptr &&
+                                 source.schema->kind == TSTypeKind::REF;
+  const auto *projected_source = follows_reference ? output : source.schema;
   const bool growing_key_projection =
-      input_schema != source.schema &&
-      time_series_schema_equivalent(input_schema, source.schema) &&
-      !TSOutput::binding_compatible(source.schema, *input_schema);
+      input_schema != projected_source &&
+      time_series_schema_equivalent(input_schema, projected_source) &&
+      !TSOutput::binding_compatible(projected_source, *input_schema);
   if (growing_key_projection || ((nominal_upcast || keyed_nominal_upcast) &&
       !time_series_value_equivalent(input_schema, source.schema))) {
     WiringArg arg;
     arg.kind = WiringArg::Kind::TimeSeries;
-    arg.port = std::move(source);
+    arg.port = growing_key_projection && follows_reference
+                   ? value_consumer_source(std::move(source)) : std::move(source);
     std::array<WiringArg, 1> args{std::move(arg)};
     return wire_operator(w, "convert", std::span<const WiringArg>{args}, true,
                          input_schema)

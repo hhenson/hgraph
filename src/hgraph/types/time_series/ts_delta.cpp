@@ -513,6 +513,9 @@ namespace hgraph
             const auto source_map = value.as_map();
 
             if (source_map.empty() && dict_out.empty() && out.valid()) { return; }
+            const auto *ops = specialized_view_detail::checked_map_ops(source_map.binding(), "apply_current_value");
+            const auto source_key = ops->element_binding(ops->context, source_map.data(), 0);
+            detail::validate_replacement_keys(source_key, out.schema()->key_type(), source_map.keys());
             mutation.touch();
             for (const auto &[key, child_value] : source_map)
             {
@@ -524,8 +527,6 @@ namespace hgraph
 
             // MapView::contains accepts only the map's physical key binding.
             // The mutation hands out target keys, including the ones just inserted.
-            const auto *ops = specialized_view_detail::checked_map_ops(source_map.binding(), "apply_current_value");
-            const auto source_key = ops->element_binding(ops->context, source_map.data(), 0);
             std::vector<Value> removals;
             for (const auto key : mutation.keys())
             {
@@ -1322,13 +1323,22 @@ namespace hgraph
                     {
                         if (index < output.size()) { invalidate_target(output.at(index)); }
                     }
-                    for (const auto &[index, child] : list.modified_items())
+                    const auto data = list.data_view();
+                    for (const auto index : data.modified_indices())
                     {
+                        const auto child = list.at(index);
+                        if (!child.modified()) { continue; }
                         auto position = output.at(index);
                         auto child_options = options;
                         if (!position.valid() || child.delta_is_sampled_rebind())
                             child_options.scope = TSCurrentReconcileScope::Full;
                         reconcile_current(position, child, child_options);
+                        // A touch is an observable child publication even if
+                        // the member set or payload compares equal.
+                        if (child.valid() && !position.modified())
+                        {
+                            position.begin_mutation(target.evaluation_time()).mark_empty_delta();
+                        }
                     }
                     return;
                 }
@@ -2164,8 +2174,11 @@ namespace hgraph
             const auto modified = bundle.at(tsd_delta_modified).as_map();
             for (const auto &[key, child_delta] : modified)
             {
-                auto child = mutation.at(key);
-                ApplyChild(TSOutputView{out.output(), child, out.evaluation_time()}, child_delta);
+                TSOutputView child{out.output(), mutation.at(key), out.evaluation_time()};
+                // A present null entry withdraws the payload while retaining
+                // the member. An omitted entry leaves the child unchanged.
+                if (!child_delta.has_value()) { invalidate_target(child); }
+                else { ApplyChild(child, child_delta); }
             }
             // Existing child updates notify the parent themselves. An empty
             // patch validates only the parent, without creating child ticks.

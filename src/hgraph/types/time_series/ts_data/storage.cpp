@@ -38,12 +38,12 @@ namespace hgraph
             return true;
         }
 
-        const TSParentLink &lifetime_parent(const TSDataView &endpoint) noexcept
+        TSParentLink lifetime_parent(const TSDataView &endpoint) noexcept
         {
             const auto &ops = endpoint.ops();
             const auto *ownership = ops.ownership_ops;
             return ownership != nullptr && ownership->lifetime_parent != nullptr
-                       ? *ownership->lifetime_parent(ops.context, endpoint.data())
+                       ? ownership->lifetime_parent(ops.context, endpoint.data())
                        : endpoint.parent_link();
         }
 
@@ -81,7 +81,8 @@ namespace hgraph
                 const auto parent = lifetime_parent(endpoint);
                 if (!parent.has_ts_data_parent()) { return true; }
                 endpoint = TSDataView{parent.parent_storage_type(), parent.parent_data()};
-                if (!parent_slot_alive(endpoint, parent.child_id, time)) { return false; }
+                if (parent.child_id != TS_DATA_NO_CHILD_ID &&
+                    !parent_slot_alive(endpoint, parent.child_id, time)) { return false; }
             }
             return false;
         }

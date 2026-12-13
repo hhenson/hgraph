@@ -412,6 +412,7 @@ namespace hgraph
                     &map_value_range<Surface>,
                     &map_kv_range<Surface>,
                     &map_key_set,
+                    &map_value_view_at<Surface>,
                 };
                 ops.owning_type_impl      = &canonical_value_binding;
                 ops.copy_construct_view_impl = &map_copy_construct_view<Surface>;
@@ -1164,28 +1165,18 @@ namespace hgraph
 
 
             template <TSDProxyMapSurface Surface>
-            [[nodiscard]] static const void *map_value_at_slot(const void *context,
-                                                               const void *memory,
-                                                               std::size_t slot)
+            [[nodiscard]] static ValueView map_value_at_slot(const void *context,
+                                                             const void *memory,
+                                                             std::size_t slot)
             {
-                const auto *state = ctx(context);
-                const auto &child_ops = state->element_type.ops_ref();
-                const auto *child_memory = proxy_storage(memory).child_at_slot(slot);
-                if constexpr (Surface == TSDProxyMapSurface::Live)
-                {
-                    if (!child_ops.has_current_value_impl(child_ops.context, child_memory)) { return nullptr; }
-                    return child_ops.value_memory_impl(child_ops.context, child_memory);
-                }
-                else
-                {
-                    return child_ops.delta_memory_impl(child_ops.context, child_memory);
-                }
+                return detail::dictionary_child_view<Surface == TSDProxyMapSurface::Live>(
+                    ts_value_projector(context, memory, slot));
             }
 
             template <TSDProxyMapSurface Surface>
-            [[nodiscard]] static const void *map_value_at(const void *context, const void *memory, const void *key)
+            [[nodiscard]] static ValueView map_value_view_at(const void *context, const void *memory, const void *key)
             {
-                if (!source_available(memory)) { return nullptr; }
+                if (!source_available(memory)) { return {}; }
                 // A removed key is no longer live: only the live surface may
                 // use the live lookup. Surface membership filters the rest.
                 const ValueView key_view{ctx(context)->layout.key_binding, key};
@@ -1193,9 +1184,15 @@ namespace hgraph
                                                                       : resolve_stored_slot(memory, key_view);
                 if (slot == TS_DATA_NO_CHILD_ID || !map_slot_in_surface<Surface>(context, memory, slot))
                 {
-                    return nullptr;
+                    return {};
                 }
                 return map_value_at_slot<Surface>(context, memory, slot);
+            }
+
+            template <TSDProxyMapSurface Surface>
+            [[nodiscard]] static const void *map_value_at(const void *context, const void *memory, const void *key)
+            {
+                return map_value_view_at<Surface>(context, memory, key).data();
             }
 
             template <TSDProxyMapSurface Surface>
@@ -1207,7 +1204,7 @@ namespace hgraph
                 for (std::size_t slot = 0; slot < slot_capacity(context, memory); ++slot)
                 {
                     if (!map_slot_in_surface<Surface>(context, memory, slot)) { continue; }
-                    if (seen++ == index) { return map_value_at_slot<Surface>(context, memory, slot); }
+                    if (seen++ == index) { return map_value_at_slot<Surface>(context, memory, slot).data(); }
                 }
                 throw std::out_of_range("TSDProxy map value index out of range");
             }
@@ -1226,21 +1223,12 @@ namespace hgraph
             }
 
             template <TSDProxyMapSurface Surface>
-            [[nodiscard]] static ValueView map_value_projector(const void *context,
-                                                               const void *memory,
-                                                               std::size_t slot)
-            {
-                return ValueView{map_value_binding<Surface>(context, memory),
-                                 map_value_at_slot<Surface>(context, memory, slot)};
-            }
-
-            template <TSDProxyMapSurface Surface>
             [[nodiscard]] static std::pair<ValueView, ValueView> map_kv_projector(const void *context,
                                                                                   const void *memory,
                                                                                   std::size_t slot)
             {
                 return {key_projector(context, memory, slot),
-                        map_value_projector<Surface>(context, memory, slot)};
+                        map_value_at_slot<Surface>(context, memory, slot)};
             }
 
             [[nodiscard]] static TSDataView ts_value_projector(const void *context,
@@ -1278,7 +1266,7 @@ namespace hgraph
                     .memory    = memory,
                     .limit     = slot_capacity(context, memory),
                     .predicate = &map_slot_in_surface<Surface>,
-                    .projector = &map_value_projector<Surface>,
+                    .projector = &map_value_at_slot<Surface>,
                     .seek = &map_seek<Surface>,
                 };
             }
@@ -1302,12 +1290,10 @@ namespace hgraph
             {
                 const auto *state = ctx(context);
                 const auto &key_ops = state->layout.key_binding.ops_ref();
-                const auto value_binding = map_value_binding<Surface>(context, memory);
-                const auto &value_ops = value_binding.ops_ref();
                 std::size_t result = 0;
                 for (const auto [key, value] : map_kv_range<Surface>(context, memory))
                 {
-                    const auto value_hash = value.has_value() ? value_ops.hash(value.data())
+                    const auto value_hash = value.has_value() ? value.hash()
                                                               : 0x9e3779b97f4a7c15ULL;
                     result ^= combine_hash(key_ops.hash(key.data()), value_hash);
                 }
@@ -1320,14 +1306,12 @@ namespace hgraph
                 if (lhs == nullptr || rhs == nullptr) { return lhs == rhs; }
                 return fallback_on_exception(false, [&] {
                     if (map_size<Surface>(context, lhs) != map_size<Surface>(context, rhs)) { return false; }
-                    const auto value_binding = map_value_binding<Surface>(context, lhs);
-                    const auto &value_ops = value_binding.ops_ref();
                     for (const auto [key, value] : map_kv_range<Surface>(context, lhs))
                     {
                         if (!map_contains_raw<Surface>(context, rhs, key.data())) { return false; }
-                        const auto *rhs_value = map_value_at<Surface>(context, rhs, key.data());
-                        if (value.has_value() != (rhs_value != nullptr)) { return false; }
-                        if (value.has_value() && !value_ops.equals(value.data(), rhs_value)) { return false; }
+                        const auto rhs_value = map_value_view_at<Surface>(context, rhs, key.data());
+                        if (value.has_value() != rhs_value.has_value()) { return false; }
+                        if (value.has_value() && !value.equals(rhs_value)) { return false; }
                     }
                     return true;
                 });
@@ -1351,8 +1335,6 @@ namespace hgraph
             {
                 const auto *state = ctx(context);
                 const auto &key_ops = state->layout.key_binding.ops_ref();
-                const auto value_binding = map_value_binding<Surface>(context, memory);
-                const auto &value_ops = value_binding.ops_ref();
                 fmt::memory_buffer out;
                 fmt::format_to(std::back_inserter(out), "{{");
                 bool first = true;
@@ -1362,7 +1344,7 @@ namespace hgraph
                     first = false;
                     fmt::format_to(std::back_inserter(out), "{}: {}",
                                    key_ops.to_string(key.data()),
-                                   value.has_value() ? value_ops.to_string(value.data()) : std::string{"None"});
+                                   value.has_value() ? value.to_string() : std::string{"None"});
                 }
                 fmt::format_to(std::back_inserter(out), "}}");
                 return fmt::to_string(out);
@@ -2828,13 +2810,7 @@ namespace hgraph
         }
 
         template <ProxyMapSurface Surface>
-        ValueTypeRef proxy_map_value_binding(const void *context, const void *memory) noexcept
-        {
-            return TSDProxyContext::map_value_binding<map_surface_of<Surface>()>(context, memory);
-        }
-
-        template <ProxyMapSurface Surface>
-        const void *proxy_map_value_at_slot(const void *context, const void *memory, std::size_t slot)
+        ValueView proxy_map_value_at_slot(const void *context, const void *memory, std::size_t slot)
         {
             return TSDProxyContext::map_value_at_slot<map_surface_of<Surface>()>(context, memory, slot);
         }
@@ -2855,13 +2831,9 @@ namespace hgraph
         template bool proxy_slot_in_map_surface<ProxyMapSurface::added>(const void *, const void *, std::size_t);
         template bool proxy_slot_in_map_surface<ProxyMapSurface::removed>(const void *, const void *, std::size_t);
         template bool proxy_slot_in_map_surface<ProxyMapSurface::modified>(const void *, const void *, std::size_t);
-        template ValueTypeRef proxy_map_value_binding<ProxyMapSurface::live>(const void *, const void *) noexcept;
-        template ValueTypeRef proxy_map_value_binding<ProxyMapSurface::added>(const void *, const void *) noexcept;
-        template ValueTypeRef proxy_map_value_binding<ProxyMapSurface::removed>(const void *, const void *) noexcept;
-        template ValueTypeRef proxy_map_value_binding<ProxyMapSurface::modified>(const void *, const void *) noexcept;
-        template const void *proxy_map_value_at_slot<ProxyMapSurface::live>(const void *, const void *, std::size_t);
-        template const void *proxy_map_value_at_slot<ProxyMapSurface::added>(const void *, const void *, std::size_t);
-        template const void *proxy_map_value_at_slot<ProxyMapSurface::removed>(const void *, const void *, std::size_t);
-        template const void *proxy_map_value_at_slot<ProxyMapSurface::modified>(const void *, const void *, std::size_t);
+        template ValueView proxy_map_value_at_slot<ProxyMapSurface::live>(const void *, const void *, std::size_t);
+        template ValueView proxy_map_value_at_slot<ProxyMapSurface::added>(const void *, const void *, std::size_t);
+        template ValueView proxy_map_value_at_slot<ProxyMapSurface::removed>(const void *, const void *, std::size_t);
+        template ValueView proxy_map_value_at_slot<ProxyMapSurface::modified>(const void *, const void *, std::size_t);
     }  // namespace ts_data_seams
 }  // namespace hgraph

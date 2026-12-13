@@ -323,13 +323,16 @@ namespace hgraph
 
         template <typename Adapter>
         const detail::TSDataOwnershipOps adapter_ownership{
-            .lifetime_parent = [](const void *, const void *memory) noexcept -> const TSParentLink * {
+            .lifetime_parent = [](const void *, const void *memory) noexcept -> TSParentLink {
                 const auto &adapter = *static_cast<const Adapter *>(memory);
-                if (!adapter.source_available()) { return &adapter.tracking().parent; }
-                if constexpr (std::is_same_v<Adapter, KeyAdaptingTSS>)
-                    return &detail::lifetime_parent(adapter.source_set().base());
-                else
-                    return &detail::lifetime_parent(adapter.source_dict().base());
+                if (!adapter.source_available()) { return {}; }
+                // Visit the source itself. A forwarding source has its own
+                // enclosing slots and a producer that can expire independently.
+                const auto source = [&] {
+                    if constexpr (std::is_same_v<Adapter, KeyAdaptingTSS>) { return adapter.source_set().base(); }
+                    else { return adapter.source_dict().base(); }
+                }();
+                return {source.storage_type(), source.data(), TS_DATA_NO_CHILD_ID};
             },
         };
 
@@ -1791,21 +1794,7 @@ namespace hgraph
                                                                   std::size_t slot)
             {
                 const auto child = tsd_adapter_storage(memory).source_dict().at_slot(slot);
-                // The MapValueOps pointer accessors return bytes paired with
-                // map_value_binding. A TSDataView::value() would unwrap an
-                // indirect child, leaving its payload tagged as a handle.
-                const auto &ops = child.ops();
-                const auto &layout = child.layout();
-                const auto binding = Surface == AdapterMapSurface::Live ? layout.value_binding : layout.delta_binding;
-                if constexpr (Surface == AdapterMapSurface::Live)
-                {
-                    return ValueView{binding, child.has_current_value()
-                        ? ops.value_memory_impl(ops.context, child.data()) : nullptr};
-                }
-                else
-                {
-                    return ValueView{binding, ops.delta_memory_impl(ops.context, child.data())};
-                }
+                return detail::dictionary_child_view<Surface == AdapterMapSurface::Live>(child);
             }
 
             template <AdapterMapSurface Surface>

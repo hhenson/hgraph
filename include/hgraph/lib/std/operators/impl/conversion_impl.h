@@ -491,11 +491,25 @@ namespace hgraph::stdlib
             {
                 static_cast<void>(mutation.erase(key));
             }
+            // TS-19 membership is independent of the child's publication.
+            for (const auto key : input.added_keys()) { static_cast<void>(mutation.at(key)); }
+            if (input.structure_modified())
+            {
+                const auto data = input.data_view();
+                for (const auto key : data.removed_keys())
+                {
+                    if (input.contains(key))
+                    {
+                        static_cast<void>(mutation.at(key).begin_mutation(erased.evaluation_time()).invalidate());
+                    }
+                }
+            }
             for (const auto [key, child] : input.modified_items())
             {
                 if (child.valid()) { mutation.set(key, child.value()); }
+                else { static_cast<void>(mutation.at(key).begin_mutation(erased.evaluation_time()).invalidate()); }
             }
-            if (!erased.valid()) { mutation.touch(); }
+            if (!erased.valid() || (input.modified() && !erased.modified())) { mutation.touch(); }
         }
     };
 
