@@ -2090,7 +2090,22 @@ namespace hgraph
                 invalidate_target(destination());
                 return;
             }
-            if (!in.modified() && !ts_data_detail::has_list_edit(in)) { return; }
+            if (!in.modified() && !ts_data_detail::has_list_edit(in))
+            {
+                // A followed forwarding child that withdrew this cycle reads
+                // unmodified (TS-7, TS-17, hgraph#2114), so it has no value
+                // delta to copy; invalidate the destination if it detached now.
+                if (!data.valid() && !in.valid())
+                {
+                    const auto input_data = in.input_data_view();
+                    if (input_data.valid() && input_data.ops().is_target_link &&
+                        input_data.tracking().last_modified_time == in.evaluation_time())
+                    {
+                        invalidate_target(destination());
+                    }
+                }
+                return;
+            }
             if (ts_data_detail::child_delta_worth_capturing(in)) { forward_changes(destination(), in); }
             // A followed child can lose its designation. A detached keyed link
             // can still owe removals above; a lost scalar has no delta to copy.

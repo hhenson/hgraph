@@ -1501,8 +1501,8 @@ TEST_CASE("TimeSeriesReference: from-REF alternative binds peered target and fol
     {
         const auto images = ref_output.capture_checkpoint_alternatives();
         REQUIRE(images.size() == 1);
-        CHECK(images[0].data.last_modified_time == MIN_DT);
-        CHECK_FALSE(images[0].data.sampled_binding);
+        CHECK(images[0].clocks.last_modified_time == MIN_DT);
+        CHECK_FALSE(images[0].clocks.sampled_binding);
     }
 
     const auto t6 = t5 + MIN_TD;
@@ -1514,7 +1514,7 @@ TEST_CASE("TimeSeriesReference: from-REF alternative binds peered target and fol
     {
         const auto images = ref_output.capture_checkpoint_alternatives();
         REQUIRE(images.size() == 1);
-        CHECK(images[0].data.last_modified_time == MIN_DT);
+        CHECK(images[0].clocks.last_modified_time == MIN_DT);
     }
 }
 

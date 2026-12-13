@@ -428,14 +428,17 @@ namespace hgraph::detail
                 throw std::logic_error("TSOutput from-REF target unbinding requires TargetLink storage");
             }
             if (teardown) { link->unbind_noexcept(); }
-            else if (link->tracks_producer() && modified_time != MIN_DT)
+            else if (link->tracks_producer() && modified_time != MIN_DT &&
+                     !link->tracking.parent.has_ts_data_parent())
             {
-                // hgraph#1936, hgraph#2114: a running adapter clear is a
+                // hgraph#1936, hgraph#2114: a running root adapter clear is a
                 // forwarding withdrawal (P3, TS-7, TS-17). Route scalar and
-                // keyed adapters alike through unbind_structural(time, true)
+                // keyed root adapters alike through unbind_structural(time, true)
                 // so watchers wake once (even after a same-cycle write),
                 // followers re-point, and the cleared adapter reads and
-                // checkpoints invalid/unmodified/MIN_DT.
+                // checkpoints invalid/unmodified/MIN_DT. Non-peered structural
+                // child links keep link->unbind(time) so whole-container REF
+                // disconnects do not spuriously notify the parent container.
                 link->unbind_structural(modified_time, true);
             }
             else if (link->tracks_keyed_producer() || target.schema() == nullptr ||
