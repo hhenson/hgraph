@@ -2,6 +2,7 @@
 #define HGRAPH_CPP_TS_INPUT_TARGET_LINK_H
 
 #include <hgraph/types/time_series/ts_data.h>
+#include <hgraph/types/value/value.h>
 #include <hgraph/types/time_series/ts_output/base_view.h>
 #include <hgraph/types/time_series/ts_input/resolved_observation.h>
 #include <hgraph/types/time_series/ts_input/target_link_structural_state.h>
@@ -9,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 
 namespace hgraph::detail
@@ -45,8 +47,18 @@ namespace hgraph::detail
             Value observation at the exact target root is coalesced through
             the target-link state observer instead. */
         bool scheduling_subscribed{false};
-        /** This branch contains an active path waiting for a list to grow. */
+        static constexpr std::size_t no_awaiting_extent = std::numeric_limits<std::size_t>::max();
+        /** True when this node itself is an active path waiting for a list to grow. */
+        bool awaiting_leaf{false};
+        /** This branch contains an active path waiting for a list to grow
+            (``awaiting_leaf || awaiting_child_count != 0``). */
         bool awaiting_position{false};
+        /** Number of direct children with ``awaiting_position == true``. */
+        std::size_t awaiting_child_count{0};
+        /** Root growing-list extent at which ``awaiting_position`` was last
+            checked, or ``no_awaiting_extent`` when a recheck is due or a
+            nested growing list is waiting. */
+        std::size_t awaiting_extent{no_awaiting_extent};
         TSOutputHandle observed{};
         Value key{};
         /**
@@ -166,7 +178,8 @@ namespace hgraph::detail
         /** The bind-time record: true while bound to an output that can
             retarget without this link rebinding (RFC 0036). */
         [[nodiscard]] bool bound_target_is_reference() const noexcept;
-        void bind(const TSValueTypeMetaData &schema, const TSOutputView &output);
+        void bind(const TSValueTypeMetaData &schema, const TSOutputView &output,
+                  bool quiet_replay = true);
         void bind_current_value(const TSValueTypeMetaData &schema, const TSOutputView &output,
                                 DateTime modified_time);
         /** Returns false when a keyed sampled bind is redundant or cancels a move. */
@@ -179,7 +192,8 @@ namespace hgraph::detail
         bool resample_current(DateTime modified_time);
         /** Quiet import of an owner-reconstructed alias into a fresh link. */
         void restore_binding(const TSValueTypeMetaData &schema, const TSOutputView &output,
-                             DateTime modified_time, DateTime key_set_time);
+                             DateTime modified_time, DateTime key_set_time,
+                             bool sampled_binding = false);
         [[nodiscard]] DateTime checkpoint_key_set_time() const;
         void unbind(DateTime evaluation_time = MIN_DT);
         void unbind_structural(DateTime modified_time, bool sampled_input = false);
@@ -187,6 +201,8 @@ namespace hgraph::detail
         void expire_followers() noexcept;
         void source_invalidated(const TSDataTracking *source) noexcept;
         void record_target_modified(DateTime modified_time);
+        void record_target_withdrawal(DateTime modified_time);
+        void sync_target_modified_quiet(DateTime modified_time);
         [[nodiscard]] const TSDataTracking &key_set_tracking() const;
         [[nodiscard]] TSDataTracking &mutable_key_set_tracking();
         void record_key_set_modified(DateTime modified_time);
@@ -202,7 +218,8 @@ namespace hgraph::detail
         [[nodiscard]] bool active(const TSInputTargetActiveNode *node) const noexcept;
         [[nodiscard]] TSOutputHandle target_output_at_path(const TSValueTypeMetaData &schema,
                                                            const TSInputTargetActiveNode *node,
-                                                           bool *missing_position = nullptr) const;
+                                                           bool *missing_position = nullptr,
+                                                           bool *missing_nested_position = nullptr) const;
         [[nodiscard]] TSOutputHandle resolved_target_at_path(
             const TSValueTypeMetaData &schema,
             const TSInputTargetActiveNode *node) const;
@@ -248,6 +265,16 @@ namespace hgraph::detail
         DateTime last_sample_time{MIN_DT};
         TSInputTargetLinkState state_;
 
+        struct SampledDeltaCache
+        {
+            DateTime time{MIN_DT};
+            Value    delta{};
+        };
+
+        mutable std::unique_ptr<SampledDeltaCache> sampled_delta_{};
+
+        void invalidate_sampled_delta() const noexcept { sampled_delta_.reset(); }
+
       private:
         friend struct TSInputTargetLinkStructuralStorage;
         friend struct TSInputTargetLinkForwardingStorage;
@@ -261,7 +288,8 @@ namespace hgraph::detail
 
         void set_structural_ops(const TSInputTargetLinkStructuralOps &structural_ops) noexcept;
         bool bind_impl(const TSValueTypeMetaData &schema, const TSOutputView &output,
-                       DateTime modified_time, bool sampled, bool replay_source_time);
+                       DateTime modified_time, bool sampled, bool replay_source_time,
+                       bool quiet_replay = true);
         void detach_target(bool retain_structural_target, DateTime modified_time);
 
         mutable const TSValueTypeMetaData *declared_schema_{nullptr};

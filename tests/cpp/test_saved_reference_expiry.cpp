@@ -14,11 +14,15 @@
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/types/generated.h>
+#include <hgraph/types/time_series/endpoint_schema.h>
+#include <hgraph/types/time_series/ts_input.h>
+#include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/types/time_series/ts_output/forwarding.h>
 #include <hgraph/types/time_series/ts_delta.h>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <vector>
@@ -522,4 +526,236 @@ TEST_CASE("Saved REF to a nested dictionary's key set expires with its outer key
     CHECK_OUTPUT(eval_node<SavedNestedKeySet>(values<Int>(0, 1, none, none), values<Int>(0, 1, 2, 3)),
                  values<Int>(1, 1, 0, 0));
     NestedKeySetScript::saved.reset();
+}
+
+namespace
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using N2119       = TS<Int>;
+    using Book2119    = TSD<Int, N2119>;
+    using RefBook2119 = TSD<Int, REF<N2119>>;
+
+    /** Removes key 1 on command 1, and optionally re-inserts a second reference
+        in the same cycle on command 2. */
+    struct RefDictRemovedOrReboundScript
+    {
+        static void eval(In<"command", N2119> command,
+                         In<"first", REF<N2119>, InputActivity::Passive> first,
+                         In<"second", REF<N2119>, InputActivity::Passive, InputValidity::Unchecked> second,
+                         Out<RefBook2119> out)
+        {
+            if (command.value() == 0) { out.set(Int{1}, first.value()); }
+            if (command.value() == 1) { REQUIRE(out.erase(Int{1})); }
+            if (command.value() == 2)
+            {
+                REQUIRE(out.erase(Int{1}));
+                out.set(Int{1}, second.value());
+            }
+        }
+    };
+
+    /** Reads the removed from-REF child via ``removed_items()`` in its removal
+        cycle and observes whether a saved REF expires on the following cycle. */
+    struct ReadRemovedRefChildInCycle
+    {
+        static void eval(In<"step", N2119> step, In<"dict", Book2119> dict,
+                         State<TimeSeriesReference> saved, Out<N2119> out)
+        {
+            if (step.value() == 0)
+            {
+                REQUIRE(dict.contains(Int{1}));
+                saved.set(TimeSeriesReference{dict.at(Int{1}).base()});
+                out.set(dict.at(Int{1}).value());
+                return;
+            }
+            if (step.value() == 1)
+            {
+                Int removed_value{-1};
+                for (const auto &[key, child] : dict.removed_items())
+                {
+                    if (key.checked_as<Int>() == Int{1} && child.valid())
+                    {
+                        removed_value = child.value();
+                    }
+                }
+                if (dict.contains(Int{1}) && dict.at(Int{1}).valid())
+                {
+                    removed_value = dict.at(Int{1}).value();
+                }
+                out.set(removed_value);
+                return;
+            }
+            // Subsequent cycle: neither dict nor the removed child's saved REF
+            // should remain alive; producer ticks after removal must not wake
+            // this node.
+            if (dict.contains(Int{1}) && dict.at(Int{1}).valid())
+            {
+                out.set(dict.at(Int{1}).value());
+                return;
+            }
+            out.set(dict.modified() ? Int{-2} : (saved.get().is_empty() ? Int{0} : Int{99}));
+        }
+    };
+
+    struct RemovedRefDictGraph
+    {
+        static Port<N2119> compose(Wiring &w, Port<N2119> command, Port<N2119> first, Port<N2119> second, Port<N2119> step)
+        {
+            const auto refs = wire<RefDictRemovedOrReboundScript>(w, command, first, second);
+            return wire<ReadRemovedRefChildInCycle>(w, step, refs);
+        }
+    };
+}  // namespace
+
+TEST_CASE("Removed from-REF dictionary child remains readable during its removal cycle (TS-11)",
+          "[reference][expiry][hgraph#2119]")
+{
+    stdlib::register_standard_operators();
+    // Cycle 0: set 1 -> first(7), read 7.
+    // Cycle 1: erase 1, removed_items()[1] still reads 7 in the removal cycle.
+    // Cycle 2: first ticks 99 after removal; dict does not tick and saved REF
+    // reads expired (step=2 triggers out=0).
+    CHECK_OUTPUT(eval_node<RemovedRefDictGraph>(values<Int>(0, 1, none),
+                                              values<Int>(7, none, 99),
+                                              values<Int>(none),
+                                              values<Int>(0, 1, 2)),
+                 values<Int>(7, 7, 0));
+    // Same-cycle remove + re-insert on the retained slot: binds to second(42),
+    // and subsequent ticks on first(99) do not leak to the resurrected slot.
+    CHECK_OUTPUT(eval_node<RemovedRefDictGraph>(values<Int>(0, 2, none),
+                                              values<Int>(7, none, 99),
+                                              values<Int>(none, 42, none),
+                                              values<Int>(0, 1, 2)),
+                 values<Int>(7, 42, 42));
+}
+
+TEST_CASE("Removed from-REF dictionary child observer receives no ticks after expiry without a later dict write",
+          "[reference][expiry][hgraph#2119]")
+{
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<Int>("int");
+    const auto *scalar   = registry.ts(integer);
+    const auto *ref      = registry.ref(scalar);
+    const auto *ref_book = registry.tsd(integer, ref);
+    const auto *book     = registry.tsd(integer, scalar);
+
+    struct ChildObserver : Notifiable
+    {
+        std::vector<DateTime> notified;
+        void notify(DateTime evaluation_time) override { notified.push_back(evaluation_time); }
+    };
+
+    const DateTime t0 = MIN_ST;
+    const DateTime t1 = MIN_ST + MIN_TD;
+    const DateTime t2 = MIN_ST + 2 * MIN_TD;
+    const Value    key{Int{1}};
+
+    TSOutput producer{*scalar};
+    TSOutput refs{*ref_book};
+    TSInput  reader{TSInputBuilderFactory::checked_builder_for(*book, TSEndpointSchema::peered(book))};
+    reader.view(nullptr, t0).bind_output(refs.view(t0));
+
+    auto producer_t0 = producer.view(t0);
+    REQUIRE(producer_t0.begin_mutation(t0).copy_value_from(Value{Int{7}}.view()));
+    {
+        auto ref_val = TimeSeriesReference{producer_t0};
+        auto refs_t0 = refs.view(t0);
+        auto dict_w  = refs_t0.as_dict().begin_mutation(t0);
+        REQUIRE(dict_w.at(key.view()).begin_mutation(t0).move_value_from(Value{std::move(ref_val)}.view()));
+    }
+
+    auto          proxy_handle = refs.view(t0).binding_for(*book);
+    auto          proxy_data   = proxy_handle.data_view();
+    auto          proxy_dict   = proxy_data.as_dict();
+    auto          proxy_child  = proxy_dict.at(key.view());
+    ChildObserver observer;
+    proxy_child.subscribe(&observer);
+    CHECK(proxy_child.value().checked_as<Int>() == 7);
+
+    // Remove the dictionary key at t1 with NO subsequent dictionary write.
+    {
+        auto refs_t1 = refs.view(t1);
+        REQUIRE(refs_t1.as_dict().begin_mutation(t1).erase(key.view()));
+    }
+    {
+        auto reader_t1 = reader.view(nullptr, t1);
+        auto dict_t1   = reader_t1.as_dict();
+        Int  removed_value{-1};
+        for (const auto &[k, removed_child] : dict_t1.removed_items())
+        {
+            if (k.checked_as<Int>() == Int{1} && removed_child.valid()) { removed_value = removed_child.value().checked_as<Int>(); }
+        }
+        CHECK(removed_value == 7);
+    }
+
+    // Producer publishes at t2: the retained child endpoint stays alive only
+    // as a removed placeholder and must gate producer ticks past expiry.
+    auto producer_t2 = producer.view(t2);
+    REQUIRE(producer_t2.begin_mutation(t2).copy_value_from(Value{Int{99}}.view()));
+    CHECK(std::find(observer.notified.begin(), observer.notified.end(), t2) == observer.notified.end());
+    CHECK_FALSE(refs.view(t2).modified());
+    proxy_child.unsubscribe(&observer);
+
+    // Same retained from-REF dictionary child referencing a scalar forwarding
+    // output: removing the key at t1 and clearing the upstream forwarding
+    // output at t2 must likewise gate the withdrawal notification past expiry.
+    TSOutput fwd_producer{*scalar};
+    TSOutput upstream_ref{*ref};
+    {
+        auto p_t0 = fwd_producer.view(t0);
+        REQUIRE(p_t0.begin_mutation(t0).copy_value_from(Value{Int{7}}.view()));
+        auto u_t0 = upstream_ref.view(t0);
+        REQUIRE(u_t0.begin_mutation(t0).move_value_from(
+            Value{TimeSeriesReference{fwd_producer.view(t0)}}.view()));
+    }
+    auto     forwarding = upstream_ref.view(t0).binding_for(*scalar);
+    TSOutput fwd_refs{*ref_book};
+    TSInput  fwd_reader{
+        TSInputBuilderFactory::checked_builder_for(*book, TSEndpointSchema::peered(book))};
+    fwd_reader.view(nullptr, t0).bind_output(fwd_refs.view(t0));
+    {
+        auto fwd_ref_val = TimeSeriesReference{forwarding.view(t0)};
+        auto fwd_refs_t0 = fwd_refs.view(t0);
+        auto dict_w      = fwd_refs_t0.as_dict().begin_mutation(t0);
+        REQUIRE(dict_w.at(key.view()).begin_mutation(t0).move_value_from(
+            Value{std::move(fwd_ref_val)}.view()));
+    }
+    auto          fwd_proxy_handle = fwd_refs.view(t0).binding_for(*book);
+    auto          fwd_proxy_data   = fwd_proxy_handle.data_view();
+    auto          fwd_proxy_dict   = fwd_proxy_data.as_dict();
+    auto          fwd_proxy_child  = fwd_proxy_dict.at(key.view());
+    ChildObserver fwd_observer;
+    fwd_proxy_child.subscribe(&fwd_observer);
+    CHECK(fwd_proxy_child.value().checked_as<Int>() == 7);
+
+    {
+        auto fwd_refs_t1 = fwd_refs.view(t1);
+        REQUIRE(fwd_refs_t1.as_dict().begin_mutation(t1).erase(key.view()));
+    }
+    {
+        auto fwd_reader_t1 = fwd_reader.view(nullptr, t1);
+        auto fwd_dict_t1   = fwd_reader_t1.as_dict();
+        Int  removed_value{-1};
+        for (const auto &[k, removed_child] : fwd_dict_t1.removed_items())
+        {
+            if (k.checked_as<Int>() == Int{1} && removed_child.valid())
+            {
+                removed_value = removed_child.value().checked_as<Int>();
+            }
+        }
+        CHECK(removed_value == 7);
+    }
+
+    // Clear upstream forwarding output at t2 while fwd_refs remains idle.
+    {
+        auto u_t2 = upstream_ref.view(t2);
+        REQUIRE(u_t2.begin_mutation(t2).move_value_from(
+            Value{TimeSeriesReference::empty(scalar)}.view()));
+    }
+    CHECK(std::find(fwd_observer.notified.begin(), fwd_observer.notified.end(), t2) ==
+          fwd_observer.notified.end());
+    CHECK_FALSE(fwd_refs.view(t2).modified());
+    fwd_proxy_child.unsubscribe(&fwd_observer);
 }

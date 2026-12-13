@@ -83,6 +83,7 @@ namespace hgraph::detail
         same-cycle retired-child checkpoint normalization without mutating ``source``. */
     void prepare_retired_clone(const TSDataView &source, const TSDataView &scratch, DateTime cycle_time);
     [[nodiscard]] bool ts_data_alive_at(TSDataView endpoint, DateTime time) noexcept;
+    [[nodiscard]] bool enclosing_slots_alive(TSParentLink parent, DateTime time) noexcept;
     /** Whether every container slot above ``endpoint`` is alive at ``time``: the
         endpoint's own container nesting, never a link it follows. */
     [[nodiscard]] bool ts_data_enclosing_slots_alive(const TSDataView &endpoint, DateTime time) noexcept;

@@ -403,8 +403,11 @@ namespace hgraph::detail
         state_.tracks_structure = false;
         state_.tracks_key = false;
         producer = next;
-        state_.sampled_binding = running;
+        // Preserve restored sampled_binding when an endpoint restores after
+        // its follower and pushes its producer quietly (time == MIN_DT).
+        if (running) { state_.sampled_binding = true; }
         last_sample_time = MIN_DT;
+        invalidate_sampled_delta();
         if (next.bound()) { next.data_view().subscribe(&state_); }
         resubscribe_active_target(*target_output().schema());
 
@@ -419,7 +422,8 @@ namespace hgraph::detail
             forwarding_publish_sampled_transition(*this, time, sampled);
             // A withdrawal stamps the move for observers, the parent and
             // same-cycle cancellation, even though it has no sampled value.
-            record_target_modified(time);
+            if (sampled) { record_target_modified(time); }
+            else { record_target_withdrawal(time); }
             if (target_link_has_active_path(this)) { state_.scheduling_notifier.notify(time); }
         }
         else { forwarding_suppress_unpublished_withdrawal(*this, time); }

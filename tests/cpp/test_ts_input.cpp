@@ -18,7 +18,9 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <ostream>
 #include <set>
 #include <stdexcept>
@@ -1928,7 +1930,7 @@ TEST_CASE("A forwarded withdrawal reaches observers and the assembled parent and
     const auto         *list     = registry.tsl(scalar, 2);
     const auto          endpoint = TSEndpointSchema::peered(scalar);
     const auto          next     = MIN_ST + MIN_TD;
-    RecordingNotifiable observer, parent;
+    RecordingNotifiable inner_observer, observer, parent;
     TSOutput            producer{scalar}, sibling{scalar}, unpublished{scalar}, inner{endpoint}, outer{endpoint};
     set_output(producer, 7, MIN_ST);
     set_output(sibling, 8, MIN_ST);
@@ -1946,9 +1948,10 @@ TEST_CASE("A forwarded withdrawal reaches observers and the assembled parent and
     children[1].bind_output_sampled(sibling.view(MIN_ST), MIN_ST);
     REQUIRE(child.valid());
     items.make_active();
+    inner.view().subscribe(&inner_observer);
     outer.view().subscribe(&observer);
 
-    bool sibling_ticks = false, detached = false;
+    bool sibling_ticks = false, detached = false, inner_cleared = false;
     SECTION("a sampled child detach") {
         child.bind_output_sampled({}, next);
         detached = true;
@@ -1968,24 +1971,39 @@ TEST_CASE("A forwarded withdrawal reaches observers and the assembled parent and
         CHECK_FALSE(outer.view(later).delta_value().has_value());
         inner.view(later).bind_forwarding_target_sampled(unpublished.view(later));
         CHECK(outer.view(later).last_modified_time() == MIN_DT);
+        inner.view().unsubscribe(&inner_observer);
         outer.view().unsubscribe(&observer);
+        CHECK(inner_observer.notified == std::vector<DateTime>{next});
         CHECK(observer.notified == std::vector<DateTime>{next});
         CHECK(parent.notified == std::vector<DateTime>{next});
         return;
     }
-    SECTION("the inner endpoint stops forwarding") { inner.view(next).clear_forwarding_target_sampled(); }
+    SECTION("the inner endpoint stops forwarding") {
+        inner.view(next).clear_forwarding_target_sampled();
+        inner_cleared = true;
+    }
     SECTION("a sibling ticks before the return") {
         inner.view(next).clear_forwarding_target_sampled();
         sibling_ticks = true;
+        inner_cleared = true;
     }
     SECTION("the inner endpoint moves to an unpublished source") {
         inner.view(next).bind_forwarding_target_sampled(unpublished.view(next));
     }
+    inner.view().unsubscribe(&inner_observer);
     outer.view().unsubscribe(&observer);
     if (detached) {
+        CHECK(inner_observer.notified.empty());
         CHECK(observer.notified.empty());
         CHECK_FALSE(child.bound());
     } else {
+        CHECK(inner_observer.notified == std::vector<DateTime>{next});
+        if (inner_cleared) {
+            CHECK_FALSE(inner.view(next).valid());
+            CHECK_FALSE(inner.view(next).modified());
+            CHECK(inner.view(next).last_modified_time() == MIN_DT);
+            CHECK_FALSE(inner.view(next).delta_value().has_value());
+        }
         CHECK(observer.notified == std::vector<DateTime>{next});
         CHECK_FALSE(outer.view(next).valid());
         CHECK_FALSE(outer.view(next).modified());
@@ -2242,7 +2260,16 @@ TEST_CASE("A keyed withdrawal wakes an active dictionary child and retains remov
     REQUIRE_FALSE(root.active());
     REQUIRE(child.active());
 
+    RecordingNotifiable relay_observer;
+    relay.view().subscribe(&relay_observer);
+    bool relay_cleared = false;
+    SECTION("forwarded withdrawal") {
+        relay.view(next).clear_forwarding_target_sampled();
+        relay_cleared = true;
+    }
+    SECTION("direct withdrawal") { root.unbind_output(); }
     SECTION("a missing slot remains active across a retarget and return") {
+        relay.view().unsubscribe(&relay_observer);
         relay.view(next).bind_forwarding_target_sampled(smaller.view(next));
         CHECK(recorder.notified == std::vector<DateTime>{next});
         CHECK(child.active());
@@ -2258,12 +2285,784 @@ TEST_CASE("A keyed withdrawal wakes an active dictionary child and retains remov
         CHECK(recorder.notified == std::vector<DateTime>{next, back, tick});
         return;
     }
-    SECTION("forwarded withdrawal") { relay.view(next).clear_forwarding_target_sampled(); }
-    SECTION("direct withdrawal") { root.unbind_output(); }
+    relay.view().unsubscribe(&relay_observer);
+    if (relay_cleared) {
+        CHECK(relay_observer.notified == std::vector<DateTime>{next});
+        CHECK_FALSE(relay.view(next).valid());
+        CHECK_FALSE(relay.view(next).modified());
+        CHECK(relay.view(next).last_modified_time() == MIN_DT);
+        CHECK_FALSE(relay.view(next).delta_value().has_value());
+    }
     CHECK(recorder.notified == std::vector<DateTime>{next});
     CHECK_FALSE(root.valid());
     CHECK(root.modified());
     CHECK(range_size(items.removed_keys()) == 2);
+}
+
+TEST_CASE("Plain child bind keeps timestamp replay quiet for an active assembled list", "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto               &registry = TypeRegistry::instance();
+    const auto         *scalar   = registry.ts(registry.register_scalar<int>("int32"));
+    const auto         *list     = registry.tsl(scalar, 2);
+    const auto          endpoint = TSEndpointSchema::peered(scalar);
+    const auto          t0       = MIN_ST;
+    const auto          t1       = t0 + MIN_TD;
+    RecordingNotifiable recorder;
+    TSOutput            a{scalar}, b{scalar}, c{scalar}, d{scalar};
+    set_output(a, 1, t0);
+    set_output(b, 2, t0);
+    set_output(d, 4, t0);
+
+    const auto *root = registry.un_named_tsb({{"items", list}});
+    TSInput     input{TSInputBuilderFactory::checked_builder_for(
+        *root, TSEndpointSchema::non_peered(root, {TSEndpointSchema::non_peered_list(list, endpoint)}))};
+    auto        args     = input.view(&recorder, t1);
+    auto        bundle   = args.as_bundle();
+    auto        items    = bundle.field("items");
+    auto        children = items.as_list();
+    children[0].bind_output(a.view(t0));
+    children[1].bind_output(b.view(t0));
+    items.make_active();
+    REQUIRE(recorder.notified.empty());
+    REQUIRE(items.last_modified_time() == t0);
+
+    SECTION("a source published in the binding cycle stays quiet while reflecting current state") {
+        set_output(c, 3, t1);
+        children[0].bind_output(c.view(t1));
+        CHECK(recorder.notified.empty());
+        CHECK(children[0].valid());
+        CHECK(children[0].value().checked_as<int>() == 3);
+        CHECK(children[0].last_modified_time() == t1);
+        CHECK(children[0].modified());
+        CHECK(items.valid());
+        CHECK(items.last_modified_time() == t1);
+        CHECK(items.modified());
+
+        // A later sibling tick in the same cycle still wakes the active list.
+        set_output(b, 20, t1);
+        CHECK(recorder.notified == std::vector<DateTime>{t1});
+        CHECK(children[1].value().checked_as<int>() == 20);
+    }
+    SECTION("an older source stays quiet and unmodified") {
+        children[0].bind_output(d.view(t1));
+        CHECK(recorder.notified.empty());
+        CHECK(children[0].valid());
+        CHECK(children[0].value().checked_as<int>() == 4);
+        CHECK(children[0].last_modified_time() == t0);
+        CHECK_FALSE(children[0].modified());
+        CHECK(items.last_modified_time() == t0);
+        CHECK_FALSE(items.modified());
+    }
+    SECTION("a sampled bind wakes the active assembled list") {
+        children[0].bind_output_sampled(d.view(t1), t1);
+        CHECK(recorder.notified == std::vector<DateTime>{t1});
+        CHECK(children[0].modified());
+        CHECK(children[0].last_modified_time() == t1);
+        CHECK(items.modified());
+        CHECK(items.last_modified_time() == t1);
+    }
+}
+
+TEST_CASE("A route-only bind refreshes the tracking subscription in both directions", "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto               &registry = TypeRegistry::instance();
+    const auto         *integer  = registry.register_scalar<int>("int32");
+    const auto         *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto         *signal   = registry.signal();
+    const auto          t0       = MIN_ST;
+    const auto          t1       = t0 + MIN_TD;
+    const auto          t2       = t1 + MIN_TD;
+    RecordingNotifiable recorder;
+    TSOutput            producer{dict}, relay{TSEndpointSchema::peered(dict)};
+    Value               key{1}, value{10};
+    {
+        auto view = producer.view(t0);
+        view.as_dict().begin_mutation(t0).set(key.view(), value.view());
+    }
+    relay.view(t0).bind_forwarding_target(producer.view(t0));
+    const auto producer_data = producer.data_view();
+    const auto key_set = producer_data.as_dict().key_set().base();
+    const auto base_producer_observers = producer_data.observer_count();
+    const auto base_key_set_observers  = key_set.observer_count();
+
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*signal, TSEndpointSchema::peered(signal))};
+    auto    view = input.view(&recorder, t0);
+    view.bind_output_sampled(producer.view(t0), t0);
+    view.make_structural_active();
+    REQUIRE_FALSE(view.bound_target_is_reference());
+    REQUIRE(producer.data_view().observer_count() == base_producer_observers);
+    REQUIRE(key_set.observer_count() == base_key_set_observers + 2);
+
+    // Direct producer -> relay exposing the same producer: narrow tracking must widen immediately.
+    input.view(&recorder, t1).bind_output_sampled(relay.view(t1), t1);
+    CHECK(input.view(&recorder, t1).bound_target_is_reference());
+    CHECK(producer.data_view().observer_count() == base_producer_observers + 1);
+    CHECK(key_set.observer_count() == base_key_set_observers + 1);
+
+    // Relay -> direct producer: tracking must narrow back to structure immediately.
+    input.view(&recorder, t2).bind_output_sampled(producer.view(t2), t2);
+    CHECK_FALSE(input.view(&recorder, t2).bound_target_is_reference());
+    CHECK(producer.data_view().observer_count() == base_producer_observers);
+    CHECK(key_set.observer_count() == base_key_set_observers + 2);
+}
+
+TEST_CASE("Growing-list recovery gates retries on extent changes", "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto               &registry = TypeRegistry::instance();
+    const auto         *scalar   = registry.ts(registry.register_scalar<int>("int32"));
+    const auto         *list     = registry.tsl(scalar);
+    const auto          endpoint = TSEndpointSchema::peered(list);
+    const auto          t0       = MIN_ST;
+    const auto          t1       = t0 + MIN_TD;
+    const auto          t2       = t1 + MIN_TD;
+    const auto          t3       = t2 + MIN_TD;
+    const auto          t4       = t3 + MIN_TD;
+    RecordingNotifiable recorder;
+    TSOutput            wide{list}, narrow{list}, relay{endpoint};
+    {
+        auto wv = wide.view(t0);
+        wv.as_list().resize(2);
+        auto wl = wv.as_list();
+        REQUIRE(wl[0].begin_mutation(t0).copy_value_from(Value{10}.view()));
+        REQUIRE(wl[1].begin_mutation(t0).copy_value_from(Value{20}.view()));
+        auto nv = narrow.view(t0);
+        nv.as_list().resize(1);
+        auto nl = nv.as_list();
+        REQUIRE(nl[0].begin_mutation(t0).copy_value_from(Value{30}.view()));
+    }
+    relay.view().bind_forwarding_target(wide.view());
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*list, endpoint)};
+    auto    root  = input.view(&recorder, t0);
+    root.bind_output_sampled(relay.view(t0), t0);
+    auto    items = root.as_list();
+    auto    pos1  = items[1];
+    pos1.make_active();
+    RecordingNotifiable link_recorder;
+    MemoryUtils::ErasedOwner<> link_storage{detail::target_link_storage_plan_for(TSTypeKind::TSL)};
+    auto *direct_link = detail::target_link_storage_access_for(TSTypeKind::TSL).get_mutable(link_storage.data());
+    REQUIRE(direct_link != nullptr);
+    direct_link->bind_sampled(*list, wide.view(t0), t0);
+    auto &direct_pos1 = direct_link->child_node(nullptr, 1);
+    direct_link->make_active(&direct_pos1, wide.data_view().indexed_child_at(1),
+                             detail::TSInputObservationKind::Value, &link_recorder);
+    REQUIRE(direct_link->state()->active_root() != nullptr);
+    CHECK(direct_link->state()->active_root()->awaiting_extent ==
+          detail::TSInputTargetActiveNode::no_awaiting_extent);
+    REQUIRE(recorder.notified.empty());
+
+    // Retarget to shorter list: position 1 waits at extent 1.
+    relay.view(t1).bind_forwarding_target_sampled(narrow.view(t1));
+    direct_link->bind_sampled(*list, narrow.view(t1), t1);
+    CHECK(recorder.notified == std::vector<DateTime>{t1});
+    CHECK_FALSE(pos1.borrowed_ref(t1).valid());
+    CHECK(direct_link->state()->active_root()->awaiting_position);
+    CHECK(direct_link->state()->active_root()->awaiting_extent == 1);
+
+    // Same-extent tick keeps position 1 quiet and gated at extent 1.
+    {
+        auto nv = narrow.view(t2);
+        auto nl = nv.as_list();
+        REQUIRE(nl[0].begin_mutation(t2).copy_value_from(Value{31}.view()));
+    }
+    CHECK(recorder.notified == std::vector<DateTime>{t1});
+    CHECK(direct_link->state()->active_root()->awaiting_position);
+    CHECK(direct_link->state()->active_root()->awaiting_extent == 1);
+
+    // Growing the list past extent 1 reattaches position 1 and delivers its value and next tick.
+    {
+        auto nv = narrow.view(t3);
+        nv.as_list().resize(2);
+        auto nl = nv.as_list();
+        REQUIRE(nl[1].begin_mutation(t3).copy_value_from(Value{40}.view()));
+    }
+    CHECK(recorder.notified == std::vector<DateTime>{t1, t3});
+    CHECK_FALSE(direct_link->state()->active_root()->awaiting_position);
+    CHECK(direct_link->state()->active_root()->awaiting_extent ==
+          detail::TSInputTargetActiveNode::no_awaiting_extent);
+    CHECK(pos1.borrowed_ref(t3).valid());
+    CHECK(pos1.borrowed_ref(t3).value().checked_as<int>() == 40);
+
+    {
+        auto nv = narrow.view(t4);
+        auto nl = nv.as_list();
+        REQUIRE(nl[1].begin_mutation(t4).copy_value_from(Value{41}.view()));
+    }
+    CHECK(recorder.notified == std::vector<DateTime>{t1, t3, t4});
+    CHECK(pos1.borrowed_ref(t4).value().checked_as<int>() == 41);
+}
+
+TEST_CASE("Forwarding clear wakes a watcher subscribed after a same-cycle producer tick", "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *scalar   = registry.ts(registry.register_scalar<int>("int32"));
+    const auto  t0       = MIN_ST;
+    const auto  t1       = t0 + MIN_TD;
+
+    SECTION("same-cycle write then subscribe then sampled clear") {
+        TSOutput producer{scalar}, relay{TSEndpointSchema::peered(scalar)};
+        REQUIRE(producer.view(t0).begin_mutation(t0).copy_value_from(Value{10}.view()));
+        relay.view(t0).bind_forwarding_target_sampled(producer.view(t0));
+
+        // Producer ticks at t1 before the watcher subscribes.
+        REQUIRE(producer.view(t1).begin_mutation(t1).copy_value_from(Value{20}.view()));
+        RecordingNotifiable late_watcher;
+        relay.view(t1).subscribe(&late_watcher);
+        REQUIRE(late_watcher.notified.empty());
+
+        relay.view(t1).clear_forwarding_target_sampled();
+        CHECK(late_watcher.notified == std::vector<DateTime>{t1});
+        auto cleared = relay.view(t1);
+        CHECK_FALSE(cleared.valid());
+        CHECK_FALSE(cleared.modified());
+        CHECK(cleared.last_modified_time() == MIN_DT);
+        CHECK_FALSE(cleared.delta_value().has_value());
+        relay.view(t1).unsubscribe(&late_watcher);
+    }
+
+    SECTION("same-cycle write then subscribe then running clear") {
+        TSOutput producer{scalar}, relay{TSEndpointSchema::peered(scalar)};
+        REQUIRE(producer.view(t0).begin_mutation(t0).copy_value_from(Value{10}.view()));
+        relay.view(t0).bind_forwarding_target_sampled(producer.view(t0));
+
+        REQUIRE(producer.view(t1).begin_mutation(t1).copy_value_from(Value{20}.view()));
+        RecordingNotifiable late_watcher;
+        relay.view(t1).subscribe(&late_watcher);
+        REQUIRE(late_watcher.notified.empty());
+
+        relay.view(t1).clear_forwarding_target();
+        CHECK(late_watcher.notified == std::vector<DateTime>{t1});
+        auto cleared = relay.view(t1);
+        CHECK_FALSE(cleared.valid());
+        CHECK_FALSE(cleared.modified());
+        CHECK(cleared.last_modified_time() == MIN_DT);
+        relay.view(t1).unsubscribe(&late_watcher);
+    }
+
+    SECTION("idle-producer control wakes once on sampled clear") {
+        TSOutput producer{scalar}, relay{TSEndpointSchema::peered(scalar)};
+        REQUIRE(producer.view(t0).begin_mutation(t0).copy_value_from(Value{10}.view()));
+        relay.view(t0).bind_forwarding_target_sampled(producer.view(t0));
+
+        RecordingNotifiable watcher;
+        relay.view(t0).subscribe(&watcher);
+        REQUIRE(watcher.notified.empty());
+
+        relay.view(t1).clear_forwarding_target_sampled();
+        CHECK(watcher.notified == std::vector<DateTime>{t1});
+        auto cleared = relay.view(t1);
+        CHECK_FALSE(cleared.valid());
+        CHECK_FALSE(cleared.modified());
+        CHECK(cleared.last_modified_time() == MIN_DT);
+        relay.view(t1).unsubscribe(&watcher);
+    }
+}
+
+TEST_CASE("In-place producer invalidation leaves a forwarding relay unmodified with time never",
+          "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *scalar   = registry.ts(registry.register_scalar<int>("int32"));
+    const auto  t0       = MIN_ST;
+    const auto  t1       = t0 + MIN_TD;
+
+    TSOutput producer{scalar}, relay{TSEndpointSchema::peered(scalar)};
+    REQUIRE(producer.view(t0).begin_mutation(t0).copy_value_from(Value{10}.view()));
+    relay.view(t0).bind_forwarding_target_sampled(producer.view(t0));
+
+    RecordingNotifiable watcher;
+    relay.view(t0).subscribe(&watcher);
+    REQUIRE(watcher.notified.empty());
+
+    // Invalidate the owned producer in place without changing the relay's route.
+    REQUIRE(producer.view(t1).begin_mutation(t1).invalidate());
+    CHECK(watcher.notified == std::vector<DateTime>{t1});
+    auto relay_view = relay.view(t1);
+    CHECK_FALSE(relay_view.valid());
+    CHECK_FALSE(relay_view.modified());
+    CHECK(relay_view.last_modified_time() == MIN_DT);
+    CHECK_FALSE(relay_view.delta_value().has_value());
+
+    const auto image = relay.view(t1).checkpoint_forwarding();
+    CHECK(image.last_modified_time == MIN_DT);
+    CHECK(image.sampled_binding);
+
+    relay.view(t1).unsubscribe(&watcher);
+}
+
+TEST_CASE("Withdrawn keyed forwarding outputs suppress direct and aggregate C++ deltas while inputs keep removals",
+          "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *scalar   = registry.ts(integer);
+    const auto *dict     = registry.tsd(integer, scalar);
+    const auto *bundle   = registry.tsb("WithdrawnKeyedBundle", {{"book", dict}, {"live", scalar}});
+    const auto  bundle_endpoint = TSEndpointSchema::non_peered(
+        bundle, {TSEndpointSchema::peered(dict), TSEndpointSchema::peered(scalar)});
+    const auto  t0       = MIN_ST;
+    const auto  t1       = t0 + MIN_TD;
+
+    TSOutput book_prod{dict}, live_prod{scalar};
+    Value    k1{1}, v10{10};
+    {
+        auto bp0 = book_prod.view(t0);
+        bp0.as_dict().begin_mutation(t0).set(k1.view(), v10.view());
+    }
+    REQUIRE(live_prod.view(t0).begin_mutation(t0).copy_value_from(Value{100}.view()));
+
+    TSOutput dict_relay{TSEndpointSchema::peered(dict)};
+    dict_relay.view(t0).bind_forwarding_target_sampled(book_prod.view(t0));
+
+    TSOutput assembled_out{bundle_endpoint};
+    {
+        auto ao0 = assembled_out.view(t0);
+        auto ab0 = ao0.as_bundle();
+        ab0.field("book").bind_forwarding_target_sampled(dict_relay.view(t0));
+        ab0.field("live").bind_forwarding_target_sampled(live_prod.view(t0));
+    }
+
+    TSInput direct_input{TSInputBuilderFactory::checked_builder_for(*dict, TSEndpointSchema::peered(dict))};
+    direct_input.view(nullptr, t0).bind_output_sampled(dict_relay.view(t0), t0);
+
+    TSInput assembled_in{TSInputBuilderFactory::checked_builder_for(*bundle, bundle_endpoint)};
+    {
+        auto ai0 = assembled_in.view(nullptr, t0);
+        auto ab0 = ai0.as_bundle();
+        ab0.field("book").bind_output_sampled(dict_relay.view(t0), t0);
+        ab0.field("live").bind_output_sampled(live_prod.view(t0), t0);
+    }
+
+    // Cycle t1: withdraw dict_relay and tick live_prod.
+    dict_relay.view(t1).clear_forwarding_target_sampled();
+    REQUIRE(live_prod.view(t1).begin_mutation(t1).copy_value_from(Value{200}.view()));
+
+    // Direct withdrawn keyed output suppresses delta and removals (TS-7, TS-17).
+    auto direct_out = dict_relay.view(t1);
+    CHECK_FALSE(direct_out.valid());
+    CHECK_FALSE(direct_out.modified());
+    CHECK(direct_out.last_modified_time() == MIN_DT);
+    CHECK_FALSE(direct_out.delta_value().has_value());
+    const auto direct_out_dict = direct_out.as_dict();
+    CHECK(std::ranges::empty(direct_out_dict.removed_keys()));
+    CHECK_FALSE(direct_out_dict.key_set().modified());
+
+    // Assembled forwarding output delta includes live=200 and omits withdrawn book.
+    auto agg_out = assembled_out.view(t1);
+    CHECK(agg_out.modified());
+    const auto agg_out_delta = agg_out.delta_value().as_bundle();
+    CHECK_FALSE(agg_out_delta.at(0).has_value());
+    REQUIRE(agg_out_delta.at(1).has_value());
+    CHECK(agg_out_delta.at(1).checked_as<int>() == 200);
+
+    // Keyed TSInput followers retain TS-15 removals (both direct and assembled).
+    auto direct_in = direct_input.view(nullptr, t1);
+    CHECK_FALSE(direct_in.valid());
+    CHECK(direct_in.modified());
+    const auto direct_in_dict = direct_in.as_dict();
+    CHECK(std::ranges::equal(direct_in_dict.removed_keys(), std::array{k1.view()}));
+
+    auto agg_in = assembled_in.view(nullptr, t1);
+    CHECK(agg_in.modified());
+    auto agg_in_bundle = agg_in.as_bundle();
+    auto agg_in_book_view = agg_in_bundle.field("book");
+    CHECK(agg_in_book_view.modified());
+    const auto agg_in_book = agg_in_book_view.as_dict();
+    CHECK(std::ranges::equal(agg_in_book.removed_keys(), std::array{k1.view()}));
+    CHECK(agg_in_bundle.field("live").value().checked_as<int>() == 200);
+}
+
+TEST_CASE("Projected keyed inputs through an output-role bundle keep withdrawal ticks and deltas while the output stays quiet",
+          "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *scalar   = registry.ts(integer);
+    const auto *dict     = registry.tsd(integer, scalar);
+    const auto *set_ts   = registry.tss(integer);
+    const auto *bundle   = registry.tsb("ProjectedKeyedBundle", {{"book", dict}, {"keys", set_ts}, {"live", scalar}});
+    const auto  bundle_endpoint = TSEndpointSchema::non_peered(
+        bundle, {TSEndpointSchema::peered(dict), TSEndpointSchema::peered(set_ts), TSEndpointSchema::peered(scalar)});
+    const auto  t0       = MIN_ST;
+    const auto  t1       = t0 + MIN_TD;
+
+    auto verify = [&](bool clear_instead_of_unpublished) {
+        TSOutput book_prod{dict}, unpublished_book{dict};
+        TSOutput keys_prod{set_ts}, unpublished_keys{set_ts};
+        TSOutput live_prod{scalar};
+        Value    k1{1}, k2{2}, v10{10}, v20{20};
+        {
+            auto bp0 = book_prod.view(t0);
+            auto bm0 = bp0.as_dict().begin_mutation(t0);
+            bm0.set(k1.view(), v10.view());
+            bm0.set(k2.view(), v20.view());
+            auto kp0 = keys_prod.view(t0);
+            auto km0 = kp0.as_set().begin_mutation(t0);
+            REQUIRE(km0.add(k1.view()));
+            REQUIRE(km0.add(k2.view()));
+            REQUIRE(live_prod.view(t0).begin_mutation(t0).copy_value_from(Value{100}.view()));
+        }
+
+        TSOutput assembled_out{bundle_endpoint};
+        {
+            auto ao0 = assembled_out.view(t0);
+            auto ab0 = ao0.as_bundle();
+            ab0.field("book").bind_forwarding_target_sampled(book_prod.view(t0));
+            ab0.field("keys").bind_forwarding_target_sampled(keys_prod.view(t0));
+            ab0.field("live").bind_forwarding_target_sampled(live_prod.view(t0));
+        }
+
+        // Peered forwarding bundle relay (models a stable REF<TSB> output) and
+        // a peered TSInput bound to it.
+        TSOutput bundle_relay{TSEndpointSchema::peered(bundle)};
+        bundle_relay.view(t0).bind_forwarding_target_sampled(assembled_out.view(t0));
+
+        TSInput peered_in{TSInputBuilderFactory::checked_builder_for(*bundle, TSEndpointSchema::peered(bundle))};
+        peered_in.view(nullptr, t0).bind_output_sampled(bundle_relay.view(t0), t0);
+
+        // Cycle t1: withdraw both keyed fields while live stays idle (bundle remains live).
+        {
+            auto ao1 = assembled_out.view(t1);
+            auto ab1 = ao1.as_bundle();
+            if (clear_instead_of_unpublished) {
+                ab1.field("book").clear_forwarding_target_sampled();
+                ab1.field("keys").clear_forwarding_target_sampled();
+            } else {
+                ab1.field("book").bind_forwarding_target_sampled(unpublished_book.view(t1));
+                ab1.field("keys").bind_forwarding_target_sampled(unpublished_keys.view(t1));
+            }
+        }
+
+        // Output-role bundle and its keyed children stay quiet and omit removals (TS-7, TS-17).
+        auto out_view = assembled_out.view(t1);
+        auto out_bundle = out_view.as_bundle();
+        auto out_book = out_bundle.field("book");
+        CHECK_FALSE(out_book.valid());
+        CHECK_FALSE(out_book.modified());
+        CHECK(out_book.last_modified_time() == MIN_DT);
+        CHECK_FALSE(out_book.delta_value().has_value());
+        const auto out_book_dict = out_book.as_dict();
+        CHECK(std::ranges::empty(out_book_dict.removed_keys()));
+        CHECK_FALSE(out_book_dict.key_set().modified());
+
+        auto out_keys = out_bundle.field("keys");
+        CHECK_FALSE(out_keys.valid());
+        CHECK_FALSE(out_keys.modified());
+        CHECK(out_keys.last_modified_time() == MIN_DT);
+        CHECK_FALSE(out_keys.delta_value().has_value());
+        const auto out_keys_set = out_keys.as_set();
+        CHECK(std::ranges::empty(out_keys_set.removed()));
+
+        const auto out_delta = out_view.delta_value().as_bundle();
+        CHECK_FALSE(out_delta.at(0).has_value());
+        CHECK_FALSE(out_delta.at(1).has_value());
+        CHECK_FALSE(out_delta.at(2).has_value());
+
+        // Peered input projected through the output-role bundle keeps TS-15 ticks and removals.
+        auto in_view = peered_in.view(nullptr, t1);
+        CHECK(in_view.valid());
+        CHECK(in_view.modified());
+        auto in_bundle = in_view.as_bundle();
+        std::vector<std::string_view> modified_fields;
+        for (const auto name : in_bundle.modified_keys()) { modified_fields.push_back(name); }
+        CHECK(modified_fields == std::vector<std::string_view>{"book", "keys"});
+
+        auto in_book_view = in_bundle.field("book");
+        CHECK_FALSE(in_book_view.valid());
+        CHECK(in_book_view.modified());
+        CHECK(in_book_view.last_modified_time() == MIN_DT);
+        const auto in_book = in_book_view.as_dict();
+        std::set<int> book_removed;
+        for (const auto key : in_book.removed_keys()) { book_removed.insert(key.checked_as<int>()); }
+        CHECK(book_removed == std::set<int>{1, 2});
+
+        const Value direct_book_delta = capture_delta(in_book_view);
+        const auto  direct_book_removed = direct_book_delta.view().as_bundle().at(0).as_set();
+        std::set<int> direct_book_captured;
+        for (const auto key : direct_book_removed.values()) {
+            direct_book_captured.insert(key.checked_as<int>());
+        }
+        CHECK(direct_book_captured == std::set<int>{1, 2});
+
+        auto in_keys_view = in_bundle.field("keys");
+        CHECK_FALSE(in_keys_view.valid());
+        CHECK(in_keys_view.modified());
+        CHECK(in_keys_view.last_modified_time() == MIN_DT);
+        const auto in_keys = in_keys_view.as_set();
+        std::set<int> keys_removed;
+        for (const auto key : in_keys.removed()) { keys_removed.insert(key.checked_as<int>()); }
+        CHECK(keys_removed == std::set<int>{1, 2});
+
+        const Value direct_keys_delta = capture_delta(in_keys_view);
+        const auto  direct_keys_removed = direct_keys_delta.view().as_bundle().at(1).as_set();
+        std::set<int> direct_keys_captured;
+        for (const auto key : direct_keys_removed.values()) {
+            direct_keys_captured.insert(key.checked_as<int>());
+        }
+        CHECK(direct_keys_captured == std::set<int>{1, 2});
+
+        // Aggregate capture_delta on the peered bundle input preserves both keyed withdrawals.
+        const Value agg_delta = capture_delta(in_view);
+        const auto  agg_bundle = agg_delta.view().as_bundle();
+        REQUIRE(agg_bundle.at(0).has_value());
+        const auto agg_book_set = agg_bundle.at(0).as_bundle().at(0).as_set();
+        std::set<int> agg_book_removed;
+        for (const auto key : agg_book_set.values()) {
+            agg_book_removed.insert(key.checked_as<int>());
+        }
+        CHECK(agg_book_removed == std::set<int>{1, 2});
+
+        REQUIRE(agg_bundle.at(1).has_value());
+        const auto agg_keys_set = agg_bundle.at(1).as_bundle().at(1).as_set();
+        std::set<int> agg_keys_removed;
+        for (const auto key : agg_keys_set.values()) {
+            agg_keys_removed.insert(key.checked_as<int>());
+        }
+        CHECK(agg_keys_removed == std::set<int>{1, 2});
+        CHECK_FALSE(agg_bundle.at(2).has_value());
+    };
+
+    SECTION("sampled clear") { verify(true); }
+    SECTION("move to unpublished producer") { verify(false); }
+}
+
+TEST_CASE("Idle forwarding output over a sparse non-peered bundle checks stamp before validity",
+          "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *scalar   = registry.ts(registry.register_scalar<int>("int32"));
+    constexpr std::size_t field_count = 16;
+
+    std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields;
+    std::vector<TSEndpointSchema> children;
+    fields.reserve(field_count);
+    children.reserve(field_count);
+    for (std::size_t i = 0; i < field_count; ++i) {
+        fields.emplace_back("f" + std::to_string(i), scalar);
+        children.push_back(TSEndpointSchema::peered(scalar));
+    }
+    const auto *bundle = registry.tsb("SparseWideBundle", fields);
+    const auto  endpoint = TSEndpointSchema::non_peered(bundle, std::move(children));
+    const auto  t0 = MIN_ST;
+    const auto  t1 = t0 + MIN_TD;
+    const auto  t2 = t1 + MIN_TD;
+
+    TSOutput last_prod{scalar};
+    REQUIRE(last_prod.view(t0).begin_mutation(t0).copy_value_from(Value{42}.view()));
+
+    TSOutput assembled{endpoint};
+    {
+        auto av0 = assembled.view(t0);
+        auto ab0 = av0.as_bundle();
+        ab0.at(field_count - 1).bind_forwarding_target_sampled(last_prod.view(t0));
+    }
+
+    TSOutput relay{TSEndpointSchema::peered(bundle)};
+    relay.view(t0).bind_forwarding_target_sampled(assembled.view(t0));
+
+    // Tick cycle: valid, modified, and exposes the final field delta.
+    auto r0 = relay.view(t0);
+    CHECK(r0.valid());
+    CHECK(r0.modified());
+    CHECK(r0.last_modified_time() == t0);
+    CHECK(r0.delta_value().has_value());
+
+    // Idle cycle: stamp mismatch rejects immediately without disturbing state.
+    auto r1 = relay.view(t1);
+    CHECK(r1.valid());
+    CHECK_FALSE(r1.modified());
+    CHECK(r1.last_modified_time() == t0);
+    CHECK_FALSE(r1.delta_value().has_value());
+
+    // In-place invalidation of the final field clears the forwarding output.
+    REQUIRE(last_prod.view(t2).begin_mutation(t2).invalidate());
+    auto r2 = relay.view(t2);
+    CHECK_FALSE(r2.valid());
+    CHECK_FALSE(r2.modified());
+    CHECK(r2.last_modified_time() == MIN_DT);
+    CHECK_FALSE(r2.delta_value().has_value());
+}
+
+TEST_CASE("Forwarded in-place window clear survives same-cycle round trip and same-target re-offer",
+          "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *window   = registry.tsw(integer, 2, 1);
+    const auto  t0       = MIN_ST;
+    const auto  t1       = t0 + MIN_TD;
+    const auto  t2       = t1 + MIN_TD;
+
+    SECTION("genuine in-place clear on the designated window preserves its tick and clock") {
+        TSOutput a{window};
+        {
+            auto av0 = a.view(t0);
+            av0.as_window().begin_mutation(t0).push(Value{1}.view());
+        }
+
+        TSOutput relay{TSEndpointSchema::peered(window)};
+        TSOutput downstream{TSEndpointSchema::peered(window)};
+        relay.view(t0).bind_forwarding_target(a.view(t0));
+        downstream.view(t0).bind_forwarding_target(relay.view(t0));
+
+        REQUIRE(a.view(t1).begin_mutation(t1).invalidate());
+
+        auto r1 = relay.view(t1);
+        CHECK_FALSE(r1.valid());
+        CHECK(r1.modified());
+        CHECK(r1.last_modified_time() == t1);
+        CHECK(r1.checkpoint_forwarding().last_modified_time == t1);
+
+        auto d1 = downstream.view(t1);
+        CHECK_FALSE(d1.valid());
+        CHECK(d1.modified());
+        CHECK(d1.last_modified_time() == t1);
+        CHECK(d1.checkpoint_forwarding().last_modified_time == t1);
+
+        // Next idle cycle is quiet.
+        CHECK_FALSE(relay.view(t2).modified());
+        CHECK_FALSE(downstream.view(t2).modified());
+    }
+
+    SECTION("same-cycle sampled round trip preserves a genuine in-place window clear") {
+        TSOutput a{window}, b{window};
+        {
+            auto av0 = a.view(t0);
+            av0.as_window().begin_mutation(t0).push(Value{1}.view());
+            auto bv0 = b.view(t0);
+            bv0.as_window().begin_mutation(t0).push(Value{2}.view());
+        }
+
+        TSOutput relay{TSEndpointSchema::peered(window)};
+        TSOutput downstream{TSEndpointSchema::peered(window)};
+        relay.view(t0).bind_forwarding_target(a.view(t0));
+        downstream.view(t0).bind_forwarding_target(relay.view(t0));
+
+        REQUIRE(a.view(t1).begin_mutation(t1).invalidate());
+        relay.view(t1).bind_forwarding_target_sampled(b.view(t1));
+        relay.view(t1).bind_forwarding_target_sampled(a.view(t1));
+
+        auto r1 = relay.view(t1);
+        CHECK_FALSE(r1.valid());
+        CHECK(r1.modified());
+        CHECK(r1.last_modified_time() == t1);
+        CHECK(r1.checkpoint_forwarding().last_modified_time == t1);
+
+        auto d1 = downstream.view(t1);
+        CHECK_FALSE(d1.valid());
+        CHECK(d1.modified());
+        CHECK(d1.last_modified_time() == t1);
+        CHECK(d1.checkpoint_forwarding().last_modified_time == t1);
+
+        CHECK_FALSE(relay.view(t2).modified());
+        CHECK_FALSE(downstream.view(t2).modified());
+    }
+
+    SECTION("plain same-target re-offer preserves a genuine in-place window clear") {
+        TSOutput a{window};
+        {
+            auto av0 = a.view(t0);
+            av0.as_window().begin_mutation(t0).push(Value{1}.view());
+        }
+
+        TSOutput relay{TSEndpointSchema::peered(window)};
+        TSOutput downstream{TSEndpointSchema::peered(window)};
+        relay.view(t0).bind_forwarding_target(a.view(t0));
+        downstream.view(t0).bind_forwarding_target(relay.view(t0));
+
+        REQUIRE(a.view(t1).begin_mutation(t1).invalidate());
+        relay.view(t1).bind_forwarding_target(a.view());
+
+        auto r1 = relay.view(t1);
+        CHECK_FALSE(r1.valid());
+        CHECK(r1.modified());
+        CHECK(r1.last_modified_time() == t1);
+        CHECK(r1.checkpoint_forwarding().last_modified_time == t1);
+
+        auto d1 = downstream.view(t1);
+        CHECK_FALSE(d1.valid());
+        CHECK(d1.modified());
+        CHECK(d1.last_modified_time() == t1);
+        CHECK(d1.checkpoint_forwarding().last_modified_time == t1);
+
+        CHECK_FALSE(relay.view(t2).modified());
+        CHECK_FALSE(downstream.view(t2).modified());
+    }
+}
+
+TEST_CASE("Activating and deactivating growing-list siblings updates waiting counts incrementally",
+          "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *scalar   = registry.ts(registry.register_scalar<int>("int32"));
+    const auto *list     = registry.tsl(scalar);
+    const auto  t0       = MIN_ST;
+    const auto  t1       = t0 + MIN_TD;
+    constexpr std::size_t count = 32;
+
+    TSOutput wide{list}, narrow{list};
+    {
+        auto wv = wide.view(t0);
+        wv.as_list().resize(count);
+        auto wl = wv.as_list();
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            REQUIRE(wl[i].begin_mutation(t0).copy_value_from(Value{static_cast<int>(i)}.view()));
+        }
+        auto nv = narrow.view(t0);
+        nv.as_list().resize(1);
+        auto nl = nv.as_list();
+        REQUIRE(nl[0].begin_mutation(t0).copy_value_from(Value{99}.view()));
+    }
+
+    RecordingNotifiable recorder;
+    MemoryUtils::ErasedOwner<> link_storage{detail::target_link_storage_plan_for(TSTypeKind::TSL)};
+    auto *link = detail::target_link_storage_access_for(TSTypeKind::TSL).get_mutable(link_storage.data());
+    REQUIRE(link != nullptr);
+    link->bind_sampled(*list, wide.view(t0), t0);
+
+    // Activate and deactivate all in-range positions: awaiting counts remain zero.
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        auto &child = link->child_node(nullptr, i);
+        link->make_active(&child, wide.data_view().indexed_child_at(i),
+                          detail::TSInputObservationKind::Value, &recorder);
+        CHECK_FALSE(child.awaiting_leaf);
+        CHECK_FALSE(link->state()->active_root()->awaiting_position);
+        CHECK(link->state()->active_root()->awaiting_child_count == 0);
+    }
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        auto &child = link->child_node(nullptr, i);
+        link->make_passive(&child);
+        CHECK_FALSE(link->state()->active_root()->awaiting_position);
+        CHECK(link->state()->active_root()->awaiting_child_count == 0);
+    }
+
+    // Bind narrow (size 1) and activate out-of-range positions 1..count-1.
+    link->bind_sampled(*list, narrow.view(t1), t1);
+    for (std::size_t i = 1; i < count; ++i)
+    {
+        auto &child = link->child_node(nullptr, i);
+        link->make_active(&child, TSDataView{}, detail::TSInputObservationKind::Value, &recorder);
+        CHECK(child.awaiting_leaf);
+        CHECK(child.awaiting_position);
+        CHECK(link->state()->active_root()->awaiting_position);
+        CHECK(link->state()->active_root()->awaiting_child_count == i);
+    }
+
+    // Deactivate out-of-range positions one by one: awaiting_child_count decrements
+    // cleanly and clears awaiting_position/awaiting_extent on the final child.
+    for (std::size_t i = count - 1; i >= 1; --i)
+    {
+        auto &child = link->child_node(nullptr, i);
+        link->make_passive(&child);
+        CHECK_FALSE(child.awaiting_leaf);
+        CHECK_FALSE(child.awaiting_position);
+        CHECK(link->state()->active_root()->awaiting_child_count == i - 1);
+        CHECK(link->state()->active_root()->awaiting_position == (i > 1));
+    }
+    CHECK(link->state()->active_root()->awaiting_extent ==
+          detail::TSInputTargetActiveNode::no_awaiting_extent);
 }
 
 TEST_CASE("TSInput shape casts return endpoint views for slot collections")
@@ -4093,5 +4892,321 @@ TEST_CASE("TSInput releases its activity before replacing its data", "[input][te
         set_output(lhs, 1, t1);
         CHECK(first.notified.empty());
         CHECK(second.notified == std::vector<DateTime>{t1});
+    }
+}
+
+TEST_CASE("Sampled target-link delta preserves storage stability and tracks cache metrics",
+          "[input][sampled][hgraph#2089]")
+{
+    using namespace hgraph;
+    auto       &registry      = TypeRegistry::instance();
+    const auto *integer       = registry.register_scalar<Int>("int");
+    const auto *ts_int        = registry.ts(integer);
+    const auto *list          = registry.tsl(ts_int, 2);
+    const auto *outer_list    = registry.tsl(list, 2);
+    const auto *outer_root    = registry.tsb("TargetLinkOuterRoot2089", {{"items", outer_list}});
+    const auto  outer_schema  = TSEndpointSchema::non_peered(
+        outer_root, {TSEndpointSchema::non_peered_list(outer_list, TSEndpointSchema::peered(list))});
+    const auto &outer_builder = TSInputBuilderFactory::checked_builder_for(*outer_root, outer_schema);
+
+    TSOutput       producer{*list};
+    TSInput        outer_a{outer_builder};
+    const DateTime t0 = MIN_ST;
+    const DateTime t1 = MIN_ST + MIN_TD;
+    const DateTime t2 = MIN_ST + 2 * MIN_TD;
+
+    const auto set_item = [](TSOutput &target, std::size_t index, Int val, DateTime time) {
+        auto view = target.view(time);
+        auto l    = view.as_list();
+        auto mut  = l[index].begin_mutation(time);
+        REQUIRE(mut.copy_value_from(Value{val}.view()));
+    };
+
+    // Sampled at t1 after the producer already ticked at t1: repeated reads,
+    // a held field across a second read, and self-comparison keep the
+    // link-owned capture alive and at the same address.
+    set_item(producer, 0, 1, t0);
+    set_item(producer, 1, 2, t0);
+
+    set_item(producer, 0, 10, t1);
+    {
+        auto oa_view  = outer_a.view(nullptr, t1);
+        auto oa_bund  = oa_view.as_bundle();
+        auto oa_items = oa_bund.field("items");
+        auto oa_list  = oa_items.as_list();
+        oa_list[0].bind_output_sampled(producer.view(t1), t1);
+    }
+
+    const Value k0{Int{0}};
+    const Value k1{Int{1}};
+    {
+        const auto d1       = outer_a.view(nullptr, t1).delta_value();
+        const auto entry    = d1.as_indexed().at(0).as_indexed().at(1).as_map().at(k0.view());
+        const auto f1       = entry.as_indexed().at(1);
+        const auto mod_map  = f1.as_map();
+        const auto v0       = mod_map.at(k0.view());
+        const auto f1_again = entry.as_indexed().at(1);
+        CHECK(f1_again.data() == f1.data());
+        CHECK(entry.compare(entry) == std::partial_ordering::equivalent);
+        REQUIRE(mod_map.contains(k0.view()));
+        CHECK(v0.checked_as<Int>() == 10);
+        REQUIRE(mod_map.contains(k1.view()));
+        CHECK(mod_map.at(k1.view()).checked_as<Int>() == 2);
+        CHECK(f1_again.as_map().at(k1.view()).checked_as<Int>() == 2);
+    }
+
+    // Repeated reads, held fields, and self-comparison on the same-cycle
+    // sampled path with a NaN leaf (non-reflexive equality) must also keep the
+    // capture stable and preserve unordered comparison.
+    {
+        const auto *dbl        = registry.register_scalar<double>("double");
+        const auto *ts_dbl     = registry.ts(dbl);
+        const auto *dbl_list   = registry.tsl(ts_dbl, 2);
+        const auto *dbl_outer  = registry.tsl(dbl_list, 2);
+        const auto *dbl_root   = registry.tsb("TargetLinkDblOuterRoot2089", {{"items", dbl_outer}});
+        const auto  dbl_schema = TSEndpointSchema::non_peered(
+            dbl_root, {TSEndpointSchema::non_peered_list(dbl_outer, TSEndpointSchema::peered(dbl_list))});
+        const auto &dbl_builder = TSInputBuilderFactory::checked_builder_for(*dbl_root, dbl_schema);
+
+        const auto set_dbl = [](TSOutput &target, std::size_t index, double val, DateTime time) {
+            auto view = target.view(time);
+            auto l    = view.as_list();
+            auto mut  = l[index].begin_mutation(time);
+            REQUIRE(mut.copy_value_from(Value{val}.view()));
+        };
+
+        TSOutput dbl_producer{*dbl_list};
+        TSInput  outer_nan{dbl_builder};
+        set_dbl(dbl_producer, 0, 1.5, t0);
+        set_dbl(dbl_producer, 1, 2.5, t0);
+        set_dbl(dbl_producer, 0, std::numeric_limits<double>::quiet_NaN(), t1);
+        {
+            auto v   = outer_nan.view(nullptr, t1);
+            auto b   = v.as_bundle();
+            auto iv  = b.field("items");
+            auto lst = iv.as_list();
+            lst[0].bind_output_sampled(dbl_producer.view(t1), t1);
+        }
+
+        const auto d_nan    = outer_nan.view(nullptr, t1).delta_value();
+        const auto entry    = d_nan.as_indexed().at(0).as_indexed().at(1).as_map().at(k0.view());
+        const auto f1       = entry.as_indexed().at(1);
+        const auto v0       = f1.as_map().at(k0.view());
+        const auto f1_again = entry.as_indexed().at(1);
+        CHECK(f1_again.data() == f1.data());
+        CHECK(std::isnan(v0.checked_as<double>()));
+        CHECK(f1_again.as_map().at(k1.view()).checked_as<double>() == 2.5);
+        CHECK(entry.compare(entry) == std::partial_ordering::unordered);
+    }
+
+    // Sampling at t2 (after producer's last_modified_time t1) caches the sampled
+    // delta on the link and reports its dynamic storage metrics.
+    TSInput outer_t2{outer_builder};
+    {
+        auto t2_view  = outer_t2.view(nullptr, t2);
+        auto t2_bund  = t2_view.as_bundle();
+        auto t2_items = t2_bund.field("items");
+        auto t2_list  = t2_items.as_list();
+        t2_list[0].bind_output_sampled(producer.view(t2), t2);
+    }
+    const auto before_cache = outer_t2.dynamic_storage_metrics();
+    const auto d_sampled_t2 = outer_t2.view(nullptr, t2).delta_value();
+    const auto a_entry      = d_sampled_t2.as_indexed().at(0).as_indexed().at(1).as_map().at(k0.view());
+    REQUIRE(a_entry.as_indexed().at(1).as_map().size() == 2);
+    const auto after_cache = outer_t2.dynamic_storage_metrics();
+    CHECK(after_cache.live_bytes > before_cache.live_bytes);
+    CHECK(after_cache.reserved_bytes >= after_cache.live_bytes);
+
+    // Comparing target-link deltas inside a parent TSL's modified map invokes
+    // target_link_delta_compare safely across sampled-cache and live target
+    // delta bindings inside noexcept hooks.
+    TSInput             outer_b{outer_builder};
+    TSOutput            other_producer{*list};
+    RecordingNotifiable obs_b;
+    {
+        auto ob_act = outer_b.view(&obs_b, t2);
+        auto ob_b   = ob_act.as_bundle();
+        ob_b.field("items").make_active();
+    }
+    {
+        auto ob_view  = outer_b.view(nullptr, t2);
+        auto ob_bund  = ob_view.as_bundle();
+        auto ob_items = ob_bund.field("items");
+        auto ob_list  = ob_items.as_list();
+        ob_list[0].bind_output(other_producer.view(t2));
+    }
+    set_item(other_producer, 0, 1, t2);
+    const auto outer_b_delta = outer_b.view(nullptr, t2).delta_value();
+    const auto b_entry       = outer_b_delta.as_indexed().at(0).as_indexed().at(1).as_map().at(k0.view());
+    CHECK(a_entry.compare(b_entry) == std::partial_ordering::unordered);
+    CHECK(a_entry.compare(a_entry) == std::partial_ordering::equivalent);
+
+    TSInput             outer_b_eq{outer_builder};
+    TSOutput            other_producer_eq{*list};
+    RecordingNotifiable obs_b_eq;
+    {
+        auto ob_act = outer_b_eq.view(&obs_b_eq, t2);
+        auto ob_b   = ob_act.as_bundle();
+        ob_b.field("items").make_active();
+    }
+    {
+        auto ob_view  = outer_b_eq.view(nullptr, t2);
+        auto ob_bund  = ob_view.as_bundle();
+        auto ob_items = ob_bund.field("items");
+        auto ob_list  = ob_items.as_list();
+        ob_list[0].bind_output(other_producer_eq.view(t2));
+    }
+    set_item(other_producer_eq, 0, 10, t2);
+    set_item(other_producer_eq, 1, 2, t2);
+    const auto outer_b_eq_delta = outer_b_eq.view(nullptr, t2).delta_value();
+    const auto b_entry_eq       = outer_b_eq_delta.as_indexed().at(0).as_indexed().at(1).as_map().at(k0.view());
+    CHECK(a_entry.compare(b_entry_eq) == std::partial_ordering::equivalent);
+}
+
+TEST_CASE("Mixed-topology fixed TSL supports iteration in both orders", "[ts_input][delta][hgraph#2089]")
+{
+    using namespace hgraph;
+    auto       &registry   = TypeRegistry::instance();
+    const auto *integer    = registry.register_scalar<Int>("int");
+    const auto *ts_int     = registry.ts(integer);
+    const auto *pair_list  = registry.tsl(ts_int, 2);
+    const auto *outer_list = registry.tsl(pair_list, 2);
+
+    const auto peered_child    = TSEndpointSchema::peered(pair_list);
+    const auto assembled_child = TSEndpointSchema::non_peered_list(pair_list, TSEndpointSchema::peered(ts_int));
+
+    const auto set_scalar = [](TSOutput &out, Int val, DateTime time) {
+        auto view = out.view(time);
+        auto mut  = view.begin_mutation(time);
+        REQUIRE(mut.copy_value_from(Value{val}.view()));
+    };
+    const auto set_pair_item = [](TSOutput &target, std::size_t index, Int val, DateTime time) {
+        auto view = target.view(time);
+        auto l    = view.as_list();
+        auto mut  = l[index].begin_mutation(time);
+        REQUIRE(mut.copy_value_from(Value{val}.view()));
+    };
+
+    const DateTime t0 = MIN_ST;
+    const DateTime t1 = MIN_ST + MIN_TD;
+    const DateTime t2 = MIN_ST + 2 * MIN_TD;
+    const Value    k0{Int{0}};
+    const Value    k1{Int{1}};
+
+    for (const bool peered_first : {true, false})
+    {
+        const auto *root_schema = registry.tsb(
+            peered_first ? "MixedFixedListRootPeeredFirst2089" : "MixedFixedListRootAssembledFirst2089",
+            {{"items", outer_list}});
+        const auto mixed_list_schema = peered_first
+                                           ? TSEndpointSchema::non_peered(
+                                                 outer_list, {peered_child, assembled_child})
+                                           : TSEndpointSchema::non_peered(
+                                                 outer_list, {assembled_child, peered_child});
+        const auto  root_endpoint = TSEndpointSchema::non_peered(root_schema, {mixed_list_schema});
+        const auto &builder       = TSInputBuilderFactory::checked_builder_for(*root_schema, root_endpoint);
+
+        TSInput             input{builder};
+        TSOutput            peered_out{*pair_list};
+        TSOutput            elem0_out{*ts_int};
+        TSOutput            elem1_out{*ts_int};
+        RecordingNotifiable observer;
+
+        {
+            auto act  = input.view(&observer, t0);
+            auto bund = act.as_bundle();
+            bund.field("items").make_active();
+        }
+        const std::size_t peered_idx    = peered_first ? 0 : 1;
+        const std::size_t assembled_idx = peered_first ? 1 : 0;
+        {
+            auto view        = input.view(nullptr, t0);
+            auto bund        = view.as_bundle();
+            auto items_v     = bund.field("items");
+            auto items       = items_v.as_list();
+            items[peered_idx].bind_output(peered_out.view(t0));
+            auto assembled_v = items[assembled_idx];
+            auto assembled   = assembled_v.as_list();
+            assembled[0].bind_output(elem0_out.view(t0));
+            assembled[1].bind_output(elem1_out.view(t0));
+        }
+
+        // Cycle 1: only slot 0 ticks.
+        if (peered_first)
+        {
+            set_pair_item(peered_out, 0, 11, t0);
+            set_pair_item(peered_out, 1, 22, t0);
+        }
+        else
+        {
+            set_scalar(elem0_out, 11, t0);
+            set_scalar(elem1_out, 22, t0);
+        }
+        {
+            const auto d0      = input.view(nullptr, t0).delta_value();
+            const auto mod_map = d0.as_indexed().at(0).as_indexed().at(1).as_map();
+            REQUIRE(mod_map.size() == 1);
+
+            std::vector<std::pair<Int, std::pair<Int, Int>>> iterated;
+            for (const auto [key, val] : mod_map.entries())
+            {
+                const auto inner = val.as_indexed().at(1).as_map();
+                iterated.emplace_back(key.checked_as<Int>(),
+                                      std::pair<Int, Int>{inner.at(k0.view()).checked_as<Int>(),
+                                                          inner.at(k1.view()).checked_as<Int>()});
+            }
+            REQUIRE(iterated.size() == 1);
+            CHECK(iterated[0] == std::pair<Int, std::pair<Int, Int>>{0, {11, 22}});
+        }
+
+        // Cycle 2: only slot 1 ticks.
+        if (peered_first)
+        {
+            set_scalar(elem0_out, 33, t1);
+            set_scalar(elem1_out, 44, t1);
+        }
+        else
+        {
+            set_pair_item(peered_out, 0, 33, t1);
+            set_pair_item(peered_out, 1, 44, t1);
+        }
+        {
+            const auto d1      = input.view(nullptr, t1).delta_value();
+            const auto mod_map = d1.as_indexed().at(0).as_indexed().at(1).as_map();
+            REQUIRE(mod_map.size() == 1);
+
+            std::vector<std::pair<Int, std::pair<Int, Int>>> iterated;
+            for (const auto [key, val] : mod_map.entries())
+            {
+                const auto inner = val.as_indexed().at(1).as_map();
+                iterated.emplace_back(key.checked_as<Int>(),
+                                      std::pair<Int, Int>{inner.at(k0.view()).checked_as<Int>(),
+                                                          inner.at(k1.view()).checked_as<Int>()});
+            }
+            REQUIRE(iterated.size() == 1);
+            CHECK(iterated[0] == std::pair<Int, std::pair<Int, Int>>{1, {33, 44}});
+        }
+
+        // Cycle 3: both slots tick.
+        set_pair_item(peered_out, 0, 55, t2);
+        set_pair_item(peered_out, 1, 66, t2);
+        set_scalar(elem0_out, 77, t2);
+        set_scalar(elem1_out, 88, t2);
+        {
+            const auto d2      = input.view(nullptr, t2).delta_value();
+            const auto mod_map = d2.as_indexed().at(0).as_indexed().at(1).as_map();
+            REQUIRE(mod_map.size() == 2);
+
+            std::vector<std::pair<Int, Int>> iter_vals;
+            for (const auto val : mod_map.values())
+            {
+                const auto inner = val.as_indexed().at(1).as_map();
+                iter_vals.emplace_back(inner.at(k0.view()).checked_as<Int>(),
+                                       inner.at(k1.view()).checked_as<Int>());
+            }
+            REQUIRE(iter_vals.size() == 2);
+            CHECK(iter_vals[0] == (peered_first ? std::pair<Int, Int>{55, 66} : std::pair<Int, Int>{77, 88}));
+            CHECK(iter_vals[1] == (peered_first ? std::pair<Int, Int>{77, 88} : std::pair<Int, Int>{55, 66}));
+        }
     }
 }

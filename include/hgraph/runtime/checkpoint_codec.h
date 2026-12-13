@@ -31,7 +31,12 @@ namespace hgraph
      * fixed header as one block that may be compressed. The checksum covers
      * the compressed bytes, so damage is found before a claimed length is
      * trusted. Version 4 adds independent pending node scheduler images.
-     * Version 5 adds keyed input activity and its selected key.
+     * Version 5 adds keyed input activity and its selected key, plus optional
+     * endpoint flag bit 12 (``ts_sampled_binding``, hgraph#2120) for bound
+     * forwarding aliases established by a sampled bind. Older version 5
+     * readers reject images carrying bit 12 as unknown endpoint flags rather
+     * than dropping sampled-bind state; this reader decodes existing images
+     * without bit 12 as unsampled binds.
      * Version 2, 3 and 4 images remain readable; 2 and 3 lack scheduler recovery.
      *
      * Cold path only. Nothing here is reachable from evaluation.

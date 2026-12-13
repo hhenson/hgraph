@@ -158,8 +158,10 @@ walk_forwarding_target_path(TSOutputView view,
  * reading such a boundary ticked whenever its owner evaluated, with no
  * change upstream (issues #769-#779).
  */
-inline void bind_input_to_source(TSInputView target,
-                                 const TSOutputView &source) {
+namespace detail {
+inline void bind_input_to_source_impl(TSInputView target,
+                                      const TSOutputView &source,
+                                      bool sample_when_running) {
   if (!target.is_bindable()) {
     throw std::logic_error("Nested graph input binding target must be a peered "
                            "child input endpoint");
@@ -169,35 +171,34 @@ inline void bind_input_to_source(TSInputView target,
     return;
   }
 
-  // During evaluation a changed boundary publishes a sample or withdrawal.
-  // Wiring and teardown only establish or detach the route.
-  const auto consumer = target.consumer_node();
-  if (consumer.valid() && consumer.started() && !consumer.is_stopping()) {
-    target.bind_output_sampled(source, target.evaluation_time());
-  } else if (source.bound()) {
+  if (sample_when_running) {
+    // During evaluation a changed boundary publishes a sample or withdrawal.
+    // Wiring and teardown only establish or detach the route.
+    const auto consumer = target.consumer_node();
+    if (consumer.valid() && consumer.started() && !consumer.is_stopping()) {
+      target.bind_output_sampled(source, target.evaluation_time());
+      return;
+    }
+  }
+  if (source.bound()) {
     target.bind_output(source);
   } else {
     target.unbind_output();
   }
 }
+}  // namespace detail
 
-/** Migrate an unchanged runtime-owned route without sampling its consumer. */
+inline void bind_input_to_source(TSInputView target,
+                                 const TSOutputView &source) {
+  detail::bind_input_to_source_impl(std::move(target), source, true);
+}
+
+/** Migrate an unchanged runtime-owned route without sampling its consumer,
+ *  even while the consumer is running (the plain/silent branch of
+ *  ``bind_input_to_source``). */
 inline void rebind_input_to_source_silent(TSInputView target,
                                           const TSOutputView &source) {
-  if (!target.is_bindable()) {
-    throw std::logic_error("Silent nested input rebind target must be a peered "
-                           "child input endpoint");
-  }
-  if (!source.bound()) {
-    if (target.bound()) {
-      target.unbind_output();
-    }
-    return;
-  }
-
-  if (!target.bound_to_source(source)) {
-    target.rebind_output_silent(source);
-  }
+  detail::bind_input_to_source_impl(std::move(target), source, false);
 }
 
 /** Sample a new or running child boundary, including loss of its source. */

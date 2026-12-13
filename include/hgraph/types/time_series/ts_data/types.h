@@ -164,6 +164,8 @@ namespace hgraph
         HGRAPH_EXPORT void notify_child_modified_slow(DateTime mutation_time) const;
         /** Propagate same-cycle child modification cancellation upward. */
         HGRAPH_EXPORT void notify_child_cancelled(DateTime mutation_time) const;
+        /** Reflect a plain child bind's timestamp upward without notifying observers (TS-14). */
+        HGRAPH_EXPORT void sync_child_modified_quiet(DateTime mutation_time) const;
 
         /** Node data pointer for a node-owned endpoint parent, or null otherwise. */
         [[nodiscard]] const void *parent_node_data() const noexcept
@@ -375,6 +377,13 @@ namespace hgraph
          */
         /** Exported: ``Out<TS<T>>::set``'s native fast path calls it from headers. */
         [[nodiscard]] HGRAPH_EXPORT bool record_modified(DateTime modified_time);
+        /** Advance ``last_modified_time`` without notifying observers (TS-14 plain bind).
+            A subsequent ``record_modified`` at the same timestamp still notifies once. */
+        [[nodiscard]] HGRAPH_EXPORT bool record_modified_quiet(DateTime modified_time) noexcept;
+
+        /** Negative sentinel stored in ``last_empty_delta_time`` while ``last_modified_time``
+            was advanced quietly without notifying observers. Cannot match any valid time. */
+        static constexpr DateTime quiet_modified_sentinel = DateTime{TimeDelta{-1}};
 
         DateTime last_modified_time{MIN_DT};
         // Explicit empty publication while valid, or the last clear of an

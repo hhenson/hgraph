@@ -214,11 +214,7 @@ namespace hgraph
 
         /** Establish a route without scheduling the consumer (TS-14). */
         void bind_output(const TSOutputView &output);
-        /**
-         * Rebind a runtime-owned route without scheduling its active consumer.
-         * The caller must separately schedule every key/value whose semantic
-         * input changed; this is only for migrating an unchanged endpoint.
-         */
+        /** Compatibility alias for ``bind_output``: plain binds are silent under TS-14. */
         void rebind_output_silent(const TSOutputView &output);
         /** Publish a running boundary change. An empty source withdraws the
             previous observation, as when a mapped key disappears. */

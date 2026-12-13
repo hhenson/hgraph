@@ -99,24 +99,31 @@ descendant is active and both producers are idle. Ordinary ticks still
 follow the individual path subscriptions. If the new producer lacks an
 active position or dictionary slot, the path stays active without a
 subscription there. A later move can attach it again. For a growing list,
-the link also marks the branches waiting for a position. A producer tick
-rechecks those branches and restores their subscriptions as positions
-return. If the returning position already has a value, the consumer wakes
-on that tick.
+the link also marks the branches waiting for a position, including when
+an in-place tail flush invalidates an active position on the same producer.
+Retries are gated on root list extent growth (or tail invalidation) so
+fixed-extent ticks skip reprojection. When the list grows back into range,
+the waiting branch restores its subscription; if the returning position
+already has a value, the consumer wakes on that tick.
 
-An explicit input bind is quiet, as is an explicit non-keyed detach.
-A running nested graph uses a sampled bind when its upstream source
-changes. An empty source in that operation withdraws the previous
-observation and preserves the original producer for a same-cycle return.
-See `TS-14`_ and `TS-15`_.
+An explicit input bind is quiet — including replaying a producer's current
+timestamp into an assembled parent without waking its observers — as is an
+explicit non-keyed detach. A running nested graph uses a sampled bind when
+its upstream source changes. An empty source in that operation withdraws the
+previous observation and preserves the original producer for a same-cycle
+return. See `TS-14`_ and `TS-15`_.
 
-When the follower loses a published value, it records the withdrawal on
-the link without marking it sampled. The stamp notifies observers and the
-assembled parent and keeps the cycle record available for a return to the
-original producer (P6). A keyed follower reports removals. A non-keyed
-follower reads unmodified with time *never* and contributes no entry to a
-fixed-list delta. This also applies to intermediate forwarding outputs,
-including later moves between unpublished producers.
+When a forwarding endpoint or follower loses a published value — whether
+through a move to an unpublished source or an explicit clear — it records
+the withdrawal on the link without marking it sampled. The stamp notifies
+observers and the assembled parent once and keeps the cycle record available
+for a return to the original producer (P6). A keyed input follower reports
+removals (TS-15). Forwarding outputs (keyed and non-keyed alike) and
+non-keyed followers read invalid, unmodified, with time *never* and no
+delta, including across later moves between unpublished producers and across
+checkpoint restore. Forwarding checkpoints also preserve whether a bound
+alias was established by a sampled bind so re-offering the same idle
+producer after restore stays quiet.
 See `TS-17`_, `REF-DICTIONARY-RETARGET`_ and `REF-WITHDRAWAL`_.
 
 The follower list is walked safely against change during the walk: a
@@ -198,14 +205,11 @@ its lifetime:
   the cycle after the removal, a saved ``REF`` to such a link reads invalid
   even while its producer lives on (`TS-23`_, `REF-EXPIRES`_; hgraph#2065).
   The check walks the link's container nesting, not the chain of links, so
-  it does not change P10.
-
-  *Known limitation* (hgraph#2119): `TS-11`_ keeps a removed child
-  readable for the rest of its removal cycle, but removing a from-``REF``
-  dictionary slot stops its link child at once (``TSDProxy::on_slot_removed``
-  calls ``stop_owned_ts_data_tree``), so the removed child already reads
-  unbound and invalid within the removal cycle. The next-cycle expiry above
-  is unaffected.
+  it does not change P10. Removing a from-``REF`` dictionary slot leaves its
+  child link bound through the removal cycle so `TS-11`_ reads still see it;
+  the link is stopped when the slot is re-inserted or erased, and
+  ``TSParentLink::notify_child_modified_slow`` rejects later-cycle producer
+  ticks against ``child_alive_at``.
 
 Two use-after-free shapes are required cases under ASan: a chain three links
 deep whose producer is destroyed, and a link that is stopped and whose
