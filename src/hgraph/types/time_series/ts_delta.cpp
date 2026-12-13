@@ -2596,6 +2596,73 @@ namespace hgraph
         }
     }
 
+    // An unpublished list can have positions, including below a fixed
+    // parent. Adjust storage only: TSLOutputView::resize would wake readers
+    // and would publish a valid empty list when the REF is cleared.
+    static void mirror_unpublished_extents(const TSInputView &source, const TSOutputView &target)
+    {
+        const auto &data = target.data_view();
+        const auto &ops = data.ops();
+        if (ops.kind != TSTypeKind::TSL && ops.kind != TSTypeKind::TSB) { return; }
+        const bool bound = source.bound();
+        if (ops.indexed_child_growth)
+        {
+            const auto size = bound ? source.as_list().size() : 0;
+            if (size != data.indexed_child_count())
+            {
+                data.as_list().resize(size, target.evaluation_time());
+                // With zero children a prior resize stamp alone would
+                // make this list valid. This move carries no value.
+                auto &tracking = *ops.mutable_tracking_impl(ops.context, data.mutable_data());
+                tracking.last_modified_time = tracking.last_empty_delta_time = MIN_DT;
+            }
+            const auto *element = data.schema()->element_ts();
+            if (element->kind != TSTypeKind::TSL && element->kind != TSTypeKind::TSB) { return; }
+        }
+        for (std::size_t i = 0; i < data.indexed_child_count(); ++i)
+        {
+            mirror_unpublished_extents(bound ? source.indexed_child_at(i) : TSInputView{}, target.indexed_child_at(i));
+        }
+    }
+
+    void detail::project_growing_list_keys(const TSInputView &source, const TSOutputView &target,
+                                           bool designation_changed)
+    {
+        if (!source.valid())
+        {
+            // TS-17 keeps a move between two vacant designations silent.
+            // Only the shape visible to an unchecked reader changes.
+            if (designation_changed && !target.valid())
+            {
+                mirror_unpublished_extents(source, target);
+                return;
+            }
+            // Withdraw the old payload, but preserve a bound producer's
+            // positions even under fixed parents. Resizing to zero would
+            // publish an empty list for a vacant producer.
+            const bool mirror_shape = source.bound() &&
+                (!target.schema()->is_unbounded_tsl() || source.as_list().size() != 0);
+            if (!mirror_shape || target.valid())
+            {
+                static_cast<void>(target.begin_mutation(target.evaluation_time()).invalidate());
+            }
+            if (mirror_shape)
+            {
+                reconcile_current_state(target, source, {TSCurrentReconcileScope::Full, false, true});
+            }
+            return;
+        }
+
+        // A sampled designation publishes every live child, including
+        // positions whose keys compare equal to the previous producer's.
+        const bool sampled = source.delta_is_sampled_rebind();
+        const auto scope = target.valid() && !sampled
+                               ? TSCurrentReconcileScope::Incremental : TSCurrentReconcileScope::Full;
+        reconcile_current_state(target, source, {scope, sampled, true});
+        if (!target.modified() && source.modified())
+            target.data_view().begin_mutation(target.evaluation_time()).mark_empty_delta();
+    }
+
     void reconcile_current_state(const TSOutputView &target, const TSInputView &source,
                                  TSCurrentReconcileOptions options)
     {

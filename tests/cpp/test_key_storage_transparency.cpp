@@ -1802,12 +1802,14 @@ namespace
     using WrappedList = Growing<Owned<Int>, false>;
     using PlainList = Growing<Int, false>;
 
+    template <bool Nested>
     struct SelectGrowing
     {
-        using Candidate = In<"a", WrappedList, InputActivity::Passive, InputValidity::Unchecked>;
+        using List = GrowingInput<Owned<Int>, false, Nested>;
+        using Candidate = In<"a", List, InputActivity::Passive, InputValidity::Unchecked>;
         static void eval(In<"pick", TS<Int>> pick, Candidate a,
-                         In<"b", WrappedList, InputActivity::Passive, InputValidity::Unchecked> b,
-                         Out<REF<WrappedList>> out)
+                         In<"b", List, InputActivity::Passive, InputValidity::Unchecked> b,
+                         Out<REF<List>> out)
         {
             if (pick.value() == 0) { out.set(TimeSeriesReference{}); }
             else { out.set(pick.value() == 1 ? a.base().reference() : b.base().reference()); }
@@ -1819,7 +1821,7 @@ namespace
         static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pick, Port<TS<Int>> a, Port<TS<Int>> b)
         {
             using Emit = GrowKeys<Owned<Int>, false, false>;
-            auto ref = wire<SelectGrowing>(w, pick, wire<Emit>(w, a), wire<Emit>(w, b));
+            auto ref = wire<SelectGrowing<false>>(w, pick, wire<Emit>(w, a), wire<Emit>(w, b));
             return wire<ReadGrowingKeys<Int, false, false>>(w, ref);
         }
     };
@@ -1872,7 +1874,7 @@ namespace
         static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pick, Port<TS<Int>> a, Port<TS<Int>> b,
                                      Port<TS<Int>> pulse)
         {
-            auto ref = wire<SelectGrowing>(w, pick, wire<EmitGrowingSample>(w, a), wire<EmitGrowingSample>(w, b));
+            auto ref = wire<SelectGrowing<false>>(w, pick, wire<EmitGrowingSample>(w, a), wire<EmitGrowingSample>(w, b));
             return wire<ObserveGrowingSample>(w, ref, pulse);
         }
     };
@@ -1916,6 +1918,36 @@ namespace
         static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> publish, Port<TS<Int>> pulse)
         {
             return wire<ObserveGrowingExtent<Nested>>(w, wire<ResizeBeforePublication<Nested>>(w, publish), pulse);
+        }
+    };
+
+    template <bool Nested>
+    struct ObserveSelectedExtent
+    {
+        using Items = In<"items", GrowingInput<Int, false, Nested>, InputActivity::Active, InputValidity::Unchecked>;
+
+        static void eval(Items input, In<"pulse", TS<Int>>, Out<TS<Int>> out)
+        {
+            auto &&items = growing_list<Nested>(input);
+            if (!items.valid())
+            {
+                CHECK_FALSE(items.modified());
+                if (items.size() == 0) { CHECK_FALSE(items.size_modified().has_value()); }
+                for (std::size_t i = 0; i < items.size(); ++i) { CHECK_FALSE(items[i].valid()); }
+            }
+            out.set(items.valid() ? -1 : static_cast<Int>(items.size()));
+        }
+    };
+
+    template <bool Nested>
+    struct SelectedExtentGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pick, Port<TS<Int>> live,
+                                     Port<TS<Bool>> publish, Port<TS<Int>> pulse)
+        {
+            auto ref = wire<SelectGrowing<Nested>>(w, pick, wire<GrowKeys<Owned<Int>, false, Nested>>(w, live),
+                                                   wire<ResizeBeforePublication<Nested>>(w, publish));
+            return wire<ObserveSelectedExtent<Nested>>(w, ref, pulse);
         }
     };
 
@@ -1989,6 +2021,25 @@ TEST_CASE("Growing key conversion withdraws a vacant or empty REF before the nex
                                                         values<Int>(none, none, none, 2, none, none),
                                                         values<Int>(1, 2, 3, 4, 5, 6)),
                  values<Int>(1, -1, -1, 3, -1, 1));
+}
+
+TEST_CASE("Clearing a REF silently withdraws the converted list's unpublished positions",
+          "[key_storage_transparency]")
+{
+    stdlib::register_standard_operators();
+    const auto pick = values<Int>(1, 2, none, 0, none, 2, none, none);
+    const auto live = values<Int>(1);
+    const auto publish = values<Bool>(false, none, none, none, none, none, none, true);
+    // Observe the extent during the move, the held interval and the clear.
+    const auto pulse = values<Int>(1, 2, 3, 4, 5, 6, 7, 8);
+    const auto expected = values<Int>(-1, 2, 2, 0, 0, 2, 2, -1);
+    CHECK_OUTPUT(testing::eval_node<SelectedExtentGraph<false>>(pick, live, publish, pulse), expected);
+    CHECK_OUTPUT(testing::eval_node<SelectedExtentGraph<true>>(pick, live, publish, pulse), expected);
+    // Switching between an empty designation and an unpublished producer
+    // must not itself wake a value reader.
+    const auto wakes = values<Int>(-1, 2, none, none, none, none, none, -1);
+    CHECK_OUTPUT(testing::eval_node<SelectedExtentGraph<false>>(pick, live, publish, values<Int>(1)), wakes);
+    CHECK_OUTPUT(testing::eval_node<SelectedExtentGraph<true>>(pick, live, publish, values<Int>(1)), wakes);
 }
 
 TEST_CASE("Growing key conversion samples equal REF children even when a sibling changes",

@@ -10,6 +10,7 @@
 #include <hgraph/types/subgraph_wiring.h>
 #include <hgraph/types/time_series/ts_input/impl/reference_publication.h>
 #include <hgraph/types/detail/reference_child_projection.h>
+#include <hgraph/types/time_series/ts_delta.h>
 #include <hgraph/util/scope.h>
 
 #include <algorithm>
@@ -1378,6 +1379,20 @@ PreparedChildResult PreparedGraph::finish_child(
 }
 
 namespace {
+// A move between unpublished producers is silent at the value input.
+// Observe the REF itself as well so its new extent is visible immediately.
+struct GrowingListRefProjection {
+  static constexpr auto name = "growing_list_ref_projection";
+  using Designation = In<"designation", REF<TsVar<"S">>, InputValidity::Unchecked>;
+  using Observed = In<"observed", TsVar<"S">, InputActivity::Active, InputValidity::Unchecked>;
+  using Target = Out<TsVar<"T">>;
+  using signature_args = std::tuple<Designation, Observed, TypeArg<"target", TsVar<"T">>, Target>;
+
+  static void eval(Designation designation, Observed observed, Target out) {
+    detail::project_growing_list_keys(observed.base(), out, designation.modified() || !designation.valid());
+  }
+};
+
 // ``value_consumer`` is true while the declared input being adapted asks for
 // a value: it is cleared once adaptation descends inside a declared REF, so a
 // reference-constructing node keeps its children's reference identity.
@@ -1474,6 +1489,7 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
   // selecting a converter. The edge still installs the from-REF binding
   // and follows retargets (#649). Structural sources adapt child by child
   // so a mixed bundle can retain a declared REF on another path.
+  const auto *declared_schema = source.schema;
   if (consumes_value && !source.is_structural_source() &&
       source.schema != nullptr && source.schema->kind == TSTypeKind::REF) {
     source = value_consumer_source(std::move(source));
@@ -1504,6 +1520,12 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
       input_schema != source.schema &&
       time_series_schema_equivalent(input_schema, source.schema) &&
       !TSOutput::binding_compatible(source.schema, *input_schema);
+  if (growing_key_projection && declared_schema != source.schema) {
+    source.schema = declared_schema;
+    const Port<void> ref{w, source};
+    return wire<GrowingListRefProjection>(w, arg<"designation">(ref), arg<"observed">(ref),
+                                         arg<"target">(TypeCarrier::of_ts(input_schema))).erased();
+  }
   if (growing_key_projection || ((nominal_upcast || keyed_nominal_upcast) &&
       !time_series_value_equivalent(input_schema, source.schema))) {
     WiringArg arg;

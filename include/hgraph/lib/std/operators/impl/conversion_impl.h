@@ -447,34 +447,7 @@ namespace hgraph::stdlib
         static void eval(In<"ts", TsVar<"S">, InputActivity::Active, InputValidity::Unchecked> ts,
                          Out<TsVar<"__out__">> out)
         {
-            const auto &target = static_cast<const TSOutputView &>(out);
-            if (!ts.valid())
-            {
-                // Withdraw the old payload, but preserve a bound producer's
-                // positions even under fixed parents. Resizing to zero would
-                // publish an empty list for a vacant producer.
-                const auto &source = ts.base();
-                const bool mirror_shape = source.bound() &&
-                    (!target.schema()->is_unbounded_tsl() || source.as_list().size() != 0);
-                if (!mirror_shape || target.valid())
-                {
-                    static_cast<void>(target.begin_mutation(target.evaluation_time()).invalidate());
-                }
-                if (mirror_shape)
-                {
-                    reconcile_current_state(target, source, {TSCurrentReconcileScope::Full, false, true});
-                }
-                return;
-            }
-
-            // A sampled designation publishes every live child, including
-            // positions whose keys compare equal to the previous producer's.
-            const bool sampled = ts.base().delta_is_sampled_rebind();
-            const auto scope = target.valid() && !sampled
-                                   ? TSCurrentReconcileScope::Incremental : TSCurrentReconcileScope::Full;
-            reconcile_current_state(target, ts.base(), {scope, sampled, true});
-            if (!target.modified() && ts.modified())
-                target.data_view().begin_mutation(target.evaluation_time()).mark_empty_delta();
+            hgraph::detail::project_growing_list_keys(ts.base(), out, false);
         }
     };
 
