@@ -2435,20 +2435,26 @@ TEST_CASE("Growing-list recovery gates retries on extent changes", "[forwarding-
     auto    items = root.as_list();
     auto    pos1  = items[1];
     pos1.make_active();
-    const auto route = root.prepare_child_route(1);
-    REQUIRE(route.route != nullptr);
-    const auto *active_root = route.route->parent;
-    REQUIRE(active_root != nullptr);
-    CHECK(active_root->awaiting_extent ==
+    RecordingNotifiable link_recorder;
+    MemoryUtils::ErasedOwner<> link_storage{detail::target_link_storage_plan_for(TSTypeKind::TSL)};
+    auto *direct_link = detail::target_link_storage_access_for(TSTypeKind::TSL).get_mutable(link_storage.data());
+    REQUIRE(direct_link != nullptr);
+    direct_link->bind_sampled(*list, wide.view(t0), t0);
+    auto &direct_pos1 = direct_link->child_node(nullptr, 1);
+    direct_link->make_active(&direct_pos1, wide.data_view().indexed_child_at(1),
+                             detail::TSInputObservationKind::Value, &link_recorder);
+    REQUIRE(direct_link->state()->active_root() != nullptr);
+    CHECK(direct_link->state()->active_root()->awaiting_extent ==
           detail::TSInputTargetActiveNode::no_awaiting_extent);
     REQUIRE(recorder.notified.empty());
 
     // Retarget to shorter list: position 1 waits at extent 1.
     relay.view(t1).bind_forwarding_target_sampled(narrow.view(t1));
+    direct_link->bind_sampled(*list, narrow.view(t1), t1);
     CHECK(recorder.notified == std::vector<DateTime>{t1});
     CHECK_FALSE(pos1.borrowed_ref(t1).valid());
-    CHECK(active_root->awaiting_position);
-    CHECK(active_root->awaiting_extent == 1);
+    CHECK(direct_link->state()->active_root()->awaiting_position);
+    CHECK(direct_link->state()->active_root()->awaiting_extent == 1);
 
     // Same-extent tick keeps position 1 quiet and gated at extent 1.
     {
@@ -2457,8 +2463,8 @@ TEST_CASE("Growing-list recovery gates retries on extent changes", "[forwarding-
         REQUIRE(nl[0].begin_mutation(t2).copy_value_from(Value{31}.view()));
     }
     CHECK(recorder.notified == std::vector<DateTime>{t1});
-    CHECK(active_root->awaiting_position);
-    CHECK(active_root->awaiting_extent == 1);
+    CHECK(direct_link->state()->active_root()->awaiting_position);
+    CHECK(direct_link->state()->active_root()->awaiting_extent == 1);
 
     // Growing the list past extent 1 reattaches position 1 and delivers its value and next tick.
     {
@@ -2468,8 +2474,8 @@ TEST_CASE("Growing-list recovery gates retries on extent changes", "[forwarding-
         REQUIRE(nl[1].begin_mutation(t3).copy_value_from(Value{40}.view()));
     }
     CHECK(recorder.notified == std::vector<DateTime>{t1, t3});
-    CHECK_FALSE(active_root->awaiting_position);
-    CHECK(active_root->awaiting_extent ==
+    CHECK_FALSE(direct_link->state()->active_root()->awaiting_position);
+    CHECK(direct_link->state()->active_root()->awaiting_extent ==
           detail::TSInputTargetActiveNode::no_awaiting_extent);
     CHECK(pos1.borrowed_ref(t3).valid());
     CHECK(pos1.borrowed_ref(t3).value().checked_as<int>() == 40);
