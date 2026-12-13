@@ -328,7 +328,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 else if (key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
                 {
                     Value adapted = materialize_key_as(key_binding_, key, "TSSSlotStorage::insert_key_move");
-                    result        = keys_.insert_move(const_cast<void *>(adapted.view().data()));
+                    result = keys_.insert(adapted.view());
                 }
                 else
                 {
@@ -784,7 +784,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 {
                     Value adapted = materialize_key_as(key_binding_, key, "TSDSlotStorage::insert_key_move");
                     reset_retained_child_before_insert(adapted.view(), modified_time);
-                    result = keys_.insert_move(const_cast<void *>(adapted.view().data()));
+                    result = keys_.insert(adapted.view());
                 }
                 else
                 {

@@ -102,8 +102,8 @@ namespace hgraph
         {
             // Unset indirect handle: never invent a plain default key.
             if (!target_indirect) { return false; }
-            out.owned.emplace(target_binding);
-            out.view = out.owned->view();
+            out.owned.emplace(*target_binding.record());
+            out.view = ValueView{target_binding, std::as_const(*out.owned).data()};
             return true;
         }
 
@@ -114,8 +114,12 @@ namespace hgraph
             return true;
         }
 
-        out.owned.emplace(target_binding, concrete);
-        out.view = out.owned->view();
+        // Value may choose a different owning representation. A lookup
+        // against raw storage needs the store's exact binding instead.
+        out.owned.emplace(*target_binding.record());
+        target_binding.ops_ref().copy_assign_from(
+            target_binding, out.owned->data(), concrete.binding(), concrete.data());
+        out.view = ValueView{target_binding, std::as_const(*out.owned).data()};
         return true;
     }
 
@@ -192,7 +196,7 @@ namespace hgraph
         else
         {
             mode_ = Mode::MaterializeSlot;
-            cache_ = std::make_unique<ValueSlotStore>(MemoryUtils::plan_for<Value>());
+            cache_ = std::make_unique<ValueSlotStore>(target_binding_.checked_plan());
             reserve(slot_capacity);
         }
     }
@@ -240,11 +244,22 @@ namespace hgraph
             }
         }
 
-        if (!cache_) { cache_ = std::make_unique<ValueSlotStore>(MemoryUtils::plan_for<Value>()); }
+        if (!cache_) { cache_ = std::make_unique<ValueSlotStore>(target_binding_.checked_plan()); }
         if (slot >= cache_->slot_capacity()) { cache_->reserve_to(slot + 1); }
-        if (const auto *key = cache_->try_value<Value>(slot)) { return key->view(); }
-        const auto &key = cache_->construct_at<Value>(slot, materialize_key_as(target_binding_, source_key, "SlotKeyAdapter"));
-        return key.view();
+        if (!cache_->has_slot(slot))
+        {
+            const auto concrete = source_key.concrete();
+            cache_->construct_at(slot);
+            auto rollback = make_scope_exit([&]() noexcept { cache_->destroy_at(slot); });
+            // Unset indirect handles already have their default representation.
+            if (!concrete.schema()->is_indirect())
+            {
+                target_binding_.ops_ref().copy_assign_from(
+                    target_binding_, cache_->value_memory(slot), concrete.binding(), concrete.data());
+            }
+            rollback.release();
+        }
+        return ValueView{target_binding_, std::as_const(*cache_).value_memory(slot)};
     }
 
     bool SlotKeyAdapter::convert_lookup(ConvertedKeyView &out, const ValueView &lookup_key) const
@@ -271,7 +286,10 @@ namespace hgraph
         result.reserved_bytes += sizeof(ValueSlotStore);
         for (std::size_t i = 0; i < cache_->slot_capacity(); ++i)
         {
-            if (const auto *key = cache_->try_value<Value>(i)) { result += key->dynamic_storage_metrics(); }
+            if (cache_->has_slot(i))
+            {
+                result += target_binding_.ops_ref().dynamic_storage_metrics(cache_->value_memory(i));
+            }
         }
         return result;
     }
@@ -1932,7 +1950,9 @@ namespace hgraph
                 for (const auto &[key, value] : map_kv_range<Surface>(context, memory))
                 {
                     const auto key_hash = key.hash();
-                    const auto val_hash = value.has_value() ? value.hash() : std::size_t{0};
+                    constexpr std::size_t unset_hash = Surface == AdapterMapSurface::Live
+                        ? 0x9e3779b97f4a7c15ULL : std::size_t{0};
+                    const auto val_hash = value.has_value() ? value.hash() : unset_hash;
                     result ^= combine_hash(key_hash, val_hash);
                 }
                 return result;

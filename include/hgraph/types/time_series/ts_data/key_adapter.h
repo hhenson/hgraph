@@ -11,8 +11,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <memory>
+#include <optional>
 
 namespace hgraph
 {
@@ -29,8 +29,8 @@ namespace hgraph
      *  Non-copyable and non-movable so ``view`` may safely borrow ``owned``. */
     struct ConvertedKeyView
     {
-        ValueView            view{};
-        std::optional<Value> owned{};
+        ValueView                          view{};
+        std::optional<Value::storage_type> owned{};
 
         ConvertedKeyView() = default;
         ConvertedKeyView(const ConvertedKeyView &) = delete;
@@ -83,7 +83,7 @@ namespace hgraph
      *   ``concrete()`` payloads in place and reject unset handles without
      *   inventing a plain default key.
      * - ``MaterializeSlot``: plain -> indirect or indirect -> different
-     *   indirect; cache materialized ``Value``s per slot synced with source
+     *   indirect; cache materialized keys per slot synced with source
      *   slot capacity and erase/clear events so returned ``ValueView``s remain
      *   stable across reads in the same cycle.
      */

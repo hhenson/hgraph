@@ -1222,3 +1222,17 @@ TEST_CASE("A borrowed map child keeps its physical binding when keys and values 
     check.operator()<Int, Owned<Int>>();
     check.operator()<Owned<Int>, Int>();
 }
+
+TEST_CASE("An adapted dictionary with an unpublished child hashes like its owned value",
+          "[key_storage_transparency]")
+{
+    TSOutput source{schema_descriptor<TSD<Int, TS<Int>>>::ts_meta()};
+    auto output = source.view(MIN_ST);
+    const Value key{Int{3}};
+    static_cast<void>(output.as_dict().begin_mutation(MIN_ST).at(key.view()));
+    const auto adapted = output.binding_for(*schema_descriptor<TSD<Owned<Int>, TS<Int>>>::ts_meta());
+    const auto observed = adapted.data_view().value();
+    const Value retained{observed};
+    REQUIRE(observed.as_map().size() == 1);
+    CHECK(observed.hash() == retained.view().hash());
+}
