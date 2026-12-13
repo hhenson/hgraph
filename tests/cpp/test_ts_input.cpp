@@ -4133,7 +4133,8 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     {
         auto oa_view = outer_a.view(nullptr, t1);
         auto oa_bund = oa_view.as_bundle();
-        auto oa_list = oa_bund.field("items").as_list();
+        auto oa_items = oa_bund.field("items");
+        auto oa_list  = oa_items.as_list();
         oa_list[0].bind_output_sampled(producer.view(t1), t1);
     }
 
@@ -4164,7 +4165,8 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     {
         auto t2_view = outer_t2.view(nullptr, t2);
         auto t2_bund = t2_view.as_bundle();
-        auto t2_list = t2_bund.field("items").as_list();
+        auto t2_items = t2_bund.field("items");
+        auto t2_list  = t2_items.as_list();
         t2_list[0].bind_output_sampled(producer.view(t2), t2);
     }
     const auto before_cache = outer_t2.dynamic_storage_metrics();
@@ -4190,7 +4192,8 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     {
         auto ob_view = outer_b.view(nullptr, t2);
         auto ob_bund = ob_view.as_bundle();
-        auto ob_list = ob_bund.field("items").as_list();
+        auto ob_items = ob_bund.field("items");
+        auto ob_list  = ob_items.as_list();
         ob_list[0].bind_output(other_producer.view(t2));
     }
     set_item(other_producer, 0, 1, t2);
