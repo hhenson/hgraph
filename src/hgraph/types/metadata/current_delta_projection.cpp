@@ -139,9 +139,7 @@ namespace hgraph::ts_data_detail
         {
             if (a == b) return true;
             if (!a || !b) return false;
-            const auto &p = self(c);
-            if constexpr (S == Surface::Removed) return true;
-            else if constexpr (S == Surface::Bundle)
+            if constexpr (S == Surface::Bundle)
             {
                 auto right = fields(c, b).begin();
                 for (const auto &field : fields(c, a))
@@ -150,8 +148,9 @@ namespace hgraph::ts_data_detail
                     ++right;
                 }
             }
-            else
+            else if constexpr (S != Surface::Removed)
             {
+                const auto &p = self(c);
                 if (p.map_ops.size(c, a) != p.map_ops.size(c, b)) return false;
                 if constexpr (S == Surface::Keys)
                 {
@@ -227,8 +226,8 @@ namespace hgraph::ts_data_detail
             };
             ops.owning_type_impl = [](const void *c, ValueTypeRef) {
                 if constexpr (S == Surface::Bundle) return self(c).owner;
-                if constexpr (S == Surface::Map) return self(c).map_owner;
-                return self(c).keys_owner;
+                else if constexpr (S == Surface::Map) return self(c).map_owner;
+                else return self(c).keys_owner;
             };
             ops.copy_construct_view_impl = [](const void *c, const ValueTypeRef &dest, void *dst, const void *m) {
                 auto v = own<S>(c, m);
