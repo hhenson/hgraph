@@ -255,6 +255,8 @@ namespace hgraph
                     .apply_delta_impl          = &ts_data_detail::apply_delta_tss,
                     .to_python_impl            = &python_ops_detail::forwarder<&PythonOps::TSData::proxy_key_set_to_python>::call,
                     .delta_to_python_impl      = &python_ops_detail::forwarder<&PythonOps::TSData::proxy_key_set_delta_to_python>::call,
+                    .value_as_delta_to_python_impl =
+                        &python_ops_detail::forwarder<&PythonOps::TSData::proxy_key_set_value_as_delta_to_python>::call,
                 };
                 key_set_ts_ops.size_impl                      = &set_size<TSDProxySetSurface::Live>;
                 key_set_ts_ops.slot_capacity_impl             = &slot_capacity;
