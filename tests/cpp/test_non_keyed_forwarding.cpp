@@ -4,6 +4,7 @@
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/runtime/nested_bindings.h>
 #include <hgraph/types/generated.h>
+#include <hgraph/types/node_delta_builders.h>
 #include <hgraph/types/time_series/ts_delta.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -468,5 +469,155 @@ namespace
                                                       values<Bool>(false, true), values<Int>(5, 6)),
                      values<Str>(Str{"{\"removed\": [], \"modified\": {\"0\": 1, \"1\": 5}}"}, Str{"{\"removed\": [], \"modified\": {\"1\": 6}}"},
                                  Str{"{\"removed\": [], \"modified\": {\"0\": 3}}"}));
+    }
+
+    template <typename Child> struct SelectedReferenceListOf
+    {
+        static void eval(In<"select_right", TS<Bool>> select_right,
+                         In<"left", Child, InputActivity::Passive, InputValidity::Unchecked> left,
+                         In<"right", Child, InputActivity::Passive, InputValidity::Unchecked> right,
+                         In<"sibling", Child, InputActivity::Passive, InputValidity::Unchecked> sibling,
+                         Out<TSL<REF<Child>, 2>> out)
+        {
+            out[0].set(select_right.value() ? right.base().reference() : left.base().reference());
+            out[1].set(sibling.base().reference());
+        }
+    };
+
+    template <typename Child> struct SelectedListOfDeltaJson
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<Child> left, Port<Child> right, Port<TS<Bool>> select_right,
+                                     Port<Child> sibling)
+        {
+            const auto items = wire<SelectedReferenceListOf<Child>>(w, select_right, left, right, sibling);
+            return wire<stdlib::to_json>(w, items, Bool{true}).template as<TS<Str>>();
+        }
+    };
+
+    template <typename Child> struct SelectedReferenceBundleOf
+    {
+        using PairRef = UnNamedTSB<Field<"child", REF<Child>>, Field<"sibling", REF<N>>>;
+
+        static void eval(In<"select_right", TS<Bool>> select_right,
+                         In<"left", Child, InputActivity::Passive, InputValidity::Unchecked> left,
+                         In<"right", Child, InputActivity::Passive, InputValidity::Unchecked> right,
+                         In<"sibling", N, InputActivity::Passive, InputValidity::Unchecked> sibling,
+                         Out<PairRef> out)
+        {
+            out.template field<"child">().set(
+                select_right.value() ? right.base().reference() : left.base().reference());
+            out.template field<"sibling">().set(sibling.reference());
+        }
+    };
+
+    struct InspectSampledListAndBundleDelta
+    {
+        using PairList   = TSL<N, 2>;
+        using PairBund   = UnNamedTSB<Field<"num", N>, Field<"text", TS<Str>>>;
+        using ParentList = TSL<PairList, 2>;
+        using ParentBund = UnNamedTSB<Field<"child", PairBund>, Field<"sibling", N>>;
+
+        static Port<N> compose(Wiring &w, Port<PairList> left_list, Port<PairList> right_list,
+                               Port<PairBund> left_bund, Port<PairBund> right_bund,
+                               Port<TS<Bool>> select_right, Port<PairList> sibling_list, Port<N> sibling_num)
+        {
+            struct ReadDeltas
+            {
+                static void eval(In<"lists", ParentList> lists, In<"bund", ParentBund> bund, Out<N> out)
+                {
+                    Int total{0};
+                    const Value k0{Int{0}};
+                    const Value k1{Int{1}};
+                    const auto list_delta = lists.delta_value().as_indexed();
+                    const auto mod_map    = list_delta.at(1).as_map();
+                    if (mod_map.contains(k0.view()))
+                    {
+                        const auto child_mod = mod_map.at(k0.view()).as_indexed().at(1).as_map();
+                        if (child_mod.contains(k0.view())) { total += child_mod.at(k0.view()).template checked_as<Int>(); }
+                        if (child_mod.contains(k1.view())) { total += child_mod.at(k1.view()).template checked_as<Int>(); }
+                    }
+                    const auto bund_delta = bund.delta_value().as_indexed();
+                    if (bund_delta.element_valid(0))
+                    {
+                        const auto child_bund = bund_delta.at(0).as_indexed();
+                        if (child_bund.element_valid(0)) { total += child_bund.at(0).template checked_as<Int>(); }
+                    }
+                    if (bund_delta.element_valid(1))
+                    {
+                        total += bund_delta.at(1).template checked_as<Int>();
+                    }
+                    out.set(total);
+                }
+            };
+
+            const auto ref_list = wire<SelectedReferenceListOf<PairList>>(w, select_right, left_list, right_list, sibling_list);
+            const auto ref_bund = wire<SelectedReferenceBundleOf<PairBund>>(w, select_right, left_bund, right_bund, sibling_num);
+            return wire<ReadDeltas>(w, ref_list.template as<ParentList>(), ref_bund.template as<ParentBund>());
+        }
+    };
+
+    TEST_CASE("Sampled list, growing-list, bundle, dict and set children keep delta values in TSL and TSB deltas",
+              "[non-keyed-forwarding][hgraph#2089]")
+    {
+        using namespace std::string_literals;
+        stdlib::register_standard_operators();
+
+        using FixedChild = TSL<N, 2>;
+        CHECK_OUTPUT(
+            eval_node<SelectedListOfDeltaJson<FixedChild>>(
+                values<Value>(list_delta<N>({{0, 1}, {1, 2}})),
+                values<Value>(list_delta<N>({{0, 10}, {1, 20}}), list_delta<N>({{0, 11}})),
+                values<Bool>(false, true),
+                values<Value>(list_delta<N>({{0, 3}, {1, 4}}), list_delta<N>({{0, 5}, {1, 6}}))),
+            values<Str>(
+                Str{"{\"removed\": [], \"modified\": {\"0\": {\"removed\": [], \"modified\": {\"0\": 1, \"1\": 2}}, \"1\": {\"removed\": [], \"modified\": {\"0\": 3, \"1\": 4}}}}"},
+                Str{"{\"removed\": [], \"modified\": {\"0\": {\"removed\": [], \"modified\": {\"0\": 11, \"1\": 20}}, \"1\": {\"removed\": [], \"modified\": {\"0\": 5, \"1\": 6}}}}"}));
+
+        using GrowingChild = TSL<N>;
+        CHECK_OUTPUT(
+            eval_node<SelectedListOfDeltaJson<GrowingChild>>(
+                values<Value>(dynamic_list_delta<N>({{0, 1}, {1, 2}}, {}, std::size_t{2})),
+                values<Value>(dynamic_list_delta<N>({{0, 7}, {1, 8}}, {}, std::size_t{2})),
+                values<Bool>(false, true),
+                values<Value>(dynamic_list_delta<N>({{0, 3}}, {}, std::size_t{1}),
+                              dynamic_list_delta<N>({{0, 4}}, {}, std::size_t{1}))),
+            values<Str>(
+                Str{"{\"removed\": [], \"modified\": {\"0\": {\"removed\": [], \"modified\": {\"0\": 1, \"1\": 2}, \"size_modified\": 2}, \"1\": {\"removed\": [], \"modified\": {\"0\": 3}, \"size_modified\": 1}}}"},
+                Str{"{\"removed\": [], \"modified\": {\"0\": {\"removed\": [], \"modified\": {\"0\": 7, \"1\": 8}, \"size_modified\": 2}, \"1\": {\"removed\": [], \"modified\": {\"0\": 4}}}}"}));
+
+        using DictChild = TSD<Str, N>;
+        CHECK_OUTPUT(
+            eval_node<SelectedListOfDeltaJson<DictChild>>(
+                values<Value>(dict_delta<Str, N>({{"a"s, 1}})),
+                values<Value>(dict_delta<Str, N>({{"b"s, 9}})),
+                values<Bool>(false, true),
+                values<Value>(dict_delta<Str, N>({{"c"s, 2}}), dict_delta<Str, N>({{"c"s, 3}}))),
+            values<Str>(
+                Str{"{\"removed\": [], \"modified\": {\"0\": {\"removed\": [], \"modified\": {\"a\": 1}}, \"1\": {\"removed\": [], \"modified\": {\"c\": 2}}}}"},
+                Str{"{\"removed\": [], \"modified\": {\"0\": {\"removed\": [\"a\"], \"modified\": {\"b\": 9}}, \"1\": {\"removed\": [], \"modified\": {\"c\": 3}}}}"}));
+
+        using SetChild = TSS<Int>;
+        CHECK_OUTPUT(
+            eval_node<SelectedListOfDeltaJson<SetChild>>(
+                values<Value>(set_delta<Int>({1}, {})),
+                values<Value>(set_delta<Int>({9}, {})),
+                values<Bool>(false, true),
+                values<Value>(set_delta<Int>({2}, {}), set_delta<Int>({3}, {}))),
+            values<Str>(
+                Str{"{\"removed\": [], \"modified\": {\"0\": {\"added\": [1], \"removed\": []}, \"1\": {\"added\": [2], \"removed\": []}}}"},
+                Str{"{\"removed\": [], \"modified\": {\"0\": {\"added\": [9], \"removed\": [1]}, \"1\": {\"added\": [3], \"removed\": []}}}"}));
+
+        using PairBund = InspectSampledListAndBundleDelta::PairBund;
+        CHECK_OUTPUT(
+            eval_node<InspectSampledListAndBundleDelta>(
+                values<Value>(list_delta<N>({{0, 1}, {1, 2}})),
+                values<Value>(list_delta<N>({{0, 10}, {1, 20}}), list_delta<N>({{0, 11}})),
+                values<Value>(tsb_delta<PairBund>(100, "x"s)),
+                values<Value>(tsb_delta<PairBund>(200, "y"s)),
+                values<Bool>(false, true),
+                values<Value>(list_delta<N>({{0, 3}, {1, 4}}), list_delta<N>({{0, 5}, {1, 6}})),
+                values<Int>(7, 8)),
+            // Cycle 0: 1 + 2 + 100 + 7 = 110; Cycle 1: 11 + 20 + 200 + 8 = 239.
+            values<Int>(110, 239));
     }
 }  // namespace

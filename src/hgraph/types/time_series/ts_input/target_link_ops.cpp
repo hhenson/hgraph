@@ -5,7 +5,9 @@
 #include <hgraph/types/time_series/ts_data/ts_labels.h>
 
 #include <hgraph/types/metadata/type_registry.h>
+#include <hgraph/types/value/bundle_builder.h>
 #include <hgraph/types/value/value.h>
+#include <hgraph/util/scope.h>
 
 #include "../detail/ts_input_seams.h"
 #include <hgraph/types/python_ops.h>
@@ -238,7 +240,8 @@ namespace hgraph::detail
             // structural delta even when its producer's last tick is older.
             // Read the link clock; sampling never advances the producer.
             if (link != nullptr && link->tracking.last_modified_time == evaluation_time &&
-                target.last_modified_time() < evaluation_time && target.has_current_value()) {
+                (target.last_modified_time() < evaluation_time || link->last_sample_time == evaluation_time) &&
+                target.has_current_value()) {
                 return target.value();
             }
             return target.delta_value(evaluation_time);
@@ -248,6 +251,335 @@ namespace hgraph::detail
             const auto *link            = target_link_storage_at(*static_cast<const TSInputTargetLinkContext *>(context), memory);
             const auto  evaluation_time = link != nullptr ? link->tracking.last_modified_time : MIN_DT;
             return target_link_atomic_delta_view(context, memory, evaluation_time).data();
+        }
+
+        [[nodiscard]] ValueView resolve_collection_delta(const TSInputTargetLinkContext &state,
+                                                         const void *memory,
+                                                         const TSInputTargetLinkStorage &link,
+                                                         DateTime evaluation_time)
+        {
+            if (evaluation_time == MIN_DT || link.tracking.last_modified_time != evaluation_time)
+            {
+                return {};
+            }
+
+            const auto target     = link.producer_view();
+            const bool transition = link.structural_transition_active();
+            const bool sampled_now =
+                link.last_sample_time == evaluation_time ||
+                (transition && link.sampled_structural_transition());
+            const bool needs_synthetic =
+                transition || sampled_now || !target.valid() ||
+                target.last_modified_time() < evaluation_time;
+            if (!needs_synthetic)
+            {
+                return target.delta_value(evaluation_time);
+            }
+
+            if (link.sampled_delta_ != nullptr && link.sampled_delta_->time == evaluation_time)
+            {
+                return link.sampled_delta_->delta.view();
+            }
+
+            Value captured{};
+            if (state.schema != nullptr &&
+                (state.schema->kind == TSTypeKind::TSS || state.schema->kind == TSTypeKind::TSD) &&
+                transition)
+            {
+                if (!state.link_type)
+                {
+                    throw std::logic_error("TSInput target-link keyed delta requires a resolved link type");
+                }
+                captured = detail::capture_target_link_keyed_delta(
+                    TSDataView{state.link_type, memory}, evaluation_time, sampled_now);
+            }
+            else if (target.valid())
+            {
+                captured = detail::capture_current_delta(target, evaluation_time);
+            }
+            else
+            {
+                return {};
+            }
+
+            link.sampled_delta_ = std::make_unique<TSInputTargetLinkStorage::SampledDeltaCache>(
+                TSInputTargetLinkStorage::SampledDeltaCache{
+                    .time  = evaluation_time,
+                    .delta = std::move(captured),
+                });
+            return link.sampled_delta_->delta.view();
+        }
+
+        [[nodiscard]] ValueView resolve_collection_delta_for_ops(const void *context,
+                                                                 const void *memory)
+        {
+            if (context == nullptr || memory == nullptr) { return {}; }
+            const auto &state = *static_cast<const TSInputTargetLinkContext *>(context);
+            const auto *link  = target_link_storage_at(state, memory);
+            if (link == nullptr) { return {}; }
+            return resolve_collection_delta(state, memory, *link, link->tracking.last_modified_time);
+        }
+
+        [[nodiscard]] ValueView target_link_collection_delta_view(const void *context,
+                                                                  const void *memory,
+                                                                  DateTime evaluation_time)
+        {
+            const auto &state        = *static_cast<const TSInputTargetLinkContext *>(context);
+            const auto *link         = target_link_storage_at(state, memory);
+            const auto  delta_binding =
+                state.active_layout != nullptr ? state.active_layout->delta_binding : ValueTypeRef{};
+            if (link == nullptr || evaluation_time == MIN_DT ||
+                link->tracking.last_modified_time != evaluation_time)
+            {
+                return ValueView{delta_binding, nullptr};
+            }
+            const auto resolved = resolve_collection_delta(state, memory, *link, evaluation_time);
+            if (!resolved.valid() || resolved.data() == nullptr)
+            {
+                return ValueView{delta_binding, nullptr};
+            }
+            return ValueView{delta_binding, memory};
+        }
+
+        [[nodiscard]] const void *target_link_collection_delta_memory(const void *context,
+                                                                     const void *memory)
+        {
+            const auto *link = target_link_storage_at(
+                *static_cast<const TSInputTargetLinkContext *>(context), memory);
+            const auto evaluation_time = link != nullptr ? link->tracking.last_modified_time : MIN_DT;
+            return target_link_collection_delta_view(context, memory, evaluation_time).data();
+        }
+
+        [[nodiscard]] std::size_t target_link_delta_size(const void *context, const void *) noexcept
+        {
+            const auto *state = static_cast<const TSInputTargetLinkContext *>(context);
+            return state->schema != nullptr && state->schema->delta_value_schema != nullptr
+                       ? state->schema->delta_value_schema->field_count
+                       : 0;
+        }
+
+        [[nodiscard]] const void *target_link_delta_element_at(const void *context,
+                                                               const void *memory,
+                                                               std::size_t index)
+        {
+            const auto resolved = resolve_collection_delta_for_ops(context, memory);
+            if (!resolved.valid()) { return nullptr; }
+            const auto *ops = checked_value_ops<IndexedValueOps>(
+                resolved.binding(), "target_link_delta_element_at");
+            return ops->element_at(ops->context, resolved.data(), index);
+        }
+
+        [[nodiscard]] ValueTypeRef target_link_delta_element_binding(const void *context,
+                                                                     const void *memory,
+                                                                     std::size_t index) noexcept
+        {
+            const auto resolved = resolve_collection_delta_for_ops(context, memory);
+            if (resolved.valid())
+            {
+                const auto &ops = static_cast<const IndexedValueOps &>(resolved.binding().ops_ref());
+                return ops.element_binding(ops.context, resolved.data(), index);
+            }
+            const auto *state = static_cast<const TSInputTargetLinkContext *>(context);
+            if (state->active_layout != nullptr && state->active_layout->canonical_delta_binding)
+            {
+                const auto  canonical = state->active_layout->canonical_delta_binding;
+                const auto &ops       = static_cast<const IndexedValueOps &>(canonical.ops_ref());
+                return ops.element_binding(ops.context, nullptr, index);
+            }
+            return {};
+        }
+
+        [[nodiscard]] bool target_link_delta_element_valid(const void *context,
+                                                             const void *memory,
+                                                             std::size_t index) noexcept
+        {
+            const auto resolved = resolve_collection_delta_for_ops(context, memory);
+            if (!resolved.valid()) { return false; }
+            const auto &ops = static_cast<const IndexedValueOps &>(resolved.binding().ops_ref());
+            return ops.element_valid != nullptr
+                       ? ops.element_valid(ops.context, resolved.data(), index)
+                       : ops.element_at(ops.context, resolved.data(), index) != nullptr;
+        }
+
+        [[nodiscard]] ValueView target_link_delta_projector(const void *context,
+                                                            const void *memory,
+                                                            std::size_t index)
+        {
+            return ValueView{target_link_delta_element_binding(context, memory, index),
+                             target_link_delta_element_at(context, memory, index)};
+        }
+
+        [[nodiscard]] Range<ValueView> target_link_delta_make_range(const void *context,
+                                                                    const void *memory)
+        {
+            return Range<ValueView>{
+                .context   = context,
+                .memory    = memory,
+                .limit     = target_link_delta_size(context, memory),
+                .predicate = nullptr,
+                .projector = &target_link_delta_projector,
+            };
+        }
+
+        [[nodiscard]] std::size_t target_link_delta_hash(const void *context, const void *memory)
+        {
+            const auto resolved = resolve_collection_delta_for_ops(context, memory);
+            if (!resolved.valid())
+            {
+                throw std::logic_error("Target-link delta has no current value to hash");
+            }
+            return resolved.binding().ops_ref().hash(resolved.data());
+        }
+
+        [[nodiscard]] bool target_link_delta_equals(const void *context,
+                                                    const void *lhs,
+                                                    const void *rhs)
+        {
+            const auto l = resolve_collection_delta_for_ops(context, lhs);
+            const auto r = resolve_collection_delta_for_ops(context, rhs);
+            if (!l.valid() || !r.valid()) { return !l.valid() && !r.valid(); }
+            return l == r;
+        }
+
+        [[nodiscard]] std::partial_ordering target_link_delta_compare(const void *context,
+                                                                      const void *lhs,
+                                                                      const void *rhs) noexcept
+        {
+            const auto l = resolve_collection_delta_for_ops(context, lhs);
+            const auto r = resolve_collection_delta_for_ops(context, rhs);
+            if (!l.valid() || !r.valid())
+            {
+                return value_ops_detail::null_order(l.data(), r.data()).value();
+            }
+            if (l.binding() == r.binding())
+            {
+                return l.binding().ops_ref().compare(l.data(), r.data());
+            }
+            const Value l_owned{l};
+            const Value r_owned{r};
+            return l_owned.view().binding().ops_ref().compare(
+                l_owned.view().data(), r_owned.view().data());
+        }
+
+        [[nodiscard]] std::string target_link_delta_to_string(const void *context, const void *memory)
+        {
+            const auto resolved = resolve_collection_delta_for_ops(context, memory);
+            return resolved.valid() ? resolved.to_string() : std::string{};
+        }
+
+        [[nodiscard]] PyNewRef target_link_delta_to_python(const void *context, const void *memory)
+        {
+            const auto resolved = resolve_collection_delta_for_ops(context, memory);
+            if (!resolved.valid()) { return {}; }
+            const auto &ops = resolved.binding().ops_ref();
+            if (ops.to_python_impl == nullptr) { return {}; }
+            return ops.to_python_impl(ops.context, resolved.data());
+        }
+
+        [[nodiscard]] ValueTypeRef target_link_delta_owning_type(const void *context,
+                                                                 ValueTypeRef) noexcept
+        {
+            const auto *state = static_cast<const TSInputTargetLinkContext *>(context);
+            return state->active_layout != nullptr ? state->active_layout->canonical_delta_binding
+                                                   : ValueTypeRef{};
+        }
+
+        void target_link_delta_copy_assign_view(const void *context,
+                                                const ValueTypeRef &binding,
+                                                void *dst,
+                                                const void *memory)
+        {
+            const auto resolved = resolve_collection_delta_for_ops(context, memory);
+            if (!resolved.valid())
+            {
+                const auto &plan = binding.checked_plan();
+                plan.destroy(dst);
+                plan.default_construct(dst);
+                return;
+            }
+            if (resolved.binding() == binding)
+            {
+                binding.checked_plan().copy_assign(dst, resolved.data());
+                return;
+            }
+            BundleBuilder builder{binding};
+            const auto *ops = checked_value_ops<IndexedValueOps>(
+                resolved.binding(), "target_link_delta_copy_assign_view");
+            const auto count = ops->size(ops->context, resolved.data());
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                const bool valid = ops->element_valid != nullptr
+                                       ? ops->element_valid(ops->context, resolved.data(), i)
+                                       : ops->element_at(ops->context, resolved.data(), i) != nullptr;
+                if (!valid) { continue; }
+                const ValueView field{ops->element_binding(ops->context, resolved.data(), i),
+                                      ops->element_at(ops->context, resolved.data(), i)};
+                if (!field.valid() || field.data() == nullptr) { continue; }
+                if (field.binding() == builder.field_binding(i))
+                {
+                    builder.set(i, field);
+                }
+                else
+                {
+                    Value owned_field{field};
+                    builder.set(i, std::move(owned_field));
+                }
+            }
+            Value owned = builder.build();
+            binding.checked_plan().move_assign(dst, const_cast<void *>(owned.view().data()));
+        }
+
+        void target_link_delta_copy_construct_view(const void *context,
+                                                   const ValueTypeRef &binding,
+                                                   void *dst,
+                                                   const void *memory)
+        {
+            const auto &plan = binding.checked_plan();
+            plan.default_construct(dst);
+            auto rollback = make_scope_exit([&]() noexcept { plan.destroy(dst); });
+            target_link_delta_copy_assign_view(context, binding, dst, memory);
+            rollback.release();
+        }
+
+        void configure_target_link_delta_binding(TSInputTargetLinkContext &context,
+                                                 const TSValueTypeMetaData &schema,
+                                                 const MemoryUtils::StoragePlan &root_plan,
+                                                 TSDataLayout &layout,
+                                                 TSDataOps &ops)
+        {
+            if (schema.delta_value_schema == nullptr) { return; }
+            context.delta_ops = IndexedValueOps{
+                ValueOps{
+                    .kind            = ValueOpsKind::Indexed,
+                    .context         = &context,
+                    .allows_mutation = false,
+                    .hash_impl       = &target_link_delta_hash,
+                    .equals_impl     = &target_link_delta_equals,
+                    .compare_impl    = &target_link_delta_compare,
+                    .to_string_impl  = &target_link_delta_to_string,
+                    .to_python_impl  = &target_link_delta_to_python,
+                },
+                &target_link_delta_size,
+                &target_link_delta_element_at,
+                &target_link_delta_element_binding,
+                &target_link_delta_make_range,
+                nullptr,
+                nullptr,
+                nullptr,
+                &target_link_delta_element_valid,
+            };
+            context.delta_ops.copy_construct_view_impl = &target_link_delta_copy_construct_view;
+            context.delta_ops.copy_assign_view_impl    = &target_link_delta_copy_assign_view;
+            context.delta_ops.owning_type_impl         = &target_link_delta_owning_type;
+
+            layout.canonical_delta_binding = ts_data_detail::canonical_delta_binding_for(schema);
+            layout.delta_binding = intern_value_type(*schema.delta_value_schema, root_plan, context.delta_ops);
+            if (layout.canonical_delta_binding)
+            {
+                register_value_owning_type(layout.delta_binding, layout.canonical_delta_binding);
+            }
+            ops.delta_view_impl   = &target_link_collection_delta_view;
+            ops.delta_memory_impl = &target_link_collection_delta_memory;
         }
 
         [[nodiscard]] TSDataView target_link_target_view(const void *context, const void *memory)
@@ -1553,7 +1885,7 @@ namespace hgraph::detail
 
         [[nodiscard]] TSInputTargetLinkContextOwner
         make_set_target_link_context(const TSValueTypeMetaData &schema,
-                                     const MemoryUtils::StoragePlan &,
+                                     const MemoryUtils::StoragePlan &root_plan,
                                      std::size_t storage_offset,
                                      const TSDataLayout &regular_layout)
         {
@@ -1569,9 +1901,11 @@ namespace hgraph::detail
             context->ops.delta_to_python_impl =
                 &python_ops_detail::forwarder<&PythonOps::TSData::target_link_set_delta_to_python>::call;
             configure_target_link_set_ops(context->ops, &target_link_set_insert_key, &target_link_set_remove_key);
+            configure_target_link_delta_binding(*context, schema, root_plan, context->layout, context->ops);
             context->slot_access = &target_link_set_access;
             context->active_layout = &context->layout;
             context->active_ops = &context->ops;
+            context->link_type = TSRoleTypeRef{intern_ts_type(schema, TypeRole::Input, root_plan, context->ops)};
             return finish_target_link_context(std::move(storage), *context);
         }
 
@@ -1676,14 +2010,17 @@ namespace hgraph::detail
                 *key_set_schema, TypeRole::Input, root_plan, context->key_set_ops,
                 ts_labels::tsd_key_set_label(TypeRole::Input))};
 
+            configure_target_link_delta_binding(
+                *context, schema, root_plan, context->dict_layout, context->dict_ops);
             context->active_layout = &context->dict_layout;
             context->active_ops = &context->dict_ops;
+            context->link_type = TSRoleTypeRef{intern_ts_type(schema, TypeRole::Input, root_plan, context->dict_ops)};
             return finish_target_link_context(std::move(storage), *context);
         }
 
         [[nodiscard]] TSInputTargetLinkContextOwner
         make_indexed_target_link_context(const TSValueTypeMetaData &schema,
-                                         const MemoryUtils::StoragePlan &,
+                                         const MemoryUtils::StoragePlan &root_plan,
                                          std::size_t storage_offset,
                                          const TSDataLayout &regular_layout)
         {
@@ -1708,6 +2045,7 @@ namespace hgraph::detail
                 context->ops.element_binding_impl = &target_link_indexed_element_binding;
                 context->ops.element_memory_impl = &target_link_indexed_element_memory;
                 context->ops.mutable_element_memory_impl = &target_link_indexed_mutable_element_memory;
+                configure_target_link_delta_binding(*context, schema, root_plan, context->layout, context->ops);
                 context->indexed_access = &target_link_bundle_access;
                 context->active_layout = &context->layout;
                 context->active_ops = &context->ops;
@@ -1742,6 +2080,7 @@ namespace hgraph::detail
             context->ops.element_binding_impl = &target_link_indexed_element_binding;
             context->ops.element_memory_impl = &target_link_indexed_element_memory;
             context->ops.mutable_element_memory_impl = &target_link_indexed_mutable_element_memory;
+            configure_target_link_delta_binding(*context, schema, root_plan, context->layout, context->ops);
             context->indexed_access = schema.kind == TSTypeKind::TSB ? &target_link_bundle_access
                                                                      : &target_link_list_access;
             context->active_layout = &context->layout;
@@ -1925,6 +2264,7 @@ namespace hgraph::ts_input_seams
         const auto *link = detail::target_link_for(context, memory);
         return link != nullptr && link->tracking.last_modified_time == time &&
                (link->sampled_structural_transition() ||
+                link->last_sample_time == time ||
                 link->producer_view().last_modified_time() < time);
     }
 

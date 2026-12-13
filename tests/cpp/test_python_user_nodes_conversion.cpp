@@ -518,6 +518,74 @@ TEST_CASE("python-user-nodes: a failed composite conversion leaves the published
     CHECK_FALSE(module_loaded("_hgraph"));
 }
 
+TEST_CASE("python-user-nodes: a failed Python window replacement leaves published TSW contents intact",
+          "[python_user_nodes][conversion][hgraph#2094]")
+{
+    ensure_interpreter();
+    auto &registry = TypeRegistry::instance();
+    const auto *size_window = registry.tsw(int_meta(), 3, 1);
+    const auto *duration_window =
+        registry.tsw(int_meta(), std::chrono::microseconds{10}, std::chrono::microseconds{1});
+
+    for (const auto *schema : {size_window, duration_window})
+    {
+        CAPTURE(schema->is_duration_based());
+        TSOutput       output{*schema};
+        const DateTime t1 = tick(1), t2 = tick(2), t3 = tick(3), t4 = tick(4);
+        {
+            auto mutation = output.view(t1).begin_mutation(t1);
+            REQUIRE(from_python(mutation, nb::make_tuple(1, 2)));
+        }
+
+        const auto check_published = [&](DateTime now) {
+            const auto view = output.view(now);
+            CHECK(view.data_view().last_modified_time() == t1);
+            CHECK_FALSE(view.modified());
+            const auto window = view.data_view().as_window();
+            REQUIRE(window.size() == 2);
+            CHECK(window.at(0).checked_as<std::int64_t>() == 1);
+            CHECK(window.at(1).checked_as<std::int64_t>() == 2);
+            const nb::object read = value_to_python(view.data_view());
+            REQUIRE(nb::len(read) == 2);
+            CHECK(nb::cast<std::int64_t>(read[0]) == 1);
+            CHECK(nb::cast<std::int64_t>(read[1]) == 2);
+        };
+
+        // First element converts, second element fails conversion or is None.
+        nb::list bad_type;
+        bad_type.append(3);
+        bad_type.append("four");
+        CHECK_THROWS([&] {
+            auto mutation = output.view(t2).begin_mutation(t2);
+            static_cast<void>(from_python(mutation, bad_type));
+        }());
+        check_published(t2);
+
+        const nb::tuple bad_none = nb::make_tuple(3, nb::none());
+        CHECK_THROWS([&] {
+            auto mutation = output.view(t3).begin_mutation(t3);
+            static_cast<void>(from_python(mutation, bad_none));
+        }());
+        check_published(t3);
+
+        // A valid replacement afterwards still succeeds.
+        {
+            auto mutation = output.view(t4).begin_mutation(t4);
+            REQUIRE(from_python(mutation, nb::make_tuple(5, 6, 7)));
+        }
+        const auto updated = output.view(t4);
+        CHECK(updated.data_view().last_modified_time() == t4);
+        CHECK(updated.modified());
+        const auto window = updated.data_view().as_window();
+        REQUIRE(window.size() == 3);
+        CHECK(window.at(0).checked_as<std::int64_t>() == 5);
+        CHECK(window.at(1).checked_as<std::int64_t>() == 6);
+        CHECK(window.at(2).checked_as<std::int64_t>() == 7);
+    }
+
+    CHECK_FALSE(module_loaded("_hgraph"));
+}
+
 namespace
 {
     /** A pooled polymorphic CompoundScalar family with Python classes: the

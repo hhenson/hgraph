@@ -1382,7 +1382,16 @@ namespace hgraph
                                                                         const void *memory,
                                                                         std::size_t index)
         {
-            const auto type = input_value_storage_type(context, memory, index);
+            const auto *state = static_cast<const InputBindingContext *>(context);
+            if (index >= state->children.size()) { return nullptr; }
+            const auto &child = state->children[index];
+            const auto  kind  = child.input_type ? child.input_type.schema()->kind : TSTypeKind::TS;
+            const auto  type =
+                (child.target_link &&
+                 (kind == TSTypeKind::TSS || kind == TSTypeKind::TSD ||
+                  kind == TSTypeKind::TSL || kind == TSTypeKind::TSB))
+                    ? child.input_type
+                    : input_value_storage_type(context, memory, index);
             if (!type) { return nullptr; }
             const auto &ops = *type.ops();
             const auto *layout = ops.layout_impl(ops.context);
@@ -3511,6 +3520,16 @@ namespace hgraph::ts_input_seams
 
     TSDataView input_child_delta_source(const void *context, const void *memory, std::size_t index) noexcept
     {
+        const auto *state = static_cast<const InputBindingContext *>(context);
+        if (memory != nullptr && index < state->children.size())
+        {
+            const auto &child = state->children[index];
+            if (child.target_link && child.input_type &&
+                child.input_type.schema()->kind != TSTypeKind::SIGNAL)
+            {
+                return {child.input_type, input_element_storage_memory(context, memory, index)};
+            }
+        }
         return input_indexed_child_view(context, memory, index);
     }
 

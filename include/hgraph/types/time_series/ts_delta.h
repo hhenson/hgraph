@@ -113,6 +113,16 @@ namespace hgraph
     HGRAPH_EXPORT void reconcile_current_state(
         const TSOutputView &target, const TSDataView &source,
         TSCurrentReconcileOptions options = {});
+
+    namespace detail
+    {
+        /** Rebuild a canonical delta from a live TSDataView's current state. */
+        [[nodiscard]] Value capture_current_delta(const TSDataView &data, DateTime evaluation_time);
+
+        /** Rebuild a canonical delta for a keyed target link at ``evaluation_time``. */
+        [[nodiscard]] Value capture_target_link_keyed_delta(const TSDataView &link_view, DateTime evaluation_time,
+                                                            bool sampled);
+    }  // namespace detail
 }  // namespace hgraph
 
 #endif  // HGRAPH_TYPES_TIME_SERIES_TS_DELTA_H

@@ -4,6 +4,7 @@
 #include <hgraph/types/time_series/ts_data.h>
 #include <hgraph/types/time_series/ts_input/target_link.h>
 #include <hgraph/types/utils/memory_utils.h>
+#include <hgraph/types/value/container_ops.h>
 
 #include <cstddef>
 #include <utility>
@@ -47,6 +48,8 @@ namespace hgraph::detail
         const TSDataOps           *active_ops{nullptr};
         const TSInputTargetLinkSlotAccess *slot_access{nullptr};
         const TSInputTargetLinkIndexedAccess *indexed_access{nullptr};
+        IndexedValueOps delta_ops{};
+        TSRoleTypeRef link_type{};
     };
 
     using TSInputTargetLinkContextStorage =

@@ -503,6 +503,17 @@ namespace hgraph::ts_data_plan_factory_detail
                 return value_slot((head_ + size_ - 1) % capacity_);
             }
 
+            void validate_staged_element(const ValueView &source) const
+            {
+                validate_source(source);
+            }
+
+            void append_staged(const ValueView &source, DateTime modified_time)
+            {
+                append_move(source, modified_time);
+                note_arrival(modified_time);
+            }
+
           protected:
             void append(const ValueView &source, DateTime modified_time)
             {
@@ -1075,6 +1086,11 @@ namespace hgraph::ts_data_plan_factory_detail
                     append_move(source_values.at(index), modified_time);
                     note_arrival(modified_time);
                 }
+            }
+
+            void reserve_for_replacement(std::size_t count)
+            {
+                ensure_capacity(count);
             }
 
 
@@ -2304,12 +2320,25 @@ namespace hgraph::ts_data_seams
                     throw std::length_error("TSW fixed window source exceeds the configured period");
                 }
             }
-            window.begin_replacement(modified_time);
+            // Convert and validate every element before clearing the published
+            // window (hgraph#2094).
+            std::vector<Value> staged;
+            staged.reserve(count);
             for (std::size_t index = 0; index < count; ++index)
             {
                 Value element{window.element_binding()};
                 fill(fill_context, index, window.element_binding(), const_cast<void *>(element.view().data()));
-                window.push(element.view(), modified_time);
+                window.validate_staged_element(element.view());
+                staged.push_back(std::move(element));
+            }
+            if constexpr (std::is_same_v<Storage, TimeTSWindowStorage>)
+            {
+                window.reserve_for_replacement(count);
+            }
+            window.begin_replacement(modified_time);
+            for (auto &element : staged)
+            {
+                window.append_staged(element.view(), modified_time);
             }
         }
 

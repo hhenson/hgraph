@@ -405,6 +405,7 @@ namespace hgraph::detail
         producer = next;
         state_.sampled_binding = running;
         last_sample_time = MIN_DT;
+        invalidate_sampled_delta();
         if (next.bound()) { next.data_view().subscribe(&state_); }
         resubscribe_active_target(*target_output().schema());
 
