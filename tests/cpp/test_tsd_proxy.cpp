@@ -1,3 +1,4 @@
+#include "current_delta_checks.h"
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
@@ -309,6 +310,8 @@ TEST_CASE("TSDProxy suspended source retains a stable readable surface")
     REQUIRE(source.view().observer_count() == source_observers + 1);
     REQUIRE(proxy_view.as_dict().slot_published(0));
 
+    current_delta_checks::check(proxy_view, t2);
+    current_delta_checks::check(proxy_view.as_dict().key_set().base(), t2);
     auto &storage = *static_cast<TSDProxy *>(const_cast<void *>(proxy_view.data()));
     storage.suspend_source();
     REQUIRE(storage.source_available());

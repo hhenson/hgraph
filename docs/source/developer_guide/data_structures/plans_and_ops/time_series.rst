@@ -202,9 +202,13 @@ TSW intentionally uses ``all_valid`` for minimum-window readiness instead.
     ``Output`` roles. Data and Output select mutable role-specific ops; an
     owned Input selects the corresponding physical plan under a read-only
     role, while peered positions select target-link storage and ops.
-    ``TS_DATA_OPS_ABI_VERSION`` is 30. ABI 30 adds window change-set
-    observation, expiry and replay. Rebuild native extensions against TS ABI 30
-    and value ABI 11. ABI 29 added the TSL range of cleared and truncated
+    ``TS_DATA_OPS_ABI_VERSION`` is 31. Rebuild native extensions against TS
+    ABI 31 and value ABI 12. The new ``current_delta_view_impl`` hook supports
+    ``TSDataView::current_delta_value()``. It projects all present children
+    recursively, independent of the tick clock. The view borrows producer
+    storage and follows the same lifetime rules as the producer delta.
+    Copy it into a ``Value`` for a detached snapshot. ABI 30 added window
+    change-set observation, expiry and replay. ABI 29 added the TSL range of cleared and truncated
     positions. ABI 28 changed the sparse range return layout and
     bounded dictionary modified-slot searches. ABI 27 changes keyed observer spill
     ownership and input activation/checkpoint records; native extensions must

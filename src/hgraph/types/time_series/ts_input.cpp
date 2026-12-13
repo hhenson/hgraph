@@ -1,4 +1,5 @@
 #include "../metadata/detail/list_delta_projection.h"
+#include "../metadata/detail/current_delta_projection.h"
 #include <hgraph/types/time_series/ts_input.h>
 #include <hgraph/types/time_series/ts_data/ts_labels.h>
 
@@ -835,6 +836,7 @@ namespace hgraph
             IndexedTSDataOps                  ts_data_ops{};
             IndexedValueOps                   value_ops{};
             InputDeltaSurface                 delta{};
+            ts_data_detail::CurrentDeltaProjection current_delta{};
             ValueTypeRef value_binding{nullptr};
             ValueTypeRef delta_binding{nullptr};
             std::vector<InputChild>           children{};
@@ -2369,6 +2371,9 @@ namespace hgraph
                 .mutable_tracking_impl = &input_mutable_tracking,
                 .has_current_value_impl = &input_has_current_value,
                 .all_valid_impl = &input_all_valid,
+                .current_delta_view_impl = [](const void *c, const void *m) {
+                    return static_cast<const InputBindingContext *>(c)->current_delta.view(m);
+                },
                 .value_memory_impl = &input_value_memory,
                 .mutable_value_memory_impl = &input_mutable_value_memory,
                 .delta_memory_impl = &input_delta_memory,
@@ -2397,6 +2402,14 @@ namespace hgraph
 
             const auto type = intern_ts_type(
                 *context->schema, storage_role, root_plan, context->ts_data_ops, implementation_label);
+            if (list_delta)
+            {
+                context->current_delta.bind_list(type,
+                    [](const void *c, const void *m, std::size_t i) -> const std::int64_t & {
+                        return static_cast<const InputBindingContext *>(c)->delta.list().index_key(m, i);
+                    });
+            }
+            else context->current_delta.bind_bundle(type);
             cache.emplace(key, std::move(context));
             return type;
         }

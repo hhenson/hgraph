@@ -5,6 +5,7 @@
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/time_series/ts_data/impl/current_state_ops.h>
+#include <hgraph/types/time_series/ts_data/ts_labels.h>
 #include <hgraph/types/time_series/ts_data/impl/checkpoint.h>
 #include <hgraph/types/value/specialized_views.h>
 #include <hgraph/types/value/value.h>
@@ -13,6 +14,7 @@
 
 #include <hgraph/types/python_ops.h>
 
+#include "detail/current_delta_projection.h"
 #include "detail/ts_data_seams.h"
 #include "detail/list_delta_projection.h"
 
@@ -59,6 +61,7 @@ namespace hgraph::ts_data_plan_factory_detail
         FixedTSBDataLayout              bundle_layout{};
         FixedTSLDataLayout              list_layout{};
         IndexedTSDataOps                ops{};
+        ts_data_detail::CurrentDeltaProjection current_delta{};
         IndexedValueOps                 value_indexed_ops{};
         IndexedValueOps                 delta_bundle_ops{};
         MapValueOps                     delta_map_ops{};
@@ -182,8 +185,10 @@ namespace hgraph::ts_data_plan_factory_detail
             return time != MIN_DT && t.last_modified_time == MIN_DT && t.last_empty_delta_time == time;
         }
 
-        void bind_surfaces()
+        void bind_surfaces(bool root_record)
         {
+            const auto label = ts_labels::record_label(ts_labels::Family::Fixed, role,
+                root_record ? ts_labels::Position::Root : ts_labels::Position::Embedded);
             const auto *value_schema = schema->value_schema;
             const auto *delta_schema = schema->delta_value_schema;
             if (value_schema == nullptr || delta_schema == nullptr)
@@ -244,6 +249,7 @@ namespace hgraph::ts_data_plan_factory_detail
             if (schema->kind == TSTypeKind::TSB)
             {
                 active_layout().delta_binding = intern_value_type(*delta_schema, *plan, delta_bundle_ops);
+                current_delta.bind_bundle(intern_ts_type(*schema, role, *plan, ops, label));
                 return;
             }
 
@@ -263,6 +269,10 @@ namespace hgraph::ts_data_plan_factory_detail
             removed_owned_binding         = ValuePlanFactory::instance().type_for(removed);
             removed_set_binding           = intern_value_type(*removed, *plan, removed_set_ops);
             active_layout().delta_binding = intern_value_type(*delta_schema, *plan, list_delta_bundle_ops);
+            current_delta.bind_list(intern_ts_type(*schema, role, *plan, ops, label),
+                [](const void *c, const void *m, std::size_t i) -> const std::int64_t & {
+                    return ctx(c)->index_key(m, i);
+                });
         }
 
         [[nodiscard]] const TSDataLayout *layout_ptr() const noexcept
@@ -409,6 +419,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 .has_current_value_impl    = bundle ? &fixed_has_current_value : &fixed_list_has_current_value,
                 .all_valid_impl            = &fixed_all_valid,
                 .dynamic_storage_metrics_impl = &fixed_dynamic_storage_metrics,
+                .current_delta_view_impl   = [](const void *c, const void *m) { return ctx(c)->current_delta.view(m); },
                 .value_memory_impl         = &fixed_value_memory,
                 .mutable_value_memory_impl = &fixed_mutable_value_memory,
                 .delta_memory_impl         = &fixed_delta_memory,
@@ -1731,6 +1742,7 @@ namespace hgraph::ts_data_plan_factory_detail
         std::size_t                     aux_offset{0};
         std::size_t                     tracking_offset{0};
         const TypeRecord               *empty_tsl_element_type{nullptr};
+        bool                            root_record{false};
 
         [[nodiscard]] bool operator==(const FixedTSDataContextKey &) const noexcept = default;
     };
@@ -1746,7 +1758,7 @@ namespace hgraph::ts_data_plan_factory_detail
             seed      = combine_hash(seed, key.aux_offset);
             seed      = combine_hash(seed, key.tracking_offset);
             seed      = combine_hash(seed, std::hash<const TypeRecord *>{}(key.empty_tsl_element_type));
-            return seed;
+            return combine_hash(seed, key.root_record);
         }
     };
 
@@ -1772,12 +1784,13 @@ namespace hgraph::ts_data_plan_factory_detail
                                                             std::size_t tracking_offset,
                                                             std::vector<TSRoleTypeRef> element_types,
                                                             std::vector<std::size_t> element_data_offsets,
-                                                            TSRoleTypeRef empty_tsl_element_type)
+                                                            TSRoleTypeRef empty_tsl_element_type,
+                                                            bool root_record)
     {
         std::lock_guard lock(fixed_ts_data_context_mutex());
         auto                       &contexts = fixed_ts_data_contexts();
         const FixedTSDataContextKey key{&schema, &plan, role, value_offset, aux_offset, tracking_offset,
-                                        empty_tsl_element_type.record()};
+                                        empty_tsl_element_type.record(), root_record};
         if (const auto it = contexts.find(key); it != contexts.end())
         {
             return *it->second;
@@ -1788,7 +1801,7 @@ namespace hgraph::ts_data_plan_factory_detail
                                                              empty_tsl_element_type);
         auto *result  = context.get();
         contexts.emplace(key, std::move(context));
-        result->bind_surfaces();
+        result->bind_surfaces(root_record);
         return *result;
     }
 
@@ -1799,11 +1812,12 @@ namespace hgraph::ts_data_plan_factory_detail
                                                                 std::size_t tracking_offset,
                                                                 std::vector<TSRoleTypeRef> element_types,
                                                                 std::vector<std::size_t> element_data_offsets,
-                                                                TSRoleTypeRef empty_tsl_element_type)
+                                                                TSRoleTypeRef empty_tsl_element_type,
+                                                                bool root_record)
     {
         auto &context =
             fixed_ts_data_context(schema, plan, role, value_offset, aux_offset, tracking_offset, std::move(element_types),
-                                  std::move(element_data_offsets), empty_tsl_element_type);
+                                  std::move(element_data_offsets), empty_tsl_element_type, root_record);
         return context.ops;
     }
 

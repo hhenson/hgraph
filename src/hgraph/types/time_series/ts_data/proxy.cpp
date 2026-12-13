@@ -5,6 +5,7 @@
 
 #include <hgraph/types/python_ops.h>
 
+#include "../../metadata/detail/current_delta_projection.h"
 #include "../../metadata/detail/ts_data_seams.h"
 
 #include <hgraph/types/metadata/type_registry.h>
@@ -130,6 +131,7 @@ namespace hgraph
         {
             const TSValueTypeMetaData      *schema{nullptr};
             const MemoryUtils::StoragePlan *plan{nullptr};
+            ts_data_detail::CurrentDeltaProjection current_delta{}, current_keys{};
             TSDDataLayout                   layout{};
             /** The key-set projection's own layout: the key set captures and
                 empties as a TSS, so its canonical delta is the key set's. */
@@ -244,6 +246,7 @@ namespace hgraph
                     .mutable_tracking_impl     = &mutable_key_set_tracking,
                     .has_current_value_impl    = &key_set_has_current_value,
                     .all_valid_impl            = &key_set_has_current_value,
+                    .current_delta_view_impl   = [](const void *c, const void *m) { return ctx(c)->current_keys.view(m); },
                     .value_memory_impl         = &value_memory,
                     .mutable_value_memory_impl = &mutable_value_memory,
                     .delta_memory_impl         = &delta_memory,
@@ -279,6 +282,9 @@ namespace hgraph
                 dict_set = key_set_ts_ops;
                 TSDataOps &dict_base = dict_ops;
                 dict_base.kind = TSTypeKind::TSD;
+                dict_base.current_delta_view_impl = [](const void *c, const void *m) {
+                    return ctx(c)->current_delta.view(m);
+                };
                 dict_base.context = this;
                 dict_base.layout_impl = &ts_layout;
                 dict_base.tracking_impl = &tracking;
@@ -356,6 +362,9 @@ namespace hgraph
                 key_set_type = TSRoleTypeRef{intern_ts_type(
                     *key_set_ts_schema, role, *plan, key_set_ts_ops, label)};
                 layout.key_set_type = key_set_type;
+                current_keys.bind_set(key_set_type);
+                current_delta.bind_dict(intern_ts_type(*schema, role, *plan, dict_ops,
+                    role == TypeRole::Data ? "ts.tsd.proxy.data" : "ts.tsd.proxy.output"));
             }
 
             template <TSDProxySetSurface Surface>

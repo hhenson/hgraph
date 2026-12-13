@@ -122,6 +122,9 @@ namespace hgraph::detail
                     return ValueView{state.value_type,
                         state.source_view(memory).has_current_value() ? memory : nullptr};
                 };
+                ops.current_delta_view_impl = [](const void *c, const void *m) {
+                    return ValueView{self(c).value_type, m};
+                };
                 ops.delta_view_impl = [](const void *context, const void *memory, DateTime time) {
                     const auto &state = self(context);
                     const auto source_view = state.source_view(memory);

@@ -116,8 +116,9 @@ namespace hgraph
         {
             const auto *ops = checked_value_ops<MapValueOps>(binding, what);
             require_indexed_ops(ops, what);
-            if (ops == nullptr || ops->contains == nullptr || ops->value_at == nullptr ||
-                ops->value_at_index == nullptr || ops->value_binding == nullptr ||
+            const bool projected = ops->kind == ValueOpsKind::Map && ops->value_view_at && ops->value_view_at_index;
+            const bool uniform = ops->value_at && ops->value_at_index && ops->value_binding;
+            if (ops->contains == nullptr || (!projected && !uniform) ||
                 ops->make_keys_range == nullptr || ops->make_values_range == nullptr ||
                 ops->make_kv_range == nullptr || ops->key_set == nullptr)
             {
@@ -888,7 +889,14 @@ namespace hgraph
 
         [[nodiscard]] const ValueView at(const ValueView &key) const
         {
-            const void *found = key_compatible(key) ? ops_->value_at(ops_->context, data(), key.data()) : nullptr;
+            if (!key_compatible(key)) { throw std::out_of_range("MapView::at: key not present"); }
+            if (ops_->value_view_at != nullptr)
+            {
+                auto view = ops_->value_view_at(ops_->context, data(), key.data());
+                if (!view.bound()) { throw std::out_of_range("MapView::at: key not present"); }
+                return view;
+            }
+            const void *found = ops_->value_at(ops_->context, data(), key.data());
             if (found == nullptr && !contains(key)) { throw std::out_of_range("MapView::at: key not present"); }
             return ValueView{ops_->value_binding(ops_->context, data()), found};
         }

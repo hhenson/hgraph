@@ -1,0 +1,344 @@
+#include "detail/current_delta_projection.h"
+
+#include <hgraph/types/metadata/ts_value_type_meta_data.h>
+#include <hgraph/types/time_series/ts_data.h>
+#include <hgraph/types/time_series/ts_delta.h>
+#include <hgraph/types/value/bundle_builder.h>
+#include <hgraph/types/value/compact_container_ops.h>
+#include <hgraph/types/value/value_builder.h>
+#include <hgraph/util/scope.h>
+
+namespace hgraph::ts_data_detail
+{
+    struct CurrentDeltaOps
+    {
+        using Projection = CurrentDeltaProjection;
+        enum class Surface { Bundle, Map, Keys };
+
+        static const Projection &self(const void *c) { return *static_cast<const Projection *>(c); }
+
+        static ValueView bundle_field(const void *c, const void *m, std::size_t i)
+        {
+            return indexed_child(c, m, i).current_delta_value();
+        }
+
+        static ValueView set_field(const void *c, const void *m, std::size_t i)
+        {
+            const auto &p = self(c);
+            if (i == 0) return TSDataView{p.producer_type, m}.value();
+            return {p.keys_owner, &p.empty_removed};
+        }
+
+        static ValueView map_field(const void *c, const void *m, std::size_t i)
+        {
+            const auto &p = self(c);
+            if (i == 0) return {p.keys_owner, &p.empty_removed};
+            if (i == 1) return {p.map_binding, m};
+            return {p.key_type, p.list_size ? p.list_size(m) : nullptr};
+        }
+
+        static std::size_t field_count(const void *c, const void *) noexcept
+        {
+            return self(c).owner.schema()->field_count;
+        }
+
+        static Range<ValueView> fields(const void *c, const void *m)
+        {
+            return self(c).bundle_ops.make_range(c, m);
+        }
+
+        // Lists use their stored ordinal keys and dictionaries use their
+        // original slots. Never retain an iterator into a temporary TS view.
+        template <bool List> static std::size_t limit(const void *c, const void *m)
+        {
+            const TSDataView data{self(c).producer_type, m};
+            if constexpr (List) return data.as_list().size();
+            else return data.as_dict().slot_capacity();
+        }
+
+        static TSDataView indexed_child(const void *c, const void *m, std::size_t i)
+        {
+            // Borrow directly. Mutable child access would re-stamp its parent.
+            const auto &ops = self(c).producer_type.ops_ref();
+            return TSDataView{ops.indexed_child_binding_impl(ops.context, m, i),
+                              ops.indexed_child_memory_impl(ops.context, m, i)};
+        }
+
+        template <bool List> static TSDataView child(const void *c, const void *m, std::size_t i)
+        {
+            if constexpr (List) return indexed_child(c, m, i);
+            else
+            {
+                const TSDataView data{self(c).producer_type, m};
+                const auto items = data.as_dict().valid_items();
+                return items.projector(items.context, items.memory, i).second;
+            }
+        }
+
+        template <bool List> static bool present(const void *c, const void *m, std::size_t i)
+        {
+            if constexpr (!List)
+            {
+                const TSDataView data{self(c).producer_type, m};
+                const auto items = data.as_dict().valid_items();
+                if (i >= items.limit || (items.predicate && !items.predicate(items.context, items.memory, i)))
+                    return false;
+            }
+            const auto item = child<List>(c, m, i);
+            return item.valid() && item.has_current_value();
+        }
+
+        template <bool List> static ValueView key(const void *c, const void *m, std::size_t i)
+        {
+            const auto &p = self(c);
+            if constexpr (List) return {p.key_type, &p.index_key(p.producer_type.ops_ref().context, m, i)};
+            else
+            {
+                const TSDataView data{p.producer_type, m};
+                return data.as_dict().key_at_slot(i);
+            }
+        }
+
+        template <bool List> static ValueView value(const void *c, const void *m, std::size_t i)
+        {
+            return child<List>(c, m, i).current_delta_value();
+        }
+
+        template <bool List> static std::size_t find(const void *c, const void *m, const void *raw)
+        {
+            std::size_t i;
+            if constexpr (List)
+            {
+                i = static_cast<std::size_t>(*static_cast<const std::int64_t *>(raw));
+                if (i >= limit<List>(c, m)) return TS_DATA_NO_CHILD_ID;
+            }
+            else
+            {
+                const auto &p = self(c);
+                const TSDataView data{p.producer_type, m};
+                i = data.as_dict().find_slot(ValueView{p.key_type, raw});
+                if (i == TS_DATA_NO_CHILD_ID) return i;
+            }
+            return present<List>(c, m, i) ? i : TS_DATA_NO_CHILD_ID;
+        }
+
+        static Range<ValueView> keys(const void *c, const void *m)
+        {
+            return self(c).map_ops.make_keys_range(c, m);
+        }
+
+        static std::size_t slot(const void *c, const void *m, std::size_t ordinal)
+        {
+            auto range = keys(c, m);
+            for (auto it = range.begin(); it != range.end(); ++it)
+                if (ordinal-- == 0) return it.index;
+            throw std::out_of_range("current delta ordinal out of range");
+        }
+
+        template <Surface S> static bool equals(const void *c, const void *a, const void *b)
+        {
+            if (a == b) return true;
+            if (!a || !b) return false;
+            const auto &p = self(c);
+            if constexpr (S == Surface::Bundle)
+            {
+                auto right = fields(c, b).begin();
+                for (const auto &field : fields(c, a))
+                {
+                    if (!field.equals(*right)) return false;
+                    ++right;
+                }
+            }
+            else
+            {
+                if (p.map_ops.size(c, a) != p.map_ops.size(c, b)) return false;
+                if constexpr (S == Surface::Keys)
+                {
+                    for (const auto &k : keys(c, a))
+                        if (!p.map_ops.contains(c, b, k.data())) return false;
+                }
+                else
+                {
+                    const auto right = ValueView{p.map_binding, b}.as_map();
+                    for (const auto &[k, v] : p.map_ops.make_kv_range(c, a))
+                        if (!right.contains(k) || !v.equals(right.at(k))) return false;
+                }
+            }
+            return true;
+        }
+
+        template <Surface S> static std::size_t hash(const void *c, const void *m)
+        {
+            using container_ops_detail::combine_hash;
+            std::size_t seed = 0;
+            if constexpr (S == Surface::Bundle)
+            {
+                for (const auto &field : fields(c, m))
+                    seed = combine_hash(seed, field.has_value() ? field.hash() : 0x9e3779b97f4a7c15ULL);
+            }
+            else if constexpr (S == Surface::Map)
+            {
+                for (const auto &[k, v] : self(c).map_ops.make_kv_range(c, m))
+                    seed ^= combine_hash(k.hash(), v.hash());
+            }
+            else
+            {
+                for (const auto &k : keys(c, m)) seed ^= k.hash();
+            }
+            return seed;
+        }
+
+        template <Surface S> static Value own(const void *c, const void *m)
+        {
+            const auto &p = self(c);
+            if constexpr (S == Surface::Keys)
+            {
+                SetBuilder out{compact_element_binding(p.keys_owner)};
+                for (const auto &k : keys(c, m)) static_cast<void>(out.insert(k));
+                auto storage = out.build_storage();
+                return Value{p.keys_owner, &storage, Value::AdoptStorage{}};
+            }
+            else
+            {
+                const TSDataView data{p.producer_type, m};
+                auto captured = detail::capture_current_delta(data, data.last_modified_time());
+                if constexpr (S == Surface::Map) return Value{captured.view().as_bundle().at(1)};
+                else return captured;
+            }
+        }
+
+        template <Surface S> static void configure(ValueOps &ops, Projection &p)
+        {
+            ops.context = &p;
+            ops.hash_impl = &hash<S>;
+            ops.equals_impl = &equals<S>;
+            ops.compare_impl = [](const void *c, const void *a, const void *b) noexcept {
+                return fallback_on_exception(std::partial_ordering::unordered, [&] {
+                    return equals<S>(c, a, b) ? std::partial_ordering::equivalent : std::partial_ordering::unordered;
+                });
+            };
+            ops.to_string_impl = [](const void *c, const void *m) { return own<S>(c, m).to_string(); };
+            ops.to_python_impl = [](const void *c, const void *m) {
+                const auto v = own<S>(c, m);
+                const auto &table = v.binding().ops_ref();
+                return table.to_python_impl(table.context, v.view().data());
+            };
+            ops.owning_type_impl = [](const void *c, ValueTypeRef) {
+                if constexpr (S == Surface::Bundle) return self(c).owner;
+                if constexpr (S == Surface::Map) return self(c).map_owner;
+                return self(c).keys_owner;
+            };
+            ops.copy_construct_view_impl = [](const void *c, const ValueTypeRef &dest, void *dst, const void *m) {
+                auto v = own<S>(c, m);
+                dest.default_construct_at(dst);
+                auto cleanup = make_scope_exit([&]() noexcept { dest.destroy_at(dst); });
+                dest.ops_ref().move_assign_from(dest, dst, v.binding(), const_cast<void *>(v.view().data()));
+                cleanup.release();
+            };
+            ops.copy_assign_view_impl = [](const void *c, const ValueTypeRef &dest, void *dst, const void *m) {
+                auto v = own<S>(c, m);
+                dest.ops_ref().move_assign_from(dest, dst, v.binding(), const_cast<void *>(v.view().data()));
+            };
+        }
+
+        template <auto Field> static void bind(Projection &p, TSRoleTypeRef producer)
+        {
+            p.producer_type = producer;
+            const auto &ops = producer.ops_ref();
+            p.owner = ops.layout_impl(ops.context)->canonical_delta_binding;
+            auto &bundle = p.bundle_ops;
+            bundle.kind = ValueOpsKind::Indexed;
+            configure<Surface::Bundle>(bundle, p);
+            bundle.size = &field_count;
+            bundle.element_at = [](const void *c, const void *m, std::size_t i) { return Field(c, m, i).data(); };
+            bundle.element_binding = [](const void *c, const void *m, std::size_t i) noexcept {
+                return fallback_on_exception(ValueTypeRef{}, [&] { return Field(c, m, i).binding(); });
+            };
+            bundle.make_range = [](const void *c, const void *m) {
+                return Range<ValueView>{c, m, field_count(c, m), nullptr, Field};
+            };
+            p.binding = intern_value_type(*p.owner.schema(), producer.checked_plan(), bundle);
+        }
+
+        template <bool List> static void bind_map(Projection &p, TSRoleTypeRef producer)
+        {
+            bind<&map_field>(p, producer);
+            const BundleBuilder bundle{p.owner};
+            p.keys_owner = bundle.field_binding(0);
+            p.map_owner = bundle.field_binding(1);
+            p.key_type = compact_element_binding(p.keys_owner);
+            p.empty_removed = SetBuilder{p.key_type}.build_storage();
+            auto &set = p.keys_ops;
+            set.kind = ValueOpsKind::Set;
+            configure<Surface::Keys>(set, p);
+            set.size = [](const void *c, const void *m) noexcept {
+                const auto range = keys(c, m);
+                return static_cast<std::size_t>(std::distance(range.begin(), range.end()));
+            };
+            set.element_binding = [](const void *c, const void *, std::size_t) noexcept { return self(c).key_type; };
+            set.element_at = [](const void *c, const void *m, std::size_t n) {
+                return key<List>(c, m, slot(c, m, n)).data();
+            };
+            set.contains = [](const void *c, const void *m, const void *k) {
+                return find<List>(c, m, k) != TS_DATA_NO_CHILD_ID;
+            };
+            set.make_range = [](const void *c, const void *m) {
+                return Range<ValueView>{c, m, limit<List>(c, m), &present<List>, &key<List>};
+            };
+            p.keys_binding = intern_value_type(*p.keys_owner.schema(), producer.checked_plan(), set);
+
+            auto &map = p.map_ops;
+            map.kind = ValueOpsKind::Map;
+            configure<Surface::Map>(map, p);
+            map.size = set.size;
+            map.element_at = set.element_at;
+            map.element_binding = set.element_binding;
+            map.make_range = map.make_keys_range = set.make_range;
+            map.contains = set.contains;
+            map.value_view_at = [](const void *c, const void *m, const void *k) {
+                const auto i = find<List>(c, m, k);
+                return i == TS_DATA_NO_CHILD_ID ? ValueView{} : value<List>(c, m, i);
+            };
+            map.value_view_at_index = [](const void *c, const void *m, std::size_t n) {
+                return value<List>(c, m, slot(c, m, n));
+            };
+            map.make_values_range = [](const void *c, const void *m) {
+                return Range<ValueView>{c, m, limit<List>(c, m), &present<List>, &value<List>};
+            };
+            map.make_kv_range = [](const void *c, const void *m) {
+                return KeyValueRange<ValueView, ValueView>{c, m, limit<List>(c, m), &present<List>,
+                    [](const void *ctx, const void *mem, std::size_t i) {
+                        return std::pair{key<List>(ctx, mem, i), value<List>(ctx, mem, i)};
+                    }};
+            };
+            map.key_set = [](const void *c, ValueTypeRef, const void *m) {
+                return SetView{ValueView{self(c).keys_binding, m}};
+            };
+            p.map_binding = intern_value_type(*p.map_owner.schema(), producer.checked_plan(), map);
+        }
+    };
+
+    void CurrentDeltaProjection::bind_bundle(TSRoleTypeRef producer)
+    {
+        CurrentDeltaOps::bind<&CurrentDeltaOps::bundle_field>(*this, producer);
+    }
+
+    void CurrentDeltaProjection::bind_set(TSRoleTypeRef producer)
+    {
+        CurrentDeltaOps::bind<&CurrentDeltaOps::set_field>(*this, producer);
+        keys_owner = BundleBuilder{owner}.field_binding(1);
+        empty_removed = SetBuilder{compact_element_binding(keys_owner)}.build_storage();
+    }
+
+    void CurrentDeltaProjection::bind_dict(TSRoleTypeRef producer)
+    {
+        CurrentDeltaOps::bind_map<false>(*this, producer);
+    }
+
+    void CurrentDeltaProjection::bind_list(TSRoleTypeRef producer, IndexKey key, ListSize size)
+    {
+        index_key = key;
+        list_size = size;
+        CurrentDeltaOps::bind_map<true>(*this, producer);
+    }
+}

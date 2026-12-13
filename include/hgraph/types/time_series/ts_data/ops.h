@@ -311,6 +311,9 @@ namespace hgraph
         ValueView (*delta_view_impl)(const void *context,
                                      const void *memory,
                                      DateTime evaluation_time) = nullptr;
+        // Project present producer state recursively. Null memory requests
+        // the typed null surface for an absent producer.
+        ValueView (*current_delta_view_impl)(const void *context, const void *memory) = nullptr;
         const void *(*value_memory_impl)(const void *context,
                                          const void *memory) = &ts_data_detail::missing_value_memory;
         void *(*mutable_value_memory_impl)(const void *context,

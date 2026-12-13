@@ -206,6 +206,13 @@ namespace hgraph
          * that knows that map's layout.
          */
         SetView (*key_set)(const void *context, ValueTypeRef map_binding, const void *memory) = nullptr;
+
+        /** Alternative read surface for maps whose entries have different
+            bindings of one schema. Keep each binding with its own memory.
+            An unbound result means missing key, a typed null means unset.
+            Mutable maps still require the uniform storage operations above. */
+        ValueView (*value_view_at)(const void *context, const void *memory, const void *key) = nullptr;
+        ValueView (*value_view_at_index)(const void *context, const void *memory, std::size_t index) = nullptr;
     };
 
     /**

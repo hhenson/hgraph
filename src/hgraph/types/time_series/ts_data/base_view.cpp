@@ -139,6 +139,17 @@ const void *TSDataView::try_native_value_memory(const void *expected_value_ops) 
   return table.value_memory_impl(table.context, data());
 }
 
+ValueView TSDataView::current_delta_value() const {
+  if (!storage_.bound()) { return {}; }
+  const auto &table = storage_type().ops_ref();
+  const bool present = valid() && has_current_value();
+  if (table.current_delta_view_impl != nullptr) {
+    return table.current_delta_view_impl(table.context, present ? data() : nullptr);
+  }
+  // Whole-value scalar sources (including synthetic mapped keys).
+  return present ? value() : ValueView{table.layout_impl(table.context)->value_binding, nullptr};
+}
+
 ValueView TSDataView::delta_value(DateTime evaluation_time) const {
   const auto &table = ops();
   if (table.delta_view_impl != nullptr) {

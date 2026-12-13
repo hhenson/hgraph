@@ -136,7 +136,8 @@ namespace hgraph::ts_data_plan_factory_detail
                                                                 std::size_t tracking_offset,
                                                                 std::vector<TSRoleTypeRef> element_types,
                                                                 std::vector<std::size_t> element_data_offsets,
-                                                                TSRoleTypeRef empty_tsl_element_type = {});
+                                                                TSRoleTypeRef empty_tsl_element_type = {},
+                                                                bool root_record = false);
 
     [[nodiscard]] const TSDataOps &dynamic_list_ts_data_ops(const TSValueTypeMetaData      &schema,
                                                             const MemoryUtils::StoragePlan &plan,
