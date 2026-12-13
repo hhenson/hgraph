@@ -187,6 +187,7 @@ namespace hgraph
             case TSTypeKind::SIGNAL:
                 return value_schema_without_storage(lhs->value_type) ==
                            value_schema_without_storage(rhs->value_type) &&
+                       lhs->is_duration_based() == rhs->is_duration_based() &&
                        lhs->period() == rhs->period() &&
                        lhs->min_period() == rhs->min_period() &&
                        lhs->time_range() == rhs->time_range() &&

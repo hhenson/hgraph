@@ -750,3 +750,79 @@ TEST_CASE("python-user-nodes: a composite or fixed list with pooled polymorphic 
         check_event(read[1], heartbeat);
     }
 }
+
+TEST_CASE("python-user-nodes: null conversion slot results preserve pending Python exceptions",
+          "[python_user_nodes][conversion]")
+{
+    // hgraph#2045: a conversion slot returning null while CPython has set an
+    // exception must propagate that exception as nb::python_error; only a null
+    // result with no pending exception raises std::logic_error.
+    ensure_interpreter();
+    using hgraph::PyNewRef;
+    using hgraph::ValueOps;
+    using hgraph::python_bridge::take;
+
+    SECTION("take propagates a pending Python exception on null")
+    {
+        PyErr_SetString(PyExc_ValueError, "conversion slot failed");
+        bool caught_python_error = false;
+        try
+        {
+            static_cast<void>(take(PyNewRef{nullptr}));
+        }
+        catch (const nb::python_error &error)
+        {
+            caught_python_error = true;
+            CHECK(error.matches(PyExc_ValueError));
+            CHECK_THAT(error.what(), Catch::Matchers::ContainsSubstring("conversion slot failed"));
+        }
+        CHECK(caught_python_error);
+        CHECK(PyErr_Occurred() == nullptr);
+    }
+
+    SECTION("to_python propagates a pending Python exception from a ValueOps slot")
+    {
+        ValueOps ops{};
+        ops.to_python_impl = [](const void *, const void *) -> PyNewRef {
+            PyErr_SetString(PyExc_KeyError, "value slot failed");
+            return PyNewRef{nullptr};
+        };
+
+        bool caught_python_error = false;
+        try
+        {
+            static_cast<void>(to_python(ops, nullptr));
+        }
+        catch (const nb::python_error &error)
+        {
+            caught_python_error = true;
+            CHECK(error.matches(PyExc_KeyError));
+            CHECK_THAT(error.what(), Catch::Matchers::ContainsSubstring("value slot failed"));
+        }
+        CHECK(caught_python_error);
+        CHECK(PyErr_Occurred() == nullptr);
+    }
+
+    SECTION("take raises std::logic_error when null has no pending Python exception")
+    {
+        REQUIRE(PyErr_Occurred() == nullptr);
+        CHECK_THROWS_AS(take(PyNewRef{nullptr}), std::logic_error);
+        CHECK_THROWS_WITH(take(PyNewRef{nullptr}),
+                          Catch::Matchers::ContainsSubstring("a Python conversion slot returned no object and no error"));
+        CHECK(PyErr_Occurred() == nullptr);
+    }
+
+    SECTION("to_python raises std::logic_error when a ValueOps slot returns null without an exception")
+    {
+        ValueOps ops{};
+        ops.to_python_impl = [](const void *, const void *) -> PyNewRef { return PyNewRef{nullptr}; };
+
+        REQUIRE(PyErr_Occurred() == nullptr);
+        CHECK_THROWS_AS(to_python(ops, nullptr), std::logic_error);
+        CHECK_THROWS_WITH(to_python(ops, nullptr),
+                          Catch::Matchers::ContainsSubstring("a Python conversion slot returned no object and no error"));
+        CHECK(PyErr_Occurred() == nullptr);
+    }
+
+    CHECK_FALSE(module_loaded("_hgraph"));
+}

@@ -46,7 +46,7 @@ namespace hgraph::python_bridge
     [[nodiscard]] inline nb::handle handle_of(PyRef source) noexcept { return nb::handle{source.ptr}; }
     /** Hand a new reference across a slot boundary. */
     [[nodiscard]] inline PyNewRef give(nb::object object) noexcept { return PyNewRef{object.release().ptr()}; }
-    /** Receive a new reference from a slot; a null result is a broken slot. */
+    /** Receive a new reference from a slot; a null result propagates any pending Python error, or throws std::logic_error. */
     [[nodiscard]] HGRAPH_EXPORT nb::object take(PyNewRef result);
 
     // -- slot adapters ---------------------------------------------------------

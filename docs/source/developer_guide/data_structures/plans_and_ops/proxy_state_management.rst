@@ -291,6 +291,19 @@ registers through the ``TSS`` view returned by
    source_dict.key_set().subscribe_slot_observer(&observer);
    source_dict.key_set().unsubscribe_slot_observer(&observer);
 
+A store keeps its slot observers in a one-word ``SlotObserverList``:
+empty, one inline observer, or a heap spill for two or more. A callback
+may re-enter the list that is notifying it: it may add, remove or clear
+observers, and it may destroy or move from the list (for example by
+tearing down the storage that owns it). Removals during a pass leave
+tombstones and additions are not notified until the next pass; compaction
+waits for the outermost pass. The spill records the list that currently
+holds it, and the pass's cleanup reads only that record (hgraph#2069). A
+move hands the spill, and any compaction still owed, to the destination;
+``clear`` or destruction during a pass detaches the spill, and the
+outermost pass frees it. ``TSDataObserverSet`` follows the same rule for
+modification observers (``time_series.rst``).
+
 ``TSDProxy`` follows this pattern internally through its
 ``TSDProxySlotSync`` member. The sync adapter subscribes to the source
 key-set, then forwards source slot events to the proxy storage, which
@@ -435,12 +448,12 @@ The relevant call stack for creating a dynamic to-``REF`` dictionary is:
                populate_to_ref_data(target, source_view, requested_schema)
                  bind_tsd_proxy(target, source_view.data_view().as_dict(), value_ops)
                    TSDProxy::bind(...)
-                     TSDProxy::sync_from_source(...)
-                       TSDProxy::ensure_child_at_slot(slot)
-                         TSDProxyValueOps::build(...)
                      TSDProxy::subscribe_source()
                        source.key_set().subscribe_slot_observer(source_sync_)
                        source.subscribe(source_sync_)
+                     TSDProxy::sync_from_source(...)
+                       TSDProxy::ensure_child_at_slot(slot)
+                         TSDProxyValueOps::build(...)
 
 The type factory work is shape-level and cached. ``TSDProxyContext``
 builds the type-erased ops that make the proxy look like a normal
@@ -587,6 +600,24 @@ applies even when the source is empty or has no child to build, so neither
 ``MIN_DT`` nor ``MAX_DT`` can partially configure a proxy or enter tracking
 state.
 
+``bind`` registers with the source before its first synchronisation, so the
+retained source handle always carries the root registration through which the
+source's destruction invalidates it. When the registration itself cannot be
+made, ``bind`` releases the handle before it propagates the failure.
+
+A builder (or observer) that throws during an initial, reconfiguring or
+resuming ``bind`` propagates out of it and leaves the proxy **suspended** (see
+"Suspended sources" below), so the retrying ``bind`` is a resume. Children whose
+``insert`` was never announced are discarded without a notification; the
+announced ones are snapshotted without being refreshed, which would run the
+builder again. While suspended no slot event is forwarded and source ticks are
+ignored, but physical erases are recorded, so the retry retires a slot that
+was erased (and possibly reused) since with ``remove`` / ``erase``, announces
+its later occupant and the slots the failed synchronisation did not reach with
+``insert``, and restores the per-child source observers. A ``bind`` that
+re-synchronises an already active proxy stays active when it fails: its
+owed builds are retried as above (hgraph#2068).
+
 Source Invalidation and Rebind
 ------------------------------
 
@@ -598,8 +629,11 @@ attempt to unsubscribe the root observer from inside that observer's
 invalidation callback.
 
 The proxy then stops and invalidates every constructed child tree,
-invalidates its own root observers, emits one key-set ``clear``, destroys
-the value slots, and resets built/delta-window state. Nested proxies receive
+invalidates its own root and key-set observers, resets the modification and
+empty-delta times of both tracking records to ``MIN_DT``, emits one key-set
+``clear``, destroys the value slots, and resets built/delta-window state. No
+time of the old source survives: a later ``bind`` over a source that has never
+ticked shows neither a dictionary nor a key-set value (hgraph#2068). Nested proxies receive
 the same invalidation synchronously, so no descendant retains a cursor into
 dead source storage. Source-dependent views report unavailable/empty after
 this point rather than dereferencing the expired source.
@@ -768,7 +802,12 @@ Two rules keep that safe:
   slot with no child gets ``insert``; and capacity growth is announced.
   Downstream slot observers therefore see the same retirement and insertion
   events they would have seen without the suspension, and the full
-  resynchronisation then builds the announced children.
+  resynchronisation then builds the announced children. Each completed step
+  is recorded in the snapshot entry (a newly announced slot records its key
+  and live state before its ``insert``, so it can be retired if its slot is
+  erased before the retry), so a resume interrupted by a throwing
+  builder or observer stays suspended with what remains to replay, and the
+  proxy's modification is recorded for what was already published.
 * **Retiring identity.** The replayed callbacks run after the source has
   moved on, so while a slot is being retired the proxy's slot reads
   (``key_at_slot``, ``slot_occupied``, ``slot_live``, ``slot_removed`` and the
@@ -778,11 +817,20 @@ Two rules keep that safe:
   surface membership tests) resolves the retiring key to its slot and never
   resolves another key to it, so a later occupant is invisible until the slot
   is re-inserted. Removed and added iteration, the membership delta
-  traversals, modified traversal (and so the modified map's size), live size
-  and slot capacity merge the retiring slot in or out
-  the same way. Removed-surface membership uses the stored-slot lookup,
-  because a removed key is not found by the live one. Other slots show the
-  source as it is.
+  traversals, modified traversal (and so the modified map's size), the direct
+  ``slot_modified`` query, live size and slot capacity merge the retiring
+  slot in or out the same way: the retiring slot is removed, never modified,
+  whatever its source occupant or old child recorded (hgraph#2111). Reading
+  the retiring child (by slot, or through the removed items and values) shows
+  the retained child as it is: it is never refreshed or rebuilt against the
+  slot's later occupant. Other slots show the source as it is.
+
+Key lookup compares keys by the declared key schema, not by binding
+identity: ``find_slot`` and ``find_stored_slot`` both accept any binding of
+that schema and reject a key of another schema. Removed-surface membership and
+removed-surface value lookup use the stored-slot lookup, because a removed key
+is not found by the live one; only the live surface uses the live lookup
+(hgraph#2067).
 
 The added range cursor changes the erased value/TS return ABI; the bounded
 modified cursor changes the TS ops ABI. Downstream extensions must rebuild

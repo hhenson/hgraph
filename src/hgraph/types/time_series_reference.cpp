@@ -1,6 +1,11 @@
 #include <hgraph/types/time_series_reference.h>
 
+#include "time_series/ts_data/ownership.h"
+
+#include <hgraph/runtime/executor.h>
+#include <hgraph/runtime/graph.h>
 #include <hgraph/types/time_series/ts_input.h>
+#include <hgraph/util/scope.h>
 
 #include <algorithm>
 #include <memory>
@@ -41,6 +46,32 @@ namespace hgraph
         }
         void notify(DateTime) override {}
         void source_invalidated(const TSDataTracking *) noexcept override { alive = false; }
+
+        /**
+         * Whether the target still exists (TS-23). Reclaiming its storage clears
+         * ``alive``, but a removed container slot is reclaimed lazily, on the
+         * container's next write. The slot expires earlier: from the first
+         * cycle after the one that removed it, if it was still removed at that
+         * cycle's end. A target whose enclosing slots are all live needs no
+         * clock. Otherwise the target's executor gives the current cycle,
+         * found through its data path or, when that reaches no graph (an
+         * adapter's own root, a projection), through the owning output.
+         * Without one (a free-standing output) only reclamation expires it.
+         */
+        [[nodiscard]] bool designates() const noexcept
+        {
+            if (!alive) { return false; }
+            const auto data = target.data_view();
+            if (detail::ts_data_enclosing_slots_alive(data, MAX_DT)) { return true; }
+            return fallback_on_exception(true, [&] {
+                auto graph = data.owner_graph();
+                if (!graph.valid() && target.output() != nullptr) { graph = target.output()->owner_graph(); }
+                if (!graph.valid()) { return true; }
+                const DateTime now = graph.executor().evaluation_clock().evaluation_time();
+                return now == MIN_DT || detail::ts_data_enclosing_slots_alive(data, now);
+            });
+        }
+
         TSOutputHandle target;
         bool alive{true};
     };
@@ -207,7 +238,7 @@ namespace hgraph
 
     bool TimeSeriesReference::has_output() const noexcept
     {
-        return kind_ == Kind::PEERED && storage_.target && storage_.target->alive;
+        return kind_ == Kind::PEERED && storage_.target && storage_.target->designates();
     }
 
     bool TimeSeriesReference::is_valid(DateTime evaluation_time) const
@@ -217,8 +248,12 @@ namespace hgraph
             case Kind::EMPTY: return false;
             case Kind::PEERED: return has_output() && storage_.target->target.view(evaluation_time).valid();
             case Kind::NON_PEERED:
-                return std::ranges::any_of(storage_.items,
-                                           [](const TimeSeriesReference &item) { return !item.is_empty(); });
+                // A designated non-peered composite is valid while some child
+                // is valid (runtime spec time_series.md "Common state", TS-9):
+                // ask each leaf at the requested time, not whether it is set.
+                return std::ranges::any_of(storage_.items, [evaluation_time](const TimeSeriesReference &item) {
+                    return item.is_valid(evaluation_time);
+                });
         }
         return false;
     }
@@ -260,6 +295,23 @@ namespace hgraph
         TimeSeriesReference result{*this};
         result.target_schema_ = target_schema;
         return result;
+    }
+
+    bool TimeSeriesReference::release_expired_peers() noexcept
+    {
+        if (kind_ == Kind::PEERED && !has_output())
+        {
+            const auto *target_schema = target_schema_;
+            destroy();
+            target_schema_ = target_schema;
+            return true;
+        }
+        bool released = false;
+        if (kind_ == Kind::NON_PEERED)
+        {
+            for (auto &item : storage_.items) { released = item.release_expired_peers() || released; }
+        }
+        return released;
     }
 
     bool TimeSeriesReference::operator==(const TimeSeriesReference &other) const noexcept

@@ -865,10 +865,10 @@ namespace hgraph
                         }
                         if (flags & node_scheduler_empty_tag)
                         {
-                            const auto index = size();
-                            if (index >= scheduler.events.size() || scheduler.events[index].second.has_value())
+                            const auto empty_tag = size();
+                            if (empty_tag >= scheduler.events.size() || scheduler.events[empty_tag].second.has_value())
                                 malformed("scheduler empty tag does not name an untagged event");
-                            scheduler.events[index].second.emplace();
+                            scheduler.events[empty_tag].second.emplace();
                         }
                     }
                     else if (flags & node_scheduler_empty_tag) { malformed("scheduler empty tag without scheduler events"); }

@@ -431,6 +431,25 @@ namespace
         }
     };
 
+    struct RecordMappedDictWakes
+    {
+        static inline std::vector<std::size_t> cycles{};
+        static void eval(In<"mapped", TSD<Int, DynamicIntList>, InputValidity::Unchecked>, DateTime now)
+        {
+            cycles.push_back(static_cast<std::size_t>((now - MIN_ST) / MIN_TD));
+        }
+    };
+
+    struct ObservedKeyedDynamicListActionMap
+    {
+        static Port<TSD<Int, DynamicIntList>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> collection)
+        {
+            auto mapped = CompiledKeyedDynamicListActionMap::compose(w, collection);
+            wire<RecordMappedDictWakes>(w, mapped);
+            return mapped;
+        }
+    };
+
     using FixedIntList = TSL<TS<Int>, 2>;
 
     struct WriteFixedIntList
@@ -4782,7 +4801,11 @@ TEST_CASE("compiled map: dynamic child resize matches standalone empty and trunc
         if (!expected[index].has_value())
         {
             list_expected.push_back(std::nullopt);
-            dict_expected.push_back(std::nullopt);
+            // TS-7: a bare child invalidation marks the owning dictionary
+            // modified, with no valid child to report. Every other quiet
+            // standalone cycle must also be quiet on the dictionary.
+            if (action == -1) { dict_expected.push_back(dict_delta<Int, DynamicIntList>({})); }
+            else { dict_expected.push_back(std::nullopt); }
             continue;
         }
         const auto &delta = expected[index].value();
@@ -4791,13 +4814,12 @@ TEST_CASE("compiled map: dynamic child resize matches standalone empty and trunc
         dict_expected.push_back(dict_delta<Int, DynamicIntList>({{4, delta}}));
     }
     CHECK_OUTPUT(eval_node<CompiledNestedDynamicListActionMap>(list_inputs), list_expected);
-    auto dict_actual = eval_node<CompiledKeyedDynamicListActionMap>(dict_inputs);
-    const auto empty_dict_delta = dict_delta<Int, DynamicIntList>({});
-    for (auto &delta : dict_actual)
-    {
-        if (delta.has_value() && delta->equals(empty_dict_delta)) { delta.reset(); }
-    }
-    CHECK_OUTPUT(dict_actual, dict_expected);
+    // Cycle 1 repeats the resize to zero: nothing is published and a consumer
+    // of the mapped dictionary does not wake.
+    REQUIRE_FALSE(expected[1].has_value());
+    RecordMappedDictWakes::cycles.clear();
+    CHECK_OUTPUT(eval_node<ObservedKeyedDynamicListActionMap>(dict_inputs), dict_expected);
+    CHECK(RecordMappedDictWakes::cycles == std::vector<std::size_t>{0, 2, 3, 4, 5, 6, 7, 8, 9, 10});
 }
 
 TEST_CASE("compiled map: fixed child lists still write and reject resize", "[map]")

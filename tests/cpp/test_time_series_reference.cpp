@@ -14,6 +14,7 @@
 #include <hgraph/types/time_series/ts_data/storage.h>
 #include <hgraph/types/time_series/ts_input.h>
 #include <hgraph/types/time_series/ts_output.h>
+#include <hgraph/types/time_series/ts_type_ref.h>
 #include <hgraph/types/time_series_reference.h>
 #include <hgraph/types/utils/memory_utils.h>
 #include <hgraph/types/utils/counted_mutex.h>
@@ -607,6 +608,53 @@ TEST_CASE("TimeSeriesReference: non-peered reference holds sub-references")
     REQUIRE(composite[0].target_schema() == ts_int);
     REQUIRE(composite[1].is_peered());
     REQUIRE(composite[1] == TimeSeriesReference{rhs.view()});
+}
+
+TEST_CASE("TimeSeriesReference: a composite reference is valid while some designated leaf is valid",
+          "[reference][hgraph#2071]")
+{
+    // hgraph#2071: a NON_PEERED reference designates a non-peered composite,
+    // which is valid exactly while some child is valid (runtime spec,
+    // time_series.md "Common state"; TS-9). Unpublished or invalidated peers,
+    // and nested composites with no valid leaf, do not count.
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *int_meta = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts_int   = registry.ts(int_meta);
+    const auto *pair     = registry.tsl(ts_int, /*fixed_size=*/2);
+    const auto *nested   = registry.tsl(pair, /*fixed_size=*/2);
+
+    TSOutput lhs{*ts_int};
+    TSOutput rhs{*ts_int};
+    const auto [t1, t2, t3] = sequential_times<3>();
+
+    const auto composite = TimeSeriesReference::non_peered(
+        pair, {TimeSeriesReference{lhs.view(t1)}, TimeSeriesReference{rhs.view(t1)}});
+    const auto partial = TimeSeriesReference::non_peered(
+        pair, {TimeSeriesReference{lhs.view(t1)}, TimeSeriesReference::empty(ts_int)});
+    const auto all_empty = TimeSeriesReference::non_peered(
+        pair, {TimeSeriesReference::empty(ts_int), TimeSeriesReference::empty(ts_int)});
+    const auto outer = TimeSeriesReference::non_peered(nested, {all_empty, partial});
+
+    // Never-published peers: designated, but nothing is valid yet.
+    CHECK_FALSE(composite.is_empty());
+    CHECK_FALSE(composite.is_valid(t1));
+    CHECK_FALSE(partial.is_valid(t1));
+    CHECK_FALSE(all_empty.is_valid(t1));
+    CHECK_FALSE(outer.is_valid(t1));
+
+    // One leaf publishes: every composite that reaches it is valid.
+    set_output_value(lhs, 1, t2);
+    CHECK(composite.is_valid(t2));
+    CHECK(partial.is_valid(t2));
+    CHECK(outer.is_valid(t2));
+    CHECK_FALSE(all_empty.is_valid(t2));
+
+    // That leaf is invalidated: validity follows it at the requested time.
+    static_cast<void>(lhs.view(t3).begin_mutation(t3).invalidate());
+    CHECK_FALSE(composite.is_valid(t3));
+    CHECK_FALSE(partial.is_valid(t3));
+    CHECK_FALSE(outer.is_valid(t3));
 }
 
 TEST_CASE("TimeSeriesReference: items() and operator[] throw for non-NON_PEERED references")
@@ -3476,6 +3524,222 @@ TEST_CASE("prepared REF child projection uses the output owner's forwarding rout
     view.stop(next);
 }
 
+namespace
+{
+    /** Keeps the designation it saw first and assembles it with a changing
+        sibling, so the same saved token is published again after its peer has
+        expired. */
+    struct AssembleSavedDesignation
+    {
+        static void eval(hgraph::In<"saved", hgraph::REF<hgraph::TS<hgraph::Int>>, hgraph::InputValidity::Unchecked> source,
+                         hgraph::In<"first", hgraph::REF<hgraph::TS<hgraph::Int>>> first,
+                         hgraph::In<"second", hgraph::REF<hgraph::TS<hgraph::Int>>> second,
+                         hgraph::In<"step", hgraph::TS<hgraph::Int>> step,
+                         hgraph::State<hgraph::TimeSeriesReference> saved,
+                         hgraph::Out<hgraph::REF<ProducerPair>> out) {
+            if (step.modified() && step.value() == 0) { saved.set(source.value()); }
+            out.set(hgraph::TimeSeriesReference::non_peered(
+                hgraph::ts_type<ProducerPair>(),
+                {saved.get(), step.value() % 2 == 0 ? first.value() : second.value()}));
+        }
+    };
+    /** Evaluates only when its REF ticks: 1 while it designates an output. */
+    struct ObserveScalarDesignation
+    {
+        static void eval(hgraph::In<"value", hgraph::REF<hgraph::TS<hgraph::Int>>, hgraph::InputValidity::Unchecked> value,
+                         hgraph::Out<hgraph::TS<hgraph::Int>> out) {
+            out.set(value.value().is_empty() ? 0 : 1);
+        }
+    };
+    struct ProjectSavedDesignation
+    {
+        static hgraph::Port<hgraph::TS<hgraph::Int>> compose(hgraph::Wiring &w,
+            hgraph::Port<hgraph::TSD<hgraph::Int, hgraph::TS<hgraph::Int>>> values,
+            hgraph::Port<hgraph::TS<hgraph::Int>> first, hgraph::Port<hgraph::TS<hgraph::Int>> second,
+            hgraph::Port<hgraph::TS<hgraph::Int>> step) {
+            auto keyed = hgraph::wire<hgraph::stdlib::getitem_>(w, values, hgraph::Int{1})
+                             .as<hgraph::REF<hgraph::TS<hgraph::Int>>>();
+            auto assembled = hgraph::wire<AssembleSavedDesignation>(w, keyed, first, second, step);
+            auto child = hgraph::wire<hgraph::stdlib::getitem_>(w, assembled, hgraph::Int{0})
+                             .as<hgraph::REF<hgraph::TS<hgraph::Int>>>();
+            return hgraph::wire<ObserveScalarDesignation>(w, child);
+        }
+    };
+}  // namespace
+
+TEST_CASE("REF child projection publishes the withdrawal of an expired peer once",
+          "[reference][expiry][projection][hgraph#2072]") {
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    // Key 1 is removed at 1 and its slot is reclaimed by the write at 2, so
+    // the projected designation has expired before it is published again at 3.
+    const auto values_in = values<Value>(dict_delta<Int, TS<Int>>({{1, 10}}),
+        dict_delta<Int, TS<Int>>({}, {1}), dict_delta<Int, TS<Int>>({{2, 20}}), none, none, none);
+    const auto steps = values<Int>(0, none, none, 1, 2, 3);
+    CHECK_OUTPUT(eval_node<ProjectSavedDesignation>(values_in, values<Int>(7), values<Int>(8), steps),
+                 values<Int>(1, none, none, 0, none, none));
+}
+
+TEST_CASE("prepared REF child projection commits the withdrawal of an expired peer nested in a composite",
+          "[reference][prepared][projection][expiry][hgraph#2072]") {
+    using namespace hgraph;
+    const auto *nested_schema = schema_descriptor<ProducerNestedPair>::ts_meta();
+    const auto *pair_schema = schema_descriptor<ProducerPair>::ts_meta();
+    const auto *leaf_schema = schema_descriptor<TS<Int>>::ts_meta();
+    const auto *ref_schema = schema_descriptor<REF<ProducerPair>>::ts_meta();
+    TSOutput survivor{*leaf_schema};
+    std::optional<TSOutput> peer{std::in_place, *leaf_schema};
+    TSOutput sink{*ref_schema};
+    ResolutionMap resolution;
+    resolution.bind_ts("S", nested_schema);
+    resolution.bind_ts("E", pair_schema);
+    NodeBuilder builder;
+    builder.implementation<stdlib::prepared_ref_child_projection>(resolution)
+        .output_endpoint(TSEndpointSchema::peered(ref_schema));
+    const auto *input_schema = builder.type().schema()->input_schema;
+    builder.input_endpoint(TSEndpointSchema::non_peered(input_schema,
+        {TSEndpointSchema::peered(input_schema->fields()[0].type),
+         TSEndpointSchema::non_peered_list(nested_schema,
+             TSEndpointSchema::non_peered_list(pair_schema, TSEndpointSchema::peered(leaf_schema)))}));
+    Value scalars{ValuePlanFactory::instance().type_for(builder.type().schema()->scalar_schema)};
+    scalars.as_bundle().begin_mutation().field("index").checked_mutable_as<Int>() = Int{1};
+    builder.scalars(std::move(scalars));
+    auto node = builder.make_node();
+    const auto view = node.view();
+    view.output(MIN_ST).bind_forwarding_target(sink.view(MIN_ST));
+    auto input = view.input(MIN_ST);
+    auto inputs = input.as_bundle();
+    auto observed = inputs.field("observed");
+    auto child = observed.indexed_child_at(1);
+    child.indexed_child_at(0).bind_output(peer->view(MIN_ST));
+    child.indexed_child_at(1).bind_output(survivor.view(MIN_ST));
+    view.start(MIN_ST);
+    REQUIRE(view.evaluate(MIN_ST));
+    const auto kept = TimeSeriesReference{survivor.view()};
+    REQUIRE(sink.view(MIN_ST).value().checked_as<TimeSeriesReference>() ==
+            TimeSeriesReference::non_peered(pair_schema, {TimeSeriesReference{peer->view()}, kept}));
+
+    peer.reset();
+    const auto expired = MIN_ST + TimeDelta{1};
+    REQUIRE(view.evaluate(expired));
+    CHECK(sink.view(expired).last_modified_time() == expired);
+    CHECK(sink.view(expired).value().checked_as<TimeSeriesReference>() ==
+          TimeSeriesReference::non_peered(pair_schema, {TimeSeriesReference::empty(leaf_schema), kept}));
+    REQUIRE(view.evaluate(expired + TimeDelta{1}));
+    CHECK(sink.view().last_modified_time() == expired);
+    view.stop(expired + TimeDelta{1});
+}
+
+TEST_CASE("prepared REF child projection commits an expired peer's withdrawal on every output route",
+          "[reference][prepared][projection][expiry][hgraph#2072]") {
+    using namespace hgraph;
+    const auto *pair_schema = schema_descriptor<ProducerPair>::ts_meta();
+    const auto *leaf_schema = schema_descriptor<TS<Int>>::ts_meta();
+    const auto *ref_schema = schema_descriptor<REF<TS<Int>>>::ts_meta();
+    std::optional<TSOutput> pair{std::in_place, *pair_schema};
+    TSOutput first{*ref_schema};
+    TSOutput second{*ref_schema};
+    TSOutput intermediate{TSEndpointSchema::peered(ref_schema)};
+    {
+        Value payload{Int{8}};
+        auto mutation = pair->view(MIN_ST).indexed_child_at(1).begin_mutation(MIN_ST);
+        static_cast<void>(mutation.copy_value_from(payload.view()));
+    }
+    ResolutionMap resolution;
+    resolution.bind_ts("S", pair_schema);
+    resolution.bind_ts("E", leaf_schema);
+    NodeBuilder builder;
+    builder.implementation<stdlib::prepared_ref_child_projection>(resolution)
+        .output_endpoint(TSEndpointSchema::peered(ref_schema));
+    Value scalars{ValuePlanFactory::instance().type_for(builder.type().schema()->scalar_schema)};
+    scalars.as_bundle().begin_mutation().field("index").checked_mutable_as<Int>() = Int{1};
+    builder.scalars(std::move(scalars));
+    auto node = builder.make_node();
+    const auto view = node.view();
+    bool retarget = false;
+    TSOutput *sink = &first;
+    SECTION("native target") {
+        view.output(MIN_ST).bind_forwarding_target(first.view(MIN_ST));
+    }
+    SECTION("forwarding target") {
+        intermediate.view(MIN_ST).bind_forwarding_target(first.view(MIN_ST));
+        view.output(MIN_ST).bind_forwarding_target(intermediate.view(MIN_ST));
+    }
+    SECTION("terminal retargeted after start") {
+        retarget = true;
+        view.output(MIN_ST).bind_forwarding_target(first.view(MIN_ST));
+    }
+    auto input = view.input(MIN_ST);
+    auto inputs = input.as_bundle();
+    inputs.field("designation").bind_output(pair->view(MIN_ST));
+    inputs.field("observed").bind_output(pair->view(MIN_ST));
+    view.start(MIN_ST);
+    REQUIRE(view.evaluate(MIN_ST));
+    auto now = MIN_ST;
+    if (retarget) {
+        now += TimeDelta{1};
+        view.output(now).bind_forwarding_target(second.view(now));
+        sink = &second;
+        REQUIRE(view.evaluate(now));
+    }
+    REQUIRE(sink->view(now).valid());
+    REQUIRE_FALSE(sink->view(now).value().checked_as<TimeSeriesReference>().is_empty());
+
+    pair.reset();
+    const auto expired = now + TimeDelta{1};
+    REQUIRE(view.evaluate(expired));
+    CHECK(sink->view(expired).last_modified_time() == expired);
+    CHECK(sink->view(expired).value().checked_as<TimeSeriesReference>() ==
+          TimeSeriesReference::empty(leaf_schema));
+    REQUIRE(view.evaluate(expired + TimeDelta{1}));
+    CHECK(sink->view().last_modified_time() == expired);
+    view.stop(expired + TimeDelta{1});
+}
+
+TEST_CASE("REF storage publishes an expired peer's withdrawal once",
+          "[reference][publication][expiry][hgraph#2072]") {
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *leaf = registry.ts(registry.register_scalar<std::int32_t>("int32"));
+    const auto *list = registry.tsl(leaf, 2);
+    const bool moving = GENERATE(false, true);
+    TSOutput output{*registry.ref(list)};
+    TSOutput survivor{*leaf};
+    std::optional<TSOutput> peer{std::in_place, *leaf};
+    std::optional<TSOutput> whole{std::in_place, *list};
+    const auto publish = [&](const TimeSeriesReference &reference, DateTime time) {
+        Value value{reference};
+        auto mutation = output.view(time).begin_mutation(time);
+        return moving ? mutation.move_value_from(std::move(value)) : mutation.copy_value_from(value.view());
+    };
+    TimeSeriesReference designation;
+    TimeSeriesReference withdrawn;
+    SECTION("peered") {
+        designation = TimeSeriesReference{whole->view()};
+        withdrawn = TimeSeriesReference::empty(list);
+    }
+    SECTION("nested in a composite") {
+        designation = TimeSeriesReference::non_peered(
+            list, {TimeSeriesReference{peer->view()}, TimeSeriesReference{survivor.view()}});
+        withdrawn = TimeSeriesReference::non_peered(
+            list, {TimeSeriesReference::empty(leaf), TimeSeriesReference{survivor.view()}});
+    }
+    REQUIRE(publish(designation, MIN_ST));
+    peer.reset();
+    whole.reset();
+    const auto next = MIN_ST + TimeDelta{1};
+    // The saved token still carries the expired peer. Publishing it, or the
+    // empty token it equals (TS-16), records the withdrawal exactly once.
+    REQUIRE(publish(designation, next));
+    CHECK(output.view(next).last_modified_time() == next);
+    CHECK(output.view(next).value().checked_as<TimeSeriesReference>() == withdrawn);
+    const auto later = next + TimeDelta{1};
+    CHECK_FALSE(publish(designation, later));
+    CHECK_FALSE(publish(withdrawn, later));
+    CHECK(output.view(later).last_modified_time() == next);
+}
+
 TEST_CASE("ordinary scalar SIGNAL aliases clear metadata when an if branch becomes empty",
           "[reference][signal][empty][wiring]") {
     using namespace hgraph;
@@ -3850,4 +4114,344 @@ TEST_CASE("peered reference over a non-output-role handle hashes without the che
     const auto composite_b = TimeSeriesReference::non_peered(list, {same, other});
     CHECK(composite_a == composite_b);
     CHECK(composite_a.hash() == composite_b.hash());
+}
+
+namespace
+{
+    template <int Tag>
+    struct FailingMutableTrackingOps
+    {
+        static inline const hgraph::TSDataOps *wrapped{nullptr};
+        static inline std::size_t              failures_remaining{0};
+
+        static hgraph::TSDataTracking *mutable_tracking(const void *context, void *memory)
+        {
+            if (failures_remaining > 0)
+            {
+                --failures_remaining;
+                throw std::runtime_error("injected subscribe tracking failure");
+            }
+            return wrapped->mutable_tracking_impl(context, memory);
+        }
+    };
+}  // namespace
+
+// hgraph#2054: RefLinkAlternativeState stores source / reference_sources handles
+// only after subscribe() succeeds, unwinds partial subscriptions on error, and
+// deduplicates reference-source handles sharing the main source tracking record.
+TEST_CASE("RefLinkAlternativeState keeps handles consistent on subscribe failure and deduplicates source",
+          "[reference][exception][asan]")
+{
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *scalar   = registry.ts(registry.register_scalar<std::int32_t>("int32"));
+    const auto *pair     = registry.tsl(scalar, 2);
+    const auto *ref_pair = registry.ref(pair);
+    const auto *ref_int  = registry.ref(scalar);
+    const auto [t1, t2, t3] = sequential_times<3>();
+
+    const auto base_fwd = TSOutput{TSEndpointSchema::peered(scalar)}.type_ref();
+    static auto failing_fwd_ops = [&] {
+        FailingMutableTrackingOps<0>::wrapped = base_fwd.ops();
+        TSDataOps ops = base_fwd.ops_ref();
+        ops.mutable_tracking_impl = &FailingMutableTrackingOps<0>::mutable_tracking;
+        return ops;
+    }();
+    const auto failing_fwd_type = TSOutputTypeRef::checked(intern_ts_type(
+        *scalar, TypeRole::Output, base_fwd.checked_plan(), failing_fwd_ops, "test.g2054.failing_fwd"));
+
+    SECTION("partial reference-source subscription failure rolls back prior peers")
+    {
+        FailingMutableTrackingOps<0>::failures_remaining = 0;
+        TSOutput value{scalar};
+        TSOutput fwd_first{TSEndpointSchema::peered(scalar)};
+        std::optional<TSOutput> fwd_failing{std::in_place, failing_fwd_type};
+        TSOutput selected{ref_pair};
+
+        set_output_value(value, 10, t1);
+        fwd_first.view(t1).bind_forwarding_target(value.view(t1));
+        fwd_failing->view(t1).bind_forwarding_target(value.view(t1));
+
+        // Establish a cached RefLinkAlternativeState before triggering failure.
+        set_output_reference(selected, TimeSeriesReference::empty(pair), t1);
+        const auto projected = selected.view(t1).binding_for(*pair);
+        CHECK_FALSE(projected.view(t1).valid());
+
+        // Refreshing with {fwd_first, fwd_failing} subscribes fwd_first then
+        // fails while subscribing fwd_failing. fwd_first must roll back so no
+        // unregistered handle remains in reference_sources when fwd_failing dies.
+        FailingMutableTrackingOps<0>::failures_remaining = 1;
+        REQUIRE_THROWS_AS(
+            set_output_reference(selected,
+                                 TimeSeriesReference::non_peered(
+                                     pair, {TimeSeriesReference{fwd_first.view(t2)},
+                                            TimeSeriesReference{fwd_failing->view(t2)}}),
+                                 t2),
+            std::runtime_error);
+        FailingMutableTrackingOps<0>::failures_remaining = 0;
+        CHECK(fwd_first.data_view().observer_count() == 0);
+        CHECK(fwd_failing->data_view().observer_count() == 0);
+
+        fwd_failing.reset();
+        set_output_reference(
+            selected,
+            TimeSeriesReference::non_peered(pair, {TimeSeriesReference{fwd_first.view(t3)}, {}}),
+            t3);
+        REQUIRE(projected.view(t3).indexed_child_at(0).valid());
+        CHECK(projected.view(t3).indexed_child_at(0).value().checked_as<int>() == 10);
+        // Peer notifier (1) + TargetLink at projected[0] (1).
+        CHECK(fwd_first.data_view().observer_count() == 2);
+    }
+
+    SECTION("initial source subscribe failure leaves source observer empty")
+    {
+        const auto base_ref = TSOutput{TSEndpointSchema::peered(ref_int)}.type_ref();
+        static auto failing_ref_ops = [&] {
+            FailingMutableTrackingOps<1>::wrapped = base_ref.ops();
+            TSDataOps ops = base_ref.ops_ref();
+            ops.mutable_tracking_impl = &FailingMutableTrackingOps<1>::mutable_tracking;
+            return ops;
+        }();
+        const auto failing_ref_type = TSOutputTypeRef::checked(intern_ts_type(
+            *ref_int, TypeRole::Output, base_ref.checked_plan(), failing_ref_ops, "test.g2054.failing_ref"));
+
+        FailingMutableTrackingOps<1>::failures_remaining = 0;
+        std::optional<TSOutput> source{std::in_place, failing_ref_type};
+        FailingMutableTrackingOps<1>::failures_remaining = 1;
+        REQUIRE_THROWS_AS(static_cast<void>(source->view(t1).binding_for(*scalar)), std::runtime_error);
+        FailingMutableTrackingOps<1>::failures_remaining = 0;
+        CHECK(source->data_view().observer_count() == 0);
+        source.reset();
+    }
+
+    SECTION("self-referential forwarding REF deduplicates against the main source record")
+    {
+        TSOutput inner{ref_int};
+        TSOutput other{scalar};
+        TSOutput forwarding{TSEndpointSchema::peered(ref_int)};
+        set_output_value(other, 42, t2);
+        forwarding.view(t1).bind_forwarding_target(inner.view(t1));
+
+        const auto alias_type = TSOutputTypeRef::checked(intern_ts_type(
+            *scalar, TypeRole::Output, forwarding.type_ref().checked_plan(), base_fwd.ops_ref(),
+            "test.g2054.alias_fwd"));
+        const TSOutputHandle alias_handle{
+            forwarding.data_view().valid() ? forwarding.view(t1).output() : nullptr,
+            TSDataView{alias_type.as_role(), forwarding.data_view().data()}};
+        set_output_reference(inner, TimeSeriesReference::peered(alias_handle), t1);
+
+        const auto projected = forwarding.view(t1).binding_for(*registry.signal());
+        // Source notifier + TargetLink (for SIGNAL), never a duplicate peer notifier.
+        CHECK(forwarding.data_view().observer_count() == 2);
+
+        set_output_reference(inner, TimeSeriesReference{other.view(t2)}, t2);
+        CHECK(projected.view(t2).valid());
+        CHECK(projected.view(t2).modified());
+        CHECK(forwarding.data_view().observer_count() == 1);
+    }
+}
+
+// hgraph#2055: InteriorFromRefAlternativeState observes forwarding peers named by
+// its REF leaves, checks source validity (valid()) rather than cached value
+// presence, and owns TimeSeriesReference by value across rebind callbacks.
+TEST_CASE("TimeSeriesReference: interior from-REF observes leaf forwarding peers across retarget and expiry",
+          "[reference][expiry][asan]")
+{
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *int_meta = registry.register_scalar<std::int32_t>("int32");
+    const auto *scalar   = registry.ts(int_meta);
+    const auto *pair     = registry.tsl(scalar, 2);
+
+    SECTION("scalar REF leaf recovers after forwarding peer retargets")
+    {
+        const auto [t1, t2, t3, t4, t5] = sequential_times<5>();
+        TSOutput values{registry.tsd(int_meta, scalar)};
+        TSOutput sibling{scalar};
+        TSOutput forwarding{TSEndpointSchema::peered(scalar)};
+        TSOutput selected{registry.tsl(registry.ref(scalar), 2)};
+        const Value k1{1}, k2{2};
+
+        set_dict_value(values, 1, 10, t1);
+        set_dict_value(values, 2, 20, t1);
+        set_output_value(sibling, 30, t1);
+        {
+            auto values_t1      = values.view(t1);
+            auto values_t1_dict = values_t1.as_dict();
+            forwarding.view(t1).bind_forwarding_target(values_t1_dict.at(k1.view()));
+        }
+        set_list_child_reference(selected, 0, TimeSeriesReference{forwarding.view(t1)}, t1);
+
+        const auto projected = selected.view(t1).binding_for(*pair);
+        REQUIRE(projected.view(t1).indexed_child_at(0).valid());
+        CHECK(projected.view(t1).indexed_child_at(0).value().checked_as<int>() == 10);
+
+        // Removing key 1 at t2 expires the peer's target at t3 (TS-23); a sibling
+        // write at t3 re-applies leaf 0 and unbinds it while keeping the peer observed.
+        {
+            auto values_data = values.data_view();
+            REQUIRE(values_data.as_dict().begin_mutation(t2).erase(k1.view()));
+        }
+        set_list_child_reference(selected, 1, TimeSeriesReference{sibling.view(t3)}, t3);
+        CHECK_FALSE(projected.view(t3).indexed_child_at(0).valid());
+
+        // Retargeting the forwarding peer at t4 without touching `selected` recovers leaf 0.
+        {
+            auto values_t4      = values.view(t4);
+            auto values_t4_dict = values_t4.as_dict();
+            forwarding.view(t4).bind_forwarding_target_sampled(values_t4_dict.at(k2.view()));
+        }
+        const auto recovered = projected.view(t4).indexed_child_at(0);
+        REQUIRE(recovered.valid());
+        CHECK(recovered.value().checked_as<int>() == 20);
+
+        // Clearing the leaf detaches the peer observer.
+        set_list_child_reference(selected, 0, TimeSeriesReference::empty(scalar), t5);
+        CHECK(forwarding.data_view().observer_count() == 0);
+    }
+
+    SECTION("container REF leaf binds, retargets, and detaches on forwarding peer expiry")
+    {
+        const auto [t1, t2, t3, t4] = sequential_times<4>();
+        const auto *ref_pair = registry.ref(pair);
+        const auto *source_schema = registry.tsl(ref_pair, 1);
+        const auto *requested_schema = registry.tsl(pair, 1);
+
+        TSOutput list_a{*pair}, list_b{*pair};
+        set_indexed_child_value(list_a, 0, 11, t1);
+        set_indexed_child_value(list_a, 1, 12, t1);
+        set_indexed_child_value(list_b, 0, 21, t1);
+        set_indexed_child_value(list_b, 1, 22, t1);
+
+        TSOutput fwd_list{TSEndpointSchema::peered(pair)};
+        TSOutput selected{source_schema};
+        set_list_child_reference(selected, 0, TimeSeriesReference{fwd_list.view(t1)}, t1);
+
+        const auto projected = selected.view(t1).binding_for(*requested_schema);
+        CHECK_FALSE(projected.view(t1).indexed_child_at(0).indexed_child_at(0).valid());
+
+        // Binding the previously unbound forwarding container wakes the interior leaf.
+        fwd_list.view(t2).bind_forwarding_target_sampled(list_a.view(t2));
+        REQUIRE(projected.view(t2).indexed_child_at(0).indexed_child_at(0).valid());
+        CHECK(projected.view(t2).indexed_child_at(0).indexed_child_at(0).value().checked_as<int>() == 11);
+        CHECK(projected.view(t2).indexed_child_at(0).indexed_child_at(1).value().checked_as<int>() == 12);
+
+        // Retargeting the forwarding container rebinds the expanded child links.
+        fwd_list.view(t3).bind_forwarding_target_sampled(list_b.view(t3));
+        CHECK(projected.view(t3).indexed_child_at(0).indexed_child_at(0).value().checked_as<int>() == 21);
+        CHECK(projected.view(t3).indexed_child_at(0).indexed_child_at(1).value().checked_as<int>() == 22);
+
+        // Invalidating the forwarding container detaches the expanded child links
+        // even though list_b remains alive.
+        ExpandedPeerNotifications relayed;
+        projected.view(t3).indexed_child_at(0).indexed_child_at(0).data_view().subscribe(&relayed);
+        detail::invalidate_owned_ts_data_tree(fwd_list.data_view().borrowed_ref());
+        CHECK(fwd_list.data_view().tracking().observers.empty());
+
+        set_indexed_child_value(list_b, 0, 99, t4);
+        CHECK(relayed.count == 0);
+        CHECK_FALSE(projected.view(t4).indexed_child_at(0).indexed_child_at(0).valid());
+        CHECK_FALSE(projected.view(t4).indexed_child_at(0).indexed_child_at(1).valid());
+        projected.view(t4).indexed_child_at(0).indexed_child_at(0).data_view().unsubscribe(&relayed);
+    }
+
+    SECTION("forwarding REF leaf checks source validity rather than cached value presence")
+    {
+        const auto [t1, t2, t3] = sequential_times<3>();
+        const auto *ref_int = registry.ref(scalar);
+        const auto *ref_list = registry.tsl(ref_int, 2);
+        const auto endpoint = TSEndpointSchema::non_peered(
+            ref_list, {TSEndpointSchema::peered(ref_int), TSEndpointSchema::peered(ref_int)});
+
+        TSOutput x{scalar}, y{scalar};
+        set_output_value(x, 10, t1);
+        set_output_value(y, 20, t1);
+
+        TSOutput ref_dict{registry.tsd(int_meta, ref_int)};
+        TSOutput y_ref{ref_int};
+        const Value k1{1};
+        {
+            Value xr{TimeSeriesReference{x.view(t1)}};
+            auto  ref_dict_data = ref_dict.data_view();
+            REQUIRE(ref_dict_data.as_dict().begin_mutation(t1).at(k1.view()).begin_mutation(t1).copy_value_from(
+                xr.view()));
+        }
+        set_output_reference(y_ref, TimeSeriesReference{y.view(t1)}, t1);
+
+        TSOutput container{endpoint};
+        {
+            auto ref_dict_t1      = ref_dict.view(t1);
+            auto ref_dict_t1_dict = ref_dict_t1.as_dict();
+            fixed_output_child(container, false, 0, t1).bind_forwarding_target(ref_dict_t1_dict.at(k1.view()));
+        }
+        fixed_output_child(container, false, 1, t1).bind_forwarding_target(y_ref.view(t1));
+
+        const auto projected = container.view(t1).binding_for(*pair);
+        REQUIRE(projected.view(t1).indexed_child_at(0).valid());
+        CHECK(projected.view(t1).indexed_child_at(0).value().checked_as<int>() == 10);
+
+        // Removing key 1 at t2 leaves the retained dict slot's cached value intact
+        // while its forwarding view becomes !valid() at t3 (TS-23).
+        {
+            auto ref_dict_data = ref_dict.data_view();
+            REQUIRE(ref_dict_data.as_dict().begin_mutation(t2).erase(k1.view()));
+        }
+        set_output_reference(y_ref, TimeSeriesReference::empty(scalar), t3);
+        CHECK_FALSE(projected.view(t3).indexed_child_at(0).valid());
+    }
+
+    SECTION("interior REF leaf owns NON_PEERED reference across synchronous rebind callbacks")
+    {
+        const auto [t1, t2] = sequential_times<2>();
+        const auto *ref_pair = registry.ref(pair);
+        const auto *source_schema = registry.tsl(ref_pair, 1);
+        const auto *requested_schema = registry.tsl(pair, 1);
+
+        TSOutput a{scalar}, b{scalar}, c{scalar}, d{scalar};
+        set_output_value(a, 1, t1);
+        set_output_value(b, 2, t1);
+        set_output_value(c, 3, t2);
+        set_output_value(d, 4, t2);
+
+        TSOutput selected{source_schema};
+        set_list_child_reference(
+            selected, 0,
+            TimeSeriesReference::non_peered(pair, {TimeSeriesReference{a.view(t1)}, TimeSeriesReference{b.view(t1)}}),
+            t1);
+        const auto projected = selected.view(t1).binding_for(*requested_schema);
+
+        struct OverwriteLeaf final : Notifiable
+        {
+            OverwriteLeaf(TSOutput &selected, const TSValueTypeMetaData *pair_schema, DateTime t)
+                : selected{selected}, pair_schema{pair_schema}, time{t}
+            {
+            }
+            void notify(DateTime) override
+            {
+                if (armed)
+                {
+                    armed = false;
+                    // Same-cycle overwrite returns false for first-for-time while
+                    // replacing the stored Value and destroying the old items vector.
+                    Value stored{TimeSeriesReference::empty(pair_schema)};
+                    auto  data = selected.data_view();
+                    auto  list = data.as_list();
+                    static_cast<void>(list.at(0).begin_mutation(time).copy_value_from(stored.view()));
+                }
+            }
+            TSOutput                  &selected;
+            const TSValueTypeMetaData *pair_schema;
+            DateTime                   time;
+            bool                       armed{true};
+        } overwrite{selected, pair, t2};
+
+        auto child0 = projected.view(t1).indexed_child_at(0).indexed_child_at(0);
+        child0.data_view().subscribe(&overwrite);
+        set_list_child_reference(
+            selected, 0,
+            TimeSeriesReference::non_peered(pair, {TimeSeriesReference{c.view(t2)}, TimeSeriesReference{d.view(t2)}}),
+            t2);
+        child0.data_view().unsubscribe(&overwrite);
+        CHECK_FALSE(overwrite.armed);
+    }
 }

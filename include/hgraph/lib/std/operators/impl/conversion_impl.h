@@ -1658,9 +1658,18 @@ namespace hgraph::stdlib
 
         static bool requires_(const ResolutionMap &resolution, OperatorCallContext context)
         {
-            const auto *out = tuple_element_schema(output_ts_value_schema(resolution));
-            const auto *in  = fixed_tsl_arg(context, 0);
+            const auto *out_meta = output_ts_value_schema(resolution);
+            const auto *out      = tuple_element_schema(out_meta);
+            const auto *in       = fixed_tsl_arg(context, 0);
             if (out == nullptr || in == nullptr) { return false; }
+            if (out_meta->value_kind() == ValueTypeKind::Tuple && out_meta->field_count != in->fixed_size())
+            {
+                return false;
+            }
+            if (out_meta->value_kind() == ValueTypeKind::List && !out_meta->admits_list_length(in->fixed_size()))
+            {
+                return false;
+            }
             const auto *element = time_series_schema_as<AnyTS>(in->element_ts());
             return element != nullptr && element->value_schema == out;
         }

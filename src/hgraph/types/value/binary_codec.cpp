@@ -439,6 +439,22 @@ namespace hgraph
 
         // --- sequences -----------------------------------------------------
 
+        /** A list's count is the writer's claim. A fixed list has exactly its
+            extent (zero for a fixed empty list) and a bounded shaped-array
+            dimension at most its extent, so any other count is refused before
+            an element is read or allocated. An unbounded list takes any count.
+            Every list reader -- field-wise, ``Fast`` and ``Compact`` -- asks
+            this first (hgraph#2024). */
+        void check_list_extent(const ValueTypeMetaData &meta, std::size_t count)
+        {
+            if (!meta.admits_list_length(count))
+            {
+                throw std::runtime_error("binary codec: list of " + std::to_string(count) +
+                                         " elements is outside its fixed extent of " +
+                                         std::to_string(meta.fixed_size));
+            }
+        }
+
         void write_list(const BinaryConverter &self, const ValueView &view, BinaryWriter &writer)
         {
             auto &out = writer.out;
@@ -464,6 +480,7 @@ namespace hgraph
         Value read_list(const BinaryConverter &self, BinaryReader &reader)
         {
             const auto  count   = static_cast<std::size_t>(read_varint(reader));
+            check_list_extent(*self.meta, count);
             reader.consume_work(count);
             const auto  element = self.children[0]->binding;
             ListBuilder builder{element, *self.meta};
@@ -509,7 +526,8 @@ namespace hgraph
             for (std::size_t i = 0; i < count; ++i)
             {
                 Value item = self.children[0]->read(reader);
-                (void)builder.insert(item.view());
+                // As the block readers do: a repeat would silently shrink the set.
+                if (!builder.insert(item.view())) { throw std::runtime_error("binary codec: set repeats an element"); }
             }
             SetStorage storage = builder.build_storage();
             return adopt_storage(self.realization_bound ? self.binding : compact_set_type(element), storage);
@@ -544,12 +562,18 @@ namespace hgraph
                 Value k = self.children[0]->read(reader);
                 const auto present = std::to_integer<unsigned>(*reader.take(1));
                 if (present > 1) throw std::runtime_error("binary codec: invalid map value presence tag");
+                // As the block readers do: a repeated key, set or unset either
+                // time, would otherwise replace the first entry or fail inside
+                // the builder. The builder tests the key after converting it
+                // into its key binding, which a decoded key need not share.
+                bool inserted = false;
                 if (present)
                 {
                     Value v = self.children[1]->read(reader);
-                    builder.set_item(k.view(), v.view());
+                    inserted = builder.insert_item(k.view(), v.view());
                 }
-                else builder.set_item_unset(k.view());
+                else inserted = builder.insert_item_unset(k.view());
+                if (!inserted) { throw std::runtime_error("binary codec: map repeats a key"); }
             }
             MapStorage storage = builder.build_storage();
             return adopt_storage(self.realization_bound ? self.binding : compact_map_type(key, value), storage);
@@ -661,6 +685,7 @@ namespace hgraph
         {
             const auto &atom = *self.children[0];
             const auto  count = static_cast<std::size_t>(read_varint(reader));
+            check_list_extent(*self.meta, count);
             ListStorage storage{atom.binding, take_block(atom, reader, count)};
             return adopt_storage(self.realization_bound ? self.binding : compact_list_type(atom.binding, *self.meta),
                                  storage);
@@ -979,6 +1004,7 @@ namespace hgraph
             const auto &row_converter = *self.children[0];
             const auto  row_binding = row_converter.binding;
             const auto  count = static_cast<std::size_t>(read_varint(reader));
+            check_list_extent(*self.meta, count);
             reader.consume_work(count);
 
             ListBuilder builder{row_binding, *self.meta};
@@ -1562,6 +1588,7 @@ namespace hgraph
         {
             const auto &atom = *self.children[0];
             const auto  count = static_cast<std::size_t>(read_varint(reader));
+            check_list_extent(*self.meta, count);
             std::string block;
             read_column(atom, reader, count, block);
             ListStorage storage{atom.binding, block_span(atom, block, count)};

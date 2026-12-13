@@ -232,6 +232,167 @@ namespace hgraph
             return status;
         }
 
+        [[nodiscard]] const TSValueTypeMetaData *resolve_tsl_map_arg_source_schema(
+            const NodeTypeMetaData &meta, const TslMapNodeSpec &spec, std::size_t arg_index) {
+            if (arg_index >= spec.args.size()) { return nullptr; }
+            const auto *input_fields = meta.input_schema->fields();
+            const auto &arg = spec.args[arg_index];
+            switch (arg.kind) {
+                case MapArgSourceKind::Key:
+                    return spec.index_output_schema;
+                case MapArgSourceKind::Element: {
+                    const auto *tsl_schema =
+                        TypeRegistry::instance().dereference(input_fields[arg.outer_index].type);
+                    if (tsl_schema == nullptr || tsl_schema->kind != TSTypeKind::TSL) { return nullptr; }
+                    return tsl_schema->element_ts();
+                }
+                case MapArgSourceKind::OuterInput:
+                    return input_fields[arg.outer_index].type;
+            }
+            return nullptr;
+        }
+
+        void validate_tsl_map_child_spec(const NodeTypeMetaData &meta, const TslMapNodeSpec &spec,
+                                         const SingleNestedGraphNodeSpec &child, bool is_deferred) {
+            const bool has_output = meta.output_schema != nullptr;
+            if (child.output_binding.has_value() != has_output) {
+                throw std::invalid_argument("tsl_map_node child output binding must be "
+                                            "present exactly when the map has an output");
+            }
+
+            const auto resolve_arg_path = [&](std::span<const std::size_t> path) -> const TSValueTypeMetaData * {
+                if (path.empty() || path[0] >= spec.args.size()) { return nullptr; }
+                const TSValueTypeMetaData *root = resolve_tsl_map_arg_source_schema(meta, spec, path[0]);
+                const auto suffix = path.subspan(1);
+                return spec.args[path[0]].kind == MapArgSourceKind::OuterInput
+                           ? runtime_detail::walk_input_source_schema_path(root, suffix)
+                           : runtime_detail::walk_schema_path(root, suffix, true);
+            };
+
+            const std::size_t child_node_count = child.graph_builder.node_count();
+            if (child.output_binding.has_value()) {
+                const auto &binding = *child.output_binding;
+                if (!binding.target_path.empty()) {
+                    throw std::invalid_argument("tsl_map_node child output binding target path must be empty");
+                }
+                const TSValueTypeMetaData *expected_element =
+                    is_deferred && spec.deferred_output_schema != nullptr
+                        ? spec.deferred_output_schema
+                        : meta.output_schema->element_ts();
+                switch (binding.kind) {
+                    case NestedGraphOutputBinding::Kind::ChildOutput: {
+                        if (binding.source.node >= child_node_count) {
+                            throw std::invalid_argument("tsl_map_node child output source node is out of range");
+                        }
+                        if (!binding.source.path.empty() &&
+                            spec.output_binding_mode != MapOutputBindingMode::OutputElementForwardsToChildTerminal) {
+                            throw std::invalid_argument(
+                                "tsl_map_node projected child output binding requires child-terminal forwarding mode");
+                        }
+                        if (spec.output_binding_mode == MapOutputBindingMode::OutputElementForwardsToParentSource) {
+                            throw std::invalid_argument(
+                                "tsl_map_node child output cannot use parent-source forwarding mode");
+                        }
+                        const NodeTypeMetaData *terminal_meta =
+                            child.graph_builder.nodes()[binding.source.node].type().schema();
+                        const TSValueTypeMetaData *terminal_schema =
+                            terminal_meta != nullptr
+                                ? runtime_detail::walk_schema_path(
+                                      terminal_meta->output_schema, binding.source.path, true)
+                                : nullptr;
+                        if (terminal_schema == nullptr) {
+                            throw std::invalid_argument(
+                                "tsl_map_node child output binding does not resolve to an output schema");
+                        }
+                        if (expected_element != nullptr &&
+                            !time_series_schema_equivalent(expected_element, terminal_schema) &&
+                            !time_series_value_equivalent(expected_element, terminal_schema)) {
+                            throw std::invalid_argument(
+                                "tsl_map_node child output schema is incompatible with the TSL output element");
+                        }
+                        break;
+                    }
+                    case NestedGraphOutputBinding::Kind::ParentInput: {
+                        if (binding.parent_source_path.empty()) {
+                            throw std::invalid_argument(
+                                "tsl_map_node parent-input output binding requires a source ordinal");
+                        }
+                        if (binding.parent_source_path[0] >= spec.args.size()) {
+                            throw std::invalid_argument(
+                                "tsl_map_node parent-input output source ordinal is out of range");
+                        }
+                        if (is_deferred) {
+                            if (spec.output_binding_mode == MapOutputBindingMode::ChildTerminalWritesElement) {
+                                throw std::invalid_argument(
+                                    "tsl_map_node parent-input output binding requires a forwarding output mode");
+                            }
+                        } else if (spec.output_binding_mode != MapOutputBindingMode::OutputElementForwardsToParentSource) {
+                            throw std::invalid_argument(
+                                "tsl_map_node parent-input output binding requires parent-source forwarding mode");
+                        }
+                        const TSValueTypeMetaData *source_schema = resolve_arg_path(binding.parent_source_path);
+                        if (source_schema == nullptr) {
+                            throw std::invalid_argument(
+                                "tsl_map_node parent-input output source path is out of range");
+                        }
+                        if (expected_element != nullptr &&
+                            !time_series_schema_equivalent(expected_element, source_schema) &&
+                            !time_series_value_equivalent(expected_element, source_schema)) {
+                            throw std::invalid_argument(
+                                "tsl_map_node parent-input output schema is incompatible with the TSL output element");
+                        }
+                        break;
+                    }
+                }
+            }
+
+            for (const NestedGraphInputBinding &binding : child.input_bindings) {
+                if (binding.source_path.empty() || binding.source_path[0] >= spec.args.size()) {
+                    throw std::invalid_argument("tsl_map_node child input binding requires a "
+                                                "valid boundary argument ordinal");
+                }
+                if (binding.target.node >= child_node_count) {
+                    throw std::invalid_argument("tsl_map_node child input target node is out of range");
+                }
+                const TSValueTypeMetaData *source_schema = resolve_arg_path(binding.source_path);
+                if (source_schema == nullptr) {
+                    throw std::invalid_argument("tsl_map_node child input binding source path is out of range");
+                }
+                const NodeTypeMetaData *target_meta =
+                    child.graph_builder.nodes()[binding.target.node].type().schema();
+                const TSValueTypeMetaData *target_schema =
+                    target_meta != nullptr
+                        ? runtime_detail::walk_schema_path(target_meta->input_schema, binding.target.path, false)
+                        : nullptr;
+                if (target_schema == nullptr) {
+                    throw std::invalid_argument("tsl_map_node child input binding target path is out of range");
+                }
+                if (!graph_wiring_detail::input_accepts_output_schema(target_schema, source_schema)) {
+                    throw std::invalid_argument(
+                        "tsl_map_node child input binding source schema is incompatible with target input");
+                }
+                if (is_deferred && !spec.deferred_input_schemas.empty()) {
+                    if (binding.source_path[0] >= spec.deferred_input_schemas.size()) {
+                        throw std::invalid_argument(
+                            "tsl_map_node child input binding source ordinal is outside its declared deferred boundary");
+                    }
+                    const TSValueTypeMetaData *declared_root = spec.deferred_input_schemas[binding.source_path[0]];
+                    if (declared_root != nullptr) {
+                        const auto suffix = std::span<const std::size_t>{binding.source_path}.subspan(1);
+                        const TSValueTypeMetaData *declared_source =
+                            spec.args[binding.source_path[0]].kind == MapArgSourceKind::OuterInput
+                                ? runtime_detail::walk_input_source_schema_path(declared_root, suffix)
+                                : runtime_detail::walk_schema_path(declared_root, suffix, true);
+                        if (declared_source == nullptr ||
+                            !graph_wiring_detail::input_accepts_output_schema(target_schema, declared_source)) {
+                            throw std::invalid_argument(
+                                "tsl_map_node child input binding violates its declared deferred input boundary");
+                        }
+                    }
+                }
+            }
+        }
+
         void create_tsl_map_entry(const NodeView &view, const TslMapNodeContext &context, TslMapNodeStorage &storage,
                                   std::size_t slot, DateTime evaluation_time) {
             const auto index = context.spec.partition.logical_index(slot);
@@ -260,6 +421,7 @@ namespace hgraph
 
             if (spec.compose) {
                 auto composed = runtime_detail::compose_deferred_child(view, spec.compose, "map");
+                validate_tsl_map_child_spec(*view.schema(), spec, composed.spec, /*is_deferred=*/true);
                 entry.child_spec = std::move(composed.spec);
                 entry.composition_state = std::move(composed.composition_state);
                 entry.graph = entry.child_spec.graph_builder.make_nested_graph(view.pointer());
@@ -491,6 +653,9 @@ namespace hgraph
             if (context.spec.output_binding_mode != MapOutputBindingMode::ChildTerminalWritesElement)
                 throw std::invalid_argument(
                     "component checkpoint: dynamic list map forwarding outputs require reference recovery support");
+            if (context.spec.compose && context.spec.checkpoint_signature.empty())
+                throw std::invalid_argument(
+                    "component checkpoint: deferred dynamic list map requires a stable checkpoint_signature");
         }
 
         [[nodiscard]] std::string tsl_map_checkpoint_signature(const NodeBuilder &builder)
@@ -621,13 +786,19 @@ namespace hgraph
             for (std::size_t index = 0; index < image.children.size(); ++index)
             {
                 const auto &child = image.children[index];
-                auto &entry = storage.entries.construct_at(child.slot, child.slot);
+                std::optional<runtime_detail::DeferredCompositionResult> composed;
                 if (context.spec.compose)
                 {
-                    auto composed = runtime_detail::compose_deferred_child(
+                    composed = runtime_detail::compose_deferred_child(
                         view, context.spec.compose, "map", &composition_states[index]);
-                    entry.child_spec = std::move(composed.spec);
-                    entry.composition_state = std::move(composed.composition_state);
+                    validate_tsl_map_child_spec(*view.schema(), context.spec, composed->spec, /*is_deferred=*/true);
+                    runtime_detail::apply_deferred_prepared_entries(view, composed->spec);
+                }
+                auto &entry = storage.entries.construct_at(child.slot, child.slot);
+                if (composed.has_value())
+                {
+                    entry.child_spec = std::move(composed->spec);
+                    entry.composition_state = std::move(composed->composition_state);
                     entry.graph = entry.child_spec.graph_builder.make_nested_graph(view.pointer());
                 }
                 else
@@ -776,8 +947,6 @@ namespace hgraph
                 }
             }
 
-            const std::size_t child_node_count = spec.child.graph_builder.node_count();
-
             bool index_source_seen   = false;
             bool element_source_seen = false;
             for (const MapArgSource &arg : spec.args) {
@@ -801,56 +970,6 @@ namespace hgraph
             }
             if (!element_source_seen) { throw std::invalid_argument("tsl_map_node requires an element-sourced child argument"); }
 
-            if (!is_deferred) {
-                if (spec.child.output_binding.has_value()) {
-                    const auto &binding = *spec.child.output_binding;
-                    if (!binding.target_path.empty()) {
-                        throw std::invalid_argument("tsl_map_node child output binding target path must be empty");
-                    }
-                    switch (binding.kind) {
-                        case NestedGraphOutputBinding::Kind::ChildOutput:
-                            if (binding.source.node >= child_node_count) {
-                                throw std::invalid_argument("tsl_map_node child output source node is out of range");
-                            }
-                            if (!binding.source.path.empty() &&
-                                spec.output_binding_mode != MapOutputBindingMode::OutputElementForwardsToChildTerminal) {
-                                throw std::invalid_argument(
-                                    "tsl_map_node projected child output binding requires child-terminal forwarding mode");
-                            }
-                            if (spec.output_binding_mode == MapOutputBindingMode::OutputElementForwardsToParentSource) {
-                                throw std::invalid_argument(
-                                    "tsl_map_node child output cannot use parent-source forwarding mode");
-                            }
-                            break;
-
-                        case NestedGraphOutputBinding::Kind::ParentInput:
-                            if (binding.parent_source_path.empty()) {
-                                throw std::invalid_argument(
-                                    "tsl_map_node parent-input output binding requires a source ordinal");
-                            }
-                            if (binding.parent_source_path[0] >= spec.args.size()) {
-                                throw std::invalid_argument(
-                                    "tsl_map_node parent-input output source ordinal is out of range");
-                            }
-                            if (spec.output_binding_mode != MapOutputBindingMode::OutputElementForwardsToParentSource) {
-                                throw std::invalid_argument(
-                                    "tsl_map_node parent-input output binding requires parent-source forwarding mode");
-                            }
-                            break;
-                    }
-                }
-
-                for (const NestedGraphInputBinding &binding : spec.child.input_bindings) {
-                    if (binding.source_path.empty() || binding.source_path[0] >= spec.args.size()) {
-                        throw std::invalid_argument("tsl_map_node child input binding requires a "
-                                                    "valid boundary argument ordinal");
-                    }
-                    if (binding.target.node >= child_node_count) {
-                        throw std::invalid_argument("tsl_map_node child input target node is out of range");
-                    }
-                }
-            }
-
             if (index_source_seen) {
                 const auto *index_schema = spec.index_output_schema;
                 if (index_schema == nullptr || index_schema->kind != TSTypeKind::TS ||
@@ -860,6 +979,27 @@ namespace hgraph
             } else if (spec.index_output_schema != nullptr) {
                 throw std::invalid_argument("tsl_map_node index output schema was supplied "
                                             "but no index argument is bound");
+            }
+
+            if (is_deferred) {
+                if (!spec.deferred_input_schemas.empty()) {
+                    if (spec.deferred_input_schemas.size() != spec.args.size()) {
+                        throw std::invalid_argument(
+                            "tsl_map_node deferred input boundary count must match the map argument count");
+                    }
+                    for (std::size_t index = 0; index < spec.args.size(); ++index) {
+                        const TSValueTypeMetaData *declared = spec.deferred_input_schemas[index];
+                        const TSValueTypeMetaData *source = resolve_tsl_map_arg_source_schema(meta, spec, index);
+                        if (declared == nullptr || source == nullptr ||
+                            !graph_wiring_detail::input_binds_output_schema(declared, source)) {
+                            throw std::invalid_argument(
+                                "tsl_map_node deferred input " + std::to_string(index) +
+                                " cannot bind the supplied source schema");
+                        }
+                    }
+                }
+            } else {
+                validate_tsl_map_child_spec(meta, spec, spec.child, /*is_deferred=*/false);
             }
         }
     }  // namespace

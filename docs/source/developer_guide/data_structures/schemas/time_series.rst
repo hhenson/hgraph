@@ -302,12 +302,22 @@ token to obtain an output handle or output view. Internal binding and
 output-alternative machinery may access the handle through a restricted
 interface.
 
+``is_valid(evaluation_time)`` answers whether what the token designates is
+valid at that time. A peered token asks its live output. A non-peered token
+designates a non-peered composite, which is valid while some child is valid
+(``time_series.md``, "Common state", and TS-9). It therefore recurses into its
+child tokens: an unpublished or invalidated peer, or a nested composite with
+no valid leaf, does not make it valid (hgraph#2071). ``valid`` over a
+``REF``, ``race`` and the Python ``is_valid`` property read this answer.
+
 Equality observes the current designation (TS-16): an expired peered token
 compares as typed empty. Its equality and observational ``hash()`` digest can
 therefore change without assigning the token. ``TimeSeriesReference`` has no
 ``std::hash`` specialization and its registered scalar binding is not hashable;
 it cannot be a persistent unordered-container key. The explicit digest is for
-an immediate observation, not a stable identity retained across cycles. See
+an immediate observation, not a stable identity retained across cycles. Nor
+does equality alone decide whether a REF write repeats the last one; see
+*Time-Series Plans and Ops* for how publishers detect an expired peer. See
 ``external/hgraph_spec/runtime/time_series.md`` and ``cases_references.md``.
 
 This is a deliberate design boundary. The runtime currently supports

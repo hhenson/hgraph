@@ -262,3 +262,31 @@ def test_ref_tsd_of_fixed_tsl_retarget_and_withdrawal():
     assert hg.eval_node(direct, [0, 1, 2, 0], left, right) == expected
     assert hg.eval_node(via_reduce, [{}], [0, 1, 2, 0], left, right) == expected
     assert hg.eval_node(via_reduce, [{0: 1}], [0, 1, 2, 0], left, right) == expected
+
+
+@hg.compute_node(active=("step",), valid=("step",))
+def saved_designates(item: hg.REF[hg.TS[int]], step: hg.TS[int], _state: hg.STATE = None) -> hg.TS[bool]:
+    if step.value == 0:
+        _state.saved = item.value
+    return not _state.saved.is_empty
+
+
+@hg.graph
+def saved_key_designates(items: hg.TSD[int, hg.TS[int]], step: hg.TS[int]) -> hg.TS[bool]:
+    return saved_designates(items[1], step)
+
+
+@pytest.mark.parametrize(
+    "items, expected",
+    [
+        # Key 1 removed at 1 and never written again: empty from 2 (TS-23).
+        ([{1: 10}, {1: hg.REMOVE}, None, None], [True, True, False, False]),
+        # Key 1 returns at 2: the saved reference is not retargeted.
+        ([{1: 10}, {1: hg.REMOVE}, {1: 12}, None], [True, True, False, False]),
+    ],
+    ids=["no-later-write", "key-returns"],
+)
+def test_saved_reference_to_a_removed_key_reads_empty_from_the_next_cycle(items, expected):
+    # hgraph#2126: expiry is observable at the cycle boundary, not on the
+    # dictionary's next write.
+    assert hg.eval_node(saved_key_designates, items, [0, 1, 2, 3]) == expected

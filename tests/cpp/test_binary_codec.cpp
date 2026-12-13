@@ -482,3 +482,119 @@ TEST_CASE("binary codec: default and moved-from converters refuse safely")
     BinaryReader again{bytes};
     CHECK(source.read(again).view().checked_as<Int>() == 42);
 }
+
+TEST_CASE("binary codec: field-wise sets and maps refuse a repeated element or key")
+{
+    // hgraph#2025. The block readers already refuse a repeat; the field-wise
+    // reader (revision 0) used to collapse it into one element, or replace
+    // the first entry, or fail inside the builder when the repeat was unset.
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<Int>("int");
+    const auto  atom = [](Int value) { return to_binary_string(Value{value}.view()); };
+
+    const auto *set = registry.set(integer);
+    std::string set_bytes;
+    write_varint(2, set_bytes);
+    set_bytes += atom(5);
+    set_bytes += atom(5);
+    CHECK_THROWS_WITH(from_binary_string(set, set_bytes), Catch::Matchers::ContainsSubstring("set repeats an element"));
+    std::string distinct;
+    write_varint(2, distinct);
+    distinct += atom(5);
+    distinct += atom(6);
+    CHECK(from_binary_string(set, distinct).view().as_set().size() == 2);
+
+    // A key repeated with its value set or unset either time.
+    const auto *map = registry.map(integer, integer);
+    const auto  entry = [&](std::string &out, Int key, bool present) {
+        out += atom(key);
+        out.push_back(present ? '\1' : '\0');
+        if (present) { out += atom(key * 10); }
+    };
+    for (const bool first : {true, false})
+    {
+        for (const bool second : {true, false})
+        {
+            std::string bytes;
+            write_varint(2, bytes);
+            entry(bytes, 3, first);
+            entry(bytes, 3, second);
+            CHECK_THROWS_WITH(from_binary_string(map, bytes), Catch::Matchers::ContainsSubstring("map repeats a key"));
+
+            std::string unique;
+            write_varint(2, unique);
+            entry(unique, 3, first);
+            entry(unique, 4, second);
+            CHECK(from_binary_string(map, unique).view().as_map().size() == 2);
+        }
+    }
+}
+
+TEST_CASE("binary codec: field-wise duplicate checks compare fixed-list keys in the builder's binding")
+{
+    // The unbound interned converter decodes a fixed list as compact list
+    // storage, while the map's key binding is the inline fixed-list plan. The
+    // repeat must be found on the converted key: distinct keys accepted, a
+    // repeat refused whichever value is unset, and a long extent read within
+    // bounds. The bound converter (``from_binary_string``) is asked too.
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<Int>("int");
+    const auto  decode = [](const ValueTypeMetaData *schema, const std::string &bytes, bool bound) {
+        if (bound) { return from_binary_string(schema, bytes); }
+        BinaryReader reader{bytes};
+        Value        value = binary_converter(schema).read(reader);
+        CHECK(reader.remaining() == 0);
+        return value;
+    };
+    for (const std::size_t extent : {std::size_t{2}, std::size_t{8}})
+    {
+        const auto *key_schema = registry.fixed_list(integer, extent);
+        const auto  key = [&](Int last) {
+            ListBuilder list{registry.scalar_type<Int>(), *key_schema};
+            for (std::size_t index = 0; index + 1 < extent; ++index) { list.push_back(Int{static_cast<Int>(index + 1)}); }
+            list.push_back(last);
+            return to_binary_string(list.build().view());
+        };
+        const auto *set = registry.set(key_schema);
+        const auto *map = registry.map(key_schema, integer);
+        const auto  entry = [&](std::string &out, Int last, bool present) {
+            out += key(last);
+            out.push_back(present ? '\1' : '\0');
+            if (present) { out += to_binary_string(Value{Int{last}}.view()); }
+        };
+
+        for (const bool bound : {false, true})
+        {
+            std::string distinct_set;
+            write_varint(2, distinct_set);
+            distinct_set += key(10);
+            distinct_set += key(11);
+            CHECK(decode(set, distinct_set, bound).view().as_set().size() == 2);
+            std::string repeated_set;
+            write_varint(2, repeated_set);
+            repeated_set += key(10);
+            repeated_set += key(10);
+            CHECK_THROWS_WITH(decode(set, repeated_set, bound),
+                              Catch::Matchers::ContainsSubstring("set repeats an element"));
+
+            for (const bool first : {true, false})
+            {
+                for (const bool second : {true, false})
+                {
+                    std::string distinct;
+                    write_varint(2, distinct);
+                    entry(distinct, 10, first);
+                    entry(distinct, 11, second);
+                    CHECK(decode(map, distinct, bound).view().as_map().size() == 2);
+
+                    std::string repeated;
+                    write_varint(2, repeated);
+                    entry(repeated, 10, first);
+                    entry(repeated, 10, second);
+                    CHECK_THROWS_WITH(decode(map, repeated, bound),
+                                      Catch::Matchers::ContainsSubstring("map repeats a key"));
+                }
+            }
+        }
+    }
+}

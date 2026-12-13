@@ -1017,8 +1017,11 @@ namespace hgraph::detail
                 const auto &source = TSOutputAlternativeStore::peered_reference_target(reference);
                 if (!source.bound()) { return; }
                 if (!source.view(MIN_DT).forwarding()) { return; }
+                const auto view = source.data_view();
+                if (!view.valid()) { return; }
+                const auto *tracking = &view.tracking();
                 if (std::ranges::none_of(sources, [&](const TSOutputHandle &existing) {
-                        return existing.same_as(source);
+                        return existing.same_as(source) || handle_tracks(existing, tracking);
                     }))
                 {
                     sources.push_back(source);
@@ -1030,6 +1033,58 @@ namespace hgraph::detail
             {
                 collect_forwarding_reference_sources(item, sources);
             }
+        }
+
+        void unsubscribe_observed_sources(std::vector<TSOutputHandle> &handles,
+                                          Notifiable *observer,
+                                          bool strict) noexcept
+        {
+            for (const auto &observed : handles)
+            {
+                if (!observed.bound()) { continue; }
+                static_cast<void>(fallback_on_exception(false, [&] {
+                    auto view = observed.data_view();
+                    if (strict || (view.valid() && view.tracking().observers.contains(observer)))
+                    {
+                        view.unsubscribe(observer);
+                    }
+                    return true;
+                }));
+            }
+            handles.clear();
+        }
+
+        void refresh_observed_reference_sources(std::vector<TSOutputHandle> &handles,
+                                                const TSOutputHandle &ref_source,
+                                                Notifiable *observer,
+                                                DateTime time)
+        {
+            std::vector<TSOutputHandle> next;
+            const TSDataTracking *ref_tracking = nullptr;
+            if (ref_source.bound())
+            {
+                const auto ref_view = ref_source.data_view();
+                if (ref_view.valid()) { ref_tracking = &ref_view.tracking(); }
+                const auto current = ref_source.view(time);
+                if (current.valid())
+                {
+                    const auto value = current.value();
+                    collect_forwarding_reference_sources(value.checked_as<TimeSeriesReference>(), next);
+                }
+            }
+            unsubscribe_observed_sources(handles, observer, true);
+            if (next.empty()) { return; }
+            handles.reserve(next.size());
+            auto rollback = make_scope_exit<true>([&]() noexcept {
+                unsubscribe_observed_sources(handles, observer, false);
+            });
+            for (const auto &observed : next)
+            {
+                if (!observed.bound() || handle_tracks(observed, ref_tracking)) { continue; }
+                observed.data_view().subscribe(observer);
+                handles.push_back(observed);
+            }
+            rollback.release();
         }
 
         /** Tear down each expanded fixed-container subtree that ``reference``
@@ -1160,15 +1215,15 @@ namespace hgraph::detail
                                                const TSOutputView &source_view,
                                                DateTime modified_time)
         {
-            if (!source_view.bound() || !source_view.data_view().has_current_value())
+            if (!source_view.bound() || !source_view.valid())
             {
                 unbind_from_ref_data(*plan.endpoint, target, modified_time);
                 return;
             }
-            // Keep the borrowed value view alive while using the referenced payload.  In
-            // particular, do not extend a payload reference through a temporary ValueView.
+            // Own a copy of the designation across rebind callbacks: a callback
+            // can overwrite the source REF leaf and destroy a NON_PEERED payload.
             const auto source_value = source_view.value();
-            const auto &reference   = source_value.checked_as<TimeSeriesReference>();
+            const auto reference    = source_value.checked_as<TimeSeriesReference>();
             apply_reference_to_from_ref_data(*plan.endpoint, target, reference, modified_time);
         }
 
@@ -1224,12 +1279,13 @@ namespace hgraph::detail
                                                                 const TSDataView &target,
                                                                 const TSOutputView &source_view)
         {
-            if (!source_view.bound() || !source_view.data_view().has_current_value())
+            if (!source_view.bound() || !source_view.valid())
             {
                 return plan.endpoint->ops->tree_unbound(*plan.endpoint, target);
             }
+            const auto source_value = source_view.value();
             return plan.endpoint->ops->reference_identity_matches(
-                *plan.endpoint, target, source_view.value().checked_as<TimeSeriesReference>());
+                *plan.endpoint, target, source_value.checked_as<TimeSeriesReference>());
         }
 
         [[nodiscard]] bool from_ref_interior_equivalent_identity(const FromRefInteriorPlan &plan,
@@ -1919,8 +1975,11 @@ namespace hgraph::detail
             const auto structural = fixed_structural_source(source);
             for (std::size_t i = 0; i < plan.children.size(); ++i)
             {
+                // Plan child ``i`` reads source field ``source_index``: a
+                // requested TSB pairs fields with the source by name.
                 restore_interior_adapter(plan.children[i], endpoint_child_view(target, i),
-                    fixed_child_source(structural, *plan.source_schema, i), image.children[i], time);
+                    fixed_child_source(structural, *plan.source_schema, plan.children[i].source_index),
+                    image.children[i], time);
             }
             restore_adapter_clock(target, image.last_modified_time);
         }
@@ -2135,8 +2194,7 @@ namespace hgraph::detail
 
         void bind_for_checkpoint(const TSOutputView &new_source)
         {
-            source = new_source.handle();
-            subscribe_source();
+            subscribe_source_handle(new_source);
         }
 
         [[nodiscard]] TSOutputHandle handle(const TSOutput *output) noexcept
@@ -2146,13 +2204,7 @@ namespace hgraph::detail
 
         void rebind(const TSOutputView &new_source)
         {
-            const auto next_source = new_source.handle();
-            if (!source.same_as(next_source))
-            {
-                unsubscribe_source();
-                source = next_source;
-                subscribe_source();
-            }
+            subscribe_source_handle(new_source);
             refresh(new_source.evaluation_time());
         }
 
@@ -2226,9 +2278,16 @@ namespace hgraph::detail
             }));
         }
 
-        void subscribe_source()
+        void subscribe_source_handle(const TSOutputView &new_source)
         {
-            if (source.bound()) { source.data_view().subscribe(&notifier); }
+            const auto next_source = new_source.handle();
+            if (source.same_as(next_source)) { return; }
+            unsubscribe_reference_sources();
+            unsubscribe_source();
+            source.reset();
+            if (!next_source.bound()) { return; }
+            next_source.data_view().subscribe(&notifier);
+            source = next_source;
         }
 
         void unsubscribe_source(bool strict = true) noexcept
@@ -2246,19 +2305,7 @@ namespace hgraph::detail
 
         void unsubscribe_reference_sources(bool strict = true) noexcept
         {
-            for (const auto &observed : reference_sources)
-            {
-                if (!observed.bound()) { continue; }
-                static_cast<void>(fallback_on_exception(false, [&] {
-                    auto view = observed.data_view();
-                    if (strict || (view.valid() && view.tracking().observers.contains(&notifier)))
-                    {
-                        view.unsubscribe(&notifier);
-                    }
-                    return true;
-                }));
-            }
-            reference_sources.clear();
+            unsubscribe_observed_sources(reference_sources, &notifier, strict);
         }
 
         // Rebinding can invalidate a peer or synchronously refresh this alternative.
@@ -2266,19 +2313,7 @@ namespace hgraph::detail
         // crosses a callback between collection and registration.
         void refresh_reference_sources(DateTime time)
         {
-            std::vector<TSOutputHandle> next;
-            const auto current = source.view(time);
-            if (current.valid())
-            {
-                const auto value = current.value();
-                collect_forwarding_reference_sources(value.checked_as<TimeSeriesReference>(), next);
-            }
-            unsubscribe_reference_sources();
-            reference_sources = std::move(next);
-            for (const auto &observed : reference_sources)
-            {
-                if (observed.bound()) { observed.data_view().subscribe(&notifier); }
-            }
+            refresh_observed_reference_sources(reference_sources, source, &notifier, time);
         }
 
         void refresh(DateTime modified_time)
@@ -2371,9 +2406,29 @@ namespace hgraph::detail
 
         struct LeafNotifier final : Notifiable
         {
+            struct PeerObserver final : Notifiable
+            {
+                explicit PeerObserver(LeafNotifier &owner) noexcept
+                    : owner{&owner}
+                {
+                }
+
+                void notify(DateTime modified_time) override
+                {
+                    if (owner != nullptr) { owner->peer_notified(modified_time); }
+                }
+
+                void source_invalidated(const TSDataTracking *tracking) noexcept override
+                {
+                    if (owner != nullptr) { owner->peer_invalidated(tracking); }
+                }
+
+                LeafNotifier *owner{nullptr};
+            };
+
             LeafNotifier(InteriorFromRefAlternativeState &owner, LeafRoute &route,
                          std::vector<std::size_t> path) noexcept
-                : owner{&owner}, route{&route}, path{std::move(path)}
+                : owner{&owner}, route{&route}, path{std::move(path)}, peer_observer{*this}
             {
             }
 
@@ -2384,10 +2439,26 @@ namespace hgraph::detail
 
             void source_invalidated(const TSDataTracking *) noexcept override
             {
+                unsubscribe_observed_sources(reference_sources, &peer_observer, false);
                 subscribed.reset();
                 // A rebuilt bundle or list can occupy the same address, so
                 // an unchanged route does not prove the leaves are observed.
                 route->stale = true;
+                if (owner != nullptr) { owner->unbind_leaf(path); }
+            }
+
+            void peer_notified(DateTime modified_time)
+            {
+                if (owner != nullptr) { owner->refresh_leaf(path, modified_time); }
+            }
+
+            void peer_invalidated(const TSDataTracking *tracking) noexcept
+            {
+                const auto expired_peers = std::erase_if(
+                    reference_sources,
+                    [&](const TSOutputHandle &observed) { return handle_tracks(observed, tracking); });
+                if (expired_peers == 0 || !subscribed.bound() || owner == nullptr) { return; }
+                owner->detach_leaf_peer(path, subscribed, tracking);
             }
 
             InteriorFromRefAlternativeState *owner{nullptr};
@@ -2397,6 +2468,9 @@ namespace hgraph::detail
             std::vector<std::size_t> path;
             /// The leaf's source endpoint this notifier observes.
             TSOutputHandle subscribed{};
+            /// Forwarding peers named by this leaf's current TimeSeriesReference.
+            std::vector<TSOutputHandle> reference_sources{};
+            PeerObserver                peer_observer;
         };
 
         /**
@@ -2459,7 +2533,8 @@ namespace hgraph::detail
         {
             auto rollback = make_scope_exit<true>([this]() noexcept { release_subscriptions(MIN_DT); });
             if (initialise) { rebind(source); }
-            else { this->source = source.handle(); if (!proxy_backed()) { subscribe_source(); } }
+            else if (!proxy_backed()) { subscribe_source_handle(source); }
+            else { this->source = source.handle(); }
             rollback.release();
         }
 
@@ -2486,8 +2561,9 @@ namespace hgraph::detail
         /// The observed fixed source, when the plan root is fixed (see LeafRoute).
         std::unique_ptr<LeafRoute> leaf_route{};
 
-        /** Apply the reference leaf at ``path`` from its current source value. */
-        void refresh_leaf(const std::vector<std::size_t> &path, DateTime modified_time)
+        /** Apply the reference leaf at ``path`` from its current source value.
+            Takes ``path`` by value because rebind callbacks can re-collect routes. */
+        void refresh_leaf(std::vector<std::size_t> path, DateTime modified_time)
         {
             if (modified_time == MIN_DT || requested_schema == nullptr || !source.bound()) { return; }
             const FromRefInteriorPlan *leaf = &plan;
@@ -2501,6 +2577,15 @@ namespace hgraph::detail
                 leaf        = &child_plan;
             }
             apply_from_ref_interior(*leaf, target, source_view, modified_time);
+            if (source.bound() && leaf_route)
+            {
+                if (auto *notifier_leaf = find_leaf_notifier(*leaf_route, path))
+                {
+                    refresh_observed_reference_sources(
+                        notifier_leaf->reference_sources, notifier_leaf->subscribed,
+                        &notifier_leaf->peer_observer, modified_time);
+                }
+            }
         }
 
         [[nodiscard]] TSOutputHandle handle(const TSOutput *output) noexcept
@@ -2526,8 +2611,10 @@ namespace hgraph::detail
                                      route.children.capacity() * sizeof(std::unique_ptr<LeafRoute>);
             for (const auto &leaf : route.leaves)
             {
-                result.live_bytes += sizeof(LeafNotifier) + leaf->path.size() * sizeof(std::size_t);
-                result.reserved_bytes += sizeof(LeafNotifier) + leaf->path.capacity() * sizeof(std::size_t);
+                result.live_bytes += sizeof(LeafNotifier) + leaf->path.size() * sizeof(std::size_t) +
+                                     leaf->reference_sources.size() * sizeof(TSOutputHandle);
+                result.reserved_bytes += sizeof(LeafNotifier) + leaf->path.capacity() * sizeof(std::size_t) +
+                                         leaf->reference_sources.capacity() * sizeof(TSOutputHandle);
             }
             for (const auto &child : route.children)
             {
@@ -2547,12 +2634,20 @@ namespace hgraph::detail
             if (source_changed)
             {
                 unsubscribe_source();
-                source               = next_source;
-                build_context.output = new_source.output();
+                source.reset();
+                build_context.output = nullptr;
                 // A proxy-backed alternative subscribes THROUGH its proxy
                 // (key sync + child refresh); only structural shapes need the
                 // state-level notifier to drive re-application.
-                if (!proxy_backed()) { subscribe_source(); }
+                if (proxy_backed())
+                {
+                    source               = next_source;
+                    build_context.output = new_source.output();
+                }
+                else
+                {
+                    subscribe_source_handle(new_source);
+                }
             }
             const auto modified_time = concrete_reference_time(new_source.evaluation_time());
             if (proxy_backed())
@@ -2583,9 +2678,108 @@ namespace hgraph::detail
             auto target = data.view();
             validate_adapter_clocks(target, image);
             restore_interior_adapter(plan, target, source.view(time), image, time);
+            if (leaf_route) { refresh_route_reference_sources(*leaf_route, time); }
         }
 
       private:
+        [[nodiscard]] const FromRefInteriorPlan *leaf_plan_at(const std::vector<std::size_t> &path) const noexcept
+        {
+            const FromRefInteriorPlan *leaf = &plan;
+            for (const std::size_t index : path)
+            {
+                if (index >= leaf->children.size()) { return nullptr; }
+                leaf = &leaf->children[index];
+            }
+            return leaf;
+        }
+
+        [[nodiscard]] TSDataView target_at(const std::vector<std::size_t> &path) const
+        {
+            auto target = data.view();
+            for (const std::size_t index : path) { target = endpoint_child_view(target, index); }
+            return target;
+        }
+
+        [[nodiscard]] static LeafRoute *find_route(LeafRoute &root, const std::vector<std::size_t> &path) noexcept
+        {
+            LeafRoute *current = &root;
+            for (const std::size_t index : path)
+            {
+                if (index >= current->children.size() || !current->children[index]) { return nullptr; }
+                current = current->children[index].get();
+            }
+            return current;
+        }
+
+        [[nodiscard]] static LeafNotifier *find_leaf_notifier(LeafRoute &route,
+                                                              const std::vector<std::size_t> &path) noexcept
+        {
+            if (path.empty()) { return nullptr; }
+            LeafRoute *current = &route;
+            for (std::size_t depth = 0; depth + 1 < path.size(); ++depth)
+            {
+                const auto index = path[depth];
+                if (index >= current->children.size() || !current->children[index]) { return nullptr; }
+                current = current->children[index].get();
+            }
+            const auto leaf_index = path.back();
+            const auto it         = std::ranges::lower_bound(
+                current->leaves, leaf_index, {},
+                [](const std::unique_ptr<LeafNotifier> &leaf) { return leaf->path.back(); });
+            if (it == current->leaves.end() || (*it)->path != path) { return nullptr; }
+            return it->get();
+        }
+
+        void unbind_leaf(const std::vector<std::size_t> &path) noexcept
+        {
+            if (!source.bound()) { return; }
+            static_cast<void>(fallback_on_exception(false, [&] {
+                const auto *leaf   = leaf_plan_at(path);
+                auto        target = target_at(path);
+                if (leaf != nullptr && leaf->endpoint.has_value() && target.valid())
+                {
+                    unbind_from_ref_data(*leaf->endpoint, target, MIN_DT, true);
+                }
+                return true;
+            }));
+        }
+
+        void detach_leaf_peer(const std::vector<std::size_t> &path,
+                              const TSOutputHandle &leaf_source,
+                              const TSDataTracking *tracking) noexcept
+        {
+            if (!source.bound()) { return; }
+            static_cast<void>(fallback_on_exception(false, [&] {
+                const auto *leaf   = leaf_plan_at(path);
+                auto        target = target_at(path);
+                if (leaf == nullptr || !leaf->endpoint.has_value() || !target.valid()) { return true; }
+                const auto current = leaf_source.view(MIN_DT);
+                if (!current.valid())
+                {
+                    unbind_from_ref_data(*leaf->endpoint, target, MIN_DT, true);
+                    return true;
+                }
+                const auto value = current.value();
+                detach_expired_from_ref_peer(*leaf->endpoint, target,
+                                             value.checked_as<TimeSeriesReference>(), tracking);
+                return true;
+            }));
+        }
+
+        void refresh_route_reference_sources(LeafRoute &route, DateTime modified_time)
+        {
+            if (!source.bound()) { return; }
+            for (auto &leaf : route.leaves)
+            {
+                refresh_observed_reference_sources(
+                    leaf->reference_sources, leaf->subscribed, &leaf->peer_observer, modified_time);
+            }
+            for (auto &child : route.children)
+            {
+                if (child) { refresh_route_reference_sources(*child, modified_time); }
+            }
+        }
+
         /**
          * The source record is about to be destroyed and has already detached
          * the root notifier. Behind a forwarding source the leaves live on
@@ -2597,6 +2791,11 @@ namespace hgraph::detail
             if (!handle_tracks(source, tracking)) { return; }
             unsubscribe_leaves(false);
             source.reset();
+            build_context.output = nullptr;
+            static_cast<void>(fallback_on_exception(false, [&] {
+                release_links(MIN_DT);
+                return true;
+            }));
         }
 
         void release_links(DateTime release_time)
@@ -2604,11 +2803,18 @@ namespace hgraph::detail
             plan.ops->release(plan, data.view(), release_time);
         }
 
-        void subscribe_source()
+        void subscribe_source_handle(const TSOutputView &new_source)
         {
-            if (!source.bound()) { return; }
-            auto rollback = make_scope_exit<true>([this]() noexcept { unsubscribe_source(false); });
-            source.data_view().subscribe(&notifier);
+            const auto next_source = new_source.handle();
+            if (!next_source.bound()) { return; }
+            auto rollback = make_scope_exit<true>([this]() noexcept {
+                unsubscribe_source(false);
+                source.reset();
+                build_context.output = nullptr;
+            });
+            next_source.data_view().subscribe(&notifier);
+            source               = next_source;
+            build_context.output = new_source.output();
             subscribe_leaves();
             rollback.release();
         }
@@ -2677,8 +2883,16 @@ namespace hgraph::detail
             if (!locate_route(parent, modified_time, node_source, target)) { return false; }
             if (route_moved(parent, node_source))
             {
+                const auto parent_path = parent.path;
                 recollect_route(parent, node_source);
                 apply_from_ref_interior(*parent.plan, target, node_source, modified_time);
+                if (source.bound() && leaf_route)
+                {
+                    if (auto *recollected = find_route(*leaf_route, parent_path))
+                    {
+                        refresh_route_reference_sources(*recollected, modified_time);
+                    }
+                }
                 return false;
             }
             node_source = fixed_child_source(node_source, *parent.plan->source_schema, route.plan->source_index);
@@ -2694,8 +2908,19 @@ namespace hgraph::detail
         {
             if (route_moved(route, node_source))
             {
+                const auto route_path = route.path;
                 recollect_route(route, node_source);
-                if (apply) { apply_from_ref_interior(*route.plan, target, node_source, modified_time); }
+                if (apply)
+                {
+                    apply_from_ref_interior(*route.plan, target, node_source, modified_time);
+                    if (source.bound() && leaf_route)
+                    {
+                        if (auto *recollected = find_route(*leaf_route, route_path))
+                        {
+                            refresh_route_reference_sources(*recollected, modified_time);
+                        }
+                    }
+                }
                 return;
             }
             if (!route.resolved.bound()) { return; }
@@ -2712,7 +2937,9 @@ namespace hgraph::detail
         void recollect_route(LeafRoute &route, const TSOutputView &node_source)
         {
             release_route(route, false);
+            auto rollback = make_scope_exit<true>([&]() noexcept { release_route(route, false); });
             collect_route(route, node_source);
+            rollback.release();
         }
 
         void collect_route(LeafRoute &route, const TSOutputView &node_source)
@@ -2746,11 +2973,15 @@ namespace hgraph::detail
                 }
                 else
                 {
-                    route.leaves.push_back(std::make_unique<LeafNotifier>(*this, route, std::move(path)));
-                    auto &inserted     = *route.leaves.back();
-                    auto  child_handle = child_source.handle();
-                    child_handle.data_view().subscribe(&inserted);
-                    inserted.subscribed = std::move(child_handle);
+                    auto leaf         = std::make_unique<LeafNotifier>(*this, route, std::move(path));
+                    auto child_handle = child_source.handle();
+                    child_handle.data_view().subscribe(leaf.get());
+                    leaf->subscribed = std::move(child_handle);
+                    auto undo_leaf   = make_scope_exit<true>([&]() noexcept {
+                        unsubscribe_observer(leaf->subscribed, leaf.get(), false);
+                    });
+                    route.leaves.push_back(std::move(leaf));
+                    undo_leaf.release();
                 }
             }
         }
@@ -2774,7 +3005,11 @@ namespace hgraph::detail
             route itself (it may be the notifier running now). */
         static void release_route(LeafRoute &route, bool strict) noexcept
         {
-            for (auto &leaf : route.leaves) { unsubscribe_observer(leaf->subscribed, leaf.get(), strict); }
+            for (auto &leaf : route.leaves)
+            {
+                unsubscribe_observed_sources(leaf->reference_sources, &leaf->peer_observer, strict);
+                unsubscribe_observer(leaf->subscribed, leaf.get(), strict);
+            }
             route.leaves.clear();
             for (auto &child : route.children)
             {
@@ -2811,6 +3046,7 @@ namespace hgraph::detail
             if (modified_time == MIN_DT || requested_schema == nullptr || !source.bound()) { return; }
             follow_leaf_root(modified_time);
             apply_from_ref_interior(plan, data.view(), source.view(modified_time), modified_time);
+            if (source.bound() && leaf_route) { refresh_route_reference_sources(*leaf_route, modified_time); }
         }
     };
 

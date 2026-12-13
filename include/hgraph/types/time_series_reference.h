@@ -43,7 +43,9 @@ namespace hgraph
      * - **PEERED** — directly bound to a single output endpoint. The
      *   reference shares an invalidation guard around the output handle, without
      *   owning the endpoint or recording an evaluation time. Reclaimed endpoints
-     *   expire the guard before their storage can be reused.
+     *   expire the guard before their storage can be reused; an endpoint in a
+     *   removed container slot reads as expired from the next cycle, even
+     *   before its storage is reclaimed (TS-23).
      * - **NON_PEERED** — composite reference whose target is itself a
      *   composite time-series (``REF<TSL<T>>``, ``REF<TSB<...>>``, etc.).
      *   Holds a vector of sub-references, one per structural slot of the
@@ -123,9 +125,21 @@ namespace hgraph
         [[nodiscard]] bool is_peered() const noexcept { return kind_ == Kind::PEERED && has_output(); }
         /** True when ``kind() == Kind::NON_PEERED``. */
         [[nodiscard]] bool is_non_peered() const noexcept { return kind_ == Kind::NON_PEERED; }
-        /** True when this PEERED reference carries a bound output handle. */
+        /**
+         * True when this PEERED reference designates a live output. A target
+         * under a removed container slot expires at the first cycle after the
+         * removal (TS-23), before the slot's storage is erased: the read asks
+         * the enclosing slots at the target executor's current cycle.
+         */
         [[nodiscard]] bool has_output() const noexcept;
-        /** True when the referenced output is currently valid, or a composite reference has at least one item. */
+        /**
+         * True when the designated time-series is valid at ``evaluation_time``.
+         * A PEERED reference asks its live output. A NON_PEERED reference
+         * designates a non-peered composite, which is valid while some child
+         * is valid (runtime spec ``time_series.md``, "Common state"; TS-9):
+         * it recurses, so unpublished or invalidated peers and nested
+         * composites with no valid leaf do not count. EMPTY is never valid.
+         */
         [[nodiscard]] bool is_valid(DateTime evaluation_time) const;
 
         /**
@@ -149,6 +163,16 @@ namespace hgraph
          */
         [[nodiscard]] TimeSeriesReference with_target_schema_unchecked(
             const TSValueTypeMetaData *target_schema) const;
+
+        /**
+         * Replace every expired peer in this retained token, including
+         * NON_PEERED children, with a typed EMPTY. Returns true when one was
+         * released. ``operator==`` cannot see that change (TS-16), so a REF
+         * publisher calls this before comparing: a released peer is a
+         * withdrawal that has not been published. It calls it again after
+         * storing, so that one withdrawal ticks once.
+         */
+        bool release_expired_peers() noexcept;
 
         /**
          * Compare current designations with the same target schema. Expired

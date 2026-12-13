@@ -29,11 +29,11 @@ going forward:
 > **The developer-guide docs in `docs/source/developer_guide/` are authoritative.
 > Change the doc in the *same* change as the code. A doc/code divergence is a bug.**
 
-Runtime behavior contracts are owned by `external/hgraph_spec/runtime` in the
-specification repository. A behavior fix updates the applicable rules,
-scenarios, and expected traces there as well as this repository's implementation
-documentation; cross-link the separate pull requests. Developer-guide pages
-describe how the runtime implements those contracts.
+`hgl_spec` (the `hhenson/hgl_spec` repository) is the authoritative source of
+hgraph behavior. `external/hgraph_spec` is a reference, not an authority: file no
+`hgraph_spec` pull requests, and take a behavior question to `hgl_spec`.
+Cross-link any `hgl_spec` issue or pull request a behavior fix depends on.
+Developer-guide pages describe how the runtime implements the behavior.
 
 Concretely, for any non-trivial change:
 

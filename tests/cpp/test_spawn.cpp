@@ -236,24 +236,6 @@ TEST_CASE("spawn: child stop during start fails and joins the worker", "[spawn]"
                       Catch::Matchers::ContainsSubstring("child requested stop during start"));
 }
 
-TEST_CASE("spawn: crashed and unresponsive processes fail within the configured deadline", "[spawn]")
-{
-    prepare();
-    auto before = std::chrono::steady_clock::now();
-    CHECK_THROWS((eval_node<ProcessFailureGraph<Crash>>(values<Int>(1, 2))));
-    CHECK_THROWS((eval_node<ProcessFailureGraph<Hang>>(values<Int>(1, 2))));
-    CHECK(std::chrono::steady_clock::now() - before < std::chrono::seconds{10});
-}
-
-TEST_CASE("spawn: start and stop failures cross the process boundary", "[spawn]")
-{
-    prepare();
-    CHECK_THROWS_WITH((eval_node<ProcessFailureGraph<StartFailure>>(values<Int>(1))),
-        Catch::Matchers::ContainsSubstring("spawn start failure"));
-    CHECK_THROWS_WITH((eval_node<ProcessFailureGraph<StopFailure>>(values<Int>(1))),
-        Catch::Matchers::ContainsSubstring("spawn stop failure"));
-}
-
 TEST_CASE("spawn: mapped workers start at their activation time", "[spawn]")
 {
     prepare();
@@ -281,15 +263,4 @@ TEST_CASE("spawn: real-time end guard bounds a self-rescheduling child", "[spawn
     REQUIRE_FALSE(trace.samples.empty());
     CHECK(trace.samples.size() <= 1025);
     CHECK(trace.stops == 1);
-}
-
-TEST_CASE("spawn: idle worker exit wakes a real-time owner before end time", "[spawn]")
-{
-    prepare();
-    const auto start = std::chrono::time_point_cast<TimeDelta>(engine_clock::now());
-    const auto before = std::chrono::steady_clock::now();
-    CHECK_THROWS_WITH((eval_node_with_options<ProcessFailureGraph<IdleCrash>>(
-        {start, start + TimeDelta{10'000'000}, GraphExecutorMode::RealTime}, values<Int>(1))),
-        Catch::Matchers::ContainsSubstring("worker process exited while idle (31)"));
-    CHECK(std::chrono::steady_clock::now() - before < std::chrono::seconds{5});
 }

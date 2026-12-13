@@ -280,3 +280,100 @@ TEST_CASE("race over mapped switches falls back when the winning bundle becomes 
         values<Value>(tsb_delta<PairBundle>(Int{11}, Int{12}),
                       tsb_delta<PairBundle>(Int{21}, Int{22})));
 }
+
+namespace
+{
+    /** Publishes a positive step and invalidates its output on zero. */
+    struct PublishOrInvalidate
+    {
+        static constexpr auto name = "publish_or_invalidate";
+
+        static void eval(In<"step", TS<Int>> step, Out<TS<Int>> out)
+        {
+            const Int value = step.value();
+            if (value > 0) { out.set(value); }
+            else { static_cast<void>(out.data_view().begin_mutation(out.evaluation_time()).invalidate()); }
+        }
+    };
+
+    /** hgraph#2071: the winning candidate is a structural TSL whose elements
+        all become invalid while its references stay set. A composite
+        candidate is valid only while some element is valid (runtime spec
+        time_series.md "Common state", TS-9), so race re-races to candidate 2
+        and [0] ticks its value. */
+    struct RaceInvalidatedTslGraph
+    {
+        static constexpr auto name = "race_invalidated_tsl_graph";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            auto &registry = TypeRegistry::instance();
+            const auto *tsl_schema = registry.tsl(registry.ts(scalar_descriptor<Int>::value_meta()), 2);
+
+            auto lhs = wire<PublishOrInvalidate>(w, step);
+            auto rhs = wire<PublishOrInvalidate>(w, step);
+            auto fallback = wire<const_, TS<Int>>(w, Int{21});
+            WiringPortRef first  = WiringPortRef::structural_source(tsl_schema, {lhs.erased(), rhs.erased()});
+            WiringPortRef second = WiringPortRef::structural_source(tsl_schema, {fallback.erased(), fallback.erased()});
+
+            std::array<WiringArg, 2> args{};
+            args[0].kind = WiringArg::Kind::TimeSeries;
+            args[0].port = first;
+            args[1].kind = WiringArg::Kind::TimeSeries;
+            args[1].port = second;
+            auto raced = wire_operator(w, "race", args);
+
+            std::array<WiringArg, 2> item_args{};
+            item_args[0].kind = WiringArg::Kind::TimeSeries;
+            item_args[0].port = raced.output.erased();
+            item_args[1].kind = WiringArg::Kind::TimeSeries;
+            item_args[1].port = wire<const_, TS<Int>>(w, Int{0}).erased();
+            auto item = wire_operator(w, "getitem_", item_args);
+            return Port<void>{w, item.output.erased()}.as<TS<Int>>();
+        }
+    };
+}  // namespace
+
+TEST_CASE("race over TSLs re-races when every element of the winner is invalidated", "[hgraph#2071]")
+{
+    stdlib::register_standard_operators();
+    using namespace hgraph::testing;
+    CHECK_OUTPUT(eval_node<RaceInvalidatedTslGraph>(values<Int>(1, 0)), values<Int>(1, 21));
+}
+
+namespace
+{
+    /** hgraph#2071: valid over a composite REF follows its leaves. The
+        designation stays set while both elements invalidate, so only live
+        leaf validity can make valid fall back to false. */
+    struct ValidOfInvalidatedTslRefGraph
+    {
+        static constexpr auto name = "valid_of_invalidated_tsl_ref_graph";
+
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            auto &registry = TypeRegistry::instance();
+            const auto *tsl_schema = registry.tsl(registry.ts(scalar_descriptor<Int>::value_meta()), 2);
+
+            auto lhs = wire<PublishOrInvalidate>(w, step);
+            auto rhs = wire<PublishOrInvalidate>(w, step);
+            WiringPortRef composite = WiringPortRef::structural_source(tsl_schema, {lhs.erased(), rhs.erased()});
+            WiringPortRef reference =
+                graph_wiring_detail::adapt_source_for_input(w, registry.ref(tsl_schema), composite);
+
+            std::array<WiringArg, 1> args{};
+            args[0].kind = WiringArg::Kind::TimeSeries;
+            args[0].port = reference;
+            auto result = wire_operator(w, "valid", args);
+            return Port<void>{w, result.output.erased()}.as<TS<Bool>>();
+        }
+    };
+}  // namespace
+
+TEST_CASE("valid over a composite REF follows the validity of its elements", "[hgraph#2071]")
+{
+    stdlib::register_standard_operators();
+    using namespace hgraph::testing;
+    CHECK_OUTPUT(eval_node<ValidOfInvalidatedTslRefGraph>(values<Int>(1, 0, 2)),
+                 values<Bool>(true, false, true));
+}

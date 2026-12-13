@@ -377,6 +377,7 @@ hgraph_add_test_objects(hgraph_value_test_objects
     test_ts_window_checkpoint.cpp
     test_ts_endpoint_visitor.cpp
     test_ts_input.cpp
+    test_target_link_ownership.cpp
     test_ts_target_link_projection.cpp
     test_ts_output.cpp
     test_sentinel_ops.cpp
@@ -495,6 +496,19 @@ foreach(_hgraph_test_domain IN LISTS HGRAPH_TEST_OBJECT_LIBS)
     )
 endforeach()
 
+# Integration tier: real worker processes under wall-clock deadlines. Kept out of
+# HGRAPH_TEST_OBJECT_LIBS, so no unit-test executable runs these cases. CTest
+# labels them: ``ctest -L integration`` selects them, ``-LE integration`` leaves
+# them out.
+hgraph_add_test_objects(hgraph_integration_test_objects
+    test_spawn_process_failures.cpp
+)
+target_compile_definitions(hgraph_integration_test_objects PRIVATE
+    HGRAPH_TEST_WORKER_PROGRAM="$<TARGET_FILE:hgraph_distributed_worker_host>"
+)
+add_dependencies(hgraph_integration_test_objects hgraph_distributed_worker_host)
+hgraph_add_test_executable(hgraph_integration_tests $<TARGET_OBJECTS:hgraph_integration_test_objects>)
+
 add_executable(hgraph_json_perf
     json_perf.cpp
 )
@@ -514,9 +528,17 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 endif()
 
 # Manual observer scaling benchmark, including allocation-failure guards.
+# Register the deterministic allocation-failure checks in CTest without the timing benchmark.
 add_executable(hgraph_observer_perf observer_perf.cpp)
 target_link_libraries(hgraph_observer_perf PRIVATE hgraph::core)
 hgraph_enable_private_pch(hgraph_observer_perf)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(hgraph_observer_perf PRIVATE -Wno-mismatched-new-delete)
+endif()
+if(NOT (WIN32 AND HGRAPH_BUILD_SHARED))
+    add_test(NAME hgraph.observer_allocation_failure COMMAND hgraph_observer_perf --check-only)
+    hgraph_configure_test_runtime_paths(hgraph.observer_allocation_failure)
+endif()
 
 # Manual sparse/dense dictionary-reference proxy benchmark with value checks.
 add_executable(hgraph_tsd_proxy_perf tsd_proxy_perf.cpp)
@@ -564,6 +586,11 @@ if(WIN32 AND HGRAPH_USE_PYARROW_ARROW)
     catch_discover_tests(hgraph_unit_tests
         DL_PATHS ${HGRAPH_PYARROW_RUNTIME_DIRS}
     )
+    catch_discover_tests(hgraph_integration_tests
+        PROPERTIES LABELS integration
+        DL_PATHS ${HGRAPH_PYARROW_RUNTIME_DIRS}
+    )
 else()
     catch_discover_tests(hgraph_unit_tests)
+    catch_discover_tests(hgraph_integration_tests PROPERTIES LABELS integration)
 endif()

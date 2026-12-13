@@ -500,6 +500,53 @@ TEST_CASE("a storage category takes no part in type resolution") {
   CHECK_FALSE(input_accepts_output_schema(ts_unrelated, ts_owned_base));
 }
 
+TEST_CASE("time_series_schema_equivalent distinguishes TSW tick and duration modes") {
+  using namespace hgraph;
+  auto &registry = TypeRegistry::instance();
+  const auto *integer = registry.value_type("int");
+  const auto *text = registry.value_type("str");
+  REQUIRE(integer != nullptr);
+  REQUIRE(text != nullptr);
+
+  const auto *base = registry.bundle("tests.storage_category", "WindowBase",
+                                     {{"symbol", text}}, {}, true);
+  const auto *owned_base = registry.owned(base);
+  const auto *shared_base = registry.shared(base);
+
+  // Zero-parameter tick and duration windows must stay distinct in both orders
+  // even though inactive getters return zero.
+  const auto *tsw_tick_zero = registry.tsw(integer, 0, 0);
+  const auto *tsw_dur_zero = registry.tsw_duration(integer, TimeDelta{0}, TimeDelta{0});
+  CHECK(tsw_tick_zero->period() == 0);
+  CHECK(tsw_tick_zero->min_period() == 0);
+  CHECK(tsw_tick_zero->time_range() == TimeDelta{0});
+  CHECK(tsw_tick_zero->min_time_range() == TimeDelta{0});
+  CHECK(tsw_dur_zero->period() == 0);
+  CHECK(tsw_dur_zero->min_period() == 0);
+  CHECK(tsw_dur_zero->time_range() == TimeDelta{0});
+  CHECK(tsw_dur_zero->min_time_range() == TimeDelta{0});
+  CHECK_FALSE(time_series_schema_equivalent(tsw_tick_zero, tsw_dur_zero));
+  CHECK_FALSE(time_series_schema_equivalent(tsw_dur_zero, tsw_tick_zero));
+
+  const auto *tsw_tick_base = registry.tsw(base, 3, 1);
+  const auto *tsw_tick_owned = registry.tsw(owned_base, 3, 1);
+  const auto *tsw_tick_shared = registry.tsw(shared_base, 3, 1);
+  const auto *tsw_tick_other_min = registry.tsw(base, 3, 2);
+  const auto *tsw_dur_base = registry.tsw_duration(base, TimeDelta{3}, TimeDelta{1});
+  const auto *tsw_dur_owned = registry.tsw_duration(owned_base, TimeDelta{3}, TimeDelta{1});
+  const auto *tsw_dur_shared = registry.tsw_duration(shared_base, TimeDelta{3}, TimeDelta{1});
+  const auto *tsw_dur_other_min = registry.tsw_duration(base, TimeDelta{3}, TimeDelta{2});
+
+  CHECK(time_series_schema_equivalent(tsw_tick_base, tsw_tick_owned));
+  CHECK(time_series_schema_equivalent(tsw_tick_owned, tsw_tick_shared));
+  CHECK_FALSE(time_series_schema_equivalent(tsw_tick_base, tsw_tick_other_min));
+  CHECK(time_series_schema_equivalent(tsw_dur_base, tsw_dur_owned));
+  CHECK(time_series_schema_equivalent(tsw_dur_owned, tsw_dur_shared));
+  CHECK_FALSE(time_series_schema_equivalent(tsw_dur_base, tsw_dur_other_min));
+  CHECK_FALSE(time_series_schema_equivalent(tsw_tick_base, tsw_dur_base));
+  CHECK_FALSE(time_series_schema_equivalent(tsw_dur_base, tsw_tick_base));
+}
+
 TEST_CASE(
     "TypeRegistry records closed multiple-inheritance bundle hierarchies") {
   using namespace hgraph;

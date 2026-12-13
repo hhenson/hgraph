@@ -56,14 +56,17 @@ struct prepared_ref_child_projection {
     const auto *route = out.prepared_output();
     if (route != nullptr && route->native()) {
       auto *destination = static_cast<TimeSeriesReference *>(route->native_value);
-      if (out.valid() && *destination == reference) { return; }
+      // An expired retained peer equals empty; its withdrawal must still tick.
+      const bool withdrawn = destination->release_expired_peers();
+      if (out.valid() && !withdrawn && *destination == reference) { return; }
       *destination = std::move(reference);
+      destination->release_expired_peers();
       route->commit(out.evaluation_time());
     } else {
       // A terminal retargeted after start uses its existing owner mutation.
       // The source binding was proved cold; no schema or type discovery is
-      // needed to publish through the link's current target.
-      if (out.valid() && *static_cast<const TimeSeriesReference *>(out.value().data()) == reference) { return; }
+      // needed to publish through the link's current target. That target's
+      // REF storage suppresses repeats and records withdrawals.
       auto mutation = out.begin_mutation(out.evaluation_time());
       static_cast<void>(mutation.copy_value_from(ValueView{prepared.binding, &reference}));
     }

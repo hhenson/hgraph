@@ -24,6 +24,11 @@ namespace hgraph::detail
      * During traversal, removals erase the index entry but leave a null vector
      * slot; additions always append so the current traversal limit stays valid.
      * No removal, replacement, or compaction allocates.
+     *
+     * A facade whose visitors may destroy or move it records its owner on the
+     * spill and ends a traversal from that record alone, never from the facade
+     * the traversal started on (``SlotObserverList``, ``TSDataObserverSet``;
+     * hgraph#2064, hgraph#2069).
      */
     template <typename Observer>
     struct ObserverListStorage

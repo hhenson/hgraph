@@ -21,6 +21,16 @@ uses the prepared native value operations after source-binding validation;
 application performs no schema-kind dispatch. ``Out<REF<S>>`` treats the
 mutation's false newly-modified result as a successful equal-designation no-op.
 
+A retained peer can expire without the REF being written (TS-23). The token
+then compares as empty, so equality alone would hide its withdrawal. A REF
+publisher calls ``TimeSeriesReference::release_expired_peers`` on the retained
+token before comparing. The call replaces each expired peer, including one
+nested in a composite, with a typed empty and reports that it did so; such a
+write records a tick even when the new designation compares equal. The
+publisher releases again after storing, so one withdrawal ticks once and later
+repeats stay quiet. Atomic REF storage and the prepared REF child projection's
+native route both do this.
+
 Terminology: TSOutput, TSInput, and TSData
 ------------------------------------------
 
@@ -587,8 +597,12 @@ runtime implementation identifier. Consequently attach, reparent,
 invalidation, and auxiliary-memory accounting cannot follow a visible
 TargetLink projection into producer-owned storage. The ownership table reports
 TargetLink trie/observer storage at the owning endpoint and traverses only
-owned children. This projection is private lifecycle infrastructure; it adds no
-storage-layout cost, and its ops-table ABI contribution is tracked by
+owned children. Owned TSData storage attaches parents through this traversal
+right after it constructs or copy-constructs the root. Attachment can throw (a
+parent whose ops forbid mutation); the storage then destroys the constructed
+root before it releases the allocation, so a failed construction leaves no
+live and no leaked value (hgraph#2068). This projection is private lifecycle
+infrastructure; it adds no storage-layout cost, and its ops-table ABI contribution is tracked by
 ``TS_DATA_OPS_ABI_VERSION`` (the ops-ABI ledger in :doc:`ops_catalogue` has
 the current value).
 
@@ -1705,6 +1719,34 @@ also the per-collection optimisation that skips re-clearing a delta already
 reset at ``t``). Because reads are cycle-gated, a stale delta is never
 observable in the window between the cycle it was produced and the producer's
 next mutation, so no eager reclamation pass is required.
+
+Lazy reclamation does not delay a saved reference's expiry (TS-23). Erasing a
+slot invalidates its subtree, which clears the lifetime guard a peered
+``TimeSeriesReference`` holds, but a dictionary that is not written again never
+erases. The liveness read (``TimeSeriesReference::has_output``) therefore also
+checks the slots that enclose its target, with the walk ``ts_data_alive_at``
+uses (``detail::ts_data_enclosing_slots_alive``). When every enclosing slot is
+live it reads no clock. When one is removed but not yet erased, it asks the
+slot's ``child_alive_at`` at the target executor's current cycle. The token then
+designates the child through the removal cycle and nothing from the next cycle
+on, written again or not. A key restored within its removal cycle is live
+again, so the token keeps designating it. A key inserted again in a later cycle
+finds its old slot erased, so the token stays expired.
+
+A whole-dictionary replacement (a local ``switch_`` selecting another branch)
+keeps its removed slots past the cycle, so that the first publication can
+replace their history, and a later write of the same key reuses the slot. That
+first write ends each retained child's lifetime as an erase would
+(``invalidate_owned_ts_data_tree``), so the reused slot is a new child: a saved
+token does not revive.
+
+The clock comes from the target's data path. An adapter's own root or a
+projection reaches no graph that way, so the owning output in the token's
+handle supplies it. A free-standing output has no executor, and only erasure
+expires a reference to it. A dictionary's key set has its own tracking and an
+unattached parent, so that its notifications are its own. Its ownership table
+names the dictionary's parent as its ``lifetime_parent``, and the walk starts
+there. Implements TS-23 for hgraph#2126.
 
 Delta clocks and delta windows are **monotonic**. A record that carries an
 *older* time than the current window — the canonical producer is a freshly

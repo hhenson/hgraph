@@ -57,12 +57,16 @@ macro(hgraph_fetch_simdjson)
     if(NOT HGRAPH_FETCH_MISSING_DEPENDENCIES AND NOT HGRAPH_BUILD_PYTHON_BINDINGS)
         message(FATAL_ERROR "Missing simdjson; install its CMake package or enable HGRAPH_FETCH_MISSING_DEPENDENCIES")
     endif()
+    # Deliberately not SYSTEM, unlike fmt and spdlog. A dependency found in a
+    # shared prefix (Homebrew date or Arrow) adds that prefix as a system
+    # include, ordered ahead of a SYSTEM simdjson, so a different simdjson
+    # there would supply the headers for the library fetched here (#2107).
+    # Every -I directory is searched before every system one.
     FetchContent_Declare(
         simdjson
         GIT_REPOSITORY https://github.com/simdjson/simdjson.git
         GIT_TAG        v${HGRAPH_SIMDJSON_FETCH_VERSION}
         GIT_SHALLOW    TRUE
-        SYSTEM
     )
     set(SIMDJSON_INSTALL OFF CACHE BOOL "Generate simdjson install targets" FORCE)
     set(SIMDJSON_DEVELOPER_MODE OFF CACHE BOOL "Build simdjson developer targets" FORCE)
