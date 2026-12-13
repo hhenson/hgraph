@@ -1942,11 +1942,17 @@ namespace hgraph::ts_input_seams
         const auto *link = detail::target_link_for(context, memory);
         if (link == nullptr || link->tracking.last_modified_time != time) { return false; }
         const auto producer = link->producer_view();
-        if (!producer.valid() || (!producer.has_current_value() && producer.last_modified_time() == MIN_DT))
+        if (!producer.valid()) { return false; }
+        if (link->sampled_structural_transition())
         {
-            return false;
+            return producer.has_current_value() || producer.last_modified_time() != MIN_DT;
         }
-        return link->sampled_structural_transition() || producer.last_modified_time() < time;
+        // A producer whose own tracking stamp already reached ``time`` ticked
+        // in this cycle rather than being sampled from an earlier one; check
+        // its validity only when its stamp is older (and not MIN_DT).
+        const DateTime producer_stamp = producer.tracking().last_modified_time;
+        if (producer_stamp >= time || producer_stamp == MIN_DT) { return false; }
+        return producer.has_current_value();
     }
 
     bool target_link_transition(const void *context, const void *memory, DateTime time)

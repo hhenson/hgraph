@@ -1243,6 +1243,12 @@ namespace hgraph::detail
             }
         }
         if (owner != nullptr) {
+            const auto &source = producer();
+            const bool window_without_value =
+                source.bound() &&
+                source.data_view().ops().kind == TSTypeKind::TSW &&
+                !source.data_view().has_current_value();
+            owner->set_producer_cleared_in_place(window_without_value);
             owner->record_target_modified(modified_time);
         }
         root = active_root();
@@ -1437,6 +1443,7 @@ namespace hgraph::detail
         : tracking(std::move(other.tracking)),
           last_sample_time(std::exchange(other.last_sample_time, MIN_DT)),
           state_(*this),
+          producer_cleared_in_place_(std::exchange(other.producer_cleared_in_place_, false)),
           structural_ops_(&structural_ops)
     {
         other.clear_declared_source_view();
@@ -1458,6 +1465,7 @@ namespace hgraph::detail
             clear_declared_source_view();
             other.clear_declared_source_view();
             last_sample_time = std::exchange(other.last_sample_time, MIN_DT);
+            producer_cleared_in_place_ = std::exchange(other.producer_cleared_in_place_, false);
             state_.move_from(other.state_);
             structural_ops_->resubscribe_after_move_assignment(*this);
         }
@@ -2008,6 +2016,7 @@ namespace hgraph::detail
     {
         structural_ops_->detach_target(*this, retain_structural_target, modified_time);
         last_sample_time = MIN_DT;
+        producer_cleared_in_place_ = false;
         unsubscribe_active_target();
         state_.unsubscribe_tracking();
         structural_ops_->detach_endpoint(*this);
@@ -2023,6 +2032,7 @@ namespace hgraph::detail
     {
         clear_declared_source_view();
         last_sample_time = MIN_DT;
+        producer_cleared_in_place_ = false;
         structural_ops_->unbind_noexcept(*this);
         if (state_.active_root_node) { unsubscribe_tree_noexcept(*state_.active_root_node, state_.scheduling_notifier); }
         if (state_.tracks_key)
@@ -2087,6 +2097,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkStorage::record_target_withdrawal(DateTime modified_time)
     {
+        producer_cleared_in_place_ = false;
         if (!tracking.record_modified(modified_time))
         {
             // A producer tick earlier in this cycle may already have stamped

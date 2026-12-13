@@ -194,22 +194,28 @@ namespace hgraph::python_bridge
         if (!view.modified()) { return nb::none(); }
         const bool previous = std::exchange(g_exporting_output_delta, true);
         const auto restore  = make_scope_exit([&] noexcept { g_exporting_output_delta = previous; });
-        return delta_value_to_python(view.data_view(), view.evaluation_time());
+        // ``view.modified()`` already checked the output stamp and forwarding
+        // validity; dispatch directly through the endpoint's erased delta op so
+        // live ticks do not re-scan sparse producers via ``TSDataView::modified()``.
+        const auto  data  = view.data_view();
+        const auto &table = data.ops();
+        return take(table.delta_to_python_impl(table.context, data.data(), view.evaluation_time()));
     }
 
     nb::object delta_value_to_python(const TSInputView &view)
     {
-        const bool previous = std::exchange(g_exporting_output_delta, false);
+        const auto *view_schema = view.schema();
+        const bool  is_signal   = view_schema != nullptr && view_schema->kind == TSTypeKind::SIGNAL;
+        // A SIGNAL is the output it observes (TS-18): apply output observation
+        // semantics so aggregate deltas omit follower-only keyed removals while
+        // preserving sampled-bind whole-value delta export below.
+        const bool previous = std::exchange(g_exporting_output_delta, is_signal);
         const auto restore  = make_scope_exit([&] noexcept { g_exporting_output_delta = previous; });
 
         const auto data = view.input_data_view();
         if (!data.valid()) { return nb::none(); }
 
-        // A SIGNAL is the output it observes (TS-18): when that output reads
-        // unmodified there is no delta, whatever removals a keyed forwarding
-        // link still holds for its followers.
-        if (const auto *signal_schema = view.schema();
-            signal_schema != nullptr && signal_schema->kind == TSTypeKind::SIGNAL && !view.modified())
+        if (is_signal && !view.modified())
         {
             return nb::none();
         }
@@ -223,7 +229,6 @@ namespace hgraph::python_bridge
         nb::object delta = delta_value_to_python(data, view.evaluation_time());
         if (!delta.is_none()) { return delta; }
 
-        const auto *view_schema = view.schema();
         if (view_schema != nullptr && view_schema->kind == TSTypeKind::TS && view.modified())
         {
             return value_as_delta_to_python(data);
@@ -233,8 +238,7 @@ namespace hgraph::python_bridge
         // map_ key): its delta is the followed output's current value, as for
         // a plain input. It is read after the link's own delta so a same-cycle
         // move keeps that transition, and a cleared window still has none.
-        if (view_schema != nullptr && view_schema->kind == TSTypeKind::SIGNAL && view.modified() &&
-            view.delta_is_sampled_rebind())
+        if (is_signal && view.modified() && view.delta_is_sampled_rebind())
         {
             return value_as_delta_to_python(data);
         }

@@ -595,7 +595,7 @@ def test_projected_keyed_input_through_output_bundle_keeps_withdrawal_deltas():
     observations = []
 
     @hg.sink_node(valid=())
-    def observe(bundle: hg.TSB[KeyedBundle]):
+    def observe(bundle: hg.TSB[KeyedBundle], signal: hg.SIGNAL):
         out_bundle = bundle.output
         observations.append((
             bundle.valid,
@@ -611,6 +611,9 @@ def test_projected_keyed_input_through_output_bundle_keeps_withdrawal_deltas():
             bundle.tags.delta_value if bundle.tags.modified else None,
             set(bundle.tags.removed()),
             bundle.delta_value,
+            signal.valid,
+            signal.modified,
+            signal.delta_value,
             out_bundle.book.valid,
             out_bundle.book.modified,
             out_bundle.book.last_modified_time,
@@ -640,7 +643,7 @@ def test_projected_keyed_input_through_output_bundle_keeps_withdrawal_deltas():
         assembled = _switch(
             hg.const(0), {0: pass_bundle}, hg.TSB[KeyedBundle], forwarded_book, forwarded_tags, live
         )
-        observe(assembled)
+        observe(assembled, assembled)
 
     eval_node(
         run,
@@ -669,6 +672,13 @@ def test_projected_keyed_input_through_output_bundle_keeps_withdrawal_deltas():
             {"book": {1: 10, 2: 20}, "tags": hg.set_delta(added={1, 2}, tp=int), "live": 100},
             True,
             True,
+            {
+                "book": {"removed": set(), "modified": {1: 10, 2: 20}},
+                "tags": {"added": {1, 2}, "removed": set()},
+                "live": 100,
+            },
+            True,
+            True,
             hg.MIN_ST,
             {1: 10, 2: 20},
             [],
@@ -695,6 +705,9 @@ def test_projected_keyed_input_through_output_bundle_keeps_withdrawal_deltas():
             hg.set_delta(removed={1, 2}, tp=int),
             {1, 2},
             {"book": {1: hg.REMOVE, 2: hg.REMOVE}, "tags": hg.set_delta(removed={1, 2}, tp=int)},
+            True,
+            True,
+            {},
             False,
             False,
             hg.MIN_DT,
@@ -723,6 +736,13 @@ def test_projected_keyed_input_through_output_bundle_keeps_withdrawal_deltas():
             hg.set_delta(added={1, 2, 3}, tp=int),
             set(),
             {"book": {1: 10, 2: 20, 3: 30}, "tags": hg.set_delta(added={1, 2, 3}, tp=int), "live": 200},
+            True,
+            True,
+            {
+                "book": {"removed": set(), "modified": {1: 10, 2: 20, 3: 30}},
+                "tags": {"added": {1, 2, 3}, "removed": set()},
+                "live": 200,
+            },
             True,
             True,
             hg.MIN_ST + 2 * hg.MIN_TD,
@@ -755,6 +775,9 @@ def test_projected_keyed_input_through_output_bundle_keeps_withdrawal_deltas():
                 "tags": hg.set_delta(removed={1, 2, 3}, tp=int),
                 "live": 300,
             },
+            True,
+            True,
+            {"live": 300},
             False,
             False,
             hg.MIN_DT,

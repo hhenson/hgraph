@@ -170,11 +170,9 @@ bool withdrawn_link(const TSDataView &view) {
   if (link->tracks_keyed_producer() && link->structural_transition_active()) {
     return false;
   }
-  if (producer.valid() && producer.ops().kind == TSTypeKind::TSW &&
-      producer.tracking().cleared_at(link->tracking.last_modified_time) &&
-      !(link->structural_transition_active() &&
-        link->structural_transition_time() == link->tracking.last_modified_time &&
-        !link->sampled_structural_transition())) {
+  if (link->producer_cleared_in_place() &&
+      producer.valid() && producer.ops().kind == TSTypeKind::TSW &&
+      producer.tracking().cleared_at(link->tracking.last_modified_time)) {
     return false;
   }
   return !producer.valid() || producer.last_modified_time() == MIN_DT;

@@ -140,15 +140,10 @@ namespace hgraph::python_bridge
             return result;
         }
 
-        [[nodiscard]] bool invalid_output_producer(const TSDataView &producer, DateTime evaluation_time)
+        [[nodiscard]] bool invalid_keyed_output_producer(const TSDataView &producer)
         {
-            if (!producer.valid()) { return true; }
-            if (producer.has_current_value()) { return false; }
-            if (producer.ops().kind == TSTypeKind::TSW && producer.tracking().cleared_at(evaluation_time))
-            {
-                return false;
-            }
-            return producer.last_modified_time() == MIN_DT;
+            return !producer.valid() ||
+                   (!producer.has_current_value() && producer.last_modified_time() == MIN_DT);
         }
 
         // -- target links ----------------------------------------------------------------
@@ -167,7 +162,6 @@ namespace hgraph::python_bridge
                                                              DateTime evaluation_time)
         {
             auto target = seams::target_link_target_view(context, memory);
-            if (exporting_output_delta() && invalid_output_producer(target, evaluation_time)) { return nb::none(); }
             const bool sampled = seams::target_link_sampled(context, memory, evaluation_time);
             // A sampled re-point carries the transition's removals (TS-18,
             // hgraph#1964): the previous owner's key set minus the new
@@ -222,7 +216,7 @@ namespace hgraph::python_bridge
                                                                   DateTime evaluation_time)
         {
             auto target = seams::target_link_target_view(context, memory);
-            if (exporting_output_delta() && invalid_output_producer(target, evaluation_time)) { return nb::none(); }
+            if (exporting_output_delta() && invalid_keyed_output_producer(target)) { return nb::none(); }
             if (!seams::target_link_transition(context, memory, evaluation_time))
             {
                 return delta_value_to_python(target, evaluation_time);
@@ -262,7 +256,7 @@ namespace hgraph::python_bridge
                                                                  DateTime evaluation_time)
         {
             auto target = seams::target_link_set_target_view(context, memory);
-            if (exporting_output_delta() && invalid_output_producer(target, evaluation_time)) { return nb::none(); }
+            if (exporting_output_delta() && invalid_keyed_output_producer(target)) { return nb::none(); }
             if (!seams::target_link_transition(context, memory, evaluation_time))
             {
                 return delta_value_to_python(target, evaluation_time);

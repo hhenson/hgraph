@@ -29,11 +29,9 @@ namespace hgraph
             const auto producer = link->producer_view();
             if (!producer.valid()) { return true; }
             if (producer.has_current_value()) { return false; }
-            if (producer.ops().kind == TSTypeKind::TSW &&
-                producer.tracking().cleared_at(link->tracking.last_modified_time) &&
-                !(link->structural_transition_active() &&
-                  link->structural_transition_time() == link->tracking.last_modified_time &&
-                  !link->sampled_structural_transition()))
+            if (link->producer_cleared_in_place() &&
+                producer.ops().kind == TSTypeKind::TSW &&
+                producer.tracking().cleared_at(link->tracking.last_modified_time))
             {
                 return false;
             }

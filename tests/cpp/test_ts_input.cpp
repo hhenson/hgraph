@@ -2880,6 +2880,83 @@ TEST_CASE("Idle forwarding output over a sparse non-peered bundle checks stamp b
     CHECK_FALSE(r2.delta_value().has_value());
 }
 
+TEST_CASE("Plain forwarding move to an already-cleared window does not report an in-place clear",
+          "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *window   = registry.tsw(integer, 2, 1);
+    const auto  t0       = MIN_ST;
+    const auto  t1       = t0 + MIN_TD;
+    const auto  t2       = t1 + MIN_TD;
+
+    SECTION("plain timed move to an already-cleared window reads unmodified with time never") {
+        TSOutput a{window}, b{window};
+        {
+            auto av0 = a.view(t0);
+            av0.as_window().begin_mutation(t0).push(Value{1}.view());
+            auto bv0 = b.view(t0);
+            bv0.as_window().begin_mutation(t0).push(Value{2}.view());
+        }
+
+        TSOutput relay{TSEndpointSchema::peered(window)};
+        TSOutput downstream{TSEndpointSchema::peered(window)};
+        relay.view(t0).bind_forwarding_target(a.view(t0));
+        downstream.view(t0).bind_forwarding_target(relay.view(t0));
+        REQUIRE(relay.view(t0).valid());
+        REQUIRE(downstream.view(t0).valid());
+
+        // Clear b at t1 while the relay still follows a, then move via a timeless source view.
+        REQUIRE(b.view(t1).begin_mutation(t1).invalidate());
+        relay.view(t1).bind_forwarding_target(b.view());
+
+        auto r1 = relay.view(t1);
+        CHECK_FALSE(r1.valid());
+        CHECK_FALSE(r1.modified());
+        CHECK(r1.last_modified_time() == MIN_DT);
+        CHECK_FALSE(r1.delta_value().has_value());
+        CHECK(r1.checkpoint_forwarding().last_modified_time == MIN_DT);
+
+        auto d1 = downstream.view(t1);
+        CHECK_FALSE(d1.valid());
+        CHECK_FALSE(d1.modified());
+        CHECK(d1.last_modified_time() == MIN_DT);
+        CHECK_FALSE(d1.delta_value().has_value());
+        CHECK(d1.checkpoint_forwarding().last_modified_time == MIN_DT);
+    }
+
+    SECTION("genuine in-place clear on the designated window preserves its tick and clock") {
+        TSOutput a{window};
+        {
+            auto av0 = a.view(t0);
+            av0.as_window().begin_mutation(t0).push(Value{1}.view());
+        }
+
+        TSOutput relay{TSEndpointSchema::peered(window)};
+        TSOutput downstream{TSEndpointSchema::peered(window)};
+        relay.view(t0).bind_forwarding_target(a.view(t0));
+        downstream.view(t0).bind_forwarding_target(relay.view(t0));
+
+        REQUIRE(a.view(t1).begin_mutation(t1).invalidate());
+
+        auto r1 = relay.view(t1);
+        CHECK_FALSE(r1.valid());
+        CHECK(r1.modified());
+        CHECK(r1.last_modified_time() == t1);
+        CHECK(r1.checkpoint_forwarding().last_modified_time == t1);
+
+        auto d1 = downstream.view(t1);
+        CHECK_FALSE(d1.valid());
+        CHECK(d1.modified());
+        CHECK(d1.last_modified_time() == t1);
+        CHECK(d1.checkpoint_forwarding().last_modified_time == t1);
+
+        // Next idle cycle is quiet.
+        CHECK_FALSE(relay.view(t2).modified());
+        CHECK_FALSE(downstream.view(t2).modified());
+    }
+}
+
 TEST_CASE("Activating and deactivating growing-list siblings updates waiting counts incrementally",
           "[forwarding-withdrawal]") {
     using namespace hgraph;

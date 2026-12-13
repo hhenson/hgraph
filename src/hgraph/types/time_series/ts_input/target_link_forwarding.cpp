@@ -398,6 +398,7 @@ namespace hgraph::detail
             expire_followers();
         });
         forwarding_detach_target(*this, running, time);
+        set_producer_cleared_in_place(false);
         unsubscribe_active_target();
         state_.unsubscribe_tracking();
         state_.tracks_structure = false;
