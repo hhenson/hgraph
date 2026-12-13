@@ -2377,8 +2377,9 @@ TEST_CASE("A route-only bind refreshes the tracking subscription in both directi
         view.as_dict().begin_mutation(t0).set(key.view(), value.view());
     }
     relay.view(t0).bind_forwarding_target(producer.view(t0));
-    const auto key_set = producer.data_view().as_dict().key_set().base();
-    const auto base_producer_observers = producer.data_view().observer_count();
+    const auto producer_data = producer.data_view();
+    const auto key_set = producer_data.as_dict().key_set().base();
+    const auto base_producer_observers = producer_data.observer_count();
     const auto base_key_set_observers  = key_set.observer_count();
 
     TSInput input{TSInputBuilderFactory::checked_builder_for(*signal, TSEndpointSchema::peered(signal))};
