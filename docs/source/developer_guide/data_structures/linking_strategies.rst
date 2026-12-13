@@ -229,11 +229,20 @@ When the ``REF`` source itself is invalidated, the subscriber also
 unsubscribes from the remaining forwarding peers and tears down the
 whole endpoint, as at stop. After rebinding, the subscriber rereads the
 current reference because a child rebind can invalidate a sibling's
-peer. A live forwarding output stays observed while its current target
-is unavailable, so its next retarget wakes the subscriber. An interior
-from-``REF`` alternative over a fixed ``TSL`` or ``TSB`` of references
-also observes each reference leaf (see ``operators.rst``, "A structure of
-references refreshes per leaf"). It records the container every fixed
+peer. Source handles and forwarding-peer handles are stored only after
+their observer subscriptions succeed (partial updates unwind on error),
+and forwarding-peer collection skips handles sharing the main source's
+tracking record so the same notifier is never registered twice
+(hgraph#2054). A live forwarding output stays observed while its current
+target is unavailable, so its next retarget wakes the subscriber. An
+interior from-``REF`` alternative over a fixed ``TSL`` or ``TSB`` of
+references also observes each reference leaf (see ``operators.rst``, "A
+structure of references refreshes per leaf"). Each interior reference
+leaf checks source validity (``valid()``) rather than cached value
+presence, owns a copy of the ``TimeSeriesReference`` across rebind
+callbacks, and observes the forwarding peers its reference names —
+re-applying the leaf on retarget and detaching expired expanded peers on
+invalidation (hgraph#2055). It records the container every fixed
 plan node resolved to, through forwarding links at any depth, and
 observes each forwarding link below the root, since the root notifies
 once per cycle however many children move. A root or link notification
