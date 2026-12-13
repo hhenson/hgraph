@@ -20,15 +20,24 @@ namespace hgraph
         // explicitly cleared, moved to an unpublished producer, or bound to a
         // producer invalidated in place — reads invalid, unmodified, with time
         // never and no delta (TS-7, TS-17, hgraph#2114). Keyed removal deltas
-        // belong to keyed TSInput followers (TS-15); in-place window clears
-        // keep a live producer clock and remain distinct.
+        // belong to keyed TSInput followers (TS-15); in-place window clears on
+        // a still-designated target remain distinct (TS-18).
         [[nodiscard]] bool invalid_forwarding_output(const TSDataView &data)
         {
             const auto *link = detail::target_link_storage(data);
             if (link == nullptr) { return false; }
             const auto producer = link->producer_view();
-            return !producer.valid() ||
-                   (!producer.has_current_value() && producer.last_modified_time() == MIN_DT);
+            if (!producer.valid()) { return true; }
+            if (producer.has_current_value()) { return false; }
+            if (producer.ops().kind == TSTypeKind::TSW &&
+                producer.tracking().cleared_at(link->tracking.last_modified_time) &&
+                !(link->structural_transition_active() &&
+                  link->structural_transition_time() == link->tracking.last_modified_time &&
+                  !link->sampled_structural_transition()))
+            {
+                return false;
+            }
+            return producer.last_modified_time() == MIN_DT;
         }
     }  // namespace
 

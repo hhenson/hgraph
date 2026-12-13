@@ -158,16 +158,23 @@ namespace {
 // A target link that currently shows no value (unbound, cleared, moved to an
 // unpublished producer, or bound to a producer invalidated in place) reads
 // unmodified with time never, EXCEPT for a keyed structural transition whose
-// removals remain observable to TSInput followers (TS-15); forwarding outputs
+// removals remain observable to TSInput followers (TS-15), or an in-place
+// window clear on a still-designated target (TS-18). Forwarding outputs
 // suppress keyed withdrawal state at the TSOutputView and output-delta
-// boundaries (TS-7, TS-17, hgraph#2114). In-place window clears keep a live
-// producer clock and remain distinct.
+// boundaries (TS-7, TS-17, hgraph#2114).
 bool withdrawn_link(const TSDataView &view) {
   const auto *link = detail::target_link_storage(view);
   if (link == nullptr) { return false; }
   const auto producer = link->producer_view();
   if (producer.valid() && producer.has_current_value()) { return false; }
   if (link->tracks_keyed_producer() && link->structural_transition_active()) {
+    return false;
+  }
+  if (producer.valid() && producer.ops().kind == TSTypeKind::TSW &&
+      producer.tracking().cleared_at(link->tracking.last_modified_time) &&
+      !(link->structural_transition_active() &&
+        link->structural_transition_time() == link->tracking.last_modified_time &&
+        !link->sampled_structural_transition())) {
     return false;
   }
   return !producer.valid() || producer.last_modified_time() == MIN_DT;
