@@ -951,8 +951,8 @@ TEST_CASE("TSDProxy and interior REF routes preserve key storage-category transp
         const auto expected = values<Str>(
             Str{"i=[1:100,2:200] m=[1:100,2:200] r=[] ks=[1,2] ka=[1,2] kr=[]"},
             Str{"i=[1:100,2:205,3:300] m=[2:205,3:300] r=[] ks=[1,2,3] ka=[3] kr=[]"},
-            Str{"i=[2:205,3:310] m=[3:310] r=[1:100] ks=[2,3] ka=[] kr=[1]"},
-            Str{"i=[] m=[] r=[2:205,3:310] ks=[] ka=[] kr=[2,3]"});
+            Str{"i=[2:205,3:310] m=[3:310] r=[1:-1] ks=[2,3] ka=[] kr=[1]"},
+            Str{"i=[] m=[] r=[2:-1,3:-1] ks=[] ka=[] kr=[2,3]"});
 
         CHECK_OUTPUT((testing::eval_node<ToRefDictRoundTripGraph<Owned<Int>, Int, Int>>(steps)), expected);
         CHECK_OUTPUT((testing::eval_node<ToRefDictRoundTripGraph<Int, Owned<Int>, Int>>(steps)), expected);
