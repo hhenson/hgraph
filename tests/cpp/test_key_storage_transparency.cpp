@@ -1805,21 +1805,75 @@ namespace
     struct SelectGrowing
     {
         using Candidate = In<"a", WrappedList, InputActivity::Passive, InputValidity::Unchecked>;
-        static void eval(In<"first", TS<Bool>> first, Candidate a,
+        static void eval(In<"pick", TS<Int>> pick, Candidate a,
                          In<"b", WrappedList, InputActivity::Passive, InputValidity::Unchecked> b,
                          Out<REF<WrappedList>> out)
         {
-            out.set(first.value() ? a.base().reference() : b.base().reference());
+            if (pick.value() == 0) { out.set(TimeSeriesReference{}); }
+            else { out.set(pick.value() == 1 ? a.base().reference() : b.base().reference()); }
         }
     };
 
     struct SelectGrowingGraph
     {
-        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> first, Port<TS<Int>> a, Port<TS<Int>> b)
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pick, Port<TS<Int>> a, Port<TS<Int>> b)
         {
             using Emit = GrowKeys<Owned<Int>, false, false>;
-            auto ref = wire<SelectGrowing>(w, first, wire<Emit>(w, a), wire<Emit>(w, b));
+            auto ref = wire<SelectGrowing>(w, pick, wire<Emit>(w, a), wire<Emit>(w, b));
             return wire<ReadGrowingKeys<Int, false, false>>(w, ref);
+        }
+    };
+
+    struct EmitGrowingSample
+    {
+        static void eval(In<"key", TS<Int>> key, Out<WrappedList> out)
+        {
+            // Two producers can agree on the first set and differ on the second.
+            out.resize(key.value() == 1 ? 1 : 2);
+            for (std::size_t i = 0; i < out.size(); ++i)
+            {
+                auto child = out[i];
+                auto edit = child.begin_mutation(out.evaluation_time());
+                static_cast<void>(edit.add(make_key_value<Owned<Int>>(i == 0 ? 1 : key.value()).view()));
+            }
+        }
+    };
+
+    struct ObserveGrowingSample
+    {
+        static void eval(In<"items", PlainList, InputActivity::Active, InputValidity::Unchecked> items,
+                         In<"pulse", TS<Int>>, Out<TS<Int>> out)
+        {
+            if (!items.valid())
+            {
+                REQUIRE(items.size() == 0);
+                REQUIRE_FALSE(items.modified());
+                out.set(-1);
+                return;
+            }
+            REQUIRE(items.modified());
+            const auto delta = capture_delta(items.base());
+            const auto modified = delta.as_bundle().at(1).as_map();
+            REQUIRE(modified.size() == items.size());
+            Int sum = 0;
+            for (std::size_t i = 0; i < items.size(); ++i)
+            {
+                auto child = items[i];
+                REQUIRE(child.modified());
+                REQUIRE(modified.contains(Value{static_cast<Int>(i)}.view()));
+                for (const auto key : child.TSSInputView::values()) { sum += key.checked_as<Int>(); }
+            }
+            out.set(sum);
+        }
+    };
+
+    struct GrowingSampleGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pick, Port<TS<Int>> a, Port<TS<Int>> b,
+                                     Port<TS<Int>> pulse)
+        {
+            auto ref = wire<SelectGrowing>(w, pick, wire<EmitGrowingSample>(w, a), wire<EmitGrowingSample>(w, b));
+            return wire<ObserveGrowingSample>(w, ref, pulse);
         }
     };
 
@@ -1867,9 +1921,34 @@ namespace
 TEST_CASE("Growing key conversion follows a REF retarget to a populated list", "[key_storage_transparency]")
 {
     stdlib::register_standard_operators();
-    CHECK_OUTPUT(testing::eval_node<SelectGrowingGraph>(values<Bool>(true, false, true),
+    CHECK_OUTPUT(testing::eval_node<SelectGrowingGraph>(values<Int>(1, 2, 1),
                                                         values<Int>(1, none, none), values<Int>(2, none, none)),
                  values<Int>(11, 22, 11));
+}
+
+TEST_CASE("Growing key conversion withdraws a vacant or empty REF before the next publication",
+          "[key_storage_transparency]")
+{
+    stdlib::register_standard_operators();
+    // The independent pulse also reads the converted list on the quiet cycle
+    // between selecting the vacant producer and its first publication.
+    CHECK_OUTPUT(testing::eval_node<GrowingSampleGraph>(values<Int>(1, 2, none, none, 0, 1),
+                                                        values<Int>(1, none, none, none, none, none),
+                                                        values<Int>(none, none, none, 2, none, none),
+                                                        values<Int>(1, 2, 3, 4, 5, 6)),
+                 values<Int>(1, -1, -1, 3, -1, 1));
+}
+
+TEST_CASE("Growing key conversion samples equal REF children even when a sibling changes",
+          "[key_storage_transparency]")
+{
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(testing::eval_node<GrowingSampleGraph>(values<Int>(1, 2, 1), values<Int>(1, none, none),
+                                                        values<Int>(1, none, none), values<Int>(1, 2, 3)),
+                 values<Int>(1, 1, 1));
+    CHECK_OUTPUT(testing::eval_node<GrowingSampleGraph>(values<Int>(1, 2, 1), values<Int>(2, none, none),
+                                                        values<Int>(3, none, none), values<Int>(1, 2, 3)),
+                 values<Int>(3, 4, 3));
 }
 
 TEST_CASE("Growing key conversion preserves sparse child touches and sibling deltas", "[key_storage_transparency]")

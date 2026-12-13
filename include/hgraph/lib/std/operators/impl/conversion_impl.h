@@ -448,10 +448,21 @@ namespace hgraph::stdlib
                          Out<TsVar<"__out__">> out)
         {
             const auto &target = static_cast<const TSOutputView &>(out);
-            const auto scope = target.valid() && !ts.base().delta_is_sampled_rebind()
+            // A REF can wake us without a tick when it moves to a vacant
+            // producer or loses its designation. Drop the previous extent.
+            if (!ts.valid())
+            {
+                static_cast<void>(target.begin_mutation(target.evaluation_time()).invalidate());
+                return;
+            }
+
+            // A sampled designation publishes every live child, including
+            // positions whose keys compare equal to the previous producer's.
+            const bool sampled = ts.base().delta_is_sampled_rebind();
+            const auto scope = target.valid() && !sampled
                                    ? TSCurrentReconcileScope::Incremental : TSCurrentReconcileScope::Full;
-            reconcile_current_state(target, ts.base(), {scope, false, true});
-            if (!target.modified() && ts.modified() && ts.valid())
+            reconcile_current_state(target, ts.base(), {scope, sampled, true});
+            if (!target.modified() && ts.modified())
                 target.data_view().begin_mutation(target.evaluation_time()).mark_empty_delta();
         }
     };
