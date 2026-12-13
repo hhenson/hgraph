@@ -294,6 +294,11 @@ namespace hgraph::ts_data_plan_factory_detail
 
             [[nodiscard]] std::size_t size() const noexcept { return size_; }
             [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+            [[nodiscard]] std::size_t replacement_capacity_for(std::size_t count) const noexcept
+            {
+                if (count <= capacity_) { return capacity_; }
+                return capacity_ == 0 ? std::max<std::size_t>(count, 4) : std::max(count, capacity_ * 2);
+            }
             [[nodiscard]] ValueTypeRef time_binding() const { return time_binding_; }
             [[nodiscard]] ValueTypeRef element_binding() const { return element_binding_; }
 
@@ -1158,12 +1163,6 @@ namespace hgraph::ts_data_plan_factory_detail
                     append_move(source_values.at(index), modified_time);
                     note_arrival(modified_time);
                 }
-            }
-
-            [[nodiscard]] std::size_t replacement_capacity_for(std::size_t count) const noexcept
-            {
-                if (count <= capacity_) { return capacity_; }
-                return capacity_ == 0 ? std::max<std::size_t>(count, 4) : std::max(count, capacity_ * 2);
             }
 
 
