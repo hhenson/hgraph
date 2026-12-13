@@ -8,6 +8,8 @@
 #include <hgraph/types/value/value_builder.h>
 #include <hgraph/util/scope.h>
 
+#include <utility>
+
 namespace hgraph::ts_data_detail
 {
     struct CurrentDeltaOps
@@ -25,7 +27,12 @@ namespace hgraph::ts_data_detail
         static ValueView set_field(const void *c, const void *m, std::size_t i)
         {
             const auto &p = self(c);
-            if (i == 0) return TSDataView{p.producer_type, m}.value();
+            if (i == 0)
+            {
+                const auto &ops = p.producer_type.ops_ref();
+                if (!m) return {ops.layout_impl(ops.context)->value_binding, nullptr};
+                return TSDataView{p.producer_type, m}.value();
+            }
             return {p.removed_binding, m};
         }
 
@@ -34,7 +41,7 @@ namespace hgraph::ts_data_detail
             const auto &p = self(c);
             if (i == 0) return {p.removed_binding, m};
             if (i == 1) return {p.map_binding, m};
-            return {p.key_type, p.list_size ? p.list_size(m) : nullptr};
+            return {p.key_type, m && p.list_size ? p.list_size(m) : nullptr};
         }
 
         static std::size_t field_count(const void *c, const void *) noexcept
@@ -61,7 +68,7 @@ namespace hgraph::ts_data_detail
             // Borrow directly. Mutable child access would re-stamp its parent.
             const auto &ops = self(c).producer_type.ops_ref();
             return TSDataView{ops.indexed_child_binding_impl(ops.context, m, i),
-                              ops.indexed_child_memory_impl(ops.context, m, i)};
+                              m ? ops.indexed_child_memory_impl(ops.context, m, i) : nullptr};
         }
 
         template <bool List> static TSDataView child(const void *c, const void *m, std::size_t i)
@@ -109,14 +116,16 @@ namespace hgraph::ts_data_detail
             std::size_t i;
             if constexpr (List)
             {
-                i = static_cast<std::size_t>(*static_cast<const std::int64_t *>(raw));
+                const auto index = *static_cast<const std::int64_t *>(raw);
+                if (!std::in_range<std::size_t>(index)) return TS_DATA_NO_CHILD_ID;
+                i = static_cast<std::size_t>(index);
                 if (i >= limit<List>(c, m)) return TS_DATA_NO_CHILD_ID;
             }
             else
             {
                 const auto &p = self(c);
                 const TSDataView data{p.producer_type, m};
-                i = data.as_dict().find_slot(ValueView{p.key_type, raw});
+                i = data.as_dict().find_slot(ValueView{p.live_key_type, raw});
                 if (i == TS_DATA_NO_CHILD_ID) return i;
             }
             return present<List>(c, m, i) ? i : TS_DATA_NO_CHILD_ID;
@@ -137,8 +146,8 @@ namespace hgraph::ts_data_detail
 
         template <Surface S> static bool equals(const void *c, const void *a, const void *b)
         {
-            if (a == b) return true;
-            if (!a || !b) return false;
+            // Even a value compared to itself may contain a non-reflexive leaf.
+            if (!a || !b) return a == b;
             if constexpr (S == Surface::Bundle)
             {
                 auto right = fields(c, b).begin();
@@ -165,6 +174,30 @@ namespace hgraph::ts_data_detail
                 }
             }
             return true;
+        }
+
+        template <Surface S> static std::partial_ordering compare(const void *c, const void *a, const void *b)
+        {
+            if (const auto order = value_ops_detail::null_order(a, b)) return *order;
+            if constexpr (S == Surface::Bundle)
+            {
+                auto right = fields(c, b).begin();
+                for (const auto &field : fields(c, a))
+                {
+                    if (const auto order = field.compare(*right); order != 0) return order;
+                    ++right;
+                }
+                return std::partial_ordering::equivalent;
+            }
+            else
+            {
+                if constexpr (S == Surface::Keys)
+                {
+                    const auto &ops = self(c).keys_ops;
+                    if (const auto order = ops.size(c, a) <=> ops.size(c, b); order != 0) return order;
+                }
+                return equals<S>(c, a, b) ? std::partial_ordering::equivalent : std::partial_ordering::unordered;
+            }
         }
 
         template <Surface S> static std::size_t hash(const void *c, const void *m)
@@ -208,26 +241,32 @@ namespace hgraph::ts_data_detail
             }
         }
 
+        template <Surface S> static ValueTypeRef owner(const Projection &p)
+        {
+            if constexpr (S == Surface::Bundle) return p.owner;
+            else if constexpr (S == Surface::Map) return p.map_owner;
+            else return p.keys_owner;
+        }
+
         template <Surface S> static void configure(ValueOps &ops, Projection &p)
         {
             ops.context = &p;
-            ops.hash_impl = &hash<S>;
+            ops.owning_type_impl = [](const void *c, ValueTypeRef) { return owner<S>(self(c)); };
+            ops.hash_impl = owner<S>(p).schema()->is_hashable() ? &hash<S> : nullptr;
             ops.equals_impl = &equals<S>;
             ops.compare_impl = [](const void *c, const void *a, const void *b) noexcept {
                 return fallback_on_exception(std::partial_ordering::unordered, [&] {
-                    return equals<S>(c, a, b) ? std::partial_ordering::equivalent : std::partial_ordering::unordered;
+                    return compare<S>(c, a, b);
                 });
             };
-            ops.to_string_impl = [](const void *c, const void *m) { return own<S>(c, m).to_string(); };
+            ops.to_string_impl = [](const void *c, const void *m) {
+                return m ? own<S>(c, m).to_string() : std::string{};
+            };
             ops.to_python_impl = [](const void *c, const void *m) {
+                if (!m) return PyNewRef{};
                 const auto v = own<S>(c, m);
                 const auto &table = v.binding().ops_ref();
                 return table.to_python_impl(table.context, v.view().data());
-            };
-            ops.owning_type_impl = [](const void *c, ValueTypeRef) {
-                if constexpr (S == Surface::Bundle) return self(c).owner;
-                else if constexpr (S == Surface::Map) return self(c).map_owner;
-                else return self(c).keys_owner;
             };
             ops.copy_construct_view_impl = [](const void *c, const ValueTypeRef &dest, void *dst, const void *m) {
                 auto v = own<S>(c, m);
@@ -284,6 +323,14 @@ namespace hgraph::ts_data_detail
             p.keys_owner = bundle.field_binding(0);
             p.map_owner = bundle.field_binding(1);
             bind_removed(p);
+            // Stored dictionary keys may have a graph-local representation.
+            // Only detached keys and the empty removals use the owning layout.
+            if constexpr (List) p.live_key_type = p.key_type;
+            else
+            {
+                const auto &ops = producer.ops_ref();
+                p.live_key_type = static_cast<const TSDDataLayout *>(ops.layout_impl(ops.context))->key_binding;
+            }
             auto &set = p.keys_ops;
             set.kind = ValueOpsKind::Set;
             configure<Surface::Keys>(set, p);
@@ -291,7 +338,7 @@ namespace hgraph::ts_data_detail
                 const auto range = keys(c, m);
                 return static_cast<std::size_t>(std::distance(range.begin(), range.end()));
             };
-            set.element_binding = [](const void *c, const void *, std::size_t) noexcept { return self(c).key_type; };
+            set.element_binding = [](const void *c, const void *, std::size_t) noexcept { return self(c).live_key_type; };
             set.element_at = [](const void *c, const void *m, std::size_t n) {
                 return key<List>(c, m, slot(c, m, n)).data();
             };

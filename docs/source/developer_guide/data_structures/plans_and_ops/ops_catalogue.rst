@@ -414,6 +414,7 @@ context is the interned per-shape layout/context object; generic policy
      - ``has_current_value`` · ``all_valid``
    * - value / delta read
      - ``value_view`` (nullable override) · ``delta_view`` (nullable) ·
+       ``current_delta_view`` (nullable) ·
        ``value_memory`` · ``mutable_value_memory`` · ``delta_memory`` ·
        ``mutable_delta_memory``
    * - mutation

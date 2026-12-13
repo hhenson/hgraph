@@ -27,7 +27,7 @@ namespace hgraph::ts_data_detail
         MapValueOps map_ops{};
         SetValueOps keys_ops{}, removed_ops{};
         ValueTypeRef binding{}, map_binding{}, keys_binding{};
-        ValueTypeRef owner{}, map_owner{}, keys_owner{}, key_type{};
+        ValueTypeRef owner{}, map_owner{}, keys_owner{}, key_type{}, live_key_type{};
         ValueTypeRef removed_binding{};
         IndexKey index_key{};
         ListSize list_size{};
