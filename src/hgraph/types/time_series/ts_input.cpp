@@ -518,6 +518,7 @@ namespace hgraph
             return binding;
         }
 
+        [[nodiscard]] bool fixed_migrated_schema(const TSValueTypeMetaData *schema) noexcept;
         [[nodiscard]] const MemoryUtils::StoragePlan &input_storage_plan(const TSEndpointSchema &endpoint_schema);
         [[nodiscard]] TSRoleTypeRef input_storage_type_for(const TSEndpointSchema         &endpoint_schema,
                                                            const MemoryUtils::StoragePlan &root_plan,
