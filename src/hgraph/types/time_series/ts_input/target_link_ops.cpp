@@ -222,41 +222,32 @@ namespace hgraph::detail
                         : nullptr;
         }
 
-        [[nodiscard]] bool output_link_is_invalid(const TSInputTargetLinkContext &ctx,
-                                                  const TSInputTargetLinkStorage *link)
-        {
-            if (ctx.storage_role != TypeRole::Output || link == nullptr) { return false; }
-            const auto producer = link->producer_view();
-            return !producer.valid() ||
-                   (!producer.has_current_value() && producer.last_modified_time() == MIN_DT);
-        }
-
         [[nodiscard]] ValueView target_link_delta_view(const void *context,
                                                         const void *memory,
                                                         DateTime evaluation_time)
         {
             const auto *ctx = static_cast<const TSInputTargetLinkContext *>(context);
             const auto *link = target_link_storage_at(*ctx, memory);
-            if (output_link_is_invalid(*ctx, link))
+            const auto  target = link != nullptr ? link->producer_view() : TSDataView{};
+            if (!target.valid())
             {
                 return ValueView{ctx->active_layout->delta_binding, nullptr};
             }
-            const auto  target = link != nullptr ? link->producer_view() : TSDataView{};
             return target.delta_value(evaluation_time);
         }
 
         [[nodiscard]] ValueView target_link_atomic_delta_view(const void *context, const void *memory, DateTime evaluation_time) {
             const auto *ctx    = static_cast<const TSInputTargetLinkContext *>(context);
             const auto *link   = target_link_storage_at(*ctx, memory);
-            if (output_link_is_invalid(*ctx, link))
+            const auto  target = link != nullptr ? link->producer_view() : TSDataView{};
+            if (!target.valid())
             {
                 return ValueView{ctx->active_layout->delta_binding, nullptr};
             }
-            const auto  target = link != nullptr ? link->producer_view() : TSDataView{};
             // A sampled scalar designation participates in an enclosing
             // structural delta even when its producer's last tick is older.
             // Read the link clock; sampling never advances the producer.
-            if (link != nullptr && link->tracking.last_modified_time == evaluation_time &&
+            if (link->tracking.last_modified_time == evaluation_time &&
                 target.last_modified_time() < evaluation_time && target.has_current_value()) {
                 return target.value();
             }
@@ -1948,12 +1939,14 @@ namespace hgraph::ts_input_seams
 {
     bool target_link_sampled(const void *context, const void *memory, DateTime time)
     {
-        const auto *ctx = static_cast<const detail::TSInputTargetLinkContext *>(context);
         const auto *link = detail::target_link_for(context, memory);
-        if (link == nullptr || detail::output_link_is_invalid(*ctx, link)) { return false; }
-        return link->tracking.last_modified_time == time &&
-               (link->sampled_structural_transition() ||
-                link->producer_view().last_modified_time() < time);
+        if (link == nullptr || link->tracking.last_modified_time != time) { return false; }
+        const auto producer = link->producer_view();
+        if (!producer.valid() || (!producer.has_current_value() && producer.last_modified_time() == MIN_DT))
+        {
+            return false;
+        }
+        return link->sampled_structural_transition() || producer.last_modified_time() < time;
     }
 
     bool target_link_transition(const void *context, const void *memory, DateTime time)

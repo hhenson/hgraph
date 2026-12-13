@@ -572,3 +572,201 @@ def test_withdrawn_keyed_forwarding_output_suppresses_direct_and_aggregate_pytho
             {"live": 200},
         ),
     ]
+
+
+def test_projected_keyed_input_through_output_bundle_keeps_withdrawal_deltas():
+    class KeyedBundle(hg.TimeSeriesSchema):
+        book: Book
+        keys: Keys
+        live: hg.TS[int]
+
+    @hg.graph
+    def pass_bundle(book: Book, keys: Keys, live: hg.TS[int]) -> hg.TSB[KeyedBundle]:
+        return hg.combine[hg.TSB[KeyedBundle]](book=book, keys=keys, live=live)
+
+    @hg.graph
+    def left_keys(a: Keys, b: Keys) -> Keys:
+        return a
+
+    @hg.graph
+    def right_keys(a: Keys, b: Keys) -> Keys:
+        return b
+
+    observations = []
+
+    @hg.sink_node(valid=())
+    def observe(bundle: hg.TSB[KeyedBundle]):
+        out_bundle = bundle.output
+        observations.append((
+            bundle.valid,
+            bundle.modified,
+            bundle.book.valid,
+            bundle.book.modified,
+            dict(bundle.book.delta_value) if bundle.book.modified else None,
+            set(bundle.book.removed_keys()),
+            bundle.book.key_set.modified,
+            bundle.book.key_set.delta_value if bundle.book.key_set.modified else None,
+            bundle.keys.valid,
+            bundle.keys.modified,
+            bundle.keys.delta_value if bundle.keys.modified else None,
+            set(bundle.keys.removed()),
+            bundle.delta_value,
+            out_bundle.book.valid,
+            out_bundle.book.modified,
+            out_bundle.book.last_modified_time,
+            out_bundle.book.delta_value,
+            list(out_bundle.book.removed_keys()),
+            out_bundle.book.key_set.modified,
+            out_bundle.book.key_set.delta_value,
+            out_bundle.keys.valid,
+            out_bundle.keys.modified,
+            out_bundle.keys.last_modified_time,
+            out_bundle.keys.delta_value,
+            list(out_bundle.keys.removed()),
+            out_bundle.delta_value,
+        ))
+
+    @hg.graph
+    def run(
+        choice: hg.TS[int],
+        a_book: Book,
+        never_book: Book,
+        a_keys: Keys,
+        never_keys: Keys,
+        live: hg.TS[int],
+    ):
+        forwarded_book = _book_mux(choice, a_book, never_book)
+        forwarded_keys = _switch(choice, {0: left_keys, 1: right_keys}, Keys, a_keys, never_keys)
+        assembled = _switch(
+            hg.const(0), {0: pass_bundle}, hg.TSB[KeyedBundle], forwarded_book, forwarded_keys, live
+        )
+        observe(assembled)
+
+    eval_node(
+        run,
+        [0, 1, 0, 1],
+        [{1: 10, 2: 20}, None, {3: 30}, None],
+        [None],
+        [{1, 2}, None, {3}, None],
+        [None],
+        [100, None, 200, 300],
+    )
+
+    assert observations == [
+        (
+            True,
+            True,
+            True,
+            True,
+            {1: 10, 2: 20},
+            set(),
+            True,
+            hg.set_delta(added={1, 2}, tp=int),
+            True,
+            True,
+            hg.set_delta(added={1, 2}, tp=int),
+            set(),
+            {"book": {1: 10, 2: 20}, "keys": hg.set_delta(added={1, 2}, tp=int), "live": 100},
+            True,
+            True,
+            hg.MIN_ST,
+            {1: 10, 2: 20},
+            [],
+            True,
+            hg.set_delta(added={1, 2}, tp=int),
+            True,
+            True,
+            hg.MIN_ST,
+            hg.set_delta(added={1, 2}, tp=int),
+            [],
+            {"book": {1: 10, 2: 20}, "keys": hg.set_delta(added={1, 2}, tp=int), "live": 100},
+        ),
+        (
+            True,
+            True,
+            False,
+            True,
+            {1: hg.REMOVE, 2: hg.REMOVE},
+            {1, 2},
+            True,
+            hg.set_delta(removed={1, 2}, tp=int),
+            False,
+            True,
+            hg.set_delta(removed={1, 2}, tp=int),
+            {1, 2},
+            {"book": {1: hg.REMOVE, 2: hg.REMOVE}, "keys": hg.set_delta(removed={1, 2}, tp=int)},
+            False,
+            False,
+            hg.MIN_DT,
+            None,
+            [],
+            False,
+            None,
+            False,
+            False,
+            hg.MIN_DT,
+            None,
+            [],
+            {},
+        ),
+        (
+            True,
+            True,
+            True,
+            True,
+            {1: 10, 2: 20, 3: 30},
+            set(),
+            True,
+            hg.set_delta(added={1, 2, 3}, tp=int),
+            True,
+            True,
+            hg.set_delta(added={1, 2, 3}, tp=int),
+            set(),
+            {"book": {1: 10, 2: 20, 3: 30}, "keys": hg.set_delta(added={1, 2, 3}, tp=int), "live": 200},
+            True,
+            True,
+            hg.MIN_ST + 2 * hg.MIN_TD,
+            {1: 10, 2: 20, 3: 30},
+            [],
+            True,
+            hg.set_delta(added={1, 2, 3}, tp=int),
+            True,
+            True,
+            hg.MIN_ST + 2 * hg.MIN_TD,
+            hg.set_delta(added={1, 2, 3}, tp=int),
+            [],
+            {"book": {1: 10, 2: 20, 3: 30}, "keys": hg.set_delta(added={1, 2, 3}, tp=int), "live": 200},
+        ),
+        (
+            True,
+            True,
+            False,
+            True,
+            {1: hg.REMOVE, 2: hg.REMOVE, 3: hg.REMOVE},
+            {1, 2, 3},
+            True,
+            hg.set_delta(removed={1, 2, 3}, tp=int),
+            False,
+            True,
+            hg.set_delta(removed={1, 2, 3}, tp=int),
+            {1, 2, 3},
+            {
+                "book": {1: hg.REMOVE, 2: hg.REMOVE, 3: hg.REMOVE},
+                "keys": hg.set_delta(removed={1, 2, 3}, tp=int),
+                "live": 300,
+            },
+            False,
+            False,
+            hg.MIN_DT,
+            None,
+            [],
+            False,
+            None,
+            False,
+            False,
+            hg.MIN_DT,
+            None,
+            [],
+            {"live": 300},
+        ),
+    ]

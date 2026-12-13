@@ -25,9 +25,10 @@ namespace hgraph
         [[nodiscard]] bool invalid_forwarding_output(const TSDataView &data)
         {
             const auto *link = detail::target_link_storage(data);
-            if (link == nullptr || data.has_current_value()) { return false; }
+            if (link == nullptr) { return false; }
             const auto producer = link->producer_view();
-            return !producer.valid() || producer.last_modified_time() == MIN_DT;
+            return !producer.valid() ||
+                   (!producer.has_current_value() && producer.last_modified_time() == MIN_DT);
         }
     }  // namespace
 
@@ -81,7 +82,14 @@ namespace hgraph
 
     ValueView TSOutputView::delta_value() const
     {
-        if (invalid_forwarding_output(data_)) { return ValueView{data_.layout().delta_binding, nullptr}; }
+        const auto &table = data_.ops();
+        if (table.is_target_link &&
+            (evaluation_time_ == MIN_DT ||
+             table.tracking_impl(table.context, data_.data())->last_modified_time != evaluation_time_ ||
+             invalid_forwarding_output(data_)))
+        {
+            return ValueView{data_.layout().delta_binding, nullptr};
+        }
         return data_.delta_value(evaluation_time_);
     }
 
@@ -92,13 +100,29 @@ namespace hgraph
 
     DateTime TSOutputView::last_modified_time() const
     {
-        if (invalid_forwarding_output(data_)) { return MIN_DT; }
-        return data_.last_modified_time();
+        const auto &table = data_.ops();
+        const DateTime stamp = table.tracking_impl(table.context, data_.data())->last_modified_time;
+        if (stamp == MIN_DT) { return MIN_DT; }
+        if (table.is_target_link) { return invalid_forwarding_output(data_) ? MIN_DT : stamp; }
+        if ((table.is_input_binding || table.kind == TSTypeKind::TSL) &&
+            !table.has_current_value_impl(table.context, data_.data()))
+        {
+            return MIN_DT;
+        }
+        return stamp;
     }
 
     bool TSOutputView::modified() const
     {
-        return evaluation_time_ != MIN_DT && !invalid_forwarding_output(data_) && data_.modified(evaluation_time_);
+        if (evaluation_time_ == MIN_DT) { return false; }
+        const auto &table = data_.ops();
+        if (table.tracking_impl(table.context, data_.data())->last_modified_time != evaluation_time_)
+        {
+            return false;
+        }
+        if (table.is_target_link) { return !invalid_forwarding_output(data_); }
+        return (!table.is_input_binding && table.kind != TSTypeKind::TSL) ||
+               table.has_current_value_impl(table.context, data_.data());
     }
 
     bool TSOutputView::invalidated() const
@@ -184,7 +208,7 @@ namespace hgraph
         if (const auto *link = detail::target_link_storage(data_))
         {
             const bool invalid = invalid_forwarding_output(data_);
-            image.last_modified_time = invalid ? MIN_DT : data_.last_modified_time();
+            image.last_modified_time = invalid ? MIN_DT : link->tracking.last_modified_time;
             image.payload = Value{link->bound()};
             image.sampled_binding = link->bound() && link->state()->sampled_binding;
             image.key_set_last_modified_time = invalid ? MIN_DT : link->checkpoint_key_set_time();

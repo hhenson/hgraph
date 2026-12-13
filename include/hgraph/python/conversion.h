@@ -178,6 +178,8 @@ namespace hgraph::python_bridge
     [[nodiscard]] HGRAPH_EXPORT nb::object value_to_python(const TSInputView &view);
     /** Export an input's delta, preserving the sampled-rebind semantics TSInputView owns. */
     [[nodiscard]] HGRAPH_EXPORT nb::object delta_value_to_python(const TSInputView &view);
+    /** Export an output's delta, suppressing withdrawn forwarding outputs (TS-7, TS-17). */
+    [[nodiscard]] HGRAPH_EXPORT nb::object delta_value_to_python(const TSOutputView &view);
 }  // namespace hgraph::python_bridge
 
 #endif  // HGRAPH_ENABLE_PYTHON_USER_NODES

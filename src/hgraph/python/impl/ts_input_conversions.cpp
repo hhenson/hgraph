@@ -140,6 +140,12 @@ namespace hgraph::python_bridge
             return result;
         }
 
+        [[nodiscard]] bool invalid_output_producer(const TSDataView &producer)
+        {
+            return !producer.valid() ||
+                   (!producer.has_current_value() && producer.last_modified_time() == MIN_DT);
+        }
+
         // -- target links ----------------------------------------------------------------
         [[nodiscard]] nb::object target_link_to_python(const void *context, const void *memory)
         {
@@ -156,6 +162,7 @@ namespace hgraph::python_bridge
                                                              DateTime evaluation_time)
         {
             auto target = seams::target_link_target_view(context, memory);
+            if (exporting_output_delta() && invalid_output_producer(target)) { return nb::none(); }
             const bool sampled = seams::target_link_sampled(context, memory, evaluation_time);
             // A sampled re-point carries the transition's removals (TS-18,
             // hgraph#1964): the previous owner's key set minus the new
@@ -210,6 +217,7 @@ namespace hgraph::python_bridge
                                                                   DateTime evaluation_time)
         {
             auto target = seams::target_link_target_view(context, memory);
+            if (exporting_output_delta() && invalid_output_producer(target)) { return nb::none(); }
             if (!seams::target_link_transition(context, memory, evaluation_time))
             {
                 return delta_value_to_python(target, evaluation_time);
@@ -248,9 +256,11 @@ namespace hgraph::python_bridge
         [[nodiscard]] nb::object target_link_set_delta_to_python(const void *context, const void *memory,
                                                                  DateTime evaluation_time)
         {
+            auto target = seams::target_link_set_target_view(context, memory);
+            if (exporting_output_delta() && invalid_output_producer(target)) { return nb::none(); }
             if (!seams::target_link_transition(context, memory, evaluation_time))
             {
-                return delta_value_to_python(seams::target_link_set_target_view(context, memory), evaluation_time);
+                return delta_value_to_python(target, evaluation_time);
             }
             nb::set added;
             nb::set removed;

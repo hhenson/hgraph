@@ -2669,6 +2669,212 @@ TEST_CASE("Withdrawn keyed forwarding outputs suppress direct and aggregate C++ 
     CHECK(agg_in_bundle.field("live").value().checked_as<int>() == 200);
 }
 
+TEST_CASE("Projected keyed inputs through an output-role bundle keep withdrawal ticks and deltas while the output stays quiet",
+          "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *scalar   = registry.ts(integer);
+    const auto *dict     = registry.tsd(integer, scalar);
+    const auto *set_ts   = registry.tss(integer);
+    const auto *bundle   = registry.tsb("ProjectedKeyedBundle", {{"book", dict}, {"keys", set_ts}, {"live", scalar}});
+    const auto  bundle_endpoint = TSEndpointSchema::non_peered(
+        bundle, {TSEndpointSchema::peered(dict), TSEndpointSchema::peered(set_ts), TSEndpointSchema::peered(scalar)});
+    const auto  t0       = MIN_ST;
+    const auto  t1       = t0 + MIN_TD;
+
+    auto verify = [&](bool clear_instead_of_unpublished) {
+        TSOutput book_prod{dict}, unpublished_book{dict};
+        TSOutput keys_prod{set_ts}, unpublished_keys{set_ts};
+        TSOutput live_prod{scalar};
+        Value    k1{1}, k2{2}, v10{10}, v20{20};
+        {
+            auto bp0 = book_prod.view(t0);
+            auto bm0 = bp0.as_dict().begin_mutation(t0);
+            bm0.set(k1.view(), v10.view());
+            bm0.set(k2.view(), v20.view());
+            auto kp0 = keys_prod.view(t0);
+            auto km0 = kp0.as_set().begin_mutation(t0);
+            km0.add(k1.view());
+            km0.add(k2.view());
+            REQUIRE(live_prod.view(t0).begin_mutation(t0).copy_value_from(Value{100}.view()));
+        }
+
+        TSOutput assembled_out{bundle_endpoint};
+        {
+            auto ao0 = assembled_out.view(t0);
+            auto ab0 = ao0.as_bundle();
+            ab0.field("book").bind_forwarding_target_sampled(book_prod.view(t0));
+            ab0.field("keys").bind_forwarding_target_sampled(keys_prod.view(t0));
+            ab0.field("live").bind_forwarding_target_sampled(live_prod.view(t0));
+        }
+
+        // Peered forwarding bundle relay (models a stable REF<TSB> output) and
+        // a peered TSInput bound to it.
+        TSOutput bundle_relay{TSEndpointSchema::peered(bundle)};
+        bundle_relay.view(t0).bind_forwarding_target_sampled(assembled_out.view(t0));
+
+        TSInput peered_in{TSInputBuilderFactory::checked_builder_for(*bundle, TSEndpointSchema::peered(bundle))};
+        peered_in.view(nullptr, t0).bind_output_sampled(bundle_relay.view(t0), t0);
+
+        // Cycle t1: withdraw both keyed fields while live stays idle (bundle remains live).
+        {
+            auto ao1 = assembled_out.view(t1);
+            auto ab1 = ao1.as_bundle();
+            if (clear_instead_of_unpublished) {
+                ab1.field("book").clear_forwarding_target_sampled();
+                ab1.field("keys").clear_forwarding_target_sampled();
+            } else {
+                ab1.field("book").bind_forwarding_target_sampled(unpublished_book.view(t1));
+                ab1.field("keys").bind_forwarding_target_sampled(unpublished_keys.view(t1));
+            }
+        }
+
+        // Output-role bundle and its keyed children stay quiet and omit removals (TS-7, TS-17).
+        auto out_view = assembled_out.view(t1);
+        auto out_bundle = out_view.as_bundle();
+        auto out_book = out_bundle.field("book");
+        CHECK_FALSE(out_book.valid());
+        CHECK_FALSE(out_book.modified());
+        CHECK(out_book.last_modified_time() == MIN_DT);
+        CHECK_FALSE(out_book.delta_value().has_value());
+        const auto out_book_dict = out_book.as_dict();
+        CHECK(std::ranges::empty(out_book_dict.removed_keys()));
+        CHECK_FALSE(out_book_dict.key_set().modified());
+
+        auto out_keys = out_bundle.field("keys");
+        CHECK_FALSE(out_keys.valid());
+        CHECK_FALSE(out_keys.modified());
+        CHECK(out_keys.last_modified_time() == MIN_DT);
+        CHECK_FALSE(out_keys.delta_value().has_value());
+        const auto out_keys_set = out_keys.as_set();
+        CHECK(std::ranges::empty(out_keys_set.removed()));
+
+        const auto out_delta = out_view.delta_value().as_bundle();
+        CHECK_FALSE(out_delta.at(0).has_value());
+        CHECK_FALSE(out_delta.at(1).has_value());
+        CHECK_FALSE(out_delta.at(2).has_value());
+
+        // Peered input projected through the output-role bundle keeps TS-15 ticks and removals.
+        auto in_view = peered_in.view(nullptr, t1);
+        CHECK(in_view.valid());
+        CHECK(in_view.modified());
+        auto in_bundle = in_view.as_bundle();
+        std::vector<std::string_view> modified_fields;
+        for (const auto name : in_bundle.modified_keys()) { modified_fields.push_back(name); }
+        CHECK(modified_fields == std::vector<std::string_view>{"book", "keys"});
+
+        auto in_book_view = in_bundle.field("book");
+        CHECK_FALSE(in_book_view.valid());
+        CHECK(in_book_view.modified());
+        CHECK(in_book_view.last_modified_time() == MIN_DT);
+        const auto in_book = in_book_view.as_dict();
+        std::set<int> book_removed;
+        for (const auto key : in_book.removed_keys()) { book_removed.insert(key.checked_as<int>()); }
+        CHECK(book_removed == std::set<int>{1, 2});
+
+        const Value direct_book_delta = capture_delta(in_book_view);
+        std::set<int> direct_book_captured;
+        for (const auto key : direct_book_delta.view().as_bundle().at(0).as_set()) {
+            direct_book_captured.insert(key.checked_as<int>());
+        }
+        CHECK(direct_book_captured == std::set<int>{1, 2});
+
+        auto in_keys_view = in_bundle.field("keys");
+        CHECK_FALSE(in_keys_view.valid());
+        CHECK(in_keys_view.modified());
+        CHECK(in_keys_view.last_modified_time() == MIN_DT);
+        const auto in_keys = in_keys_view.as_set();
+        std::set<int> keys_removed;
+        for (const auto key : in_keys.removed()) { keys_removed.insert(key.checked_as<int>()); }
+        CHECK(keys_removed == std::set<int>{1, 2});
+
+        const Value direct_keys_delta = capture_delta(in_keys_view);
+        std::set<int> direct_keys_captured;
+        for (const auto key : direct_keys_delta.view().as_bundle().at(1).as_set()) {
+            direct_keys_captured.insert(key.checked_as<int>());
+        }
+        CHECK(direct_keys_captured == std::set<int>{1, 2});
+
+        // Aggregate capture_delta on the peered bundle input preserves both keyed withdrawals.
+        const Value agg_delta = capture_delta(in_view);
+        const auto  agg_bundle = agg_delta.view().as_bundle();
+        REQUIRE(agg_bundle.at(0).has_value());
+        std::set<int> agg_book_removed;
+        for (const auto key : agg_bundle.at(0).as_bundle().at(0).as_set()) {
+            agg_book_removed.insert(key.checked_as<int>());
+        }
+        CHECK(agg_book_removed == std::set<int>{1, 2});
+
+        REQUIRE(agg_bundle.at(1).has_value());
+        std::set<int> agg_keys_removed;
+        for (const auto key : agg_bundle.at(1).as_bundle().at(1).as_set()) {
+            agg_keys_removed.insert(key.checked_as<int>());
+        }
+        CHECK(agg_keys_removed == std::set<int>{1, 2});
+        CHECK_FALSE(agg_bundle.at(2).has_value());
+    };
+
+    SECTION("sampled clear") { verify(true); }
+    SECTION("move to unpublished producer") { verify(false); }
+}
+
+TEST_CASE("Idle forwarding output over a sparse non-peered bundle checks stamp before validity",
+          "[forwarding-withdrawal]") {
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *scalar   = registry.ts(registry.register_scalar<int>("int32"));
+    constexpr std::size_t field_count = 16;
+
+    std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields;
+    std::vector<TSEndpointSchema> children;
+    fields.reserve(field_count);
+    children.reserve(field_count);
+    for (std::size_t i = 0; i < field_count; ++i) {
+        fields.emplace_back("f" + std::to_string(i), scalar);
+        children.push_back(TSEndpointSchema::peered(scalar));
+    }
+    const auto *bundle = registry.tsb("SparseWideBundle", fields);
+    const auto  endpoint = TSEndpointSchema::non_peered(bundle, std::move(children));
+    const auto  t0 = MIN_ST;
+    const auto  t1 = t0 + MIN_TD;
+    const auto  t2 = t1 + MIN_TD;
+
+    TSOutput last_prod{scalar};
+    REQUIRE(last_prod.view(t0).begin_mutation(t0).copy_value_from(Value{42}.view()));
+
+    TSOutput assembled{endpoint};
+    {
+        auto av0 = assembled.view(t0);
+        av0.as_bundle().at(field_count - 1).bind_forwarding_target_sampled(last_prod.view(t0));
+    }
+
+    TSOutput relay{TSEndpointSchema::peered(bundle)};
+    relay.view(t0).bind_forwarding_target_sampled(assembled.view(t0));
+
+    // Tick cycle: valid, modified, and exposes the final field delta.
+    auto r0 = relay.view(t0);
+    CHECK(r0.valid());
+    CHECK(r0.modified());
+    CHECK(r0.last_modified_time() == t0);
+    CHECK(r0.delta_value().has_value());
+
+    // Idle cycle: stamp mismatch rejects immediately without disturbing state.
+    auto r1 = relay.view(t1);
+    CHECK(r1.valid());
+    CHECK_FALSE(r1.modified());
+    CHECK(r1.last_modified_time() == t0);
+    CHECK_FALSE(r1.delta_value().has_value());
+
+    // In-place invalidation of the final field clears the forwarding output.
+    REQUIRE(last_prod.view(t2).begin_mutation(t2).invalidate());
+    auto r2 = relay.view(t2);
+    CHECK_FALSE(r2.valid());
+    CHECK_FALSE(r2.modified());
+    CHECK(r2.last_modified_time() == MIN_DT);
+    CHECK_FALSE(r2.delta_value().has_value());
+}
+
 TEST_CASE("Activating and deactivating growing-list siblings updates waiting counts incrementally",
           "[forwarding-withdrawal]") {
     using namespace hgraph;

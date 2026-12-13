@@ -1407,6 +1407,7 @@ namespace hgraph
             // (TS-7, TS-17, hgraph#2058, hgraph#2114).
             if (link != nullptr)
             {
+                if (link->tracking.last_modified_time != time) { return false; }
                 const auto producer = link->producer_view();
                 const bool output_role = state->children[index].input_type.role() == TypeRole::Output;
                 if (output_role && (!producer.valid() ||
@@ -1414,10 +1415,9 @@ namespace hgraph
                 {
                     return false;
                 }
-                return link->tracking.last_modified_time == time &&
-                       (producer.has_current_value() ||
-                        (!output_role && link->tracks_keyed_producer() && link->structural_transition_active()) ||
-                        (producer.valid() && producer.last_modified_time() == time));
+                return producer.has_current_value() ||
+                       (!output_role && link->tracks_keyed_producer() && link->structural_transition_active()) ||
+                       (producer.valid() && producer.last_modified_time() == time);
             }
             const auto type = input_value_storage_type(context, memory, index);
             const auto *data = input_element_memory(context, memory, index);

@@ -1,3 +1,5 @@
+#include "ts_child_delta.h"
+
 #include <hgraph/python/bridge_state.h>
 #include <hgraph/python/conversion.h>
 #include <hgraph/python/native_scalar_registration.h>
@@ -5,13 +7,16 @@
 #include <hgraph/types/metadata/value_type_meta_data.h>
 #include <hgraph/types/time_series/ts_data/ops.h>
 #include <hgraph/types/metadata/ts_value_type_meta_data.h>
+#include <hgraph/util/scope.h>
 
 #include <stdexcept>
+#include <utility>
 
 namespace hgraph::python_bridge
 {
     namespace
     {
+        thread_local bool g_exporting_output_delta = false;
         // Every conversion entry point is in this unit, so linking any of
         // them links this initializer and, through it, the provider table
         // (``python_ops.cpp``). That is what makes the conversions active in
@@ -182,8 +187,21 @@ namespace hgraph::python_bridge
         return data.valid() ? value_to_python(data) : nb::none();
     }
 
+    bool exporting_output_delta() noexcept { return g_exporting_output_delta; }
+
+    nb::object delta_value_to_python(const TSOutputView &view)
+    {
+        if (!view.modified()) { return nb::none(); }
+        const bool previous = std::exchange(g_exporting_output_delta, true);
+        const auto restore  = make_scope_exit([&] noexcept { g_exporting_output_delta = previous; });
+        return delta_value_to_python(view.data_view(), view.evaluation_time());
+    }
+
     nb::object delta_value_to_python(const TSInputView &view)
     {
+        const bool previous = std::exchange(g_exporting_output_delta, false);
+        const auto restore  = make_scope_exit([&] noexcept { g_exporting_output_delta = previous; });
+
         const auto data = view.input_data_view();
         if (!data.valid()) { return nb::none(); }
 
@@ -206,16 +224,6 @@ namespace hgraph::python_bridge
         if (!delta.is_none()) { return delta; }
 
         const auto *view_schema = view.schema();
-        if (view_schema != nullptr &&
-            (view_schema->kind == TSTypeKind::TSD || view_schema->kind == TSTypeKind::TSS) &&
-            data.ops().is_target_link && view.modified())
-        {
-            // A keyed TSInput projected through an output-role forwarding
-            // container (for example REF<TSB<d: TSD>>) still reports TS-15
-            // removals even though the underlying output link reads unmodified.
-            const auto &table = data.ops();
-            return take(table.delta_to_python_impl(table.context, data.data(), view.evaluation_time()));
-        }
         if (view_schema != nullptr && view_schema->kind == TSTypeKind::TS && view.modified())
         {
             return value_as_delta_to_python(data);

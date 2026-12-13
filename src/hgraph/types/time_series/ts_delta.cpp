@@ -1569,8 +1569,13 @@ namespace hgraph
             // skipped; only one that positively says it still owes removals is
             // captured.
             const auto type = child.type_ref();
-            if (!type) { return false; }
-            const auto *ops = type.as_role().ops_ref().current_state_ops;
+            const TSCurrentStateOps *ops =
+                type ? type.as_role().ops_ref().current_state_ops : nullptr;
+            if (ops == nullptr)
+            {
+                const auto data = child.input_data_view();
+                if (data.valid()) { ops = data.ops().current_state_ops; }
+            }
             return ops != nullptr && ops->captures_while_invalid;
         }
 
