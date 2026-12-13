@@ -210,7 +210,9 @@ namespace hgraph::detail
                               TSInputTargetLinkState::SchedulingNotifier &notifier) noexcept
         {
             unsubscribe_node(node, notifier);
+            node.awaiting_leaf = false;
             node.awaiting_position = false;
+            node.awaiting_child_count = 0;
             node.awaiting_extent = TSInputTargetActiveNode::no_awaiting_extent;
             node.children.for_each([&](std::size_t, TSInputTargetActiveNode &child) {
                 unsubscribe_tree(child, notifier);
@@ -224,7 +226,9 @@ namespace hgraph::detail
             else { node.observed.reset(); }
             node.resolved = {};
             node.scheduling_subscribed = false;
+            node.awaiting_leaf = false;
             node.awaiting_position = false;
+            node.awaiting_child_count = 0;
             node.awaiting_extent = TSInputTargetActiveNode::no_awaiting_extent;
             node.children.for_each([&](std::size_t, TSInputTargetActiveNode &child) {
                 unsubscribe_tree_noexcept(child, notifier);
@@ -820,19 +824,27 @@ namespace hgraph::detail
             return path_has_unbounded_tsl(root_schema, node->parent);
         }
 
-        void recompute_awaiting_ancestors(TSInputTargetActiveNode *node) noexcept
+        void set_node_awaiting_leaf(TSInputTargetActiveNode &node, bool next_leaf) noexcept
         {
-            TSInputTargetActiveNode *root = nullptr;
-            for (auto *current = node; current != nullptr; current = current->parent)
+            if (node.awaiting_leaf == next_leaf) { return; }
+            const bool was_awaiting = node.awaiting_position;
+            node.awaiting_leaf = next_leaf;
+            node.awaiting_position = node.awaiting_leaf || node.awaiting_child_count != 0;
+            if (node.awaiting_position == was_awaiting) { return; }
+
+            bool child_now_awaiting = node.awaiting_position;
+            TSInputTargetActiveNode *root = &node;
+            for (auto *parent = node.parent; parent != nullptr; parent = parent->parent)
             {
-                bool awaiting = current->locally_active && !current->observed.bound() && current->awaiting_position;
-                current->children.for_each([&](std::size_t, const TSInputTargetActiveNode &child) {
-                    awaiting |= child.awaiting_position;
-                });
-                current->awaiting_position = awaiting;
-                root = current;
+                root = parent;
+                const bool parent_was_awaiting = parent->awaiting_position;
+                if (child_now_awaiting) { ++parent->awaiting_child_count; }
+                else if (parent->awaiting_child_count != 0) { --parent->awaiting_child_count; }
+                parent->awaiting_position = parent->awaiting_leaf || parent->awaiting_child_count != 0;
+                if (parent->awaiting_position == parent_was_awaiting) { return; }
+                child_now_awaiting = parent->awaiting_position;
             }
-            if (root != nullptr && !root->awaiting_position)
+            if (!root->awaiting_position)
             {
                 root->awaiting_extent = TSInputTargetActiveNode::no_awaiting_extent;
             }
@@ -906,11 +918,12 @@ namespace hgraph::detail
         {
             auto &state = link.state_;
             bool appeared = false;
-            node.awaiting_position = false;
-            if (node.locally_active && (!retry_missing || !node.observed.bound()))
+            if (!node.locally_active) { node.awaiting_leaf = false; }
+            else if (!retry_missing || !node.observed.bound())
             {
+                node.awaiting_leaf = false;
                 const auto observed =
-                    observation_at_path(link, schema, node, node.awaiting_position, missing_nested_position);
+                    observation_at_path(link, schema, node, node.awaiting_leaf, missing_nested_position);
                 if (!node.observed.same_as(observed))
                 {
                     unsubscribe_node(node, state.scheduling_notifier);
@@ -921,11 +934,14 @@ namespace hgraph::detail
                 }
             }
 
+            std::size_t awaiting_children = 0;
             node.children.for_each([&](std::size_t, TSInputTargetActiveNode &child) {
                 if (retry_missing && !child.awaiting_position) { return; }
                 if (resubscribe_tree(link, schema, child, retry_missing, missing_nested_position)) { appeared = true; }
-                node.awaiting_position |= child.awaiting_position;
+                if (child.awaiting_position) { ++awaiting_children; }
             });
+            node.awaiting_child_count = awaiting_children;
+            node.awaiting_position = node.awaiting_leaf || awaiting_children != 0;
             return appeared;
         }
     }  // namespace
@@ -1078,7 +1094,9 @@ namespace hgraph::detail
     void TSInputTargetActiveNode::clear_observed() noexcept
     {
         scheduling_subscribed = false;
+        awaiting_leaf = false;
         awaiting_position = false;
+        awaiting_child_count = 0;
         awaiting_extent = no_awaiting_extent;
         observed.reset();
         resolved = {};
@@ -1343,16 +1361,17 @@ namespace hgraph::detail
                 if (node.locally_active && producer().bound() &&
                     path_has_unbounded_tsl(root_schema, &node))
                 {
-                    node.awaiting_position = true;
+                    node.awaiting_leaf = true;
                     invalidated_awaiting = true;
                 }
             }
-            bool awaiting = node.awaiting_position;
+            std::size_t awaiting_children = 0;
             node.children.for_each([&](std::size_t, TSInputTargetActiveNode &child) {
-                awaiting |= self(self, child);
+                if (self(self, child)) { ++awaiting_children; }
             });
-            node.awaiting_position = awaiting;
-            return awaiting;
+            node.awaiting_child_count = awaiting_children;
+            node.awaiting_position = node.awaiting_leaf || awaiting_children != 0;
+            return node.awaiting_position;
         };
         clear(clear, *active_root_node);
         if (invalidated_awaiting) { active_root_node->awaiting_extent = TSInputTargetActiveNode::no_awaiting_extent; }
@@ -1619,7 +1638,8 @@ namespace hgraph::detail
         {
             if (sampled) { last_sample_time = time; }
             structural_publish_sampled_transition(*this, time, sampled);
-            record_target_modified(time);
+            if (sampled) { record_target_modified(time); }
+            else { record_target_withdrawal(time); }
             if (target_link_has_active_path(this)) { state_.scheduling_notifier.notify(time); }
         }
         else { structural_suppress_unpublished_withdrawal(*this, time); }
@@ -1938,7 +1958,8 @@ namespace hgraph::detail
         {
             if (current_valid) { last_sample_time = modified_time; }
             structural_ops_->publish_sampled_transition(*this, modified_time, current_valid);
-            record_target_modified(modified_time);
+            if (current_valid) { record_target_modified(modified_time); }
+            else { record_target_withdrawal(modified_time); }
         }
         else if (tracked && sampled && !cancelled) { suppress_unpublished_withdrawal(*this, modified_time); }
         rollback.release();
@@ -1973,7 +1994,7 @@ namespace hgraph::detail
         if (!cancelled && prior_was_published(*this, modified_time))
         {
             structural_ops_->publish_sampled_transition(*this, modified_time, false);
-            if (sampled_input || tracks_keyed_producer()) { record_target_modified(modified_time); }
+            if (sampled_input || tracks_keyed_producer()) { record_target_withdrawal(modified_time); }
             else { tracking.observers.notify(modified_time); }
             if (target_link_has_active_path(this)) { state_.scheduling_notifier.notify(modified_time); }
         }
@@ -2064,6 +2085,21 @@ namespace hgraph::detail
         tracking.parent.notify_child_modified(modified_time);
     }
 
+    void TSInputTargetLinkStorage::record_target_withdrawal(DateTime modified_time)
+    {
+        if (!tracking.record_modified(modified_time))
+        {
+            // A producer tick earlier in this cycle may already have stamped
+            // tracking.last_modified_time == modified_time. Deliver the TS-7
+            // invalidation wake so watchers subscribed after that write still wake.
+            if (!DeferredTSDNotificationScope::try_defer_tracking(tracking, modified_time))
+            {
+                tracking.observers.notify(modified_time);
+            }
+        }
+        tracking.parent.notify_child_modified(modified_time);
+    }
+
     void TSInputTargetLinkStorage::sync_target_modified_quiet(DateTime modified_time)
     {
         if (!tracking.record_modified_quiet(modified_time)) { return; }
@@ -2144,11 +2180,11 @@ namespace hgraph::detail
         active_node.observed = observed_handle;
         active_node.refresh_resolved();
         const auto *root_schema = state.target.bound() ? state.target.schema() : nullptr;
-        active_node.awaiting_position =
+        const bool next_awaiting =
             !observed_handle.bound() && producer_output().bound() &&
             path_has_unbounded_tsl(root_schema, &active_node);
-        recompute_awaiting_ancestors(&active_node);
-        if (active_node.awaiting_position && state.active_root() != nullptr)
+        set_node_awaiting_leaf(active_node, next_awaiting);
+        if (next_awaiting && state.active_root() != nullptr)
         {
             state.active_root()->awaiting_extent = TSInputTargetActiveNode::no_awaiting_extent;
         }
@@ -2186,7 +2222,7 @@ namespace hgraph::detail
 
         unsubscribe_node(*node, state_.scheduling_notifier);
         node->locally_active = false;
-        recompute_awaiting_ancestors(node);
+        set_node_awaiting_leaf(*node, false);
         state_.refresh_tracking_subscription();
     }
 

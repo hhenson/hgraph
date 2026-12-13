@@ -16,15 +16,18 @@ namespace hgraph
 {
     namespace
     {
-        // A forwarding output that lost its published value (through a move to
-        // an unpublished source or an explicit clear) wakes its watchers once,
-        // while reading invalid, unmodified, with time never (TS-7, TS-17).
-        // Keyed removal deltas belong to keyed TSInput followers (TS-15).
-        [[nodiscard]] bool withdrawn_forwarding_output(const TSDataView &data)
+        // A forwarding output that currently shows no value — whether unbound,
+        // explicitly cleared, moved to an unpublished producer, or bound to a
+        // producer invalidated in place — reads invalid, unmodified, with time
+        // never and no delta (TS-7, TS-17, hgraph#2114). Keyed removal deltas
+        // belong to keyed TSInput followers (TS-15); in-place window clears
+        // keep a live producer clock and remain distinct.
+        [[nodiscard]] bool invalid_forwarding_output(const TSDataView &data)
         {
             const auto *link = detail::target_link_storage(data);
-            return link != nullptr && link->structural_transition_active() &&
-                   !link->sampled_structural_transition() && !data.has_current_value();
+            if (link == nullptr || data.has_current_value()) { return false; }
+            const auto producer = link->producer_view();
+            return !producer.valid() || producer.last_modified_time() == MIN_DT;
         }
     }  // namespace
 
@@ -78,7 +81,7 @@ namespace hgraph
 
     ValueView TSOutputView::delta_value() const
     {
-        if (withdrawn_forwarding_output(data_)) { return ValueView{data_.layout().delta_binding, nullptr}; }
+        if (invalid_forwarding_output(data_)) { return ValueView{data_.layout().delta_binding, nullptr}; }
         return data_.delta_value(evaluation_time_);
     }
 
@@ -89,13 +92,13 @@ namespace hgraph
 
     DateTime TSOutputView::last_modified_time() const
     {
-        if (withdrawn_forwarding_output(data_)) { return MIN_DT; }
+        if (invalid_forwarding_output(data_)) { return MIN_DT; }
         return data_.last_modified_time();
     }
 
     bool TSOutputView::modified() const
     {
-        return evaluation_time_ != MIN_DT && !withdrawn_forwarding_output(data_) && data_.modified(evaluation_time_);
+        return evaluation_time_ != MIN_DT && !invalid_forwarding_output(data_) && data_.modified(evaluation_time_);
     }
 
     bool TSOutputView::invalidated() const
@@ -180,11 +183,11 @@ namespace hgraph
         image.schema = schema();
         if (const auto *link = detail::target_link_storage(data_))
         {
-            const bool withdrawn = withdrawn_forwarding_output(data_);
-            image.last_modified_time = withdrawn ? MIN_DT : data_.last_modified_time();
+            const bool invalid = invalid_forwarding_output(data_);
+            image.last_modified_time = invalid ? MIN_DT : data_.last_modified_time();
             image.payload = Value{link->bound()};
             image.sampled_binding = link->bound() && link->state()->sampled_binding;
-            image.key_set_last_modified_time = withdrawn ? MIN_DT : link->checkpoint_key_set_time();
+            image.key_set_last_modified_time = invalid ? MIN_DT : link->checkpoint_key_set_time();
             return image;
         }
         image.last_modified_time = data_.tracking().last_modified_time;

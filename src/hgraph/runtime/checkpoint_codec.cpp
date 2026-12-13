@@ -53,6 +53,9 @@ namespace hgraph
             ts_all_published = 1u << 9,
             ts_key_set_valid = 1u << 10,
             ts_mixed_key_schemas = 1u << 11,
+            // Optional v5 endpoint flag (hgraph#2120, RFC 0039): earlier v5
+            // readers reject images setting bit 12 as unknown endpoint flags,
+            // while this reader decodes existing images without it as false.
             ts_sampled_binding = 1u << 12,
             ts_known_flags = (1u << 13) - 1,
         };

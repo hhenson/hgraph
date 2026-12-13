@@ -47,8 +47,13 @@ namespace hgraph::detail
             the target-link state observer instead. */
         bool scheduling_subscribed{false};
         static constexpr std::size_t no_awaiting_extent = std::numeric_limits<std::size_t>::max();
-        /** This branch contains an active path waiting for a list to grow. */
+        /** True when this node itself is an active path waiting for a list to grow. */
+        bool awaiting_leaf{false};
+        /** This branch contains an active path waiting for a list to grow
+            (``awaiting_leaf || awaiting_child_count != 0``). */
         bool awaiting_position{false};
+        /** Number of direct children with ``awaiting_position == true``. */
+        std::size_t awaiting_child_count{0};
         /** Root growing-list extent at which ``awaiting_position`` was last
             checked, or ``no_awaiting_extent`` when a recheck is due or a
             nested growing list is waiting. */
@@ -195,6 +200,7 @@ namespace hgraph::detail
         void expire_followers() noexcept;
         void source_invalidated(const TSDataTracking *source) noexcept;
         void record_target_modified(DateTime modified_time);
+        void record_target_withdrawal(DateTime modified_time);
         void sync_target_modified_quiet(DateTime modified_time);
         [[nodiscard]] const TSDataTracking &key_set_tracking() const;
         [[nodiscard]] TSDataTracking &mutable_key_set_tracking();

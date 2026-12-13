@@ -503,3 +503,72 @@ def test_restored_key_set_followers_receive_the_first_membership_change(tmp_path
             _checkpointed_keyed_followers, [None, 1],
             __start_time__=next_cycle, __end_time__=next_cycle + 2 * hg.MIN_TD,
         ) == [None, {1: hg.REMOVE, 2: 3, 3: 3, 4: 3}]
+
+
+def test_withdrawn_keyed_forwarding_output_suppresses_direct_and_aggregate_python_deltas():
+    class Pair(hg.TimeSeriesSchema):
+        book: Book
+        live: hg.TS[int]
+
+    @hg.graph
+    def pass_pair(book: Book, live: hg.TS[int]) -> hg.TSB[Pair]:
+        return hg.combine[hg.TSB[Pair]](book=book, live=live)
+
+    observations = []
+
+    @hg.sink_node(valid=())
+    def observe(direct_book: Book, bundle: hg.TSB[Pair]):
+        out_book = direct_book.output
+        out_bundle = bundle.output
+        observations.append((
+            direct_book.valid,
+            direct_book.modified,
+            dict(direct_book.delta_value) if direct_book.modified else None,
+            out_book.valid,
+            out_book.modified,
+            out_book.last_modified_time,
+            out_book.delta_value,
+            list(out_book.removed_keys()),
+            out_bundle.book.valid,
+            out_bundle.book.modified,
+            out_bundle.book.delta_value,
+            out_bundle.delta_value,
+        ))
+
+    @hg.graph
+    def run(choice: hg.TS[int], a: Book, never: Book, live: hg.TS[int]):
+        forwarded = _book_mux(choice, a, never)
+        assembled = _switch(hg.const(0), {0: pass_pair}, hg.TSB[Pair], forwarded, live)
+        observe(forwarded, assembled)
+
+    eval_node(run, [0, 1], [{1: 10, 2: 20}], [None], [100, 200])
+    assert observations == [
+        (
+            True,
+            True,
+            {1: 10, 2: 20},
+            True,
+            True,
+            hg.MIN_ST,
+            {1: 10, 2: 20},
+            [],
+            True,
+            True,
+            {1: 10, 2: 20},
+            {"book": {1: 10, 2: 20}, "live": 100},
+        ),
+        (
+            False,
+            True,
+            {1: hg.REMOVE, 2: hg.REMOVE},
+            False,
+            False,
+            hg.MIN_DT,
+            None,
+            [],
+            False,
+            False,
+            None,
+            {"live": 200},
+        ),
+    ]

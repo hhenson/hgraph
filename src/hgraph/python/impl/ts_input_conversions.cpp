@@ -36,10 +36,8 @@ namespace hgraph::python_bridge
 
         [[nodiscard]] nb::object child_delta_to_python(const TSDataView &child, DateTime evaluation_time)
         {
-            if (!child.valid()) { return {}; }
-            const auto &ops      = child.ops();
-            const auto *tracking = ops.tracking_impl(ops.context, child.data());
-            if (tracking == nullptr || tracking->last_modified_time != evaluation_time) { return {}; }
+            if (!child.valid() || !child.modified(evaluation_time)) { return {}; }
+            const auto &ops = child.ops();
             return published_child_delta(ops, child.data(), evaluation_time);
         }
 

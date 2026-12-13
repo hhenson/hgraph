@@ -1492,10 +1492,30 @@ TEST_CASE("TimeSeriesReference: from-REF alternative binds peered target and fol
 
     set_output_reference(ref_output, TimeSeriesReference::empty(ts_int), t5);
     auto after_unbind = handle.view(t5);
-    // Withdrawal wakes active readers without advancing the adapter's value timestamp.
+    // TS-7 / TS-17 / hgraph#2114: a cleared scalar from-REF forwarding output
+    // wakes watchers and reads invalid, unmodified, with time never (and saves
+    // MIN_DT in its adapter checkpoint, even after the prior target ticks later).
     REQUIRE_FALSE(after_unbind.valid());
     REQUIRE_FALSE(after_unbind.modified());
-    REQUIRE(after_unbind.last_modified_time() == t4);
+    REQUIRE(after_unbind.last_modified_time() == MIN_DT);
+    {
+        const auto images = ref_output.capture_checkpoint_alternatives();
+        REQUIRE(images.size() == 1);
+        CHECK(images[0].data.last_modified_time == MIN_DT);
+        CHECK_FALSE(images[0].data.sampled_binding);
+    }
+
+    const auto t6 = t5 + MIN_TD;
+    set_output_value(second_target, 22, t6);
+    auto after_prior_tick = handle.view(t6);
+    CHECK_FALSE(after_prior_tick.valid());
+    CHECK_FALSE(after_prior_tick.modified());
+    CHECK(after_prior_tick.last_modified_time() == MIN_DT);
+    {
+        const auto images = ref_output.capture_checkpoint_alternatives();
+        REQUIRE(images.size() == 1);
+        CHECK(images[0].data.last_modified_time == MIN_DT);
+    }
 }
 
 TEST_CASE("TimeSeriesReference: from-REF set alternative rebinds target links")

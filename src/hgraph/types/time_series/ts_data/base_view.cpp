@@ -155,15 +155,23 @@ ValueView TSDataView::delta_value(DateTime evaluation_time) const {
 
 
 namespace {
-// A non-keyed withdrawal has a move stamp for observers and cancellation,
-// but no value tick. Keep keyed removals and in-place window clears distinct.
+// A forwarding output that currently shows no value (unbound, cleared,
+// moved to an unpublished producer, or bound to a producer invalidated in
+// place) reads unmodified with time never (TS-7, TS-17, hgraph#2114); keyed
+// removals belong only to TSInput followers (TS-15). A non-keyed input
+// withdrawal likewise keeps its move stamp for observers and cancellation
+// without exposing a value tick. In-place window clears remain distinct.
 bool withdrawn_link(const TSDataView &view) {
   const auto *link = detail::target_link_storage(view);
+  if (link == nullptr || view.has_current_value()) { return false; }
+  if (view.storage_type().role() == TypeRole::Output) {
+    const auto producer = link->producer_view();
+    return !producer.valid() || producer.last_modified_time() == MIN_DT;
+  }
   // A producer that was idle at binding can still publish later in the
   // same cycle, including a valid empty list.
-  return link != nullptr && !link->tracks_keyed_producer() &&
-         link->structural_transition_active() && !link->sampled_structural_transition() &&
-         !view.has_current_value();
+  return !link->tracks_keyed_producer() &&
+         link->structural_transition_active() && !link->sampled_structural_transition();
 }
 }  // namespace
 

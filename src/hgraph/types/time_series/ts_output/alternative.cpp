@@ -428,14 +428,19 @@ namespace hgraph::detail
                 throw std::logic_error("TSOutput from-REF target unbinding requires TargetLink storage");
             }
             if (teardown) { link->unbind_noexcept(); }
+            else if (link->tracks_producer() && modified_time != MIN_DT)
+            {
+                // hgraph#1936, hgraph#2114: a running adapter clear is a
+                // forwarding withdrawal (P3, TS-7, TS-17). Route scalar and
+                // keyed adapters alike through unbind_structural(time, true)
+                // so watchers wake once (even after a same-cycle write),
+                // followers re-point, and the cleared adapter reads and
+                // checkpoints invalid/unmodified/MIN_DT.
+                link->unbind_structural(modified_time, true);
+            }
             else if (link->tracks_keyed_producer() || target.schema() == nullptr ||
                      (target.schema()->kind != TSTypeKind::TSS && target.schema()->kind != TSTypeKind::TSD))
             {
-                // hgraph#1936: a withdrawal is a move to nothing (P3). Every
-                // link that records a producer unbinds through the move
-                // record: it publishes per kind (a window or dynamic-list
-                // follower reads invalid and unmodified, hgraph#1934), and
-                // the links that follow it re-point.
                 link->unbind(modified_time);
             }
             else
@@ -1820,13 +1825,13 @@ namespace hgraph::detail
             image.schema = data.schema();
             if (const auto *link = target_link_storage(data))
             {
-                const bool withdrawn = link->structural_transition_active() &&
-                                       !link->sampled_structural_transition() &&
-                                       !data.has_current_value();
-                image.last_modified_time = withdrawn ? MIN_DT : data.last_modified_time();
+                const auto producer = link->producer_view();
+                const bool invalid = !data.has_current_value() &&
+                                     (!producer.valid() || producer.last_modified_time() == MIN_DT);
+                image.last_modified_time = invalid ? MIN_DT : data.last_modified_time();
                 image.payload = Value{link->bound()};
                 image.sampled_binding = link->bound() && link->state()->sampled_binding;
-                image.key_set_last_modified_time = withdrawn ? MIN_DT : link->checkpoint_key_set_time();
+                image.key_set_last_modified_time = invalid ? MIN_DT : link->checkpoint_key_set_time();
                 return image;
             }
             image.last_modified_time = data.tracking().last_modified_time;
