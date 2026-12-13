@@ -764,16 +764,20 @@ namespace hgraph
             {
                 const auto &store = proxy_storage(memory);
                 ConvertedKeyView converted;
-                if (!store.key_adapter().convert_lookup(converted, key)) { return TS_DATA_NO_CHILD_ID; }
+                const auto source = store.source_dict();
+                if (!try_convert_key_for_lookup(converted, source.layout().key_binding, key))
+                {
+                    return TS_DATA_NO_CHILD_ID;
+                }
                 const auto retiring = store.retiring_slot();
                 if (retiring != TS_DATA_NO_CHILD_ID)
                 {
                     const auto *snapshot = store.retiring_key(retiring);
                     if (snapshot != nullptr && snapshot->view().equals(converted.view)) { return retiring; }
-                    const auto slot = find(source_dict(memory), converted.view);
+                    const auto slot = find(source, converted.view);
                     return slot == retiring ? TS_DATA_NO_CHILD_ID : slot;
                 }
-                return find(source_dict(memory), converted.view);
+                return find(source, converted.view);
             }
 
             // Live lookup: the retiring slot is not live, so it never resolves.
@@ -1595,11 +1599,7 @@ namespace hgraph
     void TSDProxySlotSync::key_modified(const ValueView &key, DateTime modified_time)
     {
         if (owner_->source_suspended_) { return; }
-        ConvertedKeyView converted;
-        if (owner_->key_adapter().convert_notification(converted, key))
-        {
-            owner_->key_set_tracking().observers.notify_key(converted.view, modified_time);
-        }
+        owner_->notify_key(key, modified_time);
     }
 
     void TSDProxySlotSync::notify(DateTime modified_time)
@@ -1630,11 +1630,7 @@ namespace hgraph
             if (!owner.subscribed_ || owner.source_suspended_) { return; }
             // Wake only lookups for this reference position. Their later read
             // reconciles the binding after all publications for the cycle.
-            ConvertedKeyView converted;
-            if (owner.key_adapter_.convert_notification(converted, owner.source_dict().key_at_slot(slot)))
-            {
-                owner.key_set_tracking_.observers.notify_key(converted.view, time);
-            }
+            owner.notify_key(owner.source_dict().key_at_slot(slot), time);
         }
         void source_invalidated(const TSDataTracking *) noexcept override { observed.reset(); }
         TSDProxy &owner;
@@ -1723,14 +1719,22 @@ namespace hgraph
         }
         const auto *self_layout = static_cast<const TSDDataLayout *>(
             self_type_.ops_ref().layout_impl(self_type_.ops_ref().context));
-        if (reconfigure || key_adapter_.source_binding() != source.layout().key_binding ||
-            key_adapter_.target_binding() != self_layout->key_binding)
+        if (source.layout().key_binding == self_layout->key_binding)
         {
-            key_adapter_.bind(source.layout().key_binding, self_layout->key_binding, source.slot_capacity());
+            if (reconfigure) { key_state_.reset(); }
         }
         else
         {
-            key_adapter_.reserve(source.slot_capacity());
+            auto &adapter = ensure_key_state().adapter;
+            if (reconfigure || adapter.source_binding() != source.layout().key_binding ||
+                adapter.target_binding() != self_layout->key_binding)
+            {
+                adapter.bind(source.layout().key_binding, self_layout->key_binding, source.slot_capacity());
+            }
+            else
+            {
+                adapter.reserve(source.slot_capacity());
+            }
         }
 
         // A bind that does not complete leaves an initial, reconfiguring or
@@ -1789,7 +1793,7 @@ namespace hgraph
             return;
         }
         values_.reserve_to(new_capacity);
-        key_adapter_.reserve(new_capacity);
+        if (key_state_) { key_state_->adapter.reserve(new_capacity); }
         if (built_times_.size() < new_capacity) { built_times_.resize(new_capacity, MIN_DT); }
         slot_observers_.notify_capacity(old_capacity, new_capacity);
     }
@@ -1797,7 +1801,7 @@ namespace hgraph
     void TSDProxy::on_slot_inserted(std::size_t slot)
     {
         if (source_suspended_) { return; }
-        key_adapter_.invalidate_slot(slot);
+        if (key_state_) { key_state_->adapter.invalidate_slot(slot); }
         structure_pending_ = true;
         pending_slots_[slot] |= BuildPending;
         subscribe_source_child(slot);
@@ -1856,7 +1860,7 @@ namespace hgraph
         }
         if (slot < built_times_.size()) { built_times_[slot] = MIN_DT; }
         slot_observers_.notify_erase(slot);
-        key_adapter_.invalidate_slot(slot);
+        if (key_state_) { key_state_->adapter.invalidate_slot(slot); }
         values_.destroy_at(slot);
         updated_search_begin_ = TS_DATA_NO_CHILD_ID;
     }
@@ -1880,7 +1884,7 @@ namespace hgraph
         }
         built_times_.assign(built_times_.size(), MIN_DT);
         slot_observers_.notify_clear();
-        key_adapter_.clear();
+        if (key_state_) { key_state_->adapter.clear(); }
         values_.destroy_all();
         updated_search_begin_ = TS_DATA_NO_CHILD_ID;
     }
@@ -2423,7 +2427,7 @@ namespace hgraph
         if (source_suspended_ || !has_child(slot) || value_ops_ == nullptr || !source_storage_.valid()) { return; }
         // A retiring child is read as retained: the source slot may already
         // hold a later occupant, which must not rebuild it (hgraph#2067).
-        if (slot == retiring_slot_) { return; }
+        if (slot == retiring_slot()) { return; }
         auto dict = source_dict();
         if (!dict.slot_live(slot)) { return; }
         auto source_child = dict.at_slot(slot);
@@ -2497,16 +2501,40 @@ namespace hgraph
         }
     }
 
-    std::size_t TSDProxy::retiring_slot() const noexcept { return retiring_slot_; }
+    TSDProxy::KeyState &TSDProxy::ensure_key_state()
+    {
+        if (!key_state_) { key_state_ = std::make_unique<KeyState>(); }
+        return *key_state_;
+    }
+
+    void TSDProxy::notify_key(const ValueView &source_key, DateTime modified_time)
+    {
+        if (!key_state_)
+        {
+            key_set_tracking_.observers.notify_key(source_key, modified_time);
+            return;
+        }
+        ConvertedKeyView converted;
+        if (key_state_->adapter.convert_notification(converted, source_key))
+        {
+            key_set_tracking_.observers.notify_key(converted.view, modified_time);
+        }
+    }
+
+    std::size_t TSDProxy::retiring_slot() const noexcept
+    {
+        return key_state_ ? key_state_->retiring_slot : TS_DATA_NO_CHILD_ID;
+    }
 
     const Value *TSDProxy::retiring_key(std::size_t slot) const noexcept
     {
-        return slot == retiring_slot_ && slot < suspended_slots_.size() ? &suspended_slots_[slot].key : nullptr;
+        return slot == retiring_slot() && slot < suspended_slots_.size() ? &suspended_slots_[slot].key : nullptr;
     }
 
     ValueView TSDProxy::adapt_slot_key(std::size_t slot, const ValueView &source_key) const
     {
-        return key_adapter_.project_slot(slot, source_key);
+        if (key_state_) { return key_state_->adapter.project_slot(slot, source_key); }
+        return ValueView{source_key.binding(), source_key.data()};
     }
 
     void TSDProxy::subscribe_slot_observer(SlotObserver *observer)
@@ -2637,8 +2665,9 @@ namespace hgraph
                     // key, or the same key, took the slot): retire the old child
                     // exactly as the live protocol would, with the retiring
                     // key and removed state readable by the callbacks.
-                    retiring_slot_ = slot;
-                    auto clear_retiring = make_scope_exit([&]() noexcept { retiring_slot_ = TS_DATA_NO_CHILD_ID; });
+                    auto &retiring = ensure_key_state().retiring_slot;
+                    retiring = slot;
+                    auto clear_retiring = make_scope_exit([&]() noexcept { retiring = TS_DATA_NO_CHILD_ID; });
                     if (state == State::Live)
                     {
                         on_slot_removed(slot);
@@ -2651,8 +2680,9 @@ namespace hgraph
                 }
                 else if (state == State::Live && !live)
                 {
-                    retiring_slot_ = slot;
-                    auto clear_retiring = make_scope_exit([&]() noexcept { retiring_slot_ = TS_DATA_NO_CHILD_ID; });
+                    auto &retiring = ensure_key_state().retiring_slot;
+                    retiring = slot;
+                    auto clear_retiring = make_scope_exit([&]() noexcept { retiring = TS_DATA_NO_CHILD_ID; });
                     on_slot_removed(slot);
                     entry.state = State::Removed;
                     changed = true;
