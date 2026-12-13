@@ -291,9 +291,7 @@ namespace hgraph::detail
                                                                       const void *memory,
                                                                       DateTime evaluation_time)
         {
-            const auto *ctx = static_cast<const TSInputTargetLinkContext *>(context);
             const auto *link = target_link_for(context, memory);
-            if (output_link_is_invalid(*ctx, link)) { return false; }
             if (link != nullptr && link->structural_transition_active() &&
                 link->structural_transition_time() == evaluation_time)
             {
@@ -1960,10 +1958,8 @@ namespace hgraph::ts_input_seams
 
     bool target_link_transition(const void *context, const void *memory, DateTime time)
     {
-        const auto *ctx = static_cast<const detail::TSInputTargetLinkContext *>(context);
         const auto *link = detail::target_link_for(context, memory);
-        if (link == nullptr || detail::output_link_is_invalid(*ctx, link)) { return false; }
-        return link->structural_transition_active() &&
+        return link != nullptr && link->structural_transition_active() &&
                link->structural_transition_time() == time;
     }
 

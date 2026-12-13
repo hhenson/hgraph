@@ -206,6 +206,16 @@ namespace hgraph::python_bridge
         if (!delta.is_none()) { return delta; }
 
         const auto *view_schema = view.schema();
+        if (view_schema != nullptr &&
+            (view_schema->kind == TSTypeKind::TSD || view_schema->kind == TSTypeKind::TSS) &&
+            data.ops().is_target_link && view.modified())
+        {
+            // A keyed TSInput projected through an output-role forwarding
+            // container (for example REF<TSB<d: TSD>>) still reports TS-15
+            // removals even though the underlying output link reads unmodified.
+            const auto &table = data.ops();
+            return take(table.delta_to_python_impl(table.context, data.data(), view.evaluation_time()));
+        }
         if (view_schema != nullptr && view_schema->kind == TSTypeKind::TS && view.modified())
         {
             return value_as_delta_to_python(data);
