@@ -1,3 +1,5 @@
+#include "../../src/hgraph/types/metadata/detail/ts_data_seams.h"
+
 #include <hgraph/runtime/nested_bindings.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/type_realization.h>
@@ -2200,4 +2202,161 @@ TEST_CASE("dynamic TSL forwarding resize publishes empty and rejects unbound tar
     CHECK_FALSE(quiet.modified());
     CHECK(observer.notified == std::vector<DateTime>{t1});
     outer.data_view().unsubscribe(&observer);
+}
+
+TEST_CASE("TSW window_replace stages copy-only and throwing lifecycles without corrupting published state",
+          "[ts_output][window][hgraph#2094]")
+{
+    using namespace hgraph;
+
+    struct CopyOnlyInt
+    {
+        std::int64_t value{0};
+        CopyOnlyInt() = default;
+        explicit CopyOnlyInt(std::int64_t v) : value(v) {}
+        CopyOnlyInt(const CopyOnlyInt &)            = default;
+        CopyOnlyInt(CopyOnlyInt &&)                 = delete;
+        CopyOnlyInt &operator=(const CopyOnlyInt &) = default;
+        CopyOnlyInt &operator=(CopyOnlyInt &&)      = delete;
+        bool         operator==(const CopyOnlyInt &) const = default;
+    };
+
+    auto       &registry        = TypeRegistry::instance();
+    const auto *copy_only_meta  = registry.register_scalar<CopyOnlyInt>("CopyOnlyInt2094");
+    const auto *size_window     = registry.tsw(copy_only_meta, 3, 1);
+    const auto *duration_window = registry.tsw_duration(copy_only_meta, TimeDelta{10}, TimeDelta{1});
+
+    for (const auto *schema : {size_window, duration_window})
+    {
+        TSOutput       output{*schema};
+        const DateTime t1 = MIN_ST;
+        const DateTime t2 = MIN_ST + MIN_TD;
+        const DateTime t3 = MIN_ST + 2 * MIN_TD;
+
+        struct FillState
+        {
+            std::vector<std::int64_t> values;
+            std::size_t               fail_index{static_cast<std::size_t>(-1)};
+        };
+
+        const auto fill_callback = +[](void *ctx, std::size_t idx, ValueTypeRef, void *dst) {
+            const auto *st = static_cast<const FillState *>(ctx);
+            if (idx == st->fail_index) { throw std::runtime_error("staged element lifecycle failure"); }
+            const CopyOnlyInt sample{st->values[idx]};
+            *static_cast<CopyOnlyInt *>(dst) = sample;
+        };
+
+        const auto invoke_window_replace = [&](DateTime time, FillState &state) {
+            auto       out_view = output.view(time);
+            auto       mut      = out_view.begin_mutation(time);
+            const auto &view    = out_view.data_view();
+            static_cast<void>(mut);
+            ts_data_seams::window_replace(view.ops().context, const_cast<void *>(view.data()), time,
+                                          state.values.size(), fill_callback, &state);
+        };
+
+        FillState seed{{10, 20}};
+        invoke_window_replace(t1, seed);
+
+        // Element 0 constructs into staged buffer, element 1 throws:
+        // published window at t1 must remain untouched.
+        FillState failing{{99, 100}, 1};
+        CHECK_THROWS_WITH(invoke_window_replace(t2, failing), "staged element lifecycle failure");
+
+        const auto after_fail   = output.view(t2);
+        const auto w_after_fail = after_fail.data_view().as_window();
+        REQUIRE(w_after_fail.size() == 2);
+        CHECK(w_after_fail.at(0).checked_as<CopyOnlyInt>() == CopyOnlyInt{10});
+        CHECK(w_after_fail.at(1).checked_as<CopyOnlyInt>() == CopyOnlyInt{20});
+
+        // A subsequent valid replacement for the copy-only element still succeeds.
+        FillState valid{{30, 40, 50}};
+        invoke_window_replace(t3, valid);
+        const auto updated   = output.view(t3);
+        const auto w_updated = updated.data_view().as_window();
+        REQUIRE(w_updated.size() == 3);
+        CHECK(w_updated.at(0).checked_as<CopyOnlyInt>() == CopyOnlyInt{30});
+        CHECK(w_updated.at(1).checked_as<CopyOnlyInt>() == CopyOnlyInt{40});
+        CHECK(w_updated.at(2).checked_as<CopyOnlyInt>() == CopyOnlyInt{50});
+    }
+}
+
+TEST_CASE("TSW window_replace disposes retained OwnedRingRemoval before freeing rolled ring",
+          "[ts_output][window][hgraph#2094]")
+{
+    using namespace hgraph;
+
+    auto       &registry      = TypeRegistry::instance();
+    const auto *str_meta      = registry.register_scalar<std::string>("string");
+    const auto *rolled_schema = registry.tsw(str_meta, 2, 1);
+
+    TSOutput       output{*rolled_schema};
+    const DateTime t0 = MIN_ST;
+    const DateTime t1 = MIN_ST + MIN_TD;
+    const DateTime t2 = MIN_ST + 2 * MIN_TD;
+    const DateTime t3 = MIN_ST + 3 * MIN_TD;
+    const DateTime t4 = MIN_ST + 4 * MIN_TD;
+    const DateTime t5 = MIN_ST + 5 * MIN_TD;
+    const DateTime t6 = MIN_ST + 6 * MIN_TD;
+
+    const auto push_str = [&](DateTime time, std::string text) {
+        auto        view   = output.view(time);
+        auto        window = view.as_window();
+        auto        mut    = window.begin_mutation(time);
+        const Value val{std::move(text)};
+        mut.push(val.view());
+    };
+
+    const auto invoke_replace = [&](DateTime time, std::vector<std::string> items) {
+        auto        out_view = output.view(time);
+        auto        mut      = out_view.begin_mutation(time);
+        const auto &view     = out_view.data_view();
+        static_cast<void>(mut);
+        const auto fill = +[](void *ctx, std::size_t idx, ValueTypeRef, void *dst) {
+            const auto *src = static_cast<const std::vector<std::string> *>(ctx);
+            *static_cast<std::string *>(dst) = (*src)[idx];
+        };
+        ts_data_seams::window_replace(view.ops().context, const_cast<void *>(view.data()), time,
+                                      items.size(), fill, &items);
+    };
+
+    // Fill fixed period=2 and roll once so OwnedRingRemoval retains the departed
+    // element inside the old ring buffer.
+    push_str(t0, "alpha_long_owned_str_0001");
+    push_str(t1, "beta_long_owned_str_0002");
+    push_str(t2, "gamma_long_owned_str_0003");
+    {
+        auto       wv = output.view(t2);
+        const auto w  = wv.as_window();
+        REQUIRE(w.size() == 2);
+        CHECK(w.at(0).checked_as<std::string>() == "beta_long_owned_str_0002");
+        CHECK(w.at(1).checked_as<std::string>() == "gamma_long_owned_str_0003");
+    }
+
+    // Replace while OwnedRingRemoval is still retained in tick_.
+    invoke_replace(t3, {"delta_long_owned_str_0004", "epsilon_long_owned_str_0005"});
+    {
+        auto       wv = output.view(t3);
+        const auto w  = wv.as_window();
+        REQUIRE(w.size() == 2);
+        CHECK(w.at(0).checked_as<std::string>() == "delta_long_owned_str_0004");
+        CHECK(w.at(1).checked_as<std::string>() == "epsilon_long_owned_str_0005");
+    }
+
+    // Roll once more and replace with an empty sequence while the departure is retained.
+    push_str(t4, "zeta_long_owned_str_0006");
+    invoke_replace(t5, {});
+    {
+        auto       wv = output.view(t5);
+        const auto w  = wv.as_window();
+        CHECK(w.size() == 0);
+    }
+
+    push_str(t6, "eta_long_owned_str_0007");
+    {
+        auto       wv = output.view(t6);
+        const auto w  = wv.as_window();
+        REQUIRE(w.size() == 1);
+        CHECK(w.at(0).checked_as<std::string>() == "eta_long_owned_str_0007");
+    }
 }

@@ -579,6 +579,205 @@ namespace hgraph
             }
         }
 
+        Value build_window_delta(const TSWDataView &window, DateTime now, bool snapshot);
+
+        [[nodiscard]] Value capture_delta_ts_value(const ValueView &value,
+                                                   const TSValueTypeMetaData *declared,
+                                                   ValueTypeRef binding,
+                                                   const char *fn)
+        {
+            if (value.type())
+            {
+                if (declared != nullptr && binding.schema() != declared->delta_value_schema)
+                {
+                    const auto *viewed = value.binding().schema();
+                    if (viewed != nullptr && viewed->is_indirect()) { return Value{*declared->delta_value_schema}; }
+                    return Value{value};
+                }
+                if (value.binding() == binding) { return Value{value}; }
+                if (!binding.ops_ref().accepts_source(binding, value.binding()))
+                {
+                    const auto realized = value_type_for_active_realization(binding.schema());
+                    if (!realized || !realized.ops_ref().accepts_source(realized, value.binding()))
+                    {
+                        throw std::logic_error(fmt::format(
+                            "{}: neither canonical nor realized binding for {} accepts {}",
+                            fn, binding.schema()->name(), value.binding().schema()->name()));
+                    }
+                    binding = realized;
+                }
+                return Value{binding, value};
+            }
+
+            const auto &schema = require_schema(declared, fn);
+            if (schema.delta_value_schema == nullptr)
+            {
+                throw std::logic_error(fmt::format("{}: atomic delta schema is missing", fn));
+            }
+            return Value{*schema.delta_value_schema};
+        }
+
+        [[nodiscard]] Value capture_current_data_delta(const TSDataView &data, DateTime evaluation_time);
+
+        void append_dict_modified_entry(MapBuilder &modified, ValueTypeRef key_binding, ValueTypeRef delta_binding,
+                                        const ValueView &key, Value child_delta, const char *fn)
+        {
+            const BorrowedOperand borrowed{key_binding, key, fn};
+            if (child_delta.binding() == delta_binding)
+            {
+                modified.set_item_copy(borrowed.data(), child_delta.view().data());
+                return;
+            }
+            Value stored_delta{delta_binding};
+            delta_binding.ops_ref().copy_assign_from(
+                delta_binding,
+                const_cast<void *>(stored_delta.view().data()),
+                child_delta.binding(),
+                child_delta.view().data());
+            modified.set_item_copy(borrowed.data(), stored_delta.view().data());
+        }
+
+        [[nodiscard]] Value build_set_delta_from_ranges(ValueTypeRef canonical, Range<ValueView> added_values,
+                                                        Range<ValueView> removed_values, const char *fn)
+        {
+            BundleBuilder bundle{canonical};
+            const auto added_type   = bundle.field_binding(tss_delta_added);
+            const auto removed_type = bundle.field_binding(tss_delta_removed);
+            const auto elem_binding = compact_element_binding(added_type);
+            SetBuilder added{elem_binding};
+            for (const auto &e : added_values)
+            {
+                const BorrowedOperand borrowed{elem_binding, e, fn};
+                static_cast<void>(added.insert_copy(borrowed.data()));
+            }
+            SetBuilder removed{elem_binding};
+            for (const auto &e : removed_values)
+            {
+                const BorrowedOperand borrowed{elem_binding, e, fn};
+                static_cast<void>(removed.insert_copy(borrowed.data()));
+            }
+            SetStorage added_storage   = added.build_storage();
+            SetStorage removed_storage = removed.build_storage();
+            bundle.set(tss_delta_added, ValueView{added_type, &added_storage});
+            bundle.set(tss_delta_removed, ValueView{removed_type, &removed_storage});
+            return bundle.build();
+        }
+
+        [[nodiscard]] Value capture_current_data_delta(const TSDataView &data, DateTime evaluation_time)
+        {
+            const auto &schema = require_schema(data.schema(), "capture_current_delta");
+            switch (schema.kind)
+            {
+                case TSTypeKind::TS:
+                case TSTypeKind::REF:
+                    return capture_delta_ts_value(
+                        data.value(), &schema,
+                        require_canonical_delta(data.layout().canonical_delta_binding, &schema, "capture_current_delta"),
+                        "capture_current_delta");
+                case TSTypeKind::SIGNAL:
+                    return Value{true};
+                case TSTypeKind::TSW:
+                    return build_window_delta(data.as_window(), evaluation_time, true);
+                case TSTypeKind::TSS:
+                {
+                    const auto canonical = require_canonical_delta(
+                        data.layout().canonical_delta_binding, &schema, "capture_current_delta");
+                    return build_set_delta_from_ranges(canonical, data.as_set().values(), Range<ValueView>{},
+                                                       "capture_current_delta");
+                }
+                case TSTypeKind::TSD:
+                {
+                    const auto canonical = require_canonical_delta(
+                        data.layout().canonical_delta_binding, &schema, "capture_current_delta");
+                    BundleBuilder bundle{canonical};
+                    const auto removed_type             = bundle.field_binding(tsd_delta_removed);
+                    const auto modified_type            = bundle.field_binding(tsd_delta_modified);
+                    const auto key_binding              = compact_element_binding(removed_type);
+                    const auto [map_key, delta_binding] = compact_map_bindings(modified_type);
+                    if (map_key != key_binding)
+                    {
+                        throw std::logic_error("capture_current_delta: TSD delta key bindings disagree");
+                    }
+                    SetBuilder removed{key_binding};
+                    MapBuilder modified{key_binding, delta_binding};
+                    const auto dict = data.as_dict();
+                    for (const auto &[key, child] : dict.valid_items())
+                    {
+                        if (!child.valid() || !child.has_current_value()) { continue; }
+                        append_dict_modified_entry(modified, key_binding, delta_binding, key,
+                                                   capture_current_data_delta(child, evaluation_time),
+                                                   "capture_current_delta");
+                    }
+                    SetStorage removed_storage  = removed.build_storage();
+                    MapStorage modified_storage = modified.build_storage();
+                    bundle.set(tsd_delta_removed, ValueView{removed_type, &removed_storage});
+                    bundle.set(tsd_delta_modified, ValueView{modified_type, &modified_storage});
+                    return bundle.build();
+                }
+                case TSTypeKind::TSL:
+                {
+                    const auto canonical = require_canonical_delta(
+                        data.layout().canonical_delta_binding, &schema, "capture_current_delta");
+                    BundleBuilder bundle{canonical};
+                    set_empty_surface(bundle, tsl_delta_removed);
+                    const auto map_type = bundle.field_binding(tsl_delta_modified);
+                    const auto [key_binding, delta_binding] = compact_map_bindings(map_type);
+                    MapBuilder builder{key_binding, delta_binding};
+                    const auto list = data.as_list();
+                    for (const auto &[index, child] : list.valid_items())
+                    {
+                        if (!child.valid() || !child.has_current_value()) { continue; }
+                        const std::int64_t key = static_cast<std::int64_t>(index);
+                        Value child_delta = capture_current_data_delta(child, evaluation_time);
+                        builder.set_item(ValueView{key_binding, std::addressof(key)}, child_delta.view());
+                    }
+                    MapStorage storage = builder.build_storage();
+                    bundle.set(tsl_delta_modified, ValueView{map_type, &storage});
+                    if (schema.is_unbounded_tsl()) { bundle.set(tsl_delta_size, Value{static_cast<Int>(list.size())}); }
+                    return bundle.build();
+                }
+                case TSTypeKind::TSB:
+                {
+                    const auto canonical = require_canonical_delta(
+                        data.layout().canonical_delta_binding, &schema, "capture_current_delta");
+                    BundleBuilder builder{canonical};
+                    const auto bundle = data.as_bundle();
+                    std::vector<std::optional<Value>> captured(bundle.size());
+                    std::vector<ValueTypeRef> field_bindings;
+                    field_bindings.reserve(bundle.size());
+                    bool requires_realized_owner = false;
+                    for (std::size_t index = 0; index < bundle.size(); ++index)
+                    {
+                        field_bindings.push_back(builder.field_binding(index));
+                        auto child = bundle.at(index);
+                        if (!child.valid() || !child.has_current_value()) { continue; }
+                        captured[index].emplace(capture_current_data_delta(child, evaluation_time));
+                        const auto child_binding = captured[index]->binding();
+                        if (field_bindings[index] != child_binding)
+                        {
+                            field_bindings[index] = child_binding;
+                            requires_realized_owner = true;
+                        }
+                    }
+                    if (requires_realized_owner)
+                    {
+                        builder = BundleBuilder{
+                            ValuePlanFactory::instance().realized_composite_type_for(
+                                schema.delta_value_schema, field_bindings)};
+                    }
+                    for (std::size_t index = 0; index < captured.size(); ++index)
+                    {
+                        if (captured[index])
+                        {
+                            builder.set(index, std::move(*captured[index]));
+                        }
+                    }
+                    return builder.build();
+                }
+            }
+            throw std::logic_error("capture_current_delta: unsupported TSData kind");
+        }
+
         [[nodiscard]] Value capture_current_atomic(const TSInputView &input)
         {
             return Value{input.value()};
@@ -1458,50 +1657,8 @@ namespace hgraph
 
         Value capture_delta_ts(const TSInputView &in)
         {
-            const ValueView value = in.value();
-            if (value.type())
-            {
-                auto binding = canonical_delta_binding(in, "capture_delta");
-                // Bound across a storage category (an input declared TS[X] on
-                // an output laid out as TS[Owned[X]]): the delta is the value
-                // in the type the consumer declared, not the producer's storage
-                // (require_canonical_delta). A wrapper holding an allocation
-                // projects to it, so the view already has the consumer's type;
-                // an empty wrapper (a null owner) has nothing to project and
-                // crosses as a typed null of that type, resolved as the
-                // no-value case below is.
-                if (const auto *declared = in.schema(); declared != nullptr &&
-                    binding.schema() != declared->delta_value_schema)
-                {
-                    const auto *viewed = value.binding().schema();
-                    if (viewed != nullptr && viewed->is_indirect()) { return Value{*declared->delta_value_schema}; }
-                    return Value{value};
-                }
-                if (value.binding() == binding) { return Value{value}; }
-                if (!binding.ops_ref().accepts_source(binding, value.binding()))
-                {
-                    const auto realized = value_type_for_active_realization(binding.schema());
-                    if (!realized || !realized.ops_ref().accepts_source(realized, value.binding()))
-                    {
-                        throw std::logic_error(fmt::format(
-                            "capture_delta: neither canonical nor realized binding for {} accepts {}",
-                            binding.schema()->name(), value.binding().schema()->name()));
-                    }
-                    binding = realized;
-                }
-                return Value{binding, value};
-            }
-
-            // A modified atomic endpoint may be scheduled by a reference
-            // unbind while carrying no value. Preserve the canonical delta
-            // binding as a typed null so generic consumers can classify the
-            // event without reconstructing the representation policy.
-            const auto &schema = require_schema(in.schema(), "capture_delta");
-            if (schema.delta_value_schema == nullptr)
-            {
-                throw std::logic_error("capture_delta: atomic delta schema is missing");
-            }
-            return Value{*schema.delta_value_schema};
+            return capture_delta_ts_value(in.value(), in.schema(), canonical_delta_binding(in, "capture_delta"),
+                                          "capture_delta");
         }
 
         Value capture_delta_signal(const TSInputView &)
@@ -2439,4 +2596,96 @@ namespace hgraph
         validate_reconcile_source(schema, ops, source);
         ops.reconcile_data_impl(target, source, options);
     }
+
+    namespace detail
+    {
+        Value capture_current_delta(const TSDataView &data, DateTime evaluation_time)
+        {
+            return capture_current_data_delta(data, evaluation_time);
+        }
+
+        Value capture_target_link_keyed_delta(const TSDataView &link_view, DateTime evaluation_time, bool sampled)
+        {
+            const auto &schema = require_schema(link_view.schema(), "capture_target_link_keyed_delta");
+            const auto canonical = require_canonical_delta(
+                link_view.layout().canonical_delta_binding, &schema, "capture_target_link_keyed_delta");
+            const auto *link = detail::target_link_storage(link_view);
+            const bool has_transition = link != nullptr && link->structural_transition_active() &&
+                                        link->structural_transition_time() == evaluation_time;
+            if (schema.kind == TSTypeKind::TSS)
+            {
+                const auto set = link_view.as_set();
+                if (has_transition)
+                {
+                    return build_set_delta_from_ranges(
+                        canonical, set.added(), set.removed(), "capture_target_link_keyed_delta");
+                }
+                return build_set_delta_from_ranges(
+                    canonical, sampled ? set.values() : Range<ValueView>{}, Range<ValueView>{},
+                    "capture_target_link_keyed_delta");
+            }
+            if (schema.kind == TSTypeKind::TSD)
+            {
+                BundleBuilder bundle{canonical};
+                const auto removed_type             = bundle.field_binding(tsd_delta_removed);
+                const auto modified_type            = bundle.field_binding(tsd_delta_modified);
+                const auto key_binding              = compact_element_binding(removed_type);
+                const auto [map_key, delta_binding] = compact_map_bindings(modified_type);
+                if (map_key != key_binding)
+                {
+                    throw std::logic_error("capture_target_link_keyed_delta: TSD delta key bindings disagree");
+                }
+                const auto dict = link_view.as_dict();
+                SetBuilder removed{key_binding};
+                if (has_transition)
+                {
+                    for (const auto &key : dict.removed_keys())
+                    {
+                        const BorrowedOperand borrowed{key_binding, key, "capture_target_link_keyed_delta"};
+                        static_cast<void>(removed.insert_copy(borrowed.data()));
+                    }
+                }
+                MapBuilder modified{key_binding, delta_binding};
+                if (sampled)
+                {
+                    for (const auto &[key, child] : dict.valid_items())
+                    {
+                        if (!child.valid() || !child.has_current_value()) { continue; }
+                        append_dict_modified_entry(
+                            modified, key_binding, delta_binding, key,
+                            capture_current_data_delta(child, evaluation_time),
+                            "capture_target_link_keyed_delta");
+                    }
+                }
+                else if (has_transition)
+                {
+                    for (const auto &[key, child] : dict.modified_items(evaluation_time))
+                    {
+                        const auto child_delta = child.last_modified_time() == evaluation_time
+                                                     ? child.delta_value(evaluation_time)
+                                                     : ValueView{};
+                        if (child_delta.valid() && child_delta.data() != nullptr)
+                        {
+                            append_dict_modified_entry(
+                                modified, key_binding, delta_binding, key, Value{child_delta},
+                                "capture_target_link_keyed_delta");
+                        }
+                        else if (child.valid() && child.has_current_value())
+                        {
+                            append_dict_modified_entry(
+                                modified, key_binding, delta_binding, key,
+                                capture_current_data_delta(child, evaluation_time),
+                                "capture_target_link_keyed_delta");
+                        }
+                    }
+                }
+                SetStorage removed_storage  = removed.build_storage();
+                MapStorage modified_storage = modified.build_storage();
+                bundle.set(tsd_delta_removed, ValueView{removed_type, &removed_storage});
+                bundle.set(tsd_delta_modified, ValueView{modified_type, &modified_storage});
+                return bundle.build();
+            }
+            throw std::logic_error("capture_target_link_keyed_delta requires a TSS or TSD view");
+        }
+    }  // namespace detail
 }  // namespace hgraph
