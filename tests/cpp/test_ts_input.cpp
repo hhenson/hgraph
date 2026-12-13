@@ -2435,23 +2435,29 @@ TEST_CASE("Growing-list recovery gates retries on extent changes", "[forwarding-
     auto    items = root.as_list();
     auto    pos1  = items[1];
     pos1.make_active();
-    const auto *link = detail::target_link_storage(relay.data_view());
-    REQUIRE(link != nullptr);
-    (void)link;
+    const auto *input_link = detail::target_link_storage(input.data_view());
+    REQUIRE(input_link != nullptr);
+    REQUIRE(input_link->state()->active_root() != nullptr);
+    CHECK(input_link->state()->active_root()->awaiting_extent ==
+          detail::TSInputTargetActiveNode::no_awaiting_extent);
     REQUIRE(recorder.notified.empty());
 
     // Retarget to shorter list: position 1 waits at extent 1.
     relay.view(t1).bind_forwarding_target_sampled(narrow.view(t1));
     CHECK(recorder.notified == std::vector<DateTime>{t1});
     CHECK_FALSE(pos1.borrowed_ref(t1).valid());
+    CHECK(input_link->state()->active_root()->awaiting_position);
+    CHECK(input_link->state()->active_root()->awaiting_extent == 1);
 
-    // Same-extent tick keeps position 1 quiet and waiting.
+    // Same-extent tick keeps position 1 quiet and gated at extent 1.
     {
         auto nv = narrow.view(t2);
         auto nl = nv.as_list();
         REQUIRE(nl[0].begin_mutation(t2).copy_value_from(Value{31}.view()));
     }
     CHECK(recorder.notified == std::vector<DateTime>{t1});
+    CHECK(input_link->state()->active_root()->awaiting_position);
+    CHECK(input_link->state()->active_root()->awaiting_extent == 1);
 
     // Growing the list past extent 1 reattaches position 1 and delivers its value and next tick.
     {
@@ -2461,6 +2467,9 @@ TEST_CASE("Growing-list recovery gates retries on extent changes", "[forwarding-
         REQUIRE(nl[1].begin_mutation(t3).copy_value_from(Value{40}.view()));
     }
     CHECK(recorder.notified == std::vector<DateTime>{t1, t3});
+    CHECK_FALSE(input_link->state()->active_root()->awaiting_position);
+    CHECK(input_link->state()->active_root()->awaiting_extent ==
+          detail::TSInputTargetActiveNode::no_awaiting_extent);
     CHECK(pos1.borrowed_ref(t3).valid());
     CHECK(pos1.borrowed_ref(t3).value().checked_as<int>() == 40);
 

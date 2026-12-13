@@ -964,18 +964,10 @@ namespace hgraph
             auto       *memory = const_cast<void *>(payload_.ts_data);
             table.record_child_modified_impl(table.context, memory, child_id, mutation_time);
             auto &state = *table.mutable_tracking_impl(table.context, memory);
-            bool propagate = state.record_modified_quiet(mutation_time);
-            if (table.kind == TSTypeKind::TSL && state.parent.has_ts_data_parent())
+            if (state.record_modified_quiet(mutation_time))
             {
-                const bool was_vacant = state.last_empty_delta_time == mutation_time;
-                const bool vacant = !table.has_current_value_impl(table.context, memory);
-                if (vacant != was_vacant)
-                {
-                    state.last_empty_delta_time = vacant ? mutation_time : MIN_DT;
-                    propagate = true;
-                }
+                state.parent.sync_child_modified_quiet(mutation_time);
             }
-            if (propagate) { state.parent.sync_child_modified_quiet(mutation_time); }
             return;
         }
         if (auto *endpoint = parent_endpoint(); endpoint != nullptr)

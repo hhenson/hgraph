@@ -172,7 +172,8 @@ namespace hgraph::detail
         /** The bind-time record: true while bound to an output that can
             retarget without this link rebinding (RFC 0036). */
         [[nodiscard]] bool bound_target_is_reference() const noexcept;
-        void bind(const TSValueTypeMetaData &schema, const TSOutputView &output);
+        void bind(const TSValueTypeMetaData &schema, const TSOutputView &output,
+                  bool quiet_replay = true);
         void bind_current_value(const TSValueTypeMetaData &schema, const TSOutputView &output,
                                 DateTime modified_time);
         /** Returns false when a keyed sampled bind is redundant or cancels a move. */
@@ -270,7 +271,8 @@ namespace hgraph::detail
 
         void set_structural_ops(const TSInputTargetLinkStructuralOps &structural_ops) noexcept;
         bool bind_impl(const TSValueTypeMetaData &schema, const TSOutputView &output,
-                       DateTime modified_time, bool sampled, bool replay_source_time);
+                       DateTime modified_time, bool sampled, bool replay_source_time,
+                       bool quiet_replay = true);
         void detach_target(bool retain_structural_target, DateTime modified_time);
 
         mutable const TSValueTypeMetaData *declared_schema_{nullptr};

@@ -1715,9 +1715,10 @@ namespace hgraph::detail
         return target_output().bound();
     }
 
-    void TSInputTargetLinkStorage::bind(const TSValueTypeMetaData &schema, const TSOutputView &output)
+    void TSInputTargetLinkStorage::bind(const TSValueTypeMetaData &schema, const TSOutputView &output,
+                                        bool quiet_replay)
     {
-        bind_impl(schema, output, MIN_DT, false, true);
+        bind_impl(schema, output, MIN_DT, false, true, quiet_replay);
     }
 
     void TSInputTargetLinkStorage::bind_current_value(const TSValueTypeMetaData &schema,
@@ -1834,7 +1835,8 @@ namespace hgraph::detail
                                             const TSOutputView &output,
                                             DateTime modified_time,
                                             bool sampled,
-                                            bool replay_source_time)
+                                            bool replay_source_time,
+                                            bool quiet_replay)
     {
         if (!output_view_bound(output))
         {
@@ -1908,12 +1910,15 @@ namespace hgraph::detail
         // A sampled rebind represents the source's current value at
         // modified_time. Replaying the source's historical timestamp first
         // can move a parent's delta clock backwards and erase sibling changes
-        // already recorded for this cycle. A plain bind replays the source's
-        // clock quietly so assembled parents reflect its state without waking
-        // observers (TS-14, hgraph#2116).
+        // already recorded for this cycle. A plain input bind replays the
+        // source's clock quietly so assembled parents reflect its state
+        // without waking observers (TS-14, hgraph#2116); a forwarding output
+        // keeps notifying its own observers (for example from-REF adapters
+        // watching an initial REF pass-through binding).
         if (replay_source_time && producer.data_view().last_modified_time() != MIN_DT)
         {
-            sync_target_modified_quiet(producer.data_view().last_modified_time());
+            if (quiet_replay) { sync_target_modified_quiet(producer.data_view().last_modified_time()); }
+            else { record_target_modified(producer.data_view().last_modified_time()); }
         }
         structural_ops_->subscribe_key_set_tracking(*this);
         structural_ops_->subscribe_slot_observers(*this);
@@ -2138,7 +2143,15 @@ namespace hgraph::detail
         active_node.observation_kind = observation_kind;
         active_node.observed = observed_handle;
         active_node.refresh_resolved();
+        const auto *root_schema = state.target.bound() ? state.target.schema() : nullptr;
+        active_node.awaiting_position =
+            !observed_handle.bound() && producer_output().bound() &&
+            path_has_unbounded_tsl(root_schema, &active_node);
         recompute_awaiting_ancestors(&active_node);
+        if (active_node.awaiting_position && state.active_root() != nullptr)
+        {
+            state.active_root()->awaiting_extent = TSInputTargetActiveNode::no_awaiting_extent;
+        }
         subscribe_scheduling_notifier(state, active_node);
         state.refresh_tracking_subscription();
     }
@@ -2389,7 +2402,7 @@ namespace hgraph::detail
                 return;
             }
         }
-        link->bind(*schema, output);
+        link->bind(*schema, output, view.storage_type().role() == TypeRole::Input);
     }
 
     bool resample_target_link(const TSDataView &view, DateTime modified_time)
