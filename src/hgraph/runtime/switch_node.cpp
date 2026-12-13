@@ -917,6 +917,12 @@ NodeBuilder switch_node(NodeTypeMetaData meta, SwitchNodeSpec spec) {
     throw std::invalid_argument("switch_node requires a non-empty TSB input schema");
   }
 
+  const bool has_precompiled_branch =
+      std::ranges::any_of(spec.branches, [](const SwitchBranch &branch) {
+        return !branch.compose;
+      }) ||
+      (spec.default_branch.has_value() && !spec.default_branch->compose);
+
   const auto validate_branch = [&](const SwitchBranch &branch) {
     if (branch.deferred && !branch.compose) {
       throw std::invalid_argument(
@@ -937,6 +943,27 @@ NodeBuilder switch_node(NodeTypeMetaData meta, SwitchNodeSpec spec) {
                                       branch.deferred_output_schema)) {
       throw std::invalid_argument(
           "switch_node deferred output schema is incompatible with the switch output");
+    }
+    if (branch.compose && !branch.deferred_input_schemas.empty()) {
+      const std::size_t offset = branch.takes_key ? 0U : 1U;
+      const std::size_t available_inputs = meta.input_schema->field_count() - offset;
+      if (has_precompiled_branch
+              ? branch.deferred_input_schemas.size() > available_inputs
+              : branch.deferred_input_schemas.size() != available_inputs) {
+        throw std::invalid_argument(
+            "switch_node deferred branch input boundary count does not match the switch inputs");
+      }
+      const auto *input_fields = meta.input_schema->fields();
+      for (std::size_t index = 0; index < branch.deferred_input_schemas.size(); ++index) {
+        const TSValueTypeMetaData *declared = branch.deferred_input_schemas[index];
+        const TSValueTypeMetaData *source = input_fields[offset + index].type;
+        if (declared == nullptr || source == nullptr ||
+            !graph_wiring_detail::input_binds_output_schema(declared, source)) {
+          throw std::invalid_argument(
+              "switch_node deferred branch input " + std::to_string(index) +
+              " cannot bind the supplied source schema");
+        }
+      }
     }
     if (!branch.compose) {
       validate_switch_branch_spec(meta, spec, branch, branch.spec);

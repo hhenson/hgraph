@@ -232,6 +232,26 @@ namespace hgraph
             return status;
         }
 
+        [[nodiscard]] const TSValueTypeMetaData *resolve_tsl_map_arg_source_schema(
+            const NodeTypeMetaData &meta, const TslMapNodeSpec &spec, std::size_t arg_index) {
+            if (arg_index >= spec.args.size()) { return nullptr; }
+            const auto *input_fields = meta.input_schema->fields();
+            const auto &arg = spec.args[arg_index];
+            switch (arg.kind) {
+                case MapArgSourceKind::Key:
+                    return spec.index_output_schema;
+                case MapArgSourceKind::Element: {
+                    const auto *tsl_schema =
+                        TypeRegistry::instance().dereference(input_fields[arg.outer_index].type);
+                    if (tsl_schema == nullptr || tsl_schema->kind != TSTypeKind::TSL) { return nullptr; }
+                    return tsl_schema->element_ts();
+                }
+                case MapArgSourceKind::OuterInput:
+                    return input_fields[arg.outer_index].type;
+            }
+            return nullptr;
+        }
+
         void validate_tsl_map_child_spec(const NodeTypeMetaData &meta, const TslMapNodeSpec &spec,
                                          const SingleNestedGraphNodeSpec &child, bool is_deferred) {
             const bool has_output = meta.output_schema != nullptr;
@@ -240,25 +260,13 @@ namespace hgraph
                                             "present exactly when the map has an output");
             }
 
-            const auto *input_fields = meta.input_schema->fields();
             const auto resolve_arg_path = [&](std::span<const std::size_t> path) -> const TSValueTypeMetaData * {
                 if (path.empty() || path[0] >= spec.args.size()) { return nullptr; }
-                const auto &arg = spec.args[path[0]];
+                const TSValueTypeMetaData *root = resolve_tsl_map_arg_source_schema(meta, spec, path[0]);
                 const auto suffix = path.subspan(1);
-                switch (arg.kind) {
-                    case MapArgSourceKind::Key:
-                        return runtime_detail::walk_schema_path(spec.index_output_schema, suffix, true);
-                    case MapArgSourceKind::Element: {
-                        const auto *tsl_schema =
-                            TypeRegistry::instance().dereference(input_fields[arg.outer_index].type);
-                        if (tsl_schema == nullptr || tsl_schema->kind != TSTypeKind::TSL) { return nullptr; }
-                        return runtime_detail::walk_schema_path(tsl_schema->element_ts(), suffix, true);
-                    }
-                    case MapArgSourceKind::OuterInput:
-                        return runtime_detail::walk_input_source_schema_path(
-                            input_fields[arg.outer_index].type, suffix);
-                }
-                return nullptr;
+                return spec.args[path[0]].kind == MapArgSourceKind::OuterInput
+                           ? runtime_detail::walk_input_source_schema_path(root, suffix)
+                           : runtime_detail::walk_schema_path(root, suffix, true);
             };
 
             const std::size_t child_node_count = child.graph_builder.node_count();
@@ -973,7 +981,24 @@ namespace hgraph
                                             "but no index argument is bound");
             }
 
-            if (!is_deferred) {
+            if (is_deferred) {
+                if (!spec.deferred_input_schemas.empty()) {
+                    if (spec.deferred_input_schemas.size() != spec.args.size()) {
+                        throw std::invalid_argument(
+                            "tsl_map_node deferred input boundary count must match the map argument count");
+                    }
+                    for (std::size_t index = 0; index < spec.args.size(); ++index) {
+                        const TSValueTypeMetaData *declared = spec.deferred_input_schemas[index];
+                        const TSValueTypeMetaData *source = resolve_tsl_map_arg_source_schema(meta, spec, index);
+                        if (declared == nullptr || source == nullptr ||
+                            !graph_wiring_detail::input_binds_output_schema(declared, source)) {
+                            throw std::invalid_argument(
+                                "tsl_map_node deferred input " + std::to_string(index) +
+                                " cannot bind the supplied source schema");
+                        }
+                    }
+                }
+            } else {
                 validate_tsl_map_child_spec(meta, spec, spec.child, /*is_deferred=*/false);
             }
         }

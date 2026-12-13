@@ -5311,4 +5311,134 @@ TEST_CASE("direct deferred switch_node validates callback bindings on activation
             graph.stop(MIN_ST);
         }
     }
+
+    SECTION("direct deferred switch_node validates declared input boundaries against parent sources even for SIGNAL or unused child inputs")
+    {
+        struct DirectBranchSignalNode
+        {
+            static void eval(In<"x", SIGNAL>, Out<TS<Int>> out) { out.set(Int{1}); }
+        };
+        struct DirectBranchSignalGraph
+        {
+            static Port<TS<Int>> compose(Wiring &w, Port<SIGNAL> x)
+            {
+                return wire<DirectBranchSignalNode>(w, x);
+            }
+        };
+        struct DirectBranchUnusedInputGraph
+        {
+            static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>)
+            {
+                return wire<stdlib::const_, TS<Int>>(w, Int{42});
+            }
+        };
+
+        const auto make_child = [](GlobalStateView state, bool signal_child) -> SingleNestedGraphNodeSpec {
+            Wiring live = Wiring::live_subgraph(state);
+            CompiledSubGraph compiled =
+                signal_child ? compile_subgraph<DirectBranchSignalGraph>(live)
+                             : compile_subgraph<DirectBranchUnusedInputGraph>(live);
+            SingleNestedGraphNodeSpec result;
+            result.graph_builder = std::move(compiled.graph_builder);
+            result.input_bindings = std::move(compiled.input_bindings);
+            result.output_binding = std::move(compiled.output_binding);
+            for (auto &binding : result.input_bindings)
+            {
+                if (!binding.source_path.empty()) { binding.source_path[0] += 1; }
+            }
+            return result;
+        };
+
+        auto &registry = TypeRegistry::instance();
+        const auto *int_ts = ts_type<TS<Int>>();
+        const auto *str_ts = ts_type<TS<Str>>();
+
+        // Mismatched parent source (TS<Str>) vs declared boundary (TS<Int>) must be rejected
+        // for both permissive SIGNAL and unused child inputs, on regular and default branches,
+        // plus input boundary count mismatch.
+        for (const bool as_default : {false, true})
+        {
+            for (const bool signal_child : {true, false})
+            {
+                NodeTypeMetaData meta;
+                meta.display_name = "mismatched_direct_switch";
+                meta.input_schema = registry.un_named_tsb({{"key", int_ts}, {"0", str_ts}});
+                meta.output_schema = int_ts;
+
+                SwitchNodeSpec spec;
+                spec.output_mode = SwitchOutputMode::Forwarding;
+                SwitchBranch branch;
+                branch.key = Value{Int{0}};
+                branch.deferred = true;
+                branch.takes_key = false;
+                branch.deferred_input_schemas = {int_ts};
+                branch.deferred_output_schema = int_ts;
+                branch.preserve_terminal = true;
+                branch.compose = [&, signal_child](GlobalStateView state) {
+                    return make_child(state, signal_child);
+                };
+                if (as_default) { spec.default_branch = branch; }
+                else { spec.branches.push_back(branch); }
+
+                CHECK_THROWS_WITH(switch_node(meta, spec),
+                                  Catch::Matchers::ContainsSubstring("cannot bind the supplied source schema"));
+
+                branch.deferred_input_schemas = {str_ts, int_ts};
+                SwitchNodeSpec wrong_arity;
+                wrong_arity.output_mode = SwitchOutputMode::Forwarding;
+                if (as_default) { wrong_arity.default_branch = branch; }
+                else { wrong_arity.branches.push_back(branch); }
+                CHECK_THROWS_WITH(switch_node(meta, wrong_arity),
+                                  Catch::Matchers::ContainsSubstring("input boundary count"));
+            }
+        }
+
+        // Matching controls: TS<Int> source with TS<Int> declared boundary works for SIGNAL and unused children.
+        for (const bool signal_child : {true, false})
+        {
+            const Int expected = signal_child ? 1 : 42;
+            Wiring w;
+            auto key = wire<stdlib::replay_impl, TS<Int>>(w, Str{"key"});
+            auto val = wire<stdlib::replay_impl, TS<Int>>(w, Str{"val"});
+            const auto *input_schema = registry.un_named_tsb({{"key", int_ts}, {"0", int_ts}});
+            std::vector<WiringPortRef> inputs{key.erased(), val.erased()};
+
+            NodeTypeMetaData meta;
+            meta.display_name = "matching_direct_switch";
+            meta.input_schema = input_schema;
+            meta.output_schema = int_ts;
+
+            SwitchNodeSpec spec;
+            spec.output_mode = SwitchOutputMode::Forwarding;
+            SwitchBranch branch;
+            branch.key = Value{Int{0}};
+            branch.deferred = true;
+            branch.takes_key = false;
+            branch.deferred_input_schemas = {int_ts};
+            branch.deferred_output_schema = int_ts;
+            branch.preserve_terminal = true;
+            branch.compose = [&, signal_child](GlobalStateView state) { return make_child(state, signal_child); };
+            spec.branches.push_back(std::move(branch));
+
+            NodeBuilder builder = switch_node(std::move(meta), std::move(spec));
+            builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(
+                input_schema, std::span<const WiringPortRef>{inputs}));
+            Value scalars = builder.scalars();
+            Port<TS<Int>> out{w, w.add_unique_node(typeid(DirectSwitchSite), std::move(builder),
+                                                   std::span<const WiringPortRef>{inputs}, std::move(scalars))};
+            wire<stdlib::dense_record_impl>(w, out, Str{"out"});
+            GraphBuilder graph_builder = std::move(w).finish();
+            set_replay_values(graph_builder.global_state(), "key", values<Int>(0));
+            set_replay_values(graph_builder.global_state(), "val", values<Int>(9));
+            GraphExecutorBuilder exec_builder;
+            exec_builder.graph_builder(std::move(graph_builder)).start_time(MIN_ST).end_time(MIN_ST + MIN_TD);
+            auto executor = exec_builder.make_executor();
+            executor.view().run();
+            const auto recorded =
+                get_recorded_deltas(executor.view().graph().global_state(), "out", DenseBufferLayout::Typed);
+            REQUIRE(recorded.size() == 1);
+            REQUIRE(recorded[0].has_value());
+            CHECK(recorded[0]->view().checked_as<Int>() == expected);
+        }
+    }
 }

@@ -2161,4 +2161,174 @@ TEST_CASE("direct deferred map_node and tsl_map_node validate callback child bin
             graph.stop(MIN_ST);
         }
     }
+
+    SECTION("direct deferred map_node and tsl_map_node validate declared input boundaries against parent sources even for SIGNAL or unused child inputs")
+    {
+        struct SignalTickNode
+        {
+            static void eval(In<"x", SIGNAL>, Out<TS<Int>> out) { out.set(Int{1}); }
+        };
+        struct SignalChildGraph
+        {
+            static Port<TS<Int>> compose(Wiring &w, Port<SIGNAL> x) { return wire<SignalTickNode>(w, x); }
+        };
+        struct UnusedInputChildGraph
+        {
+            static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>)
+            {
+                return wire<stdlib::const_, TS<Int>>(w, Int{42});
+            }
+        };
+
+        const auto make_child = [](GlobalStateView state, bool signal_child) -> SingleNestedGraphNodeSpec {
+            Wiring live = Wiring::live_subgraph(state);
+            CompiledSubGraph compiled =
+                signal_child ? compile_subgraph<SignalChildGraph>(live)
+                             : compile_subgraph<UnusedInputChildGraph>(live);
+            SingleNestedGraphNodeSpec result;
+            result.graph_builder = std::move(compiled.graph_builder);
+            result.input_bindings = std::move(compiled.input_bindings);
+            result.output_binding = std::move(compiled.output_binding);
+            result.graph_builder.node_at(result.output_binding->source.node)
+                .output_endpoint(forwarding_output_endpoint_schema(ts_type<TS<Int>>()));
+            return result;
+        };
+
+        auto &registry = TypeRegistry::instance();
+        using StrDict = TSD<Str, TS<Str>>;
+        using StrList = TSL<TS<Str>>;
+
+        // Direct map_node: mismatched parent source (TS<Str>) vs declared boundary (TS<Int>)
+        // must be rejected for both permissive SIGNAL and unused child inputs, plus arity mismatch.
+        for (const bool signal_child : {true, false})
+        {
+            NodeTypeMetaData meta;
+            meta.display_name = "mismatched_direct_map";
+            meta.input_schema = registry.un_named_tsb(
+                {{"x", ts_type<StrDict>()}, {"__keys__", ts_type<TSS<Str>>()}});
+            meta.output_schema = ts_type<IntDict>();
+
+            MapNodeSpec spec;
+            spec.args = {MapArgSource{.kind = MapArgSourceKind::Element, .outer_index = 0}};
+            spec.multiplexed_inputs = {0};
+            spec.keys_input_index = 1;
+            spec.deferred = true;
+            spec.deferred_input_schemas = {ts_type<TS<Int>>()};
+            spec.deferred_output_schema = ts_type<TS<Int>>();
+            spec.compose = [&, signal_child](GlobalStateView state) { return make_child(state, signal_child); };
+
+            CHECK_THROWS_WITH(map_node(meta, spec),
+                              Catch::Matchers::ContainsSubstring("cannot bind the supplied source schema"));
+
+            spec.deferred_input_schemas = {ts_type<TS<Str>>(), ts_type<TS<Int>>()};
+            CHECK_THROWS_WITH(map_node(meta, spec),
+                              Catch::Matchers::ContainsSubstring("input boundary count"));
+        }
+
+        // Direct tsl_map_node: mismatched parent source (TS<Str>) vs declared boundary (TS<Int>)
+        // must be rejected for both permissive SIGNAL and unused child inputs, plus arity mismatch.
+        for (const bool signal_child : {true, false})
+        {
+            NodeTypeMetaData meta;
+            meta.display_name = "mismatched_direct_tsl_map";
+            meta.input_schema = registry.un_named_tsb({{"x", ts_type<StrList>()}});
+            meta.output_schema = ts_type<IntList>();
+
+            TslMapNodeSpec spec;
+            spec.args = {MapArgSource{.kind = MapArgSourceKind::Element, .outer_index = 0}};
+            spec.multiplexed_inputs = {0};
+            spec.deferred = true;
+            spec.deferred_input_schemas = {ts_type<TS<Int>>()};
+            spec.deferred_output_schema = ts_type<TS<Int>>();
+            spec.compose = [&, signal_child](GlobalStateView state) { return make_child(state, signal_child); };
+
+            CHECK_THROWS_WITH(tsl_map_node(meta, spec),
+                              Catch::Matchers::ContainsSubstring("cannot bind the supplied source schema"));
+
+            spec.deferred_input_schemas = {ts_type<TS<Str>>(), ts_type<TS<Int>>()};
+            CHECK_THROWS_WITH(tsl_map_node(meta, spec),
+                              Catch::Matchers::ContainsSubstring("input boundary count"));
+        }
+
+        // Matching controls: TS<Int> source with TS<Int> declared boundary works for SIGNAL and unused children.
+        for (const bool signal_child : {true, false})
+        {
+            const Int expected = signal_child ? 1 : 42;
+            {
+                Wiring w;
+                auto in = wire<stdlib::replay_impl, IntDict>(w, Str{"in"});
+                const auto *input_schema =
+                    registry.un_named_tsb({{"x", ts_type<IntDict>()}, {"__keys__", ts_type<TSS<Str>>()}});
+                WiringPortRef keys_ref = subgraph_wiring_detail::tsd_key_set_ref(in.erased());
+                std::vector<WiringPortRef> inputs{in.erased(), std::move(keys_ref)};
+                NodeTypeMetaData meta;
+                meta.display_name = "matching_direct_map";
+                meta.input_schema = input_schema;
+                meta.output_schema = ts_type<IntDict>();
+                MapNodeSpec spec;
+                spec.args = {MapArgSource{.kind = MapArgSourceKind::Element, .outer_index = 0}};
+                spec.multiplexed_inputs = {0};
+                spec.keys_input_index = 1;
+                spec.deferred = true;
+                spec.deferred_input_schemas = {ts_type<TS<Int>>()};
+                spec.deferred_output_schema = ts_type<TS<Int>>();
+                spec.compose = [&, signal_child](GlobalStateView state) { return make_child(state, signal_child); };
+                NodeBuilder builder = map_node(std::move(meta), std::move(spec));
+                builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(
+                    input_schema, std::span<const WiringPortRef>{inputs}));
+                Value scalars = builder.scalars();
+                Port<IntDict> out{w, w.add_unique_node(typeid(DirectMapSite), std::move(builder),
+                                                       std::span<const WiringPortRef>{inputs}, std::move(scalars))};
+                wire<stdlib::dense_record_impl>(w, out, Str{"out"});
+                GraphBuilder graph_builder = std::move(w).finish();
+                set_replay_values(graph_builder.global_state(), "in",
+                                  values<Value>(dict_delta<Str, TS<Int>>({{"a"s, Int{9}}})));
+                GraphExecutorBuilder exec_builder;
+                exec_builder.graph_builder(std::move(graph_builder)).start_time(MIN_ST).end_time(MIN_ST + MIN_TD);
+                auto executor = exec_builder.make_executor();
+                executor.view().run();
+                const auto recorded =
+                    get_recorded_deltas(executor.view().graph().global_state(), "out", DenseBufferLayout::Typed);
+                REQUIRE(recorded.size() == 1);
+                REQUIRE(recorded[0].has_value());
+                CHECK(recorded[0]->equals(dict_delta<Str, TS<Int>>({{"a"s, expected}})));
+            }
+            {
+                Wiring w;
+                auto in = wire<stdlib::replay_impl, IntList>(w, Str{"in"});
+                const auto *input_schema = registry.un_named_tsb({{"x", ts_type<IntList>()}});
+                std::vector<WiringPortRef> inputs{in.erased()};
+                NodeTypeMetaData meta;
+                meta.display_name = "matching_direct_tsl_map";
+                meta.input_schema = input_schema;
+                meta.output_schema = ts_type<IntList>();
+                TslMapNodeSpec spec;
+                spec.args = {MapArgSource{.kind = MapArgSourceKind::Element, .outer_index = 0}};
+                spec.multiplexed_inputs = {0};
+                spec.deferred = true;
+                spec.deferred_input_schemas = {ts_type<TS<Int>>()};
+                spec.deferred_output_schema = ts_type<TS<Int>>();
+                spec.compose = [&, signal_child](GlobalStateView state) { return make_child(state, signal_child); };
+                NodeBuilder builder = tsl_map_node(std::move(meta), std::move(spec));
+                builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(
+                    input_schema, std::span<const WiringPortRef>{inputs}));
+                Value scalars = builder.scalars();
+                Port<IntList> out{w, w.add_unique_node(typeid(DirectTslMapSite), std::move(builder),
+                                                       std::span<const WiringPortRef>{inputs}, std::move(scalars))};
+                wire<stdlib::dense_record_impl>(w, out, Str{"out"});
+                GraphBuilder graph_builder = std::move(w).finish();
+                set_replay_values(graph_builder.global_state(), "in",
+                                  values<Value>(dynamic_list_delta<TS<Int>>({{0, Int{9}}}, {}, 1)));
+                GraphExecutorBuilder exec_builder;
+                exec_builder.graph_builder(std::move(graph_builder)).start_time(MIN_ST).end_time(MIN_ST + MIN_TD);
+                auto executor = exec_builder.make_executor();
+                executor.view().run();
+                const auto recorded =
+                    get_recorded_deltas(executor.view().graph().global_state(), "out", DenseBufferLayout::Typed);
+                REQUIRE(recorded.size() == 1);
+                REQUIRE(recorded[0].has_value());
+                CHECK(recorded[0]->equals(dynamic_list_delta<TS<Int>>({{0, expected}}, {}, 1)));
+            }
+        }
+    }
 }
