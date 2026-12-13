@@ -4266,7 +4266,11 @@ TEST_CASE("TimeSeriesReference: interior from-REF observes leaf forwarding peers
 
         set_dict_value(values, 1, 10, t1);
         set_dict_value(values, 2, 20, t1);
-        forwarding.view(t1).bind_forwarding_target(values.view(t1).as_dict().at(k1.view()));
+        {
+            auto values_t1      = values.view(t1);
+            auto values_t1_dict = values_t1.as_dict();
+            forwarding.view(t1).bind_forwarding_target(values_t1_dict.at(k1.view()));
+        }
         set_list_child_reference(selected, 0, TimeSeriesReference{forwarding.view(t1)}, t1);
 
         const auto projected = selected.view(t1).binding_for(*pair);
@@ -4275,12 +4279,19 @@ TEST_CASE("TimeSeriesReference: interior from-REF observes leaf forwarding peers
 
         // Removing key 1 invalidates the peer's current target; a sibling write
         // re-applies the leaf and unbinds the link while keeping the peer observed.
-        REQUIRE(values.data_view().as_dict().begin_mutation(t2).erase(k1.view()));
+        {
+            auto values_data = values.data_view();
+            REQUIRE(values_data.as_dict().begin_mutation(t2).erase(k1.view()));
+        }
         set_list_child_reference(selected, 1, TimeSeriesReference::empty(scalar), t2);
         CHECK_FALSE(projected.view(t2).indexed_child_at(0).valid());
 
         // Retargeting the forwarding peer without touching `selected` recovers leaf 0.
-        forwarding.view(t3).bind_forwarding_target_sampled(values.view(t3).as_dict().at(k2.view()));
+        {
+            auto values_t3      = values.view(t3);
+            auto values_t3_dict = values_t3.as_dict();
+            forwarding.view(t3).bind_forwarding_target_sampled(values_t3_dict.at(k2.view()));
+        }
         const auto recovered = projected.view(t3).indexed_child_at(0);
         REQUIRE(recovered.valid());
         CHECK(recovered.value().checked_as<int>() == 20);
@@ -4352,13 +4363,18 @@ TEST_CASE("TimeSeriesReference: interior from-REF observes leaf forwarding peers
         const Value k1{1};
         {
             Value xr{TimeSeriesReference{x.view(t1)}};
-            REQUIRE(ref_dict.data_view().as_dict().begin_mutation(t1).at(k1.view()).begin_mutation(t1).copy_value_from(
+            auto  ref_dict_data = ref_dict.data_view();
+            REQUIRE(ref_dict_data.as_dict().begin_mutation(t1).at(k1.view()).begin_mutation(t1).copy_value_from(
                 xr.view()));
         }
         set_output_reference(y_ref, TimeSeriesReference{y.view(t1)}, t1);
 
         TSOutput container{endpoint};
-        fixed_output_child(container, false, 0, t1).bind_forwarding_target(ref_dict.view(t1).as_dict().at(k1.view()));
+        {
+            auto ref_dict_t1      = ref_dict.view(t1);
+            auto ref_dict_t1_dict = ref_dict_t1.as_dict();
+            fixed_output_child(container, false, 0, t1).bind_forwarding_target(ref_dict_t1_dict.at(k1.view()));
+        }
         fixed_output_child(container, false, 1, t1).bind_forwarding_target(y_ref.view(t1));
 
         const auto projected = container.view(t1).binding_for(*pair);
@@ -4367,7 +4383,10 @@ TEST_CASE("TimeSeriesReference: interior from-REF observes leaf forwarding peers
 
         // Removing key 1 leaves the retained dict slot's cached value intact while
         // its forwarding view becomes !valid().
-        REQUIRE(ref_dict.data_view().as_dict().begin_mutation(t2).erase(k1.view()));
+        {
+            auto ref_dict_data = ref_dict.data_view();
+            REQUIRE(ref_dict_data.as_dict().begin_mutation(t2).erase(k1.view()));
+        }
         set_output_reference(y_ref, TimeSeriesReference::empty(scalar), t2);
         CHECK_FALSE(projected.view(t2).indexed_child_at(0).valid());
     }
