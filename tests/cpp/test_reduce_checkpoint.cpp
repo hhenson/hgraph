@@ -505,6 +505,132 @@ TEST_CASE("forwarding checkpoint quietly restores historical aliases including e
     CHECK_FALSE(fresh.view(MIN_ST).forwarding_bound());
 }
 
+TEST_CASE("Forwarding checkpoint preserves sampled-bind state and withdrawn relay clocks", "[checkpoint][forwarding-withdrawal]")
+{
+    struct CountObserver final : Notifiable
+    {
+        int count{0};
+        void notify(DateTime) override { ++count; }
+    };
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *scalar   = registry.ts(scalar_descriptor<Int>::value_meta());
+    const auto  endpoint = TSEndpointSchema::peered(scalar);
+    const auto  t0       = MIN_ST;
+    const auto  t1       = t0 + MIN_TD;
+    const auto  t2       = t1 + MIN_TD;
+    const auto  t3       = t2 + MIN_TD;
+
+    TSOutput source{scalar};
+    REQUIRE(source.view(t0).begin_mutation(t0).copy_value_from(Value{Int{42}}.view()));
+
+    SECTION("sampled non-keyed alias stays quiet when re-offered the same idle producer after restore")
+    {
+        TSOutput alias{endpoint};
+        alias.view(t1).bind_forwarding_target_sampled(source.view(t1));
+        REQUIRE(alias.view(t1).last_modified_time() == t1);
+
+        const auto image = alias.view(t1).checkpoint_forwarding();
+        TSOutput restored{endpoint};
+        restored.view(t2).restore_checkpoint_forwarding(source.view(t2), image);
+
+        CountObserver control_observer, restored_observer;
+        alias.view(t3).subscribe(&control_observer);
+        restored.view(t3).subscribe(&restored_observer);
+        alias.view(t3).bind_forwarding_target_sampled(source.view(t3));
+        restored.view(t3).bind_forwarding_target_sampled(source.view(t3));
+        alias.view(t3).unsubscribe(&control_observer);
+        restored.view(t3).unsubscribe(&restored_observer);
+
+        CHECK(control_observer.count == 0);
+        CHECK(restored_observer.count == 0);
+        CHECK_FALSE(alias.view(t3).modified());
+        CHECK_FALSE(restored.view(t3).modified());
+        CHECK(alias.view(t3).last_modified_time() == t1);
+        CHECK(restored.view(t3).last_modified_time() == t1);
+    }
+
+    SECTION("wiring-bound alias still samples on its first sampled bind after restore")
+    {
+        TSOutput alias{endpoint};
+        alias.view().bind_forwarding_target(source.view());
+        REQUIRE(alias.view(t1).last_modified_time() == t0);
+
+        const auto image = alias.view(t1).checkpoint_forwarding();
+        TSOutput restored{endpoint};
+        restored.view(t2).restore_checkpoint_forwarding(source.view(t2), image);
+
+        CountObserver control_observer, restored_observer;
+        alias.view(t3).subscribe(&control_observer);
+        restored.view(t3).subscribe(&restored_observer);
+        alias.view(t3).bind_forwarding_target_sampled(source.view(t3));
+        restored.view(t3).bind_forwarding_target_sampled(source.view(t3));
+        alias.view(t3).unsubscribe(&control_observer);
+        restored.view(t3).unsubscribe(&restored_observer);
+
+        CHECK(control_observer.count == 1);
+        CHECK(restored_observer.count == 1);
+        CHECK(alias.view(t3).modified());
+        CHECK(restored.view(t3).modified());
+        CHECK(alias.view(t3).last_modified_time() == t3);
+        CHECK(restored.view(t3).last_modified_time() == t3);
+    }
+
+    SECTION("out-of-order follower restore preserves sampled-bind state")
+    {
+        TSOutput inner{endpoint}, outer{endpoint};
+        inner.view(t1).bind_forwarding_target_sampled(source.view(t1));
+        outer.view(t1).bind_forwarding_target_sampled(inner.view(t1));
+        const auto inner_image = inner.view(t1).checkpoint_forwarding();
+        const auto outer_image = outer.view(t1).checkpoint_forwarding();
+
+        TSOutput restored_inner{endpoint}, restored_outer{endpoint};
+        restored_outer.view(t2).restore_checkpoint_forwarding(restored_inner.view(t2), outer_image);
+        restored_inner.view(t2).restore_checkpoint_forwarding(source.view(t2), inner_image);
+
+        CountObserver restored_observer;
+        restored_outer.view(t3).subscribe(&restored_observer);
+        restored_outer.view(t3).bind_forwarding_target_sampled(restored_inner.view(t3));
+        restored_outer.view(t3).unsubscribe(&restored_observer);
+        CHECK(restored_observer.count == 0);
+        CHECK_FALSE(restored_outer.view(t3).modified());
+        CHECK(restored_outer.view(t3).last_modified_time() == t1);
+    }
+
+    SECTION("withdrawn non-keyed relay keeps last_modified_time == never across checkpoint restore")
+    {
+        TSOutput unpublished{scalar}, inner{endpoint}, outer{endpoint};
+        inner.view(t0).bind_forwarding_target(source.view(t0));
+        outer.view(t0).bind_forwarding_target(inner.view(t0));
+        inner.view(t1).bind_forwarding_target_sampled(unpublished.view(t1));
+        REQUIRE_FALSE(outer.view(t1).valid());
+        REQUIRE(outer.view(t1).last_modified_time() == MIN_DT);
+
+        const auto inner_image = inner.view(t1).checkpoint_forwarding();
+        const auto outer_image = outer.view(t1).checkpoint_forwarding();
+
+        TSOutput restored_inner{endpoint}, restored_outer{endpoint};
+        restored_inner.view(t2).restore_checkpoint_forwarding(unpublished.view(t2), inner_image);
+        restored_outer.view(t2).restore_checkpoint_forwarding(restored_inner.view(t2), outer_image);
+
+        CHECK_FALSE(outer.view(t3).valid());
+        CHECK_FALSE(restored_outer.view(t3).valid());
+        CHECK_FALSE(outer.view(t3).modified());
+        CHECK_FALSE(restored_outer.view(t3).modified());
+        CHECK(outer.view(t3).last_modified_time() == MIN_DT);
+        CHECK(restored_outer.view(t3).last_modified_time() == MIN_DT);
+    }
+
+    SECTION("unbound forwarding leaf rejects sampled_binding metadata")
+    {
+        TSOutput empty{endpoint};
+        auto bad = empty.view(t0).checkpoint_forwarding();
+        bad.sampled_binding = true;
+        TSOutput fresh{endpoint};
+        CHECK_THROWS_AS(fresh.view(t1).validate_checkpoint_forwarding(bad), std::invalid_argument);
+    }
+}
+
 namespace
 {
     // Rewrite the saved reduce image's version field (metadata[0]) to ``version``.

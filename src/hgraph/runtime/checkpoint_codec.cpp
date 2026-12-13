@@ -53,7 +53,11 @@ namespace hgraph
             ts_all_published = 1u << 9,
             ts_key_set_valid = 1u << 10,
             ts_mixed_key_schemas = 1u << 11,
-            ts_known_flags = (1u << 12) - 1,
+            // Optional v5 endpoint flag (hgraph#2120, RFC 0039): earlier v5
+            // readers reject images setting bit 12 as unknown endpoint flags,
+            // while this reader decodes existing images without it as false.
+            ts_sampled_binding = 1u << 12,
+            ts_known_flags = (1u << 13) - 1,
         };
 
         enum : std::uint64_t
@@ -299,6 +303,7 @@ namespace hgraph
                 if (all_published) { flags |= ts_all_published; }
                 if (image.key_set_last_modified_time != MIN_DT) { flags |= ts_key_set_valid; }
                 if (mixed_keys) { flags |= ts_mixed_key_schemas; }
+                if (image.sampled_binding) { flags |= ts_sampled_binding; }
                 write_varint(flags, body);
 
                 if (flags & ts_explicit_schema) { write_varint(ts_ref(image.schema), body); }
@@ -690,6 +695,7 @@ namespace hgraph
                     malformed("payload schema without a payload");
                 image.schema = (flags & ts_explicit_schema) ? ts_schema() : implied;
                 if (image.schema == nullptr) { malformed("endpoint has no schema"); }
+                image.sampled_binding = (flags & ts_sampled_binding) != 0;
                 if (flags & ts_valid) { image.last_modified_time = offset(reference_time); }
                 const auto own_time = (flags & ts_valid) ? image.last_modified_time : reference_time;
                 if (flags & ts_payload)

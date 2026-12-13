@@ -4,6 +4,9 @@
 
 namespace hgraph::python_bridge
 {
+    /** True while exporting a TSOutputView delta (suppresses withdrawn forwarding outputs). */
+    [[nodiscard]] bool exporting_output_delta() noexcept;
+
     /** An absent handle means the child has no public update. A valid child
         that changed this cycle can explicitly project Python None, for example
         when a window loses its last sample without adding another. */

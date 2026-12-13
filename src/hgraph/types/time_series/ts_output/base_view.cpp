@@ -14,6 +14,33 @@
 
 namespace hgraph
 {
+    namespace
+    {
+        // A forwarding output that currently shows no value — whether unbound,
+        // explicitly cleared, moved to an unpublished producer, or bound to a
+        // producer invalidated in place — reads invalid, unmodified, with time
+        // never and no delta (TS-7, TS-17, hgraph#2114). Keyed removal deltas
+        // belong to keyed TSInput followers (TS-15); in-place window clears on
+        // a still-designated target remain distinct (TS-18).
+        [[nodiscard]] bool invalid_forwarding_output(const TSDataView &data)
+        {
+            const auto *link = detail::target_link_storage(data);
+            if (link == nullptr) { return false; }
+            const auto producer = link->producer_view();
+            if (!producer.valid()) { return true; }
+            if (producer.has_current_value()) { return false; }
+            if (producer.ops().kind == TSTypeKind::TSW &&
+                producer.tracking().cleared_at(link->tracking.last_modified_time) &&
+                !(link->structural_transition_active() &&
+                  link->structural_transition_time() == link->tracking.last_modified_time &&
+                  !link->sampled_structural_transition()))
+            {
+                return false;
+            }
+            return producer.last_modified_time() == MIN_DT;
+        }
+    }  // namespace
+
     TSOutputHandle::TSOutputHandle(const TSOutputView &view) noexcept
         : output_(view.output()),
           data_(view.data_view().storage_ref())
@@ -64,6 +91,14 @@ namespace hgraph
 
     ValueView TSOutputView::delta_value() const
     {
+        const auto &table = data_.ops();
+        if (table.is_target_link &&
+            (evaluation_time_ == MIN_DT ||
+             table.tracking_impl(table.context, data_.data())->last_modified_time != evaluation_time_ ||
+             invalid_forwarding_output(data_)))
+        {
+            return ValueView{data_.layout().delta_binding, nullptr};
+        }
         return data_.delta_value(evaluation_time_);
     }
 
@@ -74,12 +109,29 @@ namespace hgraph
 
     DateTime TSOutputView::last_modified_time() const
     {
-        return data_.last_modified_time();
+        const auto &table = data_.ops();
+        const DateTime stamp = table.tracking_impl(table.context, data_.data())->last_modified_time;
+        if (stamp == MIN_DT) { return MIN_DT; }
+        if (table.is_target_link) { return invalid_forwarding_output(data_) ? MIN_DT : stamp; }
+        if ((table.is_input_binding || table.kind == TSTypeKind::TSL) &&
+            !table.has_current_value_impl(table.context, data_.data()))
+        {
+            return MIN_DT;
+        }
+        return stamp;
     }
 
     bool TSOutputView::modified() const
     {
-        return evaluation_time_ != MIN_DT && data_.modified(evaluation_time_);
+        if (evaluation_time_ == MIN_DT) { return false; }
+        const auto &table = data_.ops();
+        if (table.tracking_impl(table.context, data_.data())->last_modified_time != evaluation_time_)
+        {
+            return false;
+        }
+        if (table.is_target_link) { return !invalid_forwarding_output(data_); }
+        return (!table.is_input_binding && table.kind != TSTypeKind::TSL) ||
+               table.has_current_value_impl(table.context, data_.data());
     }
 
     bool TSOutputView::invalidated() const
@@ -162,13 +214,16 @@ namespace hgraph
         if (!bound()) { throw std::invalid_argument("checkpoint forwarding image requires endpoint storage"); }
         TSCheckpointImage image;
         image.schema = schema();
-        image.last_modified_time = data_.tracking().last_modified_time;
         if (const auto *link = detail::target_link_storage(data_))
         {
+            const bool invalid = invalid_forwarding_output(data_);
+            image.last_modified_time = invalid ? MIN_DT : link->tracking.last_modified_time;
             image.payload = Value{link->bound()};
-            image.key_set_last_modified_time = link->checkpoint_key_set_time();
+            image.sampled_binding = link->bound() && link->state()->sampled_binding;
+            image.key_set_last_modified_time = invalid ? MIN_DT : link->checkpoint_key_set_time();
             return image;
         }
+        image.last_modified_time = data_.tracking().last_modified_time;
         if (schema()->kind != TSTypeKind::TSB &&
             (schema()->kind != TSTypeKind::TSL || schema()->is_unbounded_tsl()))
         {
@@ -201,12 +256,16 @@ namespace hgraph
             {
                 throw std::invalid_argument("checkpoint forwarding leaf is inconsistent");
             }
-            static_cast<void>(image.payload.view().checked_as<bool>());
+            const bool saved_bound = image.payload.view().checked_as<bool>();
+            if (image.sampled_binding && !saved_bound)
+            {
+                throw std::invalid_argument("checkpoint forwarding leaf is inconsistent");
+            }
             return;
         }
         if ((schema()->kind != TSTypeKind::TSB &&
              (schema()->kind != TSTypeKind::TSL || schema()->is_unbounded_tsl())) ||
-            image.payload.has_value() || image.key_set_last_modified_time != MIN_DT ||
+            image.payload.has_value() || image.sampled_binding || image.key_set_last_modified_time != MIN_DT ||
             image.children.size() != data_.indexed_child_count())
         {
             throw std::invalid_argument("checkpoint forwarding prefix is inconsistent");
@@ -251,7 +310,7 @@ namespace hgraph
             if (auto *link = detail::mutable_target_link_storage(target.data_view()))
             {
                 link->restore_binding(*target.schema(), from, saved.last_modified_time,
-                                      saved.key_set_last_modified_time);
+                                      saved.key_set_last_modified_time, saved.sampled_binding);
                 return;
             }
             for (std::size_t slot = 0; slot < saved.children.size(); ++slot)
@@ -276,11 +335,10 @@ namespace hgraph
         auto *link = detail::mutable_target_link_storage(data_);
         if (link != nullptr && link->tracks_producer() && evaluation_time_ != MIN_DT)
         {
-            // A running clear is a withdrawal (P3): it goes through the move
-            // record, re-points the links that follow, and keeps this
-            // output's own stamp as the owner's clear always did.
-            link->unbind_structural(evaluation_time_);
-            if (previous.bound()) { link->record_target_modified(evaluation_time_); }
+            // A running clear is a withdrawal (P3, TS-7, TS-17): retain the
+            // withdrawal transition so this output wakes watchers once while
+            // reading invalid, unmodified, with time never.
+            link->unbind_structural(evaluation_time_, true);
             return;
         }
         detail::unbind_target_link(data_);
@@ -307,19 +365,17 @@ namespace hgraph
         if (link == nullptr) { throw std::logic_error("Forwarding output has no target-link storage"); }
         if (link->tracks_producer())
         {
-            // The withdrawal goes through the move record (P3, P4): it
-            // re-points the links that follow and wakes them once. An
-            // explicit owner clear is also a modification of this output
-            // itself, exactly as the keyed kinds read it.
-            const bool was_bound = link->bound();
-            link->unbind_structural(evaluation_time_);
-            if (was_bound) { link->record_target_modified(evaluation_time_); }
+            // The withdrawal goes through the move record (P3, P4, TS-7, TS-17):
+            // it wakes direct watchers once, re-points followers (retaining
+            // keyed removals for TS-15 inputs), and keeps this output itself
+            // invalid, unmodified, with time never.
+            link->unbind_structural(evaluation_time_, true);
             return;
         }
 
-        const bool was_bound = link->bound();
+        const bool was_valid = link->bound() && data_.has_current_value();
         link->unbind();
-        if (was_bound) { link->record_target_modified(evaluation_time_); }
+        if (was_valid) { link->tracking.observers.notify(evaluation_time_); }
     }
 
     void TSOutputView::subscribe(Notifiable *observer) const

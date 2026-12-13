@@ -170,6 +170,13 @@ TEST_CASE("checkpoint codec: every optional part of an image survives", "[checkp
     window.window_times = {MIN_ST, cut};
     node.custom.endpoints.push_back(window);
 
+    TSCheckpointImage sampled_alias;
+    sampled_alias.schema = schema_descriptor<TS<Int>>::ts_meta();
+    sampled_alias.last_modified_time = cut;
+    sampled_alias.payload = Value{true};
+    sampled_alias.sampled_binding = true;
+    node.custom.endpoints.push_back(sampled_alias);
+
     ChildGraphCheckpoint first{.slot = 9, .key = Value{Str{"alpha"}}, .key_last_modified_time = MIN_ST,
                                .graph = std::make_shared<GraphCheckpointImage>()};
     ChildGraphCheckpoint second{.slot = 2, .key = Value{Str{"beta"}}, .key_last_modified_time = MIN_DT,
@@ -207,6 +214,10 @@ TEST_CASE("checkpoint codec: every optional part of an image survives", "[checkp
     CHECK(actual.recordable_state->children.front().payload == Value{Float{2.5}});
     CHECK(actual.custom.endpoints.front().window_times == window.window_times);
     CHECK(actual.custom.endpoints.front().payload.view().as_indexed_view().size() == 2);
+    CHECK_FALSE(actual.custom.endpoints.front().sampled_binding);
+    REQUIRE(actual.custom.endpoints.size() == 2);
+    CHECK(actual.custom.endpoints[1].payload == Value{true});
+    CHECK(actual.custom.endpoints[1].sampled_binding);
     CHECK(actual.custom.payload == Value{Int{4}});
     CHECK(actual.input_activity == node.input_activity);
     REQUIRE(actual.custom.children.size() == 2);

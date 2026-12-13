@@ -1492,10 +1492,30 @@ TEST_CASE("TimeSeriesReference: from-REF alternative binds peered target and fol
 
     set_output_reference(ref_output, TimeSeriesReference::empty(ts_int), t5);
     auto after_unbind = handle.view(t5);
-    // Withdrawal wakes active readers without advancing the adapter's value timestamp.
+    // TS-7 / TS-17 / hgraph#2114: a cleared scalar from-REF forwarding output
+    // wakes watchers and reads invalid, unmodified, with time never (and saves
+    // MIN_DT in its adapter checkpoint, even after the prior target ticks later).
     REQUIRE_FALSE(after_unbind.valid());
     REQUIRE_FALSE(after_unbind.modified());
-    REQUIRE(after_unbind.last_modified_time() == t4);
+    REQUIRE(after_unbind.last_modified_time() == MIN_DT);
+    {
+        const auto images = ref_output.capture_checkpoint_alternatives();
+        REQUIRE(images.size() == 1);
+        CHECK(images[0].clocks.last_modified_time == MIN_DT);
+        CHECK_FALSE(images[0].clocks.sampled_binding);
+    }
+
+    const auto t6 = t5 + MIN_TD;
+    set_output_value(second_target, 22, t6);
+    auto after_prior_tick = handle.view(t6);
+    CHECK_FALSE(after_prior_tick.valid());
+    CHECK_FALSE(after_prior_tick.modified());
+    CHECK(after_prior_tick.last_modified_time() == MIN_DT);
+    {
+        const auto images = ref_output.capture_checkpoint_alternatives();
+        REQUIRE(images.size() == 1);
+        CHECK(images[0].clocks.last_modified_time == MIN_DT);
+    }
 }
 
 TEST_CASE("TimeSeriesReference: from-REF set alternative rebinds target links")
@@ -1516,6 +1536,8 @@ TEST_CASE("TimeSeriesReference: from-REF set alternative rebinds target links")
     set_output_reference(ref_output, TimeSeriesReference{first_target.view(t1)}, t2);
 
     auto handle       = ref_output.view(t2).binding_for(*set_schema);
+    TSInput follower{TSInputBuilderFactory::checked_builder_for(*set_schema, TSEndpointSchema::peered(set_schema))};
+    follower.view(nullptr, t2).bind_output_sampled(ref_output.view(t2), t2);
     auto dereferenced = handle.view(t2);
     auto set          = dereferenced.as_set();
     Value one{std::int32_t{1}};
@@ -1553,11 +1575,22 @@ TEST_CASE("TimeSeriesReference: from-REF set alternative rebinds target links")
     set_output_reference(ref_output, TimeSeriesReference::empty(set_schema), t5);
     auto after_unbind = handle.view(t5);
     auto unbound_set  = after_unbind.as_set();
+    // TS-7 / TS-17 / hgraph#2114: an invalidated from-REF forwarding output
+    // reads invalid, unmodified, with time never; TS-15 removals belong to the
+    // keyed input following it.
     REQUIRE_FALSE(after_unbind.valid());
-    REQUIRE(after_unbind.modified());
+    REQUIRE_FALSE(after_unbind.modified());
+    REQUIRE(after_unbind.last_modified_time() == MIN_DT);
     REQUIRE(unbound_set.size() == 0);
     REQUIRE_FALSE(unbound_set.contains(three.view()));
-    REQUIRE(std::ranges::is_permutation(unbound_set.removed(), std::array{three.view(), four.view()}));
+    REQUIRE(std::ranges::empty(unbound_set.removed()));
+
+    auto follower_after_unbind = follower.view(nullptr, t5);
+    const auto follower_set    = follower_after_unbind.as_set();
+    REQUIRE_FALSE(follower_after_unbind.valid());
+    REQUIRE(follower_after_unbind.modified());
+    REQUIRE(follower_set.size() == 0);
+    REQUIRE(std::ranges::is_permutation(follower_set.removed(), std::array{three.view(), four.view()}));
 }
 
 TEST_CASE("TimeSeriesReference: elementwise from-REF dict alternative follows per-key references")
@@ -2216,6 +2249,8 @@ TEST_CASE("TimeSeriesReference: from-REF dict alternative rebinds target links")
     set_output_reference(ref_output, TimeSeriesReference{first_target.view(t1)}, t2);
 
     auto handle       = ref_output.view(t2).binding_for(*dict_schema);
+    TSInput follower{TSInputBuilderFactory::checked_builder_for(*dict_schema, TSEndpointSchema::peered(dict_schema))};
+    follower.view(nullptr, t2).bind_output_sampled(ref_output.view(t2), t2);
     REQUIRE(std::string{handle.type_ref().record()->implementation_name()} ==
             "ts.alternative.from-ref.output");
     auto dereferenced = handle.view(t2);
@@ -2252,11 +2287,22 @@ TEST_CASE("TimeSeriesReference: from-REF dict alternative rebinds target links")
     set_output_reference(ref_output, TimeSeriesReference::empty(dict_schema), t5);
     auto after_unbind = handle.view(t5);
     auto unbound_dict = after_unbind.as_dict();
+    // TS-7 / TS-17 / hgraph#2114: an invalidated from-REF forwarding output
+    // reads invalid, unmodified, with time never; TS-15 removals belong to the
+    // keyed input following it.
     REQUIRE_FALSE(after_unbind.valid());
-    REQUIRE(after_unbind.modified());
+    REQUIRE_FALSE(after_unbind.modified());
+    REQUIRE(after_unbind.last_modified_time() == MIN_DT);
     REQUIRE(unbound_dict.size() == 0);
     REQUIRE_FALSE(unbound_dict.contains(key_two.view()));
-    REQUIRE(std::ranges::equal(unbound_dict.removed_keys(), std::array{key_two.view()}));
+    REQUIRE(std::ranges::empty(unbound_dict.removed_keys()));
+
+    auto follower_after_unbind = follower.view(nullptr, t5);
+    const auto follower_dict   = follower_after_unbind.as_dict();
+    REQUIRE_FALSE(follower_after_unbind.valid());
+    REQUIRE(follower_after_unbind.modified());
+    REQUIRE(follower_dict.size() == 0);
+    REQUIRE(std::ranges::equal(follower_dict.removed_keys(), std::array{key_two.view()}));
 }
 
 TEST_CASE("TimeSeriesReference: from-REF alternative expands non-peered bundle references")

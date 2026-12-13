@@ -1065,7 +1065,11 @@ namespace hgraph
                 latest = std::max(latest, state.last_modified_time);
             }
             tracking.last_modified_time = latest;
-            if (tracking.last_empty_delta_time == time) { tracking.last_empty_delta_time = MIN_DT; }
+            if (tracking.last_empty_delta_time == time ||
+                tracking.last_empty_delta_time == TSDataTracking::quiet_modified_sentinel)
+            {
+                tracking.last_empty_delta_time = MIN_DT;
+            }
             return true;
         }
 
@@ -1397,14 +1401,23 @@ namespace hgraph
             if (index >= state->children.size()) { return false; }
             const DateTime time = input_tracking(context, memory)->last_modified_time;
             const auto    *link = child_target_storage(state->children[index], memory);
-            // A link's stamp also records its withdrawal. Only a set or
-            // dictionary child reports that, as removals (TS-15); any other
-            // child without a value has no delta (TS-17, hgraph#2058).
-            if (link != nullptr && link->tracking.last_modified_time == time &&
-                (link->producer_view().has_current_value() ||
-                 (link->tracks_keyed_producer() && link->structural_transition_active())))
+            // A link's stamp also records its withdrawal. Only a keyed TSInput
+            // follower reports a withdrawal, as removals (TS-15); forwarding
+            // outputs and non-keyed children without a value have no delta
+            // (TS-7, TS-17, hgraph#2058, hgraph#2114).
+            if (link != nullptr)
             {
-                return true;
+                if (link->tracking.last_modified_time != time) { return false; }
+                const auto producer = link->producer_view();
+                const bool output_role = state->children[index].input_type.role() == TypeRole::Output;
+                if (output_role && (!producer.valid() ||
+                                    (!producer.has_current_value() && producer.last_modified_time() == MIN_DT)))
+                {
+                    return false;
+                }
+                return producer.has_current_value() ||
+                       (!output_role && link->tracks_keyed_producer() && link->structural_transition_active()) ||
+                       (producer.valid() && producer.last_modified_time() == time);
             }
             const auto type = input_value_storage_type(context, memory, index);
             const auto *data = input_element_memory(context, memory, index);
@@ -1998,9 +2011,10 @@ namespace hgraph
 
         [[nodiscard]] const TSDataOps &target_link_ops_for(const TSEndpointSchema         &endpoint_schema,
                                                            const MemoryUtils::StoragePlan &root_plan,
-                                                           std::size_t storage_offset)
+                                                           std::size_t storage_offset,
+                                                           TypeRole storage_role)
         {
-            const auto key = binding_cache_key(endpoint_schema, root_plan, storage_offset);
+            const auto key = binding_cache_key(endpoint_schema, root_plan, storage_offset, storage_role);
             std::lock_guard lock{target_link_context_cache_mutex()};
             auto &cache = target_link_context_cache();
             if (const auto it = cache.find(key); it != cache.end())
@@ -2023,7 +2037,7 @@ namespace hgraph
             }
 
             auto context = detail::target_link_context_builder_for(schema->kind)(
-                *schema, root_plan, storage_offset, *regular_layout);
+                *schema, root_plan, storage_offset, *regular_layout, storage_role);
             const auto *ops = &context.ops();
             cache.emplace(key, std::move(context));
             return *ops;
@@ -2040,7 +2054,7 @@ namespace hgraph
                 const auto *schema = endpoint_schema.schema();
                 if (schema == nullptr) return {};
                 return intern_ts_type(*schema, storage_role, root_plan,
-                                      target_link_ops_for(endpoint_schema, root_plan, storage_offset),
+                                      target_link_ops_for(endpoint_schema, root_plan, storage_offset, storage_role),
                                       implementation_label);
             }
             if (endpoint_schema.is_local())
@@ -2388,7 +2402,8 @@ namespace hgraph
             }
             const auto *layout = data_type.ops_ref().layout_impl(data_type.ops_ref().context);
             if (layout == nullptr) throw std::logic_error("scalar input type requires a resolved data layout");
-            auto context = detail::target_link_context_builder_for(schema->kind)(*schema, root_plan, 0, *layout);
+            auto context = detail::target_link_context_builder_for(schema->kind)(
+                *schema, root_plan, 0, *layout, TypeRole::Input);
             const auto type = checked_ts_role_type(
                 intern_ts_type(*schema, TypeRole::Input, root_plan, context.ops(),
                                schema->kind == TSTypeKind::REF
@@ -2458,8 +2473,8 @@ namespace hgraph
 
             if (endpoint_schema.is_peered())
             {
-                const auto &ops = target_link_ops_for(endpoint_schema, root_plan, storage_offset);
                 const auto role = storage_role == TypeRole::Output ? TypeRole::Output : TypeRole::Input;
+                const auto &ops = target_link_ops_for(endpoint_schema, root_plan, storage_offset, role);
                 const auto label = schema->kind == TSTypeKind::TSS ? ts_labels::target_label(ts_labels::Family::TSS)
                                  : schema->kind == TSTypeKind::TSD ? ts_labels::target_label(ts_labels::Family::TSD)
                                  : dynamic_list ? ts_labels::target_label(ts_labels::Family::TSLDynamic)

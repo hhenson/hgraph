@@ -155,26 +155,42 @@ ValueView TSDataView::delta_value(DateTime evaluation_time) const {
 
 
 namespace {
-// A non-keyed withdrawal has a move stamp for observers and cancellation,
-// but no value tick. Keep keyed removals and in-place window clears distinct.
+// A target link that currently shows no value (unbound, cleared, moved to an
+// unpublished producer, or bound to a producer invalidated in place) reads
+// unmodified with time never, EXCEPT for a keyed structural transition whose
+// removals remain observable to TSInput followers (TS-15), or an in-place
+// window clear on a still-designated target (TS-18). Forwarding outputs
+// suppress keyed withdrawal state at the TSOutputView and output-delta
+// boundaries (TS-7, TS-17, hgraph#2114).
 bool withdrawn_link(const TSDataView &view) {
   const auto *link = detail::target_link_storage(view);
-  // A producer that was idle at binding can still publish later in the
-  // same cycle, including a valid empty list.
-  return link != nullptr && !link->tracks_keyed_producer() &&
-         link->structural_transition_active() && !link->sampled_structural_transition() &&
-         !view.has_current_value();
+  if (link == nullptr) { return false; }
+  const auto producer = link->producer_view();
+  if (producer.valid() && producer.has_current_value()) { return false; }
+  if (link->tracks_keyed_producer() && link->structural_transition_active()) {
+    return false;
+  }
+  if (producer.valid() && producer.ops().kind == TSTypeKind::TSW &&
+      producer.tracking().cleared_at(link->tracking.last_modified_time) &&
+      !(link->structural_transition_active() &&
+        link->structural_transition_time() == link->tracking.last_modified_time &&
+        !link->sampled_structural_transition())) {
+    return false;
+  }
+  return !producer.valid() || producer.last_modified_time() == MIN_DT;
 }
 }  // namespace
 
 DateTime TSDataView::last_modified_time() const {
   const auto &table = ops();
+  const DateTime stamp = table.tracking_impl(table.context, data())->last_modified_time;
+  if (stamp == MIN_DT) { return MIN_DT; }
   // An assembled input or owned list may keep structural notifications
   // after losing its last value. A target link also tracks REF withdrawals.
   if (table.is_target_link && withdrawn_link(*this)) { return MIN_DT; }
   if ((table.is_input_binding || (table.kind == TSTypeKind::TSL && !table.is_target_link)) &&
       !table.has_current_value_impl(table.context, data())) { return MIN_DT; }
-  return table.tracking_impl(table.context, data())->last_modified_time;
+  return stamp;
 }
 
 bool TSDataView::modified(DateTime evaluation_time) const {
