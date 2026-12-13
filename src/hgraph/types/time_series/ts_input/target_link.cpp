@@ -4,6 +4,7 @@
 #include "impl/target_link_structural_storage.h"
 #include "target_link_ops.h"
 #include "../ts_data/deferred_publish.h"
+#include "../ts_data/ownership.h"
 
 #include <hgraph/runtime/node.h>
 #include <hgraph/types/metadata/type_registry.h>
@@ -1223,6 +1224,11 @@ namespace hgraph::detail
 
     void TSInputTargetLinkState::notify(DateTime modified_time)
     {
+        if (owner != nullptr)
+        {
+            owner->invalidate_sampled_delta();
+            if (!detail::enclosing_slots_alive(owner->tracking.parent, modified_time)) { return; }
+        }
         // A retarget or in-place tail flush may have left active positions out
         // of range. Skip retries while a root growing list keeps a fixed or
         // smaller extent, and revisit waiting branches once it grows or after
@@ -1611,6 +1617,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkStructuralStorage::adopt_producer(ProducerMove &move)
     {
+        invalidate_sampled_delta();
         const auto time = move.time;
         const auto next = keyed_link_producer(target_view());
         if (next.same_as(producer)) { return; }
@@ -1788,6 +1795,7 @@ namespace hgraph::detail
             throw std::invalid_argument("Resampling a TSInput target requires an evaluation time");
         }
         if (!tracks_producer() || !producer_output().bound() || !producer_view().valid()) { return false; }
+        invalidate_sampled_delta();
         state_.sampled_binding = true;
         last_sample_time = modified_time;
         structural_ops_->publish_sampled_transition(*this, modified_time, true);
@@ -1886,6 +1894,7 @@ namespace hgraph::detail
         const bool adopts_declared_view = declared_view_.bound() && output.handle().same_as(declared_view_);
         if (!adopts_declared_view && !state_.target.same_as(target)) { clear_declared_source_view(); }
         if (tracked) { check_forwarding_cycle(*this, target); }
+        invalidate_sampled_delta();
         const auto previous_producer = producer_output();
         // A route change can happen inside the producer's own dispatch.
         // Re-registering its observers would lose the pending tick. Only
@@ -2006,6 +2015,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkStorage::detach_target(bool retain_structural_target, DateTime modified_time)
     {
+        invalidate_sampled_delta();
         structural_ops_->detach_target(*this, retain_structural_target, modified_time);
         last_sample_time = MIN_DT;
         unsubscribe_active_target();
@@ -2021,6 +2031,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkStorage::unbind_noexcept() noexcept
     {
+        invalidate_sampled_delta();
         clear_declared_source_view();
         last_sample_time = MIN_DT;
         structural_ops_->unbind_noexcept(*this);
@@ -2050,6 +2061,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkStorage::source_invalidated(const TSDataTracking *source) noexcept
     {
+        invalidate_sampled_delta();
         const bool tracked = tracks_producer();
         last_sample_time = MIN_DT;
         if (tracked) { unsubscribe_active_target(); }
@@ -2081,12 +2093,16 @@ namespace hgraph::detail
 
     void TSInputTargetLinkStorage::record_target_modified(DateTime modified_time)
     {
+        invalidate_sampled_delta();
+        if (!detail::enclosing_slots_alive(tracking.parent, modified_time)) { return; }
         if (!tracking.record_modified(modified_time)) { return; }
         tracking.parent.notify_child_modified(modified_time);
     }
 
     void TSInputTargetLinkStorage::record_target_withdrawal(DateTime modified_time)
     {
+        invalidate_sampled_delta();
+        if (!detail::enclosing_slots_alive(tracking.parent, modified_time)) { return; }
         if (!tracking.record_modified(modified_time))
         {
             // A producer tick earlier in this cycle may already have stamped
@@ -2374,6 +2390,12 @@ namespace hgraph::detail
             result.live_bytes += sizeof(TSInputTargetActiveNode);
             result.reserved_bytes += sizeof(TSInputTargetActiveNode);
             result += state_.active_root_node->dynamic_storage_metrics();
+        }
+        if (sampled_delta_ != nullptr)
+        {
+            result.live_bytes += sizeof(SampledDeltaCache);
+            result.reserved_bytes += sizeof(SampledDeltaCache);
+            result += sampled_delta_->delta.dynamic_storage_metrics();
         }
         return result;
     }

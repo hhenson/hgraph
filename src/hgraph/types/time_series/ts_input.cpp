@@ -518,6 +518,7 @@ namespace hgraph
             return binding;
         }
 
+        [[nodiscard]] bool fixed_migrated_schema(const TSValueTypeMetaData *schema) noexcept;
         [[nodiscard]] const MemoryUtils::StoragePlan &input_storage_plan(const TSEndpointSchema &endpoint_schema);
         [[nodiscard]] TSRoleTypeRef input_storage_type_for(const TSEndpointSchema         &endpoint_schema,
                                                            const MemoryUtils::StoragePlan &root_plan,
@@ -738,6 +739,7 @@ namespace hgraph
             SetValueOps                removed_set_ops{};
             IndexedValueOps            list_delta_bundle_ops{};
             ValueTypeRef               removed_set_binding{}, removed_owned_binding{}, modified_map_binding{};
+            TSRoleTypeRef              local_map_child_type{};
             ValueTypeRef               canonical_delta() const;
             std::size_t                candidate_count(const void *) const { return ordinal_keys.size(); }
             std::size_t                candidate(const void *, std::size_t i) const { return i; }
@@ -1386,7 +1388,16 @@ namespace hgraph
                                                                         const void *memory,
                                                                         std::size_t index)
         {
-            const auto type = input_value_storage_type(context, memory, index);
+            const auto *state = static_cast<const InputBindingContext *>(context);
+            if (index >= state->children.size()) { return nullptr; }
+            const auto &child = state->children[index];
+            const auto  kind  = child.input_type ? child.input_type.schema()->kind : TSTypeKind::TS;
+            const auto  type =
+                (child.target_link &&
+                 (kind == TSTypeKind::TSS || kind == TSTypeKind::TSD ||
+                  kind == TSTypeKind::TSL || kind == TSTypeKind::TSB))
+                    ? child.input_type
+                    : input_value_storage_type(context, memory, index);
             if (!type) { return nullptr; }
             const auto &ops = *type.ops();
             const auto *layout = ops.layout_impl(ops.context);
@@ -1654,12 +1665,28 @@ namespace hgraph
             return static_cast<const InputBindingContext *>(context)->delta.list().ordinal_key_binding;
         }
 
+        [[nodiscard]] const void *input_delta_map_value_for_slot(const void *context,
+                                                                 const void *memory,
+                                                                 std::size_t slot)
+        {
+            const auto *state = static_cast<const InputBindingContext *>(context);
+            const auto &delta = state->delta.list();
+            if (delta.local_map_child_type)
+            {
+                if (!input_child_modified_for_parent_time(context, memory, slot)) { return nullptr; }
+                const auto *child_data = advance(memory, state->children[slot].data_offset);
+                const auto  now        = input_tracking(context, memory)->last_modified_time;
+                return TSDataView{delta.local_map_child_type, child_data}.delta_value(now).data();
+            }
+            return input_child_delta_view(context, memory, slot).data();
+        }
+
         [[nodiscard]] const void *input_delta_map_value_at_index(const void *context,
                                                                  const void *memory,
                                                                  std::size_t index)
         {
             const auto *state = static_cast<const InputBindingContext *>(context);
-            return input_child_delta_view(context, memory, input_nth_modified_child(state, memory, index)).data();
+            return input_delta_map_value_for_slot(context, memory, input_nth_modified_child(state, memory, index));
         }
 
         [[nodiscard]] ValueTypeRef input_delta_map_value_binding(const void *context,
@@ -1686,7 +1713,7 @@ namespace hgraph
             {
                 return nullptr;
             }
-            return input_child_delta_view(context, memory, slot).data();
+            return input_delta_map_value_for_slot(context, memory, slot);
         }
 
         [[nodiscard]] ValueView input_delta_map_key_projector(const void *context,
@@ -2244,9 +2271,28 @@ namespace hgraph
                 delta.parent = context.get();
                 const auto *map_schema = delta_schema->fields[1].type;
                 delta.ordinal_key_binding = ValuePlanFactory::instance().type_for(map_schema->key_type);
-                delta.map_value_binding = context->children.empty()
-                                              ? realized_input_value_binding_for(map_schema->element_type)
-                                              : input_child_delta_binding(context.get(), nullptr, 0);
+                if (context->children.empty())
+                {
+                    delta.map_value_binding = realized_input_value_binding_for(map_schema->element_type);
+                }
+                else
+                {
+                    const auto &child0_schema = endpoint_schema.children()[0];
+                    if (!child0_schema.is_peered() && !context->children[0].local_storage &&
+                        (fixed_migrated_schema(child0_schema.schema()) || child0_schema.schema()->is_unbounded_tsl()))
+                    {
+                        const auto &child0_plan = input_storage_plan(child0_schema);
+                        delta.local_map_child_type =
+                            input_storage_type_for(child0_schema, child0_plan, 0, true, storage_role);
+                        const auto &local_ops    = delta.local_map_child_type.ops_ref();
+                        const auto *local_layout = local_ops.layout_impl(local_ops.context);
+                        delta.map_value_binding  = local_layout != nullptr ? local_layout->delta_binding : nullptr;
+                    }
+                    else
+                    {
+                        delta.map_value_binding = input_child_delta_binding(context.get(), nullptr, 0);
+                    }
+                }
                 if (delta.ordinal_key_binding == nullptr || delta.map_value_binding == nullptr)
                 {
                     throw std::logic_error("TSInput fixed-list delta bindings are not resolved");
@@ -3526,6 +3572,16 @@ namespace hgraph::ts_input_seams
 
     TSDataView input_child_delta_source(const void *context, const void *memory, std::size_t index) noexcept
     {
+        const auto *state = static_cast<const InputBindingContext *>(context);
+        if (memory != nullptr && index < state->children.size())
+        {
+            const auto &child = state->children[index];
+            if (child.target_link && child.input_type &&
+                child.input_type.schema()->kind != TSTypeKind::SIGNAL)
+            {
+                return {child.input_type, input_element_storage_memory(context, memory, index)};
+            }
+        }
         return input_indexed_child_view(context, memory, index);
     }
 

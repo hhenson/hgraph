@@ -294,6 +294,11 @@ namespace hgraph::ts_data_plan_factory_detail
 
             [[nodiscard]] std::size_t size() const noexcept { return size_; }
             [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+            [[nodiscard]] std::size_t replacement_capacity_for(std::size_t count) const noexcept
+            {
+                if (count <= capacity_) { return capacity_; }
+                return capacity_ == 0 ? std::max<std::size_t>(count, 4) : std::max(count, capacity_ * 2);
+            }
             [[nodiscard]] ValueTypeRef time_binding() const { return time_binding_; }
             [[nodiscard]] ValueTypeRef element_binding() const { return element_binding_; }
 
@@ -501,6 +506,90 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 if (size_ == 0) { return nullptr; }
                 return value_slot((head_ + size_ - 1) % capacity_);
+            }
+
+            template <typename FillFn>
+            void replace_from_fill(DateTime modified_time, std::size_t count, FillFn &&fill,
+                                   std::size_t minimum_capacity = 0)
+            {
+                const auto &value_plan       = element_plan();
+                const auto &time_plan_       = time_plan();
+                const auto  new_value_stride = align_up(value_plan.layout.size, value_plan.layout.alignment);
+                const auto  new_time_stride  = align_up(time_plan_.layout.size, time_plan_.layout.alignment);
+                const std::size_t target_capacity = std::max({capacity_, count, minimum_capacity});
+
+                std::byte  *new_value_bytes    = nullptr;
+                std::byte  *new_time_bytes     = nullptr;
+                std::size_t constructed_values = 0;
+                std::size_t constructed_times  = 0;
+
+                if (target_capacity > 0)
+                {
+                    if (target_capacity >
+                        std::numeric_limits<std::size_t>::max() / std::max(new_value_stride, new_time_stride))
+                    {
+                        throw std::length_error("TSW ring capacity exceeds the available address space");
+                    }
+                    new_value_bytes = static_cast<std::byte *>(
+                        ::operator new(new_value_stride * target_capacity,
+                                       std::align_val_t{value_plan.layout.alignment}));
+                }
+
+                auto rollback = make_scope_exit([&]() noexcept {
+                    for (std::size_t index = constructed_times; index > 0; --index)
+                    {
+                        time_plan_.destroy(new_time_bytes + (index - 1) * new_time_stride);
+                    }
+                    for (std::size_t index = constructed_values; index > 0; --index)
+                    {
+                        value_plan.destroy(new_value_bytes + (index - 1) * new_value_stride);
+                    }
+                    if (new_time_bytes != nullptr)
+                    {
+                        ::operator delete(new_time_bytes, std::align_val_t{time_plan_.layout.alignment});
+                    }
+                    if (new_value_bytes != nullptr)
+                    {
+                        ::operator delete(new_value_bytes, std::align_val_t{value_plan.layout.alignment});
+                    }
+                });
+
+                if (target_capacity > 0)
+                {
+                    new_time_bytes = static_cast<std::byte *>(
+                        ::operator new(new_time_stride * target_capacity,
+                                       std::align_val_t{time_plan_.layout.alignment}));
+                    for (std::size_t index = 0; index < count; ++index)
+                    {
+                        void *slot_value = new_value_bytes + index * new_value_stride;
+                        value_plan.default_construct(slot_value);
+                        ++constructed_values;
+                        fill(index, slot_value);
+                        validate_source(ValueView{element_binding_, slot_value});
+                        time_plan_.copy_construct(new_time_bytes + index * new_time_stride, &modified_time);
+                        ++constructed_times;
+                    }
+                }
+
+                const bool keep_retired = tick_.time == modified_time && tick_.retired();
+                WindowTick next_tick{.time  = modified_time,
+                                     .state = WindowTickState{WindowTickState::Replaced}};
+                if (count > 0) { next_tick.state.mark(WindowTickState::Added); }
+
+                // Non-throwing commit: retire/destroy the prior tick (whose
+                // OwnedRingRemoval destructor reads the old ring allocation)
+                // before clearing and deallocating that old ring.
+                invalidate_delta_projection();
+                if (keep_retired) { tick_.retire(); }
+                else { tick_ = std::move(next_tick); }
+                clear();
+                deallocate();
+                value_bytes_ = new_value_bytes;
+                time_bytes_  = new_time_bytes;
+                capacity_    = target_capacity;
+                size_        = constructed_values;
+                head_        = 0;
+                rollback.release();
             }
 
           protected:
@@ -2304,13 +2393,18 @@ namespace hgraph::ts_data_seams
                     throw std::length_error("TSW fixed window source exceeds the configured period");
                 }
             }
-            window.begin_replacement(modified_time);
-            for (std::size_t index = 0; index < count; ++index)
+            // Convert and validate every element into staged ring storage and
+            // commit non-throwingly (hgraph#2094).
+            std::size_t minimum_capacity = 0;
+            if constexpr (std::is_same_v<Storage, TimeTSWindowStorage>)
             {
-                Value element{window.element_binding()};
-                fill(fill_context, index, window.element_binding(), const_cast<void *>(element.view().data()));
-                window.push(element.view(), modified_time);
+                minimum_capacity = window.replacement_capacity_for(count);
             }
+            const auto element_binding = window.element_binding();
+            window.replace_from_fill(
+                modified_time, count,
+                [&](std::size_t index, void *slot_value) { fill(fill_context, index, element_binding, slot_value); },
+                minimum_capacity);
         }
 
         template <typename Storage>

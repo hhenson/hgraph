@@ -357,3 +357,82 @@ def test_fixed_window_departure_copies_keep_their_original_values_and_times_afte
         [{"value": value, "time": hg.MIN_ST + offset * hg.MIN_TD}]
         for offset, value in enumerate((10, 20, 30, 40))
     ]
+
+
+def test_failed_python_window_replacement_leaves_published_contents_intact():
+    import pytest
+
+    def _run(size, min_size):
+        window_tp = hg.TSW[int, size, min_size]
+        window_out_tp = hg.TSW_OUT[int, size, min_size]
+
+        @hg.compute_node
+        def producer(cmd: hg.TS[str], _output: window_out_tp = None) -> window_tp:
+            if cmd.value == "seed":
+                _output.replace_samples([1, 2])
+            elif cmd.value == "bad_type":
+                with pytest.raises((TypeError, RuntimeError)):
+                    _output.value = [9, "bad"]
+            elif cmd.value == "bad_none":
+                with pytest.raises((TypeError, RuntimeError, ValueError)):
+                    _output.replace_samples([9, None])
+            elif cmd.value == "valid":
+                _output.replace_samples([5, 6])
+
+        @hg.compute_node(valid=("w",))
+        def observe(w: window_tp, probe: hg.SIGNAL) -> hg.TS[tuple[int, ...]]:
+            return tuple(w.value)
+
+        @hg.graph
+        def app(cmd: hg.TS[str], probe: hg.SIGNAL) -> hg.TS[tuple[int, ...]]:
+            return observe(producer(cmd), probe)
+
+        assert hg.eval_node(
+            app,
+            ["seed", "bad_type", "bad_none", "valid"],
+            [True, True, True, True],
+            __end_time__=hg.MIN_ST + 4 * hg.MIN_TD,
+        ) == [(1, 2), (1, 2), (1, 2), (5, 6)]
+
+    _run(hg.WindowSize[3], hg.WindowSize[1])
+    _run(hg.WindowSize[10 * hg.MIN_TD], hg.WindowSize[hg.MIN_TD])
+
+
+def test_sampled_collection_children_keep_delta_values_in_tsl_and_tsb_deltas():
+    class PairSchema(hg.TimeSeriesSchema):
+        a: hg.TSL[hg.TS[int], hg.Size[2]]
+        b: hg.TS[int]
+
+    @hg.compute_node(valid=("items", "bundle"))
+    def read_deltas(
+        items: hg.TSL[hg.TSL[hg.TS[int], hg.Size[2]], hg.Size[2]],
+        bundle: hg.TSB[PairSchema],
+    ) -> hg.TS[tuple[object, object]]:
+        return (items.delta_value, bundle.delta_value)
+
+    @hg.graph
+    def app(
+        select_right: hg.TS[bool],
+        left: hg.TSL[hg.TS[int], hg.Size[2]],
+        right: hg.TSL[hg.TS[int], hg.Size[2]],
+        sibling: hg.TSL[hg.TS[int], hg.Size[2]],
+        sibling_scalar: hg.TS[int],
+    ) -> hg.TS[tuple[object, object]]:
+        selected = hg.if_then_else(select_right, right, left)
+        items = hg.TSL.from_ts(selected, sibling)
+        bundle = hg.TSB[PairSchema].from_ts(a=selected, b=sibling_scalar)
+        return read_deltas(items, bundle)
+
+    out = hg.eval_node(
+        app,
+        [False, True],
+        [(1, 2)],
+        [(10, 20), {0: 11}],
+        [(3, 4), (5, 6), (9, 10)],
+        [7, 8],
+    )
+    assert out == [
+        ({0: {0: 1, 1: 2}, 1: {0: 3, 1: 4}}, {"a": {0: 1, 1: 2}, "b": 7}),
+        ({0: {0: 11, 1: 20}, 1: {0: 5, 1: 6}}, {"a": {0: 11, 1: 20}, "b": 8}),
+        ({1: {0: 9, 1: 10}}, None),
+    ]

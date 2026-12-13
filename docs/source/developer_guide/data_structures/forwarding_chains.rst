@@ -205,14 +205,11 @@ its lifetime:
   the cycle after the removal, a saved ``REF`` to such a link reads invalid
   even while its producer lives on (`TS-23`_, `REF-EXPIRES`_; hgraph#2065).
   The check walks the link's container nesting, not the chain of links, so
-  it does not change P10.
-
-  *Known limitation* (hgraph#2119): `TS-11`_ keeps a removed child
-  readable for the rest of its removal cycle, but removing a from-``REF``
-  dictionary slot stops its link child at once (``TSDProxy::on_slot_removed``
-  calls ``stop_owned_ts_data_tree``), so the removed child already reads
-  unbound and invalid within the removal cycle. The next-cycle expiry above
-  is unaffected.
+  it does not change P10. Removing a from-``REF`` dictionary slot leaves its
+  child link bound through the removal cycle so `TS-11`_ reads still see it;
+  the link is stopped when the slot is re-inserted or erased, and
+  ``TSParentLink::notify_child_modified_slow`` rejects later-cycle producer
+  ticks against ``child_alive_at``.
 
 Two use-after-free shapes are required cases under ASan: a chain three links
 deep whose producer is destroyed, and a link that is stopped and whose

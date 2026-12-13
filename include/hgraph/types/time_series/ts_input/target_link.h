@@ -2,6 +2,7 @@
 #define HGRAPH_CPP_TS_INPUT_TARGET_LINK_H
 
 #include <hgraph/types/time_series/ts_data.h>
+#include <hgraph/types/value/value.h>
 #include <hgraph/types/time_series/ts_output/base_view.h>
 #include <hgraph/types/time_series/ts_input/resolved_observation.h>
 #include <hgraph/types/time_series/ts_input/target_link_structural_state.h>
@@ -263,6 +264,16 @@ namespace hgraph::detail
         // when both happen at the same time on a fixed collection.
         DateTime last_sample_time{MIN_DT};
         TSInputTargetLinkState state_;
+
+        struct SampledDeltaCache
+        {
+            DateTime time{MIN_DT};
+            Value    delta{};
+        };
+
+        mutable std::unique_ptr<SampledDeltaCache> sampled_delta_{};
+
+        void invalidate_sampled_delta() const noexcept { sampled_delta_.reset(); }
 
       private:
         friend struct TSInputTargetLinkStructuralStorage;

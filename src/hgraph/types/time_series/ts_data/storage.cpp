@@ -22,6 +22,22 @@ namespace hgraph
             }
         }
 
+        bool enclosing_slots_alive(TSParentLink parent, DateTime time) noexcept
+        {
+            if (time == MIN_DT) { return true; }
+            while (parent.has_ts_data_parent())
+            {
+                const TSDataView owner{parent.parent_storage_type(), parent.parent_data()};
+                if (parent.child_id != TS_DATA_NO_CHILD_ID &&
+                    !parent_slot_alive(owner, parent.child_id, time))
+                {
+                    return false;
+                }
+                parent = owner.parent_link();
+            }
+            return true;
+        }
+
         bool ts_data_enclosing_slots_alive(const TSDataView &endpoint, DateTime time) noexcept
         {
             const auto &endpoint_ops = endpoint.ops();
@@ -29,13 +45,7 @@ namespace hgraph
             auto parent = ownership != nullptr && ownership->lifetime_parent != nullptr
                               ? *ownership->lifetime_parent(endpoint_ops.context, endpoint.data())
                               : endpoint.parent_link();
-            while (parent.has_ts_data_parent())
-            {
-                const TSDataView owner{parent.parent_storage_type(), parent.parent_data()};
-                if (!parent_slot_alive(owner, parent.child_id, time)) { return false; }
-                parent = owner.parent_link();
-            }
-            return true;
+            return enclosing_slots_alive(parent, time);
         }
 
         bool ts_data_alive_at(TSDataView endpoint, DateTime time) noexcept

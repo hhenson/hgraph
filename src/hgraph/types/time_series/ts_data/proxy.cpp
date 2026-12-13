@@ -1812,6 +1812,7 @@ namespace hgraph
             const auto modified_time = current_lifecycle_time(slot);
             // The retained reference can be rewritten after this eager build,
             // with the source's once-per-time wake already consumed by removal.
+            detail::stop_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
             if (child_refresh_ == TSDProxyChildRefresh::OnChildTick) { pending_slots_[slot] |= RecheckPending; }
             static_cast<void>(retry_pending_child_at_slot(slot, modified_time));
             mark_modified(modified_time);
@@ -1831,7 +1832,6 @@ namespace hgraph
         pending_slots_.erase(slot);
         if (has_child(slot))
         {
-            detail::stop_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
             if (slot >= built_times_.size()) { built_times_.resize(slot + 1, MIN_DT); }
             built_times_[slot] = MAX_DT;
         }
@@ -1851,7 +1851,10 @@ namespace hgraph
         pending_slots_.erase(slot);
         if (slot < source_children_.size()) { source_children_[slot].reset(); }
         if (values_.has_slot(slot))
+        {
+            detail::stop_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
             detail::invalidate_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
+        }
         if (slot < built_times_.size()) { built_times_[slot] = MIN_DT; }
         slot_observers_.notify_erase(slot);
         key_adapter_.invalidate_slot(slot);
@@ -1871,7 +1874,10 @@ namespace hgraph
         for (std::size_t slot = 0; slot < values_.slot_capacity(); ++slot)
         {
             if (values_.has_slot(slot))
+            {
+                detail::stop_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
                 detail::invalidate_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
+            }
         }
         built_times_.assign(built_times_.size(), MIN_DT);
         slot_observers_.notify_clear();
