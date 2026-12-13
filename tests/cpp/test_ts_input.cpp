@@ -4105,8 +4105,10 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     const auto *ts_int        = registry.ts(integer);
     const auto *list          = registry.tsl(ts_int, 2);
     const auto *outer_list    = registry.tsl(list, 2);
-    const auto  outer_schema  = TSEndpointSchema::non_peered_list(outer_list, TSEndpointSchema::peered(list));
-    const auto &outer_builder = TSInputBuilderFactory::checked_builder_for(*outer_list, outer_schema);
+    const auto *outer_root    = registry.tsb("TargetLinkOuterRoot2089", {{"items", outer_list}});
+    const auto  outer_schema  = TSEndpointSchema::non_peered(
+        outer_root, {TSEndpointSchema::non_peered_list(outer_list, TSEndpointSchema::peered(list))});
+    const auto &outer_builder = TSInputBuilderFactory::checked_builder_for(*outer_root, outer_schema);
 
     TSOutput       producer{*list};
     TSInput        outer_a{outer_builder};
@@ -4130,7 +4132,8 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     set_item(producer, 0, 10, t1);
     {
         auto oa_view = outer_a.view(nullptr, t1);
-        auto oa_list = oa_view.as_list();
+        auto oa_bund = oa_view.as_bundle();
+        auto oa_list = oa_bund.field("items").as_list();
         oa_list[0].bind_output_sampled(producer.view(t1), t1);
     }
 
@@ -4138,7 +4141,7 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     const Value k1{Int{1}};
     {
         const auto d1      = outer_a.view(nullptr, t1).delta_value();
-        const auto mod_map = d1.as_indexed().at(1).as_map().at(k0.view()).as_indexed().at(1).as_map();
+        const auto mod_map = d1.as_indexed().at(0).as_indexed().at(1).as_map().at(k0.view()).as_indexed().at(1).as_map();
         REQUIRE(mod_map.contains(k0.view()));
         CHECK(mod_map.at(k0.view()).checked_as<Int>() == 10);
         REQUIRE(mod_map.contains(k1.view()));
@@ -4148,7 +4151,7 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     set_item(producer, 1, 20, t1);
     {
         const auto d2      = outer_a.view(nullptr, t1).delta_value();
-        const auto mod_map = d2.as_indexed().at(1).as_map().at(k0.view()).as_indexed().at(1).as_map();
+        const auto mod_map = d2.as_indexed().at(0).as_indexed().at(1).as_map().at(k0.view()).as_indexed().at(1).as_map();
         REQUIRE(mod_map.contains(k0.view()));
         CHECK(mod_map.at(k0.view()).checked_as<Int>() == 10);
         REQUIRE(mod_map.contains(k1.view()));
@@ -4160,12 +4163,13 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     TSInput outer_t2{outer_builder};
     {
         auto t2_view = outer_t2.view(nullptr, t2);
-        auto t2_list = t2_view.as_list();
+        auto t2_bund = t2_view.as_bundle();
+        auto t2_list = t2_bund.field("items").as_list();
         t2_list[0].bind_output_sampled(producer.view(t2), t2);
     }
     const auto before_cache = outer_t2.dynamic_storage_metrics();
     const auto d_sampled_t2 = outer_t2.view(nullptr, t2).delta_value();
-    const auto a_entry      = d_sampled_t2.as_indexed().at(1).as_map().at(k0.view());
+    const auto a_entry      = d_sampled_t2.as_indexed().at(0).as_indexed().at(1).as_map().at(k0.view());
     REQUIRE(a_entry.as_indexed().at(1).as_map().size() == 2);
     const auto after_cache = outer_t2.dynamic_storage_metrics();
     CHECK(after_cache.live_bytes > before_cache.live_bytes);
@@ -4178,15 +4182,20 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     TSInput             outer_b{outer_builder};
     TSOutput            other_producer{*list};
     RecordingNotifiable obs_b;
-    outer_b.view(&obs_b, t2).make_active();
+    {
+        auto ob_act = outer_b.view(&obs_b, t2);
+        auto ob_b   = ob_act.as_bundle();
+        ob_b.field("items").make_active();
+    }
     {
         auto ob_view = outer_b.view(nullptr, t2);
-        auto ob_list = ob_view.as_list();
+        auto ob_bund = ob_view.as_bundle();
+        auto ob_list = ob_bund.field("items").as_list();
         ob_list[0].bind_output(other_producer.view(t2));
     }
     set_item(other_producer, 0, 1, t2);
     const auto outer_b_delta = outer_b.view(nullptr, t2).delta_value();
-    const auto b_entry       = outer_b_delta.as_indexed().at(1).as_map().at(k0.view());
+    const auto b_entry       = outer_b_delta.as_indexed().at(0).as_indexed().at(1).as_map().at(k0.view());
     CHECK(a_entry.compare(b_entry) == std::partial_ordering::greater);
     CHECK(a_entry.compare(a_entry) == std::partial_ordering::equivalent);
 }
