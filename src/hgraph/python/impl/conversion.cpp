@@ -197,7 +197,7 @@ namespace hgraph::python_bridge
         // ``view.modified()`` already checked the output stamp and forwarding
         // validity; dispatch directly through the endpoint's erased delta op so
         // live ticks do not re-scan sparse producers via ``TSDataView::modified()``.
-        const auto  data  = view.data_view();
+        const auto &data  = view.data_view();
         const auto &table = data.ops();
         return take(table.delta_to_python_impl(table.context, data.data(), view.evaluation_time()));
     }
