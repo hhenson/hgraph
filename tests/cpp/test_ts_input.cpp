@@ -4152,11 +4152,20 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     set_item(producer, 1, 20, t1);
     {
         const auto d2      = outer_a.view(nullptr, t1).delta_value();
-        const auto mod_map = d2.as_indexed().at(0).as_indexed().at(1).as_map().at(k0.view()).as_indexed().at(1).as_map();
+        const auto entry   = d2.as_indexed().at(0).as_indexed().at(1).as_map().at(k0.view());
+        const auto f0      = entry.as_indexed().at(0);
+        const auto f1      = entry.as_indexed().at(1);
+        const auto mod_map = f1.as_map();
+        const auto v0      = mod_map.at(k0.view());
+        const auto v1      = mod_map.at(k1.view());
+        // Repeated reads and self-comparison on the same-cycle path must keep
+        // previously borrowed projections alive.
+        CHECK(entry.compare(entry) == std::partial_ordering::equivalent);
+        CHECK(f0.equals(entry.as_indexed().at(0)));
         REQUIRE(mod_map.contains(k0.view()));
-        CHECK(mod_map.at(k0.view()).checked_as<Int>() == 10);
+        CHECK(v0.checked_as<Int>() == 10);
         REQUIRE(mod_map.contains(k1.view()));
-        CHECK(mod_map.at(k1.view()).checked_as<Int>() == 20);
+        CHECK(v1.checked_as<Int>() == 20);
     }
 
     // Finding 8: sampling at t2 (after producer's last_modified_time t1) caches
@@ -4222,4 +4231,179 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     const auto outer_b_eq_delta = outer_b_eq.view(nullptr, t2).delta_value();
     const auto b_entry_eq       = outer_b_eq_delta.as_indexed().at(0).as_indexed().at(1).as_map().at(k0.view());
     CHECK(a_entry.compare(b_entry_eq) == std::partial_ordering::equivalent);
+}
+
+TEST_CASE("Mixed-topology fixed TSL supports direct delta lookup and iteration in both orders",
+          "[ts_input][delta][hgraph#2089]")
+{
+    using namespace hgraph;
+    auto       &registry   = TypeRegistry::instance();
+    const auto *integer    = registry.register_scalar<Int>("int");
+    const auto *ts_int     = registry.ts(integer);
+    const auto *pair_list  = registry.tsl(ts_int, 2);
+    const auto *outer_list = registry.tsl(pair_list, 2);
+
+    const auto peered_child    = TSEndpointSchema::peered(pair_list);
+    const auto assembled_child = TSEndpointSchema::non_peered_list(pair_list, TSEndpointSchema::peered(ts_int));
+
+    const auto set_scalar = [](TSOutput &out, Int val, DateTime time) {
+        auto view = out.view(time);
+        auto mut  = view.begin_mutation(time);
+        REQUIRE(mut.copy_value_from(Value{val}.view()));
+    };
+    const auto set_pair_item = [](TSOutput &target, std::size_t index, Int val, DateTime time) {
+        auto view = target.view(time);
+        auto l    = view.as_list();
+        auto mut  = l[index].begin_mutation(time);
+        REQUIRE(mut.copy_value_from(Value{val}.view()));
+    };
+
+    const DateTime t0 = MIN_ST;
+    const DateTime t1 = MIN_ST + MIN_TD;
+    const DateTime t2 = MIN_ST + 2 * MIN_TD;
+    const Value    k0{Int{0}};
+    const Value    k1{Int{1}};
+
+    for (const bool peered_first : {true, false})
+    {
+        const auto *root_schema = registry.tsb(
+            peered_first ? "MixedFixedListRootPeeredFirst2089" : "MixedFixedListRootAssembledFirst2089",
+            {{"items", outer_list}});
+        const auto mixed_list_schema = peered_first
+                                           ? TSEndpointSchema::non_peered(
+                                                 outer_list, {peered_child, assembled_child})
+                                           : TSEndpointSchema::non_peered(
+                                                 outer_list, {assembled_child, peered_child});
+        const auto root_endpoint = TSEndpointSchema::non_peered(root_schema, {mixed_list_schema});
+        const auto &builder =
+            TSInputBuilderFactory::checked_builder_for(*root_schema, root_endpoint);
+
+        TSInput             input{builder};
+        TSOutput            peered_out{*pair_list};
+        TSOutput            elem0_out{*ts_int};
+        TSOutput            elem1_out{*ts_int};
+        RecordingNotifiable observer;
+
+        {
+            auto act  = input.view(&observer, t0);
+            auto bund = act.as_bundle();
+            bund.field("items").make_active();
+        }
+        const std::size_t peered_idx    = peered_first ? 0 : 1;
+        const std::size_t assembled_idx = peered_first ? 1 : 0;
+        {
+            auto view      = input.view(nullptr, t0);
+            auto bund      = view.as_bundle();
+            auto items_v   = bund.field("items");
+            auto items     = items_v.as_list();
+            items[peered_idx].bind_output(peered_out.view(t0));
+            auto assembled_v = items[assembled_idx];
+            auto assembled   = assembled_v.as_list();
+            assembled[0].bind_output(elem0_out.view(t0));
+            assembled[1].bind_output(elem1_out.view(t0));
+        }
+
+        // Cycle 1: only slot 0 ticks.
+        if (peered_first)
+        {
+            set_pair_item(peered_out, 0, 11, t0);
+            set_pair_item(peered_out, 1, 22, t0);
+        }
+        else
+        {
+            set_scalar(elem0_out, 11, t0);
+            set_scalar(elem1_out, 22, t0);
+        }
+        {
+            const auto d0      = input.view(nullptr, t0).delta_value();
+            const auto mod_map = d0.as_indexed().at(0).as_indexed().at(1).as_map();
+            REQUIRE(mod_map.size() == 1);
+            REQUIRE(mod_map.contains(k0.view()));
+            CHECK_FALSE(mod_map.contains(k1.view()));
+            const auto slot0_map = mod_map.at(k0.view()).as_indexed().at(1).as_map();
+            CHECK(slot0_map.at(k0.view()).checked_as<Int>() == 11);
+            CHECK(slot0_map.at(k1.view()).checked_as<Int>() == 22);
+
+            std::vector<std::pair<Int, std::pair<Int, Int>>> iterated;
+            for (const auto [key, val] : mod_map.entries())
+            {
+                const auto inner = val.as_indexed().at(1).as_map();
+                iterated.emplace_back(key.checked_as<Int>(),
+                                      std::pair<Int, Int>{inner.at(k0.view()).checked_as<Int>(),
+                                                          inner.at(k1.view()).checked_as<Int>()});
+            }
+            REQUIRE(iterated.size() == 1);
+            CHECK(iterated[0] == std::pair<Int, std::pair<Int, Int>>{0, {11, 22}});
+        }
+
+        // Cycle 2: only slot 1 ticks.
+        if (peered_first)
+        {
+            set_scalar(elem0_out, 33, t1);
+            set_scalar(elem1_out, 44, t1);
+        }
+        else
+        {
+            set_pair_item(peered_out, 0, 33, t1);
+            set_pair_item(peered_out, 1, 44, t1);
+        }
+        {
+            const auto d1      = input.view(nullptr, t1).delta_value();
+            const auto mod_map = d1.as_indexed().at(0).as_indexed().at(1).as_map();
+            REQUIRE(mod_map.size() == 1);
+            CHECK_FALSE(mod_map.contains(k0.view()));
+            REQUIRE(mod_map.contains(k1.view()));
+            const auto slot1_map = mod_map.at(k1.view()).as_indexed().at(1).as_map();
+            CHECK(slot1_map.at(k0.view()).checked_as<Int>() == 33);
+            CHECK(slot1_map.at(k1.view()).checked_as<Int>() == 44);
+
+            std::vector<std::pair<Int, std::pair<Int, Int>>> iterated;
+            for (const auto [key, val] : mod_map.entries())
+            {
+                const auto inner = val.as_indexed().at(1).as_map();
+                iterated.emplace_back(key.checked_as<Int>(),
+                                      std::pair<Int, Int>{inner.at(k0.view()).checked_as<Int>(),
+                                                          inner.at(k1.view()).checked_as<Int>()});
+            }
+            REQUIRE(iterated.size() == 1);
+            CHECK(iterated[0] == std::pair<Int, std::pair<Int, Int>>{1, {33, 44}});
+        }
+
+        // Cycle 3: both slots tick and are held simultaneously by direct lookup
+        // alongside entries()/values() iteration.
+        set_pair_item(peered_out, 0, 55, t2);
+        set_pair_item(peered_out, 1, 66, t2);
+        set_scalar(elem0_out, 77, t2);
+        set_scalar(elem1_out, 88, t2);
+        {
+            const auto d2      = input.view(nullptr, t2).delta_value();
+            const auto mod_map = d2.as_indexed().at(0).as_indexed().at(1).as_map();
+            REQUIRE(mod_map.size() == 2);
+            const auto v0 = mod_map.at(k0.view());
+            const auto v1 = mod_map.at(k1.view());
+            CHECK(v0.compare(v0) == std::partial_ordering::equivalent);
+            CHECK(v1.compare(v1) == std::partial_ordering::equivalent);
+            const auto m0 = v0.as_indexed().at(1).as_map();
+            const auto m1 = v1.as_indexed().at(1).as_map();
+            CHECK(m0.at(k0.view()).checked_as<Int>() == (peered_first ? 55 : 77));
+            CHECK(m0.at(k1.view()).checked_as<Int>() == (peered_first ? 66 : 88));
+            CHECK(m1.at(k0.view()).checked_as<Int>() == (peered_first ? 77 : 55));
+            CHECK(m1.at(k1.view()).checked_as<Int>() == (peered_first ? 88 : 66));
+
+            std::vector<std::pair<Int, Int>> iter_vals;
+            for (const auto val : mod_map.values())
+            {
+                const auto inner = val.as_indexed().at(1).as_map();
+                iter_vals.emplace_back(inner.at(k0.view()).checked_as<Int>(),
+                                       inner.at(k1.view()).checked_as<Int>());
+            }
+            REQUIRE(iter_vals.size() == 2);
+            CHECK(iter_vals[0] == (peered_first ? std::pair<Int, Int>{55, 66} : std::pair<Int, Int>{77, 88}));
+            CHECK(iter_vals[1] == (peered_first ? std::pair<Int, Int>{77, 88} : std::pair<Int, Int>{55, 66}));
+
+            const auto metrics = input.dynamic_storage_metrics();
+            CHECK(metrics.live_bytes > 0);
+            CHECK(metrics.reserved_bytes >= metrics.live_bytes);
+        }
+    }
 }

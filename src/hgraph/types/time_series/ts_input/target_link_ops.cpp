@@ -276,8 +276,9 @@ namespace hgraph::detail
                 return target.delta_value(evaluation_time);
             }
 
-            if (link.sampled_delta_ != nullptr && link.sampled_delta_->time == evaluation_time &&
-                (!target.valid() || target.last_modified_time() < evaluation_time))
+            const bool cache_current =
+                link.sampled_delta_ != nullptr && link.sampled_delta_->time == evaluation_time;
+            if (cache_current && (!target.valid() || target.last_modified_time() < evaluation_time))
             {
                 return link.sampled_delta_->delta.view();
             }
@@ -289,9 +290,7 @@ namespace hgraph::detail
             {
                 if (memory == nullptr)
                 {
-                    return link.sampled_delta_ != nullptr && link.sampled_delta_->time == evaluation_time
-                               ? link.sampled_delta_->delta.view()
-                               : ValueView{};
+                    return cache_current ? link.sampled_delta_->delta.view() : ValueView{};
                 }
                 if (!state.link_type)
                 {
@@ -307,6 +306,14 @@ namespace hgraph::detail
             else
             {
                 return {};
+            }
+
+            // Keep the cached sampled snapshot stable across repeated reads
+            // when the producer state has not changed (e.g., self-comparison or
+            // sibling field reads borrowing the cached delta).
+            if (cache_current && link.sampled_delta_->delta.view().equals(captured.view()))
+            {
+                return link.sampled_delta_->delta.view();
             }
 
             link.sampled_delta_ = std::make_unique<TSInputTargetLinkStorage::SampledDeltaCache>(

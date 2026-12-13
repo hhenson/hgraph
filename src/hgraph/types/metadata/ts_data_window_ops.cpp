@@ -576,9 +576,12 @@ namespace hgraph::ts_data_plan_factory_detail
                                      .state = WindowTickState{WindowTickState::Replaced}};
                 if (count > 0) { next_tick.state.mark(WindowTickState::Added); }
 
-                // Non-throwing commit: release the prior ring only after every
-                // allocation, element conversion, and tick record is staged.
+                // Non-throwing commit: retire/destroy the prior tick (whose
+                // OwnedRingRemoval destructor reads the old ring allocation)
+                // before clearing and deallocating that old ring.
                 invalidate_delta_projection();
+                if (keep_retired) { tick_.retire(); }
+                else { tick_ = std::move(next_tick); }
                 clear();
                 deallocate();
                 value_bytes_ = new_value_bytes;
@@ -586,8 +589,6 @@ namespace hgraph::ts_data_plan_factory_detail
                 capacity_    = target_capacity;
                 size_        = constructed_values;
                 head_        = 0;
-                if (keep_retired) { tick_.retire(); }
-                else { tick_ = std::move(next_tick); }
                 rollback.release();
             }
 

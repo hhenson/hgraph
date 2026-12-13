@@ -2280,3 +2280,83 @@ TEST_CASE("TSW window_replace stages copy-only and throwing lifecycles without c
         CHECK(w_updated.at(2).checked_as<CopyOnlyInt>() == CopyOnlyInt{50});
     }
 }
+
+TEST_CASE("TSW window_replace disposes retained OwnedRingRemoval before freeing rolled ring",
+          "[ts_output][window][hgraph#2094]")
+{
+    using namespace hgraph;
+
+    auto       &registry      = TypeRegistry::instance();
+    const auto *str_meta      = registry.register_scalar<std::string>("string");
+    const auto *rolled_schema = registry.tsw(str_meta, 2, 1);
+
+    TSOutput       output{*rolled_schema};
+    const DateTime t0 = MIN_ST;
+    const DateTime t1 = MIN_ST + MIN_TD;
+    const DateTime t2 = MIN_ST + 2 * MIN_TD;
+    const DateTime t3 = MIN_ST + 3 * MIN_TD;
+    const DateTime t4 = MIN_ST + 4 * MIN_TD;
+    const DateTime t5 = MIN_ST + 5 * MIN_TD;
+    const DateTime t6 = MIN_ST + 6 * MIN_TD;
+
+    const auto push_str = [&](DateTime time, std::string text) {
+        auto        view   = output.view(time);
+        auto        window = view.as_window();
+        auto        mut    = window.begin_mutation(time);
+        const Value val{std::move(text)};
+        mut.push(val.view());
+    };
+
+    const auto invoke_replace = [&](DateTime time, std::vector<std::string> items) {
+        auto        out_view = output.view(time);
+        auto        mut      = out_view.begin_mutation(time);
+        const auto &view     = out_view.data_view();
+        static_cast<void>(mut);
+        const auto fill = +[](void *ctx, std::size_t idx, ValueTypeRef, void *dst) {
+            const auto *src = static_cast<const std::vector<std::string> *>(ctx);
+            *static_cast<std::string *>(dst) = (*src)[idx];
+        };
+        ts_data_seams::window_replace(view.ops().context, const_cast<void *>(view.data()), time,
+                                      items.size(), fill, &items);
+    };
+
+    // Fill fixed period=2 and roll once so OwnedRingRemoval retains the departed
+    // element inside the old ring buffer.
+    push_str(t0, "alpha_long_owned_str_0001");
+    push_str(t1, "beta_long_owned_str_0002");
+    push_str(t2, "gamma_long_owned_str_0003");
+    {
+        auto       wv = output.view(t2);
+        const auto w  = wv.as_window();
+        REQUIRE(w.size() == 2);
+        CHECK(w.at(0).checked_as<std::string>() == "beta_long_owned_str_0002");
+        CHECK(w.at(1).checked_as<std::string>() == "gamma_long_owned_str_0003");
+    }
+
+    // Replace while OwnedRingRemoval is still retained in tick_.
+    invoke_replace(t3, {"delta_long_owned_str_0004", "epsilon_long_owned_str_0005"});
+    {
+        auto       wv = output.view(t3);
+        const auto w  = wv.as_window();
+        REQUIRE(w.size() == 2);
+        CHECK(w.at(0).checked_as<std::string>() == "delta_long_owned_str_0004");
+        CHECK(w.at(1).checked_as<std::string>() == "epsilon_long_owned_str_0005");
+    }
+
+    // Roll once more and replace with an empty sequence while the departure is retained.
+    push_str(t4, "zeta_long_owned_str_0006");
+    invoke_replace(t5, {});
+    {
+        auto       wv = output.view(t5);
+        const auto w  = wv.as_window();
+        CHECK(w.size() == 0);
+    }
+
+    push_str(t6, "eta_long_owned_str_0007");
+    {
+        auto       wv = output.view(t6);
+        const auto w  = wv.as_window();
+        REQUIRE(w.size() == 1);
+        CHECK(w.at(0).checked_as<std::string>() == "eta_long_owned_str_0007");
+    }
+}
