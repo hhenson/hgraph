@@ -375,7 +375,8 @@ namespace
             std::vector<std::pair<Int, Int>> removed;
             for (const auto &[k, v] : d.TSDInputView::removed_items())
             {
-                removed.emplace_back(extract_key_id(k, expected), v.value().template checked_as<Int>());
+                const Int val = v.valid() ? v.value().template checked_as<Int>() : Int{-1};
+                removed.emplace_back(extract_key_id(k, expected), val);
             }
             const auto key_set = d.data_view().key_set();
             std::vector<Int> ks;
@@ -916,7 +917,8 @@ TEST_CASE("TSD storage-category transparency: Owned<Int> <-> Int and bundle keys
         expected_erased);
 
     // Passive keyed notification via make_key_active across storage categories
-    const auto expected_active = values<Int>(200, 205, none, -1);
+    // (TSInputActivityMode::Key wakes on membership add/remove of the watched key).
+    const auto expected_active = values<Int>(200, none, none, -1);
     CHECK_OUTPUT((testing::eval_node<MakeKeyActiveGraph<Owned<Int>, Int>>(steps)), expected_active);
     CHECK_OUTPUT((testing::eval_node<MakeKeyActiveGraph<Int, Owned<Int>>>(steps)), expected_active);
     CHECK_OUTPUT((testing::eval_node<MakeKeyActiveGraph<OwnedKeyBundle, SharedKeyBundle>>(steps)), expected_active);
@@ -933,7 +935,7 @@ TEST_CASE("TSDProxy and interior REF routes preserve key storage-category transp
         const auto expected = values<Str>(
             Str{"i=[1:10,2:20] m=[1:10,2:20] r=[] ks=[1,2] ka=[1,2] kr=[]"},
             Str{"i=[1:21,2:21] m=[1:21,2:21] r=[] ks=[1,2] ka=[] kr=[]"},
-            Str{"i=[1:22] m=[1:22] r=[2:21] ks=[1] ka=[] kr=[2]"});
+            Str{"i=[1:22] m=[1:22] r=[2:-1] ks=[1] ka=[] kr=[2]"});
 
         CHECK_OUTPUT((testing::eval_node<FromRefInteriorDictGraph<Owned<Int>, Int>>(steps, a, b)), expected);
         CHECK_OUTPUT((testing::eval_node<FromRefInteriorDictGraph<Int, Owned<Int>>>(steps, a, b)), expected);

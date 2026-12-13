@@ -1630,7 +1630,11 @@ namespace hgraph
             if (!owner.subscribed_ || owner.source_suspended_) { return; }
             // Wake only lookups for this reference position. Their later read
             // reconciles the binding after all publications for the cycle.
-            owner.key_set_tracking_.observers.notify_key(owner.source_dict().key_at_slot(slot), time);
+            ConvertedKeyView converted;
+            if (owner.key_adapter_.convert_notification(converted, owner.source_dict().key_at_slot(slot)))
+            {
+                owner.key_set_tracking_.observers.notify_key(converted.view, time);
+            }
         }
         void source_invalidated(const TSDataTracking *) noexcept override { observed.reset(); }
         TSDProxy &owner;

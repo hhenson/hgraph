@@ -247,7 +247,8 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] const void *key_at_slot(std::size_t slot) const { return keys_[slot]; }
             [[nodiscard]] std::size_t find_slot(const ValueView &key) const
             {
-                if (key.binding() == key_binding_)
+                if (key.binding() == key_binding_ ||
+                    !key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
                 {
                     const auto slot = keys_.find_slot(key);
                     return slot == KeySlotStore::npos ? TS_DATA_NO_CHILD_ID : slot;
@@ -260,7 +261,8 @@ namespace hgraph::ts_data_plan_factory_detail
             /** Live or removed-and-awaiting-erase. */
             [[nodiscard]] std::size_t find_stored_slot(const ValueView &key) const
             {
-                if (key.binding() == key_binding_)
+                if (key.binding() == key_binding_ ||
+                    !key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
                 {
                     const auto slot = keys_.find_stored_slot(key);
                     return slot == KeySlotStore::npos ? TS_DATA_NO_CHILD_ID : slot;
@@ -662,7 +664,8 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] const void *key_at_slot(std::size_t slot) const { return keys_[slot]; }
             [[nodiscard]] std::size_t find_slot(const ValueView &key) const
             {
-                if (key.binding() == key_binding_)
+                if (key.binding() == key_binding_ ||
+                    !key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
                 {
                     const auto slot = keys_.find_slot(key);
                     return slot == KeySlotStore::npos ? TS_DATA_NO_CHILD_ID : slot;
@@ -675,7 +678,8 @@ namespace hgraph::ts_data_plan_factory_detail
             /** Live or removed-and-awaiting-erase. */
             [[nodiscard]] std::size_t find_stored_slot(const ValueView &key) const
             {
-                if (key.binding() == key_binding_)
+                if (key.binding() == key_binding_ ||
+                    !key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
                 {
                     const auto slot = keys_.find_stored_slot(key);
                     return slot == KeySlotStore::npos ? TS_DATA_NO_CHILD_ID : slot;
