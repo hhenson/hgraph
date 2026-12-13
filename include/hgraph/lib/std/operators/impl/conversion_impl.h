@@ -448,11 +448,22 @@ namespace hgraph::stdlib
                          Out<TsVar<"__out__">> out)
         {
             const auto &target = static_cast<const TSOutputView &>(out);
-            // A REF can wake us without a tick when it moves to a vacant
-            // producer or loses its designation. Drop the previous extent.
             if (!ts.valid())
             {
-                static_cast<void>(target.begin_mutation(target.evaluation_time()).invalidate());
+                // Withdraw the old payload, but preserve a bound producer's
+                // positions even under fixed parents. Resizing to zero would
+                // publish an empty list for a vacant producer.
+                const auto &source = ts.base();
+                const bool mirror_shape = source.bound() &&
+                    (!target.schema()->is_unbounded_tsl() || source.as_list().size() != 0);
+                if (!mirror_shape || target.valid())
+                {
+                    static_cast<void>(target.begin_mutation(target.evaluation_time()).invalidate());
+                }
+                if (mirror_shape)
+                {
+                    reconcile_current_state(target, source, {TSCurrentReconcileScope::Full, false, true});
+                }
                 return;
             }
 

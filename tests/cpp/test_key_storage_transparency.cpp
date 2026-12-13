@@ -1877,6 +1877,48 @@ namespace
         }
     };
 
+    template <bool Nested>
+    struct ResizeBeforePublication
+    {
+        static void eval(In<"publish", TS<Bool>> publish, Out<GrowingInput<Owned<Int>, false, Nested>> target)
+        {
+            auto &&out = growing_list<Nested>(target);
+            if (!publish.value()) { out.resize(2); }
+            else
+            {
+                auto first = out[0];
+                auto edit = first.begin_mutation(out.evaluation_time());
+                static_cast<void>(edit.add(make_key_value<Owned<Int>>(7).view()));
+            }
+        }
+    };
+
+    template <bool Nested>
+    struct ObserveGrowingExtent
+    {
+        using Items = In<"items", GrowingInput<Int, false, Nested>, InputActivity::Active, InputValidity::Unchecked>;
+
+        static void eval(Items input, In<"pulse", TS<Int>>, Out<TS<Int>> out)
+        {
+            auto &&items = growing_list<Nested>(input);
+            REQUIRE(items.size() == 2);
+            CHECK_FALSE(items[1].valid());
+            CHECK(items.valid() == items[0].valid());
+            CHECK(items.modified() == items[0].modified());
+            if (items.valid()) { CHECK(items[0].TSSInputView::contains(Value{Int{7}}.view())); }
+            out.set(items.valid() ? 7 : -1);
+        }
+    };
+
+    template <bool Nested>
+    struct GrowingExtentGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> publish, Port<TS<Int>> pulse)
+        {
+            return wire<ObserveGrowingExtent<Nested>>(w, wire<ResizeBeforePublication<Nested>>(w, publish), pulse);
+        }
+    };
+
     struct TouchGrowing
     {
         static void eval(In<"step", TS<Int>> step, Out<WrappedList> out)
@@ -1924,6 +1966,16 @@ TEST_CASE("Growing key conversion follows a REF retarget to a populated list", "
     CHECK_OUTPUT(testing::eval_node<SelectGrowingGraph>(values<Int>(1, 2, 1),
                                                         values<Int>(1, none, none), values<Int>(2, none, none)),
                  values<Int>(11, 22, 11));
+}
+
+TEST_CASE("Growing key conversion exposes a bound list's extent before its first child publishes",
+          "[key_storage_transparency]")
+{
+    stdlib::register_standard_operators();
+    const auto publish = values<Bool>(false, none, true);
+    const auto pulse = values<Int>(1, 2, 3);
+    CHECK_OUTPUT(testing::eval_node<GrowingExtentGraph<false>>(publish, pulse), values<Int>(-1, -1, 7));
+    CHECK_OUTPUT(testing::eval_node<GrowingExtentGraph<true>>(publish, pulse), values<Int>(-1, -1, 7));
 }
 
 TEST_CASE("Growing key conversion withdraws a vacant or empty REF before the next publication",
