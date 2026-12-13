@@ -137,8 +137,9 @@ namespace hgraph
         };
 
         /** Call ``fn`` with a view of ``value`` in ``binding``. An atomic is
-            borrowed in place; a mapped value (native_bundle, standard
-            container) has another layout, so it is boxed and converted. */
+            borrowed in place only when ``binding`` has the same native atomic
+            layout; a mapped value or mismatched storage category (such as
+            ``Owned<T>`` / ``Shared<T>``) is boxed and converted. */
         template <typename T, typename F>
         decltype(auto) with_typed_view(const ValueTypeRef &binding, const T &value, F &&fn)
         {
@@ -147,7 +148,15 @@ namespace hgraph
                 if (boxed.binding() != binding) { boxed = Value{binding, boxed.view()}; }
                 return std::forward<F>(fn)(static_cast<const Value &>(boxed).view());
             } else {
-                return std::forward<F>(fn)(ValueView{binding, static_cast<const void *>(std::addressof(value))});
+                if (binding && binding.ops() == &ops_for<T>() &&
+                    binding.schema() != nullptr &&
+                    binding.schema()->try_value_kind() == ValueTypeKind::Atomic)
+                {
+                    return std::forward<F>(fn)(ValueView{binding, static_cast<const void *>(std::addressof(value))});
+                }
+                Value boxed{value};
+                if (binding && boxed.binding() != binding) { boxed = Value{binding, boxed.view()}; }
+                return std::forward<F>(fn)(static_cast<const Value &>(boxed).view());
             }
         }
     }  // namespace static_node_detail

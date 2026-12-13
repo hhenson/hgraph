@@ -111,6 +111,19 @@ namespace hgraph
         const TSValueTypeMetaData *lhs, const TSValueTypeMetaData *rhs) noexcept;
 
     /**
+     * Whether two time-series schemas use identical key/element storage layouts
+     * across every TSS and TSD node (including nested collections).
+     *
+     * Two schemas can be ``time_series_schema_equivalent`` while differing in
+     * key storage category (for example ``TSS[Owned[K]]`` vs ``TSS[K]`` or
+     * ``TSD[Shared[K], V]`` vs ``TSD[K, V]``). Direct zero-cost handle
+     * borrowing is only safe when this returns true; otherwise binding routes
+     * through a key-layout adapter.
+     */
+    [[nodiscard]] HGRAPH_EXPORT bool time_series_key_layouts_match(
+        const TSValueTypeMetaData *lhs, const TSValueTypeMetaData *rhs) noexcept;
+
+    /**
      * ``time_series_schema_equivalent`` after following references on both
      * sides: the REF transparency rule of ``operators.rst`` applied to two
      * schemas (RFC 0036, "equivalence is reference-transparent").

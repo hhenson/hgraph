@@ -208,7 +208,8 @@ TSOutput::binding_for(const TSOutputView &source,
         "TSOutput::binding_for requires a typed output view");
   }
 
-  if (time_series_schema_equivalent(source_schema, &requested_schema)) {
+  if (time_series_schema_equivalent(source_schema, &requested_schema) &&
+      time_series_key_layouts_match(source_schema, &requested_schema)) {
     return source.handle();
   }
 
@@ -254,7 +255,8 @@ TSOutputHandle TSOutput::checkpoint_binding_for(const TSOutputView &source,
   if (source.output() != this || source.schema() == nullptr) {
     throw std::invalid_argument("checkpoint adapter requires a typed cursor owned by this output");
   }
-  if (time_series_schema_equivalent(source.schema(), &requested_schema)) { return source.handle(); }
+  if (time_series_schema_equivalent(source.schema(), &requested_schema) &&
+      time_series_key_layouts_match(source.schema(), &requested_schema)) { return source.handle(); }
   const bool signal_from_reference = requested_schema.kind == TSTypeKind::SIGNAL &&
                                      source.schema()->kind == TSTypeKind::REF;
   if (!signal_from_reference && !binding_compatible(source.schema(), requested_schema)) {
@@ -270,7 +272,8 @@ void TSOutput::restore_checkpoint_alternative(const TSOutputView &source,
   if (source.output() != this || source.schema() == nullptr) {
     throw std::invalid_argument("checkpoint adapter restore requires this output's typed source");
   }
-  if (time_series_schema_equivalent(source.schema(), &requested_schema)) {
+  if (time_series_schema_equivalent(source.schema(), &requested_schema) &&
+      time_series_key_layouts_match(source.schema(), &requested_schema)) {
     throw std::invalid_argument("checkpoint adapter restore requires a schema adaptation");
   }
   static_cast<void>(checkpoint_binding_for(source, requested_schema));

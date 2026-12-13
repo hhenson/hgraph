@@ -360,9 +360,13 @@ Compatibility and migration
 ---------------------------
 
 Version one uses exact descriptor equality for checkpoint attachment.  No
-field-name matching, bundle widening, scalar coercion, implementation fallback,
-or automatic overload reselection is attempted.  Positional endpoint and slot
-state make a plausible partial match more dangerous than an explicit failure.
+field-name matching, bundle widening, scalar coercion, storage-category
+normalization, implementation fallback, or automatic overload reselection is
+attempted.  Positional endpoint and slot state make a plausible partial match
+more dangerous than an explicit failure.  Runtime binding compatibility (for
+example ``time_series_schema_equivalent``, which treats ``Owned<>`` /
+``Shared<>`` storage categories as transparent for wiring and live reads) is
+deliberately broader than v1 persisted identity.
 
 Format evolution and graph evolution are separate:
 
@@ -495,13 +499,17 @@ implementation:
   substrate, defined here first because RFC 0017 is unimplemented.
 * **Schema descriptors.**  Recursive structural encoding of
   ``ValueTypeMetaData``/``TSValueTypeMetaData`` — kind, the full flags
-  word, atomic identity through a stable wire-atomic enumeration (core
-  scalars) or the registered name (extension/python scalars, following
-  the named-bundle nominal rule), children, fixed sizes, TSW window
-  parameters, named-bundle nominal identity (namespace, local name,
-  generic arguments, discriminator).  Synthesis is cold-path and
+  word (preserving storage-category bits such as ``Owned`` and ``Shared``
+  and their wrapper children), atomic identity through a stable wire-atomic
+  enumeration (core scalars) or the registered name (extension/python
+  scalars, following the named-bundle nominal rule), children, fixed sizes,
+  TSW window parameters, named-bundle nominal identity (namespace, local
+  name, generic arguments, discriminator).  Synthesis is cold-path and
   computed on demand — no cache, no lock, no registry-reset coupling.
-  The conformance reference is ``time_series_schema_equivalent``.
+  Descriptors define persisted/stored identity for v1 manifests, schema
+  tables, and exact checkpoint restore checks; runtime binding equivalence
+  (``time_series_schema_equivalent``) can be broader where storage
+  categories are transparent to wiring and live reads.
 * **Identity id.**  ``ManifestId`` is SHA-256 (self-contained
   ``hgraph/util/sha256.h``; the digest is a lookup/integrity device, not
   a security boundary) over the canonical descriptor with the format

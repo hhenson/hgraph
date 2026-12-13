@@ -828,7 +828,8 @@ namespace hgraph
             const auto *output = registry.dereference(output_schema);
             if (input_schema->kind == TSTypeKind::TSD &&
                 output_schema->kind == TSTypeKind::TSD &&
-                input_schema->key_type() == output_schema->key_type())
+                value_schema_without_storage(input_schema->key_type()) ==
+                    value_schema_without_storage(output_schema->key_type()))
             {
                 const auto *input_element = input_schema->element_ts();
                 const auto *output_element = output_schema->element_ts();

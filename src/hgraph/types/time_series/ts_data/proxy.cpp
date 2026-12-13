@@ -519,7 +519,15 @@ namespace hgraph
                 SetBuilder builder{key_binding};
                 for (const auto key : set_range<Surface>(context, memory))
                 {
-                    builder.insert_copy(key.data());
+                    if (key.binding() == key_binding)
+                    {
+                        builder.insert_copy(key.data());
+                    }
+                    else
+                    {
+                        Value owned_key = materialize_key_as(key_binding, key, "TSDProxy");
+                        builder.insert_copy(owned_key.view().data());
+                    }
                 }
                 return builder.build_storage();
             }
@@ -567,7 +575,7 @@ namespace hgraph
                 MapBuilder builder{key_binding, value_binding};
                 for (const auto [key, value] : map_kv_range<Surface>(context, memory))
                 {
-                    Value owned_key{key_binding, key};
+                    Value owned_key = materialize_key_as(key_binding, key, "TSDProxy");
                     if (!value.has_value())
                     {
                         builder.set_item_unset(owned_key.view().data());
@@ -755,15 +763,17 @@ namespace hgraph
             [[nodiscard]] static std::size_t resolve_slot(const void *memory, const ValueView &key, Find find)
             {
                 const auto &store = proxy_storage(memory);
+                ConvertedKeyView converted;
+                if (!store.key_adapter().convert_lookup(converted, key)) { return TS_DATA_NO_CHILD_ID; }
                 const auto retiring = store.retiring_slot();
                 if (retiring != TS_DATA_NO_CHILD_ID)
                 {
                     const auto *snapshot = store.retiring_key(retiring);
-                    if (snapshot != nullptr && snapshot->view().equals(key)) { return retiring; }
-                    const auto slot = find(source_dict(memory), key);
+                    if (snapshot != nullptr && snapshot->view().equals(converted.view)) { return retiring; }
+                    const auto slot = find(source_dict(memory), converted.view);
                     return slot == retiring ? TS_DATA_NO_CHILD_ID : slot;
                 }
-                return find(source_dict(memory), key);
+                return find(source_dict(memory), converted.view);
             }
 
             // Live lookup: the retiring slot is not live, so it never resolves.
@@ -982,13 +992,17 @@ namespace hgraph
             {
                 if (!source_available(memory))
                     throw std::logic_error("TSDProxy source is unavailable");
-                if (const auto *retiring = proxy_storage(memory).retiring_key(slot)) { return retiring->view(); }
-                return source_dict(memory).key_at_slot(slot);
+                const auto &store = proxy_storage(memory);
+                if (const auto *retiring = store.retiring_key(slot)) { return store.adapt_retiring_key(*retiring); }
+                return store.adapt_slot_key(slot, source_dict(memory).key_at_slot(slot));
             }
 
             [[nodiscard]] static bool set_contains(const void *context, const void *memory, const ValueView &key)
             {
-                if (key.binding().schema() != ctx(context)->layout.key_binding.schema()) { return false; }
+                if (!key_schemas_storage_equivalent(key.schema(), ctx(context)->layout.key_binding.schema()))
+                {
+                    return false;
+                }
                 if (!source_available(memory)) { return false; }
                 const auto slot = resolve_live_slot(memory, key);
                 return slot != TS_DATA_NO_CHILD_ID && slot_in_set_surface<TSDProxySetSurface::Live>(context, memory, slot);
@@ -1004,7 +1018,7 @@ namespace hgraph
 
             [[nodiscard]] static std::size_t find_slot(const void *context, const void *memory, const ValueView &key)
             {
-                if (key.binding().schema() != ctx(context)->layout.key_binding.schema())
+                if (!key_schemas_storage_equivalent(key.schema(), ctx(context)->layout.key_binding.schema()))
                 {
                     return TS_DATA_NO_CHILD_ID;
                 }
@@ -1014,7 +1028,7 @@ namespace hgraph
             [[nodiscard]] static std::size_t find_stored_slot(const void *context, const void *memory,
                                                               const ValueView &key)
             {
-                if (key.binding().schema() != ctx(context)->layout.key_binding.schema())
+                if (!key_schemas_storage_equivalent(key.schema(), ctx(context)->layout.key_binding.schema()))
                 {
                     return TS_DATA_NO_CHILD_ID;
                 }
@@ -1581,7 +1595,11 @@ namespace hgraph
     void TSDProxySlotSync::key_modified(const ValueView &key, DateTime modified_time)
     {
         if (owner_->source_suspended_) { return; }
-        owner_->key_set_tracking().observers.notify_key(key, modified_time);
+        ConvertedKeyView converted;
+        if (owner_->key_adapter().convert_notification(converted, key))
+        {
+            owner_->key_set_tracking().observers.notify_key(converted.view, modified_time);
+        }
     }
 
     void TSDProxySlotSync::notify(DateTime modified_time)
@@ -1694,10 +1712,22 @@ namespace hgraph
             value_ops_             = value_ops;
             value_builder_context_ = builder_context;
             values_.bind_plan(element_plan);
+            retiring_adapted_key_.reset();
         }
         else
         {
             source_storage_ = TSDDataStorageRef{source.base().storage_ref(), TSTypeKind::TSD};
+        }
+        const auto *self_layout = static_cast<const TSDDataLayout *>(
+            self_type_.ops_ref().layout_impl(self_type_.ops_ref().context));
+        if (reconfigure || key_adapter_.source_binding() != source.layout().key_binding ||
+            key_adapter_.target_binding() != self_layout->key_binding)
+        {
+            key_adapter_.bind(source.layout().key_binding, self_layout->key_binding, source.slot_capacity());
+        }
+        else
+        {
+            key_adapter_.reserve(source.slot_capacity());
         }
 
         // A bind that does not complete leaves an initial, reconfiguring or
@@ -1756,6 +1786,7 @@ namespace hgraph
             return;
         }
         values_.reserve_to(new_capacity);
+        key_adapter_.reserve(new_capacity);
         if (built_times_.size() < new_capacity) { built_times_.resize(new_capacity, MIN_DT); }
         slot_observers_.notify_capacity(old_capacity, new_capacity);
     }
@@ -1763,6 +1794,7 @@ namespace hgraph
     void TSDProxy::on_slot_inserted(std::size_t slot)
     {
         if (source_suspended_) { return; }
+        key_adapter_.invalidate_slot(slot);
         structure_pending_ = true;
         pending_slots_[slot] |= BuildPending;
         subscribe_source_child(slot);
@@ -1818,6 +1850,7 @@ namespace hgraph
             detail::invalidate_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
         if (slot < built_times_.size()) { built_times_[slot] = MIN_DT; }
         slot_observers_.notify_erase(slot);
+        key_adapter_.invalidate_slot(slot);
         values_.destroy_at(slot);
         updated_search_begin_ = TS_DATA_NO_CHILD_ID;
     }
@@ -1838,6 +1871,7 @@ namespace hgraph
         }
         built_times_.assign(built_times_.size(), MIN_DT);
         slot_observers_.notify_clear();
+        key_adapter_.clear();
         values_.destroy_all();
         updated_search_begin_ = TS_DATA_NO_CHILD_ID;
     }
@@ -2461,6 +2495,28 @@ namespace hgraph
         return slot == retiring_slot_ && slot < suspended_slots_.size() ? &suspended_slots_[slot].key : nullptr;
     }
 
+    ValueView TSDProxy::adapt_slot_key(std::size_t slot, const ValueView &source_key) const
+    {
+        return key_adapter_.project_slot(slot, source_key);
+    }
+
+    ValueView TSDProxy::adapt_retiring_key(const Value &retiring_source_key) const
+    {
+        if (key_adapter_.is_identity()) { return retiring_source_key.view(); }
+        if (key_adapter_.mode() == SlotKeyAdapter::Mode::BorrowConcrete)
+        {
+            const ValueView concrete = retiring_source_key.view().concrete();
+            if (!concrete.has_value() || concrete.schema() == nullptr || concrete.schema()->is_indirect())
+            {
+                throw std::invalid_argument("TSDProxy: cannot project unset indirect retiring key as plain key");
+            }
+            if (concrete.binding() == key_adapter_.target_binding()) { return concrete; }
+        }
+        retiring_adapted_key_.emplace(
+            materialize_key_as(key_adapter_.target_binding(), retiring_source_key.view(), "TSDProxy"));
+        return retiring_adapted_key_->view();
+    }
+
     void TSDProxy::subscribe_slot_observer(SlotObserver *observer)
     {
         slot_observers_.add(observer);
@@ -2685,9 +2741,9 @@ namespace hgraph
             throw std::invalid_argument("bind_tsd_proxy requires storage backed by TSDProxy");
         }
         if (source.schema() == nullptr || source.schema()->kind != TSTypeKind::TSD ||
-            source.schema()->key_type() != proxy.schema()->key_type())
+            !key_schemas_storage_equivalent(source.schema()->key_type(), proxy.schema()->key_type()))
         {
-            throw std::invalid_argument("bind_tsd_proxy requires a source TSD with the same key schema");
+            throw std::invalid_argument("bind_tsd_proxy requires a source TSD with a storage-equivalent key schema");
         }
 
         const auto &dict   = proxy.as_dict();

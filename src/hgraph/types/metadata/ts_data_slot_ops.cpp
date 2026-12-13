@@ -7,6 +7,7 @@
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/time_series/endpoint_schema.h>
+#include <hgraph/types/time_series/ts_data/key_adapter.h>
 #include <hgraph/types/time_series/ts_data/impl/current_state_ops.h>
 #include <hgraph/types/time_series/ts_data/impl/checkpoint.h>
 #include <hgraph/types/time_series/ts_data/storage.h>
@@ -246,18 +247,32 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] const void *key_at_slot(std::size_t slot) const { return keys_[slot]; }
             [[nodiscard]] std::size_t find_slot(const ValueView &key) const
             {
-                const auto slot = keys_.find_slot(key);
+                if (key.binding() == key_binding_)
+                {
+                    const auto slot = keys_.find_slot(key);
+                    return slot == KeySlotStore::npos ? TS_DATA_NO_CHILD_ID : slot;
+                }
+                ConvertedKeyView converted;
+                if (!try_convert_key_for_lookup(converted, key_binding_, key)) { return TS_DATA_NO_CHILD_ID; }
+                const auto slot = keys_.find_slot(converted.view);
                 return slot == KeySlotStore::npos ? TS_DATA_NO_CHILD_ID : slot;
             }
             /** Live or removed-and-awaiting-erase. */
             [[nodiscard]] std::size_t find_stored_slot(const ValueView &key) const
             {
-                const auto slot = keys_.find_stored_slot(key);
+                if (key.binding() == key_binding_)
+                {
+                    const auto slot = keys_.find_stored_slot(key);
+                    return slot == KeySlotStore::npos ? TS_DATA_NO_CHILD_ID : slot;
+                }
+                ConvertedKeyView converted;
+                if (!try_convert_key_for_lookup(converted, key_binding_, key)) { return TS_DATA_NO_CHILD_ID; }
+                const auto slot = keys_.find_stored_slot(converted.view);
                 return slot == KeySlotStore::npos ? TS_DATA_NO_CHILD_ID : slot;
             }
             [[nodiscard]] bool contains(const ValueView &key) const
             {
-                return keys_.contains(key);
+                return find_slot(key) != TS_DATA_NO_CHILD_ID;
             }
 
             void reserve(std::size_t capacity)
@@ -278,7 +293,15 @@ namespace hgraph::ts_data_plan_factory_detail
                 validate_mutation_time(modified_time);
                 prepare_delta(modified_time);
 
-                const auto result = keys_.insert(key);
+                std::optional<Value> adapted_key;
+                ValueView            effective_key = key;
+                if (key.binding() != key_binding_ && key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
+                {
+                    adapted_key.emplace(materialize_key_as(key_binding_, key, "TSSSlotStorage::insert_key"));
+                    effective_key = adapted_key->view();
+                }
+
+                const auto result = keys_.insert(effective_key);
                 ensure_delta_capacity();
                 if (!result.inserted) { return {.slot = result.slot, .changed = false}; }
 
@@ -295,9 +318,20 @@ namespace hgraph::ts_data_plan_factory_detail
                 // The enclosing TSData move owns the source. Compact container
                 // iteration still exposes read-only element views, so the
                 // ownership fact is applied explicitly at this boundary.
-                const auto result = key.binding() == key_binding_
-                                        ? keys_.insert_move(const_cast<void *>(key.data()))
-                                        : keys_.insert(key);
+                KeySlotStore::InsertResult result{};
+                if (key.binding() == key_binding_)
+                {
+                    result = keys_.insert_move(const_cast<void *>(key.data()));
+                }
+                else if (key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
+                {
+                    Value adapted = materialize_key_as(key_binding_, key, "TSSSlotStorage::insert_key_move");
+                    result        = keys_.insert_move(const_cast<void *>(adapted.view().data()));
+                }
+                else
+                {
+                    result = keys_.insert(key);
+                }
                 ensure_delta_capacity();
                 if (!result.inserted) { return {.slot = result.slot, .changed = false}; }
 
@@ -311,8 +345,8 @@ namespace hgraph::ts_data_plan_factory_detail
                 validate_mutation_time(modified_time);
                 prepare_delta(modified_time);
 
-                const auto slot = keys_.find_slot(key);
-                if (slot == KeySlotStore::npos) { return {.slot = TS_DATA_NO_CHILD_ID, .changed = false}; }
+                const auto slot = find_slot(key);
+                if (slot == TS_DATA_NO_CHILD_ID) { return {.slot = TS_DATA_NO_CHILD_ID, .changed = false}; }
                 if (!keys_.remove_slot(slot)) { return {.slot = slot, .changed = false}; }
 
                 ensure_delta_capacity();
@@ -628,18 +662,32 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] const void *key_at_slot(std::size_t slot) const { return keys_[slot]; }
             [[nodiscard]] std::size_t find_slot(const ValueView &key) const
             {
-                const auto slot = keys_.find_slot(key);
+                if (key.binding() == key_binding_)
+                {
+                    const auto slot = keys_.find_slot(key);
+                    return slot == KeySlotStore::npos ? TS_DATA_NO_CHILD_ID : slot;
+                }
+                ConvertedKeyView converted;
+                if (!try_convert_key_for_lookup(converted, key_binding_, key)) { return TS_DATA_NO_CHILD_ID; }
+                const auto slot = keys_.find_slot(converted.view);
                 return slot == KeySlotStore::npos ? TS_DATA_NO_CHILD_ID : slot;
             }
             /** Live or removed-and-awaiting-erase. */
             [[nodiscard]] std::size_t find_stored_slot(const ValueView &key) const
             {
-                const auto slot = keys_.find_stored_slot(key);
+                if (key.binding() == key_binding_)
+                {
+                    const auto slot = keys_.find_stored_slot(key);
+                    return slot == KeySlotStore::npos ? TS_DATA_NO_CHILD_ID : slot;
+                }
+                ConvertedKeyView converted;
+                if (!try_convert_key_for_lookup(converted, key_binding_, key)) { return TS_DATA_NO_CHILD_ID; }
+                const auto slot = keys_.find_stored_slot(converted.view);
                 return slot == KeySlotStore::npos ? TS_DATA_NO_CHILD_ID : slot;
             }
             [[nodiscard]] bool contains(const ValueView &key) const
             {
-                return keys_.contains(key);
+                return find_slot(key) != TS_DATA_NO_CHILD_ID;
             }
             [[nodiscard]] const void *child_at_slot(std::size_t slot) const
             {
@@ -685,9 +733,18 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 validate_mutation_time(modified_time);
                 prepare_delta(modified_time);
-                reset_retained_child_before_insert(key, modified_time);
 
-                const auto result = keys_.insert(key);
+                std::optional<Value> adapted_key;
+                ValueView            effective_key = key;
+                if (key.binding() != key_binding_ && key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
+                {
+                    adapted_key.emplace(materialize_key_as(key_binding_, key, "TSDSlotStorage::insert_key"));
+                    effective_key = adapted_key->view();
+                }
+
+                reset_retained_child_before_insert(effective_key, modified_time);
+
+                const auto result = keys_.insert(effective_key);
                 ensure_delta_capacity();
                 if (!result.inserted) { return {.slot = result.slot, .changed = false}; }
                 const bool resurrected_membership = membership_removed_.test(result.slot);
@@ -710,13 +767,26 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 validate_mutation_time(modified_time);
                 prepare_delta(modified_time);
-                reset_retained_child_before_insert(key, modified_time);
 
                 // See TSSSlotStorage::insert_key_move: the enclosing TSData
                 // move, rather than the element view, owns the source.
-                const auto result = key.binding() == key_binding_
-                                        ? keys_.insert_move(const_cast<void *>(key.data()))
-                                        : keys_.insert(key);
+                KeySlotStore::InsertResult result{};
+                if (key.binding() == key_binding_)
+                {
+                    reset_retained_child_before_insert(key, modified_time);
+                    result = keys_.insert_move(const_cast<void *>(key.data()));
+                }
+                else if (key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
+                {
+                    Value adapted = materialize_key_as(key_binding_, key, "TSDSlotStorage::insert_key_move");
+                    reset_retained_child_before_insert(adapted.view(), modified_time);
+                    result = keys_.insert_move(const_cast<void *>(adapted.view().data()));
+                }
+                else
+                {
+                    reset_retained_child_before_insert(key, modified_time);
+                    result = keys_.insert(key);
+                }
                 ensure_delta_capacity();
                 if (!result.inserted) { return {.slot = result.slot, .changed = false}; }
                 const bool resurrected_membership = membership_removed_.test(result.slot);
@@ -740,8 +810,8 @@ namespace hgraph::ts_data_plan_factory_detail
                 validate_mutation_time(modified_time);
                 prepare_delta(modified_time);
 
-                const auto slot = keys_.find_slot(key);
-                if (slot == KeySlotStore::npos) { return {.slot = TS_DATA_NO_CHILD_ID, .changed = false}; }
+                const auto slot = find_slot(key);
+                if (slot == TS_DATA_NO_CHILD_ID) { return {.slot = TS_DATA_NO_CHILD_ID, .changed = false}; }
                 return remove_live_slot(slot, modified_time);
             }
 

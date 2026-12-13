@@ -3,6 +3,7 @@
 
 #include <hgraph/types/notifiable.h>
 #include <hgraph/types/time_series/ts_data/dict_view.h>
+#include <hgraph/types/time_series/ts_data/key_adapter.h>
 #include <hgraph/types/utils/slot_observer.h>
 #include <hgraph/types/utils/value_slot_store.h>
 #include <hgraph/types/value/value.h>
@@ -137,6 +138,9 @@ namespace hgraph
         [[nodiscard]] const Value *retiring_key(std::size_t slot) const noexcept;
         /** Slot being retired on resume, else ``TS_DATA_NO_CHILD_ID``. */
         [[nodiscard]] std::size_t retiring_slot() const noexcept;
+        [[nodiscard]] const SlotKeyAdapter &key_adapter() const noexcept { return key_adapter_; }
+        [[nodiscard]] ValueView adapt_slot_key(std::size_t slot, const ValueView &source_key) const;
+        [[nodiscard]] ValueView adapt_retiring_key(const Value &retiring_source_key) const;
         void subscribe_slot_observer(SlotObserver *observer);
         void unsubscribe_slot_observer(SlotObserver *observer);
 
@@ -219,6 +223,8 @@ namespace hgraph
         // Slot being retired by resume reconciliation: its snapshot key and
         // removed state are what slot callbacks read.
         std::size_t                   retiring_slot_{TS_DATA_NO_CHILD_ID};
+        mutable std::optional<Value>  retiring_adapted_key_{};
+        SlotKeyAdapter                key_adapter_{};
         TSDataTracking                tracking_{};
         TSDataTracking                key_set_tracking_{};
         SlotObserverList              slot_observers_{};

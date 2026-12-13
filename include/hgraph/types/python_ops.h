@@ -226,6 +226,28 @@ namespace hgraph
             ToPythonFn      target_link_key_set_to_python{nullptr};
             ToPythonFn      target_link_key_set_value_as_delta_to_python{nullptr};
             DeltaToPythonFn target_link_set_delta_to_python{nullptr};
+            // key-layout adapters (TSS / TSD storage-category bridges)
+            ToPythonFn      key_adapter_set_to_python{nullptr};
+            DeltaToPythonFn key_adapter_set_delta_to_python{nullptr};
+            ToPythonFn      key_adapter_set_value_as_delta_to_python{nullptr};
+            ToPythonFn      key_adapter_set_live_to_python{nullptr};
+            ToPythonFn      key_adapter_set_added_to_python{nullptr};
+            ToPythonFn      key_adapter_set_removed_to_python{nullptr};
+            ToPythonFn      key_adapter_set_delta_bundle_to_python{nullptr};
+            ToPythonFn      key_adapter_dict_to_python{nullptr};
+            DeltaToPythonFn key_adapter_dict_delta_to_python{nullptr};
+            ToPythonFn      key_adapter_dict_value_as_delta_to_python{nullptr};
+            ToPythonFn      key_adapter_dict_key_set_to_python{nullptr};
+            DeltaToPythonFn key_adapter_dict_key_set_delta_to_python{nullptr};
+            ToPythonFn      key_adapter_dict_key_set_value_as_delta_to_python{nullptr};
+            ToPythonFn      key_adapter_dict_key_set_delta_bundle_to_python{nullptr};
+            ToPythonFn      key_adapter_dict_set_live_to_python{nullptr};
+            ToPythonFn      key_adapter_dict_set_added_to_python{nullptr};
+            ToPythonFn      key_adapter_dict_set_removed_to_python{nullptr};
+            ToPythonFn      key_adapter_dict_key_set_removed_to_python{nullptr};
+            ToPythonFn      key_adapter_dict_map_live_to_python{nullptr};
+            ToPythonFn      key_adapter_dict_map_modified_to_python{nullptr};
+            ToPythonFn      key_adapter_dict_delta_bundle_to_python{nullptr};
         } ts_data;
 
         /** The retained-object cache of a ``NativeWithPythonCache`` output:

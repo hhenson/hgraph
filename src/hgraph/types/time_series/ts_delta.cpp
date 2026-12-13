@@ -321,7 +321,14 @@ namespace hgraph
             const TSValueTypeMetaData &schema,
             const ValueTypeMetaData &value_schema) noexcept
         {
-            return schema.value_schema == &value_schema;
+            if (schema.value_schema == &value_schema) { return true; }
+            const auto *lhs = value_schema_without_storage(schema.value_schema);
+            const auto *rhs = value_schema_without_storage(&value_schema);
+            return lhs != nullptr && rhs != nullptr &&
+                   lhs->try_value_kind() == ValueTypeKind::Set &&
+                   rhs->try_value_kind() == ValueTypeKind::Set &&
+                   value_schema_without_storage(lhs->element_type) ==
+                       value_schema_without_storage(rhs->element_type);
         }
 
         [[nodiscard]] bool current_value_schema_compatible_dict(
@@ -329,7 +336,9 @@ namespace hgraph
             const ValueTypeMetaData &value_schema)
         {
             if (value_schema.try_value_kind() != ValueTypeKind::Map ||
-                schema.key_type() != value_schema.key_type || schema.element_ts() == nullptr ||
+                value_schema_without_storage(schema.key_type()) !=
+                    value_schema_without_storage(value_schema.key_type) ||
+                schema.element_ts() == nullptr ||
                 value_schema.element_type == nullptr)
             {
                 return false;
@@ -412,7 +421,9 @@ namespace hgraph
             const TSValueTypeMetaData &target,
             const TSValueTypeMetaData &source)
         {
-            return source.kind == target.kind && target.key_type() == source.key_type() &&
+            return source.kind == target.kind &&
+                   value_schema_without_storage(target.key_type()) ==
+                       value_schema_without_storage(source.key_type()) &&
                    target.element_ts() != nullptr && source.element_ts() != nullptr &&
                    current_ts_schema_compatible(*target.element_ts(), *source.element_ts());
         }
