@@ -46,7 +46,8 @@ namespace hgraph::detail
                         owner.tracking.last_modified_time = MIN_DT;
                     }
                     record->begin(owner.producer_output(), modified_time,
-                                  owner.tracking.last_modified_time, owner.last_sample_time);
+                                  owner.tracking.last_modified_time, owner.last_sample_time,
+                                  owner.producer_notified());
                 }
                 record->sampled_current = false;
             }
@@ -112,6 +113,7 @@ namespace hgraph::detail
                 producer.bound() && producer.data_view().modified(time)
                     ? time : storage.move_record->prior_link_time;
             owner.last_sample_time = storage.move_record->prior_sample_time;
+            owner.set_producer_notified(storage.move_record->prior_producer_notified);
             storage.move_record->clear();
             if (owner.tracking.last_modified_time != time) { owner.tracking.parent.notify_child_cancelled(time); }
             return true;
@@ -231,7 +233,8 @@ namespace hgraph::detail
     }
 
     void TSInputTargetLinkForwardingStorage::MoveRecord::begin(
-        const TSOutputHandle &prior, DateTime move_time, DateTime link_time, DateTime sample_time) noexcept
+        const TSOutputHandle &prior, DateTime move_time, DateTime link_time,
+        DateTime sample_time, bool producer_notified) noexcept
     {
         if (modified_time == move_time) { return; }
         clear();
@@ -241,6 +244,7 @@ namespace hgraph::detail
         prior_link_time = link_time;
         prior_sample_time = sample_time;
         sampled_current = false;
+        prior_producer_notified = producer_notified;
     }
 
     void TSInputTargetLinkForwardingStorage::MoveRecord::release_previous() noexcept
@@ -260,6 +264,7 @@ namespace hgraph::detail
         prior_link_time = MIN_DT;
         prior_sample_time = MIN_DT;
         sampled_current = false;
+        prior_producer_notified = false;
     }
 
     TSInputTargetLinkForwardingStorage::TSInputTargetLinkForwardingStorage() noexcept

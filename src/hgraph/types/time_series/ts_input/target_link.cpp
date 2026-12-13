@@ -1890,6 +1890,7 @@ namespace hgraph::detail
         if (!adopts_declared_view && !state_.target.same_as(target)) { clear_declared_source_view(); }
         if (tracked) { check_forwarding_cycle(*this, target); }
         const auto previous_producer = producer_output();
+        const bool previous_producer_notified = producer_notified_;
         // A route change can happen inside the producer's own dispatch.
         // Re-registering its observers would lose the pending tick. Only
         // move the follower registration, leaving the active paths intact.
@@ -1929,6 +1930,10 @@ namespace hgraph::detail
             return false;
         }
         const auto &producer = producer_output();
+        if (previous_producer_notified && previous_producer.same_as(producer))
+        {
+            producer_notified_ = true;
+        }
         if (producer.bound()) { producer.data_view().subscribe(&state); }
         // A sampled rebind represents the source's current value at
         // modified_time. Replaying the source's historical timestamp first

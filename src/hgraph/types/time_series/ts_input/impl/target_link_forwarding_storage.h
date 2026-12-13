@@ -24,7 +24,8 @@ namespace hgraph::detail
             void notify(DateTime time) override;
             void source_invalidated(const TSDataTracking *) noexcept override;
 
-            void begin(const TSOutputHandle &prior, DateTime move_time, DateTime link_time, DateTime sample_time) noexcept;
+            void begin(const TSOutputHandle &prior, DateTime move_time, DateTime link_time,
+                       DateTime sample_time, bool producer_notified) noexcept;
             void release_previous() noexcept;
             void clear() noexcept;
 
@@ -33,6 +34,7 @@ namespace hgraph::detail
             DateTime       prior_sample_time{MIN_DT};
             DateTime       modified_time{MIN_DT};
             bool           sampled_current{false};
+            bool           prior_producer_notified{false};
         };
 
         TSInputTargetLinkForwardingStorage() noexcept;

@@ -2955,6 +2955,71 @@ TEST_CASE("Plain forwarding move to an already-cleared window does not report an
         CHECK_FALSE(relay.view(t2).modified());
         CHECK_FALSE(downstream.view(t2).modified());
     }
+
+    SECTION("same-cycle sampled round trip preserves a genuine in-place window clear") {
+        TSOutput a{window}, b{window};
+        {
+            auto av0 = a.view(t0);
+            av0.as_window().begin_mutation(t0).push(Value{1}.view());
+            auto bv0 = b.view(t0);
+            bv0.as_window().begin_mutation(t0).push(Value{2}.view());
+        }
+
+        TSOutput relay{TSEndpointSchema::peered(window)};
+        TSOutput downstream{TSEndpointSchema::peered(window)};
+        relay.view(t0).bind_forwarding_target(a.view(t0));
+        downstream.view(t0).bind_forwarding_target(relay.view(t0));
+
+        REQUIRE(a.view(t1).begin_mutation(t1).invalidate());
+        relay.view(t1).bind_forwarding_target_sampled(b.view(t1));
+        relay.view(t1).bind_forwarding_target_sampled(a.view(t1));
+
+        auto r1 = relay.view(t1);
+        CHECK_FALSE(r1.valid());
+        CHECK(r1.modified());
+        CHECK(r1.last_modified_time() == t1);
+        CHECK(r1.checkpoint_forwarding().last_modified_time == t1);
+
+        auto d1 = downstream.view(t1);
+        CHECK_FALSE(d1.valid());
+        CHECK(d1.modified());
+        CHECK(d1.last_modified_time() == t1);
+        CHECK(d1.checkpoint_forwarding().last_modified_time == t1);
+
+        CHECK_FALSE(relay.view(t2).modified());
+        CHECK_FALSE(downstream.view(t2).modified());
+    }
+
+    SECTION("plain same-target re-offer preserves a genuine in-place window clear") {
+        TSOutput a{window};
+        {
+            auto av0 = a.view(t0);
+            av0.as_window().begin_mutation(t0).push(Value{1}.view());
+        }
+
+        TSOutput relay{TSEndpointSchema::peered(window)};
+        TSOutput downstream{TSEndpointSchema::peered(window)};
+        relay.view(t0).bind_forwarding_target(a.view(t0));
+        downstream.view(t0).bind_forwarding_target(relay.view(t0));
+
+        REQUIRE(a.view(t1).begin_mutation(t1).invalidate());
+        relay.view(t1).bind_forwarding_target(a.view());
+
+        auto r1 = relay.view(t1);
+        CHECK_FALSE(r1.valid());
+        CHECK(r1.modified());
+        CHECK(r1.last_modified_time() == t1);
+        CHECK(r1.checkpoint_forwarding().last_modified_time == t1);
+
+        auto d1 = downstream.view(t1);
+        CHECK_FALSE(d1.valid());
+        CHECK(d1.modified());
+        CHECK(d1.last_modified_time() == t1);
+        CHECK(d1.checkpoint_forwarding().last_modified_time == t1);
+
+        CHECK_FALSE(relay.view(t2).modified());
+        CHECK_FALSE(downstream.view(t2).modified());
+    }
 }
 
 TEST_CASE("Activating and deactivating growing-list siblings updates waiting counts incrementally",
