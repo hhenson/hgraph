@@ -4,6 +4,10 @@
 #include <hgraph/types/python_ops.h>
 
 #include "../../metadata/detail/ts_data_seams.h"
+#include "collection_materialization.h"
+#include "ownership.h"
+
+#include <hgraph/types/time_series/ts_input/target_link.h>
 
 #include <hgraph/types/metadata/ts_data_plan_factory_detail.h>
 #include <hgraph/types/metadata/type_registry.h>
@@ -48,32 +52,14 @@ namespace hgraph
             return set_schema->element_type;
         }
 
-        [[nodiscard]] Value convert_value_for_map(ValueTypeRef target_binding, const ValueView &source)
-        {
-            if (source.binding() == target_binding || same_value_representation(source.binding(), target_binding))
-            {
-                return Value{target_binding, source};
-            }
-            if (target_binding.ops_ref().accepts_source(target_binding, source.binding()))
-            {
-                return Value{target_binding, source};
-            }
-            const ValueView concrete = source.concrete();
-            if (concrete.has_value() && concrete.schema() != nullptr && !concrete.schema()->is_indirect() &&
-                (concrete.binding() == target_binding ||
-                 same_value_representation(concrete.binding(), target_binding) ||
-                 target_binding.ops_ref().accepts_source(target_binding, concrete.binding())))
-            {
-                return Value{target_binding, concrete};
-            }
-            Value owned{source};
-            if (owned.binding() == target_binding || same_value_representation(owned.binding(), target_binding))
-            {
-                return owned;
-            }
-            return Value{target_binding, owned.view()};
-        }
     }  // namespace
+
+    bool key_schema_accepted(const ValueTypeMetaData *candidate, const ValueTypeMetaData *declared) noexcept
+    {
+        const auto *key = value_schema_without_storage(candidate);
+        const auto *base = value_schema_without_storage(declared);
+        return key != nullptr && base != nullptr && (key == base || TypeRegistry::instance().value_is_a(key, base));
+    }
 
     bool try_convert_key_for_lookup(ConvertedKeyView &out, ValueTypeRef target_binding, const ValueView &key)
     {
@@ -86,7 +72,7 @@ namespace hgraph
             out.view = ValueView{target_binding, key.data()};
             return true;
         }
-        if (!key_schemas_storage_equivalent(key.schema(), target_binding.schema()))
+        if (!key_schema_accepted(key.schema(), target_binding.schema()))
         {
             return false;
         }
@@ -133,7 +119,7 @@ namespace hgraph
         {
             return Value{target_binding, key};
         }
-        if (!key_schemas_storage_equivalent(key.schema(), target_binding.schema()))
+        if (!key_schema_accepted(key.schema(), target_binding.schema()))
         {
             throw std::invalid_argument(fmt::format("{}: incompatible key schemas '{}' and '{}'",
                                                     what,
@@ -335,6 +321,18 @@ namespace hgraph
             throw std::logic_error("KeyAdaptingTSD requires live storage");
         }
 
+        template <typename Adapter>
+        const detail::TSDataOwnershipOps adapter_ownership{
+            .lifetime_parent = [](const void *, const void *memory) noexcept -> const TSParentLink * {
+                const auto &adapter = *static_cast<const Adapter *>(memory);
+                if (!adapter.source_available()) { return &adapter.tracking().parent; }
+                if constexpr (std::is_same_v<Adapter, KeyAdaptingTSS>)
+                    return &detail::lifetime_parent(adapter.source_set().base());
+                else
+                    return &detail::lifetime_parent(adapter.source_dict().base());
+            },
+        };
+
         // ---- KeyAdaptingTSS context --------------------------------------------------------
 
         struct TSSKeyAdapterContextKey
@@ -428,6 +426,7 @@ namespace hgraph
                     .context                      = this,
                     .kind                         = TSTypeKind::TSS,
                     .allows_mutation              = false,
+                    .ownership_ops                = &adapter_ownership<KeyAdaptingTSS>,
                     .current_state_ops            = &ts_current_state_detail::current_state_ops_for(*schema),
                     .layout_impl                  = &ts_layout,
                     .tracking_impl                = &tracking,
@@ -760,26 +759,11 @@ namespace hgraph
                                                               const ValueTypeRef &binding,
                                                               const void *memory)
             {
-                const auto *state = ctx(context);
-                if (binding.schema() == nullptr || binding.schema()->value_kind() != ValueTypeKind::Set)
-                {
-                    throw std::logic_error("KeyAdaptingTSS set copy requires a canonical set binding");
-                }
-                const auto key_binding = Surface == AdapterSetSurface::Live
-                                             ? state->live_key_owning_binding
-                                             : value_type_for_active_realization(binding.schema()->element_type);
+                const auto key_binding = compact_element_binding(binding);
                 SetBuilder builder{key_binding};
                 for (const auto key : set_range<Surface>(context, memory))
                 {
-                    if (same_value_representation(key.binding(), key_binding))
-                    {
-                        builder.insert_copy(key.data());
-                    }
-                    else
-                    {
-                        Value owned_key = materialize_key_as(key_binding, key, "KeyAdaptingTSS");
-                        builder.insert_copy(owned_key.view().data());
-                    }
+                    detail::insert_projected_key(builder, key_binding, key);
                 }
                 return builder.build_storage();
             }
@@ -1018,7 +1002,7 @@ namespace hgraph
                 live_set_owning_binding     = compact_set_type(live_key_owning_binding);
                 live_element_owning_binding = element_type.schema() == schema->element_ts()
                     ? value_owning_type(element_layout->value_binding)
-                    : value_type_for_active_realization(schema->value_schema->element_type);
+                    : value_owning_type(value_type_for_active_realization(schema->value_schema->element_type));
                 live_map_owning_binding     = compact_map_type(live_key_owning_binding, live_element_owning_binding);
 
                 key_set_value_ops             = make_set_value_ops<AdapterSetSurface::Live, true>();
@@ -1087,6 +1071,7 @@ namespace hgraph
                     .context                      = this,
                     .kind                         = TSTypeKind::TSS,
                     .allows_mutation              = false,
+                    .ownership_ops                = &adapter_ownership<KeyAdaptingTSD>,
                     .current_state_ops            = &ts_current_state_detail::current_state_ops_for(TSTypeKind::TSS),
                     .layout_impl                  = &key_set_ts_layout,
                     .tracking_impl                = &key_set_tracking,
@@ -1143,6 +1128,7 @@ namespace hgraph
 
                 TSDataOps &dict_base = dict_ops;
                 dict_base.kind       = TSTypeKind::TSD;
+                dict_base.ownership_ops = &adapter_ownership<KeyAdaptingTSD>;
                 dict_base.context    = this;
                 dict_base.layout_impl                  = &ts_layout;
                 dict_base.tracking_impl                = &tracking;
@@ -1707,26 +1693,11 @@ namespace hgraph
                                                               const ValueTypeRef &binding,
                                                               const void *memory)
             {
-                const auto *state = ctx(context);
-                if (binding.schema() == nullptr || binding.schema()->value_kind() != ValueTypeKind::Set)
-                {
-                    throw std::logic_error("KeyAdaptingTSD set copy requires a canonical set binding");
-                }
-                const auto key_binding = Surface == AdapterSetSurface::Live
-                                             ? state->live_key_owning_binding
-                                             : value_type_for_active_realization(binding.schema()->element_type);
+                const auto key_binding = compact_element_binding(binding);
                 SetBuilder builder{key_binding};
                 for (const auto key : set_range<Surface, Membership>(context, memory))
                 {
-                    if (same_value_representation(key.binding(), key_binding))
-                    {
-                        builder.insert_copy(key.data());
-                    }
-                    else
-                    {
-                        Value owned_key = materialize_key_as(key_binding, key, "KeyAdaptingTSD");
-                        builder.insert_copy(owned_key.view().data());
-                    }
+                    detail::insert_projected_key(builder, key_binding, key);
                 }
                 return builder.build_storage();
             }
@@ -1815,7 +1786,7 @@ namespace hgraph
             }
 
             template <AdapterMapSurface Surface>
-            [[nodiscard]] static ValueView map_value_view_at_slot(const void *context,
+            [[nodiscard]] static ValueView map_value_view_at_slot(const void *,
                                                                   const void *memory,
                                                                   std::size_t slot)
             {
@@ -1824,7 +1795,8 @@ namespace hgraph
                 // map_value_binding. A TSDataView::value() would unwrap an
                 // indirect child, leaving its payload tagged as a handle.
                 const auto &ops = child.ops();
-                const auto binding = map_value_binding<Surface>(context, memory);
+                const auto &layout = child.layout();
+                const auto binding = Surface == AdapterMapSurface::Live ? layout.value_binding : layout.delta_binding;
                 if constexpr (Surface == AdapterMapSurface::Live)
                 {
                     return ValueView{binding, child.has_current_value()
@@ -1865,10 +1837,33 @@ namespace hgraph
             }
 
             template <AdapterMapSurface Surface>
-            [[nodiscard]] static ValueTypeRef map_value_binding(const void *context, const void *) noexcept
+            [[nodiscard]] static ValueTypeRef map_value_binding(const void *context, const void *memory) noexcept
             {
-                if constexpr (Surface == AdapterMapSurface::Live) { return ctx(context)->layout.element_value_binding; }
-                else { return ctx(context)->layout.element_delta_binding; }
+                // A forwarding endpoint advertises its declared child type
+                // even after rebinding to a producer with another layout.
+                // Raw MapValueOps access must follow the same producer as at_slot.
+                const auto *layout = &ctx(context)->layout;
+                if (memory != nullptr && tsd_adapter_storage(memory).source_available())
+                {
+                    auto source = tsd_adapter_storage(memory).source_dict().base();
+                    while (source.valid())
+                    {
+                        if (const auto *link = detail::target_link_storage(source))
+                        {
+                            source = link->producer_view();
+                        }
+                        else if (source.ops().ownership_ops == &adapter_ownership<KeyAdaptingTSD>)
+                        {
+                            const auto &adapter = tsd_adapter_storage(source.data());
+                            if (!adapter.source_available()) { break; }
+                            source = adapter.source_dict().base();
+                        }
+                        else { break; }
+                    }
+                    if (source.valid()) { layout = &static_cast<const TSDDataLayout &>(source.layout()); }
+                }
+                if constexpr (Surface == AdapterMapSurface::Live) { return layout->element_value_binding; }
+                else { return layout->element_delta_binding; }
             }
 
             template <AdapterMapSurface Surface>
@@ -2018,28 +2013,11 @@ namespace hgraph
                                                               const ValueTypeRef &binding,
                                                               const void *memory)
             {
-                if (binding.schema() == nullptr || binding.schema()->value_kind() != ValueTypeKind::Map)
-                {
-                    throw std::logic_error("KeyAdaptingTSD map copy requires a canonical map binding");
-                }
-                const auto *state = ctx(context);
-                const auto key_binding = Surface == AdapterMapSurface::Live
-                                             ? state->live_key_owning_binding
-                                             : value_type_for_active_realization(binding.schema()->key_type);
-                const auto value_binding = Surface == AdapterMapSurface::Live
-                                               ? state->live_element_owning_binding
-                                               : value_type_for_active_realization(binding.schema()->element_type);
+                const auto [key_binding, value_binding] = compact_map_bindings(binding);
                 MapBuilder builder{key_binding, value_binding};
                 for (const auto &[key, value] : map_kv_range<Surface>(context, memory))
                 {
-                    Value owned_key = materialize_key_as(key_binding, key, "KeyAdaptingTSD");
-                    if (!value.has_value())
-                    {
-                        builder.set_item_unset(owned_key.view().data());
-                        continue;
-                    }
-                    Value owned_value = convert_value_for_map(value_binding, value);
-                    builder.set_item_copy(owned_key.view().data(), owned_value.view().data());
+                    detail::set_projected_item(builder, key_binding, value_binding, key, value);
                 }
                 return builder.build_storage();
             }
@@ -2383,7 +2361,13 @@ namespace hgraph
 
     void KeyAdaptingTSS::SyncObserver::notify(DateTime modified_time)
     {
-        if (modified_time != MIN_DT) { static_cast<void>(owner_->tracking_.record_modified(modified_time)); }
+        // The source already coalesced this notification. A read may have
+        // mirrored its clock before this observer runs.
+        if (modified_time != MIN_DT)
+        {
+            owner_->tracking_.last_modified_time = modified_time;
+            owner_->tracking_.observers.notify(modified_time);
+        }
     }
 
     void KeyAdaptingTSS::SyncObserver::keys_replaced(DateTime modified_time)
@@ -2407,6 +2391,32 @@ namespace hgraph
     }
 
     KeyAdaptingTSS::KeyAdaptingTSS() noexcept : sync_(*this) {}
+
+    // Restores and cancelled key changes can reset clocks without publishing.
+    // Mirror the source on reads, keeping the adapter's own observers and parent.
+    static void mirror_clock(TSDataTracking &target, const TSDataTracking &source) noexcept
+    {
+        target.last_modified_time = source.last_modified_time;
+        target.last_empty_delta_time = source.last_empty_delta_time;
+    }
+
+    const TSDataTracking &KeyAdaptingTSS::tracking() const noexcept
+    {
+        if (source_available()) { mirror_clock(tracking_, source_set().base().tracking()); }
+        return tracking_;
+    }
+
+    const TSDataTracking &KeyAdaptingTSD::tracking() const noexcept
+    {
+        if (source_available()) { mirror_clock(tracking_, source_dict().base().tracking()); }
+        return tracking_;
+    }
+
+    const TSDataTracking &KeyAdaptingTSD::key_set_tracking() const noexcept
+    {
+        if (source_available()) { mirror_clock(key_set_tracking_, source_dict().key_set().base().tracking()); }
+        return key_set_tracking_;
+    }
 
     KeyAdaptingTSS::~KeyAdaptingTSS()
     {
@@ -2520,7 +2530,13 @@ namespace hgraph
 
     void KeyAdaptingTSD::RootObserver::notify(DateTime modified_time)
     {
-        if (modified_time != MIN_DT) { static_cast<void>(owner_->tracking_.record_modified(modified_time)); }
+        // The source already coalesced this notification. A read may have
+        // mirrored its clock before this observer runs.
+        if (modified_time != MIN_DT)
+        {
+            owner_->tracking_.last_modified_time = modified_time;
+            owner_->tracking_.observers.notify(modified_time);
+        }
     }
 
     void KeyAdaptingTSD::RootObserver::source_invalidated(const TSDataTracking *source) noexcept
@@ -2559,7 +2575,13 @@ namespace hgraph
 
     void KeyAdaptingTSD::KeySetObserver::notify(DateTime modified_time)
     {
-        if (modified_time != MIN_DT) { static_cast<void>(owner_->key_set_tracking_.record_modified(modified_time)); }
+        // The source already coalesced this notification. A read may have
+        // mirrored its clock before this observer runs.
+        if (modified_time != MIN_DT)
+        {
+            owner_->key_set_tracking_.last_modified_time = modified_time;
+            owner_->key_set_tracking_.observers.notify(modified_time);
+        }
     }
 
     void KeyAdaptingTSD::KeySetObserver::keys_replaced(DateTime modified_time)

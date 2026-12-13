@@ -1,6 +1,7 @@
 // End-to-end public-wiring and runtime tests for storage-category transparency
 // on TSS elements and TSD keys (hgraph#2074).
 
+#include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/types/graph_wiring.h>
@@ -9,6 +10,8 @@
 #include <hgraph/types/static_node.h>
 #include <hgraph/types/time_series/ts_data/checkpoint.h>
 #include <hgraph/types/time_series/ts_delta.h>
+#include <hgraph/types/time_series/ts_input.h>
+#include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/types/value/value_builder.h>
 
@@ -1172,16 +1175,60 @@ TEST_CASE("Whole-value replacement tests membership in the source key layout", "
         }
         auto s = target_set.view(MIN_ST + MIN_TD);
         auto d = target_dict.view(MIN_ST + MIN_TD);
-        apply_current_value(s, incoming_set.view(MIN_ST).value());
-        apply_current_value(d, incoming_dict.view(MIN_ST).value());
+        Value keys{incoming_set.view(MIN_ST).value()};
+        Value items{incoming_dict.view(MIN_ST).value()};
+        SECTION("apply current value")
+        {
+            apply_current_value(s, keys.view());
+            apply_current_value(d, items.view());
+        }
+        SECTION("copy")
+        {
+            static_cast<void>(s.begin_mutation(s.evaluation_time()).copy_value_from(keys.view()));
+            static_cast<void>(d.as_dict().begin_mutation(d.evaluation_time()).copy_value_from(items.view()));
+        }
+        SECTION("erased move")
+        {
+            static_cast<void>(s.begin_mutation(s.evaluation_time()).move_value_from(std::move(keys)));
+            static_cast<void>(d.begin_mutation(d.evaluation_time()).move_value_from(std::move(items)));
+        }
+        SECTION("move")
+        {
+            static_cast<void>(s.begin_mutation(s.evaluation_time()).move_value_from(std::move(keys)));
+            static_cast<void>(d.as_dict().begin_mutation(d.evaluation_time()).move_value_from(std::move(items)));
+        }
         REQUIRE(s.as_set().size() == 1);
         CHECK(s.as_set().contains(expected.view()));
         REQUIRE(d.as_dict().size() == 1);
         CHECK(d.value().as_map().at(expected.view()).template checked_as<Int>() == 42);
     };
-    replace.operator()<Int, Owned<Int>>();
-    replace.operator()<Owned<Int>, Int>();
-    replace.operator()<SharedKeyBundle, OwnedKeyBundle>();
+    SECTION("to owned") { replace.operator()<Int, Owned<Int>>(); }
+    SECTION("to plain") { replace.operator()<Owned<Int>, Int>(); }
+    SECTION("between wrappers") { replace.operator()<SharedKeyBundle, OwnedKeyBundle>(); }
+}
+
+TEST_CASE("Whole map writes convert child handles alongside keys", "[key_storage_transparency]")
+{
+    const auto check = []<typename From, typename To>() {
+        TSOutput source{schema_descriptor<TSD<From, TS<From>>>::ts_meta()};
+        const auto key = make_key_value<From>(1);
+        const auto lookup = make_key_value<To>(1);
+        auto input = source.view(MIN_ST);
+        input.as_dict().begin_mutation(MIN_ST).set(key.view(), make_key_value<From>(42).view());
+        for (bool move : {false, true})
+        {
+            TSOutput target{schema_descriptor<TSD<To, TS<To>>>::ts_meta()};
+            auto output = target.view(MIN_ST);
+            Value items{input.value()};
+            auto mutation = output.begin_mutation(MIN_ST);
+            if (move) { static_cast<void>(mutation.move_value_from(std::move(items))); }
+            else { static_cast<void>(mutation.copy_value_from(items.view())); }
+            CHECK(extract_key_id(output.value().as_map().at(lookup.view()), lookup.schema()) == 42);
+        }
+    };
+    check.operator()<Int, Owned<Int>>();
+    check.operator()<Owned<Int>, Int>();
+    check.operator()<OwnedKeyBundle, SharedKeyBundle>();
 }
 
 TEST_CASE("Forwarding checkpoints require the declared storage category", "[key_storage_transparency][checkpoint]")
@@ -1235,4 +1282,374 @@ TEST_CASE("An adapted dictionary with an unpublished child hashes like its owned
     const Value retained{observed};
     REQUIRE(observed.as_map().size() == 1);
     CHECK(observed.hash() == retained.view().hash());
+}
+
+TEST_CASE("Forwarded map reads follow the live child layout across a switch", "[key_storage_transparency]")
+{
+    using Wrapped = TSD<Owned<Int>, TS<Owned<Int>>>;
+    using Mixed = TSD<Owned<Int>, TS<Int>>;
+    using Plain = TSD<Int, TS<Int>>;
+    TSOutput first{schema_descriptor<Wrapped>::ts_meta()};
+    TSOutput second{schema_descriptor<Mixed>::ts_meta()};
+    TSOutput forwarding{TSEndpointSchema::peered(schema_descriptor<Wrapped>::ts_meta())};
+    const auto key = make_key_value<Owned<Int>>(1);
+    const Value lookup{Int{1}};
+    const auto check = [&](TSOutput &producer, DateTime now, const Value &value) {
+        auto from = producer.view(now);
+        from.as_dict().begin_mutation(now).set(key.view(), value.view());
+        forwarding.view(now).bind_forwarding_target(producer.view(now));
+        const auto handle = forwarding.view(now).binding_for(*schema_descriptor<Plain>::ts_meta());
+        const auto data = handle.data_view();
+        const auto verify = [&](const ValueView &map) {
+            const auto item = map.as_map().at(lookup.view());
+            REQUIRE(item.binding() == value.binding());
+            CHECK(item.concrete().checked_as<Int>() == value.view().concrete().checked_as<Int>());
+            CHECK_NOTHROW(map.hash());
+            const Value owned{map};
+            CHECK(owned.view().as_map().at(lookup.view()).concrete().checked_as<Int>() ==
+                  value.view().concrete().checked_as<Int>());
+        };
+        verify(data.value());
+        verify(data.delta_value(now).as_bundle().at(1));
+    };
+    check(first, MIN_ST, make_key_value<Owned<Int>>(41));
+    check(second, MIN_ST + MIN_TD, Value{Int{42}});
+}
+
+TEST_CASE("Adapted dictionary captures current and sampled child deltas in the requested storage",
+          "[key_storage_transparency]")
+{
+    const auto check = []<typename From, typename To>(bool unset) {
+        const auto *requested = schema_descriptor<TSD<To, TS<To>>>::ts_meta();
+        TSOutput source{schema_descriptor<TSD<From, TS<From>>>::ts_meta()};
+        const auto key = make_key_value<From>(1);
+        const auto lookup = make_key_value<To>(1);
+        const auto value = unset ? Value{key.binding()} : make_key_value<From>(42);
+        auto from = source.view(MIN_ST);
+        from.as_dict().begin_mutation(MIN_ST).set(key.view(), value.view());
+        TSInput input{TSInputBuilderFactory::checked_builder_for(*requested, TSEndpointSchema::peered(requested))};
+        const auto now = MIN_ST + MIN_TD;
+        auto view = input.view(nullptr, now);
+        view.bind_output_sampled(source.view(now), now);
+        const auto verify = [&](const ValueView &map) {
+            REQUIRE(map.as_map().contains(lookup.view()));
+            const auto item = map.as_map().at(lookup.view());
+            if (!unset) { CHECK(extract_key_id(item, lookup.schema()) == 42); }
+            else if (lookup.schema()->is_indirect())
+            {
+                REQUIRE(item.has_value());
+                CHECK(item.concrete().schema() == lookup.schema());
+            }
+            else { CHECK_FALSE(item.has_value()); }
+        };
+        const Value owned{view.value()};
+        verify(owned.view());
+        const auto captured = capture_delta(view);
+        verify(captured.view().as_bundle().at(1));
+        // A sampled input exposes its full map. Capture normalizes it to a delta bundle.
+        const Value sampled_map{view.delta_value()};
+        verify(sampled_map.view());
+        const Value current = capture_current_delta(view);
+        verify(current.view().as_bundle().at(1));
+        const auto data = source.view(now).binding_for(*requested).data_view();
+        TSInput live{TSInputBuilderFactory::checked_builder_for(*requested, TSEndpointSchema::peered(requested))};
+        auto original = live.view(nullptr, MIN_ST);
+        original.bind_output(source.view(MIN_ST));
+        const auto tick = capture_delta(original);
+        verify(tick.view().as_bundle().at(1));
+        const auto sampled = detail::capture_current_delta(data, now);
+        verify(sampled.view().as_bundle().at(1));
+    };
+    check.operator()<Owned<Int>, Int>(false);
+    check.operator()<Int, Owned<Int>>(false);
+    check.operator()<SharedKeyBundle, KeyBundle>(false);
+    check.operator()<OwnedKeyBundle, SharedKeyBundle>(false);
+    check.operator()<SharedKeyBundle, OwnedKeyBundle>(true);
+    check.operator()<Owned<Int>, Int>(true);
+}
+
+TEST_CASE("Key projections keep enclosing slot lifetime through the removal cycle only",
+          "[key_storage_transparency]")
+{
+    const auto check = []<typename From, typename To>() {
+        TSOutput outer{schema_descriptor<TSD<Int, From>>::ts_meta()};
+        const Value index{Int{3}};
+        const auto key = make_key_value<Owned<Int>>(7);
+        auto container = outer.view(MIN_ST);
+        {
+            auto position = container.as_dict().begin_mutation(MIN_ST).at(index.view());
+            if constexpr (std::is_same_v<From, TSS<Owned<Int>>>)
+                REQUIRE(position.as_set().begin_mutation(MIN_ST).add(key.view()));
+            else
+                position.as_dict().begin_mutation(MIN_ST).set(key.view(), index.view());
+        }
+        const auto child = container.as_dict().at(index.view());
+        const auto *schema = schema_descriptor<To>::ts_meta();
+        const auto projected = child.binding_for(*schema);
+        TSInput input{TSInputBuilderFactory::checked_builder_for(*schema, TSEndpointSchema::peered(schema))};
+        input.view(nullptr, MIN_ST).bind_output(child);
+        const auto removed = MIN_ST + MIN_TD;
+        auto next = outer.view(removed);
+        REQUIRE(next.as_dict().begin_mutation(removed).erase(index.view()));
+        REQUIRE(projected.view(removed).valid());
+        REQUIRE(input.view(nullptr, removed).valid());
+        CHECK_FALSE(projected.view(removed + MIN_TD).valid());
+        CHECK_FALSE(input.view(nullptr, removed + MIN_TD).valid());
+        if constexpr (!std::is_same_v<From, TSS<Owned<Int>>>)
+        {
+            auto expired = projected.view(removed + MIN_TD);
+            CHECK_FALSE(expired.as_dict().key_set().valid());
+        }
+    };
+    check.operator()<TSS<Owned<Int>>, TSS<Int>>();
+    check.operator()<TSD<Owned<Int>, TS<Int>>, TSD<Int, TS<Int>>>();
+}
+
+TEST_CASE("Key projection clocks follow quiet restore without a fresh bind",
+          "[key_storage_transparency][checkpoint]")
+{
+    TSOutput set{schema_descriptor<TSS<Int>>::ts_meta()};
+    TSOutput dict{schema_descriptor<TSD<Int, TS<Int>>>::ts_meta()};
+    const Value key{Int{1}};
+    auto sv = set.view(MIN_ST);
+    auto dv = dict.view(MIN_ST);
+    REQUIRE(sv.as_set().begin_mutation(MIN_ST).add(key.view()));
+    dv.as_dict().begin_mutation(MIN_ST).set(key.view(), key.view());
+    const auto later = MIN_ST + MIN_TD;
+    auto updated = dict.view(later);
+    updated.as_dict().begin_mutation(later).set(key.view(), Value{Int{2}}.view());
+    const auto set_live = capture_ts_checkpoint(set.data_view());
+    const auto dict_live = capture_ts_checkpoint(dict.data_view());
+    TSOutput restored_set{schema_descriptor<TSS<Int>>::ts_meta()};
+    TSOutput restored_dict{schema_descriptor<TSD<Int, TS<Int>>>::ts_meta()};
+    const auto s = restored_set.view(MIN_ST).binding_for(*schema_descriptor<TSS<Owned<Int>>>::ts_meta());
+    const auto d = restored_dict.view(MIN_ST).binding_for(*schema_descriptor<TSD<Owned<Int>, TS<Int>>>::ts_meta());
+    REQUIRE(s.data_view().last_modified_time() == MIN_DT);
+    REQUIRE(d.data_view().last_modified_time() == MIN_DT);
+    const auto data = d.data_view();
+    REQUIRE(data.as_dict().key_set().last_modified_time() == MIN_DT);
+    restore_ts_checkpoint(restored_set.data_view(), set_live);
+    restore_ts_checkpoint(restored_dict.data_view(), dict_live);
+    CHECK(s.data_view().modified(MIN_ST));
+    CHECK(d.data_view().modified(later));
+    CHECK(data.as_dict().key_set().last_modified_time() == MIN_ST);
+}
+
+namespace
+{
+    using BaseKey = NominalBundle<"storage_category", "BaseKey", true,
+                                  BundleParents<>, BundleArguments<>, Field<"id", Int>>;
+    using LeafKey = NominalBundle<"storage_category", "LeafKey", false,
+                                  BundleParents<BaseKey>, BundleArguments<>, Field<"id", Int>, Field<"name", Str>>;
+
+    Value leaf_key(Int id)
+    {
+        BundleBuilder builder{ValuePlanFactory::instance().type_for(scalar_descriptor<LeafKey>::value_meta())};
+        builder.set("id", Value{id});
+        builder.set("name", Value{Str{"child"}});
+        return builder.build();
+    }
+
+    struct EmitLeafKey
+    {
+        static void eval(In<"step", TS<Int>> step, Out<TSD<Owned<BaseKey>, TS<Int>>> out)
+        {
+            auto edit = out.begin_mutation(out.evaluation_time());
+            const auto key = leaf_key(step.value());
+            edit.set(key.view(), Value{step.value()}.view());
+        }
+    };
+
+    struct WatchLeafKey
+    {
+        using Input = In<"d", TSD<BaseKey, TS<Int>>, InputActivity::Passive, InputValidity::Unchecked>;
+        static void start(Input d) { d.base().make_key_active(leaf_key(2).view()); }
+        static void eval(Input d, Out<TS<Int>> out)
+        {
+            const auto key = leaf_key(2);
+            out.set(d.TSDInputView::at(key.view()).value().checked_as<Int>());
+        }
+    };
+
+    struct WatchLeafGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<WatchLeafKey>(w, wire<EmitLeafKey>(w, step));
+        }
+    };
+
+    template <typename Leaf>
+    struct EmitLeafValue
+    {
+        static void eval(In<"step", TS<Int>> step, Out<TSD<Owned<Int>, TS<Leaf>>> out)
+        {
+            const auto key = make_key_value<Owned<Int>>(1);
+            auto edit = out.begin_mutation(out.evaluation_time());
+            if (step.value() < 0) { static_cast<void>(edit.erase(key.view())); }
+            else { edit.set(key.view(), leaf_key(step.value()).view()); }
+        }
+    };
+
+    struct ReadBaseValue
+    {
+        static void eval(In<"d", TSD<Int, TS<BaseKey>>> d, Out<TS<Int>> out)
+        {
+            if (!d.contains(Int{1})) { out.set(Int{-1}); return; }
+            const auto child = d.TSDInputView::at(Value{Int{1}}.view());
+            out.set(child.value().concrete().as_bundle().at(0).checked_as<Int>());
+        }
+    };
+
+    template <typename Leaf>
+    struct UpcastGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<ReadBaseValue>(w, wire<EmitLeafValue<Leaf>>(w, step));
+        }
+    };
+}
+
+TEST_CASE("Polymorphic key projections and builders respect graph and external plans", "[key_storage_transparency]")
+{
+    const auto *base = scalar_descriptor<BaseKey>::value_meta();
+    const auto leaf = leaf_key(5);
+    const auto *source_schema = schema_descriptor<TSD<Owned<BaseKey>, TS<Owned<BaseKey>>>>::ts_meta();
+    const auto *target_schema = schema_descriptor<TSD<BaseKey, TS<BaseKey>>>::ts_meta();
+    const auto *set_source = schema_descriptor<TSS<BaseKey>>::ts_meta();
+    const auto *set_target = schema_descriptor<TSS<Owned<BaseKey>>>::ts_meta();
+    const auto *proxy_schema = schema_descriptor<TSD<BaseKey, REF<TS<Owned<BaseKey>>>>>::ts_meta();
+    const auto *owned_leaf = scalar_descriptor<Owned<LeafKey>>::value_meta();
+    const auto snapshot = TypeRealizationSnapshot::capture(TypeRegistry::instance(),
+        {.polymorphic_compound_storage = PolymorphicCompoundStoragePolicy::Pooled});
+    TypeRealizationScope realization{snapshot.get()};
+    const auto wrapped = Value{snapshot->type_for(owned_leaf), leaf.view()};
+    REQUIRE(snapshot->type_for(base) != snapshot->graph_type_for(base));
+    const GraphValueRealizationScope graph_storage;
+    TSOutput dict{source_schema};
+    TSOutput set{set_source};
+    auto output = dict.view(MIN_ST);
+    auto sv = set.view(MIN_ST);
+    auto projected = output.binding_for(*target_schema);
+    auto set_view = sv.binding_for(*set_target);
+    auto proxy = output.binding_for(*proxy_schema);
+    REQUIRE(sv.as_set().begin_mutation(MIN_ST).add(wrapped.view()));
+    output.as_dict().begin_mutation(MIN_ST).set(leaf.view(), leaf.view());
+    const auto data = projected.data_view();
+    const auto sd = set_view.data_view();
+    const auto pd = proxy.data_view();
+    REQUIRE(sd.as_set().contains(leaf.view()));
+    REQUIRE(data.as_dict().contains(wrapped.view()));
+    REQUIRE(pd.as_dict().contains(leaf.view()));
+    CHECK(pd.as_dict().key_set().contains(wrapped.view()));
+    const Value stored{data.value()};
+    REQUIRE(stored.as_map().size() == 1);
+    const auto item = *stored.as_map().items().begin();
+    CHECK(item.second.concrete().as_bundle().at(0).checked_as<Int>() == 5);
+    const Value changes{data.delta_value(MIN_ST)};
+    CHECK(changes.as_bundle().at(1).as_map().size() == 1);
+    const Value additions{sd.delta_value(MIN_ST)};
+    CHECK(additions.as_bundle().at(0).as_set().size() == 1);
+    const auto later = MIN_ST + MIN_TD;
+    REQUIRE(output.as_dict().begin_mutation(later).erase(wrapped.view()));
+    REQUIRE(sv.as_set().begin_mutation(later).remove(leaf.view()));
+    CHECK(data.as_dict().find_stored_slot(leaf.view()) != TS_DATA_NO_CHILD_ID);
+    const Value removed{data.delta_value(later)};
+    CHECK(removed.as_bundle().at(0).as_set().size() == 1);
+    const Value set_removed{sd.delta_value(later)};
+    CHECK(set_removed.as_bundle().at(1).as_set().size() == 1);
+}
+
+TEST_CASE("Derived key notifications wake the declared key and nominal value upcasts rekey the dictionary",
+          "[key_storage_transparency]")
+{
+    static_cast<void>(scalar_descriptor<LeafKey>::value_meta());
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(testing::eval_node<WatchLeafGraph>(values<Int>(1, 2, 3)), values<Int>(none, 2, none));
+    CHECK_OUTPUT(testing::eval_node<UpcastGraph<LeafKey>>(values<Int>(4, 5, -1)), values<Int>(4, 5, -1));
+    CHECK_OUTPUT(testing::eval_node<UpcastGraph<Owned<LeafKey>>>(values<Int>(4, 5, -1)), values<Int>(4, 5, -1));
+}
+
+namespace
+{
+    template <typename K, bool Dict>
+    using Growing = TSL<std::conditional_t<Dict, TSD<K, TS<Int>>, TSS<K>>>;
+
+    template <typename K, bool Dict, bool Nested>
+    using GrowingInput = std::conditional_t<Nested, TSL<Growing<K, Dict>, 1>, Growing<K, Dict>>;
+
+    template <bool Nested, typename View>
+    decltype(auto) growing_list(View &view)
+    {
+        if constexpr (Nested) { return view[0]; }
+        else { return (view); }
+    }
+
+    template <typename K, bool Dict, bool Nested>
+    struct GrowKeys
+    {
+        static void eval(In<"step", TS<Int>> step, Out<GrowingInput<K, Dict, Nested>> target)
+        {
+            auto &&out = growing_list<Nested>(target);
+            const Int n = step.value();
+            out.resize(n == 2 ? 2 : 1);
+            auto item = out[n == 2 ? 1 : 0];
+            const auto key = make_key_value<K>(n == 3 ? 1 : n);
+            auto edit = item.begin_mutation(out.evaluation_time());
+            if constexpr (Dict)
+            {
+                if (n == 3) { static_cast<void>(edit.erase(key.view())); }
+                else { edit.set(key.view(), Value{n}.view()); }
+            }
+            else
+            {
+                if (n == 3) { static_cast<void>(edit.remove(key.view())); }
+                else { static_cast<void>(edit.add(key.view())); }
+            }
+        }
+    };
+
+    template <typename K, bool Dict, bool Nested>
+    struct ReadGrowingKeys
+    {
+        static void eval(In<"items", GrowingInput<K, Dict, Nested>> input, Out<TS<Int>> out)
+        {
+            auto &&items = growing_list<Nested>(input);
+            Int sum = 0;
+            for (std::size_t i = 0; i < items.size(); ++i)
+            {
+                auto item = items[i];
+                const auto key = make_key_value<K>(static_cast<Int>(i + 1));
+                if constexpr (Dict)
+                {
+                    if (item.TSDInputView::contains(key.view()))
+                        sum += item.TSDInputView::at(key.view()).value().template checked_as<Int>();
+                }
+                else if (item.TSSInputView::contains(key.view())) { sum += static_cast<Int>(i + 1); }
+            }
+            out.set(sum + static_cast<Int>(items.size()) * 10);
+        }
+    };
+
+    template <typename From, typename To, bool Dict, bool Nested = false>
+    struct GrowingGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<ReadGrowingKeys<To, Dict, Nested>>(w, wire<GrowKeys<From, Dict, Nested>>(w, step));
+        }
+    };
+}
+
+TEST_CASE("Growing lists adapt keyed elements across growth, removal and truncation", "[key_storage_transparency]")
+{
+    stdlib::register_standard_operators();
+    const auto input = values<Int>(1, 2, 3);
+    const auto expected = values<Int>(11, 23, 10);
+    CHECK_OUTPUT((testing::eval_node<GrowingGraph<Owned<Int>, Int, false>>(input)), expected);
+    CHECK_OUTPUT((testing::eval_node<GrowingGraph<Int, Owned<Int>, false>>(input)), expected);
+    CHECK_OUTPUT((testing::eval_node<GrowingGraph<Owned<Int>, Int, true>>(input)), expected);
+    CHECK_OUTPUT((testing::eval_node<GrowingGraph<Int, Owned<Int>, true>>(input)), expected);
+    CHECK_OUTPUT((testing::eval_node<GrowingGraph<Owned<Int>, Int, true, true>>(input)), expected);
 }

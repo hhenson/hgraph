@@ -248,7 +248,7 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] std::size_t find_slot(const ValueView &key) const
             {
                 if (key.binding() == key_binding_ ||
-                    !key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
+                    !key_schema_accepted(key.schema(), key_binding_.schema()))
                 {
                     const auto slot = keys_.find_slot(key);
                     return slot == KeySlotStore::npos ? TS_DATA_NO_CHILD_ID : slot;
@@ -262,7 +262,7 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] std::size_t find_stored_slot(const ValueView &key) const
             {
                 if (key.binding() == key_binding_ ||
-                    !key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
+                    !key_schema_accepted(key.schema(), key_binding_.schema()))
                 {
                     const auto slot = keys_.find_stored_slot(key);
                     return slot == KeySlotStore::npos ? TS_DATA_NO_CHILD_ID : slot;
@@ -297,7 +297,7 @@ namespace hgraph::ts_data_plan_factory_detail
 
                 std::optional<Value> adapted_key;
                 ValueView            effective_key{key.binding(), key.data()};
-                if (key.binding() != key_binding_ && key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
+                if (key.binding() != key_binding_ && key_schema_accepted(key.schema(), key_binding_.schema()))
                 {
                     adapted_key.emplace(materialize_key_as(key_binding_, key, "TSSSlotStorage::insert_key"));
                     effective_key = adapted_key->view();
@@ -325,7 +325,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 {
                     result = keys_.insert_move(const_cast<void *>(key.data()));
                 }
-                else if (key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
+                else if (key_schema_accepted(key.schema(), key_binding_.schema()))
                 {
                     Value adapted = materialize_key_as(key_binding_, key, "TSSSlotStorage::insert_key_move");
                     result = keys_.insert(adapted.view());
@@ -665,7 +665,7 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] std::size_t find_slot(const ValueView &key) const
             {
                 if (key.binding() == key_binding_ ||
-                    !key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
+                    !key_schema_accepted(key.schema(), key_binding_.schema()))
                 {
                     const auto slot = keys_.find_slot(key);
                     return slot == KeySlotStore::npos ? TS_DATA_NO_CHILD_ID : slot;
@@ -679,7 +679,7 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] std::size_t find_stored_slot(const ValueView &key) const
             {
                 if (key.binding() == key_binding_ ||
-                    !key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
+                    !key_schema_accepted(key.schema(), key_binding_.schema()))
                 {
                     const auto slot = keys_.find_stored_slot(key);
                     return slot == KeySlotStore::npos ? TS_DATA_NO_CHILD_ID : slot;
@@ -740,7 +740,7 @@ namespace hgraph::ts_data_plan_factory_detail
 
                 std::optional<Value> adapted_key;
                 ValueView            effective_key{key.binding(), key.data()};
-                if (key.binding() != key_binding_ && key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
+                if (key.binding() != key_binding_ && key_schema_accepted(key.schema(), key_binding_.schema()))
                 {
                     adapted_key.emplace(materialize_key_as(key_binding_, key, "TSDSlotStorage::insert_key"));
                     effective_key = adapted_key->view();
@@ -780,7 +780,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     reset_retained_child_before_insert(key, modified_time);
                     result = keys_.insert_move(const_cast<void *>(key.data()));
                 }
-                else if (key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
+                else if (key_schema_accepted(key.schema(), key_binding_.schema()))
                 {
                     Value adapted = materialize_key_as(key_binding_, key, "TSDSlotStorage::insert_key_move");
                     reset_retained_child_before_insert(adapted.view(), modified_time);
@@ -1748,13 +1748,17 @@ namespace hgraph::ts_data_plan_factory_detail
                 {
                     throw std::invalid_argument("TSS move requires a concrete evaluation time");
                 }
-                if (source.schema() != ctx(context)->schema->value_schema)
+                if (source.schema() != ctx(context)->schema->value_schema &&
+                    (source.schema()->try_value_kind() != ValueTypeKind::Set ||
+                     !key_schemas_storage_equivalent(source.schema()->element_type, ctx(context)->set_layout.key_binding.schema())))
                 {
                     throw std::invalid_argument("TSS move requires the set value schema");
                 }
 
                 auto       &target     = storage<Storage>(memory);
                 auto        source_set = source.as_set();
+                const auto *ops = specialized_view_detail::checked_set_ops(source.binding(), "TSS move");
+                const auto source_key = ops->element_binding(ops->context, source.data(), 0);
                 const auto *state      = ctx(context);
 
                 std::vector<std::size_t> removal_slots;
@@ -1762,7 +1766,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 {
                     if (!target.slot_live(slot)) { continue; }
                     ValueView key{state->set_layout.key_binding, target.key_at_slot(slot)};
-                    if (!source_set.contains(key)) { removal_slots.push_back(slot); }
+                    if (!key_collection_contains(source_set, source_key, key)) { removal_slots.push_back(slot); }
                 }
 
                 const bool first_write = target.touch(modified_time);

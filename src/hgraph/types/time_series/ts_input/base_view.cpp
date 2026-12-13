@@ -1644,17 +1644,13 @@ namespace hgraph
             throw std::invalid_argument("Key activity requires a dictionary and a matching key");
         }
         const auto *declared_key = schema()->key_type();
-        const bool  compatible   = TypeRegistry::instance().value_is_a(key.schema(), declared_key) ||
-                                   key_schemas_storage_equivalent(key.schema(), declared_key);
-        if (!compatible) { throw std::invalid_argument("Key activity requires a dictionary and a matching key"); }
-        std::optional<Value> adapted_key;
-        ValueView            effective_key{key.binding(), key.data()};
-        if (key.schema() != declared_key && key_schemas_storage_equivalent(key.schema(), declared_key))
+        ConvertedKeyView converted;
+        if (key.schema() != declared_key &&
+            !try_convert_key_for_lookup(converted, value_type_for_active_realization(declared_key), key))
         {
-            const auto target_binding = value_type_for_active_realization(declared_key);
-            adapted_key.emplace(materialize_key_as(target_binding, key, "TSInputView::make_key_active"));
-            effective_key = adapted_key->view();
+            throw std::invalid_argument("Key activity requires a dictionary and a matching key");
         }
+        const auto &effective_key = key.schema() == declared_key ? key : converted.view;
         TSDataView observed{};
         auto endpoint = data_.is_target_position() ? data_.resolved_endpoint_data() : data_.value_data.borrowed_ref();
         if (endpoint.valid()) { observed = detail::structural_observation_for(endpoint); }

@@ -1483,13 +1483,20 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
   const bool keyed_nominal_upcast =
       input_schema->kind == TSTypeKind::TSD && source.schema != nullptr &&
       source.schema->kind == TSTypeKind::TSD &&
-      input_schema->key_type() == source.schema->key_type() &&
+      value_schema_without_storage(input_schema->key_type()) ==
+          value_schema_without_storage(source.schema->key_type()) &&
       input_schema->element_ts()->kind == TSTypeKind::TS &&
       source.schema->element_ts()->kind == TSTypeKind::TS &&
       input_accepts_output_schema(input_schema->element_ts(),
                                   source.schema->element_ts());
-  if ((nominal_upcast || keyed_nominal_upcast) &&
-      !time_series_value_equivalent(input_schema, source.schema)) {
+  // A growing list has no fixed child endpoints on which to install
+  // projections. Wire a converter that follows its structural delta.
+  const bool growing_key_projection =
+      input_schema != source.schema &&
+      time_series_schema_equivalent(input_schema, source.schema) &&
+      !TSOutput::binding_compatible(source.schema, *input_schema);
+  if (growing_key_projection || ((nominal_upcast || keyed_nominal_upcast) &&
+      !time_series_value_equivalent(input_schema, source.schema))) {
     WiringArg arg;
     arg.kind = WiringArg::Kind::TimeSeries;
     arg.port = std::move(source);

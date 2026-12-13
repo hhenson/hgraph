@@ -25,6 +25,11 @@ namespace hgraph
                value_schema_without_storage(lhs) == value_schema_without_storage(rhs);
     }
 
+    /** A concrete key may also be a nominal descendant of the declared key.
+     * This directional test is for values, never for wiring two collections. */
+    [[nodiscard]] HGRAPH_EXPORT bool key_schema_accepted(const ValueTypeMetaData *candidate,
+                                                         const ValueTypeMetaData *declared) noexcept;
+
     /** Stack-local holder for a borrowed or converted lookup key.
      *  Non-copyable and non-movable so ``view`` may safely borrow ``owned``. */
     struct ConvertedKeyView
@@ -149,7 +154,7 @@ namespace hgraph
         [[nodiscard]] bool                  source_available() const noexcept { return source_storage_.valid(); }
         [[nodiscard]] TSSDataView           source_set() const;
         [[nodiscard]] TSDataTracking       &tracking() noexcept { return tracking_; }
-        [[nodiscard]] const TSDataTracking &tracking() const noexcept { return tracking_; }
+        [[nodiscard]] const TSDataTracking &tracking() const noexcept;
         [[nodiscard]] const SlotKeyAdapter &key_adapter() const noexcept { return key_adapter_; }
         [[nodiscard]] SlotKeyAdapter       &key_adapter() noexcept { return key_adapter_; }
         void                                subscribe_slot_observer(SlotObserver *observer);
@@ -183,7 +188,7 @@ namespace hgraph
         TSSDataStorageRef source_storage_{};
         SyncObserver      sync_;
         bool              subscribed_{false};
-        TSDataTracking    tracking_{};
+        mutable TSDataTracking tracking_{};
         SlotObserverList  slot_observers_{};
         SlotKeyAdapter    key_adapter_{};
     };
@@ -209,9 +214,9 @@ namespace hgraph
         [[nodiscard]] bool                  source_available() const noexcept { return source_storage_.valid(); }
         [[nodiscard]] TSDDataView           source_dict() const;
         [[nodiscard]] TSDataTracking       &tracking() noexcept { return tracking_; }
-        [[nodiscard]] const TSDataTracking &tracking() const noexcept { return tracking_; }
+        [[nodiscard]] const TSDataTracking &tracking() const noexcept;
         [[nodiscard]] TSDataTracking       &key_set_tracking() noexcept { return key_set_tracking_; }
-        [[nodiscard]] const TSDataTracking &key_set_tracking() const noexcept { return key_set_tracking_; }
+        [[nodiscard]] const TSDataTracking &key_set_tracking() const noexcept;
         [[nodiscard]] const SlotKeyAdapter &key_adapter() const noexcept { return key_adapter_; }
         [[nodiscard]] SlotKeyAdapter       &key_adapter() noexcept { return key_adapter_; }
         void                                subscribe_slot_observer(SlotObserver *observer);
@@ -257,8 +262,8 @@ namespace hgraph
         RootObserver      root_sync_;
         KeySetObserver    key_set_sync_;
         bool              subscribed_{false};
-        TSDataTracking    tracking_{};
-        TSDataTracking    key_set_tracking_{};
+        mutable TSDataTracking tracking_{};
+        mutable TSDataTracking key_set_tracking_{};
         SlotObserverList  slot_observers_{};
         SlotKeyAdapter    key_adapter_{};
     };

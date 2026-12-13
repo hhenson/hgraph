@@ -15,6 +15,32 @@
 
 namespace hgraph {
 namespace {
+// Fixed prefixes can host keyed endpoint projections. A growing list
+// needs a wiring-time converter wherever it occurs in that prefix.
+// Called only for structurally equivalent schemas.
+[[nodiscard]] bool requires_growing_key_conversion(
+    const TSValueTypeMetaData *source, const TSValueTypeMetaData *requested) noexcept {
+  if (source == requested) { return false; }
+  switch (requested->kind) {
+  case TSTypeKind::TSL:
+    if (requested->is_unbounded_tsl()) {
+      return !time_series_key_layouts_match(source, requested);
+    }
+    [[fallthrough]];
+  case TSTypeKind::TSD:
+    return requires_growing_key_conversion(source->element_ts(), requested->element_ts());
+  case TSTypeKind::TSB:
+    for (std::size_t i = 0; i < requested->field_count(); ++i) {
+      if (requires_growing_key_conversion(source->fields()[i].type, requested->fields()[i].type)) {
+        return true;
+      }
+    }
+    return false;
+  default:
+    return false;
+  }
+}
+
 [[nodiscard]] TSOutputTypeRef
 realized_output_type_for(const TSValueTypeMetaData *schema,
                          const TypeRealizationSnapshot &snapshot,
@@ -189,6 +215,9 @@ TSOutputView TSOutput::view(DateTime evaluation_time) const {
 bool TSOutput::binding_compatible(
     const TSValueTypeMetaData *source_schema,
     const TSValueTypeMetaData &requested_schema) noexcept {
+  if (time_series_schema_equivalent(source_schema, &requested_schema)) {
+    return !requires_growing_key_conversion(source_schema, &requested_schema);
+  }
   return source_schema != nullptr &&
          (time_series_value_equivalent(source_schema, &requested_schema) ||
           detail::TSOutputAlternativeStore::can_bind(source_schema,

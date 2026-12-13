@@ -1301,9 +1301,31 @@ namespace hgraph
         {
         };
 
+        template <typename Base, typename Leaf>
+        consteval bool nominal_descendant()
+        {
+            if constexpr (std::is_same_v<Base, Leaf>) { return true; }
+            else if constexpr (requires { typename Leaf::parents; })
+            {
+                return []<typename... Parents>(BundleParents<Parents...>) {
+                    return (nominal_descendant<Base, Parents>() || ...);
+                }(typename Leaf::parents{});
+            }
+            else { return false; }
+        }
+
+        template <typename Input, typename Output>
+        inline constexpr bool keyed_nominal_upcast_v = false;
+
+        template <typename InputKey, typename Base, typename OutputKey, typename Leaf>
+        inline constexpr bool keyed_nominal_upcast_v<TSD<InputKey, TS<Base>>, TSD<OutputKey, TS<Leaf>>> =
+            std::is_same_v<binding_scalar_t<InputKey>, binding_scalar_t<OutputKey>> &&
+            nominal_descendant<binding_scalar_t<Base>, binding_scalar_t<Leaf>>();
+
         template <typename InputSchema, typename OutputSchema>
         inline constexpr bool statically_accepts_output_v =
             std::is_same_v<InputSchema, SIGNAL> ||
+            keyed_nominal_upcast_v<InputSchema, OutputSchema> ||
             static_schema_equivalent<dereferenced_static_schema_t<InputSchema>,
                                      dereferenced_static_schema_t<OutputSchema>>::value ||
             statically_adapts_to_optional<InputSchema, dereferenced_static_schema_t<OutputSchema>>::value ||

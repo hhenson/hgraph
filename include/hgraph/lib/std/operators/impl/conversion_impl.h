@@ -430,6 +430,32 @@ namespace hgraph::stdlib
         }
     };
 
+    /** Keep the growing list's length and sparse child updates while
+        converting the keys of keyed descendants into the requested slots. */
+    struct convert_growing_list_keys_impl
+    {
+        static constexpr auto name = "convert_growing_list_keys";
+
+        static bool requires_(const ResolutionMap &resolution, OperatorCallContext context)
+        {
+            const auto *out = output_schema(resolution);
+            const auto *in = time_series_schema_at(context, 0);
+            return out != nullptr && in != nullptr && time_series_schema_equivalent(out, in) &&
+                   !TSOutput::binding_compatible(in, *out);
+        }
+
+        static void eval(In<"ts", TsVar<"S">, InputActivity::Active, InputValidity::Unchecked> ts,
+                         Out<TsVar<"__out__">> out)
+        {
+            const auto &target = static_cast<const TSOutputView &>(out);
+            const auto scope = target.valid() && !ts.base().delta_is_sampled_rebind()
+                                   ? TSCurrentReconcileScope::Incremental : TSCurrentReconcileScope::Full;
+            reconcile_current_state(target, ts.base(), {scope, false, true});
+            if (!target.modified() && ts.modified() && ts.valid())
+                target.data_view().begin_mutation(target.evaluation_time()).mark_empty_delta();
+        }
+    };
+
     /** Lift a keyed stream whose values use a concrete nominal schema into
         the corresponding keyed stream of a registered base schema. */
     struct convert_tsd_nominal_upcast_impl
@@ -440,7 +466,9 @@ namespace hgraph::stdlib
         {
             const auto *out = time_series_schema_as<AnyTSD>(output_schema(resolution));
             const auto *in = time_series_schema_at_as<AnyTSD>(context, 0);
-            if (out == nullptr || in == nullptr || out->key_type() != in->key_type()) { return false; }
+            if (out == nullptr || in == nullptr ||
+                value_schema_without_storage(out->key_type()) != value_schema_without_storage(in->key_type()))
+                return false;
 
             const auto *out_element = time_series_schema_as<AnyTS>(out->element_ts());
             const auto *in_element = time_series_schema_as<AnyTS>(in->element_ts());
@@ -448,7 +476,8 @@ namespace hgraph::stdlib
                    out_element->value_schema != nullptr && in_element->value_schema != nullptr &&
                    !time_series_schema_equivalent(out_element, in_element) &&
                    TypeRegistry::instance().value_is_a(
-                       in_element->value_schema, out_element->value_schema);
+                       value_schema_without_storage(in_element->value_schema),
+                       value_schema_without_storage(out_element->value_schema));
         }
 
         static void eval(In<"ts", TsVar<"S">> ts, Out<TsVar<"__out__">> out)

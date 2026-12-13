@@ -2136,8 +2136,8 @@ namespace hgraph::detail
             else if (requested.kind == TSTypeKind::TSD)
             {
                 const auto key_binding  = realized_tsd_key_binding(requested);
-                // MapView::at pairs a borrowed child pointer with the layout's
-                // binding. Always use the actual producer layout for those bytes.
+                // The declared child type plans the projection. Live map reads
+                // resolve the current producer again after forwarding switches.
                 const auto element_type = view.data_view().as_dict().layout().element_type;
                 data        = TSData{tsd_key_adapter_data_type_for(requested, element_type, key_binding).as_role()};
                 output_type = tsd_key_adapter_output_type_for(requested, element_type, key_binding);

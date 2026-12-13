@@ -1138,7 +1138,7 @@ namespace hgraph::detail
                 walk_free = false;
                 break;
             }
-            const auto link = endpoint.parent_link();
+            const auto link = lifetime_parent(endpoint);
             if (!link.has_ts_data_parent()) { break; }
             endpoint = TSDataView{link.parent_storage_type(), link.parent_data()};
             if (const auto &ops = endpoint.ops(); ops.ownership_ops != nullptr)

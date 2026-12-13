@@ -1,6 +1,7 @@
 #include <hgraph/types/time_series/ts_data/proxy.h>
 #include <hgraph/types/time_series/ts_data/ts_labels.h>
 
+#include "collection_materialization.h"
 #include "ownership.h"
 
 #include <hgraph/types/python_ops.h>
@@ -505,29 +506,11 @@ namespace hgraph
                                                               const ValueTypeRef &binding,
                                                               const void *memory)
             {
-                const auto *state = ctx(context);
-                if (binding.schema() == nullptr || binding.schema()->value_kind() != ValueTypeKind::Set)
-                {
-                    throw std::logic_error("TSDProxy set copy requires a canonical set binding");
-                }
-                const auto key_binding = ValuePlanFactory::instance().type_for(binding.schema()->element_type);
-                if (key_binding == nullptr || key_binding != state->layout.key_binding)
-                {
-                    throw std::logic_error("TSDProxy set copy key binding is not resolved");
-                }
-
+                const auto key_binding = compact_element_binding(binding);
                 SetBuilder builder{key_binding};
                 for (const auto key : set_range<Surface>(context, memory))
                 {
-                    if (key.binding() == key_binding)
-                    {
-                        builder.insert_copy(key.data());
-                    }
-                    else
-                    {
-                        Value owned_key = materialize_key_as(key_binding, key, "TSDProxy");
-                        builder.insert_copy(owned_key.view().data());
-                    }
+                    detail::insert_projected_key(builder, key_binding, key);
                 }
                 return builder.build_storage();
             }
@@ -556,37 +539,11 @@ namespace hgraph
                                                               const ValueTypeRef &binding,
                                                               const void *memory)
             {
-                if (binding.schema() == nullptr || binding.schema()->value_kind() != ValueTypeKind::Map)
-                {
-                    throw std::logic_error("TSDProxy map copy requires a canonical map binding");
-                }
-
-                const auto key_binding = Surface == TSDProxyMapSurface::Live
-                    ? ctx(context)->live_key_owning_binding
-                    : ValuePlanFactory::instance().type_for(binding.schema()->key_type);
-                const auto value_binding = Surface == TSDProxyMapSurface::Live
-                    ? ctx(context)->live_element_owning_binding
-                    : ValuePlanFactory::instance().type_for(binding.schema()->element_type);
-                if (key_binding == nullptr || value_binding == nullptr)
-                {
-                    throw std::logic_error("TSDProxy map copy bindings are not resolved");
-                }
-
+                const auto [key_binding, value_binding] = compact_map_bindings(binding);
                 MapBuilder builder{key_binding, value_binding};
                 for (const auto [key, value] : map_kv_range<Surface>(context, memory))
                 {
-                    Value owned_key = materialize_key_as(key_binding, key, "TSDProxy");
-                    if (!value.has_value())
-                    {
-                        builder.set_item_unset(owned_key.view().data());
-                        continue;
-                    }
-                    Value owned_value{value};
-                    if (owned_value.binding() != value_binding)
-                    {
-                        throw std::logic_error("TSDProxy map copy materialized the wrong value binding");
-                    }
-                    builder.set_item_copy(owned_key.view().data(), owned_value.view().data());
+                    detail::set_projected_item(builder, key_binding, value_binding, key, value);
                 }
                 return builder.build_storage();
             }
@@ -1003,7 +960,7 @@ namespace hgraph
 
             [[nodiscard]] static bool set_contains(const void *context, const void *memory, const ValueView &key)
             {
-                if (!key_schemas_storage_equivalent(key.schema(), ctx(context)->layout.key_binding.schema()))
+                if (!key_schema_accepted(key.schema(), ctx(context)->layout.key_binding.schema()))
                 {
                     return false;
                 }
@@ -1022,7 +979,7 @@ namespace hgraph
 
             [[nodiscard]] static std::size_t find_slot(const void *context, const void *memory, const ValueView &key)
             {
-                if (!key_schemas_storage_equivalent(key.schema(), ctx(context)->layout.key_binding.schema()))
+                if (!key_schema_accepted(key.schema(), ctx(context)->layout.key_binding.schema()))
                 {
                     return TS_DATA_NO_CHILD_ID;
                 }
@@ -1032,7 +989,7 @@ namespace hgraph
             [[nodiscard]] static std::size_t find_stored_slot(const void *context, const void *memory,
                                                               const ValueView &key)
             {
-                if (!key_schemas_storage_equivalent(key.schema(), ctx(context)->layout.key_binding.schema()))
+                if (!key_schema_accepted(key.schema(), ctx(context)->layout.key_binding.schema()))
                 {
                     return TS_DATA_NO_CHILD_ID;
                 }

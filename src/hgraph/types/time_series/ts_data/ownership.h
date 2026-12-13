@@ -82,6 +82,8 @@ namespace hgraph::detail
     /** Align a restored scratch clone with ``source``'s pre-cycle published state for
         same-cycle retired-child checkpoint normalization without mutating ``source``. */
     void prepare_retired_clone(const TSDataView &source, const TSDataView &scratch, DateTime cycle_time);
+    /** Follow a projection's lifetime independently of its notification parent. */
+    [[nodiscard]] const TSParentLink &lifetime_parent(const TSDataView &endpoint) noexcept;
     [[nodiscard]] bool ts_data_alive_at(TSDataView endpoint, DateTime time) noexcept;
     [[nodiscard]] bool enclosing_slots_alive(TSParentLink parent, DateTime time) noexcept;
     /** Whether every container slot above ``endpoint`` is alive at ``time``: the
