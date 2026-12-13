@@ -159,6 +159,31 @@ namespace
                      values<Int>(20, -1, none, 40, 41, none, 42));
     }
 
+    TEST_CASE("An active growing-list position recovers after in-place truncation and regrowth", "[forwarding-withdrawal]") {
+        stdlib::register_standard_operators();
+        const auto unused = values<Value>(dynamic_list_delta<N>({{0, 99}}, {}, 1));
+        SECTION("regrowth immediately follows truncation") {
+            const auto items = values<Value>(
+                dynamic_list_delta<N>({{0, 10}, {1, 20}}, {}, 2),
+                dynamic_list_delta<N>({}, {1}, 1),
+                dynamic_list_delta<N>({{1, 40}}, {}, 2),
+                dynamic_list_delta<N>({{1, 41}}));
+            CHECK_OUTPUT(eval_node<WatchSwitchedPosition<1>>(values<Int>(0), items, unused),
+                         values<Int>(20, none, 40, 41));
+        }
+        SECTION("same-length ticks between truncation and regrowth stay quiet until regrowth") {
+            const auto items = values<Value>(
+                dynamic_list_delta<N>({{0, 10}, {1, 20}}, {}, 2),
+                dynamic_list_delta<N>({}, {1}, 1),
+                dynamic_list_delta<N>({{0, 11}}),
+                dynamic_list_delta<N>({{0, 12}}),
+                dynamic_list_delta<N>({{1, 40}}, {}, 2),
+                dynamic_list_delta<N>({{1, 41}}));
+            CHECK_OUTPUT(eval_node<WatchSwitchedPosition<1>>(values<Int>(0), items, unused),
+                         values<Int>(20, none, none, none, 40, 41));
+        }
+    }
+
     TEST_CASE("A nested merge samples the surviving inner key when its leading dictionary withdraws", "[forwarding-withdrawal]") {
         stdlib::register_standard_operators();
         using Inner = TSD<Int, TS<Int>>;
@@ -943,19 +968,31 @@ namespace
             CHECK_FALSE(inner.view(move).valid());
             CHECK_FALSE(inner.view(move).modified());
         }
-        SECTION("An unpublished round trip retains the preceding withdrawal clock")
+        SECTION("An unpublished round trip keeps the withdrawn forwarding output unmodified at never")
         {
             TSOutput transient{schema}, unpublished{schema};
             const auto next = move + MIN_TD;
             set_book(a, MIN_ST, 1, 10);
             inner.view(MIN_ST).bind_forwarding_target(a.view(MIN_ST));
+            TSInput follower{TSInputBuilderFactory::checked_builder_for(*schema, endpoint)};
+            follower.view(nullptr, MIN_ST).bind_output(inner.view(MIN_ST));
+
             inner.view(move).bind_forwarding_target_sampled(b.view(move));
-            REQUIRE(inner.view(move).last_modified_time() == move);
+            CHECK_FALSE(inner.view(move).valid());
+            CHECK_FALSE(inner.view(move).modified());
+            CHECK(inner.view(move).last_modified_time() == MIN_DT);
+            const auto withdrawn_input = follower.view(nullptr, move);
+            CHECK_FALSE(withdrawn_input.valid());
+            CHECK(withdrawn_input.modified());
+            const auto withdrawn_dict = withdrawn_input.as_dict();
+            CHECK(set_keys(withdrawn_dict.removed_keys()) == std::set<Int>{1});
+
             set_book(transient, next, 2, 20);
             inner.view(next).bind_forwarding_target_sampled(transient.view(next));
             inner.view(next).bind_forwarding_target_sampled(unpublished.view(next));
             CHECK_FALSE(inner.view(next).modified());
-            CHECK(inner.view(next).last_modified_time() == move);
+            CHECK(inner.view(next).last_modified_time() == MIN_DT);
+            CHECK_FALSE(follower.view(nullptr, next).modified());
         }
         SECTION("Binding back to the prior producer cancels the round trip")
         {
@@ -1037,15 +1074,26 @@ namespace
         keys.view(MIN_ST).bind_forwarding_target(key_set);
         REQUIRE(keys.view(MIN_ST).valid());
 
+        TSInput key_input{TSInputBuilderFactory::checked_builder_for(*set_schema, TSEndpointSchema::peered(set_schema))};
+        key_input.view(nullptr, MIN_ST).bind_output(keys.view(MIN_ST));
+
         dictionary.view(move).bind_forwarding_target_sampled(b.view(move));
         const auto moved = keys.view(move);
         CHECK(set_keys(moved.as_set().added_values()) == std::set<Int>{2});
         CHECK(set_keys(moved.as_set().removed_values()) == std::set<Int>{1});
         dictionary.view(withdrawal).clear_forwarding_target_sampled();
+        CHECK_FALSE(dictionary.view(withdrawal).valid());
+        CHECK_FALSE(dictionary.view(withdrawal).modified());
+        CHECK(dictionary.view(withdrawal).last_modified_time() == MIN_DT);
         const auto withdrawn = keys.view(withdrawal);
         CHECK_FALSE(withdrawn.valid());
-        CHECK(withdrawn.modified());
-        CHECK(set_keys(withdrawn.as_set().removed_values()) == std::set<Int>{2});
+        CHECK_FALSE(withdrawn.modified());
+        CHECK(withdrawn.last_modified_time() == MIN_DT);
+        const auto withdrawn_input = key_input.view(nullptr, withdrawal);
+        CHECK_FALSE(withdrawn_input.valid());
+        CHECK(withdrawn_input.modified());
+        const auto withdrawn_set = withdrawn_input.as_set();
+        CHECK(set_keys(withdrawn_set.removed_values()) == std::set<Int>{2});
     }
 
     TEST_CASE("Two moves through unpublished producers retain the first producer", "[keyed-forwarding]") {
@@ -1056,6 +1104,8 @@ namespace
         set_book(a, MIN_ST, 1, 10);
         inner.view(MIN_ST).bind_forwarding_target(a.view(MIN_ST));
         outer.view(MIN_ST).bind_forwarding_target(inner.view(MIN_ST));
+        TSInput follower{TSInputBuilderFactory::checked_builder_for(*schema, endpoint)};
+        follower.view(nullptr, MIN_ST).bind_output(outer.view(MIN_ST));
 
         // Re-offer the followed endpoint before its first move.
         outer.view(move).bind_forwarding_target_sampled(inner.view(move));
@@ -1064,8 +1114,13 @@ namespace
         inner.view(move).bind_forwarding_target_sampled(c.view(move));
         const auto out = outer.view(move);
         CHECK_FALSE(out.valid());
-        CHECK(out.modified());
-        CHECK(set_keys(out.as_dict().removed_keys()) == std::set<Int>{1});
+        CHECK_FALSE(out.modified());
+        CHECK(out.last_modified_time() == MIN_DT);
+        const auto withdrawn_input = follower.view(nullptr, move);
+        CHECK_FALSE(withdrawn_input.valid());
+        CHECK(withdrawn_input.modified());
+        const auto withdrawn_dict = withdrawn_input.as_dict();
+        CHECK(set_keys(withdrawn_dict.removed_keys()) == std::set<Int>{1});
     }
 
     struct KeyedSwitchChain

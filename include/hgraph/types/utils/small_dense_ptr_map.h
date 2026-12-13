@@ -34,6 +34,12 @@ namespace hgraph::detail
      * pointers returned by ``find`` and ``ensure`` remain stable. Small and
      * dense representations deliberately do not demote after erase, avoiding
      * churn when keyed runtime structures are reused.
+     *
+     * Stored keys must remain valid independently of any rejected candidate
+     * pointee and across any re-entrant mutation performed by a pointee
+     * destructor during duplicate teardown (for example, a view key whose
+     * backing buffer belongs to the winning pointee itself must not be
+     * invalidated by a re-entrant callback that destroys that winner).
      */
     template <typename Key,
               typename Pointee,
@@ -131,6 +137,9 @@ namespace hgraph::detail
             void erase_at(std::size_t index) noexcept
             {
                 assert(index < size);
+                // Publish the shifted layout before destroying the erased pointee
+                // so a re-entrant destructor callback never sees a null slot or stale size.
+                pointer_type removed = std::move(entries()[index].second);
                 for (std::size_t current = index; current + 1 < size; ++current)
                 {
                     entries()[current] = std::move(entries()[current + 1]);
@@ -174,13 +183,24 @@ namespace hgraph::detail
         {
             if (this != &other)
             {
-                destroy_representation(representation(), storage());
+                const Representation old_representation = representation();
+                void *old_storage = storage();
                 tagged_storage_ = std::exchange(other.tagged_storage_, 0);
+                destroy_representation(old_representation, old_storage);
             }
             return *this;
         }
 
-        ~SmallDensePtrMap() { destroy_representation(representation(), storage()); }
+        ~SmallDensePtrMap()
+        {
+            while (tagged_storage_ != 0)
+            {
+                const Representation old_representation = representation();
+                void *old_storage = storage();
+                tagged_storage_ = 0;
+                destroy_representation(old_representation, old_storage);
+            }
+        }
 
         [[nodiscard]] bool empty() const noexcept { return size() == 0; }
         [[nodiscard]] std::size_t size() const noexcept
@@ -236,9 +256,14 @@ namespace hgraph::detail
         [[nodiscard]] Pointee &ensure(const Key &key, Factory &&factory)
         {
             if (auto *existing = find(key); existing != nullptr) { return *existing; }
+            Key key_copy{key};
             auto value = std::invoke(std::forward<Factory>(factory));
             assert(value != nullptr && "SmallDensePtrMap owns non-null pointees");
-            return *insert_absent(Key{key}, std::move(value));
+            auto [entry, inserted] = insert(std::move(key_copy), std::move(value));
+            static_cast<void>(inserted);
+            if (entry != nullptr) { return *entry; }
+            throw std::logic_error(
+                "SmallDensePtrMap::ensure target key was removed during duplicate candidate teardown");
         }
 
         [[nodiscard]] bool erase(const Key &key) noexcept
@@ -336,22 +361,6 @@ namespace hgraph::detail
             return {};
         }
 
-        [[nodiscard]] Pointee *insert_absent(Key key, pointer_type value)
-        {
-            switch (representation())
-            {
-            case Representation::Empty:
-                return nop_insert_absent(*this, std::move(key), std::move(value));
-            case Representation::Single:
-                return single_insert_absent(*this, std::move(key), std::move(value));
-            case Representation::Small:
-                return small_insert_absent(*this, std::move(key), std::move(value));
-            case Representation::Dense:
-                return dense_insert_absent(*this, std::move(key), std::move(value));
-            }
-            throw std::logic_error("SmallDensePtrMap has an invalid representation");
-        }
-
         [[nodiscard]] static Pointee *linear_find(std::span<const value_type> values,
                                                   const Key &key) noexcept
         {
@@ -446,9 +455,15 @@ namespace hgraph::detail
                                                                       Key key,
                                                                       pointer_type value)
         {
-            if (auto *existing = single_find(owner.storage(), key); existing != nullptr)
+            const auto *entry = static_cast<const value_type *>(owner.storage());
+            if (KeyEqual{}(entry->first, key))
             {
-                return {existing, false};
+                // Revalidate using the stored key rather than the caller's key
+                // so a key borrowing from the rejected `value` is never read
+                // after `value.reset()`.
+                Key existing_key{entry->first};
+                value.reset();
+                return {owner.find(existing_key), false};
             }
             return {single_insert_absent(owner, std::move(key), std::move(value)), true};
         }
@@ -537,9 +552,15 @@ namespace hgraph::detail
                                                                      Key key,
                                                                      pointer_type value)
         {
-            if (auto *existing = small_find(owner.storage(), key); existing != nullptr)
+            const auto values = static_cast<const SmallStorage *>(owner.storage())->values();
+            const auto found = std::find_if(values.begin(), values.end(), [&](const value_type &entry) {
+                return KeyEqual{}(entry.first, key);
+            });
+            if (found != values.end())
             {
-                return {existing, false};
+                Key existing_key{found->first};
+                value.reset();
+                return {owner.find(existing_key), false};
             }
             return {small_insert_absent(owner, std::move(key), std::move(value)), true};
         }
@@ -603,14 +624,22 @@ namespace hgraph::detail
             auto *dense = static_cast<DenseStorage *>(owner.storage());
             if (const auto found = dense->find(key); found != dense->end())
             {
-                return {found->second.get(), false};
+                Key existing_key{found->first};
+                value.reset();
+                return {owner.find(existing_key), false};
             }
             return {dense_insert_absent(owner, std::move(key), std::move(value)), true};
         }
 
         [[nodiscard]] static bool dense_erase(SmallDensePtrMap &owner, const Key &key) noexcept
         {
-            return static_cast<DenseStorage *>(owner.storage())->erase(key) != 0;
+            auto *dense = static_cast<DenseStorage *>(owner.storage());
+            const auto found = dense->find(key);
+            if (found == dense->end()) { return false; }
+            // Detach the erased pointee before unordered_dense shifts buckets and values.
+            pointer_type removed = std::move(found->second);
+            dense->erase(found);
+            return true;
         }
 
         std::uintptr_t tagged_storage_{0};

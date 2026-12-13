@@ -280,6 +280,15 @@ with their previous startup behaviour and no recovered scheduler data. Version
 4 requires rebuilding extensions against the updated node and graph operations
 ABIs.
 
+**Version 5** adds keyed input activity and its selected key. *Amendment
+(hgraph#2120):* optional endpoint flag bit 12 (``ts_sampled_binding``) records
+that a bound forwarding alias was established by a sampled bind. A decoder
+refuses bit 12 when no bound forwarding payload is present. The image version
+is unchanged: an earlier version 5 reader rejects an image carrying bit 12 as
+having unknown endpoint flags rather than silently losing the sampled-bind
+state, while the updated reader decodes existing version 5 (and earlier) images
+without bit 12 as unsampled binds (``sampled_binding = false``).
+
 Publication safety
 ------------------
 

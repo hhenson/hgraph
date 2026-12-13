@@ -788,14 +788,26 @@ namespace hgraph
         // Delta clocks are monotonic. A record carrying an older time (e.g. a
         // freshly bound link replaying its source's historical timestamp)
         // must not rewind state already recorded this cycle, nor re-notify
-        // observers with a stale time.
-        if (modified_time <= last_modified_time) { return false; }
+        // observers with a stale time. A quiet plain-bind sync at the same
+        // timestamp still owes one real notification when a tick arrives.
+        const bool pending_quiet =
+            modified_time == last_modified_time && last_empty_delta_time == quiet_modified_sentinel;
+        if (modified_time <= last_modified_time && !pending_quiet) { return false; }
 
         last_modified_time = modified_time;
+        if (last_empty_delta_time == quiet_modified_sentinel) { last_empty_delta_time = MIN_DT; }
         if (!detail::DeferredTSDNotificationScope::try_defer_tracking(*this, modified_time))
         {
             observers.notify(modified_time);
         }
+        return true;
+    }
+
+    bool TSDataTracking::record_modified_quiet(DateTime modified_time) noexcept
+    {
+        if (modified_time == MIN_DT || modified_time <= last_modified_time) { return false; }
+        last_modified_time = modified_time;
+        last_empty_delta_time = quiet_modified_sentinel;
         return true;
     }
 
@@ -941,6 +953,27 @@ namespace hgraph
                 }
             }
             if (notify_parent) { state.parent.notify_child_modified(mutation_time); }
+            return;
+        }
+        if (auto *endpoint = parent_endpoint(); endpoint != nullptr)
+        {
+            endpoint->record_child_modified(child_id, mutation_time);
+        }
+    }
+
+    void TSParentLink::sync_child_modified_quiet(DateTime mutation_time) const
+    {
+        if (kind() == TSParentLinkKind::TSData && parent_.ptr() != nullptr && payload_.ts_data != nullptr)
+        {
+            const auto  type   = TSRoleTypeRef{static_cast<const TypeRecord *>(parent_.ptr())};
+            const auto &table  = *type.ops();
+            auto       *memory = const_cast<void *>(payload_.ts_data);
+            table.record_child_modified_impl(table.context, memory, child_id, mutation_time);
+            auto &state = *table.mutable_tracking_impl(table.context, memory);
+            if (state.record_modified_quiet(mutation_time))
+            {
+                state.parent.sync_child_modified_quiet(mutation_time);
+            }
             return;
         }
         if (auto *endpoint = parent_endpoint(); endpoint != nullptr)

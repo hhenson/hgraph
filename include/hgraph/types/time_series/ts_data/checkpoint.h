@@ -117,6 +117,10 @@ namespace hgraph
         std::size_t slot_capacity{0};
         DateTime key_set_last_modified_time{MIN_DT};
         std::vector<bool> published{};
+        /** Forwarding target-link leaves only: true when the bound alias was
+            already established by a running/sampled bind, so re-offering the
+            same idle producer after restore stays quiet (hgraph#2120). */
+        bool sampled_binding{false};
     };
 
     /** Representation-selected passive contract; every TSData table has one. */

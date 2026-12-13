@@ -207,6 +207,8 @@ namespace hgraph
                 throw std::invalid_argument("non-reference checkpoint contains reference metadata");
             if (image.schema->kind != TSTypeKind::TSW && !image.window_times.empty())
                 throw std::invalid_argument("non-window checkpoint contains sample timestamps");
+            if (image.sampled_binding)
+                throw std::invalid_argument("non-forwarding checkpoint contains sampled-binding metadata");
             if (!view.ops().allows_mutation || view.last_modified_time() != MIN_DT)
                 throw std::invalid_argument("checkpoint restore requires fresh writable endpoint storage");
             (void)view.mutable_data();

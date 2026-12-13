@@ -580,7 +580,7 @@ namespace hgraph::python_bridge
         [[nodiscard]] nb::object delta_value() const
         {
             auto view = checked();
-            nb::object delta = python_bridge::delta_value_to_python(view.data_view(), now);
+            nb::object delta = python_bridge::delta_value_to_python(view);
             nb::object &shape = delta_shaper_slot();
             return shape.is_valid() ? shape(delta, PyTsType{view.schema()}) : delta;
         }

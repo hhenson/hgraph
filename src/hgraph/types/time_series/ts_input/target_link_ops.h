@@ -41,6 +41,7 @@ namespace hgraph::detail
     struct TSInputTargetLinkContext
     {
         const TSValueTypeMetaData *schema{nullptr};
+        TypeRole                   storage_role{TypeRole::Input};
         std::size_t                storage_offset{0};
         const TSInputTargetLinkStorageAccessOps *storage_access{
             &target_link_storage_access_for(TSTypeKind::TS)};
@@ -85,7 +86,8 @@ namespace hgraph::detail
         const TSValueTypeMetaData &schema,
         const MemoryUtils::StoragePlan &root_plan,
         std::size_t storage_offset,
-        const TSDataLayout &regular_layout);
+        const TSDataLayout &regular_layout,
+        TypeRole storage_role);
 
     [[nodiscard]] const TSInputTargetLinkStorage *target_link_storage_at(
         const TSInputTargetLinkContext &context,

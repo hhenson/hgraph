@@ -228,18 +228,28 @@ namespace hgraph::detail
                                                         const void *memory,
                                                         DateTime evaluation_time)
         {
-            const auto *link = target_link_storage_at(*static_cast<const TSInputTargetLinkContext *>(context), memory);
+            const auto *ctx = static_cast<const TSInputTargetLinkContext *>(context);
+            const auto *link = target_link_storage_at(*ctx, memory);
             const auto  target = link != nullptr ? link->producer_view() : TSDataView{};
+            if (!target.valid())
+            {
+                return ValueView{ctx->active_layout->delta_binding, nullptr};
+            }
             return target.delta_value(evaluation_time);
         }
 
         [[nodiscard]] ValueView target_link_atomic_delta_view(const void *context, const void *memory, DateTime evaluation_time) {
-            const auto *link   = target_link_storage_at(*static_cast<const TSInputTargetLinkContext *>(context), memory);
+            const auto *ctx    = static_cast<const TSInputTargetLinkContext *>(context);
+            const auto *link   = target_link_storage_at(*ctx, memory);
             const auto  target = link != nullptr ? link->producer_view() : TSDataView{};
+            if (!target.valid())
+            {
+                return ValueView{ctx->active_layout->delta_binding, nullptr};
+            }
             // A sampled scalar designation participates in an enclosing
             // structural delta even when its producer's last tick is older.
             // Read the link clock; sampling never advances the producer.
-            if (link != nullptr && link->tracking.last_modified_time == evaluation_time &&
+            if (link->tracking.last_modified_time == evaluation_time &&
                 (target.last_modified_time() < evaluation_time || link->last_sample_time == evaluation_time) &&
                 target.has_current_value()) {
                 return target.value();
@@ -1857,9 +1867,11 @@ namespace hgraph::detail
         template <typename Context>
         void initialise_target_link_context(Context &context,
                                             const TSValueTypeMetaData &schema,
-                                            std::size_t storage_offset)
+                                            std::size_t storage_offset,
+                                            TypeRole storage_role)
         {
             context.schema = &schema;
+            context.storage_role = storage_role;
             context.storage_offset = storage_offset;
             context.storage_access = &target_link_storage_access_for(schema.kind);
         }
@@ -1868,12 +1880,13 @@ namespace hgraph::detail
         make_base_target_link_context(const TSValueTypeMetaData &schema,
                                       const MemoryUtils::StoragePlan &,
                                       std::size_t storage_offset,
-                                      const TSDataLayout &regular_layout)
+                                      const TSDataLayout &regular_layout,
+                                      TypeRole storage_role)
         {
             using Context = TargetLinkContextFor<TSDataLayout, TSDataOps>;
             auto storage = make_target_link_context_storage<Context>();
             auto *context = storage.as<Context>();
-            initialise_target_link_context(*context, schema, storage_offset);
+            initialise_target_link_context(*context, schema, storage_offset, storage_role);
             context->layout = regular_layout;
             context->layout.tracking_offset = storage_offset;
             context->ops = target_link_base_ops(*context);
@@ -1886,12 +1899,13 @@ namespace hgraph::detail
         make_set_target_link_context(const TSValueTypeMetaData &schema,
                                      const MemoryUtils::StoragePlan &root_plan,
                                      std::size_t storage_offset,
-                                     const TSDataLayout &regular_layout)
+                                     const TSDataLayout &regular_layout,
+                                     TypeRole storage_role)
         {
             using Context = TargetLinkContextFor<TSSDataLayout, TSSDataOps>;
             auto storage = make_target_link_context_storage<Context>();
             auto *context = storage.as<Context>();
-            initialise_target_link_context(*context, schema, storage_offset);
+            initialise_target_link_context(*context, schema, storage_offset, storage_role);
             context->layout = static_cast<const TSSDataLayout &>(regular_layout);
             context->layout.tracking_offset = storage_offset;
             context->ops = TSSDataOps{};
@@ -1912,11 +1926,12 @@ namespace hgraph::detail
         make_dict_target_link_context(const TSValueTypeMetaData &schema,
                                       const MemoryUtils::StoragePlan &root_plan,
                                       std::size_t storage_offset,
-                                      const TSDataLayout &regular_layout)
+                                      const TSDataLayout &regular_layout,
+                                      TypeRole storage_role)
         {
             auto storage = make_target_link_context_storage<TargetLinkDictContext>();
             auto *context = storage.as<TargetLinkDictContext>();
-            initialise_target_link_context(*context, schema, storage_offset);
+            initialise_target_link_context(*context, schema, storage_offset, storage_role);
             context->slot_access = &target_link_dict_key_access;
 
             context->dict_layout = static_cast<const TSDDataLayout &>(regular_layout);
@@ -2006,8 +2021,8 @@ namespace hgraph::detail
             configure_target_link_set_ops(context->key_set_ops, &target_link_dict_insert_key,
                                           &target_link_dict_remove_key);
             context->dict_layout.key_set_type = TSRoleTypeRef{intern_ts_type(
-                *key_set_schema, TypeRole::Input, root_plan, context->key_set_ops,
-                ts_labels::tsd_key_set_label(TypeRole::Input))};
+                *key_set_schema, storage_role, root_plan, context->key_set_ops,
+                ts_labels::tsd_key_set_label(storage_role))};
 
             configure_target_link_delta_binding(
                 *context, schema, root_plan, context->dict_layout, context->dict_ops);
@@ -2021,14 +2036,15 @@ namespace hgraph::detail
         make_indexed_target_link_context(const TSValueTypeMetaData &schema,
                                          const MemoryUtils::StoragePlan &root_plan,
                                          std::size_t storage_offset,
-                                         const TSDataLayout &regular_layout)
+                                         const TSDataLayout &regular_layout,
+                                         TypeRole storage_role)
         {
             if (schema.kind == TSTypeKind::TSB)
             {
                 using Context = TargetLinkBundleContext;
                 auto storage = make_target_link_context_storage<Context>();
                 auto *context = storage.as<Context>();
-                initialise_target_link_context(*context, schema, storage_offset);
+                initialise_target_link_context(*context, schema, storage_offset, storage_role);
                 context->layout = static_cast<const FixedTSBDataLayout &>(regular_layout);
                 context->layout.tracking_offset = storage_offset;
                 context->ops = IndexedTSDataOps{};
@@ -2053,7 +2069,7 @@ namespace hgraph::detail
             using Context = TargetLinkContextFor<TSDataLayout, IndexedTSDataOps>;
             auto storage = make_target_link_context_storage<Context>();
             auto *context = storage.as<Context>();
-            initialise_target_link_context(*context, schema, storage_offset);
+            initialise_target_link_context(*context, schema, storage_offset, storage_role);
             context->layout = regular_layout;
             context->layout.tracking_offset = storage_offset;
             context->ops = IndexedTSDataOps{};
@@ -2091,14 +2107,15 @@ namespace hgraph::detail
         make_window_target_link_context(const TSValueTypeMetaData &schema,
                                         const MemoryUtils::StoragePlan &,
                                         std::size_t storage_offset,
-                                        const TSDataLayout &regular_layout)
+                                        const TSDataLayout &regular_layout,
+                                        TypeRole storage_role)
         {
             if (schema.is_duration_based())
             {
                 using Context = TargetLinkContextFor<TimeTSWDataLayout, TSWDataOps>;
                 auto storage = make_target_link_context_storage<Context>();
                 auto *context = storage.as<Context>();
-                initialise_target_link_context(*context, schema, storage_offset);
+                initialise_target_link_context(*context, schema, storage_offset, storage_role);
                 context->layout = static_cast<const TimeTSWDataLayout &>(regular_layout);
                 context->layout.tracking_offset = storage_offset;
                 context->ops = TSWDataOps{};
@@ -2130,7 +2147,7 @@ namespace hgraph::detail
             using Context = TargetLinkContextFor<SizeTSWDataLayout, TSWDataOps>;
             auto storage = make_target_link_context_storage<Context>();
             auto *context = storage.as<Context>();
-            initialise_target_link_context(*context, schema, storage_offset);
+            initialise_target_link_context(*context, schema, storage_offset, storage_role);
             context->layout = static_cast<const SizeTSWDataLayout &>(regular_layout);
             context->layout.tracking_offset = storage_offset;
             context->ops = TSWDataOps{};
@@ -2261,10 +2278,23 @@ namespace hgraph::ts_input_seams
     bool target_link_sampled(const void *context, const void *memory, DateTime time)
     {
         const auto *link = detail::target_link_for(context, memory);
-        return link != nullptr && link->tracking.last_modified_time == time &&
-               (link->sampled_structural_transition() ||
-                link->last_sample_time == time ||
-                link->producer_view().last_modified_time() < time);
+        if (link == nullptr || link->tracking.last_modified_time != time) { return false; }
+        const auto producer = link->producer_view();
+        if (!producer.valid()) { return false; }
+        if (link->sampled_structural_transition())
+        {
+            return producer.has_current_value() || producer.last_modified_time() != MIN_DT;
+        }
+        if (link->last_sample_time == time)
+        {
+            return producer.has_current_value();
+        }
+        // A producer whose own tracking stamp already reached ``time`` ticked
+        // in this cycle rather than being sampled from an earlier one; check
+        // its validity only when its stamp is older (and not MIN_DT).
+        const DateTime producer_stamp = producer.tracking().last_modified_time;
+        if (producer_stamp >= time || producer_stamp == MIN_DT) { return false; }
+        return producer.has_current_value();
     }
 
     bool target_link_transition(const void *context, const void *memory, DateTime time)

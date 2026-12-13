@@ -528,9 +528,17 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 endif()
 
 # Manual observer scaling benchmark, including allocation-failure guards.
+# Register the deterministic allocation-failure checks in CTest without the timing benchmark.
 add_executable(hgraph_observer_perf observer_perf.cpp)
 target_link_libraries(hgraph_observer_perf PRIVATE hgraph::core)
 hgraph_enable_private_pch(hgraph_observer_perf)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(hgraph_observer_perf PRIVATE -Wno-mismatched-new-delete)
+endif()
+if(NOT (WIN32 AND HGRAPH_BUILD_SHARED))
+    add_test(NAME hgraph.observer_allocation_failure COMMAND hgraph_observer_perf --check-only)
+    hgraph_configure_test_runtime_paths(hgraph.observer_allocation_failure)
+endif()
 
 # Manual sparse/dense dictionary-reference proxy benchmark with value checks.
 add_executable(hgraph_tsd_proxy_perf tsd_proxy_perf.cpp)

@@ -65,7 +65,7 @@ namespace hgraph
         [[nodiscard]] bool tsd_output_structure_modified(
             const TSOutputView &view)
         {
-            return view.data_view().as_dict().structural_delta_current(view.evaluation_time());
+            return view.modified() && view.data_view().as_dict().structural_delta_current(view.evaluation_time());
         }
     }  // namespace
 
