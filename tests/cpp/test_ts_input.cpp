@@ -4101,10 +4101,11 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
 {
     using namespace hgraph;
     auto       &registry = TypeRegistry::instance();
-    const auto *integer  = registry.register_scalar<Int>("int");
-    const auto *ts_int   = registry.ts(integer);
-    const auto *list     = registry.tsl(ts_int, 2);
-    const auto &builder  = TSInputBuilderFactory::checked_builder_for(*list, TSEndpointSchema::peered(list));
+    const auto *integer     = registry.register_scalar<Int>("int");
+    const auto *ts_int      = registry.ts(integer);
+    const auto *list        = registry.tsl(ts_int, 2);
+    const auto  schema      = TSEndpointSchema::peered(list);
+    const auto &builder     = TSInputBuilderFactory::checked_builder_for(*list, schema);
 
     TSOutput       producer{*list};
     TSInput        sampled{builder};
@@ -4132,7 +4133,7 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     const Value k1{Int{1}};
     {
         const auto d1      = sampled.view(nullptr, t1).delta_value();
-        const auto mod_map = d1.view().as_indexed().at(1).as_map();
+        const auto mod_map = d1.as_indexed().at(1).as_map();
         REQUIRE(mod_map.contains(k0.view()));
         CHECK(mod_map.at(k0.view()).checked_as<Int>() == 10);
         REQUIRE(mod_map.contains(k1.view()));
@@ -4142,7 +4143,7 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     set_item(producer, 1, 20, t1);
     {
         const auto d2      = sampled.view(nullptr, t1).delta_value();
-        const auto mod_map = d2.view().as_indexed().at(1).as_map();
+        const auto mod_map = d2.as_indexed().at(1).as_map();
         REQUIRE(mod_map.contains(k0.view()));
         CHECK(mod_map.at(k0.view()).checked_as<Int>() == 10);
         REQUIRE(mod_map.contains(k1.view()));
@@ -4154,35 +4155,38 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     sampled.view(nullptr, t2).bind_output_sampled(producer.view(t2), t2);
     const auto before_cache = sampled.dynamic_storage_metrics();
     const auto d_sampled    = sampled.view(nullptr, t2).delta_value();
-    REQUIRE(d_sampled.view().as_indexed().at(1).as_map().size() == 2);
+    REQUIRE(d_sampled.as_indexed().at(1).as_map().size() == 2);
     const auto after_cache = sampled.dynamic_storage_metrics();
-    CHECK(after_cache.dynamic_bytes > before_cache.dynamic_bytes);
+    CHECK(after_cache.live_bytes > before_cache.live_bytes);
+    CHECK(after_cache.reserved_bytes >= after_cache.live_bytes);
 
     // Finding 6: comparing target-link deltas inside a parent TSL's modified
     // map invokes target_link_delta_compare safely when left resolves to a
     // sampled-cache binding and right resolves to a live target delta binding
     // inside noexcept hooks.
-    const auto *outer_list = registry.tsl(list, 2);
-    const auto &outer_builder = TSInputBuilderFactory::checked_builder_for(
-        *outer_list, TSEndpointSchema::non_peered_list(outer_list, TSEndpointSchema::peered(list)));
+    const auto *outer_list    = registry.tsl(list, 2);
+    const auto  outer_schema  = TSEndpointSchema::non_peered_list(outer_list, TSEndpointSchema::peered(list));
+    const auto &outer_builder = TSInputBuilderFactory::checked_builder_for(*outer_list, outer_schema);
     TSInput             outer_a{outer_builder};
     TSInput             outer_b{outer_builder};
     TSOutput            other_producer{*list};
     RecordingNotifiable obs_b;
     {
         auto oa_view = outer_a.view(nullptr, t2);
-        oa_view.as_list()[0].bind_output_sampled(producer.view(t2), t2);
+        auto oa_list = oa_view.as_list();
+        oa_list[0].bind_output_sampled(producer.view(t2), t2);
     }
     outer_b.view(&obs_b, t2).make_active();
     {
         auto ob_view = outer_b.view(nullptr, t2);
-        ob_view.as_list()[0].bind_output(other_producer.view(t2));
+        auto ob_list = ob_view.as_list();
+        ob_list[0].bind_output(other_producer.view(t2));
     }
     set_item(other_producer, 0, 1, t2);
     const auto outer_a_delta = outer_a.view(nullptr, t2).delta_value();
     const auto outer_b_delta = outer_b.view(nullptr, t2).delta_value();
-    const auto a_entry       = outer_a_delta.view().as_indexed().at(1).as_map().at(k0.view());
-    const auto b_entry       = outer_b_delta.view().as_indexed().at(1).as_map().at(k0.view());
+    const auto a_entry       = outer_a_delta.as_indexed().at(1).as_map().at(k0.view());
+    const auto b_entry       = outer_b_delta.as_indexed().at(1).as_map().at(k0.view());
     CHECK(a_entry.compare(b_entry) == std::partial_ordering::greater);
-    CHECK(a_entry.compare(d_sampled.view()) == std::partial_ordering::equivalent);
+    CHECK(a_entry.compare(d_sampled) == std::partial_ordering::equivalent);
 }

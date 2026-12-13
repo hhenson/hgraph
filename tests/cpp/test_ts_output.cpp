@@ -2225,7 +2225,7 @@ TEST_CASE("TSW window_replace stages copy-only and throwing lifecycles without c
     auto       &registry        = TypeRegistry::instance();
     const auto *copy_only_meta  = registry.register_scalar<CopyOnlyInt>("CopyOnlyInt2094");
     const auto *size_window     = registry.tsw(copy_only_meta, 3, 1);
-    const auto *duration_window = registry.tsw(copy_only_meta, std::chrono::microseconds{10}, std::chrono::microseconds{1});
+    const auto *duration_window = registry.tsw_duration(copy_only_meta, TimeDelta{10}, TimeDelta{1});
 
     for (const auto *schema : {size_window, duration_window})
     {

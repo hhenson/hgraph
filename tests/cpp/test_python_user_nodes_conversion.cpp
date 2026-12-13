@@ -525,7 +525,7 @@ TEST_CASE("python-user-nodes: a failed Python window replacement leaves publishe
     auto &registry = TypeRegistry::instance();
     const auto *size_window = registry.tsw(int_meta(), 3, 1);
     const auto *duration_window =
-        registry.tsw(int_meta(), std::chrono::microseconds{10}, std::chrono::microseconds{1});
+        registry.tsw_duration(int_meta(), hgraph::TimeDelta{10}, hgraph::TimeDelta{1});
 
     for (const auto *schema : {size_window, duration_window})
     {
@@ -602,7 +602,7 @@ TEST_CASE("python-user-nodes: a failed Python window replacement leaves publishe
     // Non-trivial heap-backed element type (Str): element 0 succeeds, element 1 fails.
     const auto *str_size_window = registry.tsw(str_meta(), 3, 1);
     const auto *str_duration_window =
-        registry.tsw(str_meta(), std::chrono::microseconds{10}, std::chrono::microseconds{1});
+        registry.tsw_duration(str_meta(), hgraph::TimeDelta{10}, hgraph::TimeDelta{1});
     for (const auto *schema : {str_size_window, str_duration_window})
     {
         TSOutput       output{*schema};
