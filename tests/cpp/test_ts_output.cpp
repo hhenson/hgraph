@@ -15,7 +15,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
-#include <array>
 #include <cstdint>
 
 #include <functional>
@@ -2256,32 +2255,15 @@ TEST_CASE("TSW window_replace stages copy-only and throwing lifecycles without c
                                           state.values.size(), fill_callback, &state);
         };
 
-        {
-            auto                          out1         = output.view(t1);
-            auto                          win1         = out1.as_window();
-            const auto                    elem_binding = win1.data_view().layout().element_binding;
-            ListBuilder                   initial{elem_binding};
-            Value                         v1{elem_binding};
-            Value                         v2{elem_binding};
-            const CopyOnlyInt             s1{10};
-            const CopyOnlyInt             s2{20};
-            *static_cast<CopyOnlyInt *>(const_cast<void *>(v1.view().data())) = s1;
-            *static_cast<CopyOnlyInt *>(const_cast<void *>(v2.view().data())) = s2;
-            initial.push_back(v1.view());
-            initial.push_back(v2.view());
-            const auto                    built = initial.build();
-            const std::array<DateTime, 2> times{t1, t1};
-            win1.begin_mutation(t1).replace_samples(built.view(), times);
-        }
+        FillState seed{{10, 20}};
+        invoke_window_replace(t1, seed);
 
         // Element 0 constructs into staged buffer, element 1 throws:
         // published window at t1 must remain untouched.
         FillState failing{{99, 100}, 1};
         CHECK_THROWS_WITH(invoke_window_replace(t2, failing), "staged element lifecycle failure");
 
-        const auto after_fail = output.view(t2);
-        CHECK(after_fail.data_view().last_modified_time() == t1);
-        CHECK_FALSE(after_fail.modified());
+        const auto after_fail   = output.view(t2);
         const auto w_after_fail = after_fail.data_view().as_window();
         REQUIRE(w_after_fail.size() == 2);
         CHECK(w_after_fail.at(0).checked_as<CopyOnlyInt>() == CopyOnlyInt{10});

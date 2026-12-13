@@ -666,11 +666,13 @@ TEST_CASE("Removed from-REF dictionary child observer receives no ticks after ex
         REQUIRE(dict_w.at(key.view()).begin_mutation(t0).move_value_from(Value{std::move(ref_val)}.view()));
     }
 
-    auto          reader_t0 = reader.view(nullptr, t0);
-    auto          child     = reader_t0.as_dict().at(key.view());
+    auto          proxy_handle = refs_t0.binding_for(*book);
+    auto          proxy_data   = proxy_handle.data_view();
+    auto          proxy_dict   = proxy_data.as_dict();
+    auto          proxy_child  = proxy_dict.at(key.view());
     ChildObserver observer;
-    child.data_view().subscribe(&observer);
-    CHECK(child.value().checked_as<Int>() == 7);
+    proxy_child.subscribe(&observer);
+    CHECK(proxy_child.value().checked_as<Int>() == 7);
 
     // Remove the dictionary key at t1 with NO subsequent dictionary write.
     {
@@ -694,5 +696,5 @@ TEST_CASE("Removed from-REF dictionary child observer receives no ticks after ex
     REQUIRE(producer_t2.begin_mutation(t2).copy_value_from(Value{Int{99}}.view()));
     CHECK(std::find(observer.notified.begin(), observer.notified.end(), t2) == observer.notified.end());
     CHECK_FALSE(refs.view(t2).modified());
-    child.data_view().unsubscribe(&observer);
+    proxy_child.unsubscribe(&observer);
 }

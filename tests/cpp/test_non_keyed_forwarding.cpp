@@ -528,29 +528,35 @@ namespace
                     Int total{0};
                     const Value k0{Int{0}};
                     const Value k1{Int{1}};
-                    const auto list_delta = lists.delta_value().as_indexed();
-                    const auto mod_map    = list_delta.at(1).as_map();
-                    if (mod_map.contains(k0.view()))
+                    if (lists.modified())
                     {
-                        const auto child_mod = mod_map.at(k0.view()).as_indexed().at(1).as_map();
-                        if (child_mod.contains(k0.view())) { total += child_mod.at(k0.view()).template checked_as<Int>(); }
-                        if (child_mod.contains(k1.view())) { total += child_mod.at(k1.view()).template checked_as<Int>(); }
+                        const auto list_delta = lists.delta_value().as_indexed();
+                        const auto mod_map    = list_delta.at(1).as_map();
+                        if (mod_map.contains(k0.view()))
+                        {
+                            const auto child_mod = mod_map.at(k0.view()).as_indexed().at(1).as_map();
+                            if (child_mod.contains(k0.view())) { total += child_mod.at(k0.view()).template checked_as<Int>(); }
+                            if (child_mod.contains(k1.view())) { total += child_mod.at(k1.view()).template checked_as<Int>(); }
+                        }
+                        if (mod_map.contains(k1.view()))
+                        {
+                            const auto child_mod = mod_map.at(k1.view()).as_indexed().at(1).as_map();
+                            if (child_mod.contains(k0.view())) { total += Int{10} * child_mod.at(k0.view()).template checked_as<Int>(); }
+                            if (child_mod.contains(k1.view())) { total += Int{10} * child_mod.at(k1.view()).template checked_as<Int>(); }
+                        }
                     }
-                    if (mod_map.contains(k1.view()))
+                    if (bund.modified())
                     {
-                        const auto child_mod = mod_map.at(k1.view()).as_indexed().at(1).as_map();
-                        if (child_mod.contains(k0.view())) { total += Int{10} * child_mod.at(k0.view()).template checked_as<Int>(); }
-                        if (child_mod.contains(k1.view())) { total += Int{10} * child_mod.at(k1.view()).template checked_as<Int>(); }
-                    }
-                    const auto bund_delta = bund.delta_value().as_indexed();
-                    if (bund_delta.element_valid(0))
-                    {
-                        const auto child_bund = bund_delta.at(0).as_indexed();
-                        if (child_bund.element_valid(0)) { total += child_bund.at(0).template checked_as<Int>(); }
-                    }
-                    if (bund_delta.element_valid(1))
-                    {
-                        total += bund_delta.at(1).template checked_as<Int>();
+                        const auto bund_delta = bund.delta_value().as_indexed();
+                        if (bund_delta.element_valid(0))
+                        {
+                            const auto child_bund = bund_delta.at(0).as_indexed();
+                            if (child_bund.element_valid(0)) { total += child_bund.at(0).template checked_as<Int>(); }
+                        }
+                        if (bund_delta.element_valid(1))
+                        {
+                            total += bund_delta.at(1).template checked_as<Int>();
+                        }
                     }
                     out.set(total);
                 }
