@@ -2243,30 +2243,35 @@ TEST_CASE("TSW window_replace stages copy-only and throwing lifecycles without c
         const auto fill_callback = +[](void *ctx, std::size_t idx, ValueTypeRef, void *dst) {
             const auto *st = static_cast<const FillState *>(ctx);
             if (idx == st->fail_index) { throw std::runtime_error("staged element lifecycle failure"); }
-            *static_cast<CopyOnlyInt *>(dst) = CopyOnlyInt{st->values[idx]};
+            const CopyOnlyInt sample{st->values[idx]};
+            *static_cast<CopyOnlyInt *>(dst) = sample;
         };
 
         const auto invoke_window_replace = [&](DateTime time, FillState &state) {
-            auto       mut  = output.view(time).begin_mutation(time);
-            const auto view = output.view(time).data_view();
+            auto       out_view = output.view(time);
+            auto       mut      = out_view.begin_mutation(time);
+            const auto &view    = out_view.data_view();
             static_cast<void>(mut);
             ts_data_seams::window_replace(view.ops().context, const_cast<void *>(view.data()), time,
                                           state.values.size(), fill_callback, &state);
         };
 
         {
-            const auto elem_binding = output.view(t1).data_view().layout().element_binding;
-            ListBuilder initial{elem_binding};
-            Value v1{elem_binding};
-            Value v2{elem_binding};
-            *static_cast<CopyOnlyInt *>(const_cast<void *>(v1.view().data())) = CopyOnlyInt{10};
-            *static_cast<CopyOnlyInt *>(const_cast<void *>(v2.view().data())) = CopyOnlyInt{20};
+            auto                          out1         = output.view(t1);
+            auto                          win1         = out1.as_window();
+            const auto                    elem_binding = win1.data_view().layout().element_binding;
+            ListBuilder                   initial{elem_binding};
+            Value                         v1{elem_binding};
+            Value                         v2{elem_binding};
+            const CopyOnlyInt             s1{10};
+            const CopyOnlyInt             s2{20};
+            *static_cast<CopyOnlyInt *>(const_cast<void *>(v1.view().data())) = s1;
+            *static_cast<CopyOnlyInt *>(const_cast<void *>(v2.view().data())) = s2;
             initial.push_back(v1.view());
             initial.push_back(v2.view());
             const auto                    built = initial.build();
             const std::array<DateTime, 2> times{t1, t1};
-            auto                          out1 = output.view(t1);
-            out1.as_window().begin_mutation(t1).replace_samples(built.view(), times);
+            win1.begin_mutation(t1).replace_samples(built.view(), times);
         }
 
         // Element 0 constructs into staged buffer, element 1 throws:
