@@ -434,5 +434,5 @@ def test_sampled_collection_children_keep_delta_values_in_tsl_and_tsb_deltas():
     assert out == [
         ({0: {0: 1, 1: 2}, 1: {0: 3, 1: 4}}, {"a": {0: 1, 1: 2}, "b": 7}),
         ({0: {0: 11, 1: 20}, 1: {0: 5, 1: 6}}, {"a": {0: 11, 1: 20}, "b": 8}),
-        ({1: {0: 9, 1: 10}}, {}),
+        ({1: {0: 9, 1: 10}}, None),
     ]
