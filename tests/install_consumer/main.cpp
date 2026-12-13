@@ -688,7 +688,8 @@ int main(int argc, char **argv)
     static_assert(EXECUTOR_OPS_ABI_VERSION == 7);
     // ABI 30 adds window change-set observations and replay.
     static_assert(TS_DATA_OPS_ABI_VERSION == 30);
-    static_assert(VALUE_OPS_ABI_VERSION == 11);
+    // ABI 12 adds MapValueOps::value_view_at.
+    static_assert(VALUE_OPS_ABI_VERSION == 12);
     static_assert(sizeof(PolymorphicValueType) == 2 * sizeof(void *));
     static_assert(std::is_standard_layout_v<PolymorphicValueType>);
     static_assert(!std::is_polymorphic_v<TableTypeOps>);

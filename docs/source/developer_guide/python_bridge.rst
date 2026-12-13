@@ -609,7 +609,10 @@ Value and reference crossings
     non-peered input and a target link: its value body is written once for
     both forms (``ValueForm``) and exports each child through
     ``current_value_to_python``, so the form asked of an aggregate is the
-    form every child below it is given in. A representation with no
+    form every child below it is given in. A set (slot-backed or a proxy
+    key set) installs it as ``{"added": <members>, "removed": <empty>}``,
+    the C++ capture of the same state, which the shaper makes a
+    ``SetDelta`` (hgraph#2152). A representation with no
     children and one form leaves the slot null. The facade asks the ops
     table and looks at no kind or schema.
   * A PEP 695 alias that names an ``Optional`` is looked through before the
