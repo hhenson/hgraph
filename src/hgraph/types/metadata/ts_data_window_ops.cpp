@@ -1162,8 +1162,8 @@ namespace hgraph::ts_data_plan_factory_detail
 
             [[nodiscard]] std::size_t replacement_capacity_for(std::size_t count) const noexcept
             {
-                if (count <= capacity()) { return capacity(); }
-                return capacity() == 0 ? std::max<std::size_t>(count, 4) : std::max(count, capacity() * 2);
+                if (count <= capacity_) { return capacity_; }
+                return capacity_ == 0 ? std::max<std::size_t>(count, 4) : std::max(count, capacity_ * 2);
             }
 
 
