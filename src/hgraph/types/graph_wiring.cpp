@@ -1470,6 +1470,15 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
   const bool consumes_value =
       value_consumer && input_schema->kind != TSTypeKind::REF;
 
+  // Describe a peered REF by the value observed at this path before
+  // selecting a converter. The edge still installs the from-REF binding
+  // and follows retargets (#649). Structural sources adapt child by child
+  // so a mixed bundle can retain a declared REF on another path.
+  if (consumes_value && !source.is_structural_source() &&
+      source.schema != nullptr && source.schema->kind == TSTypeKind::REF) {
+    source = value_consumer_source(std::move(source));
+  }
+
   auto &registry = TypeRegistry::instance();
   const auto *input = registry.dereference(input_schema);
   const auto *output = registry.dereference(source.schema);
@@ -1491,19 +1500,15 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
                                   source.schema->element_ts());
   // A growing list has no fixed child endpoints on which to install
   // projections. Wire a converter that follows its structural delta.
-  const bool follows_reference = consumes_value && source.schema != nullptr &&
-                                 source.schema->kind == TSTypeKind::REF;
-  const auto *projected_source = follows_reference ? output : source.schema;
   const bool growing_key_projection =
-      input_schema != projected_source &&
-      time_series_schema_equivalent(input_schema, projected_source) &&
-      !TSOutput::binding_compatible(projected_source, *input_schema);
+      input_schema != source.schema &&
+      time_series_schema_equivalent(input_schema, source.schema) &&
+      !TSOutput::binding_compatible(source.schema, *input_schema);
   if (growing_key_projection || ((nominal_upcast || keyed_nominal_upcast) &&
       !time_series_value_equivalent(input_schema, source.schema))) {
     WiringArg arg;
     arg.kind = WiringArg::Kind::TimeSeries;
-    arg.port = growing_key_projection && follows_reference
-                   ? value_consumer_source(std::move(source)) : std::move(source);
+    arg.port = std::move(source);
     std::array<WiringArg, 1> args{std::move(arg)};
     return wire_operator(w, "convert", std::span<const WiringArg>{args}, true,
                          input_schema)
@@ -1516,19 +1521,6 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
   }
 
   if (!source.is_structural_source()) {
-    // A value consumer observes the referenced value, never the REF token
-    // used to reach it (writing_nodes.rst, "Where the rule is applied"). A
-    // peered REFERENCE source is therefore described by the value schema, so
-    // ordinary input binding installs the from-REF adaptation instead of
-    // every hand-wired consumer dereferencing for itself (#649). Only the
-    // declared REF at the current path keeps the token; other paths expose
-    // the declared value schema. This matters for mixed bundles such as
-    // ``{keep: REF<TS<Int>>, read: TS<Int>}``: a bundle-wide contains-REF
-    // decision would incorrectly leave ``read`` described as a reference.
-    if (consumes_value && source.schema != nullptr &&
-        source.schema->kind == TSTypeKind::REF) {
-      return value_consumer_source(std::move(source));
-    }
     if (consumes_value && source.schema != nullptr &&
         TypeRegistry::contains_ref(source.schema)) {
       source.schema = input_schema;
