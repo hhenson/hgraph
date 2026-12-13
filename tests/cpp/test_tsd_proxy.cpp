@@ -2788,3 +2788,95 @@ TEST_CASE("TSDProxy retry after a failed resume restores the child observers")
     storage.stop();
     CHECK(source_child_observers() == unobserved);
 }
+
+namespace
+{
+    // Records slot events and throws once on the insert of ``throw_on_insert``.
+    struct ThrowingInsertObserver final : hgraph::SlotObserver
+    {
+        void on_capacity(std::size_t, std::size_t) override {}
+        void on_insert(std::size_t slot) override
+        {
+            events.push_back("insert:" + std::to_string(slot));
+            if (slot == throw_on_insert)
+            {
+                throw_on_insert = hgraph::TS_DATA_NO_CHILD_ID;
+                throw std::runtime_error("injected slot observer failure");
+            }
+        }
+        void on_remove(std::size_t slot) override { events.push_back("remove:" + std::to_string(slot)); }
+        void on_erase(std::size_t slot) override { events.push_back("erase:" + std::to_string(slot)); }
+        void on_clear() override { events.emplace_back("clear"); }
+        std::size_t throw_on_insert{hgraph::TS_DATA_NO_CHILD_ID};
+        std::vector<std::string> events;
+    };
+}
+
+TEST_CASE("TSDProxy interrupted resume keeps the generation of a slot it already announced")
+{
+    // hgraph#2068 review round 3: the resume announces a new slot, then a
+    // later step throws. That slot is erased and reused before the retry,
+    // which must retire the announced child and announce the new occupant.
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto source_type = TSDataPlanFactory::instance().data_type_for(tsd);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    TSData source{source_type};
+    TSData proxy{proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()})};
+    Value k0{10}, ka{11}, kb{12}, kc{13};
+    const auto t1 = MIN_ST;
+    const auto at = [&](int n) { return t1 + TimeDelta{n}; };
+    auto source_view = source.view();
+    {
+        auto mutation = source_view.as_dict().begin_mutation(t1);
+        REQUIRE(mutation.at(k0.view()).begin_mutation(t1).copy_value_from(k0.view()));
+    }
+    auto proxy_view = proxy.view();
+    bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, t1);
+    ThrowingInsertObserver slots;
+    proxy_view.as_dict().key_set().subscribe_slot_observer(&slots);
+    auto &storage = *static_cast<TSDProxy *>(const_cast<void *>(proxy_view.data()));
+
+    storage.suspend_source();
+    {
+        auto mutation = source_view.as_dict().begin_mutation(at(1));
+        for (const auto *k : {&ka, &kb})
+            REQUIRE(mutation.at(k->view()).begin_mutation(at(1)).copy_value_from(k->view()));
+    }
+    const auto slot_a = source_view.as_dict().find_slot(ka.view());
+    const auto slot_b = source_view.as_dict().find_slot(kb.view());
+    // The resume reaches ka's slot first and announces it; kb's insert throws.
+    REQUIRE(slot_a < slot_b);
+    slots.throw_on_insert = slot_b;
+    REQUIRE_THROWS_AS(bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, at(1)),
+                      std::runtime_error);
+    const std::vector<std::string> interrupted{"insert:" + std::to_string(slot_a), "insert:" + std::to_string(slot_b)};
+    REQUIRE(slots.events == interrupted);
+
+    // Still suspended: ka is erased and kc takes its slot.
+    { auto m = source_view.as_dict().begin_mutation(at(2)); REQUIRE(m.erase(ka.view())); }
+    // Rolls the pending erase out.
+    { auto m = source_view.as_dict().begin_mutation(at(3)); m.set(k0.view(), k0.view()); }
+    {
+        auto m = source_view.as_dict().begin_mutation(at(4));
+        REQUIRE(m.at(kc.view()).begin_mutation(at(4)).copy_value_from(kc.view()));
+    }
+    REQUIRE(source_view.as_dict().find_slot(kc.view()) == slot_a);
+    REQUIRE(slots.events == interrupted);
+
+    bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, at(4));
+    auto expected = interrupted;
+    for (const auto *event : {"remove:", "erase:", "insert:"}) { expected.push_back(event + std::to_string(slot_a)); }
+    CHECK(slots.events == expected);
+    auto dict = proxy_view.as_dict();
+    CHECK(dict.size() == 3);
+    CHECK_FALSE(dict.contains(ka.view()));
+    CHECK(dict.at(kc.view()).value().checked_as<std::int32_t>() == 13);
+    CHECK(dict.at(kb.view()).value().checked_as<std::int32_t>() == 12);
+    CHECK(dict.at(k0.view()).value().checked_as<std::int32_t>() == 10);
+    proxy_view.as_dict().key_set().unsubscribe_slot_observer(&slots);
+}

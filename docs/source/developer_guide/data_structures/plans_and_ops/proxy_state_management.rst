@@ -803,7 +803,9 @@ Two rules keep that safe:
   Downstream slot observers therefore see the same retirement and insertion
   events they would have seen without the suspension, and the full
   resynchronisation then builds the announced children. Each completed step
-  is recorded in the snapshot entry, so a resume interrupted by a throwing
+  is recorded in the snapshot entry (a newly announced slot records its key
+  and live state before its ``insert``, so it can be retired if its slot is
+  erased before the retry), so a resume interrupted by a throwing
   builder or observer stays suspended with what remains to replay, and the
   proxy's modification is recorded for what was already published.
 * **Retiring identity.** The replayed callbacks run after the source has

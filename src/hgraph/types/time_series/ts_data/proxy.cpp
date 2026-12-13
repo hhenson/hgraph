@@ -2621,6 +2621,12 @@ namespace hgraph
             }
             if (live && !has_child(slot))
             {
+                // Record the generation before announcing it: if a later step
+                // throws, the kept snapshot must let the retry retire this
+                // child should its slot be erased while suspended.
+                if (suspended_slots_.size() <= slot) { suspended_slots_.resize(slot + 1); }
+                suspended_slots_[slot] = SuspendedSlot{
+                    .state = SuspendedSlot::State::Live, .key = Value{dict.key_at_slot(slot)}};
                 on_slot_inserted(slot);
                 changed = true;
             }
