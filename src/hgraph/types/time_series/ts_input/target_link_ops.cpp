@@ -276,7 +276,8 @@ namespace hgraph::detail
                 return target.delta_value(evaluation_time);
             }
 
-            if (link.sampled_delta_ != nullptr && link.sampled_delta_->time == evaluation_time)
+            if (link.sampled_delta_ != nullptr && link.sampled_delta_->time == evaluation_time &&
+                (!target.valid() || target.last_modified_time() < evaluation_time))
             {
                 return link.sampled_delta_->delta.view();
             }
@@ -286,6 +287,12 @@ namespace hgraph::detail
                 (state.schema->kind == TSTypeKind::TSS || state.schema->kind == TSTypeKind::TSD) &&
                 transition)
             {
+                if (memory == nullptr)
+                {
+                    return link.sampled_delta_ != nullptr && link.sampled_delta_->time == evaluation_time
+                               ? link.sampled_delta_->delta.view()
+                               : ValueView{};
+                }
                 if (!state.link_type)
                 {
                     throw std::logic_error("TSInput target-link keyed delta requires a resolved link type");
@@ -315,9 +322,8 @@ namespace hgraph::detail
         {
             if (context == nullptr || memory == nullptr) { return {}; }
             const auto &state = *static_cast<const TSInputTargetLinkContext *>(context);
-            const auto *link  = target_link_storage_at(state, memory);
-            if (link == nullptr) { return {}; }
-            return resolve_collection_delta(state, memory, *link, link->tracking.last_modified_time);
+            const auto *link  = static_cast<const TSInputTargetLinkStorage *>(memory);
+            return resolve_collection_delta(state, nullptr, *link, link->tracking.last_modified_time);
         }
 
         [[nodiscard]] ValueView target_link_collection_delta_view(const void *context,
@@ -338,7 +344,7 @@ namespace hgraph::detail
             {
                 return ValueView{delta_binding, nullptr};
             }
-            return ValueView{delta_binding, memory};
+            return ValueView{delta_binding, link};
         }
 
         [[nodiscard]] const void *target_link_collection_delta_memory(const void *context,
@@ -373,32 +379,36 @@ namespace hgraph::detail
                                                                      const void *memory,
                                                                      std::size_t index) noexcept
         {
-            const auto resolved = resolve_collection_delta_for_ops(context, memory);
-            if (resolved.valid())
-            {
-                const auto &ops = static_cast<const IndexedValueOps &>(resolved.binding().ops_ref());
-                return ops.element_binding(ops.context, resolved.data(), index);
-            }
-            const auto *state = static_cast<const TSInputTargetLinkContext *>(context);
-            if (state->active_layout != nullptr && state->active_layout->canonical_delta_binding)
-            {
-                const auto  canonical = state->active_layout->canonical_delta_binding;
-                const auto &ops       = static_cast<const IndexedValueOps &>(canonical.ops_ref());
-                return ops.element_binding(ops.context, nullptr, index);
-            }
-            return {};
+            return fallback_on_exception(ValueTypeRef{}, [&] {
+                const auto resolved = resolve_collection_delta_for_ops(context, memory);
+                if (resolved.valid())
+                {
+                    const auto &ops = static_cast<const IndexedValueOps &>(resolved.binding().ops_ref());
+                    return ops.element_binding(ops.context, resolved.data(), index);
+                }
+                const auto *state = static_cast<const TSInputTargetLinkContext *>(context);
+                if (state->active_layout != nullptr && state->active_layout->canonical_delta_binding)
+                {
+                    const auto  canonical = state->active_layout->canonical_delta_binding;
+                    const auto &ops       = static_cast<const IndexedValueOps &>(canonical.ops_ref());
+                    return ops.element_binding(ops.context, nullptr, index);
+                }
+                return ValueTypeRef{};
+            });
         }
 
         [[nodiscard]] bool target_link_delta_element_valid(const void *context,
                                                              const void *memory,
                                                              std::size_t index) noexcept
         {
-            const auto resolved = resolve_collection_delta_for_ops(context, memory);
-            if (!resolved.valid()) { return false; }
-            const auto &ops = static_cast<const IndexedValueOps &>(resolved.binding().ops_ref());
-            return ops.element_valid != nullptr
-                       ? ops.element_valid(ops.context, resolved.data(), index)
-                       : ops.element_at(ops.context, resolved.data(), index) != nullptr;
+            return fallback_on_exception(false, [&] {
+                const auto resolved = resolve_collection_delta_for_ops(context, memory);
+                if (!resolved.valid()) { return false; }
+                const auto &ops = static_cast<const IndexedValueOps &>(resolved.binding().ops_ref());
+                return ops.element_valid != nullptr
+                           ? ops.element_valid(ops.context, resolved.data(), index)
+                           : ops.element_at(ops.context, resolved.data(), index) != nullptr;
+            });
         }
 
         [[nodiscard]] ValueView target_link_delta_projector(const void *context,
@@ -445,20 +455,15 @@ namespace hgraph::detail
                                                                       const void *lhs,
                                                                       const void *rhs) noexcept
         {
-            const auto l = resolve_collection_delta_for_ops(context, lhs);
-            const auto r = resolve_collection_delta_for_ops(context, rhs);
-            if (!l.valid() || !r.valid())
-            {
-                return value_ops_detail::null_order(l.data(), r.data()).value();
-            }
-            if (l.binding() == r.binding())
-            {
-                return l.binding().ops_ref().compare(l.data(), r.data());
-            }
-            const Value l_owned{l};
-            const Value r_owned{r};
-            return l_owned.view().binding().ops_ref().compare(
-                l_owned.view().data(), r_owned.view().data());
+            return fallback_on_exception(std::partial_ordering::unordered, [&] {
+                const auto l = resolve_collection_delta_for_ops(context, lhs);
+                const auto r = resolve_collection_delta_for_ops(context, rhs);
+                if (!l.valid() || !r.valid())
+                {
+                    return value_ops_detail::null_order(l.data(), r.data()).value();
+                }
+                return l.compare(r);
+            });
         }
 
         [[nodiscard]] std::string target_link_delta_to_string(const void *context, const void *memory)

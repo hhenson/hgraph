@@ -14,11 +14,15 @@
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/types/generated.h>
+#include <hgraph/types/time_series/endpoint_schema.h>
+#include <hgraph/types/time_series/ts_input.h>
+#include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/types/time_series/ts_output/forwarding.h>
 #include <hgraph/types/time_series/ts_delta.h>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <vector>
@@ -624,4 +628,63 @@ TEST_CASE("Removed from-REF dictionary child remains readable during its removal
                                               values<Int>(none, 42, none),
                                               values<Int>(0, 1, 2)),
                  values<Int>(7, 42, 42));
+}
+
+TEST_CASE("Removed from-REF dictionary child observer receives no ticks after expiry without a later dict write",
+          "[reference][expiry][hgraph#2119]")
+{
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<Int>("int");
+    const auto *scalar   = registry.ts(integer);
+    const auto *ref      = registry.ref(scalar);
+    const auto *ref_book = registry.tsd(integer, ref);
+    const auto *book     = registry.tsd(integer, scalar);
+
+    struct ChildObserver : Notifiable
+    {
+        std::vector<DateTime> notified;
+        void notify(DateTime evaluation_time) override { notified.push_back(evaluation_time); }
+    };
+
+    const DateTime t0 = MIN_ST;
+    const DateTime t1 = MIN_ST + MIN_TD;
+    const DateTime t2 = MIN_ST + 2 * MIN_TD;
+    const Value    key{Int{1}};
+
+    TSOutput producer{*scalar};
+    TSOutput refs{*ref_book};
+    TSInput  reader{TSInputBuilderFactory::checked_builder_for(*book, TSEndpointSchema::peered(book))};
+    reader.view(nullptr, t0).bind_output(refs.view(t0));
+
+    producer.view(t0).begin_mutation(t0).copy_value_from(Value{Int{7}}.view());
+    {
+        auto ref_val = TimeSeriesReference{producer.view(t0)};
+        refs.view(t0).as_dict().begin_mutation(t0).at(key.view()).begin_mutation(t0).move_value_from(
+            Value{std::move(ref_val)}.view());
+    }
+
+    auto          child = reader.view(nullptr, t0).as_dict().at(key.view());
+    ChildObserver observer;
+    child.data_view().subscribe(&observer);
+    CHECK(child.value().checked_as<Int>() == 7);
+
+    // Remove the dictionary key at t1 with NO subsequent dictionary write.
+    REQUIRE(refs.view(t1).as_dict().begin_mutation(t1).erase(key.view()));
+    {
+        auto dict_t1 = reader.view(nullptr, t1).as_dict();
+        Int  removed_value{-1};
+        for (const auto &[k, removed_child] : dict_t1.removed_items())
+        {
+            if (k.checked_as<Int>() == Int{1} && removed_child.valid()) { removed_value = removed_child.value().checked_as<Int>(); }
+        }
+        CHECK(removed_value == 7);
+    }
+
+    // Producer publishes at t2: the retained child endpoint stays alive only
+    // as a removed placeholder and must gate producer ticks past expiry.
+    producer.view(t2).begin_mutation(t2).copy_value_from(Value{Int{99}}.view());
+    CHECK(std::find(observer.notified.begin(), observer.notified.end(), t2) == observer.notified.end());
+    CHECK_FALSE(refs.view(t2).modified());
+    child.data_view().unsubscribe(&observer);
 }

@@ -703,6 +703,7 @@ namespace hgraph
                     const auto dict = data.as_dict();
                     for (const auto &[key, child] : dict.valid_items())
                     {
+                        if (!child.valid() || !child.has_current_value()) { continue; }
                         append_dict_modified_entry(modified, key_binding, delta_binding, key,
                                                    capture_current_data_delta(child, evaluation_time),
                                                    "capture_current_delta");
@@ -725,6 +726,7 @@ namespace hgraph
                     const auto list = data.as_list();
                     for (const auto &[index, child] : list.valid_items())
                     {
+                        if (!child.valid() || !child.has_current_value()) { continue; }
                         const std::int64_t key = static_cast<std::int64_t>(index);
                         Value child_delta = capture_current_data_delta(child, evaluation_time);
                         builder.set_item(ValueView{key_binding, std::addressof(key)}, child_delta.view());
@@ -2628,6 +2630,7 @@ namespace hgraph
                 {
                     for (const auto &[key, child] : dict.valid_items())
                     {
+                        if (!child.valid() || !child.has_current_value()) { continue; }
                         append_dict_modified_entry(
                             modified, key_binding, delta_binding, key,
                             capture_current_data_delta(child, evaluation_time),
@@ -2647,7 +2650,7 @@ namespace hgraph
                                 modified, key_binding, delta_binding, key, Value{child_delta},
                                 "capture_target_link_keyed_delta");
                         }
-                        else
+                        else if (child.valid() && child.has_current_value())
                         {
                             append_dict_modified_entry(
                                 modified, key_binding, delta_binding, key,

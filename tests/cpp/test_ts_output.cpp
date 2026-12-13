@@ -1,3 +1,5 @@
+#include "../../src/hgraph/types/metadata/detail/ts_data_seams.h"
+
 #include <hgraph/runtime/nested_bindings.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/type_realization.h>
@@ -2200,4 +2202,92 @@ TEST_CASE("dynamic TSL forwarding resize publishes empty and rejects unbound tar
     CHECK_FALSE(quiet.modified());
     CHECK(observer.notified == std::vector<DateTime>{t1});
     outer.data_view().unsubscribe(&observer);
+}
+
+TEST_CASE("TSW window_replace stages copy-only and throwing lifecycles without corrupting published state",
+          "[ts_output][window][hgraph#2094]")
+{
+    using namespace hgraph;
+
+    struct CopyOnlyInt
+    {
+        std::int64_t value{0};
+        CopyOnlyInt() = default;
+        explicit CopyOnlyInt(std::int64_t v) : value(v) {}
+        CopyOnlyInt(const CopyOnlyInt &)            = default;
+        CopyOnlyInt(CopyOnlyInt &&)                 = delete;
+        CopyOnlyInt &operator=(const CopyOnlyInt &) = default;
+        CopyOnlyInt &operator=(CopyOnlyInt &&)      = delete;
+        bool         operator==(const CopyOnlyInt &) const = default;
+    };
+
+    auto       &registry        = TypeRegistry::instance();
+    const auto *copy_only_meta  = registry.register_scalar<CopyOnlyInt>("CopyOnlyInt2094");
+    const auto *size_window     = registry.tsw(copy_only_meta, 3, 1);
+    const auto *duration_window = registry.tsw(copy_only_meta, std::chrono::microseconds{10}, std::chrono::microseconds{1});
+
+    for (const auto *schema : {size_window, duration_window})
+    {
+        TSOutput       output{*schema};
+        const DateTime t1 = MIN_ST;
+        const DateTime t2 = MIN_ST + MIN_TD;
+        const DateTime t3 = MIN_ST + 2 * MIN_TD;
+
+        struct FillState
+        {
+            std::vector<std::int64_t> values;
+            std::size_t               fail_index{static_cast<std::size_t>(-1)};
+        };
+
+        const auto fill_callback = +[](void *ctx, std::size_t idx, ValueTypeRef, void *dst) {
+            const auto *st = static_cast<const FillState *>(ctx);
+            if (idx == st->fail_index) { throw std::runtime_error("staged element lifecycle failure"); }
+            *static_cast<CopyOnlyInt *>(dst) = CopyOnlyInt{st->values[idx]};
+        };
+
+        const auto invoke_window_replace = [&](DateTime time, FillState &state) {
+            auto       mut  = output.view(time).begin_mutation(time);
+            const auto view = output.view(time).data_view();
+            static_cast<void>(mut);
+            ts_data_seams::window_replace(view.ops().context, const_cast<void *>(view.data()), time,
+                                          state.values.size(), fill_callback, &state);
+        };
+
+        {
+            const auto elem_binding = output.view(t1).data_view().layout().element_binding;
+            ListBuilder initial{elem_binding};
+            Value v1{elem_binding};
+            Value v2{elem_binding};
+            *static_cast<CopyOnlyInt *>(const_cast<void *>(v1.view().data())) = CopyOnlyInt{10};
+            *static_cast<CopyOnlyInt *>(const_cast<void *>(v2.view().data())) = CopyOnlyInt{20};
+            initial.push_back(v1.view());
+            initial.push_back(v2.view());
+            const auto                    built = initial.build();
+            const std::array<DateTime, 2> times{t1, t1};
+            output.view(t1).as_window().begin_mutation(t1).replace_samples(built.view(), times);
+        }
+
+        // Element 0 constructs into staged buffer, element 1 throws:
+        // published window at t1 must remain untouched.
+        FillState failing{{99, 100}, 1};
+        CHECK_THROWS_WITH(invoke_window_replace(t2, failing), "staged element lifecycle failure");
+
+        const auto after_fail = output.view(t2);
+        CHECK(after_fail.data_view().last_modified_time() == t1);
+        CHECK_FALSE(after_fail.modified());
+        const auto w_after_fail = after_fail.data_view().as_window();
+        REQUIRE(w_after_fail.size() == 2);
+        CHECK(w_after_fail.at(0).checked_as<CopyOnlyInt>() == CopyOnlyInt{10});
+        CHECK(w_after_fail.at(1).checked_as<CopyOnlyInt>() == CopyOnlyInt{20});
+
+        // A subsequent valid replacement for the copy-only element still succeeds.
+        FillState valid{{30, 40, 50}};
+        invoke_window_replace(t3, valid);
+        const auto updated   = output.view(t3);
+        const auto w_updated = updated.data_view().as_window();
+        REQUIRE(w_updated.size() == 3);
+        CHECK(w_updated.at(0).checked_as<CopyOnlyInt>() == CopyOnlyInt{30});
+        CHECK(w_updated.at(1).checked_as<CopyOnlyInt>() == CopyOnlyInt{40});
+        CHECK(w_updated.at(2).checked_as<CopyOnlyInt>() == CopyOnlyInt{50});
+    }
 }

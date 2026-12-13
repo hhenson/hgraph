@@ -4,6 +4,7 @@
 #include "impl/target_link_structural_storage.h"
 #include "target_link_ops.h"
 #include "../ts_data/deferred_publish.h"
+#include "../ts_data/ownership.h"
 
 #include <hgraph/runtime/node.h>
 #include <hgraph/types/metadata/type_registry.h>
@@ -1137,7 +1138,11 @@ namespace hgraph::detail
 
     void TSInputTargetLinkState::notify(DateTime modified_time)
     {
-        if (owner != nullptr) { owner->invalidate_sampled_delta(); }
+        if (owner != nullptr)
+        {
+            if (!detail::enclosing_slots_alive(owner->tracking.parent, modified_time)) { return; }
+            owner->invalidate_sampled_delta();
+        }
         // A retarget may have left active positions out of range. Only
         // revisit those branches until their normal observers take over.
         auto *root = active_root();
@@ -1958,6 +1963,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkStorage::record_target_modified(DateTime modified_time)
     {
+        if (!detail::enclosing_slots_alive(tracking.parent, modified_time)) { return; }
         invalidate_sampled_delta();
         if (!tracking.record_modified(modified_time)) { return; }
         tracking.parent.notify_child_modified(modified_time);
@@ -2214,6 +2220,12 @@ namespace hgraph::detail
             result.live_bytes += sizeof(TSInputTargetActiveNode);
             result.reserved_bytes += sizeof(TSInputTargetActiveNode);
             result += state_.active_root_node->dynamic_storage_metrics();
+        }
+        if (sampled_delta_ != nullptr)
+        {
+            result.live_bytes += sizeof(SampledDeltaCache);
+            result.reserved_bytes += sizeof(SampledDeltaCache);
+            result += sampled_delta_->delta.dynamic_storage_metrics();
         }
         return result;
     }

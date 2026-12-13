@@ -581,6 +581,51 @@ TEST_CASE("python-user-nodes: a failed Python window replacement leaves publishe
         CHECK(window.at(0).checked_as<std::int64_t>() == 5);
         CHECK(window.at(1).checked_as<std::int64_t>() == 6);
         CHECK(window.at(2).checked_as<std::int64_t>() == 7);
+
+        // Exceeding fixed period after staging (for size windows) also leaves published contents intact.
+        if (!schema->is_duration_based())
+        {
+            const DateTime t5 = tick(5);
+            CHECK_THROWS([&] {
+                auto mutation = output.view(t5).begin_mutation(t5);
+                static_cast<void>(from_python(mutation, nb::make_tuple(8, 9, 10, 11)));
+            }());
+            const auto after_overflow = output.view(t5);
+            CHECK(after_overflow.data_view().last_modified_time() == t4);
+            CHECK_FALSE(after_overflow.modified());
+            REQUIRE(after_overflow.data_view().as_window().size() == 3);
+            CHECK(after_overflow.data_view().as_window().at(0).checked_as<std::int64_t>() == 5);
+            CHECK(after_overflow.data_view().as_window().at(2).checked_as<std::int64_t>() == 7);
+        }
+    }
+
+    // Non-trivial heap-backed element type (Str): element 0 succeeds, element 1 fails.
+    const auto *str_size_window = registry.tsw(str_meta(), 3, 1);
+    const auto *str_duration_window =
+        registry.tsw(str_meta(), std::chrono::microseconds{10}, std::chrono::microseconds{1});
+    for (const auto *schema : {str_size_window, str_duration_window})
+    {
+        TSOutput       output{*schema};
+        const DateTime t1 = tick(1), t2 = tick(2), t3 = tick(3);
+        {
+            auto mutation = output.view(t1).begin_mutation(t1);
+            REQUIRE(from_python(mutation, nb::make_tuple("alpha-published-long-string", "beta-published-long-string")));
+        }
+        CHECK_THROWS([&] {
+            auto mutation = output.view(t2).begin_mutation(t2);
+            static_cast<void>(from_python(mutation, nb::make_tuple("staged-heap-element-zero", 99)));
+        }());
+        const auto preserved = output.view(t2);
+        CHECK(preserved.data_view().last_modified_time() == t1);
+        CHECK_FALSE(preserved.modified());
+        REQUIRE(preserved.data_view().as_window().size() == 2);
+        CHECK(preserved.data_view().as_window().at(0).checked_as<Str>() == "alpha-published-long-string");
+        CHECK(preserved.data_view().as_window().at(1).checked_as<Str>() == "beta-published-long-string");
+
+        auto mutation = output.view(t3).begin_mutation(t3);
+        REQUIRE(from_python(mutation, nb::make_tuple("gamma-replaced")));
+        REQUIRE(output.view(t3).data_view().as_window().size() == 1);
+        CHECK(output.view(t3).data_view().as_window().at(0).checked_as<Str>() == "gamma-replaced");
     }
 
     CHECK_FALSE(module_loaded("_hgraph"));

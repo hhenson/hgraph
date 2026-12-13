@@ -536,6 +536,12 @@ namespace
                         if (child_mod.contains(k0.view())) { total += child_mod.at(k0.view()).template checked_as<Int>(); }
                         if (child_mod.contains(k1.view())) { total += child_mod.at(k1.view()).template checked_as<Int>(); }
                     }
+                    if (mod_map.contains(k1.view()))
+                    {
+                        const auto child_mod = mod_map.at(k1.view()).as_indexed().at(1).as_map();
+                        if (child_mod.contains(k0.view())) { total += Int{10} * child_mod.at(k0.view()).template checked_as<Int>(); }
+                        if (child_mod.contains(k1.view())) { total += Int{10} * child_mod.at(k1.view()).template checked_as<Int>(); }
+                    }
                     const auto bund_delta = bund.delta_value().as_indexed();
                     if (bund_delta.element_valid(0))
                     {
@@ -615,9 +621,51 @@ namespace
                 values<Value>(tsb_delta<PairBund>(100, "x"s)),
                 values<Value>(tsb_delta<PairBund>(200, "y"s)),
                 values<Bool>(false, true),
-                values<Value>(list_delta<N>({{0, 3}, {1, 4}}), list_delta<N>({{0, 5}, {1, 6}})),
+                values<Value>(list_delta<N>({{0, 3}, {1, 4}}), list_delta<N>({{0, 5}, {1, 6}}),
+                              list_delta<N>({{0, 9}, {1, 10}})),
                 values<Int>(7, 8)),
-            // Cycle 0: 1 + 2 + 100 + 7 = 110; Cycle 1: 11 + 20 + 200 + 8 = 239.
-            values<Int>(110, 239));
+            // Cycle 0: (1 + 2) + 10*(3 + 4) + 100 + 7 = 180
+            // Cycle 1: (11 + 20) + 10*(5 + 6) + 200 + 8 = 349
+            // Cycle 2: only outer index 1 ticks -> 10*(9 + 10) = 190
+            values<Int>(180, 349, 190));
+
+        // Sampled TSD with one valid key and one live, unpublished scalar child
+        // skips the unpublished child when capturing its sampled delta.
+        struct MakeDictWithLiveUnpublishedChild
+        {
+            static void eval(In<"cmd", N> cmd, Out<DictChild> out)
+            {
+                if (cmd.value() == 0)
+                {
+                    out.set(Str{"good"}, Int{10});
+                    static_cast<void>(out.at(Str{"empty"}));
+                    return;
+                }
+                if (cmd.value() == 1)
+                {
+                    out.set(Str{"good"}, Int{20});
+                }
+            }
+        };
+        struct SamplePartialDict
+        {
+            static Port<TS<Str>> compose(Wiring &w, Port<N> left_cmd, Port<N> right_cmd, Port<TS<Bool>> select_right,
+                                         Port<DictChild> sibling)
+            {
+                const auto left  = wire<MakeDictWithLiveUnpublishedChild>(w, left_cmd);
+                const auto right = wire<MakeDictWithLiveUnpublishedChild>(w, right_cmd);
+                const auto items = wire<SelectedReferenceListOf<DictChild>>(w, select_right, left, right, sibling);
+                return wire<stdlib::to_json>(w, items, Bool{true}).template as<TS<Str>>();
+            }
+        };
+        CHECK_OUTPUT(
+            eval_node<SamplePartialDict>(
+                values<Int>(0),
+                values<Int>(0, 1),
+                values<Bool>(false, true),
+                values<Value>(dict_delta<Str, N>({{"s"s, 1}}), dict_delta<Str, N>({{"s"s, 2}}))),
+            values<Str>(
+                Str{"{\"removed\": [], \"modified\": {\"0\": {\"removed\": [], \"modified\": {\"good\": 10}}, \"1\": {\"removed\": [], \"modified\": {\"s\": 1}}}}"},
+                Str{"{\"removed\": [], \"modified\": {\"0\": {\"removed\": [], \"modified\": {\"good\": 20}}, \"1\": {\"removed\": [], \"modified\": {\"s\": 2}}}}"}));
     }
 }  // namespace

@@ -4095,3 +4095,81 @@ TEST_CASE("TSInput releases its activity before replacing its data", "[input][te
         CHECK(second.notified == std::vector<DateTime>{t1});
     }
 }
+
+TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks cache metrics",
+          "[input][sampled][hgraph#2089]")
+{
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<Int>("int");
+    const auto *ts_int   = registry.ts(integer);
+    const auto *list     = registry.tsl(ts_int, 2);
+    const auto &builder  = TSInputBuilderFactory::checked_builder_for(*list, TSEndpointSchema::peered(list));
+
+    TSOutput       producer{*list};
+    TSInput        sampled{builder};
+    const DateTime t0 = MIN_ST;
+    const DateTime t1 = MIN_ST + MIN_TD;
+    const DateTime t2 = MIN_ST + 2 * MIN_TD;
+
+    // Finding 3: if a producer already published child 0 at t1 before the
+    // sampled link reads delta_value at t1, a subsequent publication to child 1
+    // in the same cycle must still appear on the next delta read at t1.
+    set_output(producer.view(t0).as_list()[0], 1, t0);
+    set_output(producer.view(t0).as_list()[1], 2, t0);
+
+    set_output(producer.view(t1).as_list()[0], 10, t1);
+    sampled.view(nullptr, t1).bind_output_sampled(producer.view(t1), t1);
+
+    const Value k0{Int{0}};
+    const Value k1{Int{1}};
+    {
+        const auto d1      = sampled.view(nullptr, t1).delta_value();
+        const auto mod_map = d1.view().as_indexed().at(1).as_map();
+        REQUIRE(mod_map.contains(k0.view()));
+        CHECK(mod_map.at(k0.view()).checked_as<Int>() == 10);
+        REQUIRE(mod_map.contains(k1.view()));
+        CHECK(mod_map.at(k1.view()).checked_as<Int>() == 2);
+    }
+
+    set_output(producer.view(t1).as_list()[1], 20, t1);
+    {
+        const auto d2      = sampled.view(nullptr, t1).delta_value();
+        const auto mod_map = d2.view().as_indexed().at(1).as_map();
+        REQUIRE(mod_map.contains(k0.view()));
+        CHECK(mod_map.at(k0.view()).checked_as<Int>() == 10);
+        REQUIRE(mod_map.contains(k1.view()));
+        CHECK(mod_map.at(k1.view()).checked_as<Int>() == 20);
+    }
+
+    // Finding 8: sampling at t2 (after producer's last_modified_time t1) caches
+    // the sampled delta on the link and reports its dynamic storage metrics.
+    sampled.view(nullptr, t2).bind_output_sampled(producer.view(t2), t2);
+    const auto before_cache = sampled.dynamic_storage_metrics();
+    const auto d_sampled    = sampled.view(nullptr, t2).delta_value();
+    REQUIRE(d_sampled.view().as_indexed().at(1).as_map().size() == 2);
+    const auto after_cache = sampled.dynamic_storage_metrics();
+    CHECK(after_cache.dynamic_bytes > before_cache.dynamic_bytes);
+
+    // Finding 6: comparing target-link deltas inside a parent TSL's modified
+    // map invokes target_link_delta_compare safely when left resolves to a
+    // sampled-cache binding and right resolves to a live target delta binding
+    // inside noexcept hooks.
+    const auto *outer_list = registry.tsl(list, 2);
+    const auto &outer_builder = TSInputBuilderFactory::checked_builder_for(
+        *outer_list, TSEndpointSchema::non_peered_list(outer_list, TSEndpointSchema::peered(list)));
+    TSInput  outer_a{outer_builder};
+    TSInput  outer_b{outer_builder};
+    TSOutput other_producer{*list};
+    RecordingNotifiable obs_b;
+    outer_a.view(nullptr, t2).as_list()[0].bind_output_sampled(producer.view(t2), t2);
+    outer_b.view(&obs_b, t2).make_active();
+    outer_b.view(nullptr, t2).as_list()[0].bind_output(other_producer.view(t2));
+    set_output(other_producer.view(t2).as_list()[0], 1, t2);
+    const auto outer_a_delta = outer_a.view(nullptr, t2).delta_value();
+    const auto outer_b_delta = outer_b.view(nullptr, t2).delta_value();
+    const auto a_entry       = outer_a_delta.view().as_indexed().at(1).as_map().at(k0.view());
+    const auto b_entry       = outer_b_delta.view().as_indexed().at(1).as_map().at(k0.view());
+    CHECK(a_entry.compare(b_entry) == std::partial_ordering::greater);
+    CHECK(a_entry.compare(d_sampled.view()) == std::partial_ordering::equivalent);
+}
