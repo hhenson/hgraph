@@ -1517,7 +1517,7 @@ TEST_CASE("TimeSeriesReference: from-REF set alternative rebinds target links")
 
     auto handle       = ref_output.view(t2).binding_for(*set_schema);
     TSInput follower{TSInputBuilderFactory::checked_builder_for(*set_schema, TSEndpointSchema::peered(set_schema))};
-    follower.view(t2).bind_output_sampled(ref_output.view(t2), t2);
+    follower.view(nullptr, t2).bind_output_sampled(ref_output.view(t2), t2);
     auto dereferenced = handle.view(t2);
     auto set          = dereferenced.as_set();
     Value one{std::int32_t{1}};
@@ -1565,7 +1565,7 @@ TEST_CASE("TimeSeriesReference: from-REF set alternative rebinds target links")
     REQUIRE_FALSE(unbound_set.contains(three.view()));
     REQUIRE(std::ranges::empty(unbound_set.removed()));
 
-    auto follower_after_unbind = follower.view(t5);
+    auto follower_after_unbind = follower.view(nullptr, t5);
     const auto follower_set    = follower_after_unbind.as_set();
     REQUIRE_FALSE(follower_after_unbind.valid());
     REQUIRE(follower_after_unbind.modified());
@@ -2230,7 +2230,7 @@ TEST_CASE("TimeSeriesReference: from-REF dict alternative rebinds target links")
 
     auto handle       = ref_output.view(t2).binding_for(*dict_schema);
     TSInput follower{TSInputBuilderFactory::checked_builder_for(*dict_schema, TSEndpointSchema::peered(dict_schema))};
-    follower.view(t2).bind_output_sampled(ref_output.view(t2), t2);
+    follower.view(nullptr, t2).bind_output_sampled(ref_output.view(t2), t2);
     REQUIRE(std::string{handle.type_ref().record()->implementation_name()} ==
             "ts.alternative.from-ref.output");
     auto dereferenced = handle.view(t2);
@@ -2277,7 +2277,7 @@ TEST_CASE("TimeSeriesReference: from-REF dict alternative rebinds target links")
     REQUIRE_FALSE(unbound_dict.contains(key_two.view()));
     REQUIRE(std::ranges::empty(unbound_dict.removed_keys()));
 
-    auto follower_after_unbind = follower.view(t5);
+    auto follower_after_unbind = follower.view(nullptr, t5);
     const auto follower_dict   = follower_after_unbind.as_dict();
     REQUIRE_FALSE(follower_after_unbind.valid());
     REQUIRE(follower_after_unbind.modified());
