@@ -4199,7 +4199,8 @@ TEST_CASE("RefLinkAlternativeState keeps handles consistent on subscribe failure
             t3);
         REQUIRE(projected.view(t3).indexed_child_at(0).valid());
         CHECK(projected.view(t3).indexed_child_at(0).value().checked_as<int>() == 10);
-        CHECK(fwd_first.data_view().observer_count() == 1);
+        // Peer notifier (1) + TargetLink at projected[0] (1).
+        CHECK(fwd_first.data_view().observer_count() == 2);
     }
 
     SECTION("initial source subscribe failure leaves source observer empty")
@@ -4230,8 +4231,14 @@ TEST_CASE("RefLinkAlternativeState keeps handles consistent on subscribe failure
         TSOutput forwarding{TSEndpointSchema::peered(ref_int)};
         set_output_value(other, 42, t2);
         forwarding.view(t1).bind_forwarding_target(inner.view(t1));
-        set_output_reference(
-            inner, TimeSeriesReference{forwarding.view(t1)}.with_target_schema_unchecked(scalar), t1);
+
+        const auto alias_type = TSOutputTypeRef::checked(intern_ts_type(
+            *scalar, TypeRole::Output, forwarding.type_ref().checked_plan(), base_fwd.ops_ref(),
+            "test.g2054.alias_fwd"));
+        const TSOutputHandle alias_handle{
+            forwarding.data_view().valid() ? forwarding.view(t1).output() : nullptr,
+            TSDataView{alias_type.as_role(), forwarding.data_view().data()}};
+        set_output_reference(inner, TimeSeriesReference::peered(alias_handle), t1);
 
         const auto projected = forwarding.view(t1).binding_for(*registry.signal());
         // Source notifier + TargetLink (for SIGNAL), never a duplicate peer notifier.
@@ -4258,14 +4265,16 @@ TEST_CASE("TimeSeriesReference: interior from-REF observes leaf forwarding peers
 
     SECTION("scalar REF leaf recovers after forwarding peer retargets")
     {
-        const auto [t1, t2, t3, t4] = sequential_times<4>();
+        const auto [t1, t2, t3, t4, t5] = sequential_times<5>();
         TSOutput values{registry.tsd(int_meta, scalar)};
+        TSOutput sibling{scalar};
         TSOutput forwarding{TSEndpointSchema::peered(scalar)};
         TSOutput selected{registry.tsl(registry.ref(scalar), 2)};
         const Value k1{1}, k2{2};
 
         set_dict_value(values, 1, 10, t1);
         set_dict_value(values, 2, 20, t1);
+        set_output_value(sibling, 30, t1);
         {
             auto values_t1      = values.view(t1);
             auto values_t1_dict = values_t1.as_dict();
@@ -4277,27 +4286,27 @@ TEST_CASE("TimeSeriesReference: interior from-REF observes leaf forwarding peers
         REQUIRE(projected.view(t1).indexed_child_at(0).valid());
         CHECK(projected.view(t1).indexed_child_at(0).value().checked_as<int>() == 10);
 
-        // Removing key 1 invalidates the peer's current target; a sibling write
-        // re-applies the leaf and unbinds the link while keeping the peer observed.
+        // Removing key 1 at t2 expires the peer's target at t3 (TS-23); a sibling
+        // write at t3 re-applies leaf 0 and unbinds it while keeping the peer observed.
         {
             auto values_data = values.data_view();
             REQUIRE(values_data.as_dict().begin_mutation(t2).erase(k1.view()));
         }
-        set_list_child_reference(selected, 1, TimeSeriesReference::empty(scalar), t2);
-        CHECK_FALSE(projected.view(t2).indexed_child_at(0).valid());
+        set_list_child_reference(selected, 1, TimeSeriesReference{sibling.view(t3)}, t3);
+        CHECK_FALSE(projected.view(t3).indexed_child_at(0).valid());
 
-        // Retargeting the forwarding peer without touching `selected` recovers leaf 0.
+        // Retargeting the forwarding peer at t4 without touching `selected` recovers leaf 0.
         {
-            auto values_t3      = values.view(t3);
-            auto values_t3_dict = values_t3.as_dict();
-            forwarding.view(t3).bind_forwarding_target_sampled(values_t3_dict.at(k2.view()));
+            auto values_t4      = values.view(t4);
+            auto values_t4_dict = values_t4.as_dict();
+            forwarding.view(t4).bind_forwarding_target_sampled(values_t4_dict.at(k2.view()));
         }
-        const auto recovered = projected.view(t3).indexed_child_at(0);
+        const auto recovered = projected.view(t4).indexed_child_at(0);
         REQUIRE(recovered.valid());
         CHECK(recovered.value().checked_as<int>() == 20);
 
         // Clearing the leaf detaches the peer observer.
-        set_list_child_reference(selected, 0, TimeSeriesReference::empty(scalar), t4);
+        set_list_child_reference(selected, 0, TimeSeriesReference::empty(scalar), t5);
         CHECK(forwarding.data_view().observer_count() == 0);
     }
 
@@ -4348,7 +4357,7 @@ TEST_CASE("TimeSeriesReference: interior from-REF observes leaf forwarding peers
 
     SECTION("forwarding REF leaf checks source validity rather than cached value presence")
     {
-        const auto [t1, t2] = sequential_times<2>();
+        const auto [t1, t2, t3] = sequential_times<3>();
         const auto *ref_int = registry.ref(scalar);
         const auto *ref_list = registry.tsl(ref_int, 2);
         const auto endpoint = TSEndpointSchema::non_peered(
@@ -4381,14 +4390,14 @@ TEST_CASE("TimeSeriesReference: interior from-REF observes leaf forwarding peers
         REQUIRE(projected.view(t1).indexed_child_at(0).valid());
         CHECK(projected.view(t1).indexed_child_at(0).value().checked_as<int>() == 10);
 
-        // Removing key 1 leaves the retained dict slot's cached value intact while
-        // its forwarding view becomes !valid().
+        // Removing key 1 at t2 leaves the retained dict slot's cached value intact
+        // while its forwarding view becomes !valid() at t3 (TS-23).
         {
             auto ref_dict_data = ref_dict.data_view();
             REQUIRE(ref_dict_data.as_dict().begin_mutation(t2).erase(k1.view()));
         }
-        set_output_reference(y_ref, TimeSeriesReference::empty(scalar), t2);
-        CHECK_FALSE(projected.view(t2).indexed_child_at(0).valid());
+        set_output_reference(y_ref, TimeSeriesReference::empty(scalar), t3);
+        CHECK_FALSE(projected.view(t3).indexed_child_at(0).valid());
     }
 
     SECTION("interior REF leaf owns NON_PEERED reference across synchronous rebind callbacks")
@@ -4422,7 +4431,12 @@ TEST_CASE("TimeSeriesReference: interior from-REF observes leaf forwarding peers
                 if (armed)
                 {
                     armed = false;
-                    set_list_child_reference(selected, 0, TimeSeriesReference::empty(pair_schema), time);
+                    // Same-cycle overwrite returns false for first-for-time while
+                    // replacing the stored Value and destroying the old items vector.
+                    Value stored{TimeSeriesReference::empty(pair_schema)};
+                    auto  data = selected.data_view();
+                    auto  list = data.as_list();
+                    static_cast<void>(list.at(0).begin_mutation(time).copy_value_from(stored.view()));
                 }
             }
             TSOutput                  &selected;
