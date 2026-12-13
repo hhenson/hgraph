@@ -170,7 +170,7 @@ bool withdrawn_link(const TSDataView &view) {
   if (link->tracks_keyed_producer() && link->structural_transition_active()) {
     return false;
   }
-  if (link->producer_cleared_in_place() &&
+  if (link->producer_notified() &&
       producer.valid() && producer.ops().kind == TSTypeKind::TSW &&
       producer.tracking().cleared_at(link->tracking.last_modified_time)) {
     return false;

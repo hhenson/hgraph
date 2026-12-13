@@ -255,10 +255,10 @@ namespace hgraph::detail
         [[nodiscard]] bool structural_transition_active() const noexcept;
         [[nodiscard]] bool sampled_structural_transition() const noexcept;
         [[nodiscard]] DateTime structural_transition_time() const noexcept;
-        /** True when the current producer notified this link while empty (used to
-            distinguish a genuine in-place TSW clear from a move to an already-cleared window). */
-        [[nodiscard]] bool producer_cleared_in_place() const noexcept { return producer_cleared_in_place_; }
-        void set_producer_cleared_in_place(bool cleared) noexcept { producer_cleared_in_place_ = cleared; }
+        /** True when the current producer notified this link (distinguishes a
+            genuine in-place TSW clear from a move to an already-cleared window). */
+        [[nodiscard]] bool producer_notified() const noexcept { return producer_notified_; }
+        void set_producer_notified(bool notified) noexcept { producer_notified_ = notified; }
         [[nodiscard]] const TSInputTargetLinkState *state() const noexcept;
         [[nodiscard]] DynamicStorageMetrics dynamic_storage_metrics() const noexcept;
 
@@ -292,7 +292,7 @@ namespace hgraph::detail
             the link is bound elsewhere holds no lifetime until it is bound,
             so the cache answers only while this is set (hgraph#2061). */
         mutable bool declared_view_bound_{false};
-        bool producer_cleared_in_place_{false};
+        bool producer_notified_{false};
         const TSInputTargetLinkStructuralOps *structural_ops_{&target_link_no_structural_ops()};
     };
 

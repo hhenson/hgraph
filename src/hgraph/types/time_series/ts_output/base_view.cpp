@@ -29,7 +29,7 @@ namespace hgraph
             const auto producer = link->producer_view();
             if (!producer.valid()) { return true; }
             if (producer.has_current_value()) { return false; }
-            if (link->producer_cleared_in_place() &&
+            if (link->producer_notified() &&
                 producer.ops().kind == TSTypeKind::TSW &&
                 producer.tracking().cleared_at(link->tracking.last_modified_time))
             {
