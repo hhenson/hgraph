@@ -627,57 +627,6 @@ namespace hgraph
             return component->offset;
         }
 
-        struct MixedListDeltaCache
-        {
-            DateTime              time{MIN_DT};
-            std::vector<DateTime> slot_times{};
-            std::vector<Value>    slots{};
-        };
-
-        inline constexpr std::size_t kNoMixedCacheOffset = std::numeric_limits<std::size_t>::max();
-
-        [[nodiscard]] bool endpoint_schemas_equivalent(const TSEndpointSchema &lhs,
-                                                       const TSEndpointSchema &rhs) noexcept
-        {
-            if (lhs.role() != rhs.role() || lhs.schema() != rhs.schema() ||
-                lhs.child_count() != rhs.child_count())
-            {
-                return false;
-            }
-            for (std::size_t index = 0; index < lhs.child_count(); ++index)
-            {
-                if (!endpoint_schemas_equivalent(lhs.child(index), rhs.child(index))) { return false; }
-            }
-            return true;
-        }
-
-        [[nodiscard]] bool mixed_fixed_list(const TSEndpointSchema &endpoint_schema) noexcept
-        {
-            const auto *schema = endpoint_schema.schema();
-            if (endpoint_schema.is_peered() || endpoint_schema.is_local() || schema == nullptr ||
-                schema->kind != TSTypeKind::TSL || schema->is_unbounded_tsl() ||
-                endpoint_schema.child_count() <= 1)
-            {
-                return false;
-            }
-            const auto &first = endpoint_schema.child(0);
-            for (std::size_t index = 1; index < endpoint_schema.child_count(); ++index)
-            {
-                if (!endpoint_schemas_equivalent(first, endpoint_schema.child(index))) { return true; }
-            }
-            return false;
-        }
-
-        [[nodiscard]] std::size_t mixed_cache_offset(const MemoryUtils::StoragePlan &storage_plan)
-        {
-            const auto *component = storage_plan.find_component("mixed_delta_cache");
-            if (component == nullptr)
-            {
-                throw std::logic_error("TSInput mixed-list storage plan is missing mixed_delta_cache");
-            }
-            return component->offset;
-        }
-
         [[nodiscard]] std::size_t tracking_offset(const MemoryUtils::StoragePlan &storage_plan)
         {
             const auto *component = storage_plan.find_component("tracking");
@@ -745,17 +694,12 @@ namespace hgraph
                 return *plan;
             }
 
-            const bool  mixed_list = mixed_fixed_list(endpoint_schema);
-            auto        builder    = MemoryUtils::named_tuple();
-            builder.reserve(endpoint_schema.children().size() + 1 + static_cast<std::size_t>(mixed_list));
+            auto        builder = MemoryUtils::named_tuple();
+            builder.reserve(endpoint_schema.children().size() + 1);
             for (std::size_t index = 0; index < endpoint_schema.children().size(); ++index)
             {
                 builder.add_field(child_component_name(schema, index),
                                   input_storage_plan(endpoint_schema.children()[index]));
-            }
-            if (mixed_list)
-            {
-                builder.add_field("mixed_delta_cache", MemoryUtils::plan_for<MixedListDeltaCache>());
             }
             builder.add_field("tracking", MemoryUtils::plan_for<TSDataTracking>());
             return builder.build();
@@ -796,7 +740,6 @@ namespace hgraph
             IndexedValueOps            list_delta_bundle_ops{};
             ValueTypeRef               removed_set_binding{}, removed_owned_binding{}, modified_map_binding{};
             TSRoleTypeRef              local_map_child_type{};
-            std::size_t                mixed_cache_offset{kNoMixedCacheOffset};
             ValueTypeRef               canonical_delta() const;
             std::size_t                candidate_count(const void *) const { return ordinal_keys.size(); }
             std::size_t                candidate(const void *, std::size_t i) const { return i; }
@@ -1126,37 +1069,6 @@ namespace hgraph
             tracking.last_modified_time = latest;
             if (tracking.last_empty_delta_time == time) { tracking.last_empty_delta_time = MIN_DT; }
             return true;
-        }
-
-        [[nodiscard]] DynamicStorageMetrics input_dynamic_storage_metrics(const void *context,
-                                                                          const void *memory) noexcept
-        {
-            DynamicStorageMetrics result{};
-            if (context == nullptr || memory == nullptr) { return result; }
-            const auto *state = static_cast<const InputBindingContext *>(context);
-            if (!state->endpoint_ops->named_value_projection &&
-                state->delta.list().mixed_cache_offset != kNoMixedCacheOffset)
-            {
-                const auto *cache = MemoryUtils::cast<MixedListDeltaCache>(
-                    advance(memory, state->delta.list().mixed_cache_offset));
-                result.live_bytes += cache->slot_times.size() * sizeof(DateTime);
-                result.reserved_bytes += cache->slot_times.capacity() * sizeof(DateTime);
-                result.live_bytes += cache->slots.size() * sizeof(Value);
-                result.reserved_bytes += cache->slots.capacity() * sizeof(Value);
-                for (const auto &entry : cache->slots) { result += entry.dynamic_storage_metrics(); }
-            }
-            for (std::size_t index = 0; index < state->children.size(); ++index)
-            {
-                const auto  child_type = state->children[index].input_type;
-                const void *child_data = input_element_storage_memory(context, memory, index);
-                if (!child_type || child_data == nullptr) { continue; }
-                const auto &ops = *child_type.ops();
-                if (ops.dynamic_storage_metrics_impl != nullptr)
-                {
-                    result += ops.dynamic_storage_metrics_impl(ops.context, child_data);
-                }
-            }
-            return result;
         }
 
         [[nodiscard]] const detail::TSDataOwnershipOps &input_ownership_ops() noexcept
@@ -1746,41 +1658,6 @@ namespace hgraph
         {
             const auto *state = static_cast<const InputBindingContext *>(context);
             const auto &delta = state->delta.list();
-            if (delta.mixed_cache_offset != kNoMixedCacheOffset)
-            {
-                if (!input_child_modified_for_parent_time(context, memory, slot)) { return nullptr; }
-                const auto now = input_tracking(context, memory)->last_modified_time;
-                const auto src = input_child_delta_view(context, memory, slot);
-                if (!src.valid() || src.data() == nullptr) { return nullptr; }
-
-                Value normalized = src.clone();
-                if (normalized.binding() != delta.map_value_binding)
-                {
-                    Value target{delta.map_value_binding};
-                    target.view().copy_from(normalized.view());
-                    normalized = std::move(target);
-                }
-
-                auto *cache = const_cast<MixedListDeltaCache *>(
-                    MemoryUtils::cast<MixedListDeltaCache>(advance(memory, delta.mixed_cache_offset)));
-                if (cache->slots.empty())
-                {
-                    cache->slots.resize(state->children.size());
-                    cache->slot_times.assign(state->children.size(), MIN_DT);
-                }
-                if (cache->time != now)
-                {
-                    cache->time = now;
-                    std::fill(cache->slot_times.begin(), cache->slot_times.end(), MIN_DT);
-                }
-                if (cache->slot_times[slot] != now ||
-                    !cache->slots[slot].view().equals(normalized.view()))
-                {
-                    cache->slots[slot]      = std::move(normalized);
-                    cache->slot_times[slot] = now;
-                }
-                return cache->slots[slot].view().data();
-            }
             if (delta.local_map_child_type)
             {
                 if (!input_child_modified_for_parent_time(context, memory, slot)) { return nullptr; }
@@ -1839,13 +1716,6 @@ namespace hgraph
                                                                 const void *memory,
                                                                 std::size_t index)
         {
-            const auto *state = static_cast<const InputBindingContext *>(context);
-            const auto &delta = state->delta.list();
-            if (delta.mixed_cache_offset != kNoMixedCacheOffset)
-            {
-                const void *ptr = input_delta_map_value_for_slot(context, memory, index);
-                return ValueView{delta.map_value_binding, ptr};
-            }
             return input_child_delta_view(context, memory, index);
         }
 
@@ -2391,11 +2261,6 @@ namespace hgraph
                 {
                     delta.map_value_binding = realized_input_value_binding_for(map_schema->element_type);
                 }
-                else if (mixed_fixed_list(endpoint_schema))
-                {
-                    delta.mixed_cache_offset = storage_offset + mixed_cache_offset(local_plan);
-                    delta.map_value_binding  = realized_input_value_binding_for(map_schema->element_type);
-                }
                 else
                 {
                     const auto &child0_schema = endpoint_schema.children()[0];
@@ -2490,7 +2355,6 @@ namespace hgraph
                 .mutable_tracking_impl = &input_mutable_tracking,
                 .has_current_value_impl = &input_has_current_value,
                 .all_valid_impl = &input_all_valid,
-                .dynamic_storage_metrics_impl = &input_dynamic_storage_metrics,
                 .value_memory_impl = &input_value_memory,
                 .mutable_value_memory_impl = &input_mutable_value_memory,
                 .delta_memory_impl = &input_delta_memory,

@@ -1140,8 +1140,8 @@ namespace hgraph::detail
     {
         if (owner != nullptr)
         {
-            if (!detail::enclosing_slots_alive(owner->tracking.parent, modified_time)) { return; }
             owner->invalidate_sampled_delta();
+            if (!detail::enclosing_slots_alive(owner->tracking.parent, modified_time)) { return; }
         }
         // A retarget may have left active positions out of range. Only
         // revisit those branches until their normal observers take over.
@@ -1963,8 +1963,8 @@ namespace hgraph::detail
 
     void TSInputTargetLinkStorage::record_target_modified(DateTime modified_time)
     {
-        if (!detail::enclosing_slots_alive(tracking.parent, modified_time)) { return; }
         invalidate_sampled_delta();
+        if (!detail::enclosing_slots_alive(tracking.parent, modified_time)) { return; }
         if (!tracking.record_modified(modified_time)) { return; }
         tracking.parent.notify_child_modified(modified_time);
     }
