@@ -1601,7 +1601,7 @@ namespace hgraph
         {
             if (source_data_ != nullptr) { return ValueView{source_type_, source_data_}; }
             if (!boxed_.has_value()) { boxed_.emplace(*owned_); }
-            return boxed_->view();
+            return std::as_const(*boxed_).view();
         }
 
       private:
