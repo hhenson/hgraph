@@ -2510,7 +2510,10 @@ namespace hgraph
             {
                 throw std::invalid_argument("TSDProxy: cannot project unset indirect retiring key as plain key");
             }
-            if (concrete.binding() == key_adapter_.target_binding()) { return concrete; }
+            if (concrete.binding() == key_adapter_.target_binding())
+            {
+                return ValueView{concrete.binding(), concrete.data()};
+            }
         }
         retiring_adapted_key_.emplace(
             materialize_key_as(key_adapter_.target_binding(), retiring_source_key.view(), "TSDProxy"));

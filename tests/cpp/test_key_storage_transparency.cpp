@@ -1017,8 +1017,10 @@ TEST_CASE("Unset indirect keys never invent plain default keys and stay safe acr
         const Value unset_owned{owned_int_binding};
         const DateTime t1{std::chrono::microseconds{1}};
 
-        CHECK_THROWS_AS(plain_set.view(t1).as_set().begin_mutation(t1).add(unset_owned.view()), std::invalid_argument);
-        CHECK_THROWS_AS(plain_dict.view(t1).as_dict().begin_mutation(t1).at(unset_owned.view()), std::invalid_argument);
+        auto plain_set_view  = plain_set.view(t1);
+        auto plain_dict_view = plain_dict.view(t1);
+        CHECK_THROWS_AS(plain_set_view.as_set().begin_mutation(t1).add(unset_owned.view()), std::invalid_argument);
+        CHECK_THROWS_AS(plain_dict_view.as_dict().begin_mutation(t1).at(unset_owned.view()), std::invalid_argument);
     }
 }
 
@@ -1037,12 +1039,12 @@ TEST_CASE("Unrelated keys are rejected and with_typed_view never aliases raw byt
     const auto *tsd_owned_str  = registry.tsd(registry.owned(str_meta), registry.ts(int_meta));
 
     TSOutput out_tss_str{tss_owned_str};
-    CHECK_FALSE(out_tss_str.can_bind(tss_int));
-    CHECK_THROWS_AS(out_tss_str.binding_for(tss_int), std::invalid_argument);
+    CHECK_FALSE(TSOutput::binding_compatible(tss_owned_str, *tss_int));
+    CHECK_THROWS_AS(out_tss_str.binding_for(out_tss_str.view(), *tss_int), std::invalid_argument);
 
     TSOutput out_tsd_str{tsd_owned_str};
-    CHECK_FALSE(out_tsd_str.can_bind(tsd_int));
-    CHECK_THROWS_AS(out_tsd_str.binding_for(tsd_int), std::invalid_argument);
+    CHECK_FALSE(TSOutput::binding_compatible(tsd_owned_str, *tsd_int));
+    CHECK_THROWS_AS(out_tsd_str.binding_for(out_tsd_str.view(), *tsd_int), std::invalid_argument);
 
     // Compile-time static wiring rejects unrelated wrapped keys.
     static_assert(!graph_wiring_detail::statically_accepts_output_v<TSS<Int>, TSS<Owned<Str>>>);
@@ -1076,12 +1078,14 @@ TEST_CASE("Unrelated keys are rejected and with_typed_view never aliases raw byt
     {
         const DateTime t1{std::chrono::microseconds{1}};
         TSOutput out_owned_int{schema_descriptor<TSS<Owned<Int>>>::ts_meta()};
-        out_owned_int.view(t1).as_set().begin_mutation(t1).add(make_key_value<Owned<Int>>(42).view());
+        auto out_view = out_owned_int.view(t1);
+        out_view.as_set().begin_mutation(t1).add(make_key_value<Owned<Int>>(42).view());
 
-        auto adapted = out_owned_int.binding_for(tss_int);
+        auto adapted_handle = out_owned_int.binding_for(out_view, *tss_int);
+        auto adapted_data   = adapted_handle.data_view();
         const Value unrelated{Str{"42"}};
-        CHECK_FALSE(adapted.as_set().contains(unrelated.view()));
-        CHECK(adapted.as_set().find_slot(unrelated.view()) == TS_DATA_NO_CHILD_ID);
+        CHECK_FALSE(adapted_data.as_set().contains(unrelated.view()));
+        CHECK(adapted_data.as_set().find_slot(unrelated.view()) == TS_DATA_NO_CHILD_ID);
     }
 
     // with_typed_view with Owned<Int> binding boxes and converts instead of borrowing &Int.

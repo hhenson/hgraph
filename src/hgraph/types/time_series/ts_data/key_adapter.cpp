@@ -82,7 +82,7 @@ namespace hgraph
 
         if (same_value_representation(key.binding(), target_binding))
         {
-            out.view = key;
+            out.view = ValueView{key.binding(), key.data()};
             return true;
         }
         if (!key_schemas_storage_equivalent(key.schema(), target_binding.schema()))
@@ -109,7 +109,7 @@ namespace hgraph
         if (!target_indirect && same_value_representation(concrete.binding(), target_binding))
         {
             // Populated wrapped -> plain: borrow concrete payload bytes in place.
-            out.view = concrete;
+            out.view = ValueView{concrete.binding(), concrete.data()};
             return true;
         }
 
@@ -224,7 +224,7 @@ namespace hgraph
 
     ValueView SlotKeyAdapter::project_slot(std::size_t slot, const ValueView &source_key) const
     {
-        if (mode_ == Mode::Identity) { return source_key; }
+        if (mode_ == Mode::Identity) { return ValueView{source_key.binding(), source_key.data()}; }
 
         if (mode_ == Mode::BorrowConcrete)
         {
@@ -238,7 +238,7 @@ namespace hgraph
             }
             if (same_value_representation(concrete.binding(), target_binding_))
             {
-                return concrete;
+                return ValueView{concrete.binding(), concrete.data()};
             }
             if (slot >= cache_.size()) { cache_.resize(slot + 1); }
             if (!cache_[slot].has_value()) { cache_[slot].emplace(target_binding_, concrete); }
@@ -263,7 +263,7 @@ namespace hgraph
         if (mode_ == Mode::Identity)
         {
             out.owned.reset();
-            out.view = source_key;
+            out.view = ValueView{source_key.binding(), source_key.data()};
             return source_key.has_value();
         }
         return try_convert_key_for_lookup(out, target_binding_, source_key);
@@ -728,13 +728,13 @@ namespace hgraph
             }
 
             [[nodiscard]] static ValueTypeRef canonical_set_owning_binding(const void *context,
-                                                                           const ValueTypeRef &) noexcept
+                                                                           ValueTypeRef) noexcept
             {
                 return ctx(context)->live_set_owning_binding;
             }
 
             [[nodiscard]] static ValueTypeRef canonical_delta_value_binding(const void *context,
-                                                                            const ValueTypeRef &) noexcept
+                                                                            ValueTypeRef) noexcept
             {
                 return ctx(context)->layout.canonical_delta_binding;
             }
@@ -926,7 +926,7 @@ namespace hgraph
             {
                 std::size_t seed = std::hash<const void *>{}(key.schema);
                 seed             = combine_hash(seed, std::hash<ValueTypeRef>{}(key.key_binding));
-                seed             = combine_hash(seed, std::hash<TSRoleTypeRef>{}(key.element_type));
+                seed             = combine_hash(seed, std::hash<const TypeRecord *>{}(key.element_type.record()));
                 seed             = combine_hash(seed, static_cast<std::size_t>(key.role));
                 return seed;
             }
@@ -1658,25 +1658,25 @@ namespace hgraph
             }
 
             [[nodiscard]] static ValueTypeRef canonical_set_owning_binding(const void *context,
-                                                                           const ValueTypeRef &) noexcept
+                                                                           ValueTypeRef) noexcept
             {
                 return ctx(context)->live_set_owning_binding;
             }
 
             [[nodiscard]] static ValueTypeRef canonical_map_owning_binding(const void *context,
-                                                                           const ValueTypeRef &) noexcept
+                                                                           ValueTypeRef) noexcept
             {
                 return ctx(context)->live_map_owning_binding;
             }
 
             [[nodiscard]] static ValueTypeRef canonical_key_set_delta_binding(const void *context,
-                                                                              const ValueTypeRef &) noexcept
+                                                                              ValueTypeRef) noexcept
             {
                 return ctx(context)->key_set_layout.canonical_delta_binding;
             }
 
             [[nodiscard]] static ValueTypeRef canonical_delta_value_binding(const void *context,
-                                                                            const ValueTypeRef &) noexcept
+                                                                            ValueTypeRef) noexcept
             {
                 return ctx(context)->layout.canonical_delta_binding;
             }
@@ -2053,10 +2053,11 @@ namespace hgraph
                         &map_keys_range<Surface>,
                         nullptr,
                     },
+                    &map_contains_raw<Surface>,
                     &map_value_at<Surface>,
                     &map_value_at_index<Surface>,
                     &map_value_binding<Surface>,
-                    &map_contains_raw<Surface>,
+                    &map_keys_range<Surface>,
                     &map_values_range<Surface>,
                     &map_kv_range<Surface>,
                     &map_key_set,
@@ -2258,9 +2259,9 @@ namespace hgraph
             }
         };
 
-        [[nodiscard]] CountedMutex &key_adapter_context_mutex() noexcept
+        [[nodiscard]] TypeSystemRecursiveMutex &key_adapter_context_mutex() noexcept
         {
-            static CountedMutex mutex;
+            static TypeSystemRecursiveMutex mutex;
             return mutex;
         }
 
@@ -2346,7 +2347,7 @@ namespace hgraph
 
     void KeyAdaptingTSS::SyncObserver::notify(DateTime modified_time)
     {
-        if (modified_time != MIN_DT) { owner_->tracking_.record_modified(modified_time); }
+        if (modified_time != MIN_DT) { static_cast<void>(owner_->tracking_.record_modified(modified_time)); }
     }
 
     void KeyAdaptingTSS::SyncObserver::keys_replaced(DateTime modified_time)
@@ -2445,7 +2446,9 @@ namespace hgraph
         }));
         source_storage_.reset();
         key_adapter_.clear();
-        tracking_.invalidate();
+        tracking_.observers.invalidate(&tracking_);
+        tracking_.last_modified_time    = MIN_DT;
+        tracking_.last_empty_delta_time = MIN_DT;
     }
 
     void KeyAdaptingTSS::stop() noexcept
@@ -2458,7 +2461,8 @@ namespace hgraph
     TSSDataView KeyAdaptingTSS::source_set() const
     {
         if (!source_storage_.valid()) { throw std::logic_error("KeyAdaptingTSS is not bound"); }
-        return TSDataView{source_storage_.storage_ref()}.as_set();
+        TSDataView view{source_storage_.storage_ref()};
+        return view.as_set();
     }
 
     void KeyAdaptingTSS::subscribe_slot_observer(SlotObserver *observer)
@@ -2480,7 +2484,7 @@ namespace hgraph
 
     void KeyAdaptingTSD::RootObserver::notify(DateTime modified_time)
     {
-        if (modified_time != MIN_DT) { owner_->tracking_.record_modified(modified_time); }
+        if (modified_time != MIN_DT) { static_cast<void>(owner_->tracking_.record_modified(modified_time)); }
     }
 
     void KeyAdaptingTSD::RootObserver::source_invalidated(const TSDataTracking *source) noexcept
@@ -2519,7 +2523,7 @@ namespace hgraph
 
     void KeyAdaptingTSD::KeySetObserver::notify(DateTime modified_time)
     {
-        if (modified_time != MIN_DT) { owner_->key_set_tracking_.record_modified(modified_time); }
+        if (modified_time != MIN_DT) { static_cast<void>(owner_->key_set_tracking_.record_modified(modified_time)); }
     }
 
     void KeyAdaptingTSD::KeySetObserver::keys_replaced(DateTime modified_time)
@@ -2633,8 +2637,13 @@ namespace hgraph
         }));
         source_storage_.reset();
         key_adapter_.clear();
-        key_set_tracking_.invalidate();
-        tracking_.invalidate();
+        tracking_.observers.invalidate(&tracking_);
+        key_set_tracking_.observers.invalidate(&key_set_tracking_);
+        for (auto *record : {&tracking_, &key_set_tracking_})
+        {
+            record->last_modified_time    = MIN_DT;
+            record->last_empty_delta_time = MIN_DT;
+        }
     }
 
     void KeyAdaptingTSD::stop() noexcept
@@ -2647,7 +2656,8 @@ namespace hgraph
     TSDDataView KeyAdaptingTSD::source_dict() const
     {
         if (!source_storage_.valid()) { throw std::logic_error("KeyAdaptingTSD is not bound"); }
-        return TSDataView{source_storage_.storage_ref()}.as_dict();
+        TSDataView view{source_storage_.storage_ref()};
+        return view.as_dict();
     }
 
     void KeyAdaptingTSD::subscribe_slot_observer(SlotObserver *observer)

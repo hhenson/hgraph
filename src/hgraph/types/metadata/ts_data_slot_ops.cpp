@@ -294,7 +294,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 prepare_delta(modified_time);
 
                 std::optional<Value> adapted_key;
-                ValueView            effective_key = key;
+                ValueView            effective_key{key.binding(), key.data()};
                 if (key.binding() != key_binding_ && key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
                 {
                     adapted_key.emplace(materialize_key_as(key_binding_, key, "TSSSlotStorage::insert_key"));
@@ -735,7 +735,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 prepare_delta(modified_time);
 
                 std::optional<Value> adapted_key;
-                ValueView            effective_key = key;
+                ValueView            effective_key{key.binding(), key.data()};
                 if (key.binding() != key_binding_ && key_schemas_storage_equivalent(key.schema(), key_binding_.schema()))
                 {
                     adapted_key.emplace(materialize_key_as(key_binding_, key, "TSDSlotStorage::insert_key"));

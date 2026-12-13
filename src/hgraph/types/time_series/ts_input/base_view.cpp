@@ -1648,7 +1648,7 @@ namespace hgraph
                                    key_schemas_storage_equivalent(key.schema(), declared_key);
         if (!compatible) { throw std::invalid_argument("Key activity requires a dictionary and a matching key"); }
         std::optional<Value> adapted_key;
-        ValueView            effective_key = key;
+        ValueView            effective_key{key.binding(), key.data()};
         if (key.schema() != declared_key && key_schemas_storage_equivalent(key.schema(), declared_key))
         {
             const auto target_binding = value_type_for_active_realization(declared_key);
