@@ -159,6 +159,31 @@ namespace
                      values<Int>(20, -1, none, 40, 41, none, 42));
     }
 
+    TEST_CASE("An active growing-list position recovers after in-place truncation and regrowth", "[forwarding-withdrawal]") {
+        stdlib::register_standard_operators();
+        const auto unused = values<Value>(dynamic_list_delta<N>({{0, 99}}, {}, 1));
+        SECTION("regrowth immediately follows truncation") {
+            const auto items = values<Value>(
+                dynamic_list_delta<N>({{0, 10}, {1, 20}}, {}, 2),
+                dynamic_list_delta<N>({}, {1}, 1),
+                dynamic_list_delta<N>({{1, 40}}, {}, 2),
+                dynamic_list_delta<N>({{1, 41}}));
+            CHECK_OUTPUT(eval_node<WatchSwitchedPosition<1>>(values<Int>(0), items, unused),
+                         values<Int>(20, none, 40, 41));
+        }
+        SECTION("same-length ticks between truncation and regrowth stay quiet until regrowth") {
+            const auto items = values<Value>(
+                dynamic_list_delta<N>({{0, 10}, {1, 20}}, {}, 2),
+                dynamic_list_delta<N>({}, {1}, 1),
+                dynamic_list_delta<N>({{0, 11}}),
+                dynamic_list_delta<N>({{0, 12}}),
+                dynamic_list_delta<N>({{1, 40}}, {}, 2),
+                dynamic_list_delta<N>({{1, 41}}));
+            CHECK_OUTPUT(eval_node<WatchSwitchedPosition<1>>(values<Int>(0), items, unused),
+                         values<Int>(20, none, none, none, 40, 41));
+        }
+    }
+
     TEST_CASE("A nested merge samples the surviving inner key when its leading dictionary withdraws", "[forwarding-withdrawal]") {
         stdlib::register_standard_operators();
         using Inner = TSD<Int, TS<Int>>;
