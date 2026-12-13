@@ -4199,6 +4199,11 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     set_item(other_producer, 0, 1, t2);
     const auto outer_b_delta = outer_b.view(nullptr, t2).delta_value();
     const auto b_entry       = outer_b_delta.as_indexed().at(0).as_indexed().at(1).as_map().at(k0.view());
-    CHECK(a_entry.compare(b_entry) == std::partial_ordering::greater);
+    CHECK(a_entry.compare(b_entry) == std::partial_ordering::unordered);
     CHECK(a_entry.compare(a_entry) == std::partial_ordering::equivalent);
+    set_item(other_producer, 0, 10, t2);
+    set_item(other_producer, 1, 20, t2);
+    const auto outer_b_eq_delta = outer_b.view(nullptr, t2).delta_value();
+    const auto b_entry_eq       = outer_b_eq_delta.as_indexed().at(0).as_indexed().at(1).as_map().at(k0.view());
+    CHECK(a_entry.compare(b_entry_eq) == std::partial_ordering::equivalent);
 }
