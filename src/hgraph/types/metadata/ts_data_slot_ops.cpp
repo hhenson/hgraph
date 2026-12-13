@@ -1457,6 +1457,8 @@ namespace hgraph::ts_data_plan_factory_detail
                     .from_python_impl          = &python_ops_detail::forwarder<&PythonOps::TSData::tss_from_python>::call,
                     .to_python_impl            = &python_ops_detail::forwarder<&PythonOps::TSData::tss_to_python>::call,
                     .delta_to_python_impl      = &python_ops_detail::forwarder<&PythonOps::TSData::tss_delta_to_python>::call,
+                    .value_as_delta_to_python_impl =
+                        &python_ops_detail::forwarder<&PythonOps::TSData::tss_value_as_delta_to_python>::call,
                 };
                 set_ops.size_impl                      = &tss_size;
                 set_ops.slot_capacity_impl             = &tss_slot_capacity;

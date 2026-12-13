@@ -19,6 +19,7 @@
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/types/time_series/ts_output/forwarding.h>
 #include <hgraph/types/time_series/ts_delta.h>
+#include <hgraph/util/scope.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -672,6 +673,10 @@ TEST_CASE("Removed from-REF dictionary child observer receives no ticks after ex
     auto          proxy_child  = proxy_dict.at(key.view());
     ChildObserver observer;
     proxy_child.subscribe(&observer);
+    // A failing REQUIRE unwinds past the explicit unsubscribe below; the
+    // guard runs first so dictionary teardown never reaches the destroyed
+    // observer (hgraph#2153).
+    auto observer_guard = make_scope_exit<true>([&] { proxy_child.unsubscribe(&observer); });
     CHECK(proxy_child.value().checked_as<Int>() == 7);
 
     // Remove the dictionary key at t1 with NO subsequent dictionary write.
@@ -696,6 +701,7 @@ TEST_CASE("Removed from-REF dictionary child observer receives no ticks after ex
     REQUIRE(producer_t2.begin_mutation(t2).copy_value_from(Value{Int{99}}.view()));
     CHECK(std::find(observer.notified.begin(), observer.notified.end(), t2) == observer.notified.end());
     CHECK_FALSE(refs.view(t2).modified());
+    observer_guard.release();
     proxy_child.unsubscribe(&observer);
 
     // Same retained from-REF dictionary child referencing a scalar forwarding
@@ -728,6 +734,7 @@ TEST_CASE("Removed from-REF dictionary child observer receives no ticks after ex
     auto          fwd_proxy_child  = fwd_proxy_dict.at(key.view());
     ChildObserver fwd_observer;
     fwd_proxy_child.subscribe(&fwd_observer);
+    auto fwd_observer_guard = make_scope_exit<true>([&] { fwd_proxy_child.unsubscribe(&fwd_observer); });
     CHECK(fwd_proxy_child.value().checked_as<Int>() == 7);
 
     {
@@ -757,5 +764,6 @@ TEST_CASE("Removed from-REF dictionary child observer receives no ticks after ex
     CHECK(std::find(fwd_observer.notified.begin(), fwd_observer.notified.end(), t2) ==
           fwd_observer.notified.end());
     CHECK_FALSE(fwd_refs.view(t2).modified());
+    fwd_observer_guard.release();
     fwd_proxy_child.unsubscribe(&fwd_observer);
 }

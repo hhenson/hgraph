@@ -549,6 +549,25 @@ namespace hgraph::python_bridge
             return result;
         }
 
+        // A set's value in the form its delta has (RFC 0050): every member
+        // added and none removed, the dictionary ``tss_delta_bundle_to_python``
+        // gives and the shaper turns into a SetDelta. It matches the C++
+        // capture of the same state (``capture_current_data_delta``), so a set
+        // child of a sampled collection delta reads ``.added`` / ``.removed``
+        // (hgraph#2152).
+        [[nodiscard]] nb::object set_value_as_delta(nb::object members)
+        {
+            nb::dict result;
+            result[nb::str{"added"}]   = std::move(members);
+            result[nb::str{"removed"}] = nb::set{};
+            return result;
+        }
+
+        [[nodiscard]] nb::object tss_value_as_delta_to_python(const void *context, const void *memory)
+        {
+            return set_value_as_delta(tss_to_python(context, memory));
+        }
+
         [[nodiscard]] nb::object tss_delta_bundle_to_python(const void *context, const void *memory)
         {
             nb::dict result;
@@ -731,6 +750,11 @@ namespace hgraph::python_bridge
                 result.add(to_python(key.binding(), key.data()));
             }
             return result;
+        }
+
+        [[nodiscard]] nb::object proxy_key_set_value_as_delta_to_python(const void *context, const void *memory)
+        {
+            return set_value_as_delta(proxy_key_set_to_python(context, memory));
         }
 
         [[nodiscard]] nb::object proxy_key_set_delta_to_python(const void *context, const void *memory,
@@ -1004,6 +1028,7 @@ namespace hgraph::python_bridge
         section.tss_to_python                              = &to_python_slot<&tss_to_python>;
         section.tss_delta_to_python                        = &ts_delta_to_python_slot<&tss_delta_to_python>;
         section.tss_delta_bundle_to_python                 = &to_python_slot<&tss_delta_bundle_to_python>;
+        section.tss_value_as_delta_to_python               = &to_python_slot<&tss_value_as_delta_to_python>;
         section.tss_set_live_to_python                     = &to_python_slot<&tss_set_to_python<seams::SetSurface::live>>;
         section.tss_set_added_to_python                    = &to_python_slot<&tss_set_to_python<seams::SetSurface::added>>;
         section.tss_set_removed_to_python                  = &to_python_slot<&tss_set_to_python<seams::SetSurface::removed>>;
@@ -1018,6 +1043,7 @@ namespace hgraph::python_bridge
         section.proxy_dict_delta_to_python                 = &ts_delta_to_python_slot<&proxy_dict_delta_to_python>;
         section.proxy_key_set_to_python                    = &to_python_slot<&proxy_key_set_to_python>;
         section.proxy_key_set_delta_to_python              = &ts_delta_to_python_slot<&proxy_key_set_delta_to_python>;
+        section.proxy_key_set_value_as_delta_to_python     = &to_python_slot<&proxy_key_set_value_as_delta_to_python>;
         section.proxy_delta_projection_to_python           = &to_python_slot<&proxy_delta_projection_to_python>;
         section.proxy_set_live_to_python                   = &to_python_slot<&proxy_set_to_python<seams::SetSurface::live>>;
         section.proxy_set_added_to_python                  = &to_python_slot<&proxy_set_to_python<seams::SetSurface::added>>;

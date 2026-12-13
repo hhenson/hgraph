@@ -171,11 +171,11 @@ TEST_CASE("value type boundary rejects previous ops ABI records")
     auto stale = *type.record();
     stale.ops_abi_version = VALUE_OPS_ABI_VERSION - 1;
     REQUIRE_THROWS_WITH(ValueTypeRef::checked(AnyPtr::typed_null(stale)),
-                        "ValueTypeRef requires value ops ABI version 11");
+                        "ValueTypeRef requires value ops ABI version 12");
     // This table cannot be registered: ABI rejection must precede reading kind.
     const ValueOps unusable_ops{};
     REQUIRE_THROWS_WITH(intern_value_type(*type.schema(), type.checked_plan(), unusable_ops, nullptr, VALUE_OPS_ABI_VERSION - 1),
-                        "intern_value_type requires value ops ABI version 11");
+                        "intern_value_type requires value ops ABI version 12");
 }
 
 TEST_CASE("time-series type boundaries reject previous ops ABI records")
@@ -367,9 +367,12 @@ TEST_CASE("value ops discriminator has a fixed byte ABI at offset zero")
     // nowhere near the value layer. Bump it deliberately, and bump
     // VALUE_OPS_ABI_VERSION with it so the mismatch is refused at load.
     // ABI 10 adds clear_element to IndexedValueOps and shifts derived tables.
-    static_assert(VALUE_OPS_ABI_VERSION == 11);
+    // ABI 12 adds value_view_at to MapValueOps and shifts MutableMapValueOps.
+    static_assert(VALUE_OPS_ABI_VERSION == 12);
     static_assert(sizeof(IndexedValueOps) == 248,
                   "IndexedValueOps changed shape: bump VALUE_OPS_ABI_VERSION and this size");
+    static_assert(sizeof(MapValueOps) == 320,
+                  "MapValueOps changed shape: bump VALUE_OPS_ABI_VERSION and this size");
 
     // Pinning the version alone does NOT catch the failure it exists for.
     // Removing format_string_impl and repr_string_impl shifted every slot
