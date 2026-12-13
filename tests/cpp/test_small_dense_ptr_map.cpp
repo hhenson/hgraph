@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -552,4 +554,40 @@ TEST_CASE("SmallDensePtrMap ensure handles reentrant insertion of the same key w
         CHECK(CallbackEntry::alive == static_cast<int>(initial_count));
     }
     CHECK(CallbackEntry::alive == 0);
+}
+
+TEST_CASE("SmallDensePtrMap duplicate insert does not read a key borrowed from the rejected pointee",
+          "[small-dense-ptr-map]")
+{
+    using Map = hgraph::detail::SmallDensePtrMap<std::string_view, std::string>;
+
+    // Use heap-allocated strings well beyond SSO so ASan catches any read after freeing the rejected pointee.
+    const std::string persistent_target(64, 'k');
+    for (const std::size_t initial_count : {std::size_t{0}, std::size_t{3}, std::size_t{9}})
+    {
+        std::vector<std::string> persistent_keys;
+        persistent_keys.reserve(initial_count);
+        Map map;
+        for (std::size_t i = 0; i < initial_count; ++i)
+        {
+            persistent_keys.push_back(std::string(48, 'a') + std::to_string(i));
+            const auto [entry, inserted] =
+                map.insert(persistent_keys.back(), std::make_unique<std::string>(persistent_keys.back()));
+            REQUIRE(inserted);
+            REQUIRE(entry != nullptr);
+        }
+
+        const auto [winner, winner_inserted] =
+            map.insert(persistent_target, std::make_unique<std::string>("winner"));
+        REQUIRE(winner_inserted);
+        REQUIRE(winner != nullptr);
+
+        auto loser = std::make_unique<std::string>(persistent_target);
+        const std::string_view key_from_loser{*loser};
+        const auto [existing, inserted] = map.insert(key_from_loser, std::move(loser));
+        CHECK_FALSE(inserted);
+        CHECK(existing == winner);
+        CHECK(*existing == "winner");
+        CHECK(map.size() == initial_count + 1);
+    }
 }

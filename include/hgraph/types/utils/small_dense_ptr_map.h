@@ -34,6 +34,12 @@ namespace hgraph::detail
      * pointers returned by ``find`` and ``ensure`` remain stable. Small and
      * dense representations deliberately do not demote after erase, avoiding
      * churn when keyed runtime structures are reused.
+     *
+     * Stored keys must remain valid independently of any rejected candidate
+     * pointee and across any re-entrant mutation performed by a pointee
+     * destructor during duplicate teardown (for example, a view key whose
+     * backing buffer belongs to the winning pointee itself must not be
+     * invalidated by a re-entrant callback that destroys that winner).
      */
     template <typename Key,
               typename Pointee,
@@ -449,12 +455,15 @@ namespace hgraph::detail
                                                                       Key key,
                                                                       pointer_type value)
         {
-            if (single_find(owner.storage(), key) != nullptr)
+            const auto *entry = static_cast<const value_type *>(owner.storage());
+            if (KeyEqual{}(entry->first, key))
             {
-                // Destroy the rejected candidate before revalidating so a
-                // re-entrant destructor cannot leave a dangling returned pointer.
+                // Revalidate using the stored key rather than the caller's key
+                // so a key borrowing from the rejected `value` is never read
+                // after `value.reset()`.
+                Key existing_key{entry->first};
                 value.reset();
-                return {owner.find(key), false};
+                return {owner.find(existing_key), false};
             }
             return {single_insert_absent(owner, std::move(key), std::move(value)), true};
         }
@@ -543,10 +552,15 @@ namespace hgraph::detail
                                                                      Key key,
                                                                      pointer_type value)
         {
-            if (small_find(owner.storage(), key) != nullptr)
+            const auto values = static_cast<const SmallStorage *>(owner.storage())->values();
+            const auto found = std::find_if(values.begin(), values.end(), [&](const value_type &entry) {
+                return KeyEqual{}(entry.first, key);
+            });
+            if (found != values.end())
             {
+                Key existing_key{found->first};
                 value.reset();
-                return {owner.find(key), false};
+                return {owner.find(existing_key), false};
             }
             return {small_insert_absent(owner, std::move(key), std::move(value)), true};
         }
@@ -608,10 +622,11 @@ namespace hgraph::detail
                                                                      pointer_type value)
         {
             auto *dense = static_cast<DenseStorage *>(owner.storage());
-            if (dense->find(key) != dense->end())
+            if (const auto found = dense->find(key); found != dense->end())
             {
+                Key existing_key{found->first};
                 value.reset();
-                return {owner.find(key), false};
+                return {owner.find(existing_key), false};
             }
             return {dense_insert_absent(owner, std::move(key), std::move(value)), true};
         }
