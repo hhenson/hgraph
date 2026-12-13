@@ -255,7 +255,9 @@ namespace hgraph::detail
             assert(value != nullptr && "SmallDensePtrMap owns non-null pointees");
             auto [entry, inserted] = insert(std::move(key_copy), std::move(value));
             static_cast<void>(inserted);
-            return *entry;
+            if (entry != nullptr) { return *entry; }
+            throw std::logic_error(
+                "SmallDensePtrMap::ensure target key was removed during duplicate candidate teardown");
         }
 
         [[nodiscard]] bool erase(const Key &key) noexcept
@@ -447,9 +449,12 @@ namespace hgraph::detail
                                                                       Key key,
                                                                       pointer_type value)
         {
-            if (auto *existing = single_find(owner.storage(), key); existing != nullptr)
+            if (single_find(owner.storage(), key) != nullptr)
             {
-                return {existing, false};
+                // Destroy the rejected candidate before revalidating so a
+                // re-entrant destructor cannot leave a dangling returned pointer.
+                value.reset();
+                return {owner.find(key), false};
             }
             return {single_insert_absent(owner, std::move(key), std::move(value)), true};
         }
@@ -538,9 +543,10 @@ namespace hgraph::detail
                                                                      Key key,
                                                                      pointer_type value)
         {
-            if (auto *existing = small_find(owner.storage(), key); existing != nullptr)
+            if (small_find(owner.storage(), key) != nullptr)
             {
-                return {existing, false};
+                value.reset();
+                return {owner.find(key), false};
             }
             return {small_insert_absent(owner, std::move(key), std::move(value)), true};
         }
@@ -602,9 +608,10 @@ namespace hgraph::detail
                                                                      pointer_type value)
         {
             auto *dense = static_cast<DenseStorage *>(owner.storage());
-            if (const auto found = dense->find(key); found != dense->end())
+            if (dense->find(key) != dense->end())
             {
-                return {found->second.get(), false};
+                value.reset();
+                return {owner.find(key), false};
             }
             return {dense_insert_absent(owner, std::move(key), std::move(value)), true};
         }

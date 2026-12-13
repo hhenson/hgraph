@@ -10,6 +10,7 @@
 #include <limits>
 #include <new>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <unordered_set>
 #include <vector>
@@ -119,6 +120,30 @@ namespace
                 require(succeeded);
             }
         }
+
+        // Mid-traversal copy assignment failure must leave the active spill and traversal intact.
+        {
+            hgraph::SlotObserverList dst;
+            hgraph::SlotObserverList src;
+            std::vector<Observer> dst_observers(3);
+            std::vector<Observer> src_observers(12);
+            for (auto &observer : dst_observers) { dst.add(&observer); }
+            for (auto &observer : src_observers) { src.add(&observer); }
+
+            bool caught = false;
+            dst_observers[0].callback = [&] {
+                allocations_before_failure = 0;
+                try { dst = src; }
+                catch (const std::bad_alloc &) { caught = true; }
+                allocations_before_failure = unlimited;
+                require(dst.size() == dst_observers.size());
+                for (auto &observer : dst_observers) { require(dst.contains(&observer)); }
+            };
+            dst.notify_insert(1);
+            require(caught);
+            for (auto &observer : dst_observers) { require(observer.calls == 1); }
+            for (auto &observer : src_observers) { require(!dst.contains(&observer)); }
+        }
     }
 
     void check_no_allocation_during_replacement_and_compaction()
@@ -212,8 +237,17 @@ void measure_keyed(std::size_t count)
     std::printf("keyed,%zu,%.3f ns/publication\n", count, elapsed / count);
 }
 
-int main()
+int main(int argc, char **argv)
 {
+    const bool check_only = argc > 1 && std::string_view{argv[1]} == "--check-only";
+    if (check_only)
+    {
+        check_failed_growth<hgraph::TSDataObserverSet>();
+        check_failed_growth<hgraph::SlotObserverList>();
+        check_failed_copy_assignment();
+        check_no_allocation_during_replacement_and_compaction();
+        return 0;
+    }
     for (std::size_t count : {4000, 8000, 16000, 32000}) { measure_keyed(count); }
     check_failed_growth<hgraph::TSDataObserverSet>();
     check_failed_growth<hgraph::SlotObserverList>();

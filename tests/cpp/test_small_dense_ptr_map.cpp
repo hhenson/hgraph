@@ -450,4 +450,106 @@ TEST_CASE("SmallDensePtrMap ensure handles reentrant insertion of the same key w
         CHECK(CallbackEntry::alive == 10);
     }
     CHECK(CallbackEntry::alive == 0);
+
+    // Losing candidate destructor erases the recursively inserted winner across Single, Small, and Dense.
+    for (const std::size_t initial_count : {std::size_t{0}, std::size_t{3}, std::size_t{9}})
+    {
+        Map map;
+        for (std::size_t key = 0; key < initial_count; ++key)
+        {
+            static_cast<void>(map.ensure(key, [key] {
+                return std::make_unique<CallbackEntry>(static_cast<int>(key));
+            }));
+        }
+
+        const std::size_t target = 50;
+        bool winner_erased = false;
+        CHECK_THROWS_AS(
+            static_cast<void>(map.ensure(target, [&] {
+                static_cast<void>(map.ensure(target, [] { return std::make_unique<CallbackEntry>(500); }));
+                return std::make_unique<CallbackEntry>(999, [&] {
+                    winner_erased = map.erase(target);
+                });
+            })),
+            std::logic_error);
+        CHECK(winner_erased);
+        CHECK(map.find(target) == nullptr);
+        CHECK(map.size() == initial_count);
+        CHECK(CallbackEntry::alive == static_cast<int>(initial_count));
+    }
+    CHECK(CallbackEntry::alive == 0);
+
+    // Losing candidate destructor replaces the map with a new map holding a fresh entry for target.
+    for (const std::size_t initial_count : {std::size_t{0}, std::size_t{3}, std::size_t{9}})
+    {
+        Map map;
+        for (std::size_t key = 0; key < initial_count; ++key)
+        {
+            static_cast<void>(map.ensure(key, [key] {
+                return std::make_unique<CallbackEntry>(static_cast<int>(key));
+            }));
+        }
+
+        const std::size_t target = 50;
+        CallbackEntry *replacement_entry = nullptr;
+        auto &result = map.ensure(target, [&] {
+            static_cast<void>(map.ensure(target, [] { return std::make_unique<CallbackEntry>(500); }));
+            return std::make_unique<CallbackEntry>(999, [&] {
+                Map replacement;
+                replacement_entry =
+                    &replacement.ensure(target, [] { return std::make_unique<CallbackEntry>(777); });
+                map = std::move(replacement);
+            });
+        });
+        REQUIRE(replacement_entry != nullptr);
+        CHECK(&result == replacement_entry);
+        CHECK(result.value == 777);
+        CHECK(map.size() == 1);
+        CHECK(map.find(target) == replacement_entry);
+        CHECK(CallbackEntry::alive == 1);
+    }
+    CHECK(CallbackEntry::alive == 0);
+
+    // Losing candidate destructor replaces the map with one that omits target.
+    {
+        Map map;
+        const std::size_t target = 50;
+        CHECK_THROWS_AS(
+            static_cast<void>(map.ensure(target, [&] {
+                static_cast<void>(map.ensure(target, [] { return std::make_unique<CallbackEntry>(500); }));
+                return std::make_unique<CallbackEntry>(999, [&] {
+                    Map replacement;
+                    static_cast<void>(replacement.ensure(99, [] { return std::make_unique<CallbackEntry>(99); }));
+                    map = std::move(replacement);
+                });
+            })),
+            std::logic_error);
+        CHECK(map.size() == 1);
+        CHECK(map.find(target) == nullptr);
+        CHECK(map.find(99) != nullptr);
+        CHECK(CallbackEntry::alive == 1);
+    }
+    CHECK(CallbackEntry::alive == 0);
+
+    // Direct duplicate insert() returns {nullptr, false} when rejected value teardown erases the existing key.
+    for (const std::size_t initial_count : {std::size_t{0}, std::size_t{3}, std::size_t{9}})
+    {
+        Map map;
+        for (std::size_t key = 0; key < initial_count; ++key)
+        {
+            static_cast<void>(map.ensure(key, [key] {
+                return std::make_unique<CallbackEntry>(static_cast<int>(key));
+            }));
+        }
+        const std::size_t target = 50;
+        static_cast<void>(map.ensure(target, [] { return std::make_unique<CallbackEntry>(500); }));
+        const auto [entry, inserted] = map.insert(
+            target, std::make_unique<CallbackEntry>(999, [&] { static_cast<void>(map.erase(target)); }));
+        CHECK_FALSE(inserted);
+        CHECK(entry == nullptr);
+        CHECK(map.find(target) == nullptr);
+        CHECK(map.size() == initial_count);
+        CHECK(CallbackEntry::alive == static_cast<int>(initial_count));
+    }
+    CHECK(CallbackEntry::alive == 0);
 }
