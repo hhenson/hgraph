@@ -666,7 +666,7 @@ TEST_CASE("Removed from-REF dictionary child observer receives no ticks after ex
         REQUIRE(dict_w.at(key.view()).begin_mutation(t0).move_value_from(Value{std::move(ref_val)}.view()));
     }
 
-    auto          proxy_handle = refs_t0.binding_for(*book);
+    auto          proxy_handle = refs.view(t0).binding_for(*book);
     auto          proxy_data   = proxy_handle.data_view();
     auto          proxy_dict   = proxy_data.as_dict();
     auto          proxy_child  = proxy_dict.at(key.view());
