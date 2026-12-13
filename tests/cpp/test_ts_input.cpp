@@ -4201,9 +4201,25 @@ TEST_CASE("Sampled target-link delta refreshes within the same cycle and tracks 
     const auto b_entry       = outer_b_delta.as_indexed().at(0).as_indexed().at(1).as_map().at(k0.view());
     CHECK(a_entry.compare(b_entry) == std::partial_ordering::unordered);
     CHECK(a_entry.compare(a_entry) == std::partial_ordering::equivalent);
-    set_item(other_producer, 0, 10, t2);
-    set_item(other_producer, 1, 20, t2);
-    const auto outer_b_eq_delta = outer_b.view(nullptr, t2).delta_value();
+
+    TSInput             outer_b_eq{outer_builder};
+    TSOutput            other_producer_eq{*list};
+    RecordingNotifiable obs_b_eq;
+    {
+        auto ob_act = outer_b_eq.view(&obs_b_eq, t2);
+        auto ob_b   = ob_act.as_bundle();
+        ob_b.field("items").make_active();
+    }
+    {
+        auto ob_view  = outer_b_eq.view(nullptr, t2);
+        auto ob_bund  = ob_view.as_bundle();
+        auto ob_items = ob_bund.field("items");
+        auto ob_list  = ob_items.as_list();
+        ob_list[0].bind_output(other_producer_eq.view(t2));
+    }
+    set_item(other_producer_eq, 0, 10, t2);
+    set_item(other_producer_eq, 1, 20, t2);
+    const auto outer_b_eq_delta = outer_b_eq.view(nullptr, t2).delta_value();
     const auto b_entry_eq       = outer_b_eq_delta.as_indexed().at(0).as_indexed().at(1).as_map().at(k0.view());
     CHECK(a_entry.compare(b_entry_eq) == std::partial_ordering::equivalent);
 }
