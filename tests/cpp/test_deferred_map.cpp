@@ -7,10 +7,12 @@
 #include <hgraph/lib/testing/runtime_support.h>
 #include <hgraph/runtime/checkpoint_codec.h>
 #include <hgraph/runtime/component_checkpoint.h>
+#include <hgraph/runtime/graph_checkpoint_coordinator.h>
 #include <hgraph/runtime/map_node.h>
 #include <hgraph/runtime/tsl_map_node.h>
 #include <hgraph/types/compiled_subgraph.h>
 #include <hgraph/types/graph_wiring.h>
+#include <hgraph/types/subgraph_wiring.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -1747,5 +1749,416 @@ TEST_CASE("compiled map_: deferred checkpoint signatures and custom payloads are
         mutate_map(*precompiled_given_deferred,
                    [&](NodeCheckpointState &state) { state.payload = Value{deferred_payload.view()}; });
         restore_expect_error.operator()<false>(precompiled_given_deferred, "invalid membership state");
+    }
+}
+
+TEST_CASE("direct deferred map_node and tsl_map_node validate callback child bindings on activation and restore",
+          "[map][tsl][deferred][checkpoint]")
+{
+    stdlib::register_standard_operators();
+
+    enum class BadChildShape
+    {
+        Valid,
+        EmptyInputSourcePath,
+        OutOfRangeInputOrdinal,
+        OutOfRangeInputTargetNode,
+        MissingOutputBinding,
+        OutOfRangeOutputSourceNode,
+        IncompatibleOutputSchema,
+    };
+
+    struct WrongOutputChild
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>>)
+        {
+            return wire<stdlib::const_, TS<Str>>(w, Str{"bad"});
+        }
+    };
+
+    struct DirectSinkNode
+    {
+        static void eval(In<"x", TS<Int>>) {}
+    };
+
+    struct DirectSinkChild
+    {
+        static void compose(Wiring &w, Port<TS<Int>> x) { wire<DirectSinkNode>(w, x); }
+    };
+
+    const auto make_direct_child = [](GlobalStateView state, BadChildShape shape,
+                                      std::string_view component = {}) -> SingleNestedGraphNodeSpec {
+        Wiring live = Wiring::live_subgraph(state);
+        if (!component.empty()) { static_cast<void>(live.checkpoint_component(std::string{component})); }
+        CompiledSubGraph compiled = [&] {
+            if (shape == BadChildShape::MissingOutputBinding) { return compile_subgraph<DirectSinkChild>(live); }
+            if (shape == BadChildShape::IncompatibleOutputSchema) { return compile_subgraph<WrongOutputChild>(live); }
+            return compile_subgraph<AddExtraGraph<10>>(live);
+        }();
+        SingleNestedGraphNodeSpec result;
+        result.graph_builder = std::move(compiled.graph_builder);
+        result.input_bindings = std::move(compiled.input_bindings);
+        result.output_binding = std::move(compiled.output_binding);
+        if (result.output_binding.has_value() && shape != BadChildShape::IncompatibleOutputSchema)
+        {
+            result.graph_builder.node_at(result.output_binding->source.node)
+                .output_endpoint(forwarding_output_endpoint_schema(ts_type<TS<Int>>()));
+        }
+        switch (shape)
+        {
+            case BadChildShape::Valid:
+            case BadChildShape::MissingOutputBinding:
+            case BadChildShape::IncompatibleOutputSchema:
+                break;
+            case BadChildShape::EmptyInputSourcePath:
+                result.input_bindings.front().source_path = std::vector<std::size_t>{};
+                break;
+            case BadChildShape::OutOfRangeInputOrdinal:
+                result.input_bindings.front().source_path = {99};
+                break;
+            case BadChildShape::OutOfRangeInputTargetNode:
+                result.input_bindings.front().target.node = result.graph_builder.node_count() + 1;
+                break;
+            case BadChildShape::OutOfRangeOutputSourceNode:
+                result.output_binding->source.node = result.graph_builder.node_count() + 1;
+                break;
+        }
+        return result;
+    };
+
+    struct DirectMapSite {};
+    struct DirectTslMapSite {};
+
+    const auto wire_direct_map = [&](Wiring &w, Port<IntDict> dict, BadChildShape shape,
+                                     std::string checkpoint_sig = {}) -> Port<IntDict> {
+        auto &registry = TypeRegistry::instance();
+        const auto *dict_schema = ts_type<IntDict>();
+        const auto *keys_schema = ts_type<TSS<Str>>();
+        const auto *input_schema = registry.un_named_tsb({{"x", dict_schema}, {"__keys__", keys_schema}});
+        WiringPortRef keys_ref = subgraph_wiring_detail::tsd_key_set_ref(dict.erased());
+        std::vector<WiringPortRef> inputs{dict.erased(), std::move(keys_ref)};
+
+        NodeTypeMetaData meta;
+        meta.display_name = "direct_deferred_map";
+        meta.input_schema = input_schema;
+        meta.output_schema = dict_schema;
+
+        MapNodeSpec spec;
+        spec.args = {MapArgSource{.kind = MapArgSourceKind::Element, .outer_index = 0}};
+        spec.multiplexed_inputs = {0};
+        spec.keys_input_index = 1;
+        spec.deferred = true;
+        spec.deferred_input_schemas = {ts_type<TS<Int>>()};
+        spec.deferred_output_schema = ts_type<TS<Int>>();
+        spec.checkpoint_signature = std::move(checkpoint_sig);
+        const std::string component{w.checkpoint_component()};
+        spec.compose = [&, shape, component](GlobalStateView state) {
+            return make_direct_child(state, shape, component);
+        };
+
+        NodeBuilder builder = map_node(std::move(meta), std::move(spec));
+        builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(
+            input_schema, std::span<const WiringPortRef>{inputs}));
+        Value scalars = builder.scalars();
+        return Port<IntDict>{
+            w, w.add_unique_node(typeid(DirectMapSite), std::move(builder),
+                                 std::span<const WiringPortRef>{inputs}, std::move(scalars))};
+    };
+
+    const auto wire_direct_tsl_map = [&](Wiring &w, Port<IntList> list, BadChildShape shape,
+                                         std::string checkpoint_sig = {}) -> Port<IntList> {
+        auto &registry = TypeRegistry::instance();
+        const auto *list_schema = ts_type<IntList>();
+        const auto *input_schema = registry.un_named_tsb({{"x", list_schema}});
+        std::vector<WiringPortRef> inputs{list.erased()};
+
+        NodeTypeMetaData meta;
+        meta.display_name = "direct_deferred_tsl_map";
+        meta.input_schema = input_schema;
+        meta.output_schema = list_schema;
+
+        TslMapNodeSpec spec;
+        spec.args = {MapArgSource{.kind = MapArgSourceKind::Element, .outer_index = 0}};
+        spec.multiplexed_inputs = {0};
+        spec.deferred = true;
+        spec.deferred_input_schemas = {ts_type<TS<Int>>()};
+        spec.deferred_output_schema = ts_type<TS<Int>>();
+        spec.checkpoint_signature = std::move(checkpoint_sig);
+        const std::string component{w.checkpoint_component()};
+        spec.compose = [&, shape, component](GlobalStateView state) {
+            return make_direct_child(state, shape, component);
+        };
+
+        NodeBuilder builder = tsl_map_node(std::move(meta), std::move(spec));
+        builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(
+            input_schema, std::span<const WiringPortRef>{inputs}));
+        Value scalars = builder.scalars();
+        return Port<IntList>{
+            w, w.add_unique_node(typeid(DirectTslMapSite), std::move(builder),
+                                 std::span<const WiringPortRef>{inputs}, std::move(scalars))};
+    };
+
+    SECTION("direct map_node activation rejects invalid callback bindings")
+    {
+        for (const auto shape : {BadChildShape::EmptyInputSourcePath, BadChildShape::OutOfRangeInputOrdinal,
+                                 BadChildShape::OutOfRangeInputTargetNode, BadChildShape::MissingOutputBinding,
+                                 BadChildShape::OutOfRangeOutputSourceNode, BadChildShape::IncompatibleOutputSchema})
+        {
+            Wiring w;
+            auto in = wire<stdlib::replay_impl, IntDict>(w, Str{"in"});
+            auto out = wire_direct_map(w, in, shape);
+            wire<stdlib::null_sink>(w, out);
+            GraphBuilder builder = std::move(w).finish();
+            set_replay_values(builder.global_state(), "in",
+                              values<Value>(dict_delta<Str, TS<Int>>({{"a"s, Int{1}}})));
+            GraphExecutorBuilder exec_builder;
+            exec_builder.graph_builder(std::move(builder)).start_time(MIN_ST).end_time(MIN_ST + MIN_TD);
+            auto executor = exec_builder.make_executor();
+            CHECK_THROWS_WITH(executor.view().run(), Catch::Matchers::ContainsSubstring("map_node child "));
+        }
+    }
+
+    SECTION("direct tsl_map_node activation rejects invalid callback bindings")
+    {
+        for (const auto shape : {BadChildShape::EmptyInputSourcePath, BadChildShape::OutOfRangeInputOrdinal,
+                                 BadChildShape::OutOfRangeInputTargetNode, BadChildShape::MissingOutputBinding,
+                                 BadChildShape::OutOfRangeOutputSourceNode, BadChildShape::IncompatibleOutputSchema})
+        {
+            Wiring w;
+            auto in = wire<stdlib::replay_impl, IntList>(w, Str{"in"});
+            auto out = wire_direct_tsl_map(w, in, shape);
+            wire<stdlib::null_sink>(w, out);
+            GraphBuilder builder = std::move(w).finish();
+            set_replay_values(builder.global_state(), "in",
+                              values<Value>(dynamic_list_delta<TS<Int>>({{0, Int{1}}}, {}, 1)));
+            GraphExecutorBuilder exec_builder;
+            exec_builder.graph_builder(std::move(builder)).start_time(MIN_ST).end_time(MIN_ST + MIN_TD);
+            auto executor = exec_builder.make_executor();
+            CHECK_THROWS_WITH(executor.view().run(), Catch::Matchers::ContainsSubstring("tsl_map_node child "));
+        }
+    }
+
+    SECTION("direct map_node and tsl_map_node restore reject invalid callback bindings")
+    {
+        // Direct map_node restore rejection
+        {
+            static BadChildShape current_map_shape = BadChildShape::Valid;
+            static const std::function<Port<IntDict>(Wiring &, Port<IntDict>, BadChildShape, std::string)>
+                *wire_map_ptr = nullptr;
+            const std::function<Port<IntDict>(Wiring &, Port<IntDict>, BadChildShape, std::string)> wire_map_fn =
+                wire_direct_map;
+            wire_map_ptr = &wire_map_fn;
+
+            struct DirectMapBody
+            {
+                static Port<IntDict> compose(Wiring &w, Port<IntDict> dict)
+                {
+                    return (*wire_map_ptr)(w, dict, current_map_shape, "direct-map-v1");
+                }
+            };
+            struct DirectMapComponent
+            {
+                static Port<IntDict> compose(Wiring &w, Port<IntDict> dict)
+                {
+                    return stdlib::component<DirectMapBody>(w, "direct-map-restore", dict);
+                }
+            };
+
+            std::optional<ComponentCheckpoint> completed;
+            {
+                GlobalContext context;
+                configure_component_recovery(context.state().view(), {
+                    .component_id = "direct-map-restore",
+                    .load = [&] { return completed; },
+                    .commit = [&](const auto &image) { completed = image; }});
+                current_map_shape = BadChildShape::Valid;
+                CHECK_OUTPUT(eval_node_with_options<DirectMapComponent>(
+                                 map_run_window(0, 1),
+                                 values<Value>(dict_delta<Str, TS<Int>>({{"a"s, Int{1}}}))),
+                             values<Value>(dict_delta<Str, TS<Int>>({{"a"s, Int{11}}})));
+            }
+            REQUIRE(completed);
+            for (const auto shape : {BadChildShape::EmptyInputSourcePath, BadChildShape::MissingOutputBinding,
+                                     BadChildShape::OutOfRangeInputTargetNode, BadChildShape::IncompatibleOutputSchema})
+            {
+                GlobalContext context;
+                configure_component_recovery(context.state().view(), {
+                    .component_id = "direct-map-restore",
+                    .load = [&] { return completed; },
+                    .commit = [](const auto &) {}});
+                current_map_shape = shape;
+                CHECK_THROWS_WITH(
+                    eval_node_with_options<DirectMapComponent>(map_run_window(1, 2), values<Value>(none)),
+                    Catch::Matchers::ContainsSubstring("map_node child "));
+            }
+        }
+
+        // Direct tsl_map_node restore rejection
+        {
+            static BadChildShape current_tsl_shape = BadChildShape::Valid;
+            static const std::function<Port<IntList>(Wiring &, Port<IntList>, BadChildShape, std::string)>
+                *wire_tsl_ptr = nullptr;
+            const std::function<Port<IntList>(Wiring &, Port<IntList>, BadChildShape, std::string)> wire_tsl_fn =
+                wire_direct_tsl_map;
+            wire_tsl_ptr = &wire_tsl_fn;
+
+            struct DirectTslBody
+            {
+                static Port<IntList> compose(Wiring &w, Port<IntList> list)
+                {
+                    return (*wire_tsl_ptr)(w, list, current_tsl_shape, "direct-tsl-map-v1");
+                }
+            };
+            struct DirectTslComponent
+            {
+                static Port<IntList> compose(Wiring &w, Port<IntList> list)
+                {
+                    return stdlib::component<DirectTslBody>(w, "direct-tsl-map-restore", list);
+                }
+            };
+
+            std::optional<ComponentCheckpoint> completed;
+            {
+                GlobalContext context;
+                configure_component_recovery(context.state().view(), {
+                    .component_id = "direct-tsl-map-restore",
+                    .load = [&] { return completed; },
+                    .commit = [&](const auto &image) { completed = image; }});
+                current_tsl_shape = BadChildShape::Valid;
+                CHECK_OUTPUT(eval_node_with_options<DirectTslComponent>(
+                                 map_run_window(0, 1),
+                                 values<Value>(dynamic_list_delta<TS<Int>>({{0, Int{1}}}, {}, 1))),
+                             values<Value>(dynamic_list_delta<TS<Int>>({{0, Int{11}}}, {}, 1)));
+            }
+            REQUIRE(completed);
+            for (const auto shape : {BadChildShape::EmptyInputSourcePath, BadChildShape::MissingOutputBinding,
+                                     BadChildShape::OutOfRangeInputTargetNode, BadChildShape::IncompatibleOutputSchema})
+            {
+                GlobalContext context;
+                configure_component_recovery(context.state().view(), {
+                    .component_id = "direct-tsl-map-restore",
+                    .load = [&] { return completed; },
+                    .commit = [](const auto &) {}});
+                current_tsl_shape = shape;
+                CHECK_THROWS_WITH(
+                    eval_node_with_options<DirectTslComponent>(map_run_window(1, 2), values<Value>(none)),
+                    Catch::Matchers::ContainsSubstring("tsl_map_node child "));
+            }
+        }
+    }
+
+    SECTION("direct deferred map_node and tsl_map_node require stable checkpoint_signature for capture while preserving non-checkpoint use")
+    {
+        // Non-checkpoint use with empty checkpoint_signature works for map_node and tsl_map_node.
+        {
+            Wiring w;
+            auto in = wire<stdlib::replay_impl, IntDict>(w, Str{"in"});
+            auto out = wire_direct_map(w, in, BadChildShape::Valid, "");
+            wire<stdlib::dense_record_impl>(w, out, Str{"out"});
+            GraphBuilder builder = std::move(w).finish();
+            set_replay_values(builder.global_state(), "in",
+                              values<Value>(dict_delta<Str, TS<Int>>({{"a"s, Int{5}}})));
+            GraphExecutorBuilder exec_builder;
+            exec_builder.graph_builder(std::move(builder)).start_time(MIN_ST).end_time(MIN_ST + MIN_TD);
+            auto executor = exec_builder.make_executor();
+            executor.view().run();
+            const auto recorded =
+                get_recorded_deltas(executor.view().graph().global_state(), "out", DenseBufferLayout::Typed);
+            REQUIRE(recorded.size() == 1);
+            REQUIRE(recorded[0].has_value());
+            CHECK(recorded[0]->equals(dict_delta<Str, TS<Int>>({{"a"s, Int{15}}})));
+        }
+        {
+            Wiring w;
+            auto in = wire<stdlib::replay_impl, IntList>(w, Str{"in"});
+            auto out = wire_direct_tsl_map(w, in, BadChildShape::Valid, "");
+            wire<stdlib::dense_record_impl>(w, out, Str{"out"});
+            GraphBuilder builder = std::move(w).finish();
+            set_replay_values(builder.global_state(), "in",
+                              values<Value>(dynamic_list_delta<TS<Int>>({{0, Int{5}}}, {}, 1)));
+            GraphExecutorBuilder exec_builder;
+            exec_builder.graph_builder(std::move(builder)).start_time(MIN_ST).end_time(MIN_ST + MIN_TD);
+            auto executor = exec_builder.make_executor();
+            executor.view().run();
+            const auto recorded =
+                get_recorded_deltas(executor.view().graph().global_state(), "out", DenseBufferLayout::Typed);
+            REQUIRE(recorded.size() == 1);
+            REQUIRE(recorded[0].has_value());
+            CHECK(recorded[0]->equals(dynamic_list_delta<TS<Int>>({{0, Int{15}}}, {}, 1)));
+        }
+
+        // Checkpoint wiring rejects empty checkpoint_signature even with no active child.
+        {
+            Wiring w;
+            auto in = wire<stdlib::replay_impl, IntDict>(w, Str{"in"});
+            static_cast<void>(w.checkpoint_component("unsigned-direct-map"));
+            CHECK_THROWS_WITH(wire_direct_map(w, in, BadChildShape::Valid, ""),
+                              Catch::Matchers::ContainsSubstring("checkpoint_signature"));
+        }
+        {
+            Wiring w;
+            auto in = wire<stdlib::replay_impl, IntList>(w, Str{"in"});
+            static_cast<void>(w.checkpoint_component("unsigned-direct-tsl-map"));
+            CHECK_THROWS_WITH(wire_direct_tsl_map(w, in, BadChildShape::Valid, ""),
+                              Catch::Matchers::ContainsSubstring("checkpoint_signature"));
+        }
+
+        // Direct GraphCheckpointCoordinator capture with no active child also rejects empty checkpoint_signature.
+        {
+            auto &registry = TypeRegistry::instance();
+            const auto *dict_schema = ts_type<IntDict>();
+            const auto *keys_schema = ts_type<TSS<Str>>();
+            NodeTypeMetaData meta;
+            meta.display_name = "unsigned_direct_map";
+            meta.input_schema = registry.un_named_tsb({{"x", dict_schema}, {"__keys__", keys_schema}});
+            meta.output_schema = dict_schema;
+            MapNodeSpec spec;
+            spec.args = {MapArgSource{.kind = MapArgSourceKind::Element, .outer_index = 0}};
+            spec.multiplexed_inputs = {0};
+            spec.keys_input_index = 1;
+            spec.deferred = true;
+            spec.deferred_output_schema = ts_type<TS<Int>>();
+            spec.compose = [&](GlobalStateView state) { return make_direct_child(state, BadChildShape::Valid); };
+            NodeBuilder node = map_node(std::move(meta), std::move(spec));
+            node.checkpoint_identity({.component = "direct", .id = "map0", .signature = "manual"});
+            GraphBuilder graph_builder;
+            graph_builder.add_node(std::move(node));
+            GraphExecutorBuilder exec_builder;
+            exec_builder.graph_builder(std::move(graph_builder)).start_time(MIN_ST).end_time(MIN_ST + MIN_TD);
+            auto executor = exec_builder.make_executor();
+            auto graph = executor.view().graph();
+            graph.start(MIN_ST);
+            GraphCheckpointCoordinator coordinator{GraphCheckpointSelection::whole_graph()};
+            CHECK_THROWS_WITH(coordinator.capture(graph),
+                              Catch::Matchers::ContainsSubstring("checkpoint_signature"));
+            graph.stop(MIN_ST);
+        }
+        {
+            auto &registry = TypeRegistry::instance();
+            const auto *list_schema = ts_type<IntList>();
+            NodeTypeMetaData meta;
+            meta.display_name = "unsigned_direct_tsl_map";
+            meta.input_schema = registry.un_named_tsb({{"x", list_schema}});
+            meta.output_schema = list_schema;
+            TslMapNodeSpec spec;
+            spec.args = {MapArgSource{.kind = MapArgSourceKind::Element, .outer_index = 0}};
+            spec.multiplexed_inputs = {0};
+            spec.deferred = true;
+            spec.deferred_output_schema = ts_type<TS<Int>>();
+            spec.compose = [&](GlobalStateView state) { return make_direct_child(state, BadChildShape::Valid); };
+            NodeBuilder node = tsl_map_node(std::move(meta), std::move(spec));
+            node.checkpoint_identity({.component = "direct", .id = "tsl0", .signature = "manual"});
+            GraphBuilder graph_builder;
+            graph_builder.add_node(std::move(node));
+            GraphExecutorBuilder exec_builder;
+            exec_builder.graph_builder(std::move(graph_builder)).start_time(MIN_ST).end_time(MIN_ST + MIN_TD);
+            auto executor = exec_builder.make_executor();
+            auto graph = executor.view().graph();
+            graph.start(MIN_ST);
+            GraphCheckpointCoordinator coordinator{GraphCheckpointSelection::whole_graph()};
+            CHECK_THROWS_WITH(coordinator.capture(graph),
+                              Catch::Matchers::ContainsSubstring("checkpoint_signature"));
+            graph.stop(MIN_ST);
+        }
     }
 }

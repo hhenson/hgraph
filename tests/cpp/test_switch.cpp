@@ -21,7 +21,9 @@
 #include <hgraph/lib/testing/runtime_support.h>
 #include <hgraph/runtime/checkpoint_codec.h>
 #include <hgraph/runtime/component_checkpoint.h>
+#include <hgraph/runtime/graph_checkpoint_coordinator.h>
 #include <hgraph/runtime/nested_bindings.h>
+#include <hgraph/runtime/switch_node.h>
 #include <hgraph/types/graph_wiring.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/metadata/type_realization.h>
@@ -4986,4 +4988,327 @@ TEST_CASE("compiled switch and map: forwarded TSD output cancellation does not t
                  values<Value>(map_first, none, map_third, none));
     CHECK_OUTPUT(eval_node<ForwardedCancelMapWakeGraph>(map_steps),
                  values<Int>(1, none, 2, none));
+}
+
+TEST_CASE("direct deferred switch_node validates callback bindings on activation and restore and requires checkpoint_signature",
+          "[switch][deferred][checkpoint]")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+
+    enum class BadBranchShape
+    {
+        ValidConst,
+        SinkMissingOutput,
+        EmptyInputSourcePath,
+        OutOfRangeInputSourcePath,
+        OutOfRangeInputTargetNode,
+        IncompatibleOutputSchema,
+    };
+
+    struct DirectBranchSink
+    {
+        static void eval(In<"x", TS<Int>>) {}
+    };
+
+    struct DirectBranchSinkGraph
+    {
+        static void compose(Wiring &w, Port<TS<Int>> x) { wire<DirectBranchSink>(w, x); }
+    };
+
+    struct DirectBranchWrongOutput
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>>)
+        {
+            return wire<stdlib::const_, TS<Str>>(w, Str{"wrong"});
+        }
+    };
+
+    struct DirectBranchPassInt
+    {
+        static void eval(In<"x", TS<Int>> x, Out<TS<Int>> out) { out.set(x.value() + 10); }
+    };
+
+    struct DirectBranchPassIntGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x) { return wire<DirectBranchPassInt>(w, x); }
+    };
+
+    const auto make_branch_spec = [](GlobalStateView state, BadBranchShape shape,
+                                     std::string_view component = {}) -> SingleNestedGraphNodeSpec {
+        Wiring live = Wiring::live_subgraph(state);
+        if (!component.empty()) { static_cast<void>(live.checkpoint_component(std::string{component})); }
+        CompiledSubGraph compiled = [&] {
+            if (shape == BadBranchShape::SinkMissingOutput)
+            {
+                return compile_subgraph<DirectBranchSinkGraph>(live);
+            }
+            if (shape == BadBranchShape::IncompatibleOutputSchema)
+            {
+                return compile_subgraph<DirectBranchWrongOutput>(live);
+            }
+            return compile_subgraph<DirectBranchPassIntGraph>(live);
+        }();
+        SingleNestedGraphNodeSpec result;
+        result.graph_builder = std::move(compiled.graph_builder);
+        result.input_bindings = std::move(compiled.input_bindings);
+        result.output_binding = std::move(compiled.output_binding);
+        // Shift boundary ordinal 0 -> outer switch input 1 (skipping key at 0).
+        for (auto &binding : result.input_bindings)
+        {
+            if (!binding.source_path.empty()) { binding.source_path[0] += 1; }
+        }
+        switch (shape)
+        {
+            case BadBranchShape::ValidConst:
+            case BadBranchShape::SinkMissingOutput:
+            case BadBranchShape::IncompatibleOutputSchema:
+                break;
+            case BadBranchShape::EmptyInputSourcePath:
+                result.input_bindings.front().source_path = std::vector<std::size_t>{};
+                break;
+            case BadBranchShape::OutOfRangeInputSourcePath:
+                result.input_bindings.front().source_path = {99};
+                break;
+            case BadBranchShape::OutOfRangeInputTargetNode:
+                result.input_bindings.front().target.node = result.graph_builder.node_count() + 1;
+                break;
+        }
+        return result;
+    };
+
+    struct DirectSwitchSite {};
+
+    const auto wire_direct_switch = [&](Wiring &w, Port<TS<Int>> key, Port<TS<Int>> value,
+                                        SwitchOutputMode mode, BadBranchShape branch0_shape,
+                                        BadBranchShape branch1_shape, std::string sig0,
+                                        std::string sig1, bool as_default = false) -> Port<TS<Int>> {
+        auto &registry = TypeRegistry::instance();
+        const auto *int_ts = ts_type<TS<Int>>();
+        const auto *input_schema = registry.un_named_tsb({{"key", int_ts}, {"0", int_ts}});
+        std::vector<WiringPortRef> inputs{key.erased(), value.erased()};
+
+        NodeTypeMetaData meta;
+        meta.display_name = "direct_deferred_switch";
+        meta.input_schema = input_schema;
+        meta.output_schema = int_ts;
+
+        SwitchNodeSpec spec;
+        spec.output_mode = mode;
+        const std::string component{w.checkpoint_component()};
+
+        const auto make_branch = [&](Int k, BadBranchShape shape, std::string sig) {
+            SwitchBranch branch;
+            branch.key = Value{k};
+            branch.deferred = true;
+            branch.takes_key = false;
+            branch.deferred_input_schemas = {int_ts};
+            branch.deferred_output_schema = int_ts;
+            branch.preserve_terminal = (mode == SwitchOutputMode::Forwarding);
+            branch.checkpoint_signature = std::move(sig);
+            branch.compose = [&, shape, mode, component](GlobalStateView state) {
+                auto built = make_branch_spec(state, shape, component);
+                if (mode == SwitchOutputMode::Local && built.output_binding.has_value() &&
+                    shape != BadBranchShape::IncompatibleOutputSchema)
+                {
+                    built.graph_builder.node_at(built.output_binding->source.node)
+                        .output_endpoint(forwarding_output_endpoint_schema(ts_type<TS<Int>>()));
+                }
+                return built;
+            };
+            return branch;
+        };
+
+        spec.branches.push_back(make_branch(0, branch0_shape, std::move(sig0)));
+        if (as_default)
+        {
+            spec.default_branch = make_branch(1, branch1_shape, std::move(sig1));
+        }
+        else
+        {
+            spec.branches.push_back(make_branch(1, branch1_shape, std::move(sig1)));
+        }
+
+        NodeBuilder builder = switch_node(std::move(meta), std::move(spec));
+        builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(
+            input_schema, std::span<const WiringPortRef>{inputs}));
+        Value scalars = builder.scalars();
+        return Port<TS<Int>>{
+            w, w.add_unique_node(typeid(DirectSwitchSite), std::move(builder),
+                                 std::span<const WiringPortRef>{inputs}, std::move(scalars))};
+    };
+
+    SECTION("direct switch_node activation rejects sink and invalid callback bindings before switching")
+    {
+        for (const auto mode : {SwitchOutputMode::Forwarding, SwitchOutputMode::Local})
+        {
+            for (const auto bad_shape : {BadBranchShape::SinkMissingOutput, BadBranchShape::EmptyInputSourcePath,
+                                         BadBranchShape::OutOfRangeInputSourcePath,
+                                         BadBranchShape::OutOfRangeInputTargetNode,
+                                         BadBranchShape::IncompatibleOutputSchema})
+            {
+                Wiring w;
+                auto key = wire<stdlib::replay_impl, TS<Int>>(w, Str{"key"});
+                auto val = wire<stdlib::replay_impl, TS<Int>>(w, Str{"val"});
+                auto out = wire_direct_switch(w, key, val, mode, BadBranchShape::ValidConst, bad_shape, "", "");
+                wire<stdlib::dense_record_impl>(w, out, Str{"out"});
+                GraphBuilder builder = std::move(w).finish();
+                // First tick activates valid branch 0; second tick switches to invalid branch 1.
+                set_replay_values(builder.global_state(), "key", values<Int>(0, 1));
+                set_replay_values(builder.global_state(), "val", values<Int>(5, 6));
+                GraphExecutorBuilder exec_builder;
+                exec_builder.graph_builder(std::move(builder))
+                    .start_time(MIN_ST)
+                    .end_time(MIN_ST + MIN_TD * 2);
+                auto executor = exec_builder.make_executor();
+                CHECK_THROWS_WITH(executor.view().run(), Catch::Matchers::ContainsSubstring("switch_node branch "));
+                const auto recorded =
+                    get_recorded_deltas(executor.view().graph().global_state(), "out", DenseBufferLayout::Typed);
+                REQUIRE(recorded.size() == 1);
+                REQUIRE(recorded[0].has_value());
+                CHECK(recorded[0]->view().checked_as<Int>() == 15);
+            }
+        }
+    }
+
+    SECTION("direct switch_node checkpoint restore rejects sink and invalid callback bindings before installing")
+    {
+        using WireSwitchFn = std::function<Port<TS<Int>>(Wiring &, Port<TS<Int>>, Port<TS<Int>>, SwitchOutputMode,
+                                                         BadBranchShape, BadBranchShape, std::string, std::string, bool)>;
+        static SwitchOutputMode current_mode = SwitchOutputMode::Forwarding;
+        static BadBranchShape current_branch0_shape = BadBranchShape::ValidConst;
+        static const WireSwitchFn *wire_switch_ptr = nullptr;
+        const WireSwitchFn wire_switch_fn = wire_direct_switch;
+        wire_switch_ptr = &wire_switch_fn;
+
+        struct DirectSwitchBody
+        {
+            static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> val)
+            {
+                return (*wire_switch_ptr)(w, key, val, current_mode, current_branch0_shape,
+                                          BadBranchShape::ValidConst, "branch0-v1", "branch1-v1", false);
+            }
+        };
+        struct DirectSwitchComponent
+        {
+            static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> val)
+            {
+                return stdlib::component<DirectSwitchBody>(w, "direct-switch-restore", key, val);
+            }
+        };
+
+        for (const auto mode : {SwitchOutputMode::Forwarding, SwitchOutputMode::Local})
+        {
+            current_mode = mode;
+            std::optional<ComponentCheckpoint> completed;
+            {
+                GlobalContext context;
+                configure_component_recovery(context.state().view(), {
+                    .component_id = "direct-switch-restore",
+                    .load = [&] { return completed; },
+                    .commit = [&](const auto &image) { completed = image; }});
+                current_branch0_shape = BadBranchShape::ValidConst;
+                CHECK_OUTPUT(eval_node_with_options<DirectSwitchComponent>(
+                                 switch_run_window(0, 1), values<Int>(0), values<Int>(5)),
+                             values<Int>(15));
+            }
+            REQUIRE(completed);
+
+            for (const auto bad_shape : {BadBranchShape::SinkMissingOutput, BadBranchShape::EmptyInputSourcePath,
+                                         BadBranchShape::OutOfRangeInputTargetNode,
+                                         BadBranchShape::IncompatibleOutputSchema})
+            {
+                GlobalContext context;
+                configure_component_recovery(context.state().view(), {
+                    .component_id = "direct-switch-restore",
+                    .load = [&] { return completed; },
+                    .commit = [](const auto &) {}});
+                current_branch0_shape = bad_shape;
+                CHECK_THROWS_WITH(eval_node_with_options<DirectSwitchComponent>(
+                                      switch_run_window(1, 2), values<Int>(none), values<Int>(none)),
+                                  Catch::Matchers::ContainsSubstring("switch_node branch "));
+            }
+        }
+    }
+
+    SECTION("direct deferred switch_node requires stable checkpoint_signature for capture while preserving non-checkpoint use")
+    {
+        // Non-checkpoint use with empty checkpoint_signature works.
+        {
+            Wiring w;
+            auto key = wire<stdlib::replay_impl, TS<Int>>(w, Str{"key"});
+            auto val = wire<stdlib::replay_impl, TS<Int>>(w, Str{"val"});
+            auto out = wire_direct_switch(w, key, val, SwitchOutputMode::Forwarding,
+                                          BadBranchShape::ValidConst, BadBranchShape::ValidConst, "", "");
+            wire<stdlib::dense_record_impl>(w, out, Str{"out"});
+            GraphBuilder builder = std::move(w).finish();
+            set_replay_values(builder.global_state(), "key", values<Int>(0));
+            set_replay_values(builder.global_state(), "val", values<Int>(7));
+            GraphExecutorBuilder exec_builder;
+            exec_builder.graph_builder(std::move(builder)).start_time(MIN_ST).end_time(MIN_ST + MIN_TD);
+            auto executor = exec_builder.make_executor();
+            executor.view().run();
+            const auto recorded =
+                get_recorded_deltas(executor.view().graph().global_state(), "out", DenseBufferLayout::Typed);
+            REQUIRE(recorded.size() == 1);
+            REQUIRE(recorded[0].has_value());
+            CHECK(recorded[0]->view().checked_as<Int>() == 17);
+        }
+
+        // Checkpoint wiring rejects empty checkpoint_signature on regular or default deferred branches.
+        {
+            Wiring w;
+            auto key = wire<stdlib::replay_impl, TS<Int>>(w, Str{"key"});
+            auto val = wire<stdlib::replay_impl, TS<Int>>(w, Str{"val"});
+            static_cast<void>(w.checkpoint_component("unsigned-direct-switch"));
+            CHECK_THROWS_WITH(wire_direct_switch(w, key, val, SwitchOutputMode::Forwarding,
+                                                 BadBranchShape::ValidConst, BadBranchShape::ValidConst,
+                                                 "branch0-v1", "", false),
+                              Catch::Matchers::ContainsSubstring("checkpoint_signature"));
+        }
+        {
+            Wiring w;
+            auto key = wire<stdlib::replay_impl, TS<Int>>(w, Str{"key"});
+            auto val = wire<stdlib::replay_impl, TS<Int>>(w, Str{"val"});
+            static_cast<void>(w.checkpoint_component("unsigned-direct-switch-default"));
+            CHECK_THROWS_WITH(wire_direct_switch(w, key, val, SwitchOutputMode::Forwarding,
+                                                 BadBranchShape::ValidConst, BadBranchShape::ValidConst,
+                                                 "branch0-v1", "", true),
+                              Catch::Matchers::ContainsSubstring("checkpoint_signature"));
+        }
+
+        // Direct GraphCheckpointCoordinator capture with no active branch also rejects empty checkpoint_signature.
+        {
+            auto &registry = TypeRegistry::instance();
+            const auto *int_ts = ts_type<TS<Int>>();
+            NodeTypeMetaData meta;
+            meta.display_name = "unsigned_direct_switch";
+            meta.input_schema = registry.un_named_tsb({{"key", int_ts}, {"0", int_ts}});
+            meta.output_schema = int_ts;
+            SwitchNodeSpec spec;
+            spec.output_mode = SwitchOutputMode::Forwarding;
+            SwitchBranch branch;
+            branch.key = Value{Int{0}};
+            branch.deferred = true;
+            branch.deferred_input_schemas = {int_ts};
+            branch.deferred_output_schema = int_ts;
+            branch.preserve_terminal = true;
+            branch.compose = [&](GlobalStateView state) { return make_branch_spec(state, BadBranchShape::ValidConst); };
+            spec.branches.push_back(std::move(branch));
+            NodeBuilder node = switch_node(std::move(meta), std::move(spec));
+            node.checkpoint_identity({.component = "direct", .id = "sw0", .signature = "manual"});
+            GraphBuilder graph_builder;
+            graph_builder.add_node(std::move(node));
+            GraphExecutorBuilder exec_builder;
+            exec_builder.graph_builder(std::move(graph_builder)).start_time(MIN_ST).end_time(MIN_ST + MIN_TD);
+            auto executor = exec_builder.make_executor();
+            auto graph = executor.view().graph();
+            graph.start(MIN_ST);
+            GraphCheckpointCoordinator coordinator{GraphCheckpointSelection::whole_graph()};
+            CHECK_THROWS_WITH(coordinator.capture(graph),
+                              Catch::Matchers::ContainsSubstring("checkpoint_signature"));
+            graph.stop(MIN_ST);
+        }
+    }
 }

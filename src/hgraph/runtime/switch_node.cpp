@@ -1,9 +1,11 @@
 #include <hgraph/runtime/nested_bindings.h>
 #include <hgraph/runtime/switch_node.h>
+#include <hgraph/types/graph_wiring.h>
 #include <hgraph/util/scope.h>
 
 #include "../types/time_series/ts_data/ownership.h"
 #include "checkpoint_signature.h"
+#include "deferred_composition.h"
 #include "nested_output_writer.h"
 
 #include <algorithm>
@@ -343,69 +345,161 @@ void switch_teardown(const NodeView &view, const SwitchNodeContext &context,
   storage.active_spec = nullptr;
 }
 
-struct SwitchCompositionCapture {
-  GlobalState state{};
-  GlobalStateView source{};
-  std::unordered_set<std::string> accessed{};
-};
-
-void capture_switch_composition_access(void *raw, std::string_view key) {
-  auto &capture = *static_cast<SwitchCompositionCapture *>(raw);
-  if (!capture.accessed.emplace(key).second) {
-    return;
-  }
-  const auto original = capture.source.get(key);
-  if (original.has_value()) {
-    capture.state.view().set(key, original);
-  }
-}
-
-void reject_switch_composition_aggregate(void *) {
-  throw std::invalid_argument(
-      "deferred switch composition: aggregate GlobalState reads "
-      "(size/as_value/is_prepared/copy_from) cannot be checkpointed; "
-      "use keyed reads so recovery can capture them");
-}
-
-[[nodiscard]] SingleNestedGraphNodeSpec compose_switch_branch(
-    const NodeView &view, const SwitchBranch &branch, SwitchNodeStorage &storage,
-    std::size_t slot, const Value *restored_state = nullptr) {
+[[nodiscard]] runtime_detail::DeferredCompositionResult compose_switch_branch(
+    const NodeView &view, const SwitchBranch &branch,
+    const Value *restored_state = nullptr) {
   if (!branch.compose) {
     if (restored_state != nullptr && restored_state->has_value()) {
       throw std::invalid_argument(
           "component checkpoint: precompiled switch child has unexpected composition state");
     }
-    storage.composition_states[slot] = Value{};
-    return branch.spec;
+    return runtime_detail::DeferredCompositionResult{
+        .spec = branch.spec,
+        .composition_state = Value{},
+    };
   }
-  if (restored_state != nullptr) {
-    if (!restored_state->has_value() || !restored_state->view().is_map()) {
-      throw std::invalid_argument(
-          "component checkpoint: deferred switch child requires a composition-state map");
-    }
-    Value saved{restored_state->view()};
-    GlobalState state;
-    const auto saved_map = saved.view().as_map();
-    for (const auto [key, boxed] : saved_map) {
-      state.view().set(key.checked_as<Str>(), boxed.as_any().get());
-    }
-    storage.composition_states[slot] = Value{state.as_value()};
-    auto spec = branch.compose(state.view());
-    for (const auto &[key, binding] : spec.prepared_global_entries) {
-      static_cast<void>(view.graph().global_state().prepare(key, binding));
-    }
-    return spec;
+  return runtime_detail::compose_deferred_child(view, branch.compose, "switch",
+                                                restored_state);
+}
+
+void validate_switch_branch_spec(const NodeTypeMetaData &meta,
+                                 const SwitchNodeSpec &node_spec,
+                                 const SwitchBranch &branch,
+                                 const SingleNestedGraphNodeSpec &spec) {
+  const bool has_output = meta.output_schema != nullptr;
+  if (spec.output_binding.has_value() != has_output) {
+    throw std::invalid_argument(
+        "switch_node branch output binding must be present exactly when the "
+        "node has an output schema");
   }
 
-  SwitchCompositionCapture capture{.source = view.graph().global_state()};
-  GlobalStateAccessObserver observer{
-      .context = &capture,
-      .on_access = &capture_switch_composition_access,
-      .on_aggregate = &reject_switch_composition_aggregate,
-  };
-  auto spec = branch.compose(capture.source.with_access_observer(&observer));
-  storage.composition_states[slot] = Value{capture.state.as_value()};
-  return spec;
+  const std::size_t child_node_count = spec.graph_builder.node_count();
+  if (spec.output_binding.has_value()) {
+    const auto &binding = *spec.output_binding;
+    if (binding.kind != NestedGraphOutputBinding::Kind::ChildOutput) {
+      throw std::invalid_argument(
+          "switch_node branches must terminate at a child output");
+    }
+    if (!binding.target_path.empty()) {
+      throw std::invalid_argument(
+          "switch_node currently supports forwarding only at the output root");
+    }
+    if (binding.source.node >= child_node_count) {
+      throw std::invalid_argument(
+          "switch_node branch output source node is out of range");
+    }
+    const NodeTypeMetaData *terminal_meta =
+        spec.graph_builder.nodes()[binding.source.node].type().schema();
+    const TSValueTypeMetaData *terminal_schema =
+        terminal_meta != nullptr
+            ? runtime_detail::walk_schema_path(terminal_meta->output_schema,
+                                               binding.source.path, true)
+            : nullptr;
+    if (terminal_schema == nullptr) {
+      throw std::invalid_argument(
+          "switch_node branch output binding does not resolve to an output schema");
+    }
+    if (node_spec.output_mode == SwitchOutputMode::RefCopy &&
+        spec.output_terminal_is_reference &&
+        terminal_schema->referenced_ts() == nullptr) {
+      throw std::invalid_argument(
+          "switch_node branch reference output terminal must have a REF schema");
+    }
+    const auto output_compatible = [](const TSValueTypeMetaData *expected,
+                                      const TSValueTypeMetaData *actual) {
+      return expected == nullptr ||
+             time_series_schema_equivalent(expected, actual) ||
+             time_series_value_equivalent(expected, actual);
+    };
+    if (branch.compose && branch.deferred_output_schema != nullptr &&
+        !output_compatible(branch.deferred_output_schema, terminal_schema)) {
+      throw std::invalid_argument(
+          "switch_node branch output schema differs from its declared deferred boundary");
+    }
+    if (!output_compatible(meta.output_schema, terminal_schema)) {
+      throw std::invalid_argument(
+          "switch_node branch output schema is incompatible with the switch output");
+    }
+  }
+
+  for (const NestedGraphInputBinding &binding : spec.input_bindings) {
+    if (binding.source_path.empty()) {
+      throw std::invalid_argument(
+          "switch_node branch input binding requires a source path");
+    }
+    const TSValueTypeMetaData *source_schema =
+        runtime_detail::walk_input_source_schema_path(meta.input_schema,
+                                                      binding.source_path);
+    if (source_schema == nullptr) {
+      throw std::invalid_argument(
+          "switch_node branch input binding source path is out of range");
+    }
+    if (binding.target.node >= child_node_count) {
+      throw std::invalid_argument(
+          "switch_node branch input target node is out of range");
+    }
+    const NodeTypeMetaData *target_meta =
+        spec.graph_builder.nodes()[binding.target.node].type().schema();
+    const TSValueTypeMetaData *target_schema =
+        target_meta != nullptr
+            ? runtime_detail::walk_schema_path(target_meta->input_schema,
+                                               binding.target.path, false)
+            : nullptr;
+    if (target_schema == nullptr) {
+      throw std::invalid_argument(
+          "switch_node branch input binding target path is out of range");
+    }
+    if (binding.source_view_schema != nullptr &&
+        binding.source_view_schema->kind != TSTypeKind::SIGNAL &&
+        !TSOutput::binding_compatible(source_schema, *binding.source_view_schema)) {
+      throw std::invalid_argument(
+          "switch_node branch input binding declared source view is incompatible with the switch input");
+    }
+    const TSValueTypeMetaData *effective_source =
+        binding.source_view_schema != nullptr ? binding.source_view_schema
+                                              : source_schema;
+    if (!graph_wiring_detail::input_binds_output_schema(target_schema,
+                                                        effective_source)) {
+      throw std::invalid_argument(
+          "switch_node branch input binding source schema is incompatible with target input");
+    }
+    if (branch.compose && !branch.deferred_input_schemas.empty()) {
+      const std::size_t offset = branch.takes_key ? 0U : 1U;
+      if (binding.source_path[0] < offset ||
+          binding.source_path[0] - offset >= branch.deferred_input_schemas.size()) {
+        throw std::invalid_argument(
+            "switch_node branch input binding source ordinal is outside its declared deferred boundary");
+      }
+      const TSValueTypeMetaData *declared_root =
+          branch.deferred_input_schemas[binding.source_path[0] - offset];
+      if (declared_root != nullptr) {
+        const TSValueTypeMetaData *declared_source =
+            runtime_detail::walk_input_source_schema_path(
+                declared_root, std::span<const std::size_t>{binding.source_path}.subspan(1));
+        if (declared_source == nullptr ||
+            !graph_wiring_detail::input_binds_output_schema(target_schema,
+                                                            declared_source)) {
+          throw std::invalid_argument(
+              "switch_node branch input binding violates its declared deferred input boundary");
+        }
+      }
+    }
+  }
+}
+
+void validate_switch_checkpoint_mode(const SwitchNodeContext &context) {
+  for (const SwitchBranch &branch : context.spec.branches) {
+    if (branch.compose && branch.checkpoint_signature.empty()) {
+      throw std::invalid_argument(
+          "component checkpoint: deferred switch branch requires a stable checkpoint_signature");
+    }
+  }
+  if (context.spec.default_branch.has_value() &&
+      context.spec.default_branch->compose &&
+      context.spec.default_branch->checkpoint_signature.empty()) {
+    throw std::invalid_argument(
+        "component checkpoint: deferred switch branch requires a stable checkpoint_signature");
+  }
 }
 
 void activate_branch(const NodeView &view, const SwitchNodeContext &context,
@@ -423,9 +517,15 @@ void activate_branch(const NodeView &view, const SwitchNodeContext &context,
     throw std::logic_error(
         "switch_ previous graph does not occupy the reusable slot");
   }
+  auto composed = compose_switch_branch(view, branch);
+  if (branch.compose) {
+    validate_switch_branch_spec(*view.schema(), context.spec, branch,
+                                composed.spec);
+  }
   storage.graphs[next_slot] = GraphValue{};
   storage.previous_slot.reset();
-  storage.specs[next_slot] = compose_switch_branch(view, branch, storage, next_slot);
+  storage.specs[next_slot] = std::move(composed.spec);
+  storage.composition_states[next_slot] = std::move(composed.composition_state);
   const auto &spec = storage.specs[next_slot];
   storage.graphs[next_slot] = branch.compose
       ? spec.graph_builder.make_nested_graph(view.pointer())
@@ -561,6 +661,9 @@ void switch_node_stop(const NodeView &view, DateTime evaluation_time) {
 [[nodiscard]] NodeCheckpointState capture_switch_checkpoint(
     const NodeView &view, const CaptureGraphCheckpoint &capture_graph) {
   auto typed = view.as<SwitchNodeView>();
+  const auto &context =
+      *static_cast<const SwitchNodeContext *>(typed.internal_context());
+  validate_switch_checkpoint_mode(context);
   auto &storage = *MemoryUtils::cast<SwitchNodeStorage>(typed.internal_storage());
   NodeCheckpointState image;
   if (!storage.active_slot.has_value()) {
@@ -587,7 +690,6 @@ void switch_node_stop(const NodeView &view, DateTime evaluation_time) {
     throw std::logic_error("component checkpoint: switch child capture returned an empty image");
   }
   image.children.push_back(std::move(child));
-  const auto &context = *static_cast<const SwitchNodeContext *>(typed.internal_context());
   if (context.spec.output_mode == SwitchOutputMode::Forwarding) {
     image.endpoints.push_back(view.output(view.graph().evaluation_time()).checkpoint_forwarding());
   }
@@ -602,6 +704,7 @@ void prepare_switch_checkpoint(const NodeView &view, const NodeCheckpointState &
   auto typed = view.as<SwitchNodeView>();
   const auto &context =
       *static_cast<const SwitchNodeContext *>(typed.internal_context());
+  validate_switch_checkpoint_mode(context);
   auto &storage = *MemoryUtils::cast<SwitchNodeStorage>(typed.internal_storage());
   if (storage.active_slot.has_value() || storage.graphs[0].has_value() ||
       storage.graphs[1].has_value()) {
@@ -632,8 +735,14 @@ void prepare_switch_checkpoint(const NodeView &view, const NodeCheckpointState &
   if (branch == nullptr) {
     throw std::invalid_argument("component checkpoint: switch saved key has no registered branch");
   }
-  storage.specs[saved.slot] =
-      compose_switch_branch(view, *branch, storage, saved.slot, &image.payload);
+  auto composed = compose_switch_branch(view, *branch, &image.payload);
+  if (branch->compose) {
+    validate_switch_branch_spec(*view.schema(), context.spec, *branch,
+                                composed.spec);
+    runtime_detail::apply_deferred_prepared_entries(view, composed.spec);
+  }
+  storage.specs[saved.slot] = std::move(composed.spec);
+  storage.composition_states[saved.slot] = std::move(composed.composition_state);
   const auto &spec = storage.specs[saved.slot];
   storage.graphs[saved.slot] = branch->compose
       ? spec.graph_builder.make_nested_graph(view.pointer())
@@ -692,6 +801,7 @@ void start_restored_switch(const NodeView &view, DateTime time) {
 [[nodiscard]] std::string switch_checkpoint_signature(const NodeBuilder &builder) {
   const auto &context = *static_cast<const SwitchNodeContext *>(
       builder.type().ops_ref().extended_view_context);
+  validate_switch_checkpoint_mode(context);
   manifest::CanonicalWriter signature;
   signature.varint(2);
   signature.varint(static_cast<std::uint8_t>(context.spec.output_mode));
@@ -802,8 +912,16 @@ NodeBuilder switch_node(NodeTypeMetaData meta, SwitchNodeSpec spec) {
   if (spec.branches.empty() && !spec.default_branch.has_value()) {
     throw std::invalid_argument("switch_node requires at least one branch");
   }
+  if (meta.input_schema == nullptr || meta.input_schema->kind != TSTypeKind::TSB ||
+      meta.input_schema->field_count() == 0) {
+    throw std::invalid_argument("switch_node requires a non-empty TSB input schema");
+  }
 
   const auto validate_branch = [&](const SwitchBranch &branch) {
+    if (branch.deferred && !branch.compose) {
+      throw std::invalid_argument(
+          "switch_node deferred branch requires a compose callback");
+    }
     const bool has_output = branch.compose
         ? branch.deferred_output_schema != nullptr
         : branch.spec.output_binding.has_value();
@@ -812,10 +930,16 @@ NodeBuilder switch_node(NodeTypeMetaData meta, SwitchNodeSpec spec) {
           "switch_node branches must all produce an output exactly when the "
           "node has an output schema");
     }
-    if (!branch.compose && branch.spec.output_binding.has_value() &&
-        !branch.spec.output_binding->target_path.empty()) {
+    if (branch.compose && meta.output_schema != nullptr &&
+        !time_series_schema_equivalent(meta.output_schema,
+                                       branch.deferred_output_schema) &&
+        !time_series_value_equivalent(meta.output_schema,
+                                      branch.deferred_output_schema)) {
       throw std::invalid_argument(
-          "switch_node currently supports forwarding only at the output root");
+          "switch_node deferred output schema is incompatible with the switch output");
+    }
+    if (!branch.compose) {
+      validate_switch_branch_spec(meta, spec, branch, branch.spec);
     }
   };
   for (const SwitchBranch &branch : spec.branches) {
