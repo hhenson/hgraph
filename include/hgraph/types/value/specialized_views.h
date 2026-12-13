@@ -889,14 +889,13 @@ namespace hgraph
 
         [[nodiscard]] const ValueView at(const ValueView &key) const
         {
-            if (!key_compatible(key)) { throw std::out_of_range("MapView::at: key not present"); }
-            if (ops_->value_view_at != nullptr)
+            if (ops_->value_view_at != nullptr && key_compatible(key))
             {
                 auto view = ops_->value_view_at(ops_->context, data(), key.data());
-                if (!view.bound()) { throw std::out_of_range("MapView::at: key not present"); }
+                if (view.data() == nullptr && !contains(key)) { throw std::out_of_range("MapView::at: key not present"); }
                 return view;
             }
-            const void *found = ops_->value_at(ops_->context, data(), key.data());
+            const void *found = key_compatible(key) ? ops_->value_at(ops_->context, data(), key.data()) : nullptr;
             if (found == nullptr && !contains(key)) { throw std::out_of_range("MapView::at: key not present"); }
             return ValueView{ops_->value_binding(ops_->context, data()), found};
         }

@@ -203,7 +203,7 @@ TSW intentionally uses ``all_valid`` for minimum-window readiness instead.
     owned Input selects the corresponding physical plan under a read-only
     role, while peered positions select target-link storage and ops.
     ``TS_DATA_OPS_ABI_VERSION`` is 31. Rebuild native extensions against TS
-    ABI 31 and value ABI 12. The new ``current_delta_view_impl`` hook supports
+    ABI 31 and value ABI 13. The new ``current_delta_view_impl`` hook supports
     ``TSDataView::current_delta_value()``. It projects all present children
     recursively, independent of the tick clock. The view borrows producer
     storage and follows the same lifetime rules as the producer delta.
@@ -990,6 +990,16 @@ delta where each field projects to the matching child's delta if that
 child also modified at ``t``; unmodified fields are typed-null. For
 fixed ``TSL`` it exposes the list delta. Its modified map projects valid child
 updates, its removed set projects cleared positions, and its size field is absent.
+
+On a non-peered ``TSInput`` the slots of one fixed ``TSL`` can have different
+endpoint topologies (one index peered, another assembled or local), so the
+modified map has no single value layout. Each slot's delta is read through
+that slot's own binding: the map installs ``MapValueOps::value_view_at``, and
+``MapView::at``, iteration and the raw ``value_at`` all return the slot's own
+delta view (``input_child_delta_view``). A lookup borrows the slot's memory;
+it owns and copies nothing, and a later lookup cannot disturb an earlier one.
+``value_binding`` names slot 0's binding and pairs with ``value_at`` only for
+slots of that layout (hgraph#2148).
 
 Projecting a child stores a ``TSParentLink`` in the child node's
 tracking region. The link records the immediate parent storage-type/data

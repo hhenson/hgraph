@@ -368,11 +368,13 @@ TEST_CASE("value ops discriminator has a fixed byte ABI at offset zero")
     // nowhere near the value layer. Bump it deliberately, and bump
     // VALUE_OPS_ABI_VERSION with it so the mismatch is refused at load.
     // ABI 10 adds clear_element to IndexedValueOps and shifts derived tables.
-    static_assert(VALUE_OPS_ABI_VERSION == 12);
-    static_assert(sizeof(MapValueOps) == sizeof(IndexedValueOps) + 10 * sizeof(void *),
-                  "MapValueOps changed shape: update the value ABI ledger");
+    // ABI 12 adds value_view_at to MapValueOps and shifts MutableMapValueOps.
+    // ABI 13 adds value_view_at_index to the same table.
+    static_assert(VALUE_OPS_ABI_VERSION == 13);
     static_assert(sizeof(IndexedValueOps) == 248,
                   "IndexedValueOps changed shape: bump VALUE_OPS_ABI_VERSION and this size");
+    static_assert(sizeof(MapValueOps) == 328,
+                  "MapValueOps changed shape: bump VALUE_OPS_ABI_VERSION and this size");
 
     // Pinning the version alone does NOT catch the failure it exists for.
     // Removing format_string_impl and repr_string_impl shifted every slot
