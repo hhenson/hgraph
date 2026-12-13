@@ -71,7 +71,12 @@ def test_a_failed_runner_setup_still_removes_the_scope():
     scope is entered. Leaking it there would hand the next run a contaminated
     state -- the very thing this change removes.
     """
+    import logging
     from hgraph._wiring._runner import GraphConfiguration, evaluate_graph
+    from hgraph._wiring._state import (
+        _GRAPH_LOGGER_FORMATTER_KEY,
+        _GRAPH_LOGGER_KEY,
+    )
 
     @hg.graph
     def g(ts: TS[int]) -> TS[int]:
@@ -83,3 +88,89 @@ def test_a_failed_runner_setup_still_removes_the_scope():
     assert not _thread_local_has_state(), (
         "a failure during runner setup must still close the scope"
     )
+
+    # hgraph#2046: inside a caller-owned GlobalState, a failed logger setup
+    # must restore both logger and formatter entries and preserve whether each
+    # key was originally present.
+    existing_logger = logging.getLogger("hgraph.test.existing_logger")
+    run_logger = logging.getLogger("hgraph.test.failed_setup_logger")
+    existing_formatter = lambda level, msg, *args: msg
+    run_formatter = lambda level, msg, *args: f"run:{msg}"
+
+    # Pre-existing logger and formatter: preserved whether the failing config
+    # omits logger_formatter (popping the key) or supplies one (overwriting it).
+    with hg.GlobalState() as state:
+        state[_GRAPH_LOGGER_KEY] = existing_logger
+        state[_GRAPH_LOGGER_FORMATTER_KEY] = existing_formatter
+        for formatter in (None, run_formatter):
+            with pytest.raises(TypeError):
+                evaluate_graph(
+                    g,
+                    GraphConfiguration(
+                        graph_logger=run_logger,
+                        default_log_level=object(),
+                        logger_formatter=formatter,
+                    ),
+                    [1],
+                )
+            assert hg.GlobalState.instance() is state
+            assert _GRAPH_LOGGER_KEY in state
+            assert state[_GRAPH_LOGGER_KEY] is existing_logger
+            assert _GRAPH_LOGGER_FORMATTER_KEY in state
+            assert state[_GRAPH_LOGGER_FORMATTER_KEY] is existing_formatter
+    assert not _thread_local_has_state()
+
+    # Absent entries stay absent after setup failure, whether or not the
+    # failing config supplied a formatter.
+    with hg.GlobalState() as state:
+        for formatter in (None, run_formatter):
+            with pytest.raises(TypeError):
+                evaluate_graph(
+                    g,
+                    GraphConfiguration(
+                        graph_logger=run_logger,
+                        default_log_level=object(),
+                        logger_formatter=formatter,
+                    ),
+                    [1],
+                )
+            assert hg.GlobalState.instance() is state
+            assert _GRAPH_LOGGER_KEY not in state
+            assert _GRAPH_LOGGER_FORMATTER_KEY not in state
+    assert not _thread_local_has_state()
+
+    # Mixed presence: only logger pre-existing, formatter absent.
+    with hg.GlobalState() as state:
+        state[_GRAPH_LOGGER_KEY] = existing_logger
+        with pytest.raises(TypeError):
+            evaluate_graph(
+                g,
+                GraphConfiguration(
+                    graph_logger=run_logger,
+                    default_log_level=object(),
+                    logger_formatter=run_formatter,
+                ),
+                [1],
+            )
+        assert _GRAPH_LOGGER_KEY in state
+        assert state[_GRAPH_LOGGER_KEY] is existing_logger
+        assert _GRAPH_LOGGER_FORMATTER_KEY not in state
+    assert not _thread_local_has_state()
+
+    # Mixed presence: logger absent, only formatter pre-existing.
+    with hg.GlobalState() as state:
+        state[_GRAPH_LOGGER_FORMATTER_KEY] = existing_formatter
+        with pytest.raises(TypeError):
+            evaluate_graph(
+                g,
+                GraphConfiguration(
+                    graph_logger=run_logger,
+                    default_log_level=object(),
+                    logger_formatter=None,
+                ),
+                [1],
+            )
+        assert _GRAPH_LOGGER_KEY not in state
+        assert _GRAPH_LOGGER_FORMATTER_KEY in state
+        assert state[_GRAPH_LOGGER_FORMATTER_KEY] is existing_formatter
+    assert not _thread_local_has_state()

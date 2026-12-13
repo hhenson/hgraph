@@ -318,23 +318,12 @@ def _evaluate_graph(graph_fn, config, args, kwargs):
     # outlive the run that needed it (see _global_state_scope).
     _gs_scope = _global_state_scope()
     state = _gs_scope.__enter__()
-    # Setup between here and the try below can raise -- config.graph_logger
-    # .setLevel() rejects a bad level, for one -- and the scope must not be
-    # left open when it does, or the next run inherits a contaminated state.
-    try:
-        missing = object()
-        previous_logger = state.get(_GRAPH_LOGGER_KEY, missing)
-        previous_formatter = state.get(_GRAPH_LOGGER_FORMATTER_KEY, missing)
-        previous_start_time = state.get("__start_time__", missing)
-        state[_GRAPH_LOGGER_KEY] = config.graph_logger
-        if config.logger_formatter is None:
-            state.pop(_GRAPH_LOGGER_FORMATTER_KEY, None)
-        else:
-            state[_GRAPH_LOGGER_FORMATTER_KEY] = config.logger_formatter
-        config.graph_logger.setLevel(config.default_log_level)
-    except BaseException:
-        _gs_scope.__exit__(None, None, None)
-        raise
+    missing = object()
+    previous_logger = missing
+    previous_formatter = missing
+    previous_start_time = missing
+    restore_logger_state = False
+    restore_start_time = False
     w = None
     wiring_pushed = False
     wiring_lock_held = False
@@ -350,6 +339,19 @@ def _evaluate_graph(graph_fn, config, args, kwargs):
             wiring_lock_held = False
 
     try:
+        # Setup can raise -- config.graph_logger.setLevel() rejects a bad
+        # level, for one -- so both state entries and the scope guard must
+        # unwind cleanly on failure as well as on normal completion.
+        previous_logger = state.get(_GRAPH_LOGGER_KEY, missing)
+        previous_formatter = state.get(_GRAPH_LOGGER_FORMATTER_KEY, missing)
+        restore_logger_state = True
+        state[_GRAPH_LOGGER_KEY] = config.graph_logger
+        if config.logger_formatter is None:
+            state.pop(_GRAPH_LOGGER_FORMATTER_KEY, None)
+        else:
+            state[_GRAPH_LOGGER_FORMATTER_KEY] = config.logger_formatter
+        config.graph_logger.setLevel(config.default_log_level)
+
         _wiring_lock.acquire()
         wiring_lock_held = True
         realtime = config.run_mode == EvaluationMode.REAL_TIME
@@ -359,6 +361,8 @@ def _evaluate_graph(graph_fn, config, args, kwargs):
         _wiring_stack.append(w)
         wiring_pushed = True
         wiring_started = time.perf_counter()
+        previous_start_time = state.get("__start_time__", missing)
+        restore_start_time = True
         # Python-readable mirror of the run start (the C++ run bounds have no
         # wiring-time getter), exactly as eval_node publishes it: start-time-
         # aware wiring — the DATA_FRAME replay overloads' upstream
@@ -395,30 +399,34 @@ def _evaluate_graph(graph_fn, config, args, kwargs):
                     cleanup_on_error=config.cleanup_on_error,
                     _on_prepared=wiring_prepared)
     finally:
-        if w is not None:
-            for line in w.wiring_trace_lines():
-                print(line)
-            w._release_seed_context()
-        if wiring_pushed:
-            _wiring_stack.pop()
-        if wiring_lock_held:
-            _wiring_lock.release()
-        if previous_logger is missing:
-            state.pop(_GRAPH_LOGGER_KEY, None)
-        else:
-            state[_GRAPH_LOGGER_KEY] = previous_logger
-        if previous_formatter is missing:
-            state.pop(_GRAPH_LOGGER_FORMATTER_KEY, None)
-        else:
-            state[_GRAPH_LOGGER_FORMATTER_KEY] = previous_formatter
-        # Restore the enclosing run's start mirror (a nested evaluate_graph
-        # during an outer wiring must not leak its bound into replay wired
-        # later by the outer graph).
-        if previous_start_time is missing:
-            state.pop("__start_time__", None)
-        else:
-            state["__start_time__"] = previous_start_time
-        _gs_scope.__exit__(None, None, None)
+        try:
+            if w is not None:
+                for line in w.wiring_trace_lines():
+                    print(line)
+                w._release_seed_context()
+            if wiring_pushed:
+                _wiring_stack.pop()
+            if wiring_lock_held:
+                _wiring_lock.release()
+            if restore_logger_state:
+                if previous_logger is missing:
+                    state.pop(_GRAPH_LOGGER_KEY, None)
+                else:
+                    state[_GRAPH_LOGGER_KEY] = previous_logger
+                if previous_formatter is missing:
+                    state.pop(_GRAPH_LOGGER_FORMATTER_KEY, None)
+                else:
+                    state[_GRAPH_LOGGER_FORMATTER_KEY] = previous_formatter
+            if restore_start_time:
+                # Restore the enclosing run's start mirror (a nested evaluate_graph
+                # during an outer wiring must not leak its bound into replay wired
+                # later by the outer graph).
+                if previous_start_time is missing:
+                    state.pop("__start_time__", None)
+                else:
+                    state["__start_time__"] = previous_start_time
+        finally:
+            _gs_scope.__exit__(None, None, None)
     if profiler is not None:
         _log_evaluation_profile(config.graph_logger, profiler.snapshot())
     if out is None:

@@ -30,6 +30,7 @@ namespace hgraph::python_bridge
     {
         if (result.ptr == nullptr)
         {
+            if (PyErr_Occurred() != nullptr) { throw nb::python_error(); }
             throw std::logic_error("a Python conversion slot returned no object and no error");
         }
         return nb::steal(nb::handle{result.ptr});
