@@ -2473,8 +2473,8 @@ namespace hgraph
 
             if (endpoint_schema.is_peered())
             {
-                const auto &ops = target_link_ops_for(endpoint_schema, root_plan, storage_offset);
                 const auto role = storage_role == TypeRole::Output ? TypeRole::Output : TypeRole::Input;
+                const auto &ops = target_link_ops_for(endpoint_schema, root_plan, storage_offset, role);
                 const auto label = schema->kind == TSTypeKind::TSS ? ts_labels::target_label(ts_labels::Family::TSS)
                                  : schema->kind == TSTypeKind::TSD ? ts_labels::target_label(ts_labels::Family::TSD)
                                  : dynamic_list ? ts_labels::target_label(ts_labels::Family::TSLDynamic)
