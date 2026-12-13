@@ -2,12 +2,12 @@
 
 #include <hgraph/types/time_series/ts_data/base_view.h>
 #include <hgraph/types/value/container_ops.h>
-#include <hgraph/types/value/compact_storage.h>
 
 namespace hgraph::ts_data_detail
 {
-    // One per interned producer layout. All three surfaces borrow the same
-    // producer address. Only the immutable empty removal set lives here.
+    // One per interned producer layout. Every surface, including the empty
+    // removal set, borrows the producer address. Layouts may outlive the
+    // value registry, so their teardown must never destroy typed storage.
     struct CurrentDeltaProjection
     {
         using IndexKey = const std::int64_t &(*)(const void *, const void *, std::size_t);
@@ -25,10 +25,10 @@ namespace hgraph::ts_data_detail
         TSRoleTypeRef producer_type{};
         IndexedValueOps bundle_ops{};
         MapValueOps map_ops{};
-        SetValueOps keys_ops{};
+        SetValueOps keys_ops{}, removed_ops{};
         ValueTypeRef binding{}, map_binding{}, keys_binding{};
         ValueTypeRef owner{}, map_owner{}, keys_owner{}, key_type{};
-        SetStorage empty_removed{};
+        ValueTypeRef removed_binding{};
         IndexKey index_key{};
         ListSize list_size{};
     };

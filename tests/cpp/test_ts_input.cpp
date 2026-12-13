@@ -264,6 +264,8 @@ TEST_CASE("erased TSData and target-link contexts rebuild after registry reset")
             }
             REQUIRE(set_root.as_set().contains(key.view()));
             REQUIRE(dict_root.as_dict().contains(key.view()));
+            REQUIRE(set_root.current_delta_value().as_bundle().at("removed").as_set().empty());
+            REQUIRE(dict_root.current_delta_value().as_bundle().at("modified").as_map().at(key.view()).equals(value.view()));
             REQUIRE(dynamic_list_root.schema() == dynamic_list);
             REQUIRE(size_window_root.as_window().back().checked_as<std::int32_t>() == 42);
             REQUIRE(time_window_root.as_window().back().checked_as<std::int32_t>() == 42);

@@ -2453,6 +2453,7 @@ TEST_CASE("Producer current delta projects sparse nested collections without cop
         const auto set_delta = keys.current_delta_value().as_bundle();
         CHECK(set_delta.at("added").as_set().contains(b.view()));
         CHECK(set_delta.at("removed").as_set().empty());
+        CHECK(Value{set_delta.at("removed")}.as_set().empty());
         static_cast<void>(entries.begin_mutation(now).at(missing.view()));
         check(dict, now);
         check(entries.key_set().base(), now);

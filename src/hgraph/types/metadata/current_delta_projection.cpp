@@ -13,7 +13,7 @@ namespace hgraph::ts_data_detail
     struct CurrentDeltaOps
     {
         using Projection = CurrentDeltaProjection;
-        enum class Surface { Bundle, Map, Keys };
+        enum class Surface { Bundle, Map, Keys, Removed };
 
         static const Projection &self(const void *c) { return *static_cast<const Projection *>(c); }
 
@@ -26,13 +26,13 @@ namespace hgraph::ts_data_detail
         {
             const auto &p = self(c);
             if (i == 0) return TSDataView{p.producer_type, m}.value();
-            return {p.keys_owner, &p.empty_removed};
+            return {p.removed_binding, m};
         }
 
         static ValueView map_field(const void *c, const void *m, std::size_t i)
         {
             const auto &p = self(c);
-            if (i == 0) return {p.keys_owner, &p.empty_removed};
+            if (i == 0) return {p.removed_binding, m};
             if (i == 1) return {p.map_binding, m};
             return {p.key_type, p.list_size ? p.list_size(m) : nullptr};
         }
@@ -140,7 +140,8 @@ namespace hgraph::ts_data_detail
             if (a == b) return true;
             if (!a || !b) return false;
             const auto &p = self(c);
-            if constexpr (S == Surface::Bundle)
+            if constexpr (S == Surface::Removed) return true;
+            else if constexpr (S == Surface::Bundle)
             {
                 auto right = fields(c, b).begin();
                 for (const auto &field : fields(c, a))
@@ -181,7 +182,7 @@ namespace hgraph::ts_data_detail
                 for (const auto &[k, v] : self(c).map_ops.make_kv_range(c, m))
                     seed ^= combine_hash(k.hash(), v.hash());
             }
-            else
+            else if constexpr (S == Surface::Keys)
             {
                 for (const auto &k : keys(c, m)) seed ^= k.hash();
             }
@@ -191,10 +192,11 @@ namespace hgraph::ts_data_detail
         template <Surface S> static Value own(const void *c, const void *m)
         {
             const auto &p = self(c);
-            if constexpr (S == Surface::Keys)
+            if constexpr (S == Surface::Keys || S == Surface::Removed)
             {
-                SetBuilder out{compact_element_binding(p.keys_owner)};
-                for (const auto &k : keys(c, m)) static_cast<void>(out.insert(k));
+                SetBuilder out{p.key_type};
+                if constexpr (S == Surface::Keys)
+                    for (const auto &k : keys(c, m)) static_cast<void>(out.insert(k));
                 auto storage = out.build_storage();
                 return Value{p.keys_owner, &storage, Value::AdoptStorage{}};
             }
@@ -260,14 +262,29 @@ namespace hgraph::ts_data_detail
             p.binding = intern_value_type(*p.owner.schema(), producer.checked_plan(), bundle);
         }
 
+        static void bind_removed(Projection &p)
+        {
+            p.key_type = compact_element_binding(p.keys_owner);
+            auto &set = p.removed_ops;
+            set.kind = ValueOpsKind::Set;
+            configure<Surface::Removed>(set, p);
+            set.size = [](const void *, const void *) noexcept { return std::size_t{0}; };
+            set.element_binding = [](const void *c, const void *, std::size_t) noexcept { return self(c).key_type; };
+            set.element_at = [](const void *, const void *, std::size_t) -> const void * {
+                throw std::out_of_range("current delta has no removals");
+            };
+            set.contains = [](const void *, const void *, const void *) { return false; };
+            set.make_range = [](const void *, const void *) { return Range<ValueView>{}; };
+            p.removed_binding = intern_value_type(*p.keys_owner.schema(), p.producer_type.checked_plan(), set);
+        }
+
         template <bool List> static void bind_map(Projection &p, TSRoleTypeRef producer)
         {
             bind<&map_field>(p, producer);
             const BundleBuilder bundle{p.owner};
             p.keys_owner = bundle.field_binding(0);
             p.map_owner = bundle.field_binding(1);
-            p.key_type = compact_element_binding(p.keys_owner);
-            p.empty_removed = SetBuilder{p.key_type}.build_storage();
+            bind_removed(p);
             auto &set = p.keys_ops;
             set.kind = ValueOpsKind::Set;
             configure<Surface::Keys>(set, p);
@@ -327,7 +344,7 @@ namespace hgraph::ts_data_detail
     {
         CurrentDeltaOps::bind<&CurrentDeltaOps::set_field>(*this, producer);
         keys_owner = BundleBuilder{owner}.field_binding(1);
-        empty_removed = SetBuilder{compact_element_binding(keys_owner)}.build_storage();
+        CurrentDeltaOps::bind_removed(*this);
     }
 
     void CurrentDeltaProjection::bind_dict(TSRoleTypeRef producer)
