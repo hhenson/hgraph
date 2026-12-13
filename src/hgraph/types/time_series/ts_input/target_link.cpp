@@ -1243,7 +1243,6 @@ namespace hgraph::detail
             }
         }
         if (owner != nullptr) {
-            owner->set_producer_notified(true);
             owner->record_target_modified(modified_time);
         }
         root = active_root();
@@ -1438,7 +1437,6 @@ namespace hgraph::detail
         : tracking(std::move(other.tracking)),
           last_sample_time(std::exchange(other.last_sample_time, MIN_DT)),
           state_(*this),
-          producer_notified_(std::exchange(other.producer_notified_, false)),
           structural_ops_(&structural_ops)
     {
         other.clear_declared_source_view();
@@ -1460,7 +1458,6 @@ namespace hgraph::detail
             clear_declared_source_view();
             other.clear_declared_source_view();
             last_sample_time = std::exchange(other.last_sample_time, MIN_DT);
-            producer_notified_ = std::exchange(other.producer_notified_, false);
             state_.move_from(other.state_);
             structural_ops_->resubscribe_after_move_assignment(*this);
         }
@@ -1890,7 +1887,6 @@ namespace hgraph::detail
         if (!adopts_declared_view && !state_.target.same_as(target)) { clear_declared_source_view(); }
         if (tracked) { check_forwarding_cycle(*this, target); }
         const auto previous_producer = producer_output();
-        const bool previous_producer_notified = producer_notified_;
         // A route change can happen inside the producer's own dispatch.
         // Re-registering its observers would lose the pending tick. Only
         // move the follower registration, leaving the active paths intact.
@@ -1930,10 +1926,6 @@ namespace hgraph::detail
             return false;
         }
         const auto &producer = producer_output();
-        if (previous_producer_notified && previous_producer.same_as(producer))
-        {
-            producer_notified_ = true;
-        }
         if (producer.bound()) { producer.data_view().subscribe(&state); }
         // A sampled rebind represents the source's current value at
         // modified_time. Replaying the source's historical timestamp first
@@ -2016,7 +2008,6 @@ namespace hgraph::detail
     {
         structural_ops_->detach_target(*this, retain_structural_target, modified_time);
         last_sample_time = MIN_DT;
-        producer_notified_ = false;
         unsubscribe_active_target();
         state_.unsubscribe_tracking();
         structural_ops_->detach_endpoint(*this);
@@ -2032,7 +2023,6 @@ namespace hgraph::detail
     {
         clear_declared_source_view();
         last_sample_time = MIN_DT;
-        producer_notified_ = false;
         structural_ops_->unbind_noexcept(*this);
         if (state_.active_root_node) { unsubscribe_tree_noexcept(*state_.active_root_node, state_.scheduling_notifier); }
         if (state_.tracks_key)
@@ -2097,7 +2087,6 @@ namespace hgraph::detail
 
     void TSInputTargetLinkStorage::record_target_withdrawal(DateTime modified_time)
     {
-        producer_notified_ = false;
         if (!tracking.record_modified(modified_time))
         {
             // A producer tick earlier in this cycle may already have stamped
