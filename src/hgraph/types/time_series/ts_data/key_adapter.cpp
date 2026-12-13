@@ -1874,16 +1874,22 @@ namespace hgraph
             }
 
             template <AdapterMapSurface Surface>
-            [[nodiscard]] static const void *map_value_at(const void *context, const void *memory, const void *key)
+            [[nodiscard]] static ValueView map_value_view_at(const void *context, const void *memory, const void *key)
             {
                 const ValueView key_view{ctx(context)->layout.key_binding, key};
                 const auto slot = Surface == AdapterMapSurface::Live ? find_slot(context, memory, key_view)
                                                                      : find_stored_slot(context, memory, key_view);
                 if (slot == TS_DATA_NO_CHILD_ID || !map_slot_in_surface<Surface>(context, memory, slot))
                 {
-                    return nullptr;
+                    return {};
                 }
-                return map_value_view_at_slot<Surface>(context, memory, slot).data();
+                return map_value_view_at_slot<Surface>(context, memory, slot);
+            }
+
+            template <AdapterMapSurface Surface>
+            [[nodiscard]] static const void *map_value_at(const void *context, const void *memory, const void *key)
+            {
+                return map_value_view_at<Surface>(context, memory, key).data();
             }
 
             template <AdapterMapSurface Surface>
@@ -2066,6 +2072,7 @@ namespace hgraph
                     &map_values_range<Surface>,
                     &map_kv_range<Surface>,
                     &map_key_set,
+                    &map_value_view_at<Surface>,
                 };
                 if constexpr (Surface == AdapterMapSurface::Live)
                 {

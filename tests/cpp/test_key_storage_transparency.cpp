@@ -1303,6 +1303,10 @@ TEST_CASE("Forwarded map reads follow the live child layout across a switch", "[
         const auto verify = [&](const ValueView &map) {
             const auto item = map.as_map().at(lookup.view());
             REQUIRE(item.binding() == value.binding());
+            const auto *ops = specialized_view_detail::checked_map_ops(map.binding(), "forwarded map");
+            REQUIRE(ops->value_view_at != nullptr);
+            CHECK(ops->value_binding(ops->context, map.data()) == item.binding());
+            CHECK(ops->value_at(ops->context, map.data(), lookup.view().data()) == item.data());
             CHECK(item.concrete().checked_as<Int>() == value.view().concrete().checked_as<Int>());
             CHECK_NOTHROW(map.hash());
             const Value owned{map};
