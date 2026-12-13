@@ -984,7 +984,8 @@ namespace
             const auto withdrawn_input = follower.view(nullptr, move);
             CHECK_FALSE(withdrawn_input.valid());
             CHECK(withdrawn_input.modified());
-            CHECK(set_keys(withdrawn_input.as_dict().removed_keys()) == std::set<Int>{1});
+            const auto withdrawn_dict = withdrawn_input.as_dict();
+            CHECK(set_keys(withdrawn_dict.removed_keys()) == std::set<Int>{1});
 
             set_book(transient, next, 2, 20);
             inner.view(next).bind_forwarding_target_sampled(transient.view(next));
@@ -1091,7 +1092,8 @@ namespace
         const auto withdrawn_input = key_input.view(nullptr, withdrawal);
         CHECK_FALSE(withdrawn_input.valid());
         CHECK(withdrawn_input.modified());
-        CHECK(set_keys(withdrawn_input.as_set().removed_values()) == std::set<Int>{2});
+        const auto withdrawn_set = withdrawn_input.as_set();
+        CHECK(set_keys(withdrawn_set.removed_values()) == std::set<Int>{2});
     }
 
     TEST_CASE("Two moves through unpublished producers retain the first producer", "[keyed-forwarding]") {
@@ -1117,7 +1119,8 @@ namespace
         const auto withdrawn_input = follower.view(nullptr, move);
         CHECK_FALSE(withdrawn_input.valid());
         CHECK(withdrawn_input.modified());
-        CHECK(set_keys(withdrawn_input.as_dict().removed_keys()) == std::set<Int>{1});
+        const auto withdrawn_dict = withdrawn_input.as_dict();
+        CHECK(set_keys(withdrawn_dict.removed_keys()) == std::set<Int>{1});
     }
 
     struct KeyedSwitchChain
