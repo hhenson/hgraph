@@ -1384,6 +1384,117 @@ TEST_CASE("Sampled dictionary refuses a projection before it can truncate a chil
     check_forwarding_refusal(link.view(now), ts_type<TSD<Int, TSS<Int>>>());
 }
 
+TEST_CASE("Dictionary proxies refuse key projections over forwarding links", "[key_storage_transparency]")
+{
+    const auto refuse = [](const TSOutputView &link, const TSOutputView &source,
+                           const TSValueTypeMetaData *requested) {
+        const auto target = link.forwarding_target();
+        const auto observers = link.data_view().observer_count();
+        const auto alternatives = [&] {
+            std::size_t count = 0;
+            link.output()->visit_checkpoint_alternative_endpoints([&](const auto &, const auto &entry) {
+                if (entry.path.empty()) { ++count; }
+            });
+            return count;
+        };
+        const auto before = alternatives();
+        if (source.handle().same_as(link.handle())) { REQUIRE(before == 0); }
+        try
+        {
+            static_cast<void>(source.binding_for(*requested));
+            FAIL_CHECK("Projected dictionary keys backed by a forwarding link");
+        }
+        catch (const std::invalid_argument &error)
+        {
+            CHECK_THAT(std::string{error.what()},
+                       Catch::Matchers::ContainsSubstring(std::string{source.schema()->name()}) &&
+                       Catch::Matchers::ContainsSubstring(std::string{requested->name()}) &&
+                       Catch::Matchers::ContainsSubstring("#2166"));
+        }
+        CHECK(link.forwarding_target().same_as(target));
+        CHECK(link.data_view().observer_count() == observers);
+        CHECK(alternatives() == before);
+    };
+
+    const auto sets = [&]<typename From, typename To>(bool through_proxy) {
+        using Source = TSD<From, TSS<From>>;
+        using Values = TSD<From, TSS<To>>;
+        using Both = TSD<To, TSS<To>>;
+        CAPTURE(ts_type<Source>()->name(), through_proxy);
+        TSOutput producer{ts_type<Source>()}, upstream{TSEndpointSchema::peered(ts_type<Source>())};
+        auto from = producer.view(MIN_ST);
+        const auto key = make_key_value<From>(1);
+        auto child = from.as_dict().begin_mutation(MIN_ST).at(key.view());
+        REQUIRE(child.as_set().begin_mutation(MIN_ST).add(make_key_value<From>(10).view()));
+        auto link = upstream.view(MIN_ST);
+        link.bind_forwarding_target(from);
+        const auto check = [](const TSOutputHandle &handle, const Value &lookup) {
+            const auto data = handle.data_view();
+            const auto item = data.as_dict().at(lookup.view());
+            REQUIRE(item.as_set().size() == 1);
+            REQUIRE(item.as_set().contains(make_key_value<To>(10).view()));
+        };
+        if (through_proxy)
+        {
+            const auto proxy = link.binding_for(*ts_type<Values>());
+            check(proxy, key);
+            // Reject before a removed-key iterator can reach the link through the proxy.
+            refuse(link, proxy.view(MIN_ST), ts_type<Both>());
+            check(proxy, key);
+        }
+        else { refuse(link, link, ts_type<Both>()); }
+
+        const auto local = through_proxy ? from.binding_for(*ts_type<Values>()) : from.handle();
+        check(local.view(MIN_ST).binding_for(*ts_type<Both>()), make_key_value<To>(1));
+    };
+    SECTION("Change the key after projecting the set value")
+    {
+        sets.operator()<Int, Owned<Int>>(true);
+        sets.operator()<Owned<Int>, Int>(true);
+    }
+    SECTION("Change the key and set value in one request")
+    {
+        sets.operator()<Int, Owned<Int>>(false);
+        sets.operator()<Owned<Int>, Int>(false);
+    }
+    SECTION("Change the key after dereferencing a dictionary value")
+    {
+        using Source = TSD<Int, REF<TS<Int>>>;
+        using Values = TSD<Int, TS<Int>>;
+        using Requested = TSD<Owned<Int>, TS<Int>>;
+        TSOutput scalar{ts_type<TS<Int>>()};
+        TSOutput producer{ts_type<Source>()}, upstream{TSEndpointSchema::peered(ts_type<Source>())};
+        auto from = producer.view(MIN_ST);
+        REQUIRE(scalar.view(MIN_ST).begin_mutation(MIN_ST).copy_value_from(Value{Int{42}}.view()));
+        const Value ref{TimeSeriesReference{scalar.view(MIN_ST)}};
+        from.as_dict().begin_mutation(MIN_ST).set(Value{Int{1}}.view(), ref.view());
+        auto link = upstream.view(MIN_ST);
+        link.bind_forwarding_target(from);
+        const auto proxy = link.binding_for(*ts_type<Values>());
+        refuse(link, proxy.view(MIN_ST), ts_type<Requested>());
+
+        const auto local = from.binding_for(*ts_type<Values>());
+        const auto data = local.view(MIN_ST).binding_for(*ts_type<Requested>()).data_view();
+        CHECK(data.as_dict().at(make_key_value<Owned<Int>>(1).view()).value().checked_as<Int>() == 42);
+    }
+    SECTION("Change the key while creating references to dictionary values")
+    {
+        using Source = TSD<Int, TS<Int>>;
+        using Requested = TSD<Owned<Int>, REF<TS<Int>>>;
+        TSOutput producer{ts_type<Source>()}, upstream{TSEndpointSchema::peered(ts_type<Source>())};
+        auto from = producer.view(MIN_ST);
+        from.as_dict().begin_mutation(MIN_ST).set(Value{Int{1}}.view(), Value{Int{42}}.view());
+        auto link = upstream.view(MIN_ST);
+        link.bind_forwarding_target(from);
+        refuse(link, link, ts_type<Requested>());
+
+        const auto data = from.binding_for(*ts_type<Requested>()).data_view();
+        const auto item = data.as_dict().at(make_key_value<Owned<Int>>(1).view());
+        const auto &ref = item.value().checked_as<TimeSeriesReference>();
+        CHECK(ref.target_output().view(MIN_ST).value().checked_as<Int>() == 42);
+    }
+}
+
 TEST_CASE("REF refuses a forwarding source when the designation needs a key projection", "[key_storage_transparency]")
 {
     using Source = TSS<Owned<Int>>;

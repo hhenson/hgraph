@@ -1297,11 +1297,40 @@ namespace hgraph::detail
             apply_output_to_from_ref_data(*plan.endpoint, target, source_view, modified_time);
         }
 
+        // A value proxy owns its children but delegates membership and slot
+        // traversal to its source, which may itself be another proxy.
+        [[nodiscard]] bool slot_answers_from_link(const TSDataView &data) noexcept
+        {
+            auto current = data.borrowed_ref();
+            while (current.valid())
+            {
+                if (target_link_storage(current) != nullptr) { return true; }
+                if (current.storage_type().plan() != &MemoryUtils::plan_for<TSDProxy>()) { return false; }
+                current = static_cast<const TSDProxy *>(current.data())->source_view();
+            }
+            return false;
+        }
+
+        void check_proxy_key_projection(const TSDataView &target, const TSOutputView &source)
+        {
+            // Match TSDProxy::bind's decision to adapt keys. A value-only
+            // projection can still read slot-store children of a linked TSD.
+            if (source.bound() &&
+                target.as_dict().layout().key_binding != source.data_view().as_dict().layout().key_binding &&
+                (source.forwarding() || slot_answers_from_link(source.data_view())))
+            {
+                throw std::invalid_argument("Cannot project keys from forwarding output '" +
+                                            std::string{source.schema()->name()} + "' to '" +
+                                            std::string{target.schema()->name()} + "' (#2166)");
+            }
+        }
+
         void apply_from_ref_interior_dict(const FromRefInteriorPlan &plan,
                                           const TSDataView &target,
                                           const TSOutputView &source_view,
                                           DateTime modified_time)
         {
+            check_proxy_key_projection(target, source_view);
             auto &nested = *static_cast<TSDProxy *>(const_cast<void *>(target.data()));
             if (nested.refresh_observed_source(source_view.data_view(), modified_time)) { return; }
             bind_tsd_proxy(target.borrowed_ref(), source_view.data_view().as_dict(), &from_ref_proxy_value_ops,
@@ -1774,6 +1803,7 @@ namespace hgraph::detail
                                   const TSOutputView &source_view,
                                   DateTime modified_time)
         {
+            check_proxy_key_projection(target, source_view);
             bind_tsd_proxy(target.borrowed_ref(),
                            source_view.data_view().as_dict(),
                            &to_ref_proxy_value_ops,
@@ -2223,7 +2253,7 @@ namespace hgraph::detail
     {
         // A sampled link can report removals in its previous producer's slot
         // space. A key projection needs a single slot store for the whole tick.
-        if (source.forwarding() || target_link_storage(source.data_view()) != nullptr)
+        if (source.forwarding() || slot_answers_from_link(source.data_view()))
         {
             throw std::invalid_argument("Cannot project keys from forwarding output '" +
                                         std::string{source.schema()->name()} + "' to '" +

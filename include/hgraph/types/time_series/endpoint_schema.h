@@ -121,7 +121,16 @@ namespace hgraph
      * from a slot store. A forwarding output can consume that projection,
      * but cannot serve as its source (#2166). This includes projecting keys
      * beneath a whole forwarded bundle or fixed list from a switch_, map_,
-     * component or nested graph. Static edges fail at wiring or attach.
+     * component or nested graph. A dictionary proxy can project its values
+     * while retaining the forwarded keys. It cannot project those keys
+     * itself or supply their slots to a later key projection.
+     *
+     * Binding decides whether a projection is safe. Unsupported static
+     * edges fail no later than attachment, before the first evaluation.
+     * Wiring can report the error earlier. When key layouts differ, wiring
+     * also rejects a forwarded bundle wired directly to a REF of the other
+     * layout and a forwarded root fixed list of length zero, even though
+     * binding can serve both.
      * A REF is checked at designation. It can expand a forwarded bundle or
      * fixed list when the projected leaves read slot stores.
      * Wiring and runtime binding reject differing key layouts beneath an
