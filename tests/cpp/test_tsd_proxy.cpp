@@ -1,3 +1,4 @@
+#include "current_delta_checks.h"
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
@@ -309,6 +310,8 @@ TEST_CASE("TSDProxy suspended source retains a stable readable surface")
     REQUIRE(source.view().observer_count() == source_observers + 1);
     REQUIRE(proxy_view.as_dict().slot_published(0));
 
+    current_delta_checks::check(proxy_view, t2);
+    current_delta_checks::check(proxy_view.as_dict().key_set().base(), t2);
     auto &storage = *static_cast<TSDProxy *>(const_cast<void *>(proxy_view.data()));
     storage.suspend_source();
     REQUIRE(storage.source_available());
@@ -1786,6 +1789,56 @@ TEST_CASE("TSDProxy retained map materializes graph-local keys into their owning
         auto child = proxy_view.as_dict().at(key.view());
         REQUIRE(child.begin_mutation(MIN_ST).copy_value_from(payload.view()));
         child_valid = true;
+        TSOutput peer{factory.keyed_output_type_for(schema, graph_key, child_type.as_role())};
+        auto peer_view = peer.view(MIN_ST);
+        peer_view.as_dict().begin_mutation(MIN_ST).set(key.view(), payload.view());
+        const auto peer_map = peer.data_view().current_delta_value().as_bundle().at("modified").as_map();
+        REQUIRE(peer_map.binding() == source_data.current_delta_value().as_bundle().at("modified").binding());
+        for (const auto *data : {&source_data, &proxy_view})
+        {
+            const auto delta = data->current_delta_value();
+            const auto map = delta.as_bundle().at("modified").as_map();
+            REQUIRE(map.size() == 1);
+            const auto stored = *map.keys().begin();
+            REQUIRE(stored.binding() == graph_key);
+            const auto keys = map.key_set();
+            for (const auto &indexed : {map.as_indexed_view(), keys.as_indexed_view()})
+            {
+                const auto indexed_key = indexed.at(0);
+                REQUIRE(indexed_key.binding() == graph_key);
+                CHECK(indexed_key.data() == stored.data());
+                CHECK(indexed_key.equals(key.view()));
+            }
+            REQUIRE(map.contains(stored));
+            CHECK(map.at(stored).equals(payload.view()));
+            CHECK(keys.contains(stored));
+            CHECK(map.equals(peer_map));
+            CHECK(peer_map.equals(map));
+            CHECK(map.compare(peer_map) == std::partial_ordering::equivalent);
+            const Value owned_keys{keys};
+            CHECK(owned_keys.as_set().contains(key.view()));
+            CHECK(keys.equals(owned_keys.view()));
+            CHECK(owned_keys.equals(keys));
+            current_delta_checks::check(*data, MIN_ST);
+        }
+
+        ListBuilder second_builder{element};
+        second_builder.push_back(std::int32_t{11});
+        const auto second_key = second_builder.build();
+        const Value second_payload{std::int32_t{110}};
+        TSOutput reverse{schema};
+        auto reverse_view = reverse.view(MIN_ST);
+        reverse_view.as_dict().begin_mutation(MIN_ST).set(second_key.view(), second_payload.view());
+        reverse_view.as_dict().begin_mutation(MIN_ST).set(key.view(), payload.view());
+        peer_view.as_dict().begin_mutation(MIN_ST).set(second_key.view(), second_payload.view());
+        const auto reversed = hgraph::detail::capture_current_delta(reverse.data_view(), MIN_ST);
+        const auto ordered = peer.data_view().current_delta_value();
+        CHECK(ordered.equals(reversed.view()));
+        CHECK(reversed.equals(ordered));
+        CHECK(ordered.hash() == reversed.hash());
+        peer_view.as_dict().begin_mutation(MIN_ST + MIN_TD).set(key.view(), second_payload.view());
+        CHECK_FALSE(ordered.equals(reversed.view()));
+        CHECK_FALSE(reversed.equals(ordered));
     }
     SECTION("unset child") {
         REQUIRE_FALSE(proxy_view.as_dict().at(key.view()).has_current_value());

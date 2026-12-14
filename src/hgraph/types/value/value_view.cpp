@@ -138,13 +138,45 @@ namespace hgraph
             return indexed.size() == 0 ? nullptr : indexed.at(0).binding();
         }
 
+        // A graph-local key and its owning representation can share a
+        // schema but not a memory layout. Raw lookup is only valid for
+        // matching bindings. Compare the borrowed entries directly when
+        // the layouts differ, without allocating a converted key.
+        template <typename View, typename Equal>
+        [[nodiscard]] bool equal_across_key_layouts(const View &a, const View &b,
+                                                     ValueTypeRef left, ValueTypeRef right, Equal equal)
+        {
+            if (value_owning_type(left) != value_owning_type(right)) return false;
+            // Captures preserve iteration order. Only search by content
+            // when a separately constructed collection orders keys differently.
+            auto pos = b.begin();
+            for (const auto &entry : a)
+            {
+                if (!equal(entry, *pos))
+                {
+                    auto match = b.begin();
+                    while (match != b.end() && !equal(entry, *match)) ++match;
+                    if (match == b.end()) return false;
+                }
+                ++pos;
+            }
+            return true;
+        }
+
         [[nodiscard]] bool semantic_set_equals(const ValueView &lhs, const ValueView &rhs)
         {
             const auto a = lhs.as_set();
             const auto b = rhs.as_set();
             if (a.size() != b.size()) { return false; }
             if (a.size() == 0) { return true; }
-            if (first_indexed_element_binding(lhs) != first_indexed_element_binding(rhs)) { return false; }
+            const auto left = first_indexed_element_binding(lhs);
+            const auto right = first_indexed_element_binding(rhs);
+            if (left != right)
+            {
+                return equal_across_key_layouts(a, b, left, right, [](const auto &x, const auto &y) {
+                    return x.equals(y);
+                });
+            }
 
             for (const auto key : a)
             {
@@ -169,7 +201,14 @@ namespace hgraph
             const auto b = rhs.as_map();
             if (a.size() != b.size()) { return false; }
             if (a.size() == 0) { return true; }
-            if (first_indexed_element_binding(lhs) != first_indexed_element_binding(rhs)) { return false; }
+            const auto left = first_indexed_element_binding(lhs);
+            const auto right = first_indexed_element_binding(rhs);
+            if (left != right)
+            {
+                return equal_across_key_layouts(a, b, left, right, [](const auto &x, const auto &y) {
+                    return x.first.equals(y.first) && x.second.equals(y.second);
+                });
+            }
 
             for (const auto entry : a)
             {

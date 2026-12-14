@@ -1818,6 +1818,10 @@ namespace hgraph::detail
                 .all_valid_impl             = &target_link_all_valid,
                 .value_view_impl            = &target_link_value_view,
                 .delta_view_impl            = atomic_delta ? &target_link_atomic_delta_view : &target_link_delta_view,
+                .current_delta_view_impl    = [](const void *c, const void *m) {
+                    if (!m) return ValueView{target_link_layout(c)->canonical_delta_binding, nullptr};
+                    return target_link_target_view(c, m).current_delta_value();
+                },
                 .value_memory_impl          = &target_link_value_memory,
                 .delta_memory_impl          = atomic_delta ? &target_link_atomic_delta_memory : &target_link_delta_memory,
                 .record_child_modified_impl = &target_link_record_child_modified,
@@ -1997,6 +2001,10 @@ namespace hgraph::detail
             key_set_base_ops.all_valid_impl = key_set_base_ops.has_current_value_impl;
             key_set_base_ops.value_view_impl = [](const void *c, const void *m) {
                 return target_link_key_set_producer(c, m).value();
+            };
+            key_set_base_ops.current_delta_view_impl = [](const void *c, const void *m) {
+                if (!m) return ValueView{target_link_key_set_layout(c)->canonical_delta_binding, nullptr};
+                return target_link_key_set_producer(c, m).current_delta_value();
             };
             key_set_base_ops.delta_view_impl = [](const void *c, const void *m, DateTime time) {
                 return target_link_key_set_producer(c, m).delta_value(time);

@@ -24,6 +24,7 @@
 #include <hgraph/types/primitive_types.h>
 #include <hgraph/types/python_ops.h>
 #include <hgraph/types/time_series/ts_output.h>
+#include <hgraph/types/time_series/ts_delta.h>
 #include <hgraph/types/value/value.h>
 #include <hgraph/util/date_time.h>
 
@@ -249,6 +250,11 @@ TEST_CASE("python-user-nodes: a TSB output converts through the registered table
     REQUIRE(nb::isinstance<nb::dict>(delta));
     CHECK(nb::len(delta) == 1);
     CHECK(nb::cast<std::int64_t>(delta["count"]) == 4);
+    const auto data = output.data_view();
+    const auto captured = hgraph::detail::capture_current_delta(data, t2);
+    const auto projected = to_python(data.current_delta_value());
+    REQUIRE_FALSE(projected.is_none());
+    CHECK(PyObject_RichCompareBool(projected.ptr(), to_python(captured.view()).ptr(), Py_EQ) == 1);
     value = value_to_python(output.view(t2).data_view());
     CHECK(nb::cast<std::int64_t>(value["count"]) == 4);
     CHECK(nb::cast<std::string>(value["label"]) == "three");

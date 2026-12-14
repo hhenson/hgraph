@@ -131,7 +131,10 @@ values below are the ones the headers declare.
 
 Nullable ticks require Value ops ABI 10 (``IndexedValueOps::clear_element``)
 and TSData ops ABI 25 (``value_as_delta_to_python_impl``). TSData ABI 29
-adds the TSL range of cleared and truncated positions.
+adds the TSL range of cleared and truncated positions. Value ops ABI 12
+added ``MapValueOps::value_view_at`` (hgraph#2148). ABI 13 adds
+``value_view_at_index``. Read-only projections can supply both typed
+lookups in place of the raw value accessors and uniform binding.
 Rebuild native extensions against the updated headers.
 Registration takes the caller's ABI version as a header-supplied default
 argument and rejects mismatches before reading the table. The changed
@@ -145,10 +148,10 @@ registration signatures also prevent older unversioned callers from linking.
      - Value
      - Declared in
    * - ``VALUE_OPS_ABI_VERSION``
-     - 11
+     - 13
      - ``include/hgraph/types/value/value_type_ref.h``
    * - ``TS_DATA_OPS_ABI_VERSION``
-     - 30
+     - 31
      - ``include/hgraph/types/time_series/ts_type_ref.h``
    * - ``NODE_OPS_ABI_VERSION``
      - 10
@@ -307,6 +310,7 @@ against the compatibility lattice before the downcast:
       class MapValueOps {
         contains · value_at · value_binding
         keys/values/kv ranges · key_set
+        value_view_at · value_view_at_index
       }
       class MutableMapValueOps {
         insert · erase · clear · value_or_emplace
@@ -410,6 +414,7 @@ context is the interned per-shape layout/context object; generic policy
      - ``has_current_value`` · ``all_valid``
    * - value / delta read
      - ``value_view`` (nullable override) · ``delta_view`` (nullable) ·
+       ``current_delta_view`` (nullable) ·
        ``value_memory`` · ``mutable_value_memory`` · ``delta_memory`` ·
        ``mutable_delta_memory``
    * - mutation

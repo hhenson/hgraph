@@ -206,6 +206,24 @@ namespace hgraph
          * that knows that map's layout.
          */
         SetView (*key_set)(const void *context, ValueTypeRef map_binding, const void *memory) = nullptr;
+        /**
+         * Optional typed lookup: the value at ``key`` as a ``ValueView`` that
+         * carries the entry's own binding. Install it when entries do not all
+         * share the layout ``value_binding`` describes -- for example a fixed
+         * TSL input delta whose slots have different endpoint topologies, so
+         * each slot's delta memory is read through its own binding
+         * (hgraph#2148). ``MapView::at`` prefers it over ``value_at`` +
+         * ``value_binding``; for such a map that raw pair is only correct for
+         * keys whose layout matches ``value_binding``. An absent key returns a
+         * view with null data. The view borrows the map's memory and owns
+         * nothing. Without this hook every entry pairs with ``value_binding``.
+         */
+        ValueView (*value_view_at)(const void *context, const void *memory, const void *key) = nullptr;
+
+        /** Typed lookup by entry ordinal. Read-only projections may supply
+            both typed lookups instead of value_at, value_at_index and
+            value_binding. Mutable maps still require the raw operations. */
+        ValueView (*value_view_at_index)(const void *context, const void *memory, std::size_t index) = nullptr;
     };
 
     /**

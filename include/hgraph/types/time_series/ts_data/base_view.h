@@ -243,6 +243,10 @@ namespace hgraph
         /** Delta value for ``evaluation_time``, or a typed null view when unchanged. */
         [[nodiscard]] ValueView delta_value(DateTime evaluation_time) const;
 
+        /** Borrow the producer's entire current state in delta form, independent
+            of tick time. Absent values have null data. Copy before structural
+            changes or teardown to keep an independent snapshot. */
+        [[nodiscard]] ValueView current_delta_value() const;
 
         /** Last evaluation time that modified this TSData node, or ``MIN_DT`` if never valid. */
         [[nodiscard]] DateTime last_modified_time() const;

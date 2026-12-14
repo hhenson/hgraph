@@ -687,8 +687,11 @@ int main(int argc, char **argv)
     // ABI 6 adds external_start/step/stop for the ExternallyDriven mode.
     static_assert(EXECUTOR_OPS_ABI_VERSION == 7);
     // ABI 30 adds window change-set observations and replay.
-    static_assert(TS_DATA_OPS_ABI_VERSION == 30);
-    static_assert(VALUE_OPS_ABI_VERSION == 11);
+    // ABI 31 adds the producer current-state delta view.
+    static_assert(TS_DATA_OPS_ABI_VERSION == 31);
+    // ABI 13 adds MapValueOps::value_view_at_index after ABI 12's value_view_at.
+    static_assert(VALUE_OPS_ABI_VERSION == 13);
+    static_assert(sizeof(MapValueOps) == 328);
     static_assert(sizeof(PolymorphicValueType) == 2 * sizeof(void *));
     static_assert(std::is_standard_layout_v<PolymorphicValueType>);
     static_assert(!std::is_polymorphic_v<TableTypeOps>);
@@ -966,6 +969,13 @@ int main(int argc, char **argv)
         auto set = set_data.as_set();
         auto mutation = set.begin_mutation(MIN_ST);
         mutation.reserve(16);
+        static_cast<void>(mutation.add(Value{Int{42}}.view()));
+    }
+    const auto current_set = set_output.data_view().current_delta_value();
+    if (!current_set.as_bundle().at("added").as_set().contains(Value{Int{42}}.view()) ||
+        !current_set.equals(Value{current_set}.view()))
+    {
+        throw std::runtime_error("installed TSData current delta projection is unusable");
     }
     const DynamicStorageMetrics set_storage = set_output.data_view().dynamic_storage_metrics();
     if (set_storage.live_bytes == 0 || set_storage.reserved_bytes < set_storage.live_bytes)

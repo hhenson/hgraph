@@ -184,6 +184,9 @@ namespace hgraph
             ToPythonFn      tss_to_python{nullptr};
             DeltaToPythonFn tss_delta_to_python{nullptr};
             ToPythonFn      tss_delta_bundle_to_python{nullptr};
+            /** The set's value in the form its delta has (RFC 0050):
+                ``{"added": <members>, "removed": <empty>}`` (hgraph#2152). */
+            ToPythonFn      tss_value_as_delta_to_python{nullptr};
             ToPythonFn      tss_set_live_to_python{nullptr};
             ToPythonFn      tss_set_added_to_python{nullptr};
             ToPythonFn      tss_set_removed_to_python{nullptr};
@@ -199,6 +202,7 @@ namespace hgraph
             DeltaToPythonFn proxy_dict_delta_to_python{nullptr};
             ToPythonFn      proxy_key_set_to_python{nullptr};
             DeltaToPythonFn proxy_key_set_delta_to_python{nullptr};
+            ToPythonFn      proxy_key_set_value_as_delta_to_python{nullptr};
             ToPythonFn      proxy_delta_projection_to_python{nullptr};
             ToPythonFn      proxy_set_live_to_python{nullptr};
             ToPythonFn      proxy_set_added_to_python{nullptr};

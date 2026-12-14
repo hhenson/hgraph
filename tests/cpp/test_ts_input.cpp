@@ -17,10 +17,12 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <ostream>
 #include <set>
 #include <stdexcept>
@@ -264,6 +266,8 @@ TEST_CASE("erased TSData and target-link contexts rebuild after registry reset")
             }
             REQUIRE(set_root.as_set().contains(key.view()));
             REQUIRE(dict_root.as_dict().contains(key.view()));
+            REQUIRE(set_root.current_delta_value().as_bundle().at("removed").as_set().empty());
+            REQUIRE(dict_root.current_delta_value().as_bundle().at("modified").as_map().at(key.view()).equals(value.view()));
             REQUIRE(dynamic_list_root.schema() == dynamic_list);
             REQUIRE(size_window_root.as_window().back().checked_as<std::int32_t>() == 42);
             REQUIRE(time_window_root.as_window().back().checked_as<std::int32_t>() == 42);
@@ -5063,7 +5067,8 @@ TEST_CASE("Sampled target-link delta preserves storage stability and tracks cach
     CHECK(a_entry.compare(b_entry_eq) == std::partial_ordering::equivalent);
 }
 
-TEST_CASE("Mixed-topology fixed TSL supports iteration in both orders", "[ts_input][delta][hgraph#2089]")
+TEST_CASE("Mixed-topology fixed TSL supports direct delta lookup and iteration in both orders",
+          "[ts_input][delta][hgraph#2089][hgraph#2148]")
 {
     using namespace hgraph;
     auto       &registry   = TypeRegistry::instance();
@@ -5103,8 +5108,9 @@ TEST_CASE("Mixed-topology fixed TSL supports iteration in both orders", "[ts_inp
                                                  outer_list, {peered_child, assembled_child})
                                            : TSEndpointSchema::non_peered(
                                                  outer_list, {assembled_child, peered_child});
-        const auto  root_endpoint = TSEndpointSchema::non_peered(root_schema, {mixed_list_schema});
-        const auto &builder       = TSInputBuilderFactory::checked_builder_for(*root_schema, root_endpoint);
+        const auto root_endpoint = TSEndpointSchema::non_peered(root_schema, {mixed_list_schema});
+        const auto &builder =
+            TSInputBuilderFactory::checked_builder_for(*root_schema, root_endpoint);
 
         TSInput             input{builder};
         TSOutput            peered_out{*pair_list};
@@ -5120,10 +5126,10 @@ TEST_CASE("Mixed-topology fixed TSL supports iteration in both orders", "[ts_inp
         const std::size_t peered_idx    = peered_first ? 0 : 1;
         const std::size_t assembled_idx = peered_first ? 1 : 0;
         {
-            auto view        = input.view(nullptr, t0);
-            auto bund        = view.as_bundle();
-            auto items_v     = bund.field("items");
-            auto items       = items_v.as_list();
+            auto view      = input.view(nullptr, t0);
+            auto bund      = view.as_bundle();
+            auto items_v   = bund.field("items");
+            auto items     = items_v.as_list();
             items[peered_idx].bind_output(peered_out.view(t0));
             auto assembled_v = items[assembled_idx];
             auto assembled   = assembled_v.as_list();
@@ -5146,6 +5152,11 @@ TEST_CASE("Mixed-topology fixed TSL supports iteration in both orders", "[ts_inp
             const auto d0      = input.view(nullptr, t0).delta_value();
             const auto mod_map = d0.as_indexed().at(0).as_indexed().at(1).as_map();
             REQUIRE(mod_map.size() == 1);
+            REQUIRE(mod_map.contains(k0.view()));
+            CHECK_FALSE(mod_map.contains(k1.view()));
+            const auto slot0_map = mod_map.at(k0.view()).as_indexed().at(1).as_map();
+            CHECK(slot0_map.at(k0.view()).checked_as<Int>() == 11);
+            CHECK(slot0_map.at(k1.view()).checked_as<Int>() == 22);
 
             std::vector<std::pair<Int, std::pair<Int, Int>>> iterated;
             for (const auto [key, val] : mod_map.entries())
@@ -5174,6 +5185,11 @@ TEST_CASE("Mixed-topology fixed TSL supports iteration in both orders", "[ts_inp
             const auto d1      = input.view(nullptr, t1).delta_value();
             const auto mod_map = d1.as_indexed().at(0).as_indexed().at(1).as_map();
             REQUIRE(mod_map.size() == 1);
+            CHECK_FALSE(mod_map.contains(k0.view()));
+            REQUIRE(mod_map.contains(k1.view()));
+            const auto slot1_map = mod_map.at(k1.view()).as_indexed().at(1).as_map();
+            CHECK(slot1_map.at(k0.view()).checked_as<Int>() == 33);
+            CHECK(slot1_map.at(k1.view()).checked_as<Int>() == 44);
 
             std::vector<std::pair<Int, std::pair<Int, Int>>> iterated;
             for (const auto [key, val] : mod_map.entries())
@@ -5187,7 +5203,8 @@ TEST_CASE("Mixed-topology fixed TSL supports iteration in both orders", "[ts_inp
             CHECK(iterated[0] == std::pair<Int, std::pair<Int, Int>>{1, {33, 44}});
         }
 
-        // Cycle 3: both slots tick.
+        // Cycle 3: both slots tick and are held simultaneously by direct lookup
+        // alongside entries()/values() iteration.
         set_pair_item(peered_out, 0, 55, t2);
         set_pair_item(peered_out, 1, 66, t2);
         set_scalar(elem0_out, 77, t2);
@@ -5196,6 +5213,16 @@ TEST_CASE("Mixed-topology fixed TSL supports iteration in both orders", "[ts_inp
             const auto d2      = input.view(nullptr, t2).delta_value();
             const auto mod_map = d2.as_indexed().at(0).as_indexed().at(1).as_map();
             REQUIRE(mod_map.size() == 2);
+            const auto v0 = mod_map.at(k0.view());
+            const auto v1 = mod_map.at(k1.view());
+            CHECK(v0.compare(v0) == std::partial_ordering::equivalent);
+            CHECK(v1.compare(v1) == std::partial_ordering::equivalent);
+            const auto m0 = v0.as_indexed().at(1).as_map();
+            const auto m1 = v1.as_indexed().at(1).as_map();
+            CHECK(m0.at(k0.view()).checked_as<Int>() == (peered_first ? 55 : 77));
+            CHECK(m0.at(k1.view()).checked_as<Int>() == (peered_first ? 66 : 88));
+            CHECK(m1.at(k0.view()).checked_as<Int>() == (peered_first ? 77 : 55));
+            CHECK(m1.at(k1.view()).checked_as<Int>() == (peered_first ? 88 : 66));
 
             std::vector<std::pair<Int, Int>> iter_vals;
             for (const auto val : mod_map.values())
@@ -5207,6 +5234,286 @@ TEST_CASE("Mixed-topology fixed TSL supports iteration in both orders", "[ts_inp
             REQUIRE(iter_vals.size() == 2);
             CHECK(iter_vals[0] == (peered_first ? std::pair<Int, Int>{55, 66} : std::pair<Int, Int>{77, 88}));
             CHECK(iter_vals[1] == (peered_first ? std::pair<Int, Int>{77, 88} : std::pair<Int, Int>{55, 66}));
+
+            const auto metrics = input.dynamic_storage_metrics();
+            CHECK(metrics.live_bytes > 0);
+            CHECK(metrics.reserved_bytes >= metrics.live_bytes);
         }
+    }
+}
+
+namespace
+{
+    using MixedValues = std::vector<hgraph::Int>;
+
+    // Writes ``value`` into a local (input-owned) child through its own TSData
+    // ops and bubbles the modification to the parent, as the input's owner would.
+    void write_local_child(hgraph::TSInputView &slot, const hgraph::ValueView &value, hgraph::DateTime time)
+    {
+        using namespace hgraph;
+        auto       &data = slot.data_view();
+        const auto &ops  = data.ops();
+        REQUIRE(ops.copy_value_from_impl(ops.context, const_cast<void *>(data.data()), value, time));
+        auto *tracking = ops.mutable_tracking_impl(ops.context, const_cast<void *>(data.data()));
+        REQUIRE(tracking != nullptr);
+        if (tracking->record_modified(time)) { data.parent_link().notify_child_modified(time); }
+    }
+
+    // A fixed TSL whose slot ``peered`` is peered to one output and whose
+    // other slot has ``other`` as its endpoint topology. Direct lookup
+    // (MapView::at) and iteration of the parent's modified map must return
+    // the same view of each slot's own delta in every cycle (hgraph#2148).
+    // ``write_other`` may be ``nullptr`` when the other topology cannot be
+    // ticked from outside the runtime; only the peered slot then ticks.
+    template <typename BindOther, typename WritePeered, typename WriteOther, typename Read>
+    void check_mixed_topology_direct_lookup(std::string_view                     name,
+                                            const hgraph::TSValueTypeMetaData   *child,
+                                            const hgraph::TSEndpointSchema      &other,
+                                            BindOther                            bind_other,
+                                            WritePeered                          write_peered,
+                                            WriteOther                           write_other,
+                                            Read                                 read)
+    {
+        using namespace hgraph;
+        auto       &registry   = TypeRegistry::instance();
+        const auto *outer_list = registry.tsl(child, 2);
+        const Value    k2{Int{2}};
+
+        for (const bool peered_first : {true, false})
+        {
+            CAPTURE(name, peered_first);
+            // Outputs the other slot reads outlive one order; keep time moving forward.
+            const DateTime t0 = MIN_ST + (peered_first ? 0 : 3) * MIN_TD;
+            const DateTime t1 = t0 + MIN_TD;
+            const DateTime t2 = t0 + 2 * MIN_TD;
+            const auto *root_schema = registry.tsb(
+                std::string{"MixedTopology2148"}.append(name).append(peered_first ? "PeeredFirst" : "OtherFirst"),
+                {{"items", outer_list}});
+            const auto peered      = TSEndpointSchema::peered(child);
+            const auto list_schema = peered_first ? TSEndpointSchema::non_peered(outer_list, {peered, other})
+                                                  : TSEndpointSchema::non_peered(outer_list, {other, peered});
+            const auto  root_endpoint = TSEndpointSchema::non_peered(root_schema, {list_schema});
+            const auto &builder       = TSInputBuilderFactory::checked_builder_for(*root_schema, root_endpoint);
+
+            TSInput             input{builder};
+            TSOutput            peered_out{*child};
+            RecordingNotifiable observer;
+            const std::size_t   peered_idx = peered_first ? 0 : 1;
+            const std::size_t   other_idx  = peered_first ? 1 : 0;
+            const auto          slot       = [&](std::size_t index, DateTime time) {
+                auto view  = input.view(nullptr, time);
+                auto bund  = view.as_bundle();
+                auto items = bund.field("items");
+                auto list  = items.as_list();
+                return list[index];
+            };
+            {
+                auto act  = input.view(&observer, t0);
+                auto bund = act.as_bundle();
+                bund.field("items").make_active();
+            }
+            slot(peered_idx, t0).bind_output(peered_out.view(t0));
+            bind_other(slot(other_idx, t0), t0);
+
+            // Each cycle: which slots tick, with which pair of values.
+            struct Cycle
+            {
+                DateTime                          time;
+                std::optional<std::pair<Int, Int>> peered;
+                std::optional<std::pair<Int, Int>> other;
+            };
+            const std::array cycles{
+                // Only slot 0 ticks, then only slot 1, then both.
+                peered_first ? Cycle{t0, std::pair<Int, Int>{11, 22}, std::nullopt}
+                             : Cycle{t0, std::nullopt, std::pair<Int, Int>{11, 22}},
+                peered_first ? Cycle{t1, std::nullopt, std::pair<Int, Int>{33, 44}}
+                             : Cycle{t1, std::pair<Int, Int>{33, 44}, std::nullopt},
+                Cycle{t2, std::pair<Int, Int>{55, 66}, std::pair<Int, Int>{77, 88}},
+            };
+            for (const auto &cycle : cycles)
+            {
+                CAPTURE(cycle.time);
+                if (cycle.peered) { write_peered(peered_out, cycle.peered->first, cycle.peered->second, cycle.time); }
+                std::array<std::optional<std::pair<Int, Int>>, 2> expected{};
+                expected[peered_idx] = cycle.peered;
+                if constexpr (!std::is_null_pointer_v<WriteOther>)
+                {
+                    if (cycle.other)
+                    {
+                        write_other(slot(other_idx, cycle.time), cycle.other->first, cycle.other->second, cycle.time);
+                        expected[other_idx] = cycle.other;
+                    }
+                }
+                if (!expected[0] && !expected[1]) { continue; }
+
+                const auto delta   = input.view(nullptr, cycle.time).delta_value();
+                const auto mod_map = delta.as_indexed().at(0).as_indexed().at(1).as_map();
+                REQUIRE(mod_map.size() == static_cast<std::size_t>(expected[0].has_value() + expected[1].has_value()));
+                CHECK_FALSE(mod_map.contains(k2.view()));
+                CHECK_THROWS_AS(mod_map.at(k2.view()), std::out_of_range);
+
+                // Hold every direct lookup at once: a later lookup must not
+                // disturb what an earlier one returned.
+                std::array<std::optional<ValueView>, 2> looked_up{};
+                for (std::size_t index = 0; index < 2; ++index)
+                {
+                    const Value key{static_cast<Int>(index)};
+                    if (!expected[index])
+                    {
+                        CHECK_FALSE(mod_map.contains(key.view()));
+                        CHECK_THROWS_AS(mod_map.at(key.view()), std::out_of_range);
+                        continue;
+                    }
+                    REQUIRE(mod_map.contains(key.view()));
+                    const auto found = mod_map.at(key.view());
+                    looked_up[index].emplace(found.binding(), found.data());
+                }
+                for (std::size_t index = 0; index < 2; ++index)
+                {
+                    if (!expected[index]) { continue; }
+                    CAPTURE(index);
+                    CHECK(read(*looked_up[index]) == MixedValues{expected[index]->first, expected[index]->second});
+                }
+
+                // Iteration yields the very same view (binding and memory)
+                // for each slot: the lookup owns and copies nothing.
+                std::size_t iterated = 0;
+                for (const auto [key, value] : mod_map.entries())
+                {
+                    const auto index = static_cast<std::size_t>(key.template checked_as<Int>());
+                    REQUIRE(index < 2);
+                    REQUIRE(expected[index].has_value());
+                    CHECK(value.binding() == looked_up[index]->binding());
+                    CHECK(value.data() == looked_up[index]->data());
+                    CHECK(read(value) == MixedValues{expected[index]->first, expected[index]->second});
+                    ++iterated;
+                }
+                CHECK(iterated == mod_map.size());
+            }
+        }
+    }
+}  // namespace
+
+TEST_CASE("Mixed-topology fixed TSL direct delta lookup reads each slot through its own binding",
+          "[ts_input][delta][hgraph#2148]")
+{
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<Int>("int");
+    const auto *ts_int   = registry.ts(integer);
+    const Value k0{Int{0}};
+    const Value k1{Int{1}};
+
+    const auto set_int = [](TSOutput &out, Int value, DateTime time) {
+        REQUIRE(out.view(time).begin_mutation(time).copy_value_from(Value{value}.view()));
+    };
+    const auto pair_of = [&](const ValueView &first, const ValueView &second) {
+        return MixedValues{first.checked_as<Int>(), second.checked_as<Int>()};
+    };
+
+    SECTION("list child: peered and assembled slots")
+    {
+        const auto *child = registry.tsl(ts_int, 2);
+        TSOutput    elem0{*ts_int};
+        TSOutput    elem1{*ts_int};
+        check_mixed_topology_direct_lookup(
+            "List", child, TSEndpointSchema::non_peered_list(child, TSEndpointSchema::peered(ts_int)),
+            [&](TSInputView slot, DateTime time) {
+                auto list = slot.as_list();
+                list[0].bind_output(elem0.view(time));
+                list[1].bind_output(elem1.view(time));
+            },
+            [](TSOutput &out, Int first, Int second, DateTime time) {
+                auto view = out.view(time);
+                auto list = view.as_list();
+                REQUIRE(list[0].begin_mutation(time).copy_value_from(Value{first}.view()));
+                REQUIRE(list[1].begin_mutation(time).copy_value_from(Value{second}.view()));
+            },
+            [&](TSInputView, Int first, Int second, DateTime time) {
+                set_int(elem0, first, time);
+                set_int(elem1, second, time);
+            },
+            [&](const ValueView &delta) {
+                const auto modified = delta.as_indexed().at(1).as_map();
+                return pair_of(modified.at(k0.view()), modified.at(k1.view()));
+            });
+    }
+
+    SECTION("bundle child: peered and assembled slots")
+    {
+        const auto *child = registry.tsb("MixedTopology2148Pair", {{"a", ts_int}, {"b", ts_int}});
+        TSOutput    field_a{*ts_int};
+        TSOutput    field_b{*ts_int};
+        check_mixed_topology_direct_lookup(
+            "Bundle", child,
+            TSEndpointSchema::non_peered(child, {TSEndpointSchema::peered(ts_int), TSEndpointSchema::peered(ts_int)}),
+            [&](TSInputView slot, DateTime time) {
+                auto bundle = slot.as_bundle();
+                bundle.field("a").bind_output(field_a.view(time));
+                bundle.field("b").bind_output(field_b.view(time));
+            },
+            [](TSOutput &out, Int first, Int second, DateTime time) {
+                auto view   = out.view(time);
+                auto bundle = view.as_bundle();
+                REQUIRE(bundle.field("a").begin_mutation(time).copy_value_from(Value{first}.view()));
+                REQUIRE(bundle.field("b").begin_mutation(time).copy_value_from(Value{second}.view()));
+            },
+            [&](TSInputView, Int first, Int second, DateTime time) {
+                set_int(field_a, first, time);
+                set_int(field_b, second, time);
+            },
+            [&](const ValueView &delta) {
+                const auto fields = delta.as_indexed();
+                return pair_of(fields.at(0), fields.at(1));
+            });
+    }
+
+    SECTION("set child: peered and local slots")
+    {
+        const auto *child = registry.tss(integer);
+        const auto  write_set = [](TSOutput &out, Int first, Int second, DateTime time) {
+            auto view     = out.view(time);
+            auto mutation = view.as_set().begin_mutation(time);
+            mutation.clear();
+            REQUIRE(mutation.add(Value{first}.view()));
+            REQUIRE(mutation.add(Value{second}.view()));
+        };
+        TSOutput source{*child};
+        check_mixed_topology_direct_lookup(
+            "Set", child, TSEndpointSchema::local(child), [](TSInputView, DateTime) {}, write_set,
+            [&](TSInputView slot, Int first, Int second, DateTime time) {
+                write_set(source, first, second, time);
+                write_local_child(slot, source.view(time).value(), time);
+            },
+            [](const ValueView &delta) {
+                MixedValues added;
+                const auto fields = delta.as_indexed();
+                const auto set    = fields.at(0).as_set();
+                for (const auto member : set) { added.push_back(member.checked_as<Int>()); }
+                std::ranges::sort(added);
+                return added;
+            });
+    }
+
+    SECTION("dictionary child: peered and local slots, peered slot ticks")
+    {
+        const auto *child = registry.tsd(integer, ts_int);
+        const auto  write_dict = [&](TSOutput &out, Int first, Int second, DateTime time) {
+            auto view     = out.view(time);
+            auto mutation = view.as_dict().begin_mutation(time);
+            mutation.set(k0.view(), Value{first}.view());
+            mutation.set(k1.view(), Value{second}.view());
+        };
+        // An input-owned dictionary has no write path from outside the
+        // runtime, so only the peered slot ticks. With the local slot first,
+        // slot 0's binding is the local layout and the peered slot must
+        // still be read through its own.
+        check_mixed_topology_direct_lookup(
+            "Dict", child, TSEndpointSchema::local(child), [](TSInputView, DateTime) {}, write_dict,
+            nullptr,
+            [&](const ValueView &delta) {
+                const auto modified = delta.as_indexed().at(1).as_map();
+                return pair_of(modified.at(k0.view()), modified.at(k1.view()));
+            });
     }
 }
