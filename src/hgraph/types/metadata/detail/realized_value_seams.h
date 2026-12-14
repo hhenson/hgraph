@@ -23,6 +23,9 @@
  */
 namespace hgraph::realized_detail
 {
+    /** A read-only default handle in its own layout, or a missing plain payload. */
+    [[nodiscard]] ValueView unset_mapped_value(ValueTypeRef binding);
+
     /** Layout of a realized Tuple / Bundle (``value_plan_factory.cpp``). */
     struct CompositeIndexedContext
     {

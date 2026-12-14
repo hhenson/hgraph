@@ -3,6 +3,7 @@
 
 #include <hgraph/types/python_ops.h>
 
+#include "../../metadata/detail/current_delta_projection.h"
 #include "../../metadata/detail/ts_data_seams.h"
 #include "collection_materialization.h"
 #include "ownership.h"
@@ -362,6 +363,7 @@ namespace hgraph
         {
             const TSValueTypeMetaData      *schema{nullptr};
             const MemoryUtils::StoragePlan *plan{nullptr};
+            ts_data_detail::CurrentDeltaProjection current_delta{};
             TSSDataLayout                   layout{};
             TSSDataOps                      set_ops{};
             SetValueOps                     live_set_ops{};
@@ -437,6 +439,7 @@ namespace hgraph
                     .has_current_value_impl       = &has_current_value,
                     .all_valid_impl               = &has_current_value,
                     .dynamic_storage_metrics_impl = &dynamic_storage_metrics,
+                    .current_delta_view_impl      = [](const void *c, const void *m) { return ctx(c)->current_delta.view(m); },
                     .value_memory_impl            = &identity_const_memory,
                     .mutable_value_memory_impl    = &identity_mutable_memory,
                     .delta_memory_impl            = &identity_const_memory,
@@ -469,6 +472,8 @@ namespace hgraph
                 set_ops.make_removed_values_range_impl = &set_range<AdapterSetSurface::Removed>;
                 set_ops.subscribe_slot_observer_impl   = &subscribe_slot_observer;
                 set_ops.unsubscribe_slot_observer_impl = &unsubscribe_slot_observer;
+                current_delta.bind_set(intern_ts_type(*schema, role, *plan, set_ops,
+                    role == TypeRole::Data ? "ts.tss.key_adapter.data" : "ts.tss.key_adapter.output"));
             }
 
             [[nodiscard]] static const TSSKeyAdapterContext *ctx(const void *context) noexcept
@@ -939,6 +944,7 @@ namespace hgraph
         {
             const TSValueTypeMetaData      *schema{nullptr};
             const MemoryUtils::StoragePlan *plan{nullptr};
+            ts_data_detail::CurrentDeltaProjection current_delta{}, current_keys{};
             TSDDataLayout                   layout{};
             TSSDataLayout                   key_set_layout{};
             TSDDataOps                      dict_ops{};
@@ -1082,6 +1088,7 @@ namespace hgraph
                     .has_current_value_impl       = &key_set_has_current_value,
                     .all_valid_impl               = &key_set_has_current_value,
                     .dynamic_storage_metrics_impl = &dynamic_storage_metrics,
+                    .current_delta_view_impl      = [](const void *c, const void *m) { return ctx(c)->current_keys.view(m); },
                     .value_memory_impl            = &identity_const_memory,
                     .mutable_value_memory_impl    = &identity_mutable_memory,
                     .delta_memory_impl            = &identity_const_memory,
@@ -1138,6 +1145,9 @@ namespace hgraph
                 dict_base.mutable_tracking_impl        = &mutable_tracking;
                 dict_base.has_current_value_impl       = &has_current_value;
                 dict_base.all_valid_impl               = &all_valid;
+                dict_base.current_delta_view_impl = [](const void *c, const void *m) {
+                    return ctx(c)->current_delta.view(m);
+                };
                 dict_base.current_state_ops            = &ts_current_state_detail::current_state_ops_for(*schema);
                 dict_base.empty_delta_impl             = &ts_data_detail::empty_delta_tsd;
                 dict_base.capture_delta_impl           = &ts_data_detail::capture_delta_tsd;
@@ -1172,6 +1182,9 @@ namespace hgraph
                 dict_ops.make_modified_ts_kv_range_impl  = &ts_kv_range<2>;
                 dict_ops.make_added_ts_kv_range_impl     = &ts_kv_range<3>;
                 dict_ops.make_removed_ts_kv_range_impl   = &ts_kv_range<4>;
+                current_keys.bind_set(key_set_type);
+                current_delta.bind_dict(intern_ts_type(*schema, role, *plan, dict_ops,
+                    role == TypeRole::Data ? "ts.tsd.key_adapter.data" : "ts.tsd.key_adapter.output"));
             }
 
             [[nodiscard]] static const TSDKeyAdapterContext *ctx(const void *context) noexcept

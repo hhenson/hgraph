@@ -1,6 +1,8 @@
 // End-to-end public-wiring and runtime tests for storage-category transparency
 // on TSS elements and TSD keys (hgraph#2074).
 
+#include "current_delta_checks.h"
+
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
@@ -1365,12 +1367,14 @@ TEST_CASE("Adapted dictionary captures current and sampled child deltas in the r
         verify(tick.view().as_bundle().at(1));
         const auto sampled = detail::capture_current_delta(data, now);
         verify(sampled.view().as_bundle().at(1));
+        current_delta_checks::check(data, now);
     };
     check.operator()<Owned<Int>, Int>(false);
     check.operator()<Int, Owned<Int>>(false);
     check.operator()<SharedKeyBundle, KeyBundle>(false);
     check.operator()<OwnedKeyBundle, SharedKeyBundle>(false);
     check.operator()<SharedKeyBundle, OwnedKeyBundle>(true);
+    check.operator()<OwnedKeyBundle, SharedKeyBundle>(true);
     check.operator()<Owned<Int>, Int>(true);
 }
 
@@ -1446,6 +1450,9 @@ TEST_CASE("Key projection clocks follow quiet restore without a fresh bind",
     CHECK(s.data_view().modified(MIN_ST));
     CHECK(d.data_view().modified(later));
     CHECK(data.as_dict().key_set().last_modified_time() == MIN_ST);
+    current_delta_checks::check(s.data_view(), later);
+    current_delta_checks::check(data, later);
+    current_delta_checks::check(data.as_dict().key_set().base(), later);
 }
 
 namespace

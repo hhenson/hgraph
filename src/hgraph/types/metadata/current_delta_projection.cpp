@@ -1,4 +1,5 @@
 #include "detail/current_delta_projection.h"
+#include "detail/realized_value_seams.h"
 
 #include <hgraph/types/metadata/ts_value_type_meta_data.h>
 #include <hgraph/types/time_series/ts_data.h>
@@ -108,7 +109,19 @@ namespace hgraph::ts_data_detail
 
         template <bool List> static ValueView value(const void *c, const void *m, std::size_t i)
         {
-            return child<List>(c, m, i).current_delta_value();
+            auto live = child<List>(c, m, i).current_delta_value();
+            if constexpr (!List)
+            {
+                // Match dictionary capture when the physical child has an
+                // unset handle and the requested map uses a different layout.
+                const auto &unset = self(c).unset_value;
+                if (live.has_value() && live.schema() != unset.schema() && live.schema()->is_indirect())
+                {
+                    const auto concrete = live.concrete();
+                    if (!concrete.has_value() || concrete.schema()->is_indirect()) return {unset.binding(), unset.data()};
+                }
+            }
+            return live;
         }
 
         template <bool List> static std::size_t find(const void *c, const void *m, const void *raw)
@@ -212,7 +225,7 @@ namespace hgraph::ts_data_detail
             else if constexpr (S == Surface::Map)
             {
                 for (const auto &[k, v] : self(c).map_ops.make_kv_range(c, m))
-                    seed ^= combine_hash(k.hash(), v.hash());
+                    seed ^= combine_hash(k.hash(), v.has_value() ? v.hash() : 0x9e3779b97f4a7c15ULL);
             }
             else if constexpr (S == Surface::Keys)
             {
@@ -330,6 +343,7 @@ namespace hgraph::ts_data_detail
             {
                 const auto &ops = producer.ops_ref();
                 p.live_key_type = static_cast<const TSDDataLayout *>(ops.layout_impl(ops.context))->key_binding;
+                p.unset_value = realized_detail::unset_mapped_value(compact_map_bindings(p.map_owner).second);
             }
             auto &set = p.keys_ops;
             set.kind = ValueOpsKind::Set;
