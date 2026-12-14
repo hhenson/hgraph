@@ -1876,6 +1876,12 @@ TEST_CASE("Runtime binding refuses growing-list key conversions through a REF", 
     CHECK_THROWS_AS(source.view().binding_for(*ts_type<To>()), std::invalid_argument);
 
     // A REF inside the growing list also has a common token layout.
+    using SetFrom = TSL<REF<TSS<Owned<Int>>>>;
+    using SetTo = TSL<REF<TSS<Int>>>;
+    TSOutput sets{ts_type<SetFrom>()};
+    CHECK_FALSE(TSOutput::binding_compatible(sets.schema(), *ts_type<SetTo>()));
+    CHECK_THROWS_AS(sets.view().binding_for(*ts_type<SetTo>()), std::invalid_argument);
+
     using InnerFrom = TSL<REF<TSD<Owned<Int>, TS<Int>>>>;
     using InnerTo = TSL<REF<TSD<Int, TS<Int>>>>;
     TSOutput inner{ts_type<InnerFrom>()};
