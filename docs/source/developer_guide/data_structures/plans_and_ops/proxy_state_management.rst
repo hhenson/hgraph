@@ -528,32 +528,31 @@ root records the cycle builds in the current cycle. Each proxy settles before
 it relays the key onward, so a nested proxy never builds from an upstream
 child that is still awaiting its time.
 
-Any slot observer may release the proxy it observes (hgraph#2069). Every
-proxy operation that dispatches slot callbacks and then continues -- the
-fresh and the retained insert, erase and clear, a source wake or bind that
-announces owed inserts, and resume reconciliation -- opens a
-``TSDProxy::LifetimeProbe``: a stack record linked into the proxy's list of
-open records. The proxy's destructor marks every open record dead. After each
-dispatch the operation continues only while its record is alive, and its
-cleanup guards (bind's suspend-on-failure, reconciliation's
-record-what-was-published and retiring-slot reset) check the record first, so
-a released proxy is never touched, on return or on unwind. A surviving record
-restores the list to its outer record when it leaves scope, in stack order; a
-dead one does not touch the proxy. The fresh insert marks its slot before the
-dispatch and does nothing after a normal return. If its callback throws, the
-source insert ends before its key relay, and a same-time retry of the key
-(``at`` finds it live, and the root has already recorded the time) delivers
-nothing. A proxy that survived the callback therefore clears that slot's mark
-before the exception propagates, and a later read builds it at the current
-lifecycle time. The key relay likewise updates the proxy before relaying to
-its own key observers.
+Marking before the callback also keeps the callback last on the normal path:
+an insert observer may release the proxy it observes (hgraph#2069), so the
+proxy touches none of its state after ``notify_insert`` returns. If the
+callback throws, the source insert ends before its key relay, and a same-time
+retry of the key (``at`` finds it live, and the root has already recorded the
+time) delivers nothing. A proxy that survived the callback therefore clears
+that slot's mark before the exception propagates, and a later read builds it
+at the current lifecycle time. The proxy learns whether it survived from a
+stack record of the dispatch that its destructor marks dead; a released proxy
+is not touched. A proxy that survived restores the record after
+``notify_insert`` returns. The key relay likewise updates the proxy before
+relaying to its own key observers.
 
-Resume reconciliation replays inserts the source made while the proxy was
-suspended. No source delivery follows them -- the source recorded their time
-while the proxy ignored it -- so reconciliation settles the replayed marks with
-the concrete resume time before it records the proxy's modification. A
-downstream proxy woken by that modification builds from children that read at
-the resume time.
+Resume reconciliation replays the inserts the source made while the proxy was
+suspended, and no source delivery follows them: the source recorded their
+time while the proxy ignored it. The resume time is concrete and current, and
+the source timed every insert announced before the resume no later than it.
+So during a resume no slot is awaiting: reconciliation settles every mark with
+the resume time once, before its first callback, and a replayed insert sets
+no mark and opens no dispatch record -- it constructs the child, stamps it
+announced and notifies its observers, as an insert did before hgraph#2172. A
+callback of the resume, or a downstream proxy woken by it, reads no child that
+awaits a delivery. A read that announces an owed insert ahead of the replay
+is hgraph#2177, and an observer that releases the proxy from another callback
+is hgraph#2176.
 
 For the to-``REF`` alternative, the builder creates a
 ``TimeSeriesReference`` only when the proxy child is the ``REF`` leaf.

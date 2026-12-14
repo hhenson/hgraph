@@ -80,36 +80,6 @@ namespace hgraph
     class TSDProxy final
     {
       public:
-        /**
-         * Stack record of an operation that dispatches observer callbacks.
-         * An observer may release this proxy (hgraph#2069): the destructor
-         * marks every open record dead, and the operation and its cleanup
-         * guards touch the proxy again only while ``alive()``. Records nest
-         * and are restored in stack order by surviving frames.
-         */
-        class LifetimeProbe
-        {
-          public:
-            explicit LifetimeProbe(TSDProxy &proxy) noexcept
-                : proxy_(&proxy), outer_(proxy.lifetime_probes_)
-            {
-                proxy.lifetime_probes_ = this;
-            }
-            LifetimeProbe(const LifetimeProbe &) = delete;
-            LifetimeProbe &operator=(const LifetimeProbe &) = delete;
-            ~LifetimeProbe()
-            {
-                if (alive_) { proxy_->lifetime_probes_ = outer_; }
-            }
-            [[nodiscard]] bool alive() const noexcept { return alive_; }
-
-          private:
-            friend class TSDProxy;
-            TSDProxy      *proxy_;
-            LifetimeProbe *outer_;
-            bool           alive_{true};
-        };
-
         TSDProxy() noexcept;
         TSDProxy(const TSDProxy &) = delete;
         TSDProxy &operator=(const TSDProxy &) = delete;
@@ -195,7 +165,9 @@ namespace hgraph
 
         /** Source slot lifecycle callbacks, invoked by ``TSDProxySlotSync``. */
         void on_slot_capacity(std::size_t old_capacity, std::size_t new_capacity);
-        void on_slot_inserted(std::size_t slot);
+        /** ``replay``: resume reconciliation replays an insert the source
+            already timed; the slot is announced without an awaiting mark. */
+        void on_slot_inserted(std::size_t slot, bool replay = false);
         void on_slot_removed(std::size_t slot);
         void on_slot_erased(std::size_t slot);
         void on_slots_cleared();
@@ -251,7 +223,14 @@ namespace hgraph
         // Slots whose AwaitingSourceTime bit is set; awaiting_slots_ holds
         // each of them and at most about as many stale entries again.
         std::size_t                   awaiting_count_{0};
-        LifetimeProbe                *lifetime_probes_{nullptr};
+        /** Stack record of an insert dispatch; the destructor clears ``alive``
+            so the dispatch can tell whether an observer released this proxy. */
+        struct InsertDispatch
+        {
+            bool            alive{true};
+            InsertDispatch *outer{nullptr};
+        };
+        InsertDispatch               *insert_dispatch_{nullptr};
         DateTime                      updated_window_{MIN_DT};   // lazy delta-window roll
         // Newest concrete time the source delivered through a key relay or
         // root notification; part of the current lifecycle time.

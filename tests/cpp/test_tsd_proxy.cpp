@@ -1071,7 +1071,7 @@ TEST_CASE("TSDProxy fresh insert callback may release the proxy", "[proxy][lifet
     REQUIRE(source_view.as_dict().contains(key.view()));
 }
 
-TEST_CASE("TSDProxy resume and retained reinsert callbacks may release the proxy", "[proxy][lifetime]")
+TEST_CASE("TSDProxy resume settles a fresh key announced before the suspension", "[proxy]")
 {
     using namespace hgraph;
 
@@ -1079,81 +1079,97 @@ TEST_CASE("TSDProxy resume and retained reinsert callbacks may release the proxy
     const auto *integer = registry.register_scalar<std::int32_t>("int32");
     const auto *ts = registry.ts(integer);
     const auto *tsd = registry.tsd(integer, ts);
-    const auto source_type = TSDataPlanFactory::instance().data_type_for(tsd);
     const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
-    TSData source{source_type};
-    std::optional<TSData> proxy{std::in_place, proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()})};
-    Value first{1};
-    Value second{2};
+    const auto proxy_type = proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()});
+
+    NodeTypeMetaData schema;
+    schema.display_name = "resume_settle_tsd_source";
+    schema.output_schema = tsd;
+    schema.node_kind = NodeKind::PullSource;
+    GraphBuilder builder;
+    builder.add_node(NodeBuilder::native(std::move(schema)));
+    testing::MockRootGraph graph{builder};
+    auto node = graph.graph().node_at(0);
+
+    TSData upstream{proxy_type};
+    TSData downstream{proxy_type};
+    Value held{1};
+    Value announced{2};
+    Value replayed{3};
     const auto t1 = MIN_ST;
     const auto t2 = t1 + TimeDelta{1};
-    {
-        auto proxy_view = proxy->view();
-        auto source_view = source.view();
-        bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, t1);
-        auto mutation = source_view.as_dict().begin_mutation(t1);
-        REQUIRE(mutation.at(first.view()).begin_mutation(t1).copy_value_from(first.view()));
-    }
+    const auto write = [&](const Value &key, DateTime now) {
+        auto output = node.output(now);
+        auto source_dict = output.data_view().as_dict();
+        auto mutation = source_dict.begin_mutation(now);
+        REQUIRE(mutation.at(key.view()).begin_mutation(now).copy_value_from(key.view()));
+    };
+    write(held, t1);
 
-    // Armed after setup; releases the proxy from the next insert callback.
-    struct ReleasingObserver final : SlotObserver
+    // A copies the node-owned source's values; B's builder throws when the A
+    // child it reads has no value.
+    FailingValueBuilderContext upstream_builds{};
+    FailingValueBuilderContext builds{};
+    auto upstream_view = upstream.view();
+    auto downstream_view = downstream.view();
     {
-        std::optional<TSData> *proxy{nullptr};
-        bool armed{false};
-        bool fail{false};
-        std::size_t releases{0};
+        auto output = node.output(t1);
+        auto source_dict = output.data_view().as_dict();
+        bind_tsd_proxy(upstream_view, source_dict, &failing_value_ops, &upstream_builds, t1);
+    }
+    bind_tsd_proxy(downstream_view, upstream_view.as_dict(), &failing_value_ops, &builds, t1);
+    auto &a = *static_cast<TSDProxy *>(const_cast<void *>(upstream_view.data()));
+
+    // Reads the key announced before the suspension from the resume's replay
+    // of the key written after it.
+    struct ReplayReader final : SlotObserver
+    {
+        const TSData *proxy{nullptr};
+        const Value *key{nullptr};
+        std::vector<std::pair<bool, DateTime>> reads;
         void on_capacity(std::size_t, std::size_t) override {}
         void on_insert(std::size_t) override
         {
-            if (!std::exchange(armed, false)) { return; }
-            ++releases;
-            proxy->reset();
-            if (fail) { throw std::runtime_error("injected release-and-throw"); }
+            auto view = proxy->view();
+            auto child = view.as_dict().at(key->view());
+            const bool valued = child.has_current_value() && child.value().checked_as<std::int32_t>() == 2;
+            reads.emplace_back(valued, child.last_modified_time());
         }
         void on_remove(std::size_t) override {}
         void on_erase(std::size_t) override {}
         void on_clear() override {}
-    } releasing;
-    releasing.proxy = &proxy;
+    } reader;
+    reader.proxy = &upstream;
+    reader.key = &announced;
+
     {
-        auto proxy_view = proxy->view();
-        proxy_view.as_dict().key_set().subscribe_slot_observer(&releasing);
+        // A announces the fresh key, then is suspended before the flush
+        // could time it; the second fresh key is written while suspended.
+        detail::DeferredTSDNotificationScope evaluation{node.data(), t2};
+        write(announced, t2);
+        a.suspend_source();
+        write(replayed, t2);
     }
 
-    const auto resume_with_new_key = [&] {
-        auto proxy_view = proxy->view();
-        static_cast<TSDProxy *>(const_cast<void *>(proxy_view.data()))->suspend_source();
-        auto source_view = source.view();
-        {
-            auto mutation = source_view.as_dict().begin_mutation(t2);
-            REQUIRE(mutation.at(second.view()).begin_mutation(t2).copy_value_from(second.view()));
-        }
-        releasing.armed = true;
-        // The resume replays the fresh insert; its observer releases the proxy.
-        bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, t2);
-    };
+    upstream_view.as_dict().key_set().subscribe_slot_observer(&reader);
+    auto unsubscribe = make_scope_exit([&]() noexcept {
+        auto view = upstream.view();
+        view.as_dict().key_set().unsubscribe_slot_observer(&reader);
+    });
+    {
+        auto output = node.output(t2);
+        auto source_dict = output.data_view().as_dict();
+        REQUIRE_NOTHROW(bind_tsd_proxy(upstream_view, source_dict, &failing_value_ops, &upstream_builds, t2));
+    }
+    REQUIRE(reader.reads == std::vector<std::pair<bool, DateTime>>{{true, t2}});
 
-    SECTION("a replayed insert during resume returns")
+    downstream_view = downstream.view();
+    for (const auto *key : {&announced, &replayed})
     {
-        resume_with_new_key();
+        auto projected = downstream_view.as_dict().at(key->view());
+        REQUIRE(projected.value().checked_as<std::int32_t>() == key->view().checked_as<std::int32_t>());
+        REQUIRE(projected.last_modified_time() == t2);
     }
-    SECTION("a replayed insert during resume throws")
-    {
-        releasing.fail = true;
-        REQUIRE_THROWS_AS(resume_with_new_key(), std::runtime_error);
-    }
-    SECTION("a same-tick reinsert of a retained key returns")
-    {
-        auto source_view = source.view();
-        auto mutation = source_view.as_dict().begin_mutation(t2);
-        REQUIRE(mutation.erase(first.view()));
-        releasing.armed = true;
-        static_cast<void>(mutation.at(first.view()));
-    }
-    REQUIRE(releasing.releases == 1);
-    REQUIRE_FALSE(proxy.has_value());
-    auto source_view = source.view();
-    REQUIRE(source_view.observer_count() == 0);
 }
 
 TEST_CASE("TSDProxy resume settles replayed inserts before waking a downstream proxy", "[proxy]")
