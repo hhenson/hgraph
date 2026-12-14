@@ -197,7 +197,7 @@ namespace hgraph
                                                  : std::partial_ordering::unordered;
         }
 
-        [[nodiscard]] bool semantic_map_equals(const ValueView &lhs, const ValueView &rhs);
+        [[nodiscard]] bool semantic_map_equals(const ValueTypeMetaData *element, const ValueView &lhs, const ValueView &rhs);
 
         [[nodiscard]] bool empty_handle(const ValueView &value)
         {
@@ -210,31 +210,41 @@ namespace hgraph
         // projection can borrow an entry with different physical wrappers
         // inside it. Compare those entries through their own child views,
         // keeping the ordinary scalar and indirect-handle rules at leaves.
-        [[nodiscard]] bool mapped_value_equals(const ValueView &lhs, const ValueView &rhs)
+        [[nodiscard]] bool mapped_value_equals(const ValueTypeMetaData *target, const ValueView &lhs, const ValueView &rhs)
         {
             const auto *left = lhs.schema();
             const auto *right = rhs.schema();
-            if (left == right || !left || !right) return lhs.equals(rhs);
-            // An empty handle converts to a hole in a plain field, but
-            // remains a present empty handle in another indirect layout.
-            if (empty_handle(lhs)) return realized_detail::unset_mapped_value(rhs.binding()).equals(rhs);
-            if (empty_handle(rhs)) return lhs.equals(realized_detail::unset_mapped_value(lhs.binding()));
-            if (left->is_named_bundle() && right->is_named_bundle()) return lhs.equals(rhs);
+            if (!target || !left || !right || (left == target && right == target)) return lhs.equals(rhs);
+            // Only the declared destination decides whether an empty handle
+            // becomes a hole. Either borrowed operand can have a plain layout.
+            const bool left_empty = empty_handle(lhs);
+            const bool right_empty = empty_handle(rhs);
+            if (left_empty || right_empty)
+            {
+                if (target->is_indirect()) return left_empty && right_empty;
+                return (left_empty || !lhs.has_value()) && (right_empty || !rhs.has_value());
+            }
             if (!lhs.has_value() || !rhs.has_value()) return lhs.has_value() == rhs.has_value();
-            if (left->is_indirect() || right->is_indirect() || left->try_value_kind() != right->try_value_kind())
+            const auto kind = target->try_value_kind();
+            if (target->is_indirect() || left->is_indirect() || right->is_indirect() ||
+                (left->is_named_bundle() && right->is_named_bundle()) ||
+                left->try_value_kind() != kind || right->try_value_kind() != kind)
                 return lhs.equals(rhs);
-            if (left->try_value_kind() == ValueTypeKind::Map) return semantic_map_equals(lhs, rhs);
-            if (left->try_value_kind() != ValueTypeKind::Tuple && left->try_value_kind() != ValueTypeKind::Bundle &&
-                left->try_value_kind() != ValueTypeKind::List) return lhs.equals(rhs);
+            if (kind == ValueTypeKind::Map) return semantic_map_equals(target->element_type, lhs, rhs);
+            const bool list = kind == ValueTypeKind::List;
+            if (!list && kind != ValueTypeKind::Tuple && kind != ValueTypeKind::Bundle) return lhs.equals(rhs);
             const auto a = lhs.as_indexed_view();
             const auto b = rhs.as_indexed_view();
-            if (a.size() != b.size()) return false;
+            if (a.size() != b.size() || (!list && a.size() != target->field_count)) return false;
             for (std::size_t i = 0; i < a.size(); ++i)
-                if (!mapped_value_equals(a.at(i), b.at(i))) return false;
+            {
+                const auto *child = list ? target->element_type : target->fields[i].type;
+                if (!mapped_value_equals(child, a.at(i), b.at(i))) return false;
+            }
             return true;
         }
 
-        [[nodiscard]] bool semantic_map_equals(const ValueView &lhs, const ValueView &rhs)
+        [[nodiscard]] bool semantic_map_equals(const ValueTypeMetaData *element, const ValueView &lhs, const ValueView &rhs)
         {
             const auto a = lhs.as_map();
             const auto b = rhs.as_map();
@@ -244,8 +254,8 @@ namespace hgraph
             const auto right = first_indexed_element_binding(rhs);
             if (left != right)
             {
-                return equal_across_key_layouts(a, b, left, right, [](const auto &x, const auto &y) {
-                    return x.first.equals(y.first) && mapped_value_equals(x.second, y.second);
+                return equal_across_key_layouts(a, b, left, right, [element](const auto &x, const auto &y) {
+                    return x.first.equals(y.first) && mapped_value_equals(element, x.second, y.second);
                 });
             }
 
@@ -254,7 +264,7 @@ namespace hgraph
                 const auto &key   = entry.first;
                 const auto &value = entry.second;
                 if (!b.contains(key)) { return false; }
-                if (!mapped_value_equals(value, b.at(key))) { return false; }
+                if (!mapped_value_equals(element, value, b.at(key))) { return false; }
             }
             return true;
         }
@@ -290,7 +300,7 @@ namespace hgraph
             if (schema->value_kind() == ValueTypeKind::Optional) { return semantic_optional_equals(lhs, rhs); }
             if (ordered_indexed_kind(schema->value_kind())) { return semantic_indexed_equals(lhs, rhs); }
             if (schema->value_kind() == ValueTypeKind::Set) { return semantic_set_equals(lhs, rhs); }
-            if (schema->value_kind() == ValueTypeKind::Map) { return semantic_map_equals(lhs, rhs); }
+            if (schema->value_kind() == ValueTypeKind::Map) { return semantic_map_equals(schema->element_type, lhs, rhs); }
             return false;
         }
 

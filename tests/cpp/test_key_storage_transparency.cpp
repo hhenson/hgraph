@@ -1483,6 +1483,42 @@ TEST_CASE("Adapted dictionary current deltas preserve projected presence for emp
     check.operator()<SharedKeyBundle, OwnedKeyBundle>();
 }
 
+TEST_CASE("A missing plain field stays distinct from an empty handle in a wrapped dictionary",
+          "[key_storage_transparency]")
+{
+    using Plain = UnNamedTSB<Field<"y", TS<Int>>, Field<"x", TS<Int>>>;
+    using Wrapped = UnNamedTSB<Field<"y", TS<Int>>, Field<"x", TS<Owned<Int>>>>;
+    const auto *target = ts_type<TSD<Int, Wrapped>>();
+    TSOutput source{ts_type<TSD<Owned<Int>, Plain>>()};
+    TSOutput peer{target};
+    const auto key = make_key_value<Owned<Int>>(1);
+    const Value lookup{Int{1}};
+    const Value y{Int{42}};
+    const Value empty{key.binding()};
+    auto from = source.data_view();
+    auto to = peer.data_view();
+    auto plain = from.as_dict().begin_mutation(MIN_ST).at(key.view());
+    auto wrapped = to.as_dict().begin_mutation(MIN_ST).at(lookup.view());
+    REQUIRE(plain.indexed_child_at(0).begin_mutation(MIN_ST).copy_value_from(y.view()));
+    REQUIRE(wrapped.indexed_child_at(0).begin_mutation(MIN_ST).copy_value_from(y.view()));
+    const auto data = source.view(MIN_ST).binding_for(*target).data_view();
+    const Value missing{data.value()};
+    CHECK(data.value().equals(missing.view()));
+    CHECK(missing.view().equals(data.value()));
+    CHECK(data.value().hash() == missing.hash());
+    CHECK(missing.equals(Value{to.value()}));
+
+    REQUIRE(wrapped.indexed_child_at(1).begin_mutation(MIN_ST).copy_value_from(empty.view()));
+    const Value published{to.value()};
+    CHECK_FALSE(missing.equals(published));
+    CHECK_FALSE(data.value().equals(published.view()));
+    CHECK_FALSE(published.view().equals(data.value()));
+    CHECK_FALSE(data.delta_value(MIN_ST).equals(to.delta_value(MIN_ST)));
+    CHECK_FALSE(to.delta_value(MIN_ST).equals(data.delta_value(MIN_ST)));
+    CHECK_FALSE(data.current_delta_value().equals(to.current_delta_value()));
+    CHECK_FALSE(to.current_delta_value().equals(data.current_delta_value()));
+}
+
 TEST_CASE("Adapted dictionaries reject empty window samples before plain capture or replay",
           "[key_storage_transparency]")
 {
