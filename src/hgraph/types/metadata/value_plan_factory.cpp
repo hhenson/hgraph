@@ -2742,6 +2742,15 @@ ValuePlanFactory::synthesise_type(const ValueTypeMetaData *schema) {
 // -- RFC 0035 seams: what the bridge's realized_conversions.cpp may reach ------
 namespace realized_detail {
 
+ValueView unset_mapped_value(ValueTypeRef binding) {
+  // These immutable handles need no allocation or registry-time destruction.
+  static OwnedAllocation *const owned = nullptr;
+  static SharedValueAllocation *const shared = nullptr;
+  if (binding.schema()->is_owned()) { return {binding, &owned}; }
+  if (binding.schema()->is_shared()) { return {binding, &shared}; }
+  return {binding, nullptr};
+}
+
 bool composite_field_is_set(const CompositeIndexedContext *state,
                             const void *memory, std::size_t index) noexcept {
   return composite_field_set(state, memory, index);

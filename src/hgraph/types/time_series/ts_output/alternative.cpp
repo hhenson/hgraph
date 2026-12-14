@@ -2,6 +2,7 @@
 #include "from_ref_descriptor.h"
 #include "nullable.h"
 #include "../ts_data/ownership.h"
+#include "../ts_input/target_link_ops.h"
 #include <hgraph/types/time_series/ts_output/alternative.h>
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/util/scope.h>
@@ -10,6 +11,7 @@
 #include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/time_series/endpoint_schema.h>
+#include <hgraph/types/time_series/ts_data/key_adapter.h>
 #include <hgraph/types/time_series/ts_data/proxy.h>
 #include <hgraph/types/time_series/ts_input/detail.h>
 #include <hgraph/types/time_series/ts_input/target_link.h>
@@ -30,6 +32,36 @@ namespace hgraph::detail
 {
     namespace
     {
+        [[nodiscard]] bool alternative_route_matches_key_adapter(const TSValueTypeMetaData *source,
+                                                                 const TSValueTypeMetaData &requested) noexcept
+        {
+            if (source == nullptr || source->kind != requested.kind) { return false; }
+            if (!time_series_schema_equivalent(source, &requested) ||
+                time_series_key_layouts_match(source, &requested))
+            {
+                return false;
+            }
+            if (requested.kind == TSTypeKind::TSS) { return true; }
+            return requested.kind == TSTypeKind::TSD &&
+                   time_series_key_layouts_match(source->element_ts(), requested.element_ts());
+        }
+
+        [[nodiscard]] ValueTypeRef realized_tss_element_binding(const TSValueTypeMetaData &schema)
+        {
+            const auto *set_schema = value_schema_without_storage(schema.value_type);
+            if (set_schema == nullptr || set_schema->try_value_kind() != ValueTypeKind::Set ||
+                set_schema->element_type == nullptr)
+            {
+                throw std::logic_error("TSS alternative element schema is incomplete");
+            }
+            const auto binding = value_type_for_active_realization(set_schema->element_type);
+            if (!binding)
+            {
+                throw std::logic_error("TSS alternative element binding is not resolved");
+            }
+            return binding;
+        }
+
         bool alternative_route_matches_nullable(const TSValueTypeMetaData *source,
                                                 const TSValueTypeMetaData &requested)
         {
@@ -180,7 +212,7 @@ namespace hgraph::detail
         [[nodiscard]] bool to_ref_shape_matches_dict(const TSValueTypeMetaData *source_schema,
                                                      const TSValueTypeMetaData *requested_schema)
         {
-            return source_schema->key_type() == requested_schema->key_type() &&
+            return key_schemas_storage_equivalent(source_schema->key_type(), requested_schema->key_type()) &&
                    is_to_ref_shape(source_schema->element_ts(), requested_schema->element_ts());
         }
 
@@ -293,7 +325,8 @@ namespace hgraph::detail
                                                                 const TSValueTypeMetaData *requested_schema,
                                                                 bool allow_dict)
         {
-            return allow_dict && source_schema->key_type() == requested_schema->key_type() &&
+            return allow_dict &&
+                   key_schemas_storage_equivalent(source_schema->key_type(), requested_schema->key_type()) &&
                    is_from_ref_interior_shape(source_schema->element_ts(), requested_schema->element_ts(), true);
         }
 
@@ -325,7 +358,11 @@ namespace hgraph::detail
                                                       bool allow_dict)
         {
             if (source_schema == nullptr || requested_schema == nullptr) { return false; }
-            if (time_series_schema_equivalent(source_schema, requested_schema)) { return true; }
+            // Reordered bundles reach this point one name-matched field at a
+            // time. Equivalent fields still need the growing-list check. The
+            // equivalent branch of binding_compatible cannot re-enter can_bind.
+            if (time_series_schema_equivalent(source_schema, requested_schema))
+                return TSOutput::binding_compatible(source_schema, *requested_schema);
             if (source_schema->kind == TSTypeKind::REF && requested_schema->kind != TSTypeKind::REF)
             {
                 return is_from_ref_interior_shape(
@@ -341,7 +378,8 @@ namespace hgraph::detail
         {
             return source_schema != nullptr && source_schema->kind != TSTypeKind::REF &&
                    requested_schema.kind != TSTypeKind::REF &&
-                   !time_series_schema_equivalent(source_schema, &requested_schema) &&
+                   !(time_series_schema_equivalent(source_schema, &requested_schema) &&
+                     time_series_key_layouts_match(source_schema, &requested_schema)) &&
                    is_from_ref_interior_shape(source_schema, &requested_schema, true);
         }
 
@@ -1156,6 +1194,8 @@ namespace hgraph::detail
             const FromRefBuildContext          *build_context{nullptr};
             const FromRefInteriorOps           *ops{nullptr};
             std::size_t                         source_index{0};
+            // A REF's designation selects its own binding at publication.
+            bool                                projects_keys{false};
             std::optional<FromRefEndpointPlan>  endpoint{};
             std::vector<FromRefInteriorPlan>    children{};
         };
@@ -1183,11 +1223,21 @@ namespace hgraph::detail
          * leaves at (and whole-subtree links below) the source's REF
          * positions.
          */
+        [[nodiscard]] bool from_ref_interior_uses_peered_endpoint(const TSValueTypeMetaData &source,
+                                                                  const TSValueTypeMetaData &requested,
+                                                                  bool allow_dict) noexcept
+        {
+            if (!time_series_schema_equivalent(&source, &requested)) { return false; }
+            if (time_series_key_layouts_match(&source, &requested)) { return true; }
+            if (alternative_route_matches_key_adapter(&source, requested)) { return true; }
+            return !allow_dict && requested.kind == TSTypeKind::TSD;
+        }
+
         [[nodiscard]] TSRoleTypeRef from_ref_interior_type_for(const TSValueTypeMetaData &requested,
-                                                                  const TSValueTypeMetaData &source)
+                                                               const TSValueTypeMetaData &source)
         {
             if (requested.kind == TSTypeKind::TSD && source.kind == TSTypeKind::TSD &&
-                !time_series_schema_equivalent(&source, &requested))
+                !from_ref_interior_uses_peered_endpoint(source, requested, true))
             {
                 return TSRoleTypeRef{tsd_proxy_data_type_for(
                     requested,
@@ -1248,15 +1298,44 @@ namespace hgraph::detail
             apply_output_to_from_ref_data(*plan.endpoint, target, source_view, modified_time);
         }
 
+        void check_proxy_key_projection(const TSDataView &target, const TSOutputView &source)
+        {
+            // Match TSDProxy::bind's decision to adapt keys. A value-only
+            // projection can still read slot-store children of a linked TSD.
+            if (source.bound() &&
+                target.as_dict().layout().key_binding != source.data_view().as_dict().layout().key_binding &&
+                (source.forwarding() || slot_source_link(source.data_view()) != nullptr))
+            {
+                throw std::invalid_argument("Cannot project keys from forwarding output '" +
+                                            std::string{source.schema()->name()} + "' to '" +
+                                            std::string{target.schema()->name()} + "' (#2166)");
+            }
+        }
+
         void apply_from_ref_interior_dict(const FromRefInteriorPlan &plan,
                                           const TSDataView &target,
                                           const TSOutputView &source_view,
                                           DateTime modified_time)
         {
+            check_proxy_key_projection(target, source_view);
             auto &nested = *static_cast<TSDProxy *>(const_cast<void *>(target.data()));
             if (nested.refresh_observed_source(source_view.data_view(), modified_time)) { return; }
             bind_tsd_proxy(target.borrowed_ref(), source_view.data_view().as_dict(), &from_ref_proxy_value_ops,
                            &plan, modified_time, TSDProxyChildRefresh::OnChildTick);
+        }
+
+        // Following a whole fixed link and sampling its children separately
+        // would give keyed children a different transition from their parent.
+        [[nodiscard]] TSOutputView fixed_projection_source(const FromRefInteriorPlan &plan,
+                                                           const TSOutputView &source)
+        {
+            if (source.bound() && source.forwarding() && plan.projects_keys)
+            {
+                throw std::invalid_argument("Cannot project keys from forwarding output '" +
+                                            std::string{plan.source_schema->name()} + "' to '" +
+                                            std::string{plan.requested_schema->name()} + "' (#2166)");
+            }
+            return fixed_structural_source(source);
         }
 
         void apply_from_ref_interior_fixed(const FromRefInteriorPlan &plan,
@@ -1265,7 +1344,7 @@ namespace hgraph::detail
                                            DateTime modified_time)
         {
             // An unavailable source passes an unbound view to every child.
-            const auto structural = fixed_structural_source(source_view);
+            const auto structural = fixed_projection_source(plan, source_view);
             for (std::size_t index = 0; index < plan.children.size(); ++index)
             {
                 const auto &child_plan = plan.children[index];
@@ -1433,7 +1512,8 @@ namespace hgraph::detail
         [[nodiscard]] FromRefInteriorPlan make_from_ref_interior_plan(
             const TSValueTypeMetaData &requested,
             const TSValueTypeMetaData &source,
-            const FromRefBuildContext &build_context)
+            const FromRefBuildContext &build_context,
+            bool allow_dict = true)
         {
             FromRefInteriorPlan plan{
                 .requested_schema = &requested,
@@ -1448,20 +1528,21 @@ namespace hgraph::detail
                     &requested, source.referenced_ts());
                 return plan;
             }
-            if (time_series_schema_equivalent(&source, &requested) ||
+            if (from_ref_interior_uses_peered_endpoint(source, requested, allow_dict) ||
                 (is_empty_fixed_structure_schema(&requested) &&
                  is_empty_fixed_structure_schema(&source) &&
                  requested.kind == source.kind))
             {
                 plan.ops = &from_ref_interior_equivalent_ops();
+                plan.projects_keys = !time_series_key_layouts_match(&source, &requested);
                 plan.endpoint = make_from_ref_endpoint_plan(TSEndpointSchema::peered(&requested));
                 return plan;
             }
-            if (requested.kind == TSTypeKind::TSD && source.kind == TSTypeKind::TSD)
+            if (allow_dict && requested.kind == TSTypeKind::TSD && source.kind == TSTypeKind::TSD)
             {
                 plan.ops = &from_ref_interior_dict_ops();
                 plan.children.push_back(make_from_ref_interior_plan(
-                    *requested.element_ts(), *source.element_ts(), build_context));
+                    *requested.element_ts(), *source.element_ts(), build_context, true));
                 return plan;
             }
             if (requested.kind == TSTypeKind::TSB && source.kind == TSTypeKind::TSB)
@@ -1478,8 +1559,9 @@ namespace hgraph::detail
                     }
                     auto child = make_from_ref_interior_plan(
                         *requested.fields()[index].type,
-                        *source.fields()[*source_index].type, build_context);
+                        *source.fields()[*source_index].type, build_context, false);
                     child.source_index = *source_index;
+                    plan.projects_keys |= child.projects_keys;
                     plan.children.push_back(std::move(child));
                 }
                 return plan;
@@ -1492,8 +1574,9 @@ namespace hgraph::detail
                 for (std::size_t index = 0; index < requested.fixed_size(); ++index)
                 {
                     auto child = make_from_ref_interior_plan(
-                        *requested.element_ts(), *source.element_ts(), build_context);
+                        *requested.element_ts(), *source.element_ts(), build_context, false);
                     child.source_index = index;
+                    plan.projects_keys |= child.projects_keys;
                     plan.children.push_back(std::move(child));
                 }
             }
@@ -1707,6 +1790,7 @@ namespace hgraph::detail
                                   const TSOutputView &source_view,
                                   DateTime modified_time)
         {
+            check_proxy_key_projection(target, source_view);
             bind_tsd_proxy(target.borrowed_ref(),
                            source_view.data_view().as_dict(),
                            &to_ref_proxy_value_ops,
@@ -1854,7 +1938,7 @@ namespace hgraph::detail
         void validate_adapter_clocks(const TSDataView &data, const TSCheckpointImage &image)
         {
             if (image.version != TSCheckpointImage::current_version ||
-                !time_series_schema_equivalent(data.schema(), image.schema) ||
+                data.schema() != image.schema ||
                 !image.keys.empty() || !image.slots.empty() || !image.free_slots.empty() ||
                 !image.published.empty() || !image.window_times.empty() || image.slot_capacity != 0 ||
                 image.reference.has_value())
@@ -1927,7 +2011,8 @@ namespace hgraph::detail
             for (std::size_t i = 0; i < plan.children.size(); ++i)
             {
                 auto child_source = source.bound()
-                    ? output_child_view(source, *plan.schema.schema(), i) : TSOutputView{};
+                    ? output_child_view(source, *plan.schema.schema(), plan.children[i].source_index)
+                    : TSOutputView{};
                 restore_from_ref_output(plan.children[i], endpoint_child_view(target, i), child_source,
                                         image.children[i]);
             }
@@ -1961,7 +2046,7 @@ namespace hgraph::detail
             for (std::size_t i = 0; i < plan.children.size(); ++i)
             {
                 restore_from_ref_reference(plan.children[i], endpoint_child_view(target, i),
-                                           reference[i], image.children[i], time);
+                                           reference[plan.children[i].source_index], image.children[i], time);
             }
             restore_adapter_clock(target, image.last_modified_time);
         }
@@ -1989,7 +2074,7 @@ namespace hgraph::detail
                 else { restore_from_ref_output(*plan.endpoint, target, source, image); }
                 return;
             }
-            const auto structural = fixed_structural_source(source);
+            const auto structural = fixed_projection_source(plan, source);
             for (std::size_t i = 0; i < plan.children.size(); ++i)
             {
                 // Plan child ``i`` reads source field ``source_index``: a
@@ -2068,6 +2153,113 @@ namespace hgraph::detail
             std::unique_ptr<NullableAlternativeState, NullableAlternativeDelete> inserted{
                 new NullableAlternativeState(requested_schema, resolved)};
             state = nullable_alternatives_.insert(key, std::move(inserted)).first;
+        }
+        return state->handle(source.output());
+    }
+
+    struct TSOutputAlternativeStore::KeyAdapterAlternativeState final
+    {
+        const TSValueTypeMetaData *requested_schema{nullptr};
+        TSOutputHandle             source{};
+        TSData                     data{};
+        TSOutputTypeRef            output_type{};
+
+        KeyAdapterAlternativeState(const TSValueTypeMetaData &requested, const TSOutputView &view)
+            : requested_schema{&requested}, source{view.handle()}
+        {
+            if (requested.kind == TSTypeKind::TSS)
+            {
+                const auto key_binding = realized_tss_element_binding(requested);
+                data                   = TSData{tss_key_adapter_data_type_for(requested, key_binding).as_role()};
+                output_type            = tss_key_adapter_output_type_for(requested, key_binding);
+                bind_tss_key_adapter(data.view(), view.data_view().as_set());
+            }
+            else if (requested.kind == TSTypeKind::TSD)
+            {
+                const auto key_binding  = realized_tsd_key_binding(requested);
+                // The declared child type plans the projection. Live map reads
+                // resolve the current producer again after forwarding switches.
+                const auto element_type = view.data_view().as_dict().layout().element_type;
+                data        = TSData{tsd_key_adapter_data_type_for(requested, element_type, key_binding).as_role()};
+                output_type = tsd_key_adapter_output_type_for(requested, element_type, key_binding);
+                bind_tsd_key_adapter(data.view(), view.data_view().as_dict());
+            }
+            else
+            {
+                throw std::logic_error("KeyAdapterAlternativeState requires a TSS or TSD schema");
+            }
+        }
+
+        KeyAdapterAlternativeState(const KeyAdapterAlternativeState &)            = delete;
+        KeyAdapterAlternativeState &operator=(const KeyAdapterAlternativeState &) = delete;
+        ~KeyAdapterAlternativeState()                                             = default;
+
+        void rebind(const TSOutputView &view)
+        {
+            source = view.handle();
+            if (requested_schema->kind == TSTypeKind::TSS)
+            {
+                bind_tss_key_adapter(data.view(), view.data_view().as_set());
+            }
+            else
+            {
+                bind_tsd_key_adapter(data.view(), view.data_view().as_dict());
+            }
+        }
+
+        void release_subscriptions() noexcept
+        {
+            if (data.has_value() && requested_schema != nullptr)
+            {
+                if (requested_schema->kind == TSTypeKind::TSS)
+                {
+                    static_cast<KeyAdaptingTSS *>(const_cast<void *>(data.view().data()))->stop();
+                }
+                else if (requested_schema->kind == TSTypeKind::TSD)
+                {
+                    static_cast<KeyAdaptingTSD *>(const_cast<void *>(data.view().data()))->stop();
+                }
+            }
+            source.reset();
+        }
+
+        [[nodiscard]] TSOutputHandle handle(const TSOutput *output) const
+        {
+            return TSOutputHandle{output, TSDataView{output_type.as_role(), data.view().data()}};
+        }
+    };
+
+    void TSOutputAlternativeStore::KeyAdapterAlternativeDelete::operator()(
+        KeyAdapterAlternativeState *state) const noexcept
+    {
+        delete state;
+    }
+
+    TSOutputHandle TSOutputAlternativeStore::key_adapter_binding(const AlternativeKey &key,
+        const TSOutputView &source, const TSValueTypeMetaData &requested_schema)
+    {
+        // A sampled link can report removals in its previous producer's slot
+        // space. A key projection needs a single slot store for the whole tick.
+        if (source.forwarding() || slot_source_link(source.data_view()) != nullptr)
+        {
+            throw std::invalid_argument("Cannot project keys from forwarding output '" +
+                                        std::string{source.schema()->name()} + "' to '" +
+                                        std::string{requested_schema.name()} + "' (#2166)");
+        }
+        auto *state = key_adapter_alternatives_.find(key);
+        if (state == nullptr)
+        {
+            std::unique_ptr<KeyAdapterAlternativeState, KeyAdapterAlternativeDelete> inserted{
+                new KeyAdapterAlternativeState(requested_schema, source)};
+            state = key_adapter_alternatives_.insert(key, std::move(inserted)).first;
+        }
+        else
+        {
+            if (state->requested_schema != &requested_schema)
+            {
+                throw std::logic_error("TSOutput key-adapter cache key resolved to the wrong requested schema");
+            }
+            state->rebind(source);
         }
         return state->handle(source.output());
     }
@@ -3100,6 +3292,9 @@ namespace hgraph::detail
 
     void TSOutputAlternativeStore::release_subscriptions(DateTime release_time) noexcept
     {
+        key_adapter_alternatives_.for_each([](const AlternativeKey &, KeyAdapterAlternativeState &state) {
+            state.release_subscriptions();
+        });
         to_ref_alternatives_.for_each([](const AlternativeKey &, ToRefAlternativeState &state) {
             state.release_subscriptions();
         });
@@ -3118,6 +3313,12 @@ namespace hgraph::detail
         nullable_alternatives_.for_each([&](const AlternativeKey &, const NullableAlternativeState &) {
             result.live_bytes += sizeof(NullableAlternativeState);
             result.reserved_bytes += sizeof(NullableAlternativeState);
+        });
+        result += key_adapter_alternatives_.dynamic_storage_metrics();
+        key_adapter_alternatives_.for_each([&](const AlternativeKey &, const KeyAdapterAlternativeState &state) {
+            result.live_bytes += sizeof(KeyAdapterAlternativeState);
+            result.reserved_bytes += sizeof(KeyAdapterAlternativeState);
+            result += state.data.view().dynamic_storage_metrics();
         });
         result += to_ref_alternatives_.dynamic_storage_metrics();
         result += ref_link_alternatives_.dynamic_storage_metrics();
@@ -3187,7 +3388,8 @@ namespace hgraph::detail
         const TSValueTypeMetaData &requested_schema) noexcept
     {
         return source_schema != nullptr &&
-               (nullable_reference_target(source_schema, requested_schema) != nullptr ||
+               (alternative_route_matches_key_adapter(source_schema, requested_schema) ||
+                nullable_reference_target(source_schema, requested_schema) != nullptr ||
                 alternative_route_matches_nullable(source_schema, requested_schema) ||
                 alternative_route_matches_to_ref(source_schema, requested_schema) ||
                 alternative_route_matches_from_ref(source_schema, requested_schema) ||
@@ -3210,7 +3412,8 @@ namespace hgraph::detail
             BindFn                    bind{nullptr};
         };
 
-        static constexpr std::array<AlternativeRoute, 4> routes{{
+        static constexpr std::array<AlternativeRoute, 5> routes{{
+            {&alternative_route_matches_key_adapter, &TSOutputAlternativeStore::key_adapter_binding},
             {&alternative_route_matches_nullable, &TSOutputAlternativeStore::nullable_binding},
             {&alternative_route_matches_to_ref, &TSOutputAlternativeStore::to_ref_binding},
             {&alternative_route_matches_from_ref, &TSOutputAlternativeStore::from_ref_binding},
@@ -3245,6 +3448,10 @@ namespace hgraph::detail
     {
         const auto source = reference_source(original, requested_schema);
         const auto key = key_for(source, requested_schema);
+        if (alternative_route_matches_key_adapter(source.schema(), requested_schema))
+        {
+            return key_adapter_binding(key, source, requested_schema);
+        }
         if (alternative_route_matches_nullable(source.schema(), requested_schema))
         {
             return nullable_binding(key, source, requested_schema);
@@ -3314,6 +3521,7 @@ namespace hgraph::detail
             if (target_link_storage(data) != nullptr || data.schema()->kind == TSTypeKind::REF) { return false; }
             if (data.schema()->kind == TSTypeKind::TSD)
             {
+                if (data.storage_type().plan() != &MemoryUtils::plan_for<TSDProxy>()) { return false; }
                 const auto &proxy = *static_cast<const TSDProxy *>(data.data());
                 for (std::size_t slot = 0; slot < proxy.child_capacity(); ++slot)
                 {
@@ -3349,6 +3557,7 @@ namespace hgraph::detail
             }
         };
         nullable_alternatives_.for_each(inspect);
+        key_adapter_alternatives_.for_each(inspect);
         to_ref_alternatives_.for_each(inspect);
         ref_link_alternatives_.for_each(inspect);
         interior_from_ref_alternatives_.for_each(inspect);
@@ -3365,6 +3574,7 @@ namespace hgraph::detail
                 if (target_link_storage(data) != nullptr || data.schema()->kind == TSTypeKind::REF) { return; }
                 if (data.schema()->kind == TSTypeKind::TSD)
                 {
+                    if (data.storage_type().plan() != &MemoryUtils::plan_for<TSDProxy>()) { return; }
                     const auto &proxy = *static_cast<const TSDProxy *>(data.data());
                     for (std::size_t slot = 0; slot < proxy.child_capacity(); ++slot)
                     {
@@ -3387,6 +3597,7 @@ namespace hgraph::detail
             walk(walk, state.handle(key.source_output).data_view());
         };
         nullable_alternatives_.for_each(inspect);
+        key_adapter_alternatives_.for_each(inspect);
         to_ref_alternatives_.for_each(inspect);
         ref_link_alternatives_.for_each(inspect);
         interior_from_ref_alternatives_.for_each(inspect);
@@ -3413,7 +3624,8 @@ namespace hgraph::detail
         const auto source = reference_source(original, requested_schema);
         static_cast<void>(checkpoint_binding_for(source, requested_schema));
         const auto key = key_for(source, requested_schema);
-        if (nullable_alternatives_.find(key) != nullptr) { return; }
+        if (nullable_alternatives_.find(key) != nullptr ||
+            key_adapter_alternatives_.find(key) != nullptr) { return; }
         if (auto *state = to_ref_alternatives_.find(key)) { state->restore_checkpoint(clocks, time); return; }
         if (auto *state = ref_link_alternatives_.find(key)) { state->restore_checkpoint(clocks, time); return; }
         if (auto *state = interior_from_ref_alternatives_.find(key)) { state->restore_checkpoint(clocks, time); return; }

@@ -1162,35 +1162,54 @@ namespace hgraph
         // ``std::unordered_set``, a native_bundle and its ``NominalBundle``).
         template <typename T>
         using canonical_scalar_t = static_schema_detail::canonical_scalar_schema_t<T>;
+        // Storage categories (``Owned<>`` / ``Shared<>``) are transparent for
+        // binding compatibility, matching ``time_series_schema_equivalent``.
+        template <typename T>
+        struct strip_static_storage
+        {
+            using type = canonical_scalar_t<T>;
+        };
+        template <typename T>
+        struct strip_static_storage<Owned<T>>
+        {
+            using type = typename strip_static_storage<T>::type;
+        };
+        template <typename T>
+        struct strip_static_storage<Shared<T>>
+        {
+            using type = typename strip_static_storage<T>::type;
+        };
+        template <typename T>
+        using binding_scalar_t = typename strip_static_storage<T>::type;
         template <typename TValue>
         struct dereferenced_static_schema<TS<TValue>>
         {
-            using type = TS<canonical_scalar_t<TValue>>;
+            using type = TS<binding_scalar_t<TValue>>;
         };
         template <typename TValue>
         struct dereferenced_static_schema<TSS<TValue>>
         {
-            using type = TSS<canonical_scalar_t<TValue>>;
+            using type = TSS<binding_scalar_t<TValue>>;
         };
         template <typename TValue, std::size_t Period, std::size_t MinPeriod>
         struct dereferenced_static_schema<TSW<TValue, Period, MinPeriod>>
         {
-            using type = TSW<canonical_scalar_t<TValue>, Period, MinPeriod>;
+            using type = TSW<binding_scalar_t<TValue>, Period, MinPeriod>;
         };
         template <typename TValue, std::int64_t PeriodMicros, std::int64_t MinPeriodMicros>
         struct dereferenced_static_schema<TSWDuration<TValue, PeriodMicros, MinPeriodMicros>>
         {
-            using type = TSWDuration<canonical_scalar_t<TValue>, PeriodMicros, MinPeriodMicros>;
+            using type = TSWDuration<binding_scalar_t<TValue>, PeriodMicros, MinPeriodMicros>;
         };
         template <typename TValue>
         struct dereferenced_static_schema<TSWAny<TValue>>
         {
-            using type = TSWAny<canonical_scalar_t<TValue>>;
+            using type = TSWAny<binding_scalar_t<TValue>>;
         };
         template <typename TKey, typename TValueSchema>
         struct dereferenced_static_schema<TSD<TKey, TValueSchema>>
         {
-            using type = TSD<canonical_scalar_t<TKey>, dereferenced_static_schema_t<TValueSchema>>;
+            using type = TSD<binding_scalar_t<TKey>, dereferenced_static_schema_t<TValueSchema>>;
         };
         template <typename TElementSchema, auto FixedSize>
         struct dereferenced_static_schema<TSL<TElementSchema, FixedSize>>
@@ -1282,9 +1301,31 @@ namespace hgraph
         {
         };
 
+        template <typename Base, typename Leaf>
+        consteval bool nominal_descendant()
+        {
+            if constexpr (std::is_same_v<Base, Leaf>) { return true; }
+            else if constexpr (requires { typename Leaf::parents; })
+            {
+                return []<typename... Parents>(BundleParents<Parents...>) {
+                    return (nominal_descendant<Base, Parents>() || ...);
+                }(typename Leaf::parents{});
+            }
+            else { return false; }
+        }
+
+        template <typename Input, typename Output>
+        inline constexpr bool keyed_nominal_upcast_v = false;
+
+        template <typename InputKey, typename Base, typename OutputKey, typename Leaf>
+        inline constexpr bool keyed_nominal_upcast_v<TSD<InputKey, TS<Base>>, TSD<OutputKey, TS<Leaf>>> =
+            std::is_same_v<binding_scalar_t<InputKey>, binding_scalar_t<OutputKey>> &&
+            nominal_descendant<binding_scalar_t<Base>, binding_scalar_t<Leaf>>();
+
         template <typename InputSchema, typename OutputSchema>
         inline constexpr bool statically_accepts_output_v =
             std::is_same_v<InputSchema, SIGNAL> ||
+            keyed_nominal_upcast_v<InputSchema, OutputSchema> ||
             static_schema_equivalent<dereferenced_static_schema_t<InputSchema>,
                                      dereferenced_static_schema_t<OutputSchema>>::value ||
             statically_adapts_to_optional<InputSchema, dereferenced_static_schema_t<OutputSchema>>::value ||

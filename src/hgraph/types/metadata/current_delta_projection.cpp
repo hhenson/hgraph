@@ -1,4 +1,5 @@
 #include "detail/current_delta_projection.h"
+#include "detail/realized_value_seams.h"
 
 #include <hgraph/types/metadata/ts_value_type_meta_data.h>
 #include <hgraph/types/time_series/ts_data.h>
@@ -12,6 +13,11 @@
 
 namespace hgraph::ts_data_detail
 {
+    ValueTypeRef CurrentDeltaProjection::mapped_type() const
+    {
+        return compact_map_bindings(map_owner).second;
+    }
+
     struct CurrentDeltaOps
     {
         using Projection = CurrentDeltaProjection;
@@ -108,7 +114,19 @@ namespace hgraph::ts_data_detail
 
         template <bool List> static ValueView value(const void *c, const void *m, std::size_t i)
         {
-            return child<List>(c, m, i).current_delta_value();
+            auto live = child<List>(c, m, i).current_delta_value();
+            if constexpr (!List)
+            {
+                // Match dictionary capture when the physical child has an
+                // unset handle and the requested map uses a different layout.
+                const auto &unset = self(c).unset_value;
+                if (live.has_value() && live.schema() != unset.schema() && live.schema()->is_indirect())
+                {
+                    const auto concrete = live.concrete();
+                    if (!concrete.has_value() || concrete.schema()->is_indirect()) return {unset.binding(), unset.data()};
+                }
+            }
+            return live;
         }
 
         template <bool List> static std::size_t find(const void *c, const void *m, const void *raw)
@@ -168,9 +186,10 @@ namespace hgraph::ts_data_detail
                 }
                 else
                 {
+                    const auto *target = p.mapped_type().schema();
                     const auto right = ValueView{p.map_binding, b}.as_map();
                     for (const auto &[k, v] : p.map_ops.make_kv_range(c, a))
-                        if (!right.contains(k) || !v.equals(right.at(k))) return false;
+                        if (!right.contains(k) || !realized_detail::mapped_value_equals(target, v, right.at(k))) return false;
                 }
             }
             return true;
@@ -211,8 +230,9 @@ namespace hgraph::ts_data_detail
             }
             else if constexpr (S == Surface::Map)
             {
+                const auto target = self(c).mapped_type();
                 for (const auto &[k, v] : self(c).map_ops.make_kv_range(c, m))
-                    seed ^= combine_hash(k.hash(), v.hash());
+                    seed ^= combine_hash(k.hash(), realized_detail::mapped_value_hash(target, v));
             }
             else if constexpr (S == Surface::Keys)
             {
@@ -330,6 +350,7 @@ namespace hgraph::ts_data_detail
             {
                 const auto &ops = producer.ops_ref();
                 p.live_key_type = static_cast<const TSDDataLayout *>(ops.layout_impl(ops.context))->key_binding;
+                p.unset_value = realized_detail::unset_mapped_value(p.mapped_type());
             }
             auto &set = p.keys_ops;
             set.kind = ValueOpsKind::Set;

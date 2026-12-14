@@ -19,6 +19,7 @@ namespace hgraph::ts_data_detail
         void bind_list(TSRoleTypeRef producer, IndexKey key, ListSize size = nullptr);
 
         [[nodiscard]] ValueView view(const void *memory) const { return {binding, memory}; }
+        [[nodiscard]] ValueTypeRef mapped_type() const;
 
       private:
         friend struct CurrentDeltaOps;
@@ -29,6 +30,7 @@ namespace hgraph::ts_data_detail
         ValueTypeRef binding{}, map_binding{}, keys_binding{};
         ValueTypeRef owner{}, map_owner{}, keys_owner{}, key_type{}, live_key_type{};
         ValueTypeRef removed_binding{};
+        ValueView unset_value{};
         IndexKey index_key{};
         ListSize list_size{};
     };

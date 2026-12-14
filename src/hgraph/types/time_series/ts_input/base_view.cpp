@@ -1,4 +1,6 @@
 #include <hgraph/types/time_series/ts_input/base_view.h>
+#include <hgraph/types/metadata/type_realization.h>
+#include <hgraph/types/time_series/ts_data/key_adapter.h>
 #include <hgraph/types/time_series/ts_input/impl/reference_publication.h>
 
 #include "target_link_ops.h"
@@ -1637,20 +1639,29 @@ namespace hgraph
 
     void TSInputView::make_key_active(const ValueView &key)
     {
-        if (schema() == nullptr || schema()->kind != TSTypeKind::TSD || !key.has_value() ||
-            !TypeRegistry::instance().value_is_a(key.schema(), schema()->key_type()))
+        if (schema() == nullptr || schema()->kind != TSTypeKind::TSD || !key.has_value())
+        {
             throw std::invalid_argument("Key activity requires a dictionary and a matching key");
+        }
+        const auto *declared_key = schema()->key_type();
+        ConvertedKeyView converted;
+        if (key.schema() != declared_key &&
+            !try_convert_key_for_lookup(converted, value_type_for_active_realization(declared_key), key))
+        {
+            throw std::invalid_argument("Key activity requires a dictionary and a matching key");
+        }
+        const auto &effective_key = key.schema() == declared_key ? key : converted.view;
         TSDataView observed{};
         auto endpoint = data_.is_target_position() ? data_.resolved_endpoint_data() : data_.value_data.borrowed_ref();
         if (endpoint.valid()) { observed = detail::structural_observation_for(endpoint); }
         if (data_.is_target_position())
         {
             auto *link = detail::mutable_target_link_storage(data_.raw_data);
-            link->make_key_active(data_.target_path_node(), observed, key, scheduling_notifier_);
+            link->make_key_active(data_.target_path_node(), observed, effective_key, scheduling_notifier_);
         }
         else if (input_ != nullptr && observed.valid())
         {
-            input_->make_key_active(data_.value_data.path_from_root(), std::move(observed), key,
+            input_->make_key_active(data_.value_data.path_from_root(), std::move(observed), effective_key,
                                     scheduling_notifier_);
         }
     }

@@ -602,6 +602,10 @@ bool TSDataMutationView::move_value_from(ValueView source) {
     throw std::invalid_argument(
         "TSDataMutationView::move_value_from requires writable source storage");
   }
+  if (view().schema()->kind == TSTypeKind::TSD) {
+    TSDDataMutationView dict{view(), mutation_time_};
+    return dict.move_value_from(std::move(source));
+  }
 
   const auto &table = ops();
   const bool repointed = table.kind == TSTypeKind::REF && modified(table, mutation_time_) &&

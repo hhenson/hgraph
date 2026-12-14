@@ -5,12 +5,21 @@
  * @file schema_descriptor.h
  * Canonical structural schema descriptors and scalar encoding (RFC 0022).
  *
- * A descriptor is the schema's durable identity: canonical bytes derived
- * from structure (kind, wire-affecting flags, children, nominal names for
- * named bundles and enums), never from interned pointers or diagnostic
- * labels. Two schemas the runtime treats as equivalent produce identical
- * descriptor bytes; anything the runtime distinguishes produces different
- * bytes (the conformance reference is ``time_series_schema_equivalent``).
+ * A descriptor is the schema's durable stored identity: canonical bytes
+ * derived from structure (kind, wire-affecting flags including storage
+ * categories such as ``Owned<>`` and ``Shared<>``, children, nominal names
+ * for named bundles and enums), never from interned pointers or diagnostic
+ * labels.
+ *
+ * Runtime binding compatibility can be broader than stored identity. In
+ * particular, ``time_series_schema_equivalent`` treats storage categories
+ * (``Owned<>`` / ``Shared<>``) as transparent for wiring and runtime binding
+ * (including scalar values, ``TSS`` elements, and ``TSD`` keys), whereas RFC
+ * 0022 v1 descriptors preserve storage-category flags and wrapper children so
+ * persisted manifests, schema tables, and checkpoint restore checks remain
+ * exact and byte-stable. Two schemas with identical stored structure produce
+ * identical v1 descriptor bytes; any storage-category or structural difference
+ * produces distinct v1 bytes.
  *
  * Descriptor synthesis is cold-path (wiring/attachment time) and computed
  * on demand — no cache, no lock, no registry-reset interaction.

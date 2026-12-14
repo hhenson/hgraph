@@ -270,6 +270,7 @@ hgraph_add_test_objects(hgraph_wiring_test_objects
     test_eval_node.cpp
     test_graph_manifest.cpp
     test_graph_wiring.cpp
+    test_key_storage_transparency.cpp
     test_wiring_inspection.cpp
     test_graph_pruning.cpp
     test_nested_wiring.cpp

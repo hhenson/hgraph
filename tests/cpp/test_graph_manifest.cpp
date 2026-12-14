@@ -447,3 +447,101 @@ TEST_CASE("manifest: a typed Frame and a fixed empty List keep the descriptors s
     CHECK(manifest::descriptor_flags(ValueTypeFlags::FixedEmpty) == (1u << 14));
     CHECK(manifest::descriptor_flags(ValueTypeFlags::Hashable) == static_cast<std::uint32_t>(ValueTypeFlags::Hashable));
 }
+
+TEST_CASE("manifest: RFC 0022 v1 descriptors preserve storage-category bytes and exact restore checks", "[manifest]")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.value_type("int");
+    REQUIRE(integer != nullptr);
+    const auto *owned_int = registry.owned(integer);
+    const auto *key_bundle =
+        registry.bundle("tests.manifest.storage", "Key", {{"id", integer}}, {}, true);
+    const auto *owned_key = registry.owned(key_bundle);
+    const auto *shared_key = registry.shared(key_bundle);
+
+    const auto to_hex = [](const std::vector<std::byte> &bytes) {
+        std::string out;
+        static constexpr char digits[] = "0123456789abcdef";
+        for (const std::byte b : bytes)
+        {
+            out.push_back(digits[std::to_integer<unsigned>(b) >> 4]);
+            out.push_back(digits[std::to_integer<unsigned>(b) & 0xf]);
+        }
+        return out;
+    };
+
+    const auto *ts_int = registry.ts(integer);
+    const auto *ts_owned_int = registry.ts(owned_int);
+    const auto *tss_int = registry.tss(integer);
+    const auto *tss_owned_int = registry.tss(owned_int);
+    const auto *tsd_int = registry.tsd(integer, ts_int);
+    const auto *tsd_owned_int = registry.tsd(owned_int, ts_int);
+
+    // Runtime binding treats storage categories as transparent, while RFC 0022
+    // v1 stored identity preserves the exact descriptor bytes for each category.
+    CHECK(time_series_schema_equivalent(ts_int, ts_owned_int));
+    CHECK(time_series_schema_equivalent(tss_int, tss_owned_int));
+    CHECK(time_series_schema_equivalent(tsd_int, tsd_owned_int));
+
+    CHECK(to_hex(manifest::ts_descriptor(ts_int)) == "0a010002060100027f0302");
+    CHECK(to_hex(manifest::ts_descriptor(ts_owned_int)) == "110100020d010202b81005060100027f0302");
+    CHECK(to_hex(manifest::ts_descriptor(tss_int)) == "100101020c0104022805060100027f0302");
+    CHECK(to_hex(manifest::ts_descriptor(tss_owned_int)) ==
+          "170101021301040228050d010202b81005060100027f0302");
+    CHECK(to_hex(manifest::ts_descriptor(tsd_int)) == "16010204060100027f0302030a010002060100027f0302");
+    CHECK(to_hex(manifest::ts_descriptor(tsd_owned_int)) ==
+          "1d0102040d010202b81005060100027f0302030a010002060100027f0302");
+
+    // Plain / Owned / Shared bundle keys also stay distinct in RFC 0022 v1 bytes.
+    const auto *tss_key = registry.tss(key_bundle);
+    const auto *tss_owned_key = registry.tss(owned_key);
+    const auto *tss_shared_key = registry.tss(shared_key);
+    CHECK(time_series_schema_equivalent(tss_key, tss_owned_key));
+    CHECK(time_series_schema_equivalent(tss_owned_key, tss_shared_key));
+    CHECK(manifest::ts_descriptor(tss_key) != manifest::ts_descriptor(tss_owned_key));
+    CHECK(manifest::ts_descriptor(tss_key) != manifest::ts_descriptor(tss_shared_key));
+    CHECK(manifest::ts_descriptor(tss_owned_key) != manifest::ts_descriptor(tss_shared_key));
+
+    const auto *tsd_key = registry.tsd(key_bundle, ts_int);
+    const auto *tsd_owned_key = registry.tsd(owned_key, ts_int);
+    const auto *tsd_shared_key = registry.tsd(shared_key, ts_int);
+    CHECK(time_series_schema_equivalent(tsd_key, tsd_owned_key));
+    CHECK(time_series_schema_equivalent(tsd_owned_key, tsd_shared_key));
+    CHECK(manifest::ts_descriptor(tsd_key) != manifest::ts_descriptor(tsd_owned_key));
+    CHECK(manifest::ts_descriptor(tsd_key) != manifest::ts_descriptor(tsd_shared_key));
+    CHECK(manifest::ts_descriptor(tsd_owned_key) != manifest::ts_descriptor(tsd_shared_key));
+
+    // Exact restore check: two graphs differing only in TSS/TSD key storage
+    // category produce distinct manifests and fail manifest::validate.
+    struct EmitPlainSet
+    {
+        static void eval(In<"x", TS<Int>> x, Out<TSS<Int>> out) { out.add(x.value()); }
+    };
+    struct EmitOwnedSet
+    {
+        static void eval(In<"x", TS<Int>>, Out<TSS<Owned<Int>>>) {}
+    };
+    struct ObservePlainSet
+    {
+        static void eval(In<"s", TSS<Int>> s, Out<TS<Int>> out) { out.set(static_cast<Int>(s.size())); }
+    };
+
+    const auto build_set_graph = [](bool owned_producer) {
+        stdlib::register_standard_operators();
+        Wiring w;
+        auto x = wire<stdlib::const_, TS<Int>>(w, Int{1});
+        auto obs = owned_producer
+                       ? wire<ObservePlainSet>(w, wire<EmitOwnedSet>(w, x))
+                       : wire<ObservePlainSet>(w, wire<EmitPlainSet>(w, x));
+        const auto metas = runtime_metas();
+        call_operator(w, "record",
+                      {ts_arg(obs.erased()), scalar_arg(Value{Str{"manifest::tss"}}, metas.str_meta)}, false);
+        return std::move(w).finish();
+    };
+
+    const auto plain_manifest = manifest::capture(build_set_graph(false));
+    const auto owned_manifest = manifest::capture(build_set_graph(true));
+    CHECK_FALSE(plain_manifest.id() == owned_manifest.id());
+    CHECK_FALSE(manifest::validate(plain_manifest, owned_manifest).identical());
+}

@@ -1,10 +1,12 @@
 #include <hgraph/types/time_series/ts_delta.h>
 
 #include "detail/ts_input_seams.h"
+#include "ts_data/collection_materialization.h"
 #include "../metadata/detail/window_change.h"
 #include "../../runtime/window_removals.h"
 
 #include <hgraph/types/time_series/endpoint_schema.h>
+#include <hgraph/types/time_series/ts_data/key_adapter.h>
 
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/type_realization.h>
@@ -321,7 +323,9 @@ namespace hgraph
             const TSValueTypeMetaData &schema,
             const ValueTypeMetaData &value_schema) noexcept
         {
-            return schema.value_schema == &value_schema;
+            if (schema.value_schema == &value_schema) { return true; }
+            return schema.value_schema != nullptr && value_schema.try_value_kind() == ValueTypeKind::Set &&
+                   key_schemas_storage_equivalent(schema.value_schema->element_type, value_schema.element_type);
         }
 
         [[nodiscard]] bool current_value_schema_compatible_dict(
@@ -329,7 +333,9 @@ namespace hgraph
             const ValueTypeMetaData &value_schema)
         {
             if (value_schema.try_value_kind() != ValueTypeKind::Map ||
-                schema.key_type() != value_schema.key_type || schema.element_ts() == nullptr ||
+                value_schema_without_storage(schema.key_type()) !=
+                    value_schema_without_storage(value_schema.key_type) ||
+                schema.element_ts() == nullptr ||
                 value_schema.element_type == nullptr)
             {
                 return false;
@@ -412,7 +418,9 @@ namespace hgraph
             const TSValueTypeMetaData &target,
             const TSValueTypeMetaData &source)
         {
-            return source.kind == target.kind && target.key_type() == source.key_type() &&
+            return source.kind == target.kind &&
+                   value_schema_without_storage(target.key_type()) ==
+                       value_schema_without_storage(source.key_type()) &&
                    target.element_ts() != nullptr && source.element_ts() != nullptr &&
                    current_ts_schema_compatible(*target.element_ts(), *source.element_ts());
         }
@@ -505,6 +513,9 @@ namespace hgraph
             const auto source_map = value.as_map();
 
             if (source_map.empty() && dict_out.empty() && out.valid()) { return; }
+            const auto *ops = specialized_view_detail::checked_map_ops(source_map.binding(), "apply_current_value");
+            const auto source_key = ops->element_binding(ops->context, source_map.data(), 0);
+            detail::validate_replacement_keys(value.schema()->key_type, out.schema()->key_type(), source_map.keys());
             mutation.touch();
             for (const auto &[key, child_value] : source_map)
             {
@@ -514,10 +525,12 @@ namespace hgraph
                 else { static_cast<void>(child.begin_mutation(out.evaluation_time()).invalidate()); }
             }
 
+            // MapView::contains accepts only the map's physical key binding.
+            // The mutation hands out target keys, including the ones just inserted.
             std::vector<Value> removals;
             for (const auto key : mutation.keys())
             {
-                if (!source_map.contains(key)) { removals.emplace_back(key); }
+                if (!key_collection_contains(source_map, source_key, key)) { removals.emplace_back(key); }
             }
             for (const auto &key : removals) { static_cast<void>(mutation.erase(key.view())); }
         }
@@ -591,7 +604,14 @@ namespace hgraph
                 if (declared != nullptr && binding.schema() != declared->delta_value_schema)
                 {
                     const auto *viewed = value.binding().schema();
-                    if (viewed != nullptr && viewed->is_indirect()) { return Value{*declared->delta_value_schema}; }
+                    if (viewed != nullptr && viewed->is_indirect())
+                    {
+                        // An unset source has no plain payload, but an indirect
+                        // destination can represent it as its own empty handle.
+                        const auto *target = declared->delta_value_schema;
+                        if (target->is_indirect()) { return Value{value_type_for_active_realization(target)}; }
+                        return Value{*target};
+                    }
                     return Value{value};
                 }
                 if (value.binding() == binding) { return Value{value}; }
@@ -618,24 +638,6 @@ namespace hgraph
         }
 
         [[nodiscard]] Value capture_current_data_delta(const TSDataView &data, DateTime evaluation_time);
-
-        void append_dict_modified_entry(MapBuilder &modified, ValueTypeRef key_binding, ValueTypeRef delta_binding,
-                                        const ValueView &key, Value child_delta, const char *fn)
-        {
-            const BorrowedOperand borrowed{key_binding, key, fn};
-            if (child_delta.binding() == delta_binding)
-            {
-                modified.set_item_copy(borrowed.data(), child_delta.view().data());
-                return;
-            }
-            Value stored_delta{delta_binding};
-            delta_binding.ops_ref().copy_assign_from(
-                delta_binding,
-                const_cast<void *>(stored_delta.view().data()),
-                child_delta.binding(),
-                child_delta.view().data());
-            modified.set_item_copy(borrowed.data(), stored_delta.view().data());
-        }
 
         [[nodiscard]] Value build_set_delta_from_ranges(ValueTypeRef canonical, Range<ValueView> added_values,
                                                         Range<ValueView> removed_values, const char *fn)
@@ -704,9 +706,9 @@ namespace hgraph
                     for (const auto &[key, child] : dict.valid_items())
                     {
                         if (!child.valid() || !child.has_current_value()) { continue; }
-                        append_dict_modified_entry(modified, key_binding, delta_binding, key,
-                                                   capture_current_data_delta(child, evaluation_time),
-                                                   "capture_current_delta");
+                        detail::set_projected_item(
+                            modified, key_binding, delta_binding, key,
+                            capture_current_data_delta(child, evaluation_time).view(), schema.element_ts());
                     }
                     SetStorage removed_storage  = removed.build_storage();
                     MapStorage modified_storage = modified.build_storage();
@@ -809,6 +811,23 @@ namespace hgraph
             return bundle.build();
         }
 
+        // A dictionary may borrow a whole structural child whose scalar
+        // leaves use the producer's storage categories. Read its change
+        // with that layout before assembling the consumer's map entry.
+        [[nodiscard]] Value capture_mapped_delta(const TSInputView &child, bool current)
+        {
+            const auto &data = child.data_view();
+            if (data.valid() && child.schema() != data.schema() && child.schema()->kind != TSTypeKind::TS &&
+                child.schema()->delta_value_schema != data.schema()->delta_value_schema &&
+                time_series_schema_equivalent(child.schema(), data.schema()))
+            {
+                if (current || child.delta_is_sampled_rebind())
+                    return capture_current_data_delta(data, child.evaluation_time());
+                return Value{detail::dictionary_child_view<false>(data)};
+            }
+            return current ? capture_current_delta(child) : capture_delta(child);
+        }
+
         [[nodiscard]] Value capture_current_dict(const TSInputView &input)
         {
             BundleBuilder bundle{canonical_delta_binding(input, "capture_current_delta")};
@@ -825,8 +844,9 @@ namespace hgraph
             const auto dict = input.as_dict();
             for (const auto &[key, child] : dict.valid_items())
             {
-                Value child_delta = capture_current_delta(child);
-                modified.set_item(key, child_delta.view());
+                Value child_delta = capture_mapped_delta(child, true);
+                detail::set_projected_item(modified, key_binding, delta_binding, key,
+                                           child_delta.view(), input.schema()->element_ts());
             }
             SetStorage removed_storage  = removed.build_storage();
             MapStorage modified_storage = modified.build_storage();
@@ -1795,28 +1815,12 @@ namespace hgraph
             {
                 if (selects != nullptr && !selects(context, key)) { continue; }
                 if (!child_delta_worth_capturing(child)) { continue; }
-                if (child.schema() != in.schema()->element_ts())
+                if (!time_series_schema_equivalent(child.schema(), in.schema()->element_ts()))
                 {
                     throw std::logic_error("capture_delta_tsd resolved the wrong child TS schema");
                 }
-                const BorrowedOperand borrowed{key_binding, key, "capture_delta"};
-                const Value child_delta = capture_delta(child);
-                if (child_delta.binding() == delta_binding)
-                {
-                    modified.set_item_copy(
-                        borrowed.data(), child_delta.view().data());
-                    continue;
-                }
-                Value stored_delta{delta_binding};
-                // An atomic closed union stores the concrete leaf selected by
-                // the child TS in its owning alternative binding.
-                delta_binding.ops_ref().copy_assign_from(
-                    delta_binding,
-                    const_cast<void *>(stored_delta.view().data()),
-                    child_delta.binding(),
-                    child_delta.view().data());
-                modified.set_item_copy(
-                    borrowed.data(), stored_delta.view().data());
+                detail::set_projected_item(modified, key_binding, delta_binding, key,
+                                           capture_mapped_delta(child, false).view(), in.schema()->element_ts());
             }
 
             // No strict removals: a capture reports what happened, and
@@ -2152,8 +2156,11 @@ namespace hgraph
             const auto modified = bundle.at(tsd_delta_modified).as_map();
             for (const auto &[key, child_delta] : modified)
             {
-                auto child = mutation.at(key);
-                ApplyChild(TSOutputView{out.output(), child, out.evaluation_time()}, child_delta);
+                TSOutputView child{out.output(), mutation.at(key), out.evaluation_time()};
+                // A present null entry withdraws the payload while retaining
+                // the member. An omitted entry leaves the child unchanged.
+                if (!child_delta.has_value()) { invalidate_target(child); }
+                else { ApplyChild(child, child_delta); }
             }
             // Existing child updates notify the parent themselves. An empty
             // patch validates only the parent, without creating child ticks.
@@ -2651,10 +2658,9 @@ namespace hgraph
                     for (const auto &[key, child] : dict.valid_items())
                     {
                         if (!child.valid() || !child.has_current_value()) { continue; }
-                        append_dict_modified_entry(
+                        detail::set_projected_item(
                             modified, key_binding, delta_binding, key,
-                            capture_current_data_delta(child, evaluation_time),
-                            "capture_target_link_keyed_delta");
+                            capture_current_data_delta(child, evaluation_time).view(), schema.element_ts());
                     }
                 }
                 else if (has_transition)
@@ -2666,16 +2672,14 @@ namespace hgraph
                                                      : ValueView{};
                         if (child_delta.valid() && child_delta.data() != nullptr)
                         {
-                            append_dict_modified_entry(
-                                modified, key_binding, delta_binding, key, Value{child_delta},
-                                "capture_target_link_keyed_delta");
+                            detail::set_projected_item(
+                                modified, key_binding, delta_binding, key, child_delta, schema.element_ts());
                         }
                         else if (child.valid() && child.has_current_value())
                         {
-                            append_dict_modified_entry(
+                            detail::set_projected_item(
                                 modified, key_binding, delta_binding, key,
-                                capture_current_data_delta(child, evaluation_time),
-                                "capture_target_link_keyed_delta");
+                                capture_current_data_delta(child, evaluation_time).view(), schema.element_ts());
                         }
                     }
                 }
