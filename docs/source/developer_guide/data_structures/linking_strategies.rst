@@ -253,10 +253,12 @@ unbound forwarding link is unavailable rather than an error: the
 interior projection unbinds its children, identity compares against the
 unbound tree, and checkpoint restore reads its children as unbound.
 Binding the link re-applies the projection and observes its leaves.
-Every interior traversal, checkpoint restore included, reads a plan
-child from that child's recorded source index rather than its plan
-position: a requested ``TSB`` pairs its fields with the source by name,
-so it may list them in another order.
+Every from-``REF`` traversal that expands a fixed container, checkpoint
+restore included, reads a plan child from that child's recorded source
+index rather than its plan position: a requested ``TSB`` pairs its fields
+with the source by name, so it may list them in another order. This holds
+for the interior alternative and for restoring an expanded endpoint from
+a peered designation or a non-peered reference (hgraph#2169).
 
 The target endpoint is not necessarily a single link. A
 ``TimeSeriesReference`` can describe a non-peered structure whose
