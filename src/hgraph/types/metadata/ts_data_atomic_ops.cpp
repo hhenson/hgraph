@@ -58,6 +58,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 .has_current_value_impl    = &atomic_has_current_value,
                 .all_valid_impl            = &atomic_has_current_value,
                 .dynamic_storage_metrics_impl = &atomic_dynamic_storage_metrics,
+                .current_delta_view_impl   = kind == TSTypeKind::SIGNAL ? &current_signal : &current_atomic,
                 .value_memory_impl         = &atomic_value_memory,
                 .mutable_value_memory_impl = &atomic_mutable_value_memory,
                 .delta_memory_impl         = &atomic_delta_memory,
@@ -168,6 +169,17 @@ namespace hgraph::ts_data_plan_factory_detail
         [[nodiscard]] static bool atomic_has_current_value(const void *context, const void *memory) noexcept
         {
             return atomic_tracking(context, memory)->last_modified_time != MIN_DT;
+        }
+
+        static ValueView current_atomic(const void *context, const void *memory)
+        {
+            return {atomic_layout(context)->value_binding, memory ? atomic_value_memory(context, memory) : nullptr};
+        }
+
+        static ValueView current_signal(const void *context, const void *memory)
+        {
+            static constexpr bool tick = true;
+            return {atomic_layout(context)->canonical_delta_binding, memory ? &tick : nullptr};
         }
 
         [[nodiscard]] static const void *atomic_value_memory(const void *context, const void *memory) noexcept

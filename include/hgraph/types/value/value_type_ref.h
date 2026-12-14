@@ -16,7 +16,8 @@ namespace hgraph
     // 9: ValueOps removes format_string_impl/repr_string_impl.
     // 11: Range and KeyValueRange returns include a sparse seek cursor.
     // 12: MapValueOps adds value_view_at, shifting MutableMapValueOps (hgraph#2148).
-    inline constexpr std::uint16_t VALUE_OPS_ABI_VERSION = 12;
+    // 13: MapValueOps adds value_view_at_index, shifting MutableMapValueOps.
+    inline constexpr std::uint16_t VALUE_OPS_ABI_VERSION = 13;
 
     struct ValueOps;
     class Value;

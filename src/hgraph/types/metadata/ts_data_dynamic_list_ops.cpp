@@ -2,6 +2,7 @@
 #include <hgraph/types/metadata/ts_data_plan_factory.h>
 #include <hgraph/types/metadata/ts_data_plan_factory_detail.h>
 #include <hgraph/types/time_series/ts_data/impl/current_state_ops.h>
+#include <hgraph/types/time_series/ts_data/ts_labels.h>
 #include <hgraph/types/time_series/ts_data/impl/checkpoint.h>
 #include <hgraph/types/time_series/ts_data/storage.h>
 
@@ -14,6 +15,7 @@
 #include <hgraph/types/python_ops.h>
 #include <hgraph/util/scope.h>
 
+#include "detail/current_delta_projection.h"
 #include "detail/ts_data_seams.h"
 #include "detail/list_delta_projection.h"
 
@@ -97,6 +99,7 @@ namespace hgraph::ts_data_plan_factory_detail
 
             /** Live list length. */
             [[nodiscard]] std::size_t size() const noexcept { return static_cast<std::size_t>(live_size_); }
+            [[nodiscard]] const std::int64_t *current_size() const noexcept { return &live_size_; }
             /** Live plus retained (removed-this-window) extent. */
             [[nodiscard]] std::size_t retained_size() const noexcept { return elements_.size(); }
             /** Live length when the current delta window opened. */
@@ -599,6 +602,7 @@ namespace hgraph::ts_data_plan_factory_detail
             const MemoryUtils::StoragePlan *plan{nullptr};
             FixedTSLDataLayout              list_layout{};
             IndexedTSDataOps                ops{};
+            ts_data_detail::CurrentDeltaProjection current_delta{};
             IndexedValueOps                 value_list_ops{};
             MapValueOps                     delta_map_ops{};
             SetValueOps                     delta_key_set_ops{};
@@ -689,6 +693,13 @@ namespace hgraph::ts_data_plan_factory_detail
                 modified_map_binding  = intern_value_type(*modified_schema, *plan, delta_map_ops);
                 list_layout.delta_binding = intern_value_type(*delta_schema, *plan, list_delta_bundle_ops);
                 list_layout.canonical_delta_binding = ts_data_detail::canonical_delta_binding_for(*schema);
+                const auto label = ts_labels::record_label(ts_labels::Family::TSLDynamic, role,
+                    embedded ? ts_labels::Position::Embedded : ts_labels::Position::Root);
+                current_delta.bind_list(intern_ts_type(*schema, role, *plan, ops, label),
+                    [](const void *, const void *m, std::size_t i) -> const std::int64_t & {
+                        return storage(m).ordinal_key(i);
+                    },
+                    [](const void *m) { return storage(m).current_size(); });
             }
 
             [[nodiscard]] static const detail::TSDataOwnershipOps &ownership_ops() noexcept
@@ -812,6 +823,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     .has_current_value_impl    = &dynamic_has_current_value,
                     .all_valid_impl            = &dynamic_all_valid,
                     .dynamic_storage_metrics_impl = &dynamic_storage_metrics,
+                    .current_delta_view_impl   = [](const void *c, const void *m) { return ctx(c)->current_delta.view(m); },
                     .value_memory_impl         = &dynamic_value_memory,
                     .mutable_value_memory_impl = &dynamic_mutable_value_memory,
                     .delta_memory_impl         = &dynamic_delta_memory,

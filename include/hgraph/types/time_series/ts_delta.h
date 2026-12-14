@@ -117,7 +117,7 @@ namespace hgraph
     namespace detail
     {
         /** Rebuild a canonical delta from a live TSDataView's current state. */
-        [[nodiscard]] Value capture_current_delta(const TSDataView &data, DateTime evaluation_time);
+        [[nodiscard]] HGRAPH_EXPORT Value capture_current_delta(const TSDataView &data, DateTime evaluation_time);
 
         /** Rebuild a canonical delta for a keyed target link at ``evaluation_time``. */
         [[nodiscard]] Value capture_target_link_keyed_delta(const TSDataView &link_view, DateTime evaluation_time,

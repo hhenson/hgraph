@@ -51,6 +51,7 @@ set(HGRAPH_RUNTIME_SOURCES
     hgraph/types/metadata/debug_descriptor.cpp
     hgraph/types/metadata/ts_data_atomic_ops.cpp
     hgraph/types/metadata/ts_data_dynamic_list_ops.cpp
+    hgraph/types/metadata/current_delta_projection.cpp
     hgraph/types/metadata/ts_data_fixed_structured_ops.cpp
     hgraph/types/metadata/ts_data_fixed_structured_plan.cpp
     hgraph/types/metadata/ts_data_plan_factory.cpp

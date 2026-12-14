@@ -1,6 +1,7 @@
 #include "../borrowed_empty_fixed.h"
 
 #include "../../../metadata/detail/list_delta_projection.h"
+#include "../../../metadata/detail/current_delta_projection.h"
 
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
@@ -74,6 +75,7 @@ namespace hgraph::detail
             FixedTSBDataLayout         bundle_layout{};
             FixedTSLDataLayout         list_layout{};
             IndexedTSDataOps           ops{};
+            ts_data_detail::CurrentDeltaProjection current_delta{};
             TSRoleTypeRef              type;
 
             static const BorrowedEmptyFixedType &self(const void *context) noexcept
@@ -330,6 +332,9 @@ namespace hgraph::detail
                     return ValueView{state.value_type,
                                      state.source_view(m).has_current_value() ? m : nullptr};
                 };
+                ops.current_delta_view_impl = [](const void *c, const void *m) {
+                    return self(c).current_delta.view(m);
+                };
                 ops.delta_view_impl = [](const void *c, const void *m, DateTime time) {
                     const auto &state = self(c);
                     const auto  sv    = state.source_view(m);
@@ -399,6 +404,8 @@ namespace hgraph::detail
 
                 type = intern_ts_type(requested, TypeRole::Output, plan, ops, "ts.borrowed-empty-fixed",
                                       TS_DATA_OPS_ABI_VERSION, source);
+                if (bundle) current_delta.bind_bundle(type);
+                else current_delta.bind_list(type, nullptr);
             }
         };
 

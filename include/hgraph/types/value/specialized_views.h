@@ -116,8 +116,9 @@ namespace hgraph
         {
             const auto *ops = checked_value_ops<MapValueOps>(binding, what);
             require_indexed_ops(ops, what);
-            if (ops == nullptr || ops->contains == nullptr || ops->value_at == nullptr ||
-                ops->value_at_index == nullptr || ops->value_binding == nullptr ||
+            const bool projected = ops->kind == ValueOpsKind::Map && ops->value_view_at && ops->value_view_at_index;
+            const bool uniform = ops->value_at && ops->value_at_index && ops->value_binding;
+            if (ops->contains == nullptr || (!projected && !uniform) ||
                 ops->make_keys_range == nullptr || ops->make_values_range == nullptr ||
                 ops->make_kv_range == nullptr || ops->key_set == nullptr)
             {
