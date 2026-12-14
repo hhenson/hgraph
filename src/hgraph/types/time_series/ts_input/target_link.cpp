@@ -299,19 +299,26 @@ namespace hgraph::detail
             return static_cast<const TSInputTargetLinkStructuralStorage &>(owner);
         }
 
-        /** P10: a proxy delegates slot reads without registering as a follower.
-            With no followers, skip each ordinary chain via its cached producer,
-            but still check the source of any proxy at the end of that chain. */
+        /** A proxy delegates slot reads without registering as a follower.
+            Check each ordinary chain for a path to the owner when it has
+            followers (P10). Always resume from the chain's cached producer:
+            a silent stop can leave a proxy alive past an unbound endpoint (P7). */
         void check_forwarding_cycle(TSInputTargetLinkStorage &owner,
                                     const TSOutputHandle &target)
         {
             const bool has_followers = !owner.structural_ops().followers_list(owner).empty();
-            auto *link = slot_source_link(target.data_view());
-            while (link != nullptr)
+            auto *source = slot_source_link(target.data_view());
+            while (source != nullptr)
             {
-                if (link == &owner) { throw std::logic_error("Time-series forwarding output cycle"); }
-                if (!link->tracks_producer()) { return; }
-                link = slot_source_link(has_followers ? link->target_view() : link->producer_view());
+                auto *endpoint = source;
+                do
+                {
+                    if (endpoint == &owner) { throw std::logic_error("Time-series forwarding output cycle"); }
+                    if (!has_followers || !endpoint->tracks_producer()) { break; }
+                    endpoint = target_link_storage(endpoint->target_view());
+                } while (endpoint != nullptr);
+                if (!source->tracks_producer()) { return; }
+                source = slot_source_link(source->producer_view());
             }
         }
 

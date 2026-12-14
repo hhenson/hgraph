@@ -1432,6 +1432,25 @@ TEST_CASE("Dictionary value proxies cannot hide forwarding cycles", "[key_storag
         REQUIRE_THROWS_WITH(x.bind_forwarding_target(y), cycle);
         check_route(x);
     }
+    SECTION("A follower retains a proxy across a silent stop")
+    {
+        TSOutput watcher{endpoint}, relay{TSEndpointSchema::peered(wrapped)};
+        watcher.view(MIN_DT).bind_forwarding_target(x);
+        SECTION("The retained proxy reads the destination directly") { y.bind_forwarding_target(x); }
+        SECTION("The retained proxy reads a follower of the destination")
+        {
+            y.bind_forwarding_target(watcher.view(MIN_DT));
+        }
+        auto z = relay.view(MIN_DT);
+        z.bind_forwarding_target(y);
+        y.clear_forwarding_target();
+        REQUIRE_FALSE(y.forwarding_bound());
+        const auto observers = z.data_view().observer_count();
+        REQUIRE_THROWS_WITH(x.bind_forwarding_target(z), cycle);
+        CHECK(z.data_view().observer_count() == observers);
+        REQUIRE(x.forwarding_target().same_as(original));
+        CHECK(z.data_view().as_dict().slot_capacity() == x.data_view().as_dict().slot_capacity());
+    }
 }
 
 TEST_CASE("Sampled set switch refuses a projection before it can lose removals", "[key_storage_transparency]")
