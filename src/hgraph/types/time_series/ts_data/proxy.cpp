@@ -2020,6 +2020,10 @@ namespace hgraph
             }
 
             const auto state = slot < built_times_.size() ? built_times_[slot] : MIN_DT;
+            // An upstream replay can tick while rebuilding its retained
+            // child, before it sends us the insert. Removal cleared the
+            // pending flags. Only the insert can start a new build.
+            if (pending_owed(state) && !has_pending(slot, BuildPending)) { continue; }
             if (pending_announced(state) || pending_owed(state))
             {
                 static_cast<void>(retry_pending_child_at_slot(slot, modified_time));
@@ -2486,12 +2490,20 @@ namespace hgraph
         // A retiring child is read as retained: the source slot may already
         // hold a later occupant, which must not rebuild it (hgraph#2067).
         if (slot == retiring_slot()) { return; }
+        // The snapshot stays Removed until replay finishes this insert.
+        // A sibling callback or the builder's own downstream wake can read
+        // the retained child before then. Only the replay may rebuild it.
+        if (slot < suspended_slots_.size() && suspended_slots_[slot].state == SuspendedSlot::State::Removed)
+            return;
         auto dict = source_dict();
         if (!dict.slot_live(slot)) { return; }
         auto source_child = dict.at_slot(slot);
         if (!source_child.valid()) { return; }
         auto *self = const_cast<TSDProxy *>(this);
         auto built_time = slot < built_times_.size() ? built_times_[slot] : MIN_DT;
+        // As in on_source_modified, a downstream reader must wait for the
+        // insert. A failed insert already has BuildPending and can retry.
+        if (pending_owed(built_time) && !has_pending(slot, BuildPending)) { return; }
         if (pending_announced(built_time) && has_pending(slot, AwaitingSourceTime)) { return; }
         if (pending_announced(built_time) || pending_owed(built_time))
         {

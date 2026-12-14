@@ -550,9 +550,16 @@ the resume time once, before its first callback, and a replayed insert sets
 no mark and opens no dispatch record -- it constructs the child, stamps it
 announced and notifies its observers, as an insert did before hgraph#2172. A
 callback of the resume, or a downstream proxy woken by it, reads no child that
-awaits a delivery. A read that announces an owed insert ahead of the replay
-is hgraph#2177, and an observer that releases the proxy from another callback
-is hgraph#2176.
+awaits a delivery.
+
+Replay owns each retained child's insert (hgraph#2177). Its snapshot entry
+stays removed until the insert callback returns. A read before that slot's
+turn or during its build sees the child as it stands, without rebuilding it
+or announcing the insert. The builder's write can wake a downstream proxy
+before the insert arrives. Removal cleared that proxy's ``BuildPending``
+flag, so both reads and source ticks leave the downstream child alone until
+the insert sets the flag. A failed build keeps the flag for retry. Release
+from callbacks other than a live fresh insert is tracked in hgraph#2176.
 
 For the to-``REF`` alternative, the builder creates a
 ``TimeSeriesReference`` only when the proxy child is the ``REF`` leaf.

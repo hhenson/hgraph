@@ -1172,6 +1172,233 @@ TEST_CASE("TSDProxy resume settles a fresh key announced before the suspension",
     }
 }
 
+TEST_CASE("TSDProxy resume reads a retained child without taking over its later insert", "[proxy]")
+{
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    TSData source{TSDataPlanFactory::instance().data_type_for(tsd)};
+    TSData proxy{proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()})};
+    Value first{1}, second{2}, new_first{11}, new_second{22};
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + TimeDelta{1};
+    auto source_view = source.view();
+    auto dict = source_view.as_dict();
+    const auto write = [&](DateTime time, const Value &one, const Value &two) {
+        auto mutation = dict.begin_mutation(time);
+        REQUIRE(mutation.at(first.view()).begin_mutation(time).copy_value_from(one.view()));
+        REQUIRE(mutation.at(second.view()).begin_mutation(time).copy_value_from(two.view()));
+    };
+    write(t1, first, second);
+    REQUIRE(dict.find_slot(first.view()) == 0);
+    REQUIRE(dict.find_slot(second.view()) == 1);
+    FailingValueBuilderContext builds{};
+    auto view = proxy.view();
+    bind_tsd_proxy(view, dict, &failing_value_ops, &builds, t1);
+    {
+        auto mutation = dict.begin_mutation(t2);
+        REQUIRE(mutation.erase(first.view()));
+        REQUIRE(mutation.erase(second.view()));
+    }
+    static_cast<TSDProxy *>(const_cast<void *>(view.data()))->suspend_source();
+    write(t2, new_first, new_second);
+
+    struct Reader final : SlotObserver
+    {
+        const TSData *proxy{nullptr};
+        std::vector<std::size_t> inserts;
+        std::int32_t retained_value{};
+        DateTime retained_time{MIN_DT};
+        std::size_t inserts_after_read{};
+        void on_capacity(std::size_t, std::size_t) override {}
+        void on_insert(std::size_t slot) override
+        {
+            inserts.push_back(slot);
+            if (slot != 0) { return; }
+            auto view = proxy->view();
+            auto child = view.as_dict().at_slot(1);
+            retained_value = child.value().checked_as<std::int32_t>();
+            retained_time = child.last_modified_time();
+            inserts_after_read = inserts.size();
+        }
+        void on_remove(std::size_t) override {}
+        void on_erase(std::size_t) override {}
+        void on_clear() override {}
+    } reader;
+    reader.proxy = &proxy;
+    view.as_dict().key_set().subscribe_slot_observer(&reader);
+    auto unsubscribe = make_scope_exit([&]() noexcept {
+        view.as_dict().key_set().unsubscribe_slot_observer(&reader);
+    });
+    REQUIRE_NOTHROW(bind_tsd_proxy(view, dict, &failing_value_ops, &builds, t2));
+    REQUIRE(reader.retained_value == 2);
+    REQUIRE(reader.retained_time == t1);
+    REQUIRE(reader.inserts_after_read == 1);
+    REQUIRE(reader.inserts == std::vector<std::size_t>{0, 1});
+    REQUIRE(view.as_dict().at(first.view()).value().checked_as<std::int32_t>() == 11);
+    REQUIRE(view.as_dict().at(second.view()).value().checked_as<std::int32_t>() == 22);
+    REQUIRE(view.as_dict().at(first.view()).last_modified_time() == t2);
+    REQUIRE(view.as_dict().at(second.view()).last_modified_time() == t2);
+    REQUIRE(builds.calls == 4);
+}
+
+TEST_CASE("TSDProxy mixed resume announces a retained insert once when its build wakes a downstream proxy", "[proxy]")
+{
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    const auto proxy_type = proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()});
+
+    NodeTypeMetaData schema;
+    schema.display_name = "mixed_resume_tsd_source";
+    schema.output_schema = tsd;
+    schema.node_kind = NodeKind::PullSource;
+    GraphBuilder builder;
+    builder.add_node(NodeBuilder::native(std::move(schema)));
+    testing::MockRootGraph graph{builder};
+    auto node = graph.graph().node_at(0);
+
+    TSData upstream{proxy_type};
+    TSData downstream{proxy_type};
+    Value removed{1};
+    Value revived{2};
+    Value original{20};
+    Value fresh{3};
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + TimeDelta{1};
+    const auto t3 = t2 + TimeDelta{1};
+    {
+        auto output = node.output(t1);
+        auto source_dict = output.data_view().as_dict();
+        auto mutation = source_dict.begin_mutation(t1);
+        REQUIRE(mutation.at(removed.view()).begin_mutation(t1).copy_value_from(removed.view()));
+        REQUIRE(mutation.at(revived.view()).begin_mutation(t1).copy_value_from(original.view()));
+    }
+    // A copies the node-owned source's values (the key builder cannot
+    // rebuild a retained child with an unchanged key). B's builder throws
+    // when the A child it reads has no value, so it fails if that child is
+    // still awaiting a time.
+    FailingValueBuilderContext upstream_builds{};
+    FailingValueBuilderContext builds{};
+    auto upstream_view = upstream.view();
+    auto downstream_view = downstream.view();
+    {
+        auto output = node.output(t1);
+        auto source_dict = output.data_view().as_dict();
+        REQUIRE(source_dict.find_slot(removed.view()) == 0);
+        REQUIRE(source_dict.find_slot(revived.view()) == 1);
+        bind_tsd_proxy(upstream_view, source_dict, &failing_value_ops, &upstream_builds, t1);
+    }
+    bind_tsd_proxy(downstream_view, upstream_view.as_dict(), &failing_value_ops, &builds, t1);
+    auto &a = *static_cast<TSDProxy *>(const_cast<void *>(upstream_view.data()));
+
+    // The preceding cycle frees slot 0.
+    {
+        detail::DeferredTSDNotificationScope evaluation{node.data(), t2};
+        auto output = node.output(t2);
+        auto source_dict = output.data_view().as_dict();
+        auto mutation = source_dict.begin_mutation(t2);
+        REQUIRE(mutation.erase(removed.view()));
+    }
+
+    // A write can wake a reader before the builder returns. A already
+    // contains the new value, while B still awaits A's insert.
+    struct WakeReader final : Notifiable
+    {
+        const TSData *upstream{nullptr};
+        const TSData *downstream{nullptr};
+        std::vector<std::pair<std::int32_t, std::int32_t>> reads;
+        void notify(DateTime) override
+        {
+            auto a = upstream->view();
+            auto b = downstream->view();
+            const auto current = a.as_dict().at_slot(1).value().checked_as<std::int32_t>();
+            const auto retained = b.as_dict().at_slot(1).value().checked_as<std::int32_t>();
+            reads.emplace_back(current, retained);
+        }
+    } reader;
+    RecordingSlotObserver inserts;
+    upstream_view.as_dict().key_set().subscribe_slot_observer(&inserts);
+    auto unsubscribe = make_scope_exit([&]() noexcept {
+        upstream_view.as_dict().key_set().unsubscribe_slot_observer(&inserts);
+        if (reader.upstream) { upstream_view.unsubscribe(&reader); }
+    });
+    bool has_fresh = true;
+    const auto write = [&](const Value &key) {
+        auto output = node.output(t3);
+        auto source_dict = output.data_view().as_dict();
+        auto mutation = source_dict.begin_mutation(t3);
+        REQUIRE(mutation.at(key.view()).begin_mutation(t3).copy_value_from(key.view()));
+    };
+    {
+        detail::DeferredTSDNotificationScope evaluation{node.data(), t3};
+        {
+            auto output = node.output(t3);
+            auto source_dict = output.data_view().as_dict();
+            auto mutation = source_dict.begin_mutation(t3);
+            REQUIRE(mutation.erase(revived.view()));
+        }
+        SECTION("the fresh key is written after the suspension")
+        {
+            a.suspend_source();
+            write(fresh);
+        }
+        SECTION("the fresh key is written before the suspension")
+        {
+            write(fresh);
+            a.suspend_source();
+        }
+        SECTION("no fresh key")
+        {
+            has_fresh = false;
+            a.suspend_source();
+        }
+        SECTION("a root observer reads both proxies during the retained build")
+        {
+            has_fresh = false;
+            a.suspend_source();
+            reader.upstream = &upstream;
+            reader.downstream = &downstream;
+            upstream_view.subscribe(&reader);
+        }
+        write(revived);
+        auto output = node.output(t3);
+        auto source_dict = output.data_view().as_dict();
+        if (has_fresh) { REQUIRE(source_dict.find_slot(fresh.view()) == 0); }
+        REQUIRE(source_dict.find_slot(revived.view()) == 1);
+    }
+
+    // The root flush ran with A suspended; resume A at the evaluation time.
+    {
+        auto output = node.output(t3);
+        auto source_dict = output.data_view().as_dict();
+        REQUIRE_NOTHROW(bind_tsd_proxy(upstream_view, source_dict, &failing_value_ops, &upstream_builds, t3));
+    }
+    if (reader.upstream)
+        REQUIRE(reader.reads == std::vector<std::pair<std::int32_t, std::int32_t>>{{2, 20}});
+    REQUIRE(std::ranges::count(inserts.events, "insert:1") == 1);
+    REQUIRE(std::ranges::count(inserts.events, "insert:0") == (has_fresh ? 1 : 0));
+    REQUIRE(upstream_builds.calls == (has_fresh ? 4u : 3u));
+    downstream_view = downstream.view();
+    if (has_fresh)
+    {
+        auto projected = downstream_view.as_dict().at(fresh.view());
+        REQUIRE(projected.value().checked_as<std::int32_t>() == 3);
+        REQUIRE(projected.last_modified_time() == t3);
+    }
+    auto revived_child = downstream_view.as_dict().at(revived.view());
+    REQUIRE(revived_child.value().checked_as<std::int32_t>() == 2);
+    REQUIRE(revived_child.last_modified_time() == t3);
+}
+
 TEST_CASE("TSDProxy resume settles replayed inserts before waking a downstream proxy", "[proxy]")
 {
     using namespace hgraph;
