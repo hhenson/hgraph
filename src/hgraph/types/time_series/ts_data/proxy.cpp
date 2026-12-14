@@ -1804,19 +1804,11 @@ namespace hgraph
         // it would have carried; a same-time retry then builds on read.
         InsertDispatch dispatch{.alive = true, .outer = insert_dispatch_};
         insert_dispatch_ = &dispatch;
-        try
-        {
-            slot_observers_.notify_insert(slot);
-        }
-        catch (...)
-        {
-            if (dispatch.alive)
-            {
-                insert_dispatch_ = dispatch.outer;
-                clear_pending(slot, AwaitingSourceTime);
-            }
-            throw;
-        }
+        annotate_on_exception([&] { slot_observers_.notify_insert(slot); }, [&]() noexcept {
+            if (!dispatch.alive) { return; }
+            insert_dispatch_ = dispatch.outer;
+            clear_pending(slot, AwaitingSourceTime);
+        });
         if (dispatch.alive) { insert_dispatch_ = dispatch.outer; }
     }
 
