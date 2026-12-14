@@ -1968,11 +1968,17 @@ namespace hgraph
             }
 
             template <AdapterMapSurface Surface>
-            [[nodiscard]] static std::size_t map_hash(const void *context, const void *memory)
+            [[nodiscard]] static ValueTypeRef mapped_type(const void *context)
             {
                 const auto *state = ctx(context);
-                const auto target = Surface == AdapterMapSurface::Live
+                return Surface == AdapterMapSurface::Live
                     ? state->live_element_owning_binding : state->current_delta.mapped_type();
+            }
+
+            template <AdapterMapSurface Surface>
+            [[nodiscard]] static std::size_t map_hash(const void *context, const void *memory)
+            {
+                const auto target = mapped_type<Surface>(context);
                 std::size_t result = 0;
                 for (const auto &[key, value] : map_kv_range<Surface>(context, memory))
                 {
@@ -1987,6 +1993,7 @@ namespace hgraph
                 if (lhs == nullptr || rhs == nullptr) { return lhs == rhs; }
                 return fallback_on_exception(false, [&] {
                     if (map_size<Surface>(context, lhs) != map_size<Surface>(context, rhs)) { return false; }
+                    const auto *target = mapped_type<Surface>(context).schema();
                     for (const auto &[key, value] : map_kv_range<Surface>(context, lhs))
                     {
                         const auto slot = find_stored_slot(context, rhs, key);
@@ -1994,7 +2001,8 @@ namespace hgraph
                         {
                             return false;
                         }
-                        if (!value.equals(map_value_view_at_slot<Surface>(context, rhs, slot))) { return false; }
+                        const auto other = map_value_view_at_slot<Surface>(context, rhs, slot);
+                        if (!realized_detail::mapped_value_equals(target, value, other)) { return false; }
                     }
                     return true;
                 });

@@ -26,7 +26,8 @@ namespace hgraph::realized_detail
     /** A read-only default handle in its own layout, or a missing plain payload. */
     [[nodiscard]] ValueView unset_mapped_value(ValueTypeRef binding);
 
-    /** Hash a borrowed map entry with the field presence of its detached layout. */
+    /** Compare and hash borrowed map entries with the field presence of their detached layout. */
+    [[nodiscard]] bool mapped_value_equals(const ValueTypeMetaData *target, const ValueView &lhs, const ValueView &rhs);
     [[nodiscard]] std::size_t mapped_value_hash(ValueTypeRef target, const ValueView &value);
 
     /** Layout of a realized Tuple / Bundle (``value_plan_factory.cpp``). */

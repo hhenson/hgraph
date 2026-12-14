@@ -7,6 +7,7 @@
 #include <hgraph/types/python_ops.h>
 
 #include "../../metadata/detail/current_delta_projection.h"
+#include "../../metadata/detail/realized_value_seams.h"
 #include "../../metadata/detail/ts_data_seams.h"
 
 #include <hgraph/types/metadata/type_registry.h>
@@ -1296,15 +1297,23 @@ namespace hgraph
             }
 
             template <TSDProxyMapSurface Surface>
+            [[nodiscard]] static ValueTypeRef mapped_type(const void *context)
+            {
+                const auto *state = ctx(context);
+                return Surface == TSDProxyMapSurface::Live
+                    ? state->live_element_owning_binding : state->current_delta.mapped_type();
+            }
+
+            template <TSDProxyMapSurface Surface>
             [[nodiscard]] static std::size_t map_hash(const void *context, const void *memory)
             {
                 const auto *state = ctx(context);
                 const auto &key_ops = state->layout.key_binding.ops_ref();
+                const auto target = mapped_type<Surface>(context);
                 std::size_t result = 0;
                 for (const auto [key, value] : map_kv_range<Surface>(context, memory))
                 {
-                    const auto value_hash = value.has_value() ? value.hash()
-                                                              : 0x9e3779b97f4a7c15ULL;
+                    const auto value_hash = realized_detail::mapped_value_hash(target, value);
                     result ^= combine_hash(key_ops.hash(key.data()), value_hash);
                 }
                 return result;
@@ -1316,12 +1325,12 @@ namespace hgraph
                 if (lhs == nullptr || rhs == nullptr) { return lhs == rhs; }
                 return fallback_on_exception(false, [&] {
                     if (map_size<Surface>(context, lhs) != map_size<Surface>(context, rhs)) { return false; }
+                    const auto *target = mapped_type<Surface>(context).schema();
                     for (const auto [key, value] : map_kv_range<Surface>(context, lhs))
                     {
                         if (!map_contains_raw<Surface>(context, rhs, key.data())) { return false; }
                         const auto rhs_value = map_value_view_at<Surface>(context, rhs, key.data());
-                        if (value.has_value() != rhs_value.has_value()) { return false; }
-                        if (value.has_value() && !value.equals(rhs_value)) { return false; }
+                        if (!realized_detail::mapped_value_equals(target, value, rhs_value)) { return false; }
                     }
                     return true;
                 });
@@ -1436,8 +1445,8 @@ namespace hgraph
             [[nodiscard]] static std::size_t delta_hash(const void *context, const void *memory)
             {
                 const auto *state = ctx(context);
-                return combine_hash(state->removed_set_binding.ops_ref().hash(memory),
-                                    state->modified_map_binding.ops_ref().hash(memory));
+                const auto seed = combine_hash(0, state->removed_set_binding.ops_ref().hash(memory));
+                return combine_hash(seed, state->modified_map_binding.ops_ref().hash(memory));
             }
 
             [[nodiscard]] static bool delta_equals(const void *context, const void *lhs, const void *rhs) noexcept

@@ -205,7 +205,10 @@ namespace hgraph
             const auto payload = value.concrete();
             return !payload.has_value() || payload.schema()->is_indirect();
         }
+    }  // namespace
 
+    namespace realized_detail
+    {
         // The maps already agree on their declared element schema. A
         // projection can borrow an entry with different physical wrappers
         // inside it. Compare those entries through their own child views,
@@ -243,7 +246,10 @@ namespace hgraph
             }
             return true;
         }
+    }  // namespace realized_detail
 
+    namespace
+    {
         [[nodiscard]] bool semantic_map_equals(const ValueTypeMetaData *element, const ValueView &lhs, const ValueView &rhs)
         {
             const auto a = lhs.as_map();
@@ -255,7 +261,7 @@ namespace hgraph
             if (left != right)
             {
                 return equal_across_key_layouts(a, b, left, right, [element](const auto &x, const auto &y) {
-                    return x.first.equals(y.first) && mapped_value_equals(element, x.second, y.second);
+                    return x.first.equals(y.first) && realized_detail::mapped_value_equals(element, x.second, y.second);
                 });
             }
 
@@ -264,7 +270,7 @@ namespace hgraph
                 const auto &key   = entry.first;
                 const auto &value = entry.second;
                 if (!b.contains(key)) { return false; }
-                if (!mapped_value_equals(element, value, b.at(key))) { return false; }
+                if (!realized_detail::mapped_value_equals(element, value, b.at(key))) { return false; }
             }
             return true;
         }

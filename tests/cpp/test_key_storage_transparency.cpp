@@ -1519,6 +1519,77 @@ TEST_CASE("A missing plain field stays distinct from an empty handle in a wrappe
     CHECK_FALSE(to.current_delta_value().equals(data.current_delta_value()));
 }
 
+TEST_CASE("Two dictionaries with the same projection compare fields in their shared consumer layout",
+          "[key_storage_transparency]")
+{
+    using Wrapped = UnNamedTSB<Field<"y", TS<Int>>, Field<"x", TS<Owned<Int>>>>;
+    using Plain = UnNamedTSB<Field<"y", TS<Int>>, Field<"x", TS<Int>>>;
+    const auto key = make_key_value<Owned<Int>>(1);
+    const Value empty{key.binding()};
+    const auto compare = [](const ValueView &a, const ValueView &b, bool equal = true) {
+        REQUIRE(a.binding() == b.binding());
+        INFO(a.schema()->name());
+        const Value left{a};
+        const Value right{b};
+        REQUIRE(left.equals(right) == equal);
+        CHECK(a.equals(right.view()) == equal);
+        CHECK(b.equals(left.view()) == equal);
+        CHECK(a.equals(b) == equal);
+        CHECK(b.equals(a) == equal);
+        CHECK((a.compare(b) == std::partial_ordering::equivalent) == equal);
+        CHECK((b.compare(a) == std::partial_ordering::equivalent) == equal);
+        if (equal) CHECK(a.hash() == b.hash());
+        CHECK(a.hash() == left.hash());
+        CHECK(b.hash() == right.hash());
+    };
+    SECTION("proxy with a referenced scalar")
+    {
+        TSOutput first{ts_type<TS<Owned<Int>>>()}, second{ts_type<TS<Owned<Int>>>()};
+        REQUIRE(second.view(MIN_ST).begin_mutation(MIN_ST).copy_value_from(empty.view()));
+        const auto *schema = ts_type<TSD<Owned<Int>, REF<TS<Owned<Int>>>>>();
+        const auto *target = ts_type<TSD<Int, TS<Int>>>();
+        TSOutput lhs{schema}, rhs{schema};
+        auto a = lhs.view(MIN_ST);
+        auto b = rhs.view(MIN_ST);
+        const auto left = a.binding_for(*target);
+        const auto right = b.binding_for(*target);
+        a.as_dict().begin_mutation(MIN_ST).set(key.view(), Value{TimeSeriesReference{first.view(MIN_ST)}}.view());
+        b.as_dict().begin_mutation(MIN_ST).set(key.view(), Value{TimeSeriesReference{second.view(MIN_ST)}}.view());
+        compare(left.data_view().value(), right.data_view().value());
+        // Only the published scalar contributes a modified key.
+        compare(left.data_view().delta_value(MIN_ST), right.data_view().delta_value(MIN_ST), false);
+        CHECK_FALSE(left.data_view().current_delta_value().equals(right.data_view().current_delta_value()));
+        CHECK_FALSE(right.data_view().current_delta_value().equals(left.data_view().current_delta_value()));
+    }
+    const auto verify = [&](const TSValueTypeMetaData *schema, const TSValueTypeMetaData *target,
+                            const Value &value, bool sparse) {
+        TSOutput lhs{schema}, rhs{schema};
+        auto a = lhs.data_view();
+        auto b = rhs.data_view();
+        auto first = a.as_dict().begin_mutation(MIN_ST).at(key.view());
+        auto second = b.as_dict().begin_mutation(MIN_ST).at(key.view());
+        REQUIRE(first.indexed_child_at(0).begin_mutation(MIN_ST).copy_value_from(value.view()));
+        REQUIRE(second.indexed_child_at(0).begin_mutation(MIN_ST).copy_value_from(value.view()));
+        REQUIRE(second.indexed_child_at(1).begin_mutation(MIN_ST).copy_value_from(empty.view()));
+        const auto left = lhs.view(MIN_ST).binding_for(*target).data_view();
+        const auto right = rhs.view(MIN_ST).binding_for(*target).data_view();
+        compare(left.value(), right.value());
+        // A sparse list delta preserves the published ordinal, even when
+        // its projected value is absent. A bundle has fixed fields.
+        compare(left.delta_value(MIN_ST), right.delta_value(MIN_ST), !sparse);
+        compare(left.current_delta_value(), right.current_delta_value(), !sparse);
+    };
+    SECTION("adapted bundle")
+    {
+        verify(ts_type<TSD<Owned<Int>, Wrapped>>(), ts_type<TSD<Int, Plain>>(), Value{Int{42}}, false);
+    }
+    SECTION("adapted fixed list")
+    {
+        verify(ts_type<TSD<Owned<Int>, TSL<TS<Owned<Int>>, 2>>>(), ts_type<TSD<Int, TSL<TS<Int>, 2>>>(),
+               make_key_value<Owned<Int>>(42), true);
+    }
+}
+
 TEST_CASE("Adapted dictionaries reject empty window samples before plain capture or replay",
           "[key_storage_transparency]")
 {

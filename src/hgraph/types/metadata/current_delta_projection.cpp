@@ -186,9 +186,10 @@ namespace hgraph::ts_data_detail
                 }
                 else
                 {
+                    const auto *target = p.mapped_type().schema();
                     const auto right = ValueView{p.map_binding, b}.as_map();
                     for (const auto &[k, v] : p.map_ops.make_kv_range(c, a))
-                        if (!right.contains(k) || !v.equals(right.at(k))) return false;
+                        if (!right.contains(k) || !realized_detail::mapped_value_equals(target, v, right.at(k))) return false;
                 }
             }
             return true;
