@@ -576,3 +576,134 @@ TEST_CASE("REF adapter checkpoint restores an interior adapter over a reordered 
     }
     recovered.data_view().unsubscribe(&observer);
 }
+
+// hgraph#2169: the from-REF expander pairs requested bundle fields with the
+// designated output (or non-peered reference items) by name. Checkpoint
+// restore must project each plan child from its recorded source index rather
+// than its plan position, for a peered designation and a non-peered reference.
+TEST_CASE("REF adapter checkpoint restores a reordered from-REF bundle from a peered designation",
+          "[checkpoint][reference]")
+{
+    auto       &registry  = TypeRegistry::instance();
+    const auto *scalar    = registry.ts(scalar_descriptor<Int>::value_meta());
+    const auto *source_ab = registry.tsb("CheckpointFromRefReorderSrc2169", {{"a", scalar}, {"b", scalar}});
+    const auto *requested = registry.tsb("CheckpointFromRefReorderDst2169", {{"b", scalar}, {"a", scalar}});
+    const auto *reference_schema = registry.ref(source_ab);
+    const auto  first     = MIN_ST;
+    const auto  resume    = MIN_ST + MIN_TD;
+    const auto  tick_a    = MIN_ST + 2 * MIN_TD;
+    const auto  tick_b    = MIN_ST + 3 * MIN_TD;
+
+    TSOutput source{source_ab};
+    write(source.view(first).indexed_child_at(0), Value{Int{1}}, first);
+    write(source.view(first).indexed_child_at(1), Value{Int{2}}, first);
+    TSOutput selected{reference_schema};
+    const auto designation = TimeSeriesReference::peered(source.view(first));
+    write(selected.view(first), Value{designation}, first);
+    const auto adapted = selected.view(first).binding_for(*requested);
+    {
+        auto whole = adapted.view(first);
+        auto view  = whole.as_bundle();
+        REQUIRE(view.field("b").value().checked_as<Int>() == 2);
+        REQUIRE(view.field("a").value().checked_as<Int>() == 1);
+    }
+    const auto images = selected.capture_checkpoint_alternatives();
+    REQUIRE(images.size() == 1);
+
+    TSOutput restored{reference_schema};
+    const auto recovered = restored.checkpoint_binding_for(restored.view(resume), *requested);
+    import_reference(restored, designation, first);
+    restored.restore_checkpoint_alternative(restored.view(resume), *requested, images[0].clocks, resume);
+    {
+        auto whole = recovered.view(resume);
+        auto view  = whole.as_bundle();
+        CHECK(view.field("b").value().checked_as<Int>() == 2);
+        CHECK(view.field("a").value().checked_as<Int>() == 1);
+        CHECK_FALSE(view.field("b").modified());
+        CHECK_FALSE(view.field("a").modified());
+    }
+
+    write(source.view(tick_a).indexed_child_at(0), Value{Int{11}}, tick_a);
+    {
+        auto whole = recovered.view(tick_a);
+        auto view  = whole.as_bundle();
+        CHECK(view.field("a").value().checked_as<Int>() == 11);
+        CHECK(view.field("a").modified());
+        CHECK(view.field("b").value().checked_as<Int>() == 2);
+        CHECK_FALSE(view.field("b").modified());
+    }
+    write(source.view(tick_b).indexed_child_at(1), Value{Int{22}}, tick_b);
+    {
+        auto whole = recovered.view(tick_b);
+        auto view  = whole.as_bundle();
+        CHECK(view.field("b").value().checked_as<Int>() == 22);
+        CHECK(view.field("b").modified());
+        CHECK(view.field("a").value().checked_as<Int>() == 11);
+        CHECK_FALSE(view.field("a").modified());
+    }
+}
+
+TEST_CASE("REF adapter checkpoint restores a reordered from-REF bundle from a non-peered reference",
+          "[checkpoint][reference]")
+{
+    auto       &registry  = TypeRegistry::instance();
+    const auto *scalar    = registry.ts(scalar_descriptor<Int>::value_meta());
+    const auto *source_ab = registry.tsb("CheckpointFromRefNonPeeredSrc2169", {{"a", scalar}, {"b", scalar}});
+    const auto *requested = registry.tsb("CheckpointFromRefNonPeeredDst2169", {{"b", scalar}, {"a", scalar}});
+    const auto *reference_schema = registry.ref(source_ab);
+    const auto  first     = MIN_ST;
+    const auto  resume    = MIN_ST + MIN_TD;
+    const auto  tick_a    = MIN_ST + 2 * MIN_TD;
+    const auto  tick_b    = MIN_ST + 3 * MIN_TD;
+
+    TSOutput target_a{scalar}, target_b{scalar};
+    write(target_a.view(first), Value{Int{1}}, first);
+    write(target_b.view(first), Value{Int{2}}, first);
+    const auto reference = TimeSeriesReference::non_peered(
+        source_ab,
+        {TimeSeriesReference::peered(target_a.view(first)),
+         TimeSeriesReference::peered(target_b.view(first))});
+    TSOutput selected{reference_schema};
+    write(selected.view(first), Value{reference}, first);
+    const auto adapted = selected.view(first).binding_for(*requested);
+    {
+        auto whole = adapted.view(first);
+        auto view  = whole.as_bundle();
+        REQUIRE(view.field("b").value().checked_as<Int>() == 2);
+        REQUIRE(view.field("a").value().checked_as<Int>() == 1);
+    }
+    const auto images = selected.capture_checkpoint_alternatives();
+    REQUIRE(images.size() == 1);
+
+    TSOutput restored{reference_schema};
+    const auto recovered = restored.checkpoint_binding_for(restored.view(resume), *requested);
+    import_reference(restored, reference, first);
+    restored.restore_checkpoint_alternative(restored.view(resume), *requested, images[0].clocks, resume);
+    {
+        auto whole = recovered.view(resume);
+        auto view  = whole.as_bundle();
+        CHECK(view.field("b").value().checked_as<Int>() == 2);
+        CHECK(view.field("a").value().checked_as<Int>() == 1);
+        CHECK_FALSE(view.field("b").modified());
+        CHECK_FALSE(view.field("a").modified());
+    }
+
+    write(target_a.view(tick_a), Value{Int{11}}, tick_a);
+    {
+        auto whole = recovered.view(tick_a);
+        auto view  = whole.as_bundle();
+        CHECK(view.field("a").value().checked_as<Int>() == 11);
+        CHECK(view.field("a").modified());
+        CHECK(view.field("b").value().checked_as<Int>() == 2);
+        CHECK_FALSE(view.field("b").modified());
+    }
+    write(target_b.view(tick_b), Value{Int{22}}, tick_b);
+    {
+        auto whole = recovered.view(tick_b);
+        auto view  = whole.as_bundle();
+        CHECK(view.field("b").value().checked_as<Int>() == 22);
+        CHECK(view.field("b").modified());
+        CHECK(view.field("a").value().checked_as<Int>() == 11);
+        CHECK_FALSE(view.field("a").modified());
+    }
+}
