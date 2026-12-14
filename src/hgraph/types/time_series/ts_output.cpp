@@ -17,21 +17,26 @@ namespace hgraph {
 namespace {
 // Fixed prefixes can host keyed endpoint projections. A growing list
 // needs a wiring-time converter wherever it occurs in that prefix.
-// Called only for structurally equivalent schemas.
+// The schemas are value-equivalent. Skip REF markers on either side
+// without constructing dereferenced schemas on the runtime binding path.
 [[nodiscard]] bool requires_growing_key_conversion(
-    const TSValueTypeMetaData *source, const TSValueTypeMetaData *requested) noexcept {
+    const TSValueTypeMetaData *source, const TSValueTypeMetaData *requested,
+    bool in_growing_list = false) noexcept {
   if (source == requested) { return false; }
+  if (source->kind == TSTypeKind::REF) { source = source->referenced_ts(); }
+  if (requested->kind == TSTypeKind::REF) { requested = requested->referenced_ts(); }
   switch (requested->kind) {
   case TSTypeKind::TSL:
-    if (requested->is_unbounded_tsl()) {
-      return !time_series_key_layouts_match(source, requested);
-    }
-    [[fallthrough]];
+    return requires_growing_key_conversion(source->element_ts(), requested->element_ts(),
+                                           in_growing_list || requested->is_unbounded_tsl());
   case TSTypeKind::TSD:
-    return requires_growing_key_conversion(source->element_ts(), requested->element_ts());
+    return (in_growing_list && source->key_type() != requested->key_type()) ||
+           requires_growing_key_conversion(source->element_ts(), requested->element_ts(), in_growing_list);
+  case TSTypeKind::TSS:
+    return in_growing_list && !time_series_key_layouts_match(source, requested);
   case TSTypeKind::TSB:
     for (std::size_t i = 0; i < requested->field_count(); ++i) {
-      if (requires_growing_key_conversion(source->fields()[i].type, requested->fields()[i].type)) {
+      if (requires_growing_key_conversion(source->fields()[i].type, requested->fields()[i].type, in_growing_list)) {
         return true;
       }
     }
@@ -39,6 +44,16 @@ namespace {
   default:
     return false;
   }
+}
+
+// REF tokens have identical storage even when their targets require a
+// converter. Check the designated lists before borrowing the raw handle.
+[[nodiscard]] bool can_borrow_output(const TSValueTypeMetaData *source,
+                                     const TSValueTypeMetaData *requested) noexcept {
+  return source == requested ||
+         (time_series_schema_equivalent(source, requested) &&
+          time_series_key_layouts_match(source, requested) &&
+          !requires_growing_key_conversion(source, requested));
 }
 
 [[nodiscard]] TSOutputTypeRef
@@ -215,13 +230,12 @@ TSOutputView TSOutput::view(DateTime evaluation_time) const {
 bool TSOutput::binding_compatible(
     const TSValueTypeMetaData *source_schema,
     const TSValueTypeMetaData &requested_schema) noexcept {
-  if (time_series_schema_equivalent(source_schema, &requested_schema)) {
+  if (time_series_schema_equivalent(source_schema, &requested_schema) ||
+      time_series_value_equivalent(source_schema, &requested_schema)) {
     return !requires_growing_key_conversion(source_schema, &requested_schema);
   }
   return source_schema != nullptr &&
-         (time_series_value_equivalent(source_schema, &requested_schema) ||
-          detail::TSOutputAlternativeStore::can_bind(source_schema,
-                                                     requested_schema));
+         detail::TSOutputAlternativeStore::can_bind(source_schema, requested_schema);
 }
 
 TSOutputHandle
@@ -237,8 +251,7 @@ TSOutput::binding_for(const TSOutputView &source,
         "TSOutput::binding_for requires a typed output view");
   }
 
-  if (time_series_schema_equivalent(source_schema, &requested_schema) &&
-      time_series_key_layouts_match(source_schema, &requested_schema)) {
+  if (can_borrow_output(source_schema, &requested_schema)) {
     return source.handle();
   }
 
@@ -284,8 +297,7 @@ TSOutputHandle TSOutput::checkpoint_binding_for(const TSOutputView &source,
   if (source.output() != this || source.schema() == nullptr) {
     throw std::invalid_argument("checkpoint adapter requires a typed cursor owned by this output");
   }
-  if (time_series_schema_equivalent(source.schema(), &requested_schema) &&
-      time_series_key_layouts_match(source.schema(), &requested_schema)) { return source.handle(); }
+  if (can_borrow_output(source.schema(), &requested_schema)) { return source.handle(); }
   const bool signal_from_reference = requested_schema.kind == TSTypeKind::SIGNAL &&
                                      source.schema()->kind == TSTypeKind::REF;
   if (!signal_from_reference && !binding_compatible(source.schema(), requested_schema)) {
@@ -301,8 +313,7 @@ void TSOutput::restore_checkpoint_alternative(const TSOutputView &source,
   if (source.output() != this || source.schema() == nullptr) {
     throw std::invalid_argument("checkpoint adapter restore requires this output's typed source");
   }
-  if (time_series_schema_equivalent(source.schema(), &requested_schema) &&
-      time_series_key_layouts_match(source.schema(), &requested_schema)) {
+  if (can_borrow_output(source.schema(), &requested_schema)) {
     throw std::invalid_argument("checkpoint adapter restore requires a schema adaptation");
   }
   static_cast<void>(checkpoint_binding_for(source, requested_schema));

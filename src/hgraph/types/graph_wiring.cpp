@@ -1379,19 +1379,101 @@ PreparedChildResult PreparedGraph::finish_child(
 }
 
 namespace {
-// A move between unpublished producers is silent at the value input.
-// Observe the REF itself as well so its new extent is visible immediately.
-struct GrowingListRefProjection {
-  static constexpr auto name = "growing_list_ref_projection";
-  using Designation = In<"designation", REF<TsVar<"S">>, InputValidity::Unchecked>;
-  using Observed = In<"observed", TsVar<"S">, InputActivity::Active, InputValidity::Unchecked>;
-  using Target = Out<TsVar<"T">>;
-  using signature_args = std::tuple<Designation, Observed, TypeArg<"target", TsVar<"T">>, Target>;
+// The registry normalizes REF<REF<T>> to REF<T>, but a token can
+// designate another REF output. Observe each such hop while it is selected:
+// a clear between unpublished producers is silent on the value edge.
+struct GrowingListRefProjection final : Notifiable {
+  GraphValue *graph{};
+  std::size_t node_index{};
+  bool changed{};
+  std::vector<TSOutputHandle> hops;
 
-  static void eval(Designation designation, Observed observed, Target out) {
-    detail::project_growing_list_keys(observed.base(), out, designation.modified() || !designation.valid());
+  void notify(DateTime time) override {
+    changed = true;
+    graph->schedule_node(node_index, std::max(time, graph->view().evaluation_time()));
+  }
+
+  void source_invalidated(const TSDataTracking *source) noexcept override {
+    std::erase_if(hops, [&](const auto &hop) { return &hop.data_view().tracking() == source; });
+    static_cast<void>(fallback_on_exception(false, [&] {
+      notify(graph->view().evaluation_time());
+      return true;
+    }));
+  }
+
+  ~GrowingListRefProjection() noexcept override { clear(); }
+
+  void clear() noexcept {
+    for (const auto &hop : hops) {
+      const auto data = hop.data_view();
+      if (data.tracking().observers.contains(this)) { data.unsubscribe(this); }
+    }
+    hops.clear();
+  }
+
+  void follow(const TSInputView &designation, DateTime time) {
+    clear();
+    changed = false;
+    if (!designation.is_reference()) { return; }
+    auto ref = designation.reference();
+    while (ref.is_peered() && ref.target_output().schema()->kind == TSTypeKind::REF) {
+      const auto &hop = ref.target_output();
+      const auto data = hop.data_view();
+      if (data.tracking().observers.contains(this)) { break; }
+      hops.push_back(hop);
+      data.subscribe(this);
+      const auto view = hop.view(time);
+      if (!view.valid()) { break; }
+      ref = view.value().checked_as<TimeSeriesReference>();
+    }
+  }
+
+  static GrowingListRefProjection &cache(const NodeView &node) {
+    return *static_cast<GrowingListRefProjection *>(node.runtime_cache());
+  }
+
+  static void start(const NodeView &node, DateTime time) {
+    auto &state = cache(node);
+    state.graph = node.graph_value();
+    state.node_index = node.node_index();
+    state.follow(node.input(time).indexed_child_at(0), time);
+  }
+
+  static void eval(const NodeView &node, DateTime time) {
+    auto &state = cache(node);
+    const auto input = node.input(time);
+    const auto designation = input.indexed_child_at(0);
+    const bool changed = state.changed || designation.modified() || !designation.valid();
+    if (changed) { state.follow(designation, time); }
+    detail::project_growing_list_keys(input.indexed_child_at(1), node.output(time), changed);
   }
 };
+
+WiringPortRef project_growing_list_ref(Wiring &w, WiringPortRef source,
+                                       const TSValueTypeMetaData *declared,
+                                       const TSValueTypeMetaData *target) {
+  // Build the designation input from the declared schema verbatim. Generic
+  // TsVar resolution would also dereference REF fields inside a bundle.
+  std::array<WiringPortRef, 2> inputs{source, std::move(source)};
+  inputs[0].schema = declared;
+  NodeTypeDescriptor descriptor;
+  auto &schema = descriptor.schema;
+  schema.display_name = "growing_list_ref_projection";
+  schema.input_schema = TypeRegistry::instance().un_named_tsb(
+      {{"designation", declared}, {"observed", inputs[1].schema}});
+  schema.output_schema = target;
+  schema.node_kind = NodeKind::Compute;
+  schema.valid_inputs.emplace();
+  const std::array<NodeStorageField, 1> fields{{
+      {node_runtime_cache_field, &MemoryUtils::plan_for<GrowingListRefProjection>()}}};
+  descriptor.storage_plan = &node_storage_plan_for(schema, fields);
+  descriptor.callbacks.start = &GrowingListRefProjection::start;
+  descriptor.callbacks.evaluate = &GrowingListRefProjection::eval;
+  descriptor.callbacks.stop = [](const NodeView &node, DateTime) { GrowingListRefProjection::cache(node).clear(); };
+  static const int identity{0};
+  return graph_wiring_detail::add_concrete_node(w, typeid(GrowingListRefProjection),
+      NodeBuilder::from_canonical_descriptor(std::move(descriptor), &identity), inputs, Value{});
+}
 
 // ``value_consumer`` is true while the declared input being adapted asks for
 // a value: it is cleared once adaptation descends inside a declared REF, so a
@@ -1517,14 +1599,18 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
   // A growing list has no fixed child endpoints on which to install
   // projections. Wire a converter that follows its structural delta.
   const bool growing_key_projection =
-      input_schema != source.schema &&
-      time_series_schema_equivalent(input_schema, source.schema) &&
-      !TSOutput::binding_compatible(source.schema, *input_schema);
-  if (growing_key_projection && declared_schema != source.schema) {
-    source.schema = declared_schema;
-    const Port<void> ref{w, source};
-    return wire<GrowingListRefProjection>(w, arg<"designation">(ref), arg<"observed">(ref),
-                                         arg<"target">(TypeCarrier::of_ts(input_schema))).erased();
+      !source.is_structural_source() && input != output && time_series_schema_equivalent(input, output) &&
+      !TSOutput::binding_compatible(output, *input);
+  if (growing_key_projection) {
+    // A value projection cannot stand in for the original producer's
+    // identity on a REF edge. Refuse that edge before a token can escape.
+    if (input_schema != input) {
+      throw std::invalid_argument("wire<T>: a REF cannot relay a growing list with a different key layout");
+    }
+    if (declared_schema != output) {
+      source.schema = output;
+      return project_growing_list_ref(w, std::move(source), declared_schema, input_schema);
+    }
   }
   if (growing_key_projection || ((nominal_upcast || keyed_nominal_upcast) &&
       !time_series_value_equivalent(input_schema, source.schema))) {
