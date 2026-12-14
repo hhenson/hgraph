@@ -908,6 +908,46 @@ TEST_CASE("TSOutput TSD same-cycle resurrection does not reconstruct element sto
     REQUIRE(MoveTrackedScalar::destroy_count == destructions);
 }
 
+TEST_CASE("Peered TSD to-REF and from-REF proxies publish the first key after binding", "[proxy][ref]")
+{
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *set = registry.tss(integer);
+    const auto *plain = registry.tsd(integer, set);
+    const auto *refs = registry.tsd(integer, registry.ref(set));
+
+    TSOutput source{*plain};
+    TSOutput references{TSEndpointSchema::peered(refs)};
+    TSOutput result{TSEndpointSchema::peered(plain)};
+    references.view(MIN_DT).bind_forwarding_target(source.view(MIN_DT));
+    result.view(MIN_DT).bind_forwarding_target(references.view(MIN_DT));
+    CHECK_FALSE(result.view(MIN_DT).valid());
+
+    // The first insert has no previous clock. The next must not borrow it.
+    for (std::int32_t i : {1, 2})
+    {
+        const auto now = MIN_ST + i * MIN_TD;
+        Value key{i};
+        Value member{std::int32_t{40 + i}};
+        {
+            auto view = source.view(now);
+            auto mutation = view.as_dict().begin_mutation(now);
+            auto child = mutation.at(key.view());
+            REQUIRE(child.as_set().begin_mutation(now).add(member.view()));
+        }
+
+        auto intermediate = references.view(now);
+        REQUIRE(intermediate.as_dict().at(key.view()).last_modified_time() == now);
+        auto output = result.view(now);
+        REQUIRE(output.modified());
+        REQUIRE(output.as_dict().size() == static_cast<std::size_t>(i));
+        auto projected = output.as_dict().at(key.view());
+        REQUIRE(projected.as_set().contains(member.view()));
+    }
+}
+
 TEST_CASE("TSOutput REF stores TimeSeriesReference as value and delta")
 {
     using namespace hgraph;

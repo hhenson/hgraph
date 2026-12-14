@@ -182,7 +182,7 @@ namespace hgraph
         void mark_structure_modified(DateTime modified_time);
         [[nodiscard]] bool has_constructed_children() const noexcept;
         [[nodiscard]] std::size_t next_updated_child(std::size_t previous) const noexcept;
-        enum PendingSlot : std::uint8_t { BuildPending = 1, RecheckPending = 2 };
+        enum PendingSlot : std::uint8_t { BuildPending = 1, RecheckPending = 2, AnnouncingInsert = 4 };
         [[nodiscard]] bool has_pending(std::size_t slot, PendingSlot flag) const noexcept;
         void clear_pending(std::size_t slot, PendingSlot flag) noexcept;
 

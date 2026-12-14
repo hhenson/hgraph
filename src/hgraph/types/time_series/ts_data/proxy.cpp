@@ -1796,6 +1796,13 @@ namespace hgraph
 
         construct_child_at_slot(slot);
         if (slot < built_times_.size()) { built_times_[slot] = MIN_DT; }
+        if (slot_observers_.empty()) { return; }
+
+        // A downstream proxy may subscribe to this child during insert, before
+        // the source has recorded the mutation time. Expose its storage without
+        // forcing the pending build until the structural callback returns.
+        pending_slots_[slot] |= AnnouncingInsert;
+        auto finish_insert = make_scope_exit([&]() noexcept { clear_pending(slot, AnnouncingInsert); });
         slot_observers_.notify_insert(slot);
     }
 
@@ -2404,6 +2411,7 @@ namespace hgraph
         if (!source_child.valid()) { return; }
         auto *self = const_cast<TSDProxy *>(this);
         auto built_time = slot < built_times_.size() ? built_times_[slot] : MIN_DT;
+        if (pending_announced(built_time) && has_pending(slot, AnnouncingInsert)) { return; }
         if (pending_announced(built_time) || pending_owed(built_time))
         {
             static_cast<void>(self->retry_pending_child_at_slot(slot, current_lifecycle_time(slot)));
