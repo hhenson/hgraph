@@ -3,6 +3,7 @@
 
 #include <hgraph/types/notifiable.h>
 #include <hgraph/types/time_series/ts_data/dict_view.h>
+#include <hgraph/types/time_series/ts_data/key_adapter.h>
 #include <hgraph/types/utils/slot_observer.h>
 #include <hgraph/types/utils/value_slot_store.h>
 #include <hgraph/types/value/value.h>
@@ -137,6 +138,7 @@ namespace hgraph
         [[nodiscard]] const Value *retiring_key(std::size_t slot) const noexcept;
         /** Slot being retired on resume, else ``TS_DATA_NO_CHILD_ID``. */
         [[nodiscard]] std::size_t retiring_slot() const noexcept;
+        [[nodiscard]] ValueView adapt_slot_key(std::size_t slot, const ValueView &source_key) const;
         void subscribe_slot_observer(SlotObserver *observer);
         void unsubscribe_slot_observer(SlotObserver *observer);
 
@@ -238,9 +240,17 @@ namespace hgraph
             Value key{};
         };
         std::vector<SuspendedSlot>    suspended_slots_{};
-        // Slot being retired by resume reconciliation: its snapshot key and
-        // removed state are what slot callbacks read.
-        std::size_t                   retiring_slot_{TS_DATA_NO_CHILD_ID};
+        // Only mixed layouts and resume reconciliation need extra key state.
+        // A same-layout proxy in normal operation pays no allocation for it.
+        struct KeyState
+        {
+            SlotKeyAdapter adapter{};
+            // Callbacks see this slot's snapshot key and removed state.
+            std::size_t retiring_slot{TS_DATA_NO_CHILD_ID};
+        };
+        [[nodiscard]] KeyState &ensure_key_state();
+        void notify_key(const ValueView &source_key, DateTime modified_time);
+        std::unique_ptr<KeyState>     key_state_{};
         TSDataTracking                tracking_{};
         TSDataTracking                key_set_tracking_{};
         SlotObserverList              slot_observers_{};

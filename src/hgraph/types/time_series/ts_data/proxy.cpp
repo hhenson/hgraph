@@ -1,11 +1,13 @@
 #include <hgraph/types/time_series/ts_data/proxy.h>
 #include <hgraph/types/time_series/ts_data/ts_labels.h>
 
+#include "collection_materialization.h"
 #include "ownership.h"
 
 #include <hgraph/types/python_ops.h>
 
 #include "../../metadata/detail/current_delta_projection.h"
+#include "../../metadata/detail/realized_value_seams.h"
 #include "../../metadata/detail/ts_data_seams.h"
 
 #include <hgraph/types/metadata/type_registry.h>
@@ -420,6 +422,7 @@ namespace hgraph
                     &map_value_range<Surface>,
                     &map_kv_range<Surface>,
                     &map_key_set,
+                    &map_value_view_at<Surface>,
                 };
                 ops.owning_type_impl      = &canonical_value_binding;
                 ops.copy_construct_view_impl = &map_copy_construct_view<Surface>;
@@ -516,21 +519,11 @@ namespace hgraph
                                                               const ValueTypeRef &binding,
                                                               const void *memory)
             {
-                const auto *state = ctx(context);
-                if (binding.schema() == nullptr || binding.schema()->value_kind() != ValueTypeKind::Set)
-                {
-                    throw std::logic_error("TSDProxy set copy requires a canonical set binding");
-                }
-                const auto key_binding = ValuePlanFactory::instance().type_for(binding.schema()->element_type);
-                if (key_binding == nullptr || key_binding != state->layout.key_binding)
-                {
-                    throw std::logic_error("TSDProxy set copy key binding is not resolved");
-                }
-
+                const auto key_binding = compact_element_binding(binding);
                 SetBuilder builder{key_binding};
                 for (const auto key : set_range<Surface>(context, memory))
                 {
-                    builder.insert_copy(key.data());
+                    detail::insert_projected_key(builder, key_binding, key);
                 }
                 return builder.build_storage();
             }
@@ -559,37 +552,12 @@ namespace hgraph
                                                               const ValueTypeRef &binding,
                                                               const void *memory)
             {
-                if (binding.schema() == nullptr || binding.schema()->value_kind() != ValueTypeKind::Map)
-                {
-                    throw std::logic_error("TSDProxy map copy requires a canonical map binding");
-                }
-
-                const auto key_binding = Surface == TSDProxyMapSurface::Live
-                    ? ctx(context)->live_key_owning_binding
-                    : ValuePlanFactory::instance().type_for(binding.schema()->key_type);
-                const auto value_binding = Surface == TSDProxyMapSurface::Live
-                    ? ctx(context)->live_element_owning_binding
-                    : ValuePlanFactory::instance().type_for(binding.schema()->element_type);
-                if (key_binding == nullptr || value_binding == nullptr)
-                {
-                    throw std::logic_error("TSDProxy map copy bindings are not resolved");
-                }
-
+                const auto [key_binding, value_binding] = compact_map_bindings(binding);
                 MapBuilder builder{key_binding, value_binding};
                 for (const auto [key, value] : map_kv_range<Surface>(context, memory))
                 {
-                    Value owned_key{key_binding, key};
-                    if (!value.has_value())
-                    {
-                        builder.set_item_unset(owned_key.view().data());
-                        continue;
-                    }
-                    Value owned_value{value};
-                    if (owned_value.binding() != value_binding)
-                    {
-                        throw std::logic_error("TSDProxy map copy materialized the wrong value binding");
-                    }
-                    builder.set_item_copy(owned_key.view().data(), owned_value.view().data());
+                    detail::set_projected_item(builder, key_binding, value_binding, key, value,
+                                               ctx(context)->schema->element_ts());
                 }
                 return builder.build_storage();
             }
@@ -766,15 +734,21 @@ namespace hgraph
             [[nodiscard]] static std::size_t resolve_slot(const void *memory, const ValueView &key, Find find)
             {
                 const auto &store = proxy_storage(memory);
+                ConvertedKeyView converted;
+                const auto source = store.source_dict();
+                if (!try_convert_key_for_lookup(converted, source.layout().key_binding, key))
+                {
+                    return TS_DATA_NO_CHILD_ID;
+                }
                 const auto retiring = store.retiring_slot();
                 if (retiring != TS_DATA_NO_CHILD_ID)
                 {
                     const auto *snapshot = store.retiring_key(retiring);
-                    if (snapshot != nullptr && snapshot->view().equals(key)) { return retiring; }
-                    const auto slot = find(source_dict(memory), key);
+                    if (snapshot != nullptr && snapshot->view().equals(converted.view)) { return retiring; }
+                    const auto slot = find(source, converted.view);
                     return slot == retiring ? TS_DATA_NO_CHILD_ID : slot;
                 }
-                return find(source_dict(memory), key);
+                return find(source, converted.view);
             }
 
             // Live lookup: the retiring slot is not live, so it never resolves.
@@ -993,13 +967,17 @@ namespace hgraph
             {
                 if (!source_available(memory))
                     throw std::logic_error("TSDProxy source is unavailable");
-                if (const auto *retiring = proxy_storage(memory).retiring_key(slot)) { return retiring->view(); }
-                return source_dict(memory).key_at_slot(slot);
+                const auto &store = proxy_storage(memory);
+                if (const auto *retiring = store.retiring_key(slot)) { return store.adapt_slot_key(slot, retiring->view()); }
+                return store.adapt_slot_key(slot, source_dict(memory).key_at_slot(slot));
             }
 
             [[nodiscard]] static bool set_contains(const void *context, const void *memory, const ValueView &key)
             {
-                if (key.binding().schema() != ctx(context)->layout.key_binding.schema()) { return false; }
+                if (!key_schema_accepted(key.schema(), ctx(context)->layout.key_binding.schema()))
+                {
+                    return false;
+                }
                 if (!source_available(memory)) { return false; }
                 const auto slot = resolve_live_slot(memory, key);
                 return slot != TS_DATA_NO_CHILD_ID && slot_in_set_surface<TSDProxySetSurface::Live>(context, memory, slot);
@@ -1015,7 +993,7 @@ namespace hgraph
 
             [[nodiscard]] static std::size_t find_slot(const void *context, const void *memory, const ValueView &key)
             {
-                if (key.binding().schema() != ctx(context)->layout.key_binding.schema())
+                if (!key_schema_accepted(key.schema(), ctx(context)->layout.key_binding.schema()))
                 {
                     return TS_DATA_NO_CHILD_ID;
                 }
@@ -1025,7 +1003,7 @@ namespace hgraph
             [[nodiscard]] static std::size_t find_stored_slot(const void *context, const void *memory,
                                                               const ValueView &key)
             {
-                if (key.binding().schema() != ctx(context)->layout.key_binding.schema())
+                if (!key_schema_accepted(key.schema(), ctx(context)->layout.key_binding.schema()))
                 {
                     return TS_DATA_NO_CHILD_ID;
                 }
@@ -1198,28 +1176,18 @@ namespace hgraph
 
 
             template <TSDProxyMapSurface Surface>
-            [[nodiscard]] static const void *map_value_at_slot(const void *context,
-                                                               const void *memory,
-                                                               std::size_t slot)
+            [[nodiscard]] static ValueView map_value_at_slot(const void *context,
+                                                             const void *memory,
+                                                             std::size_t slot)
             {
-                const auto *state = ctx(context);
-                const auto &child_ops = state->element_type.ops_ref();
-                const auto *child_memory = proxy_storage(memory).child_at_slot(slot);
-                if constexpr (Surface == TSDProxyMapSurface::Live)
-                {
-                    if (!child_ops.has_current_value_impl(child_ops.context, child_memory)) { return nullptr; }
-                    return child_ops.value_memory_impl(child_ops.context, child_memory);
-                }
-                else
-                {
-                    return child_ops.delta_memory_impl(child_ops.context, child_memory);
-                }
+                return detail::dictionary_child_view<Surface == TSDProxyMapSurface::Live>(
+                    ts_value_projector(context, memory, slot));
             }
 
             template <TSDProxyMapSurface Surface>
-            [[nodiscard]] static const void *map_value_at(const void *context, const void *memory, const void *key)
+            [[nodiscard]] static ValueView map_value_view_at(const void *context, const void *memory, const void *key)
             {
-                if (!source_available(memory)) { return nullptr; }
+                if (!source_available(memory)) { return {}; }
                 // A removed key is no longer live: only the live surface may
                 // use the live lookup. Surface membership filters the rest.
                 const ValueView key_view{ctx(context)->layout.key_binding, key};
@@ -1227,9 +1195,15 @@ namespace hgraph
                                                                       : resolve_stored_slot(memory, key_view);
                 if (slot == TS_DATA_NO_CHILD_ID || !map_slot_in_surface<Surface>(context, memory, slot))
                 {
-                    return nullptr;
+                    return {};
                 }
                 return map_value_at_slot<Surface>(context, memory, slot);
+            }
+
+            template <TSDProxyMapSurface Surface>
+            [[nodiscard]] static const void *map_value_at(const void *context, const void *memory, const void *key)
+            {
+                return map_value_view_at<Surface>(context, memory, key).data();
             }
 
             template <TSDProxyMapSurface Surface>
@@ -1241,7 +1215,7 @@ namespace hgraph
                 for (std::size_t slot = 0; slot < slot_capacity(context, memory); ++slot)
                 {
                     if (!map_slot_in_surface<Surface>(context, memory, slot)) { continue; }
-                    if (seen++ == index) { return map_value_at_slot<Surface>(context, memory, slot); }
+                    if (seen++ == index) { return map_value_at_slot<Surface>(context, memory, slot).data(); }
                 }
                 throw std::out_of_range("TSDProxy map value index out of range");
             }
@@ -1260,21 +1234,12 @@ namespace hgraph
             }
 
             template <TSDProxyMapSurface Surface>
-            [[nodiscard]] static ValueView map_value_projector(const void *context,
-                                                               const void *memory,
-                                                               std::size_t slot)
-            {
-                return ValueView{map_value_binding<Surface>(context, memory),
-                                 map_value_at_slot<Surface>(context, memory, slot)};
-            }
-
-            template <TSDProxyMapSurface Surface>
             [[nodiscard]] static std::pair<ValueView, ValueView> map_kv_projector(const void *context,
                                                                                   const void *memory,
                                                                                   std::size_t slot)
             {
                 return {key_projector(context, memory, slot),
-                        map_value_projector<Surface>(context, memory, slot)};
+                        map_value_at_slot<Surface>(context, memory, slot)};
             }
 
             [[nodiscard]] static TSDataView ts_value_projector(const void *context,
@@ -1312,7 +1277,7 @@ namespace hgraph
                     .memory    = memory,
                     .limit     = slot_capacity(context, memory),
                     .predicate = &map_slot_in_surface<Surface>,
-                    .projector = &map_value_projector<Surface>,
+                    .projector = &map_value_at_slot<Surface>,
                     .seek = &map_seek<Surface>,
                 };
             }
@@ -1332,17 +1297,23 @@ namespace hgraph
             }
 
             template <TSDProxyMapSurface Surface>
+            [[nodiscard]] static ValueTypeRef mapped_type(const void *context)
+            {
+                const auto *state = ctx(context);
+                return Surface == TSDProxyMapSurface::Live
+                    ? state->live_element_owning_binding : state->current_delta.mapped_type();
+            }
+
+            template <TSDProxyMapSurface Surface>
             [[nodiscard]] static std::size_t map_hash(const void *context, const void *memory)
             {
                 const auto *state = ctx(context);
                 const auto &key_ops = state->layout.key_binding.ops_ref();
-                const auto value_binding = map_value_binding<Surface>(context, memory);
-                const auto &value_ops = value_binding.ops_ref();
+                const auto target = mapped_type<Surface>(context);
                 std::size_t result = 0;
                 for (const auto [key, value] : map_kv_range<Surface>(context, memory))
                 {
-                    const auto value_hash = value.has_value() ? value_ops.hash(value.data())
-                                                              : 0x9e3779b97f4a7c15ULL;
+                    const auto value_hash = realized_detail::mapped_value_hash(target, value);
                     result ^= combine_hash(key_ops.hash(key.data()), value_hash);
                 }
                 return result;
@@ -1354,14 +1325,12 @@ namespace hgraph
                 if (lhs == nullptr || rhs == nullptr) { return lhs == rhs; }
                 return fallback_on_exception(false, [&] {
                     if (map_size<Surface>(context, lhs) != map_size<Surface>(context, rhs)) { return false; }
-                    const auto value_binding = map_value_binding<Surface>(context, lhs);
-                    const auto &value_ops = value_binding.ops_ref();
+                    const auto *target = mapped_type<Surface>(context).schema();
                     for (const auto [key, value] : map_kv_range<Surface>(context, lhs))
                     {
                         if (!map_contains_raw<Surface>(context, rhs, key.data())) { return false; }
-                        const auto *rhs_value = map_value_at<Surface>(context, rhs, key.data());
-                        if (value.has_value() != (rhs_value != nullptr)) { return false; }
-                        if (value.has_value() && !value_ops.equals(value.data(), rhs_value)) { return false; }
+                        const auto rhs_value = map_value_view_at<Surface>(context, rhs, key.data());
+                        if (!realized_detail::mapped_value_equals(target, value, rhs_value)) { return false; }
                     }
                     return true;
                 });
@@ -1385,8 +1354,6 @@ namespace hgraph
             {
                 const auto *state = ctx(context);
                 const auto &key_ops = state->layout.key_binding.ops_ref();
-                const auto value_binding = map_value_binding<Surface>(context, memory);
-                const auto &value_ops = value_binding.ops_ref();
                 fmt::memory_buffer out;
                 fmt::format_to(std::back_inserter(out), "{{");
                 bool first = true;
@@ -1396,7 +1363,7 @@ namespace hgraph
                     first = false;
                     fmt::format_to(std::back_inserter(out), "{}: {}",
                                    key_ops.to_string(key.data()),
-                                   value.has_value() ? value_ops.to_string(value.data()) : std::string{"None"});
+                                   value.has_value() ? value.to_string() : std::string{"None"});
                 }
                 fmt::format_to(std::back_inserter(out), "}}");
                 return fmt::to_string(out);
@@ -1478,8 +1445,8 @@ namespace hgraph
             [[nodiscard]] static std::size_t delta_hash(const void *context, const void *memory)
             {
                 const auto *state = ctx(context);
-                return combine_hash(state->removed_set_binding.ops_ref().hash(memory),
-                                    state->modified_map_binding.ops_ref().hash(memory));
+                const auto seed = combine_hash(0, state->removed_set_binding.ops_ref().hash(memory));
+                return combine_hash(seed, state->modified_map_binding.ops_ref().hash(memory));
             }
 
             [[nodiscard]] static bool delta_equals(const void *context, const void *lhs, const void *rhs) noexcept
@@ -1596,7 +1563,7 @@ namespace hgraph
     {
         if (owner_->source_suspended_) { return; }
         owner_->settle_awaiting_inserts(modified_time);
-        owner_->key_set_tracking().observers.notify_key(key, modified_time);
+        owner_->notify_key(key, modified_time);
     }
 
     void TSDProxySlotSync::notify(DateTime modified_time)
@@ -1627,7 +1594,7 @@ namespace hgraph
             if (!owner.subscribed_ || owner.source_suspended_) { return; }
             // Wake only lookups for this reference position. Their later read
             // reconciles the binding after all publications for the cycle.
-            owner.key_set_tracking_.observers.notify_key(owner.source_dict().key_at_slot(slot), time);
+            owner.notify_key(owner.source_dict().key_at_slot(slot), time);
         }
         void source_invalidated(const TSDataTracking *) noexcept override { observed.reset(); }
         TSDProxy &owner;
@@ -1717,6 +1684,25 @@ namespace hgraph
         {
             source_storage_ = TSDDataStorageRef{source.base().storage_ref(), TSTypeKind::TSD};
         }
+        const auto *self_layout = static_cast<const TSDDataLayout *>(
+            self_type_.ops_ref().layout_impl(self_type_.ops_ref().context));
+        if (source.layout().key_binding == self_layout->key_binding)
+        {
+            if (reconfigure) { key_state_.reset(); }
+        }
+        else
+        {
+            auto &adapter = ensure_key_state().adapter;
+            if (reconfigure || adapter.source_binding() != source.layout().key_binding ||
+                adapter.target_binding() != self_layout->key_binding)
+            {
+                adapter.bind(source.layout().key_binding, self_layout->key_binding, source.slot_capacity());
+            }
+            else
+            {
+                adapter.reserve(source.slot_capacity());
+            }
+        }
 
         // A bind that does not complete leaves an initial, reconfiguring or
         // resuming bind suspended, so the retry is a resume: the snapshot
@@ -1774,6 +1760,7 @@ namespace hgraph
             return;
         }
         values_.reserve_to(new_capacity);
+        if (key_state_) { key_state_->adapter.reserve(new_capacity); }
         if (built_times_.size() < new_capacity) { built_times_.resize(new_capacity, MIN_DT); }
         slot_observers_.notify_capacity(old_capacity, new_capacity);
     }
@@ -1781,6 +1768,7 @@ namespace hgraph
     void TSDProxy::on_slot_inserted(std::size_t slot)
     {
         if (source_suspended_) { return; }
+        if (key_state_) { key_state_->adapter.invalidate_slot(slot); }
         structure_pending_ = true;
         pending_slots_[slot] |= BuildPending;
         subscribe_source_child(slot);
@@ -1865,6 +1853,7 @@ namespace hgraph
         }
         if (slot < built_times_.size()) { built_times_[slot] = MIN_DT; }
         slot_observers_.notify_erase(slot);
+        if (key_state_) { key_state_->adapter.invalidate_slot(slot); }
         values_.destroy_at(slot);
         updated_search_begin_ = TS_DATA_NO_CHILD_ID;
     }
@@ -1889,6 +1878,7 @@ namespace hgraph
         }
         built_times_.assign(built_times_.size(), MIN_DT);
         slot_observers_.notify_clear();
+        if (key_state_) { key_state_->adapter.clear(); }
         values_.destroy_all();
         updated_search_begin_ = TS_DATA_NO_CHILD_ID;
     }
@@ -2452,7 +2442,7 @@ namespace hgraph
         if (source_suspended_ || !has_child(slot) || value_ops_ == nullptr || !source_storage_.valid()) { return; }
         // A retiring child is read as retained: the source slot may already
         // hold a later occupant, which must not rebuild it (hgraph#2067).
-        if (slot == retiring_slot_) { return; }
+        if (slot == retiring_slot()) { return; }
         auto dict = source_dict();
         if (!dict.slot_live(slot)) { return; }
         auto source_child = dict.at_slot(slot);
@@ -2527,11 +2517,40 @@ namespace hgraph
         }
     }
 
-    std::size_t TSDProxy::retiring_slot() const noexcept { return retiring_slot_; }
+    TSDProxy::KeyState &TSDProxy::ensure_key_state()
+    {
+        if (!key_state_) { key_state_ = std::make_unique<KeyState>(); }
+        return *key_state_;
+    }
+
+    void TSDProxy::notify_key(const ValueView &source_key, DateTime modified_time)
+    {
+        if (!key_state_)
+        {
+            key_set_tracking_.observers.notify_key(source_key, modified_time);
+            return;
+        }
+        ConvertedKeyView converted;
+        if (key_state_->adapter.convert_notification(converted, source_key))
+        {
+            key_set_tracking_.observers.notify_key(converted.view, modified_time);
+        }
+    }
+
+    std::size_t TSDProxy::retiring_slot() const noexcept
+    {
+        return key_state_ ? key_state_->retiring_slot : TS_DATA_NO_CHILD_ID;
+    }
 
     const Value *TSDProxy::retiring_key(std::size_t slot) const noexcept
     {
-        return slot == retiring_slot_ && slot < suspended_slots_.size() ? &suspended_slots_[slot].key : nullptr;
+        return slot == retiring_slot() && slot < suspended_slots_.size() ? &suspended_slots_[slot].key : nullptr;
+    }
+
+    ValueView TSDProxy::adapt_slot_key(std::size_t slot, const ValueView &source_key) const
+    {
+        if (key_state_) { return key_state_->adapter.project_slot(slot, source_key); }
+        return ValueView{source_key.binding(), source_key.data()};
     }
 
     void TSDProxy::subscribe_slot_observer(SlotObserver *observer)
@@ -2662,8 +2681,9 @@ namespace hgraph
                     // key, or the same key, took the slot): retire the old child
                     // exactly as the live protocol would, with the retiring
                     // key and removed state readable by the callbacks.
-                    retiring_slot_ = slot;
-                    auto clear_retiring = make_scope_exit([&]() noexcept { retiring_slot_ = TS_DATA_NO_CHILD_ID; });
+                    auto &retiring = ensure_key_state().retiring_slot;
+                    retiring = slot;
+                    auto clear_retiring = make_scope_exit([&]() noexcept { retiring = TS_DATA_NO_CHILD_ID; });
                     if (state == State::Live)
                     {
                         on_slot_removed(slot);
@@ -2676,8 +2696,9 @@ namespace hgraph
                 }
                 else if (state == State::Live && !live)
                 {
-                    retiring_slot_ = slot;
-                    auto clear_retiring = make_scope_exit([&]() noexcept { retiring_slot_ = TS_DATA_NO_CHILD_ID; });
+                    auto &retiring = ensure_key_state().retiring_slot;
+                    retiring = slot;
+                    auto clear_retiring = make_scope_exit([&]() noexcept { retiring = TS_DATA_NO_CHILD_ID; });
                     on_slot_removed(slot);
                     entry.state = State::Removed;
                     changed = true;
@@ -2758,9 +2779,9 @@ namespace hgraph
             throw std::invalid_argument("bind_tsd_proxy requires storage backed by TSDProxy");
         }
         if (source.schema() == nullptr || source.schema()->kind != TSTypeKind::TSD ||
-            source.schema()->key_type() != proxy.schema()->key_type())
+            !key_schemas_storage_equivalent(source.schema()->key_type(), proxy.schema()->key_type()))
         {
-            throw std::invalid_argument("bind_tsd_proxy requires a source TSD with the same key schema");
+            throw std::invalid_argument("bind_tsd_proxy requires a source TSD with a storage-equivalent key schema");
         }
 
         const auto &dict   = proxy.as_dict();
@@ -2864,13 +2885,7 @@ namespace hgraph
         }
 
         template <ProxyMapSurface Surface>
-        ValueTypeRef proxy_map_value_binding(const void *context, const void *memory) noexcept
-        {
-            return TSDProxyContext::map_value_binding<map_surface_of<Surface>()>(context, memory);
-        }
-
-        template <ProxyMapSurface Surface>
-        const void *proxy_map_value_at_slot(const void *context, const void *memory, std::size_t slot)
+        ValueView proxy_map_value_at_slot(const void *context, const void *memory, std::size_t slot)
         {
             return TSDProxyContext::map_value_at_slot<map_surface_of<Surface>()>(context, memory, slot);
         }
@@ -2891,13 +2906,9 @@ namespace hgraph
         template bool proxy_slot_in_map_surface<ProxyMapSurface::added>(const void *, const void *, std::size_t);
         template bool proxy_slot_in_map_surface<ProxyMapSurface::removed>(const void *, const void *, std::size_t);
         template bool proxy_slot_in_map_surface<ProxyMapSurface::modified>(const void *, const void *, std::size_t);
-        template ValueTypeRef proxy_map_value_binding<ProxyMapSurface::live>(const void *, const void *) noexcept;
-        template ValueTypeRef proxy_map_value_binding<ProxyMapSurface::added>(const void *, const void *) noexcept;
-        template ValueTypeRef proxy_map_value_binding<ProxyMapSurface::removed>(const void *, const void *) noexcept;
-        template ValueTypeRef proxy_map_value_binding<ProxyMapSurface::modified>(const void *, const void *) noexcept;
-        template const void *proxy_map_value_at_slot<ProxyMapSurface::live>(const void *, const void *, std::size_t);
-        template const void *proxy_map_value_at_slot<ProxyMapSurface::added>(const void *, const void *, std::size_t);
-        template const void *proxy_map_value_at_slot<ProxyMapSurface::removed>(const void *, const void *, std::size_t);
-        template const void *proxy_map_value_at_slot<ProxyMapSurface::modified>(const void *, const void *, std::size_t);
+        template ValueView proxy_map_value_at_slot<ProxyMapSurface::live>(const void *, const void *, std::size_t);
+        template ValueView proxy_map_value_at_slot<ProxyMapSurface::added>(const void *, const void *, std::size_t);
+        template ValueView proxy_map_value_at_slot<ProxyMapSurface::removed>(const void *, const void *, std::size_t);
+        template ValueView proxy_map_value_at_slot<ProxyMapSurface::modified>(const void *, const void *, std::size_t);
     }  // namespace ts_data_seams
 }  // namespace hgraph

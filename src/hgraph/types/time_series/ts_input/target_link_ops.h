@@ -11,6 +11,9 @@
 
 namespace hgraph::detail
 {
+    /** First link supplying the view's slots, following any dictionary value proxies. */
+    [[nodiscard]] const TSInputTargetLinkStorage *slot_source_link(const TSDataView &data) noexcept;
+
     // A move or sample affects the whole binding. Ordinary producer ticks
     // still use the subscriptions of the individual active paths.
     [[nodiscard]] inline bool target_link_has_active_path(const TSInputTargetLinkStorage *link) noexcept

@@ -2252,6 +2252,9 @@ TEST_CASE("TSDataPlanFactory: nested TSD rejects whole-child move replacement")
     TSData data{dict_type};
     auto   mutation = data.view().begin_mutation(MIN_ST);
     REQUIRE_THROWS_AS(mutation.move_value_from(std::move(source)), std::logic_error);
+    const auto unchanged = data.view();
+    REQUIRE(unchanged.as_dict().empty());
+    REQUIRE_FALSE(unchanged.modified(MIN_ST));
 }
 
 TEST_CASE("TSDataPlanFactory: dynamic TSL stores growable child TSData")

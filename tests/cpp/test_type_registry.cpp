@@ -500,6 +500,117 @@ TEST_CASE("a storage category takes no part in type resolution") {
   CHECK_FALSE(input_accepts_output_schema(ts_unrelated, ts_owned_base));
 }
 
+TEST_CASE("time_series_schema_equivalent applies storage-category transparency to TSS elements and TSD keys") {
+  using namespace hgraph;
+  auto &registry = TypeRegistry::instance();
+  const auto *integer = registry.value_type("int");
+  const auto *text = registry.value_type("str");
+  REQUIRE(integer != nullptr);
+  REQUIRE(text != nullptr);
+
+  const auto *base = registry.bundle("tests.key_storage_category", "KeyBase",
+                                     {{"id", integer}}, {}, true);
+  const auto *derived = registry.bundle("tests.key_storage_category", "KeyDerived",
+                                        {{"id", integer}, {"tag", text}}, {base}, true);
+  const auto *unrelated = registry.bundle("tests.key_storage_category", "KeyUnrelated",
+                                          {{"id", integer}}, {}, true);
+
+  const auto *owned_int = registry.owned(integer);
+  const auto *owned_base = registry.owned(base);
+  const auto *shared_base = registry.shared(base);
+  const auto *owned_derived = registry.owned(derived);
+  const auto *owned_unrelated = registry.owned(unrelated);
+
+  // TSS<Int> / TSS<Owned<Int>>
+  const auto *tss_int = registry.tss(integer);
+  const auto *tss_owned_int = registry.tss(owned_int);
+  const auto *tss_str = registry.tss(text);
+
+  CHECK(time_series_schema_equivalent(tss_int, tss_owned_int));
+  CHECK(time_series_schema_equivalent(tss_owned_int, tss_int));
+  CHECK_FALSE(time_series_schema_equivalent(tss_int, tss_str));
+  CHECK_FALSE(time_series_schema_equivalent(tss_owned_int, tss_str));
+
+  CHECK(time_series_key_layouts_match(tss_int, tss_int));
+  CHECK(time_series_key_layouts_match(tss_owned_int, tss_owned_int));
+  CHECK_FALSE(time_series_key_layouts_match(tss_int, tss_owned_int));
+  CHECK_FALSE(time_series_key_layouts_match(tss_owned_int, tss_int));
+
+  // TSS bundle keys: transparent across categories, still exact on bundle type.
+  const auto *tss_base = registry.tss(base);
+  const auto *tss_owned_base = registry.tss(owned_base);
+  const auto *tss_shared_base = registry.tss(shared_base);
+  const auto *tss_derived = registry.tss(derived);
+  const auto *tss_owned_derived = registry.tss(owned_derived);
+  const auto *tss_owned_unrelated = registry.tss(owned_unrelated);
+
+  CHECK(time_series_schema_equivalent(tss_base, tss_owned_base));
+  CHECK(time_series_schema_equivalent(tss_owned_base, tss_base));
+  CHECK(time_series_schema_equivalent(tss_base, tss_shared_base));
+  CHECK(time_series_schema_equivalent(tss_owned_base, tss_shared_base));
+  CHECK_FALSE(time_series_schema_equivalent(tss_base, tss_derived));
+  CHECK_FALSE(time_series_schema_equivalent(tss_base, tss_owned_derived));
+  CHECK_FALSE(time_series_schema_equivalent(tss_base, tss_owned_unrelated));
+  CHECK_FALSE(time_series_key_layouts_match(tss_base, tss_owned_base));
+  CHECK_FALSE(time_series_key_layouts_match(tss_owned_base, tss_shared_base));
+
+  // TSD keys: transparent across storage categories; values remain equivalent as before.
+  const auto *ts_int = registry.ts(integer);
+  const auto *ts_owned_int = registry.ts(owned_int);
+  const auto *tsd_int = registry.tsd(integer, ts_int);
+  const auto *tsd_owned_int = registry.tsd(owned_int, ts_int);
+  const auto *tsd_int_owned_val = registry.tsd(integer, ts_owned_int);
+  const auto *tsd_owned_both = registry.tsd(owned_int, ts_owned_int);
+  const auto *tsd_str = registry.tsd(text, ts_int);
+
+  CHECK(time_series_schema_equivalent(tsd_int, tsd_owned_int));
+  CHECK(time_series_schema_equivalent(tsd_owned_int, tsd_int));
+  CHECK(time_series_schema_equivalent(tsd_int, tsd_owned_both));
+  CHECK(time_series_schema_equivalent(tsd_owned_both, tsd_int));
+  CHECK_FALSE(time_series_schema_equivalent(tsd_int, tsd_str));
+  CHECK_FALSE(time_series_schema_equivalent(tsd_owned_int, tsd_str));
+
+  CHECK(time_series_key_layouts_match(tsd_int, tsd_int_owned_val));
+  CHECK_FALSE(time_series_key_layouts_match(tsd_int, tsd_owned_int));
+  CHECK_FALSE(time_series_key_layouts_match(tsd_owned_int, tsd_int));
+
+  const auto *tsd_base = registry.tsd(base, ts_int);
+  const auto *tsd_owned_base = registry.tsd(owned_base, ts_int);
+  const auto *tsd_shared_base = registry.tsd(shared_base, ts_int);
+  const auto *tsd_owned_derived = registry.tsd(owned_derived, ts_int);
+  const auto *tsd_owned_unrelated = registry.tsd(owned_unrelated, ts_int);
+
+  CHECK(time_series_schema_equivalent(tsd_base, tsd_owned_base));
+  CHECK(time_series_schema_equivalent(tsd_owned_base, tsd_shared_base));
+  CHECK_FALSE(time_series_schema_equivalent(tsd_base, tsd_owned_derived));
+  CHECK_FALSE(time_series_schema_equivalent(tsd_base, tsd_owned_unrelated));
+  CHECK_FALSE(time_series_key_layouts_match(tsd_base, tsd_owned_base));
+  CHECK_FALSE(time_series_key_layouts_match(tsd_owned_base, tsd_shared_base));
+
+  // Nested containers preserve both schema equivalence and recursive key-layout check.
+  const auto *tsl_plain = registry.tsl(tsd_int, 2);
+  const auto *tsl_wrapped = registry.tsl(tsd_owned_int, 2);
+  CHECK(time_series_schema_equivalent(tsl_plain, tsl_wrapped));
+  CHECK_FALSE(time_series_key_layouts_match(tsl_plain, tsl_wrapped));
+
+  const auto *tsb_plain = registry.un_named_tsb({{"s", tss_int}, {"d", tsd_int}});
+  const auto *tsb_wrapped = registry.un_named_tsb({{"s", tss_owned_int}, {"d", tsd_owned_int}});
+  CHECK(time_series_schema_equivalent(tsb_plain, tsb_wrapped));
+  CHECK_FALSE(time_series_key_layouts_match(tsb_plain, tsb_wrapped));
+
+  using hgraph::graph_wiring_detail::input_accepts_output_schema;
+  CHECK(input_accepts_output_schema(tss_int, tss_owned_int));
+  CHECK(input_accepts_output_schema(tss_owned_int, tss_int));
+  CHECK(input_accepts_output_schema(tss_shared_base, tss_owned_base));
+  CHECK_FALSE(input_accepts_output_schema(tss_base, tss_owned_derived));
+  CHECK_FALSE(input_accepts_output_schema(tss_int, tss_str));
+  CHECK(input_accepts_output_schema(tsd_int, tsd_owned_int));
+  CHECK(input_accepts_output_schema(tsd_owned_int, tsd_int));
+  CHECK(input_accepts_output_schema(tsd_shared_base, tsd_owned_base));
+  CHECK_FALSE(input_accepts_output_schema(tsd_base, tsd_owned_derived));
+  CHECK_FALSE(input_accepts_output_schema(tsd_int, tsd_str));
+}
+
 TEST_CASE("time_series_schema_equivalent distinguishes TSW tick and duration modes") {
   using namespace hgraph;
   auto &registry = TypeRegistry::instance();

@@ -34,6 +34,8 @@ namespace hgraph::detail
       public:
         struct NullableAlternativeState;
         struct NullableAlternativeDelete { void operator()(NullableAlternativeState *) const noexcept; };
+        struct KeyAdapterAlternativeState;
+        struct KeyAdapterAlternativeDelete { void operator()(KeyAdapterAlternativeState *) const noexcept; };
         struct ToRefAlternativeState;
         struct RefLinkAlternativeState;
         struct InteriorFromRefAlternativeState;
@@ -122,8 +124,12 @@ namespace hgraph::detail
 
         [[nodiscard]] TSOutputHandle nullable_binding(const AlternativeKey &key,
             const TSOutputView &source, const TSValueTypeMetaData &requested_schema);
+        [[nodiscard]] TSOutputHandle key_adapter_binding(const AlternativeKey &key,
+            const TSOutputView &source, const TSValueTypeMetaData &requested_schema);
         SmallDensePtrMap<AlternativeKey, NullableAlternativeState,
                          NullableAlternativeDelete, AlternativeKeyHash> nullable_alternatives_{};
+        SmallDensePtrMap<AlternativeKey, KeyAdapterAlternativeState,
+                         KeyAdapterAlternativeDelete, AlternativeKeyHash> key_adapter_alternatives_{};
 
         SmallDensePtrMap<AlternativeKey, ToRefAlternativeState,
                          ToRefAlternativeDelete, AlternativeKeyHash> to_ref_alternatives_{};

@@ -55,7 +55,7 @@ namespace hgraph::detail
             notifications stay its own, and names the owner's parent here so a
             liveness walk reaches the slots enclosing the owner. Null: the
             tracking parent. */
-        const TSParentLink *(*lifetime_parent)(const void *context, const void *memory) noexcept = nullptr;
+        TSParentLink (*lifetime_parent)(const void *context, const void *memory) noexcept = nullptr;
         /** Discard this owner's dynamic membership after invalidating its children.
             Fixed shapes and borrowed projections keep their storage topology. */
         void (*discard_contents)(const void *, void *, DateTime, bool publish_replacement) = nullptr;
@@ -82,6 +82,8 @@ namespace hgraph::detail
     /** Align a restored scratch clone with ``source``'s pre-cycle published state for
         same-cycle retired-child checkpoint normalization without mutating ``source``. */
     void prepare_retired_clone(const TSDataView &source, const TSDataView &scratch, DateTime cycle_time);
+    /** Follow a projection's lifetime independently of its notification parent. */
+    [[nodiscard]] TSParentLink lifetime_parent(const TSDataView &endpoint) noexcept;
     [[nodiscard]] bool ts_data_alive_at(TSDataView endpoint, DateTime time) noexcept;
     [[nodiscard]] bool enclosing_slots_alive(TSParentLink parent, DateTime time) noexcept;
     /** Whether every container slot above ``endpoint`` is alive at ``time``: the

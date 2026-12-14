@@ -744,11 +744,10 @@ namespace hgraph::python_bridge
 
         [[nodiscard]] nb::object proxy_key_set_to_python(const void *context, const void *memory)
         {
-            const auto &layout = seams::proxy_layout(context);
-            nb::set     result;
+            nb::set result;
             for (const auto key : seams::proxy_keys<seams::SetSurface::live>(context, memory))
             {
-                result.add(to_python(layout.key_binding, key.data()));
+                result.add(to_python(key.binding(), key.data()));
             }
             return result;
         }
@@ -819,7 +818,6 @@ namespace hgraph::python_bridge
         template <seams::ProxyMapSurface Surface>
         [[nodiscard]] nb::object proxy_map_to_python(const void *context, const void *memory)
         {
-            const auto value_type = seams::proxy_map_value_binding<Surface>(context, memory);
             nb::dict   result;
             for (auto slot = seams::proxy_next_map_slot<Surface>(context, memory, 0);
                  slot < seams::proxy_slot_capacity(memory);
@@ -829,11 +827,173 @@ namespace hgraph::python_bridge
                 {
                     continue;
                 }
-                const auto *value_memory = seams::proxy_map_value_at_slot<Surface>(context, memory, slot);
-                auto        key          = seams::proxy_key_at_slot(memory, slot);
-                const auto  py_key       = to_python(key.binding(), key.data());
-                result[py_key] = value_memory != nullptr ? to_python(value_type, value_memory) : nb::none();
+                const auto value  = seams::proxy_map_value_at_slot<Surface>(context, memory, slot);
+                const auto key    = seams::proxy_key_at_slot(memory, slot);
+                const auto py_key = to_python(key.binding(), key.data());
+                result[py_key] = value.has_value() ? to_python(value.binding(), value.data()) : nb::none();
             }
+            return result;
+        }
+
+        // -- key-layout adapters (TSS / TSD) -------------------------------------------------
+        template <seams::SetSurface Surface>
+        [[nodiscard]] nb::object key_adapter_set_surface_to_python(const void *context, const void *memory)
+        {
+            nb::set result;
+            for (const auto key : seams::key_adapter_set_keys<Surface>(context, memory))
+            {
+                result.add(to_python(key.binding(), key.data()));
+            }
+            return result;
+        }
+
+        [[nodiscard]] nb::object key_adapter_set_delta_bundle_to_python(const void *context, const void *memory)
+        {
+            nb::dict result;
+            result[nb::str{"added"}]   = to_python(seams::key_adapter_set_added_binding(context), memory);
+            result[nb::str{"removed"}] = to_python(seams::key_adapter_set_removed_binding(context), memory);
+            return result;
+        }
+
+        [[nodiscard]] nb::object key_adapter_set_to_python(const void *context, const void *memory)
+        {
+            return to_python(seams::key_adapter_set_layout(context).value_binding, memory);
+        }
+
+        [[nodiscard]] nb::object key_adapter_set_delta_to_python(const void *context, const void *memory,
+                                                                 DateTime evaluation_time)
+        {
+            if (seams::key_adapter_set_tracking(memory).last_modified_time != evaluation_time) { return nb::none(); }
+            return to_python(seams::key_adapter_set_layout(context).delta_binding, memory);
+        }
+
+        [[nodiscard]] nb::object key_adapter_set_value_as_delta_to_python(const void *context, const void *memory)
+        {
+            nb::dict result;
+            result[nb::str{"added"}]   = key_adapter_set_surface_to_python<seams::SetSurface::live>(context, memory);
+            result[nb::str{"removed"}] = nb::set();
+            return result;
+        }
+
+        template <seams::SetSurface Surface>
+        [[nodiscard]] nb::object key_adapter_dict_set_to_python(const void *context, const void *memory)
+        {
+            nb::set result;
+            for (const auto key : seams::key_adapter_dict_keys<Surface>(context, memory))
+            {
+                result.add(to_python(key.binding(), key.data()));
+            }
+            return result;
+        }
+
+        template <seams::SetSurface Surface>
+        [[nodiscard]] nb::object key_adapter_dict_membership_set_to_python(const void *context, const void *memory)
+        {
+            nb::set result;
+            for (const auto key : seams::key_adapter_dict_membership_keys<Surface>(context, memory))
+            {
+                result.add(to_python(key.binding(), key.data()));
+            }
+            return result;
+        }
+
+        template <seams::MapSurface Surface>
+        [[nodiscard]] nb::object key_adapter_dict_map_to_python(const void *context, const void *memory)
+        {
+            nb::dict result;
+            for (const auto &[key, value] : seams::key_adapter_dict_map_entries<Surface>(context, memory))
+            {
+                const auto py_key = to_python(key.binding(), key.data());
+                result[py_key]    = value.has_value() ? to_python(value.binding(), value.data()) : nb::none();
+            }
+            return result;
+        }
+
+        [[nodiscard]] nb::object key_adapter_dict_delta_bundle_to_python(const void *context, const void *memory)
+        {
+            nb::dict result;
+            result[nb::str{"removed"}]  = to_python(seams::key_adapter_dict_removed_binding(context), memory);
+            result[nb::str{"modified"}] = to_python(seams::key_adapter_dict_modified_binding(context), memory);
+            return result;
+        }
+
+        template <ValueForm Form>
+        [[nodiscard]] nb::object key_adapter_dict_to_python(const void *context, const void *memory)
+        {
+            nb::dict result;
+            for (std::size_t slot = 0; slot < seams::key_adapter_dict_slot_capacity(memory); ++slot)
+            {
+                if (!seams::key_adapter_dict_slot_live(memory, slot)) { continue; }
+                const auto child = seams::key_adapter_dict_child_at_slot(memory, slot);
+                if (!child.has_current_value()) { continue; }
+                const auto key = seams::key_adapter_dict_key_at_slot(context, memory, slot);
+                result[to_python(key.binding(), key.data())] =
+                    current_value_to_python(child.ops(), child.data(), Form);
+            }
+            if constexpr (Form == ValueForm::Delta)
+            {
+                nb::dict delta;
+                delta["modified"] = std::move(result);
+                delta["removed"]  = nb::set();
+                return delta;
+            }
+            return result;
+        }
+
+        [[nodiscard]] nb::object key_adapter_dict_delta_to_python(const void *context, const void *memory,
+                                                                  DateTime evaluation_time)
+        {
+            if (seams::key_adapter_dict_tracking(memory).last_modified_time != evaluation_time) { return nb::none(); }
+            nb::dict modified;
+            for (std::size_t slot = 0; slot < seams::key_adapter_dict_slot_capacity(memory); ++slot)
+            {
+                if (!seams::key_adapter_dict_slot_modified(memory, slot)) { continue; }
+                const auto child = seams::key_adapter_dict_child_at_slot(memory, slot);
+                nb::object delta = published_child_delta(child.ops(), child.data(), evaluation_time);
+                if (delta.is_valid())
+                {
+                    const auto key = seams::key_adapter_dict_key_at_slot(context, memory, slot);
+                    modified[to_python(key.binding(), key.data())] = std::move(delta);
+                }
+            }
+            nb::dict result;
+            result[nb::str{"removed"}]  = to_python(seams::key_adapter_dict_removed_binding(context), memory);
+            result[nb::str{"modified"}] = std::move(modified);
+            return result;
+        }
+
+        [[nodiscard]] nb::object key_adapter_dict_key_set_to_python(const void *context, const void *memory)
+        {
+            return key_adapter_dict_set_to_python<seams::SetSurface::live>(context, memory);
+        }
+
+        [[nodiscard]] nb::object key_adapter_dict_key_set_delta_bundle_to_python(const void *context,
+                                                                                 const void *memory)
+        {
+            nb::dict result;
+            result[nb::str{"added"}] =
+                key_adapter_dict_membership_set_to_python<seams::SetSurface::added>(context, memory);
+            result[nb::str{"removed"}] =
+                key_adapter_dict_membership_set_to_python<seams::SetSurface::removed>(context, memory);
+            return result;
+        }
+
+        [[nodiscard]] nb::object key_adapter_dict_key_set_delta_to_python(const void *context, const void *memory,
+                                                                          DateTime evaluation_time)
+        {
+            if (seams::key_adapter_dict_key_set_tracking(memory).last_modified_time != evaluation_time)
+            {
+                return nb::none();
+            }
+            return key_adapter_dict_key_set_delta_bundle_to_python(context, memory);
+        }
+
+        [[nodiscard]] nb::object key_adapter_dict_key_set_value_as_delta_to_python(const void *context,
+                                                                                   const void *memory)
+        {
+            nb::dict result;
+            result[nb::str{"added"}]   = key_adapter_dict_set_to_python<seams::SetSurface::live>(context, memory);
+            result[nb::str{"removed"}] = nb::set();
             return result;
         }
     }  // namespace
@@ -891,5 +1051,28 @@ namespace hgraph::python_bridge
         section.proxy_map_added_to_python                  = &to_python_slot<&proxy_map_to_python<seams::ProxyMapSurface::added>>;
         section.proxy_map_removed_to_python                = &to_python_slot<&proxy_map_to_python<seams::ProxyMapSurface::removed>>;
         section.proxy_map_modified_to_python               = &to_python_slot<&proxy_map_to_python<seams::ProxyMapSurface::modified>>;
+        section.key_adapter_set_to_python                  = &to_python_slot<&key_adapter_set_to_python>;
+        section.key_adapter_set_delta_to_python            = &ts_delta_to_python_slot<&key_adapter_set_delta_to_python>;
+        section.key_adapter_set_value_as_delta_to_python   = &to_python_slot<&key_adapter_set_value_as_delta_to_python>;
+        section.key_adapter_set_live_to_python             = &to_python_slot<&key_adapter_set_surface_to_python<seams::SetSurface::live>>;
+        section.key_adapter_set_added_to_python            = &to_python_slot<&key_adapter_set_surface_to_python<seams::SetSurface::added>>;
+        section.key_adapter_set_removed_to_python          = &to_python_slot<&key_adapter_set_surface_to_python<seams::SetSurface::removed>>;
+        section.key_adapter_set_delta_bundle_to_python     = &to_python_slot<&key_adapter_set_delta_bundle_to_python>;
+        section.key_adapter_dict_to_python                 = &to_python_slot<&key_adapter_dict_to_python<ValueForm::Value>>;
+        section.key_adapter_dict_delta_to_python           = &ts_delta_to_python_slot<&key_adapter_dict_delta_to_python>;
+        section.key_adapter_dict_value_as_delta_to_python  = &to_python_slot<&key_adapter_dict_to_python<ValueForm::Delta>>;
+        section.key_adapter_dict_key_set_to_python         = &to_python_slot<&key_adapter_dict_key_set_to_python>;
+        section.key_adapter_dict_key_set_delta_to_python   = &ts_delta_to_python_slot<&key_adapter_dict_key_set_delta_to_python>;
+        section.key_adapter_dict_key_set_value_as_delta_to_python =
+            &to_python_slot<&key_adapter_dict_key_set_value_as_delta_to_python>;
+        section.key_adapter_dict_key_set_delta_bundle_to_python =
+            &to_python_slot<&key_adapter_dict_key_set_delta_bundle_to_python>;
+        section.key_adapter_dict_set_live_to_python        = &to_python_slot<&key_adapter_dict_set_to_python<seams::SetSurface::live>>;
+        section.key_adapter_dict_set_added_to_python       = &to_python_slot<&key_adapter_dict_membership_set_to_python<seams::SetSurface::added>>;
+        section.key_adapter_dict_set_removed_to_python     = &to_python_slot<&key_adapter_dict_set_to_python<seams::SetSurface::removed>>;
+        section.key_adapter_dict_key_set_removed_to_python = &to_python_slot<&key_adapter_dict_membership_set_to_python<seams::SetSurface::removed>>;
+        section.key_adapter_dict_map_live_to_python        = &to_python_slot<&key_adapter_dict_map_to_python<seams::MapSurface::live>>;
+        section.key_adapter_dict_map_modified_to_python    = &to_python_slot<&key_adapter_dict_map_to_python<seams::MapSurface::modified>>;
+        section.key_adapter_dict_delta_bundle_to_python    = &to_python_slot<&key_adapter_dict_delta_bundle_to_python>;
     }
 }  // namespace hgraph::python_bridge
