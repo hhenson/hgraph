@@ -1586,12 +1586,16 @@ namespace hgraph
     void TSDProxySlotSync::keys_replaced(DateTime modified_time)
     {
         if (owner_->source_suspended_) { return; }
+        // Settle this proxy before relaying: a relayed observer may read it,
+        // and may release it, so nothing touches the owner afterwards.
+        owner_->settle_awaiting_inserts(modified_time);
         owner_->key_set_tracking().observers.notify_keys(modified_time);
     }
 
     void TSDProxySlotSync::key_modified(const ValueView &key, DateTime modified_time)
     {
         if (owner_->source_suspended_) { return; }
+        owner_->on_source_key_modified(key, modified_time);
         owner_->key_set_tracking().observers.notify_key(key, modified_time);
     }
 
@@ -1796,13 +1800,12 @@ namespace hgraph
 
         construct_child_at_slot(slot);
         if (slot < built_times_.size()) { built_times_[slot] = MIN_DT; }
-        if (slot_observers_.empty()) { return; }
-
-        // A downstream proxy may subscribe to this child during insert, before
-        // the source has recorded the mutation time. Expose its storage without
-        // forcing the pending build until the structural callback returns.
-        pending_slots_[slot] |= AnnouncingInsert;
-        auto finish_insert = make_scope_exit([&]() noexcept { clear_pending(slot, AnnouncingInsert); });
+        // The source announces a slot before it records the mutation time, so
+        // no clock here is known to be current: the first key has none, and a
+        // later one may still show the previous cycle. Reads expose the unbuilt
+        // child until the source delivers a time (hgraph#2172). Set before the
+        // callback, which may release this proxy: nothing may follow it.
+        pending_slots_[slot] |= AwaitingSourceTime;
         slot_observers_.notify_insert(slot);
     }
 
@@ -1872,12 +1875,40 @@ namespace hgraph
         return entry != pending_slots_.end() && (entry->second & flag) != 0;
     }
 
-    void TSDProxy::clear_pending(std::size_t slot, PendingSlot flag) noexcept
+    void TSDProxy::clear_pending(std::size_t slot, std::uint8_t flags) noexcept
     {
         const auto entry = pending_slots_.find(slot);
         if (entry == pending_slots_.end()) { return; }
-        entry->second = static_cast<std::uint8_t>(entry->second & ~flag);
+        entry->second = static_cast<std::uint8_t>(entry->second & ~flags);
         if (entry->second == 0) { pending_slots_.erase(entry); }
+    }
+
+    void TSDProxy::adopt_source_time(DateTime modified_time) noexcept
+    {
+        if (built(modified_time) && modified_time > source_time_) { source_time_ = modified_time; }
+    }
+
+    void TSDProxy::on_source_key_modified(const ValueView &key, DateTime modified_time)
+    {
+        if (!built(modified_time)) { return; }
+        adopt_source_time(modified_time);
+        // The source relays a key after its slot callback, with the mutation
+        // time: that key's insert is now timed.
+        if (pending_slots_.empty() || !source_storage_.valid()) { return; }
+        const auto slot = source_dict().find_slot(key);
+        if (slot != TS_DATA_NO_CHILD_ID) { clear_pending(slot, AwaitingSourceTime); }
+    }
+
+    void TSDProxy::settle_awaiting_inserts(DateTime modified_time)
+    {
+        if (!built(modified_time)) { return; }
+        adopt_source_time(modified_time);
+        for (auto entry = pending_slots_.begin(); entry != pending_slots_.end();)
+        {
+            entry->second = static_cast<std::uint8_t>(entry->second & ~AwaitingSourceTime);
+            if (entry->second == 0) { entry = pending_slots_.erase(entry); }
+            else { ++entry; }
+        }
     }
 
     void TSDProxy::on_source_modified(DateTime modified_time)
@@ -1886,6 +1917,7 @@ namespace hgraph
         // Suspended: the root registration only serves invalidation; resume reconciles.
         if (source_suspended_) { return; }
         require_concrete_build_time(modified_time);
+        settle_awaiting_inserts(modified_time);
 
         auto dict = source_dict();
         bool touched = dict.next_removed_slot() != TS_DATA_NO_CHILD_ID;
@@ -2198,6 +2230,7 @@ namespace hgraph
         suspended_slots_.clear();
         source_suspended_ = false;
         updated_window_ = MIN_DT;
+        source_time_ = MIN_DT;
         updated_search_begin_ = TS_DATA_NO_CHILD_ID;
         structure_pending_ = false;
     }
@@ -2316,6 +2349,7 @@ namespace hgraph
             if (built(candidate) && candidate > lifecycle_time) { lifecycle_time = candidate; }
         };
         adopt(tracking_.last_modified_time);
+        adopt(source_time_);
         if (source_available())
         {
             auto dict = source_dict();
@@ -2351,7 +2385,7 @@ namespace hgraph
         // for the initial bind, so this only defends against a stale call.
         if (built_times_.size() <= slot) { built_times_.resize(slot + 1, MIN_DT); }
         built_times_[slot] = modified_time;
-        clear_pending(slot, BuildPending);
+        clear_pending(slot, BuildPending | AwaitingSourceTime);
     }
 
     bool TSDProxy::has_constructed_children() const noexcept
@@ -2411,7 +2445,7 @@ namespace hgraph
         if (!source_child.valid()) { return; }
         auto *self = const_cast<TSDProxy *>(this);
         auto built_time = slot < built_times_.size() ? built_times_[slot] : MIN_DT;
-        if (pending_announced(built_time) && has_pending(slot, AnnouncingInsert)) { return; }
+        if (pending_announced(built_time) && has_pending(slot, AwaitingSourceTime)) { return; }
         if (pending_announced(built_time) || pending_owed(built_time))
         {
             static_cast<void>(self->retry_pending_child_at_slot(slot, current_lifecycle_time(slot)));

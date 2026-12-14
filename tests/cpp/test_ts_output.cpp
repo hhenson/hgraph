@@ -12,6 +12,7 @@
 #include <hgraph/types/value/value.h>
 #include <hgraph/types/value/value_builder.h>
 #include <hgraph/util/date_time.h>
+#include <hgraph/util/scope.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -945,6 +946,100 @@ TEST_CASE("Peered TSD to-REF and from-REF proxies publish the first key after bi
         REQUIRE(output.as_dict().size() == static_cast<std::size_t>(i));
         auto projected = output.as_dict().at(key.view());
         REQUIRE(projected.as_set().contains(member.view()));
+    }
+}
+
+TEST_CASE("Peered TSD REF proxies defer reads of a fresh key until the source times it", "[proxy][ref]")
+{
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *set = registry.tss(integer);
+    const auto *plain = registry.tsd(integer, set);
+    const auto *refs = registry.tsd(integer, registry.ref(set));
+
+    TSOutput source{*plain};
+    TSOutput references{TSEndpointSchema::peered(refs)};
+    TSOutput result{TSEndpointSchema::peered(plain)};
+    references.view(MIN_DT).bind_forwarding_target(source.view(MIN_DT));
+    result.view(MIN_DT).bind_forwarding_target(references.view(MIN_DT));
+
+    // Registered on the to-REF proxy after the from-REF proxy: by the time it
+    // runs, the from-REF proxy's own insert callback has returned, and no
+    // clock has recorded the mutation (hgraph#2172).
+    struct LateReader final : SlotObserver
+    {
+        TSOutput *result{nullptr};
+        std::vector<DateTime> read_times;
+        void on_capacity(std::size_t, std::size_t) override {}
+        void on_insert(std::size_t slot) override
+        {
+            auto data = result->data_view();
+            auto dict = data.as_dict();
+            read_times.push_back(dict.at_slot(slot).last_modified_time());
+        }
+        void on_remove(std::size_t) override {}
+        void on_erase(std::size_t) override {}
+        void on_clear() override {}
+    } late;
+    late.result = &result;
+
+    // A key observer on the from-REF proxy runs inside the source's
+    // synchronous key notification, before the source root records the time.
+    struct KeyReader final : Notifiable
+    {
+        TSOutput *result{nullptr};
+        const Value *key{nullptr};
+        std::vector<bool> contained;
+        void notify(DateTime) override
+        {
+            auto data = result->data_view();
+            auto dict = data.as_dict();
+            contained.push_back(dict.contains(key->view()));
+            if (contained.back()) { static_cast<void>(dict.at(key->view()).last_modified_time()); }
+        }
+    };
+
+    auto reference_data = references.data_view();
+    auto reference_dict = reference_data.as_dict();
+    auto reference_keys = reference_dict.key_set();
+    reference_keys.subscribe_slot_observer(&late);
+    auto detach = make_scope_exit([&] { reference_keys.unsubscribe_slot_observer(&late); });
+
+    for (std::int32_t i : {1, 2})
+    {
+        const auto now = MIN_ST + i * MIN_TD;
+        Value key{i};
+        Value member{std::int32_t{40 + i}};
+        KeyReader key_reader;
+        key_reader.result = &result;
+        key_reader.key = &key;
+        auto result_data = result.data_view();
+        auto result_dict = result_data.as_dict();
+        auto result_keys = result_dict.key_set().base();
+        result_keys.subscribe_key(key.view(), &key_reader);
+        {
+            auto unsubscribe = make_scope_exit([&] { result_keys.unsubscribe_key(key.view(), &key_reader); });
+            auto view = source.view(now);
+            auto mutation = view.as_dict().begin_mutation(now);
+            auto child = mutation.at(key.view());
+            REQUIRE(child.as_set().begin_mutation(now).add(member.view()));
+        }
+
+        // Neither read built the child at a missing or previous time.
+        REQUIRE(late.read_times.size() == static_cast<std::size_t>(i));
+        REQUIRE(late.read_times.back() == MIN_DT);
+        REQUIRE(key_reader.contained == std::vector<bool>{true});
+
+        auto intermediate = references.view(now);
+        REQUIRE(intermediate.as_dict().at(key.view()).last_modified_time() == now);
+        auto output = result.view(now);
+        REQUIRE(output.modified());
+        REQUIRE(output.as_dict().size() == static_cast<std::size_t>(i));
+        auto projected = output.as_dict().at(key.view());
+        REQUIRE(projected.as_set().contains(member.view()));
+        REQUIRE(projected.last_modified_time() == now);
     }
 }
 

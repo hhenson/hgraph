@@ -504,6 +504,28 @@ added slots and materialises the child value.
       J --> K
       K --> L
 
+The insert event arrives before the source records the mutation time, so
+between the slot callback and the first time the source delivers, no clock
+the proxy can see is known to be current: the first key has none, and a later
+key may still show the previous cycle. The proxy therefore marks the new slot
+*awaiting source time* before it notifies its own observers. A read of that
+child in this interval (a downstream proxy subscribing to it from its own
+insert callback, a later slot observer, a nested proxy building from it)
+returns the constructed but unbuilt child; it never builds at a missing or
+stale time (hgraph#2172). The mark clears when the source delivers a concrete
+time: the key relay for that key (the source relays each inserted key, with
+its mutation time, after the slot callback), a whole-key-set replacement, the
+root modification notification, or a successful build. The proxy adopts the
+delivered time into its current lifecycle time, so a read after the key relay
+and before the source root records the cycle builds in the current cycle.
+Each proxy settles its own mark before it relays the key onward, so a nested
+proxy never builds from an upstream child that is still awaiting its time.
+
+Marking before the callback also keeps the callback last: an insert observer
+may release the proxy it observes (hgraph#2069), so the proxy touches none of
+its state after ``notify_insert`` returns or throws. The key relay likewise
+updates the proxy before relaying to its own key observers.
+
 For the to-``REF`` alternative, the builder creates a
 ``TimeSeriesReference`` only when the proxy child is the ``REF`` leaf.
 If the requested child is a structural prefix, the builder constructs
@@ -524,7 +546,8 @@ resurrects the retained child in place. The builder rebinds the stopped
 tree at the current lifecycle time before the proxy emits ``insert``.
 This ordering means downstream observers never see an inserted but stale
 child. The current lifecycle time is the newest concrete clock among the
-proxy, the source dictionary and the source child. The proxy's own clock
+proxy, the newest time the source delivered to it (see Key Add Flow), the
+source dictionary and the source child. The proxy's own clock
 alone is not enough: a node's evaluation defers the source's notifications,
 so the re-add can arrive before the proxy has heard of the removal and while
 its clock still holds an earlier cycle. The source records the cycle before
@@ -764,8 +787,10 @@ an exclusive upper bound, so dense mixed updates cannot repeatedly search a
 distant source bit. Each call reads the current bitmaps; later writes at the
 same evaluation time remain visible, including after restarting iteration.
 
-Structural callbacks index pending builds and identity rechecks in one
-slot-keyed table with independent flags. A source wake retries
+Structural callbacks index pending builds, identity rechecks and fresh
+inserts awaiting a source time in one slot-keyed table with independent
+flags. A key relay clears its own slot's awaiting flag with one lookup; a root
+notification or key-set replacement clears every awaiting flag. A source wake retries
 only those pending live slots and visits the source's modified slots. A
 successful build removes its pending entry; a failure retains it. Eager
 resurrection retains an identity recheck until the next source wake, since a

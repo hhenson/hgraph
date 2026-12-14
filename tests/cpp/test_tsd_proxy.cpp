@@ -1001,6 +1001,62 @@ TEST_CASE("TSDProxy announced insertion retries a failed build without a second 
     recovered.key_set().unsubscribe_slot_observer(&lifecycle);
 }
 
+TEST_CASE("TSDProxy fresh insert callback may release the proxy", "[proxy][lifetime]")
+{
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto source_type = TSDataPlanFactory::instance().data_type_for(tsd);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    TSData source{source_type};
+    std::optional<TSData> proxy{std::in_place, proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()})};
+    Value key{1};
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + TimeDelta{1};
+    {
+        auto proxy_view = proxy->view();
+        auto source_view = source.view();
+        bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, t1);
+    }
+
+    // The owner releases the proxy from the proxy's own insert callback. The
+    // proxy must not touch its state once the callback returns (hgraph#2172).
+    struct ReleasingObserver final : SlotObserver
+    {
+        std::optional<TSData> *proxy{nullptr};
+        std::size_t inserts{0};
+        void on_capacity(std::size_t, std::size_t) override {}
+        void on_insert(std::size_t) override
+        {
+            ++inserts;
+            proxy->reset();
+        }
+        void on_remove(std::size_t) override {}
+        void on_erase(std::size_t) override {}
+        void on_clear() override {}
+    } releasing;
+    releasing.proxy = &proxy;
+    {
+        auto proxy_view = proxy->view();
+        proxy_view.as_dict().key_set().subscribe_slot_observer(&releasing);
+    }
+
+    {
+        auto source_view = source.view();
+        auto mutation = source_view.as_dict().begin_mutation(t2);
+        auto child = mutation.at(key.view());
+        REQUIRE(child.begin_mutation(t2).copy_value_from(key.view()));
+    }
+    REQUIRE(releasing.inserts == 1);
+    REQUIRE_FALSE(proxy.has_value());
+    auto source_view = source.view();
+    REQUIRE(source_view.observer_count() == 0);
+    REQUIRE(source_view.as_dict().at(key.view()).value().checked_as<std::int32_t>() == 1);
+}
+
 TEST_CASE("TSDProxy insert-owed resurrection survives builder failure and delta rollover")
 {
     using namespace hgraph;

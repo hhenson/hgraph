@@ -164,7 +164,12 @@ namespace hgraph
         void on_slot_erased(std::size_t slot);
         void on_slots_cleared();
         void on_source_modified(DateTime modified_time);
+        void on_source_key_modified(const ValueView &key, DateTime modified_time);
+        /** The source delivered ``modified_time`` for every key: time each awaiting insert. */
+        void settle_awaiting_inserts(DateTime modified_time);
         void on_source_invalidated(const TSDataTracking *source) noexcept;
+        /** Record a concrete time the source delivered; see ``AwaitingSourceTime``. */
+        void adopt_source_time(DateTime modified_time) noexcept;
 
         void subscribe_source();
         void subscribe_source_children();
@@ -182,9 +187,12 @@ namespace hgraph
         void mark_structure_modified(DateTime modified_time);
         [[nodiscard]] bool has_constructed_children() const noexcept;
         [[nodiscard]] std::size_t next_updated_child(std::size_t previous) const noexcept;
-        enum PendingSlot : std::uint8_t { BuildPending = 1, RecheckPending = 2, AnnouncingInsert = 4 };
+        /** ``AwaitingSourceTime``: a fresh insert whose source has not yet
+            delivered a concrete time since the slot callback. Reads expose the
+            unbuilt child instead of building it at a missing or stale time. */
+        enum PendingSlot : std::uint8_t { BuildPending = 1, RecheckPending = 2, AwaitingSourceTime = 4 };
         [[nodiscard]] bool has_pending(std::size_t slot, PendingSlot flag) const noexcept;
-        void clear_pending(std::size_t slot, PendingSlot flag) noexcept;
+        void clear_pending(std::size_t slot, std::uint8_t flags) noexcept;
 
         TSRoleTypeRef              self_type_{};
         TSRoleTypeRef              element_type_{};
@@ -197,6 +205,9 @@ namespace hgraph
         ankerl::unordered_dense::map<std::size_t, std::uint8_t> pending_slots_{};
         std::vector<std::unique_ptr<SourceChildNotifier>> source_children_{};
         DateTime                      updated_window_{MIN_DT};   // lazy delta-window roll
+        // Newest concrete time the source delivered through a key relay or
+        // root notification; part of the current lifecycle time.
+        DateTime                      source_time_{MIN_DT};
         // The bitmap has no set bit in [updated_search_begin_, updated_search_next_).
         // Child records maintain this interval; window/structural changes discard it.
         mutable std::size_t            updated_search_begin_{TS_DATA_NO_CHILD_ID};
