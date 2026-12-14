@@ -16,27 +16,22 @@
 namespace hgraph {
 namespace {
 // Fixed prefixes can host keyed endpoint projections. A growing list
-// needs a wiring-time converter wherever it occurs in that prefix.
-// The schemas are value-equivalent. Skip REF markers on either side
-// without constructing dereferenced schemas on the runtime binding path.
-[[nodiscard]] bool requires_growing_key_conversion(
-    const TSValueTypeMetaData *source, const TSValueTypeMetaData *requested,
-    bool in_growing_list = false) noexcept {
+// cannot host a key projection yet (#2162).
+// Called only for equivalent, dereferenced schemas.
+[[nodiscard]] bool unsupported_growing_key_layout(
+    const TSValueTypeMetaData *source, const TSValueTypeMetaData *requested) noexcept {
   if (source == requested) { return false; }
-  if (source->kind == TSTypeKind::REF) { source = source->referenced_ts(); }
-  if (requested->kind == TSTypeKind::REF) { requested = requested->referenced_ts(); }
   switch (requested->kind) {
   case TSTypeKind::TSL:
-    return requires_growing_key_conversion(source->element_ts(), requested->element_ts(),
-                                           in_growing_list || requested->is_unbounded_tsl());
+    if (requested->is_unbounded_tsl()) {
+      return !time_series_key_layouts_match(source, requested);
+    }
+    [[fallthrough]];
   case TSTypeKind::TSD:
-    return (in_growing_list && source->key_type() != requested->key_type()) ||
-           requires_growing_key_conversion(source->element_ts(), requested->element_ts(), in_growing_list);
-  case TSTypeKind::TSS:
-    return in_growing_list && !time_series_key_layouts_match(source, requested);
+    return unsupported_growing_key_layout(source->element_ts(), requested->element_ts());
   case TSTypeKind::TSB:
     for (std::size_t i = 0; i < requested->field_count(); ++i) {
-      if (requires_growing_key_conversion(source->fields()[i].type, requested->fields()[i].type, in_growing_list)) {
+      if (unsupported_growing_key_layout(source->fields()[i].type, requested->fields()[i].type)) {
         return true;
       }
     }
@@ -46,14 +41,13 @@ namespace {
   }
 }
 
-// REF tokens have identical storage even when their targets require a
-// converter. Check the designated lists before borrowing the raw handle.
 [[nodiscard]] bool can_borrow_output(const TSValueTypeMetaData *source,
                                      const TSValueTypeMetaData *requested) noexcept {
+  // The REF token itself has a common layout. Its target must bind too.
   return source == requested ||
          (time_series_schema_equivalent(source, requested) &&
           time_series_key_layouts_match(source, requested) &&
-          !requires_growing_key_conversion(source, requested));
+          TSOutput::binding_compatible(source, *requested));
 }
 
 [[nodiscard]] TSOutputTypeRef
@@ -230,9 +224,12 @@ TSOutputView TSOutput::view(DateTime evaluation_time) const {
 bool TSOutput::binding_compatible(
     const TSValueTypeMetaData *source_schema,
     const TSValueTypeMetaData &requested_schema) noexcept {
-  if (time_series_schema_equivalent(source_schema, &requested_schema) ||
-      time_series_value_equivalent(source_schema, &requested_schema)) {
-    return !requires_growing_key_conversion(source_schema, &requested_schema);
+  if (source_schema == &requested_schema) { return true; }
+  auto &registry = TypeRegistry::instance();
+  const auto *source = registry.dereference(source_schema);
+  const auto *requested = registry.dereference(&requested_schema);
+  if (time_series_schema_equivalent(source, requested)) {
+    return !unsupported_growing_key_layout(source, requested);
   }
   return source_schema != nullptr &&
          detail::TSOutputAlternativeStore::can_bind(source_schema, requested_schema);

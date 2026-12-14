@@ -116,10 +116,6 @@ namespace hgraph
 
     namespace detail
     {
-        /** Project keyed descendants of a growing list, including silent REF moves. */
-        HGRAPH_EXPORT void project_growing_list_keys(const TSInputView &source, const TSOutputView &target,
-                                                     bool designation_changed);
-
         /** Rebuild a canonical delta from a live TSDataView's current state. */
         [[nodiscard]] Value capture_current_delta(const TSDataView &data, DateTime evaluation_time);
 

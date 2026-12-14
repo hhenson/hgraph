@@ -117,8 +117,9 @@ namespace hgraph
      * Two schemas can be ``time_series_schema_equivalent`` while differing in
      * key storage category (for example ``TSS[Owned[K]]`` vs ``TSS[K]`` or
      * ``TSD[Shared[K], V]`` vs ``TSD[K, V]``). Direct zero-cost handle
-     * borrowing is only safe when this returns true; otherwise binding routes
-     * through a key-layout adapter.
+     * borrowing requires matching layouts. A fixed position can use a
+     * key-layout adapter. Wiring and runtime binding reject differing key
+     * layouts beneath an unbounded TSL, including through REF edges (#2162).
      */
     [[nodiscard]] HGRAPH_EXPORT bool time_series_key_layouts_match(
         const TSValueTypeMetaData *lhs, const TSValueTypeMetaData *rhs) noexcept;
@@ -157,8 +158,9 @@ namespace hgraph
      *
      * Binding still respects the physical layout. A keyed consumer whose
      * element or key storage differs sees a read-only projection in its own
-     * representation. An unset handle has no plain key: a lookup misses,
-     * and projecting that handle as a plain value throws.
+     * representation at fixed positions. The unbounded TSL restriction
+     * above applies after dereferencing both schemas. An unset handle has
+     * no plain key. Lookup misses and projection to a plain value throws.
      *
      * Stripping loops, so a category stacked over another reduces to the type
      * underneath. Returns ``schema`` unchanged when it carries no category.

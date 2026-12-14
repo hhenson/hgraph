@@ -1593,89 +1593,6 @@ TEST_CASE("Derived key notifications wake the declared key and nominal value upc
     CHECK_OUTPUT(testing::eval_node<UpcastGraph<Owned<LeafKey>>>(values<Int>(4, 5, -1)), values<Int>(4, 5, -1));
 }
 
-namespace
-{
-    template <typename K, bool Dict>
-    using Growing = TSL<std::conditional_t<Dict, TSD<K, TS<Int>>, TSS<K>>>;
-
-    template <typename K, bool Dict, bool Nested>
-    using GrowingInput = std::conditional_t<Nested, TSL<Growing<K, Dict>, 1>, Growing<K, Dict>>;
-
-    template <bool Nested, typename View>
-    decltype(auto) growing_list(View &view)
-    {
-        if constexpr (Nested) { return view[0]; }
-        else { return (view); }
-    }
-
-    template <typename K, bool Dict, bool Nested>
-    struct GrowKeys
-    {
-        static void eval(In<"step", TS<Int>> step, Out<GrowingInput<K, Dict, Nested>> target)
-        {
-            auto &&out = growing_list<Nested>(target);
-            const Int n = step.value();
-            out.resize(n == 2 ? 2 : 1);
-            auto item = out[n == 2 ? 1 : 0];
-            const auto key = make_key_value<K>(n == 3 ? 1 : n);
-            auto edit = item.begin_mutation(out.evaluation_time());
-            if constexpr (Dict)
-            {
-                if (n == 3) { static_cast<void>(edit.erase(key.view())); }
-                else { edit.set(key.view(), Value{n}.view()); }
-            }
-            else
-            {
-                if (n == 3) { static_cast<void>(edit.remove(key.view())); }
-                else { static_cast<void>(edit.add(key.view())); }
-            }
-        }
-    };
-
-    template <typename K, bool Dict, bool Nested>
-    struct ReadGrowingKeys
-    {
-        static void eval(In<"items", GrowingInput<K, Dict, Nested>> input, Out<TS<Int>> out)
-        {
-            auto &&items = growing_list<Nested>(input);
-            Int sum = 0;
-            for (std::size_t i = 0; i < items.size(); ++i)
-            {
-                auto item = items[i];
-                const auto key = make_key_value<K>(static_cast<Int>(i + 1));
-                if constexpr (Dict)
-                {
-                    if (item.TSDInputView::contains(key.view()))
-                        sum += item.TSDInputView::at(key.view()).value().template checked_as<Int>();
-                }
-                else if (item.TSSInputView::contains(key.view())) { sum += static_cast<Int>(i + 1); }
-            }
-            out.set(sum + static_cast<Int>(items.size()) * 10);
-        }
-    };
-
-    template <typename From, typename To, bool Dict, bool Nested = false>
-    struct GrowingGraph
-    {
-        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> step)
-        {
-            return wire<ReadGrowingKeys<To, Dict, Nested>>(w, wire<GrowKeys<From, Dict, Nested>>(w, step));
-        }
-    };
-}
-
-TEST_CASE("Growing lists adapt keyed elements across growth, removal and truncation", "[key_storage_transparency]")
-{
-    stdlib::register_standard_operators();
-    const auto input = values<Int>(1, 2, 3);
-    const auto expected = values<Int>(11, 23, 10);
-    CHECK_OUTPUT((testing::eval_node<GrowingGraph<Owned<Int>, Int, false>>(input)), expected);
-    CHECK_OUTPUT((testing::eval_node<GrowingGraph<Int, Owned<Int>, false>>(input)), expected);
-    CHECK_OUTPUT((testing::eval_node<GrowingGraph<Owned<Int>, Int, true>>(input)), expected);
-    CHECK_OUTPUT((testing::eval_node<GrowingGraph<Int, Owned<Int>, true>>(input)), expected);
-    CHECK_OUTPUT((testing::eval_node<GrowingGraph<Owned<Int>, Int, true, true>>(input)), expected);
-}
-
 TEST_CASE("Dictionary proxies preserve live and sampled link bindings through another projection",
           "[key_storage_transparency][reference]")
 {
@@ -1800,429 +1717,154 @@ TEST_CASE("An unset key rejects the whole replacement before a valid key can pub
 
 namespace
 {
-    using WrappedList = Growing<Owned<Int>, false>;
-    using PlainList = Growing<Int, false>;
-
-    template <bool Nested>
-    struct SelectGrowing
+    enum GrowingRoute : Int
     {
-        using List = GrowingInput<Owned<Int>, false, Nested>;
-        using Candidate = In<"a", List, InputActivity::Passive, InputValidity::Unchecked>;
-        static void eval(In<"pick", TS<Int>> pick, Candidate a,
-                         In<"b", List, InputActivity::Passive, InputValidity::Unchecked> b,
-                         Out<REF<List>> out)
-        {
-            if (pick.value() == 0) { out.set(TimeSeriesReference{}); }
-            else { out.set(pick.value() == 1 ? a.base().reference() : b.base().reference()); }
-        }
+        Direct, Fixed, SingleRef, ChainedRef, MixedRef, ListField, BundleField, DictValue, Relay
     };
 
-    struct SelectGrowingGraph
+    template <typename Key, bool Dict>
+    struct GrowingShapes
     {
-        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pick, Port<TS<Int>> a, Port<TS<Int>> b)
-        {
-            using Emit = GrowKeys<Owned<Int>, false, false>;
-            auto ref = wire<SelectGrowing<false>>(w, pick, wire<Emit>(w, a), wire<Emit>(w, b));
-            return wire<ReadGrowingKeys<Int, false, false>>(w, ref);
-        }
-    };
+        using List = TSL<std::conditional_t<Dict, TSD<Key, TS<Int>>, TSS<Key>>>;
+        using Mixed = UnNamedTSB<Field<"x", REF<TS<Int>>>, Field<"items", List>>;
+        using ObservedMixed = UnNamedTSB<Field<"x", TS<Int>>, Field<"items", List>>;
+        using Bundle = UnNamedTSB<Field<"items", List>>;
+        using RefBundle = UnNamedTSB<Field<"items", REF<List>>>;
 
-    struct EmitGrowingSample
-    {
-        static void eval(In<"key", TS<Int>> key, Out<WrappedList> out)
+        template <typename Shape>
+        struct Emit
         {
-            // Two producers can agree on the first set and differ on the second.
-            out.resize(key.value() == 1 ? 1 : 2);
-            for (std::size_t i = 0; i < out.size(); ++i)
+            static void eval(In<"step", TS<Int>> step, Out<Shape> out)
             {
-                auto child = out[i];
-                auto edit = child.begin_mutation(out.evaluation_time());
-                static_cast<void>(edit.add(make_key_value<Owned<Int>>(i == 0 ? 1 : key.value()).view()));
+                auto &&list = [&]() -> decltype(auto) {
+                    if constexpr (std::same_as<Shape, List>) { return (out); }
+                    else if constexpr (std::same_as<Shape, Mixed>) { return out.template field<"items">(); }
+                    else { return out[0]; }
+                }();
+                list.resize(1);
+                auto item = list[0];
+                auto edit = item.begin_mutation(out.evaluation_time());
+                const auto key = make_key_value<Key>(step.value());
+                if constexpr (Dict) { edit.set(key.view(), Value{step.value()}.view()); }
+                else { static_cast<void>(edit.add(key.view())); }
             }
-        }
-    };
+        };
 
-    struct ObserveGrowingSample
-    {
-        static void eval(In<"items", PlainList, InputActivity::Active, InputValidity::Unchecked> items,
-                         In<"pulse", TS<Int>>, Out<TS<Int>> out)
+        template <typename Source, typename Shape = REF<Source>>
+        struct Designate
         {
-            if (!items.valid())
+            static void eval(In<"source", Source> source, Out<Shape> out)
             {
-                REQUIRE(items.size() == 0);
-                REQUIRE_FALSE(items.modified());
-                out.set(-1);
-                return;
+                const TimeSeriesReference ref{source.base().bound_output()};
+                if constexpr (std::same_as<Shape, TSL<REF<List>, 1>>) { out[0].set(ref); }
+                else if constexpr (std::same_as<Shape, RefBundle>) { out.template field<"items">().set(ref); }
+                else if constexpr (std::same_as<Shape, TSD<Int, REF<List>>>)
+                {
+                    auto edit = out.begin_mutation(out.evaluation_time());
+                    edit.set(Value{Int{1}}.view(), Value{ref}.view());
+                }
+                else { out.set(ref); }
             }
-            REQUIRE(items.modified());
-            const auto delta = capture_delta(items.base());
-            const auto modified = delta.as_bundle().at(1).as_map();
-            REQUIRE(modified.size() == items.size());
-            Int sum = 0;
-            for (std::size_t i = 0; i < items.size(); ++i)
+        };
+
+        struct RelayRef
+        {
+            static void eval(In<"ref", REF<List>> ref, Out<REF<List>> out) { out.set(ref.base().reference()); }
+        };
+
+        template <typename Shape>
+        struct Read
+        {
+            static void eval(In<"items", Shape> input, Out<TS<Int>> out)
             {
-                auto child = items[i];
-                REQUIRE(child.modified());
-                REQUIRE(modified.contains(Value{static_cast<Int>(i)}.view()));
-                for (const auto key : child.TSSInputView::values()) { sum += key.checked_as<Int>(); }
+                auto read = [&](const TSInputView &list) {
+                    auto item = list.indexed_child_at(0);
+                    const auto key = make_key_value<Key>(1);
+                    if constexpr (Dict) { out.set(item.as_dict().contains(key.view())); }
+                    else { out.set(item.as_set().contains(key.view())); }
+                };
+                if constexpr (std::same_as<Shape, List>) { read(input.base()); }
+                else if constexpr (std::same_as<Shape, TSD<Int, List>>)
+                {
+                    read(input.base().as_dict().at(Value{Int{1}}.view()));
+                }
+                else if constexpr (std::same_as<Shape, ObservedMixed>) { read(input.base().indexed_child_at(1)); }
+                else { read(input.base().indexed_child_at(0)); }
             }
-            out.set(sum);
-        }
+        };
     };
 
-    struct GrowingSampleGraph
+    template <typename From, typename To, bool Dict>
+    struct GrowingEdge
     {
-        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pick, Port<TS<Int>> a, Port<TS<Int>> b,
-                                     Port<TS<Int>> pulse)
-        {
-            auto ref = wire<SelectGrowing<false>>(w, pick, wire<EmitGrowingSample>(w, a), wire<EmitGrowingSample>(w, b));
-            return wire<ObserveGrowingSample>(w, ref, pulse);
-        }
-    };
+        using A = GrowingShapes<From, Dict>;
+        using B = GrowingShapes<To, Dict>;
+        using List = typename A::List;
+        using Target = typename B::List;
 
-    template <bool Nested>
-    struct ResizeBeforePublication
-    {
-        static void eval(In<"publish", TS<Bool>> publish, Out<GrowingInput<Owned<Int>, false, Nested>> target)
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> step, Scalar<"route", Int> route)
         {
-            auto &&out = growing_list<Nested>(target);
-            if (!publish.value()) { out.resize(2); }
-            else
+            using Reader = typename B::template Read<Target>;
+            using FixedReader = typename B::template Read<TSL<Target, 1>>;
+            if (route.value() == Fixed)
+                return wire<FixedReader>(w, wire<typename A::template Emit<TSL<List, 1>>>(w, step));
+            if (route.value() == MixedRef)
             {
-                auto first = out[0];
-                auto edit = first.begin_mutation(out.evaluation_time());
-                static_cast<void>(edit.add(make_key_value<Owned<Int>>(7).view()));
+                using Mixed = typename A::Mixed;
+                auto bundle = wire<typename A::template Emit<Mixed>>(w, step);
+                auto ref = wire<typename A::template Designate<Mixed>>(w, bundle);
+                return wire<typename B::template Read<typename B::ObservedMixed>>(w, ref);
             }
-        }
-    };
 
-    template <bool Nested>
-    struct ObserveGrowingExtent
-    {
-        using Items = In<"items", GrowingInput<Int, false, Nested>, InputActivity::Active, InputValidity::Unchecked>;
-
-        static void eval(Items input, In<"pulse", TS<Int>>, Out<TS<Int>> out)
-        {
-            auto &&items = growing_list<Nested>(input);
-            REQUIRE(items.size() == 2);
-            CHECK_FALSE(items[1].valid());
-            CHECK(items.valid() == items[0].valid());
-            CHECK(items.modified() == items[0].modified());
-            if (items.valid()) { CHECK(items[0].TSSInputView::contains(Value{Int{7}}.view())); }
-            out.set(items.valid() ? 7 : -1);
-        }
-    };
-
-    template <bool Nested>
-    struct GrowingExtentGraph
-    {
-        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> publish, Port<TS<Int>> pulse)
-        {
-            return wire<ObserveGrowingExtent<Nested>>(w, wire<ResizeBeforePublication<Nested>>(w, publish), pulse);
-        }
-    };
-
-    template <bool Nested>
-    struct ObserveSelectedExtent
-    {
-        using Items = In<"items", GrowingInput<Int, false, Nested>, InputActivity::Active, InputValidity::Unchecked>;
-
-        static void eval(Items input, In<"pulse", TS<Int>>, Out<TS<Int>> out)
-        {
-            auto &&items = growing_list<Nested>(input);
-            if (!items.valid())
+            auto list = wire<typename A::template Emit<List>>(w, step);
+            switch (route.value())
             {
-                CHECK_FALSE(items.modified());
-                if (items.size() == 0) { CHECK_FALSE(items.size_modified().has_value()); }
-                for (std::size_t i = 0; i < items.size(); ++i) { CHECK_FALSE(items[i].valid()); }
+                case Direct: return wire<Reader>(w, list);
+                case ListField:
+                    return wire<FixedReader>(w, wire<typename A::template Designate<List, TSL<REF<List>, 1>>>(w, list));
+                case BundleField:
+                    return wire<typename B::template Read<typename B::Bundle>>(
+                        w, wire<typename A::template Designate<List, typename A::RefBundle>>(w, list));
+                case DictValue:
+                    return wire<typename B::template Read<TSD<Int, Target>>>(
+                        w, wire<typename A::template Designate<List, TSD<Int, REF<List>>>>(w, list));
             }
-            out.set(items.valid() ? -1 : static_cast<Int>(items.size()));
+            auto ref = wire<typename A::template Designate<List>>(w, list);
+            if (route.value() == ChainedRef)
+                return wire<Reader>(w, wire<typename A::template Designate<REF<List>>>(w, ref));
+            if (route.value() == Relay) { return wire<Reader>(w, wire<typename B::RelayRef>(w, ref)); }
+            return wire<Reader>(w, ref);
         }
     };
 
-    template <bool Nested>
-    struct SelectedExtentGraph
+    template <typename Key, typename Other, bool Dict>
+    void check_growing_edges()
     {
-        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pick, Port<TS<Int>> live,
-                                     Port<TS<Bool>> publish, Port<TS<Int>> pulse)
+        for (Int route : {Direct, Fixed, SingleRef, ChainedRef, MixedRef, ListField, BundleField, DictValue, Relay})
         {
-            auto ref = wire<SelectGrowing<Nested>>(w, pick, wire<GrowKeys<Owned<Int>, false, Nested>>(w, live),
-                                                   wire<ResizeBeforePublication<Nested>>(w, publish));
-            return wire<ObserveSelectedExtent<Nested>>(w, ref, pulse);
+            CAPTURE(route, Dict);
+            CHECK_OUTPUT((testing::eval_node<GrowingEdge<Key, Key, Dict>>(values<Int>(1), route)), values<Int>(1));
+            CHECK_THROWS_WITH((testing::eval_node<GrowingEdge<Key, Other, Dict>>(values<Int>(1), route)),
+                              Catch::Matchers::ContainsSubstring("wire<T>: unsupported growing-list key layout from '") &&
+                              Catch::Matchers::ContainsSubstring("' to '") &&
+                              Catch::Matchers::ContainsSubstring("Owned[int]"));
         }
-    };
-
-    using MixedGrowing = UnNamedTSB<Field<"x", REF<TS<Int>>>, Field<"items", WrappedList>>;
-    using PlainGrowing = UnNamedTSB<Field<"x", TS<Int>>, Field<"items", PlainList>>;
-
-    struct ResizeMixed
-    {
-        static void eval(In<"n", TS<Int>> n, Out<MixedGrowing> out)
-        {
-            out.field<"items">().resize(n.value());
-        }
-    };
-
-    struct SelectMixed
-    {
-        static void eval(In<"select", TS<Int>> select,
-                         In<"a", MixedGrowing, InputActivity::Passive, InputValidity::Unchecked> a,
-                         Out<REF<MixedGrowing>> out)
-        {
-            out.set(select.value() ? a.base().reference() : TimeSeriesReference{});
-        }
-    };
-
-    struct ObserveMixed
-    {
-        static void eval(In<"b", PlainGrowing, InputValidity::Unchecked> b, In<"pulse", TS<Int>>, Out<TS<Int>> out)
-        {
-            auto items = b.field<"items">();
-            CHECK_FALSE(items.valid());
-            CHECK_FALSE(items.modified());
-            out.set(static_cast<Int>(items.size()));
-        }
-    };
-
-    struct MixedGrowingGraph
-    {
-        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pick, Port<TS<Int>> n, Port<TS<Int>> pulse)
-        {
-            return wire<ObserveMixed>(w, wire<SelectMixed>(w, pick, wire<ResizeMixed>(w, n)), pulse);
-        }
-    };
-
-    struct HoldGrowingRef
-    {
-        static void eval(In<"select", TS<Int>> select,
-                         In<"inner", REF<WrappedList>, InputActivity::Passive, InputValidity::Unchecked> inner,
-                         Out<REF<REF<WrappedList>>> out)
-        {
-            out.set(select.value() ? TimeSeriesReference{inner.base().bound_output()} : TimeSeriesReference{});
-        }
-    };
-
-    struct GrowingChainGraph
-    {
-        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> outer, Port<TS<Int>> inner, Port<TS<Int>> live,
-                                     Port<TS<Bool>> publish, Port<TS<Int>> pulse)
-        {
-            auto ref = wire<SelectGrowing<false>>(w, inner, wire<GrowKeys<Owned<Int>, false, false>>(w, live),
-                                                 wire<ResizeBeforePublication<false>>(w, publish));
-            return wire<ObserveSelectedExtent<false>>(w, wire<HoldGrowingRef>(w, outer, ref), pulse);
-        }
-    };
-
-    struct EmitInteriorGrowing
-    {
-        static void eval(In<"list", WrappedList> list, Out<TSL<REF<WrappedList>, 1>> out)
-        {
-            out[0].set(list.base().reference());
-        }
-    };
-
-    struct EmitDictGrowing
-    {
-        static void eval(In<"list", WrappedList> list, Out<TSD<Int, REF<WrappedList>>> out)
-        {
-            auto edit = out.begin_mutation(out.evaluation_time());
-            edit.set(Value{Int{1}}.view(), Value{list.base().reference()}.view());
-        }
-    };
-
-    struct ReadDictGrowing
-    {
-        static void eval(In<"d", TSD<Int, PlainList>> d, Out<TS<Int>> out)
-        {
-            auto child = d.base().as_dict().at(Value{Int{1}}.view());
-            auto list = child.as_list();
-            auto item = list.at(0);
-            CHECK(item.as_set().contains(Value{Int{1}}.view()));
-            out.set(static_cast<Int>(list.size()));
-        }
-    };
-
-    struct DictGrowingGraph
-    {
-        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> step)
-        {
-            auto list = wire<GrowKeys<Owned<Int>, false, false>>(w, step);
-            return wire<ReadDictGrowing>(w, wire<EmitDictGrowing>(w, list));
-        }
-    };
-
-    template <typename List>
-    struct RelayGrowing
-    {
-        static void eval(In<"ref", REF<List>> ref, Out<REF<List>> out)
-        {
-            out.set(ref.base().reference());
-        }
-    };
-
-    template <bool Relay, typename List = PlainList>
-    struct GrowingEdgeGraph
-    {
-        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> step)
-        {
-            auto list = wire<GrowKeys<Owned<Int>, false, false>>(w, step);
-            if constexpr (Relay)
-            {
-                auto ref = wire<SelectGrowing<false>>(w, step, list, list);
-                return wire<ReadGrowingKeys<Int, false, false>>(w, wire<RelayGrowing<List>>(w, ref));
-            }
-            else { return wire<ReadGrowingKeys<Int, false, true>>(w, wire<EmitInteriorGrowing>(w, list)); }
-        }
-    };
-
-    struct TouchGrowing
-    {
-        static void eval(In<"step", TS<Int>> step, Out<WrappedList> out)
-        {
-            const auto now = out.evaluation_time();
-            if (step.value() == 1) { out.resize(64); }
-            if (step.value() != 4)
-            {
-                auto first = out[0];
-                auto edit = first.begin_mutation(now);
-                if (step.value() == 1) { static_cast<void>(edit.add(make_key_value<Owned<Int>>(1).view())); }
-                else { edit.touch(); }
-            }
-            if (step.value() >= 3)
-            {
-                auto last = out[63];
-                static_cast<void>(last.begin_mutation(now).add(make_key_value<Owned<Int>>(step.value()).view()));
-            }
-        }
-    };
-
-    struct ObserveListTicks
-    {
-        static void eval(In<"items", PlainList> items, Out<TS<Int>> out)
-        {
-            const auto delta = capture_delta(items.base());
-            const auto modified = delta.as_bundle().at(1).as_map();
-            const Int ticks = (items[0].modified() ? 1 : 0) + (items[63].modified() ? 2 : 0);
-            out.set(10 * static_cast<Int>(modified.size()) + ticks);
-        }
-    };
-
-    struct TouchGrowingGraph
-    {
-        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> step)
-        {
-            return wire<ObserveListTicks>(w, wire<TouchGrowing>(w, step));
-        }
-    };
-}
-
-TEST_CASE("Growing key conversion follows a REF retarget to a populated list", "[key_storage_transparency]")
-{
-    stdlib::register_standard_operators();
-    CHECK_OUTPUT(testing::eval_node<SelectGrowingGraph>(values<Int>(1, 2, 1),
-                                                        values<Int>(1, none, none), values<Int>(2, none, none)),
-                 values<Int>(11, 22, 11));
-}
-
-TEST_CASE("Growing key conversion exposes a bound list's extent before its first child publishes",
-          "[key_storage_transparency]")
-{
-    stdlib::register_standard_operators();
-    const auto publish = values<Bool>(false, none, true);
-    const auto pulse = values<Int>(1, 2, 3);
-    CHECK_OUTPUT(testing::eval_node<GrowingExtentGraph<false>>(publish, pulse), values<Int>(-1, -1, 7));
-    CHECK_OUTPUT(testing::eval_node<GrowingExtentGraph<true>>(publish, pulse), values<Int>(-1, -1, 7));
-}
-
-TEST_CASE("Growing key conversion withdraws a vacant or empty REF before the next publication",
-          "[key_storage_transparency]")
-{
-    stdlib::register_standard_operators();
-    // The independent pulse also reads the converted list on the quiet cycle
-    // between selecting the vacant producer and its first publication.
-    CHECK_OUTPUT(testing::eval_node<GrowingSampleGraph>(values<Int>(1, 2, none, none, 0, 1),
-                                                        values<Int>(1, none, none, none, none, none),
-                                                        values<Int>(none, none, none, 2, none, none),
-                                                        values<Int>(1, 2, 3, 4, 5, 6)),
-                 values<Int>(1, -1, -1, 3, -1, 1));
-}
-
-TEST_CASE("Clearing a REF silently withdraws the converted list's unpublished positions",
-          "[key_storage_transparency]")
-{
-    stdlib::register_standard_operators();
-    const auto pick = values<Int>(1, 2, none, 0, none, 2, none, none);
-    const auto live = values<Int>(1);
-    const auto publish = values<Bool>(false, none, none, none, none, none, none, true);
-    // Observe the extent during the move, the held interval and the clear.
-    const auto pulse = values<Int>(1, 2, 3, 4, 5, 6, 7, 8);
-    const auto expected = values<Int>(-1, 2, 2, 0, 0, 2, 2, -1);
-    CHECK_OUTPUT(testing::eval_node<SelectedExtentGraph<false>>(pick, live, publish, pulse), expected);
-    CHECK_OUTPUT(testing::eval_node<SelectedExtentGraph<true>>(pick, live, publish, pulse), expected);
-    // Switching between an empty designation and an unpublished producer
-    // must not itself wake a value reader.
-    const auto wakes = values<Int>(-1, 2, none, none, none, none, none, -1);
-    CHECK_OUTPUT(testing::eval_node<SelectedExtentGraph<false>>(pick, live, publish, values<Int>(1)), wakes);
-    CHECK_OUTPUT(testing::eval_node<SelectedExtentGraph<true>>(pick, live, publish, values<Int>(1)), wakes);
-}
-
-TEST_CASE("A REF to a mixed bundle mirrors unpublished list positions", "[key_storage_transparency]")
-{
-    CHECK_OUTPUT(testing::eval_node<MixedGrowingGraph>(values<Int>(1, none, 0, 1), values<Int>(2),
-                                                       values<Int>(1, 2, 3, 4)), values<Int>(2, 2, 0, 2));
-}
-
-TEST_CASE("A held outer REF follows an inner growing list clear", "[key_storage_transparency]")
-{
-    const auto outer = values<Int>(1, none, none, none, 0, none);
-    const auto inner = values<Int>(1, 2, 0, 2, none, 1);
-    const auto live = values<Int>(1);
-    const auto unpublished = values<Bool>(false);
-    CHECK_OUTPUT(testing::eval_node<GrowingChainGraph>(outer, inner, live, unpublished, values<Int>(1, 2, 3, 4, 5, 6)),
-                 values<Int>(-1, 2, 0, 2, 0, 0));
-    // The inner clear and reselection are silent. After the outer clear
-    // the old inner producer can publish without waking this reader.
-    CHECK_OUTPUT(testing::eval_node<GrowingChainGraph>(outer, inner, live, unpublished, values<Int>(1)),
-                 values<Int>(-1, 2, none, none, none, none));
-}
-
-TEST_CASE("Growing list keys across a REF relay or an interior REF", "[key_storage_transparency]")
-{
-    SECTION("relay")
-    {
-        TSOutput source{ts_type<REF<WrappedList>>()};
-        CHECK_FALSE(TSOutput::binding_compatible(source.schema(), *ts_type<REF<PlainList>>()));
-        CHECK_THROWS_AS(source.view().binding_for(*ts_type<REF<PlainList>>()), std::invalid_argument);
-        CHECK_OUTPUT((testing::eval_node<GrowingEdgeGraph<true, WrappedList>>(values<Int>(1, 2))),
-                     values<Int>(11, 23));
-        CHECK_THROWS_WITH(testing::eval_node<GrowingEdgeGraph<true>>(values<Int>(1)),
-                          "wire<T>: a REF cannot relay a growing list with a different key layout");
-    }
-    SECTION("interior")
-    {
-        CHECK_FALSE(TSOutput::binding_compatible(ts_type<TSL<REF<WrappedList>, 1>>(), *ts_type<TSL<PlainList, 1>>()));
-        CHECK_OUTPUT(testing::eval_node<GrowingEdgeGraph<false>>(values<Int>(1, 2, 3)), values<Int>(11, 23, 10));
-    }
-    SECTION("dictionary")
-    {
-        CHECK_OUTPUT(testing::eval_node<DictGrowingGraph>(values<Int>(1, 2)), values<Int>(1, 2));
     }
 }
 
-TEST_CASE("Growing key conversion samples equal REF children even when a sibling changes",
-          "[key_storage_transparency]")
+TEST_CASE("Growing lists require the same key layouts through every REF route", "[key_storage_transparency]")
 {
-    stdlib::register_standard_operators();
-    CHECK_OUTPUT(testing::eval_node<GrowingSampleGraph>(values<Int>(1, 2, 1), values<Int>(1, none, none),
-                                                        values<Int>(1, none, none), values<Int>(1, 2, 3)),
-                 values<Int>(1, 1, 1));
-    CHECK_OUTPUT(testing::eval_node<GrowingSampleGraph>(values<Int>(1, 2, 1), values<Int>(2, none, none),
-                                                        values<Int>(3, none, none), values<Int>(1, 2, 3)),
-                 values<Int>(3, 4, 3));
+    check_growing_edges<Int, Owned<Int>, false>();
+    check_growing_edges<Owned<Int>, Int, false>();
+    check_growing_edges<Int, Owned<Int>, true>();
+    check_growing_edges<Owned<Int>, Int, true>();
 }
 
-TEST_CASE("Growing key conversion preserves sparse child touches and sibling deltas", "[key_storage_transparency]")
+TEST_CASE("Runtime binding refuses growing-list key conversions through a REF", "[key_storage_transparency]")
 {
-    stdlib::register_standard_operators();
-    CHECK_OUTPUT(testing::eval_node<TouchGrowingGraph>(values<Int>(1, 2, 3, 4)), values<Int>(11, 11, 23, 12));
+    using From = REF<TSL<TSS<Owned<Int>>>>;
+    using To = REF<TSL<TSS<Int>>>;
+    TSOutput source{ts_type<From>()};
+    CHECK_FALSE(TSOutput::binding_compatible(source.schema(), *ts_type<To>()));
+    CHECK_THROWS_AS(source.view().binding_for(*ts_type<To>()), std::invalid_argument);
 }

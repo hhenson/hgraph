@@ -430,27 +430,6 @@ namespace hgraph::stdlib
         }
     };
 
-    /** Keep the growing list's length and sparse child updates while
-        converting the keys of keyed descendants into the requested slots. */
-    struct convert_growing_list_keys_impl
-    {
-        static constexpr auto name = "convert_growing_list_keys";
-
-        static bool requires_(const ResolutionMap &resolution, OperatorCallContext context)
-        {
-            const auto *out = output_schema(resolution);
-            const auto *in = time_series_schema_at(context, 0);
-            return out != nullptr && in != nullptr && time_series_schema_equivalent(out, in) &&
-                   !TSOutput::binding_compatible(in, *out);
-        }
-
-        static void eval(In<"ts", TsVar<"S">, InputActivity::Active, InputValidity::Unchecked> ts,
-                         Out<TsVar<"__out__">> out)
-        {
-            hgraph::detail::project_growing_list_keys(ts.base(), out, false);
-        }
-    };
-
     /** Lift a keyed stream whose values use a concrete nominal schema into
         the corresponding keyed stream of a registered base schema. */
     struct convert_tsd_nominal_upcast_impl
