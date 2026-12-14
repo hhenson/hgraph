@@ -1,8 +1,10 @@
 #include "current_delta_checks.h"
+#include "../../src/hgraph/types/time_series/ts_data/deferred_publish.h"
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
 
+#include <hgraph/lib/testing/mock_runtime.h>
 #include <hgraph/types/metadata/ts_data_plan_factory.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
@@ -1067,6 +1069,203 @@ TEST_CASE("TSDProxy fresh insert callback may release the proxy", "[proxy][lifet
     auto source_view = source.view();
     REQUIRE(source_view.observer_count() == 0);
     REQUIRE(source_view.as_dict().contains(key.view()));
+}
+
+TEST_CASE("TSDProxy resume and retained reinsert callbacks may release the proxy", "[proxy][lifetime]")
+{
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto source_type = TSDataPlanFactory::instance().data_type_for(tsd);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    TSData source{source_type};
+    std::optional<TSData> proxy{std::in_place, proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()})};
+    Value first{1};
+    Value second{2};
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + TimeDelta{1};
+    {
+        auto proxy_view = proxy->view();
+        auto source_view = source.view();
+        bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, t1);
+        auto mutation = source_view.as_dict().begin_mutation(t1);
+        REQUIRE(mutation.at(first.view()).begin_mutation(t1).copy_value_from(first.view()));
+    }
+
+    // Armed after setup; releases the proxy from the next insert callback.
+    struct ReleasingObserver final : SlotObserver
+    {
+        std::optional<TSData> *proxy{nullptr};
+        bool armed{false};
+        bool fail{false};
+        std::size_t releases{0};
+        void on_capacity(std::size_t, std::size_t) override {}
+        void on_insert(std::size_t) override
+        {
+            if (!std::exchange(armed, false)) { return; }
+            ++releases;
+            proxy->reset();
+            if (fail) { throw std::runtime_error("injected release-and-throw"); }
+        }
+        void on_remove(std::size_t) override {}
+        void on_erase(std::size_t) override {}
+        void on_clear() override {}
+    } releasing;
+    releasing.proxy = &proxy;
+    {
+        auto proxy_view = proxy->view();
+        proxy_view.as_dict().key_set().subscribe_slot_observer(&releasing);
+    }
+
+    const auto resume_with_new_key = [&] {
+        auto proxy_view = proxy->view();
+        static_cast<TSDProxy *>(const_cast<void *>(proxy_view.data()))->suspend_source();
+        auto source_view = source.view();
+        {
+            auto mutation = source_view.as_dict().begin_mutation(t2);
+            REQUIRE(mutation.at(second.view()).begin_mutation(t2).copy_value_from(second.view()));
+        }
+        releasing.armed = true;
+        // The resume replays the fresh insert; its observer releases the proxy.
+        bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, t2);
+    };
+
+    SECTION("a replayed insert during resume returns")
+    {
+        resume_with_new_key();
+    }
+    SECTION("a replayed insert during resume throws")
+    {
+        releasing.fail = true;
+        REQUIRE_THROWS_AS(resume_with_new_key(), std::runtime_error);
+    }
+    SECTION("a same-tick reinsert of a retained key returns")
+    {
+        auto source_view = source.view();
+        auto mutation = source_view.as_dict().begin_mutation(t2);
+        REQUIRE(mutation.erase(first.view()));
+        releasing.armed = true;
+        static_cast<void>(mutation.at(first.view()));
+    }
+    REQUIRE(releasing.releases == 1);
+    REQUIRE_FALSE(proxy.has_value());
+    auto source_view = source.view();
+    REQUIRE(source_view.observer_count() == 0);
+}
+
+TEST_CASE("TSDProxy resume settles replayed inserts before waking a downstream proxy", "[proxy]")
+{
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto source_type = TSDataPlanFactory::instance().data_type_for(tsd);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    const auto proxy_type = proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()});
+    TSData store{source_type};
+    TSData upstream{proxy_type};
+    TSData downstream{proxy_type};
+    Value key{7};
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + TimeDelta{1};
+
+    // The downstream builder throws when its source child has no value, so it
+    // fails if the upstream child it reads is still awaiting a time.
+    FailingValueBuilderContext builds{};
+    auto store_view = store.view();
+    auto upstream_view = upstream.view();
+    auto downstream_view = downstream.view();
+    bind_tsd_proxy(upstream_view, store_view.as_dict(), &key_value_ops, nullptr, t1);
+    bind_tsd_proxy(downstream_view, upstream_view.as_dict(), &failing_value_ops, &builds, t1);
+
+    static_cast<TSDProxy *>(const_cast<void *>(upstream_view.data()))->suspend_source();
+    {
+        auto mutation = store_view.as_dict().begin_mutation(t2);
+        REQUIRE(mutation.at(key.view()).begin_mutation(t2).copy_value_from(key.view()));
+    }
+    REQUIRE_NOTHROW(bind_tsd_proxy(upstream_view, store_view.as_dict(), &key_value_ops, nullptr, t2));
+
+    downstream_view = downstream.view();
+    REQUIRE(builds.calls == 1);
+    auto projected = downstream_view.as_dict().at(key.view());
+    REQUIRE(projected.value().checked_as<std::int32_t>() == 7);
+    REQUIRE(projected.last_modified_time() == t2);
+}
+
+TEST_CASE("TSDProxy cancelled inserts do not accumulate awaiting records", "[proxy]")
+{
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+
+    NodeTypeMetaData schema;
+    schema.display_name = "cancelling_tsd_source";
+    schema.output_schema = tsd;
+    schema.node_kind = NodeKind::PullSource;
+    GraphBuilder builder;
+    builder.add_node(NodeBuilder::native(std::move(schema)));
+    testing::MockRootGraph graph{builder};
+    auto node = graph.graph().node_at(0);
+
+    TSData proxy{proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()})};
+    Value held{1};
+    Value temporary{2};
+    Value late{3};
+    const auto t1 = MIN_ST;
+    {
+        auto output = node.output(t1);
+        auto mutation = output.data_view().as_dict().begin_mutation(t1);
+        REQUIRE(mutation.at(held.view()).begin_mutation(t1).copy_value_from(held.view()));
+    }
+    auto proxy_view = proxy.view();
+    {
+        auto output = node.output(t1);
+        bind_tsd_proxy(proxy_view, output.data_view().as_dict(), &key_value_ops, nullptr, t1);
+    }
+    auto &storage = *static_cast<TSDProxy *>(const_cast<void *>(proxy_view.data()));
+
+    // Each deferred evaluation adds and erases one key: the net delta is
+    // empty, so the source delivers neither a key relay nor a root wake.
+    constexpr std::size_t cycles = 64;
+    std::size_t most_records = 0;
+    auto now = t1;
+    for (std::size_t cycle = 0; cycle < cycles; ++cycle)
+    {
+        now += TimeDelta{1};
+        detail::DeferredTSDNotificationScope evaluation{node.data(), now};
+        auto output = node.output(now);
+        auto mutation = output.data_view().as_dict().begin_mutation(now);
+        REQUIRE(mutation.at(temporary.view()).begin_mutation(now).copy_value_from(temporary.view()));
+        REQUIRE(mutation.erase(temporary.view()));
+        most_records = std::max(most_records, storage.awaiting_insert_records());
+    }
+    REQUIRE(node.output(now).last_modified_time() == t1);
+    REQUIRE(most_records <= 9);
+    REQUIRE(storage.awaiting_insert_records() <= 9);
+
+    // A real write afterwards is delivered and settles what is outstanding.
+    now += TimeDelta{1};
+    {
+        detail::DeferredTSDNotificationScope evaluation{node.data(), now};
+        auto output = node.output(now);
+        auto mutation = output.data_view().as_dict().begin_mutation(now);
+        REQUIRE(mutation.at(late.view()).begin_mutation(now).copy_value_from(late.view()));
+    }
+    REQUIRE(storage.awaiting_insert_records() == 0);
+    proxy_view = proxy.view();
+    auto projected = proxy_view.as_dict().at(late.view());
+    REQUIRE(projected.value().checked_as<std::int32_t>() == 3);
+    REQUIRE(projected.last_modified_time() == now);
+    REQUIRE_FALSE(proxy_view.as_dict().contains(temporary.view()));
 }
 
 TEST_CASE("TSDProxy builds a fresh key retried in the same tick after its insert callback throws", "[proxy]")

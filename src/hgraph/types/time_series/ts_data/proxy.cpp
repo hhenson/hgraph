@@ -1617,8 +1617,7 @@ namespace hgraph
 
     TSDProxy::~TSDProxy()
     {
-        for (auto *dispatch = insert_dispatch_; dispatch != nullptr; dispatch = dispatch->outer)
-            dispatch->alive = false;
+        for (auto *probe = lifetime_probes_; probe != nullptr; probe = probe->outer_) { probe->alive_ = false; }
         unsubscribe_source(false);
     }
 
@@ -1653,6 +1652,8 @@ namespace hgraph
             throw std::invalid_argument("TSDProxy refresh policy and identity matcher do not agree");
         }
 
+        // Slot observers run inside this bind and may release the proxy.
+        LifetimeProbe probe{*this};
         const bool was_suspended = source_suspended_;
         updated_search_begin_ = TS_DATA_NO_CHILD_ID;
         child_refresh_ = child_refresh;
@@ -1669,10 +1670,13 @@ namespace hgraph
         if (reconfigure)
         {
             unsubscribe_source();
-            if (element_type_ && has_constructed_children()) on_slots_cleared();
+            if (element_type_ && has_constructed_children())
+            {
+                on_slots_cleared();
+                if (!probe.alive()) { return; }
+            }
             else values_.destroy_all();
-            pending_slots_.clear();
-            awaiting_slots_.clear();
+            clear_all_pending();
             self_type_             = self_type;
             element_type_          = element_type;
             source_storage_        = TSDDataStorageRef{source.base().storage_ref(), TSTypeKind::TSD};
@@ -1723,7 +1727,7 @@ namespace hgraph
         }
         bool reconciled = !(was_suspended && !reconfigure);
         auto suspend_failed = make_scope_exit([&]() noexcept {
-            if (suspend_on_failure) { suspend_after_failed_bind(!reconciled); }
+            if (probe.alive() && suspend_on_failure) { suspend_after_failed_bind(!reconciled); }
         });
 
         if (!reconciled)
@@ -1738,6 +1742,7 @@ namespace hgraph
             // Slots may have been removed, replaced or added while no slot
             // notifications were delivered: reconcile before the full sync.
             reconcile_suspended_slots(modified_time);
+            if (!probe.alive()) { return; }
             reconciled = true;
         }
         suspended_slots_.clear();
@@ -1748,8 +1753,9 @@ namespace hgraph
         // actually ticked - binding over a never-ticked source must not
         // fabricate an empty first tick for the alternative's consumers.
         sync_from_source(modified_time, source_view().has_current_value());
-        if (modified_time != MIN_DT) { key_set_tracking_.observers.notify_keys(modified_time); }
+        if (!probe.alive()) { return; }
         suspend_failed.release();
+        if (modified_time != MIN_DT) { key_set_tracking_.observers.notify_keys(modified_time); }
     }
 
     void TSDProxy::on_slot_capacity(std::size_t old_capacity, std::size_t new_capacity)
@@ -1768,6 +1774,8 @@ namespace hgraph
     void TSDProxy::on_slot_inserted(std::size_t slot)
     {
         if (source_suspended_) { return; }
+        // Insert observers may release this proxy (hgraph#2069).
+        LifetimeProbe probe{*this};
         if (key_state_) { key_state_->adapter.invalidate_slot(slot); }
         structure_pending_ = true;
         pending_slots_[slot] |= BuildPending;
@@ -1785,6 +1793,7 @@ namespace hgraph
             detail::stop_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
             if (child_refresh_ == TSDProxyChildRefresh::OnChildTick) { pending_slots_[slot] |= RecheckPending; }
             static_cast<void>(retry_pending_child_at_slot(slot, modified_time));
+            if (!probe.alive()) { return; }
             mark_modified(modified_time);
             return;
         }
@@ -1795,21 +1804,15 @@ namespace hgraph
         // no clock here is known to be current: the first key has none, and a
         // later one may still show the previous cycle. Reads expose the unbuilt
         // child until the source delivers a time (hgraph#2172).
-        pending_slots_[slot] |= AwaitingSourceTime;
-        awaiting_slots_.push_back(slot);
+        mark_awaiting(slot);
 
-        // An observer may release this proxy (hgraph#2069): only the stack
-        // record says whether it survived. A throw ends the source insert
-        // before its key relay, so a surviving proxy stops awaiting the time
-        // it would have carried; a same-time retry then builds on read.
-        InsertDispatch dispatch{.alive = true, .outer = insert_dispatch_};
-        insert_dispatch_ = &dispatch;
+        // Only the probe says whether the proxy survived its observers. A
+        // throw ends the source insert before its key relay, so a surviving
+        // proxy stops awaiting the time it would have carried; a same-time
+        // retry then builds on read. A released proxy is not touched.
         annotate_on_exception([&] { slot_observers_.notify_insert(slot); }, [&]() noexcept {
-            if (!dispatch.alive) { return; }
-            insert_dispatch_ = dispatch.outer;
-            clear_pending(slot, AwaitingSourceTime);
+            if (probe.alive()) { clear_pending(slot, AwaitingSourceTime); }
         });
-        if (dispatch.alive) { insert_dispatch_ = dispatch.outer; }
     }
 
     void TSDProxy::on_slot_removed(std::size_t slot)
@@ -1817,7 +1820,7 @@ namespace hgraph
         if (source_suspended_) { return; }
         if (slot < source_children_.size()) { source_children_[slot].reset(); }
         structure_pending_ = true;
-        pending_slots_.erase(slot);
+        erase_pending(slot);
         if (has_child(slot))
         {
             if (slot >= built_times_.size()) { built_times_.resize(slot + 1, MIN_DT); }
@@ -1836,7 +1839,7 @@ namespace hgraph
             if (slot < suspended_slots_.size()) { suspended_slots_[slot].erased = true; }
             return;
         }
-        pending_slots_.erase(slot);
+        erase_pending(slot);
         if (slot < source_children_.size()) { source_children_[slot].reset(); }
         if (values_.has_slot(slot))
         {
@@ -1844,7 +1847,9 @@ namespace hgraph
             detail::invalidate_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
         }
         if (slot < built_times_.size()) { built_times_[slot] = MIN_DT; }
+        LifetimeProbe probe{*this};
         slot_observers_.notify_erase(slot);
+        if (!probe.alive()) { return; }
         if (key_state_) { key_state_->adapter.invalidate_slot(slot); }
         values_.destroy_at(slot);
         updated_search_begin_ = TS_DATA_NO_CHILD_ID;
@@ -1857,8 +1862,7 @@ namespace hgraph
             for (auto &entry : suspended_slots_) { entry.erased = true; }
             return;
         }
-        pending_slots_.clear();
-        awaiting_slots_.clear();
+        clear_all_pending();
         source_children_.clear();
         for (std::size_t slot = 0; slot < values_.slot_capacity(); ++slot)
         {
@@ -1869,7 +1873,9 @@ namespace hgraph
             }
         }
         built_times_.assign(built_times_.size(), MIN_DT);
+        LifetimeProbe probe{*this};
         slot_observers_.notify_clear();
+        if (!probe.alive()) { return; }
         if (key_state_) { key_state_->adapter.clear(); }
         values_.destroy_all();
         updated_search_begin_ = TS_DATA_NO_CHILD_ID;
@@ -1885,8 +1891,54 @@ namespace hgraph
     {
         const auto entry = pending_slots_.find(slot);
         if (entry == pending_slots_.end()) { return; }
+        if ((entry->second & flags & AwaitingSourceTime) != 0) { --awaiting_count_; }
         entry->second = static_cast<std::uint8_t>(entry->second & ~flags);
         if (entry->second == 0) { pending_slots_.erase(entry); }
+    }
+
+    void TSDProxy::erase_pending(std::size_t slot) noexcept
+    {
+        clear_pending(slot, 0xFF);
+        // A cancelled insert leaves its list entry behind; keep the stale
+        // entries no more numerous than the outstanding marks.
+        compact_awaiting();
+    }
+
+    void TSDProxy::clear_all_pending() noexcept
+    {
+        pending_slots_.clear();
+        awaiting_slots_.clear();
+        awaiting_count_ = 0;
+    }
+
+    void TSDProxy::mark_awaiting(std::size_t slot)
+    {
+        auto &flags = pending_slots_[slot];
+        if ((flags & AwaitingSourceTime) != 0) { return; }  // already listed
+        compact_awaiting();
+        awaiting_slots_.push_back(slot);
+        flags |= AwaitingSourceTime;
+        ++awaiting_count_;
+    }
+
+    void TSDProxy::compact_awaiting() noexcept
+    {
+        // Amortised O(1) per mark: a compaction removes at least half of the
+        // entries it scans. AwaitingListed drops repeated entries of a slot
+        // that was cancelled and announced again.
+        if (awaiting_slots_.size() <= 2 * awaiting_count_ + 8) { return; }
+        std::size_t kept = 0;
+        for (const auto slot : awaiting_slots_)
+        {
+            const auto entry = pending_slots_.find(slot);
+            if (entry == pending_slots_.end() || (entry->second & AwaitingSourceTime) == 0 ||
+                (entry->second & AwaitingListed) != 0)
+                continue;
+            entry->second = static_cast<std::uint8_t>(entry->second | AwaitingListed);
+            awaiting_slots_[kept++] = slot;
+        }
+        awaiting_slots_.resize(kept);
+        for (const auto slot : awaiting_slots_) { clear_pending(slot, AwaitingListed); }
     }
 
     void TSDProxy::adopt_source_time(DateTime modified_time) noexcept
@@ -1901,9 +1953,11 @@ namespace hgraph
         // Deliveries carry the current mutation time and none precedes the
         // cycle it times, so one delivery times every insert announced before
         // it - including a sibling whose own key relay is still queued in a
-        // deferred flush. Each slot is listed once per insert.
+        // deferred flush. The list holds each marked slot, so clearing the
+        // listed slots clears every mark.
         for (const auto slot : awaiting_slots_) { clear_pending(slot, AwaitingSourceTime); }
         awaiting_slots_.clear();
+        awaiting_count_ = 0;
     }
 
     void TSDProxy::on_source_modified(DateTime modified_time)
@@ -1913,6 +1967,8 @@ namespace hgraph
         if (source_suspended_) { return; }
         require_concrete_build_time(modified_time);
         settle_awaiting_inserts(modified_time);
+        // Owed inserts are announced from here; observers may release the proxy.
+        LifetimeProbe probe{*this};
 
         auto dict = source_dict();
         bool touched = dict.next_removed_slot() != TS_DATA_NO_CHILD_ID;
@@ -1931,9 +1987,14 @@ namespace hgraph
                 if (built(built_times_[slot]))
                 {
                     refresh_stale_child(slot);
+                    if (!probe.alive()) { return; }
                     clear_pending(slot, BuildPending);
                 }
-                else { static_cast<void>(retry_pending_child_at_slot(slot, modified_time)); }
+                else
+                {
+                    static_cast<void>(retry_pending_child_at_slot(slot, modified_time));
+                    if (!probe.alive()) { return; }
+                }
                 touched = true;
             }
         }
@@ -1943,6 +2004,7 @@ namespace hgraph
             if ((flags & RecheckPending) != 0 && has_pending(slot, RecheckPending) && dict.slot_live(slot) && has_child(slot))
             {
                 refresh_stale_child(slot);
+                if (!probe.alive()) { return; }
                 clear_pending(slot, RecheckPending);
             }
         }
@@ -1963,6 +2025,7 @@ namespace hgraph
                 if (slot >= built_times_.size()) { built_times_.resize(slot + 1, MIN_DT); }
                 built_times_[slot] = MAX_DT;
                 static_cast<void>(retry_pending_child_at_slot(slot, modified_time));
+                if (!probe.alive()) { return; }
                 touched = true;
                 continue;
             }
@@ -1971,6 +2034,7 @@ namespace hgraph
             if (pending_announced(state) || pending_owed(state))
             {
                 static_cast<void>(retry_pending_child_at_slot(slot, modified_time));
+                if (!probe.alive()) { return; }
                 touched = true;
                 continue;
             }
@@ -2221,8 +2285,7 @@ namespace hgraph
         }));
         values_.destroy_all();
         std::ranges::fill(built_times_, MIN_DT);
-        pending_slots_.clear();
-        awaiting_slots_.clear();
+        clear_all_pending();
         suspended_slots_.clear();
         source_suspended_ = false;
         updated_window_ = MIN_DT;
@@ -2246,6 +2309,8 @@ namespace hgraph
         bool changed = force_modified;
         bool structure_changed = dict.key_set().base().has_current_value() &&
                                  key_set_tracking_.last_modified_time == MIN_DT;
+        // Owed inserts and erases are announced here; observers may release the proxy.
+        LifetimeProbe probe{*this};
         const auto limit = std::max(dict.slot_capacity(), values_.slot_capacity());
         for (std::size_t slot = 0; slot < limit; ++slot)
         {
@@ -2263,6 +2328,7 @@ namespace hgraph
                 if (pending_announced(state) || pending_owed(state))
                 {
                     static_cast<void>(retry_pending_child_at_slot(slot, modified_time));
+                    if (!probe.alive()) { return; }
                     changed = true;
                 }
                 else if (!built(state)) { throw std::logic_error("TSDProxy child has an invalid build stamp"); }
@@ -2272,7 +2338,7 @@ namespace hgraph
             // Pending removal retains constructed, stopped storage at its
             // stable address. The source's physical erase callback owns its
             // eventual invalidation and destruction.
-            pending_slots_.erase(slot);
+            erase_pending(slot);
             if (slot < dict.slot_capacity() && dict.slot_occupied(slot)) { continue; }
 
             if (has_child(slot))
@@ -2281,6 +2347,7 @@ namespace hgraph
                     TSDataView{element_type_, values_.value_memory(slot)});
                 if (slot < built_times_.size()) { built_times_[slot] = MIN_DT; }
                 slot_observers_.notify_erase(slot);
+                if (!probe.alive()) { return; }
                 values_.destroy_at(slot);
                 updated_search_begin_ = TS_DATA_NO_CHILD_ID;
                 changed = true;
@@ -2587,7 +2654,7 @@ namespace hgraph
                 detail::invalidate_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
                 values_.destroy_at(slot);
                 built_times_[slot] = MIN_DT;
-                pending_slots_.erase(slot);
+                erase_pending(slot);
             }
             updated_search_begin_ = TS_DATA_NO_CHILD_ID;
             // An interrupted resume keeps its snapshot: reconciliation records
@@ -2635,11 +2702,15 @@ namespace hgraph
     void TSDProxy::reconcile_suspended_slots(DateTime modified_time)
     {
         if (!source_storage_.valid()) { return; }
+        // Slot observers may release the proxy: the steps and guards below
+        // touch it only while the probe is alive.
+        LifetimeProbe probe{*this};
         auto dict = source_dict();
         const auto old_capacity = values_.slot_capacity();
         if (dict.slot_capacity() > old_capacity)
         {
             on_slot_capacity(old_capacity, dict.slot_capacity());
+            if (!probe.alive()) { return; }
         }
 
         // Every callback sees the proxy as it was before the resume: the
@@ -2648,6 +2719,12 @@ namespace hgraph
         // records what it published.
         bool changed = false;
         const auto mark_changed = [&] {
+            if (!probe.alive()) { return; }
+            // A replayed insert is not followed by a source delivery: the
+            // source recorded its time while this proxy was suspended. The
+            // resume time is concrete and current, so settle the replayed
+            // inserts with it before the wake lets a consumer read them.
+            settle_awaiting_inserts(modified_time);
             if (!changed) { return; }
             mark_modified(modified_time);
             mark_structure_modified(modified_time);
@@ -2675,13 +2752,17 @@ namespace hgraph
                     // key and removed state readable by the callbacks.
                     auto &retiring = ensure_key_state().retiring_slot;
                     retiring = slot;
-                    auto clear_retiring = make_scope_exit([&]() noexcept { retiring = TS_DATA_NO_CHILD_ID; });
+                    auto clear_retiring = make_scope_exit([&]() noexcept {
+                        if (probe.alive()) { retiring = TS_DATA_NO_CHILD_ID; }
+                    });
                     if (state == State::Live)
                     {
                         on_slot_removed(slot);
+                        if (!probe.alive()) { return; }
                         entry.state = State::Removed;
                     }
                     on_slot_erased(slot);
+                    if (!probe.alive()) { return; }
                     // Retired: a later occupant is announced below as new.
                     entry = SuspendedSlot{};
                     changed = true;
@@ -2690,8 +2771,11 @@ namespace hgraph
                 {
                     auto &retiring = ensure_key_state().retiring_slot;
                     retiring = slot;
-                    auto clear_retiring = make_scope_exit([&]() noexcept { retiring = TS_DATA_NO_CHILD_ID; });
+                    auto clear_retiring = make_scope_exit([&]() noexcept {
+                        if (probe.alive()) { retiring = TS_DATA_NO_CHILD_ID; }
+                    });
                     on_slot_removed(slot);
+                    if (!probe.alive()) { return; }
                     entry.state = State::Removed;
                     changed = true;
                     continue;
@@ -2699,6 +2783,7 @@ namespace hgraph
                 else if (state == State::Removed && live)
                 {
                     on_slot_inserted(slot);
+                    if (!probe.alive()) { return; }
                     entry.state = State::Live;
                     changed = true;
                     continue;
@@ -2714,6 +2799,7 @@ namespace hgraph
                 suspended_slots_[slot] = SuspendedSlot{
                     .state = SuspendedSlot::State::Live, .key = Value{dict.key_at_slot(slot)}};
                 on_slot_inserted(slot);
+                if (!probe.alive()) { return; }
                 changed = true;
             }
         }

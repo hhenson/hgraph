@@ -80,6 +80,36 @@ namespace hgraph
     class TSDProxy final
     {
       public:
+        /**
+         * Stack record of an operation that dispatches observer callbacks.
+         * An observer may release this proxy (hgraph#2069): the destructor
+         * marks every open record dead, and the operation and its cleanup
+         * guards touch the proxy again only while ``alive()``. Records nest
+         * and are restored in stack order by surviving frames.
+         */
+        class LifetimeProbe
+        {
+          public:
+            explicit LifetimeProbe(TSDProxy &proxy) noexcept
+                : proxy_(&proxy), outer_(proxy.lifetime_probes_)
+            {
+                proxy.lifetime_probes_ = this;
+            }
+            LifetimeProbe(const LifetimeProbe &) = delete;
+            LifetimeProbe &operator=(const LifetimeProbe &) = delete;
+            ~LifetimeProbe()
+            {
+                if (alive_) { proxy_->lifetime_probes_ = outer_; }
+            }
+            [[nodiscard]] bool alive() const noexcept { return alive_; }
+
+          private:
+            friend class TSDProxy;
+            TSDProxy      *proxy_;
+            LifetimeProbe *outer_;
+            bool           alive_{true};
+        };
+
         TSDProxy() noexcept;
         TSDProxy(const TSDProxy &) = delete;
         TSDProxy &operator=(const TSDProxy &) = delete;
@@ -134,6 +164,10 @@ namespace hgraph
 
         /** Ops hooks used by the proxy TSData binding. */
         void record_child_modified(std::size_t slot, DateTime modified_time);
+        /** Diagnostic: entries in the awaiting-insert list, never more than
+            twice the outstanding marks plus a small constant after a mark
+            is set or a slot leaves. */
+        [[nodiscard]] std::size_t awaiting_insert_records() const noexcept { return awaiting_slots_.size(); }
         /** Snapshot key of the slot being retired on resume, else null. */
         [[nodiscard]] const Value *retiring_key(std::size_t slot) const noexcept;
         /** Slot being retired on resume, else ``TS_DATA_NO_CHILD_ID``. */
@@ -194,9 +228,14 @@ namespace hgraph
             unbuilt child instead of building it at a missing or stale time.
             ``awaiting_slots_`` lists these slots so a delivery settles them in
             time proportional to the inserts it times. */
-        enum PendingSlot : std::uint8_t { BuildPending = 1, RecheckPending = 2, AwaitingSourceTime = 4 };
+        enum PendingSlot : std::uint8_t { BuildPending = 1, RecheckPending = 2, AwaitingSourceTime = 4, AwaitingListed = 8 };
         [[nodiscard]] bool has_pending(std::size_t slot, PendingSlot flag) const noexcept;
         void clear_pending(std::size_t slot, std::uint8_t flags) noexcept;
+        /** Drop every pending flag of ``slot`` (its source slot left). */
+        void erase_pending(std::size_t slot) noexcept;
+        void clear_all_pending() noexcept;
+        void mark_awaiting(std::size_t slot);
+        void compact_awaiting() noexcept;
 
         TSRoleTypeRef              self_type_{};
         TSRoleTypeRef              element_type_{};
@@ -209,14 +248,10 @@ namespace hgraph
         ankerl::unordered_dense::map<std::size_t, std::uint8_t> pending_slots_{};
         std::vector<std::unique_ptr<SourceChildNotifier>> source_children_{};
         std::vector<std::size_t>      awaiting_slots_{};
-        /** Stack record of an insert dispatch; the destructor clears ``alive``
-            so the dispatch can tell whether an observer released this proxy. */
-        struct InsertDispatch
-        {
-            bool            alive{true};
-            InsertDispatch *outer{nullptr};
-        };
-        InsertDispatch               *insert_dispatch_{nullptr};
+        // Slots whose AwaitingSourceTime bit is set; awaiting_slots_ holds
+        // each of them and at most about as many stale entries again.
+        std::size_t                   awaiting_count_{0};
+        LifetimeProbe                *lifetime_probes_{nullptr};
         DateTime                      updated_window_{MIN_DT};   // lazy delta-window roll
         // Newest concrete time the source delivered through a key relay or
         // root notification; part of the current lifecycle time.
