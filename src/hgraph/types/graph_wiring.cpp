@@ -1389,7 +1389,9 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
 
 void graph_wiring_detail::check_erased_input(const TSValueTypeMetaData *expected, const TSValueTypeMetaData *source) {
   if (!input_binds_output_schema(expected, source)) {
-    throw std::logic_error("wire<T>: erased port schema does not match the node's time-series input");
+    throw std::logic_error("wire<T>: erased port schema mismatch from '" +
+                           std::string{source ? source->name() : "<null>"} + "' to '" +
+                           std::string{expected ? expected->name() : "<null>"} + "'");
   }
 }
 

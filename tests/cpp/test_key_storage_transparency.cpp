@@ -23,6 +23,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1378,6 +1379,75 @@ TEST_CASE("Adapted dictionary captures current and sampled child deltas in the r
     check.operator()<Owned<Int>, Int>(true);
 }
 
+TEST_CASE("Adapted dictionary materializes structured children in the consumer layout",
+          "[key_storage_transparency]")
+{
+    const auto check = []<typename From, typename To>() {
+        auto &registry = TypeRegistry::instance();
+        const auto key = make_key_value<From>(1);
+        const auto lookup = make_key_value<To>(1);
+        const auto value = make_key_value<From>(42);
+        const auto expected = make_key_value<To>(42);
+        const auto children = []<typename T>() {
+            return std::array{ts_type<UnNamedTSB<Field<"x", TS<T>>, Field<"y", TS<T>>>>(),
+                              ts_type<TSL<TS<T>, 2>>(), ts_type<TSW<T, 2, 1>>(), ts_type<TSD<Int, TS<T>>>()};
+        };
+        const auto producers = children.template operator()<From>();
+        const auto consumers = children.template operator()<To>();
+        for (std::size_t i = 0; i < producers.size(); ++i)
+        {
+            DYNAMIC_SECTION(producers[i]->name() << " to " << consumers[i]->name())
+            {
+                TSOutput source{registry.tsd(key.schema(), producers[i])};
+                const auto *requested = registry.tsd(lookup.schema(), consumers[i]);
+                TSOutput peer{requested};
+                const auto publish = [](TSOutput &out, const Value &k, const Value &v, DateTime now) {
+                    auto data = out.data_view();
+                    auto child = data.as_dict().begin_mutation(now).at(k.view());
+                    if (child.schema()->kind == TSTypeKind::TSW)
+                        child.as_window().begin_mutation(now).push(v.view());
+                    else if (child.schema()->kind == TSTypeKind::TSD)
+                        child.as_dict().begin_mutation(now).set(Value{Int{2}}.view(), v.view());
+                    else
+                        REQUIRE(child.indexed_child_at(0).begin_mutation(now).copy_value_from(v.view()));
+                };
+                publish(source, key, value, MIN_ST);
+                publish(peer, lookup, expected, MIN_ST);
+                const auto data = source.view(MIN_ST).binding_for(*requested).data_view();
+                const auto canonical = peer.data_view().current_delta_value();
+                CHECK(data.current_delta_value().equals(canonical));
+                CHECK(canonical.equals(data.current_delta_value()));
+                current_delta_checks::check(data, MIN_ST);
+                CHECK(data.current_delta_value().to_string() == canonical.to_string());
+                CHECK(Value{data.value()}.equals(Value{peer.data_view().value()}));
+                CHECK(Value{data.delta_value(MIN_ST)}.equals(Value{peer.data_view().delta_value(MIN_ST)}));
+                TSInput input{TSInputBuilderFactory::checked_builder_for(*requested, TSEndpointSchema::peered(requested))};
+                auto in = input.view(nullptr, MIN_ST);
+                in.bind_output(source.view(MIN_ST));
+                CHECK(capture_delta(in).equals(Value{peer.data_view().delta_value(MIN_ST)}));
+                CHECK(capture_current_delta(in).equals(Value{canonical}));
+                TSInput sampled{TSInputBuilderFactory::checked_builder_for(*requested, TSEndpointSchema::peered(requested))};
+                const auto later = MIN_ST + MIN_TD;
+                auto rebound = sampled.view(nullptr, later);
+                rebound.bind_output_sampled(source.view(later), later);
+                CHECK(capture_delta(rebound).equals(Value{canonical}));
+                CHECK(capture_current_delta(rebound).equals(Value{canonical}));
+                CHECK(Value{rebound.value()}.equals(Value{peer.data_view().value()}));
+
+                const auto next = later + MIN_TD;
+                publish(source, key, make_key_value<From>(43), next);
+                CHECK_FALSE(data.current_delta_value().equals(peer.data_view().current_delta_value()));
+                publish(peer, lookup, make_key_value<To>(43), next);
+                CHECK(capture_delta(input.view(nullptr, next)).equals(Value{peer.data_view().delta_value(next)}));
+                CHECK(data.current_delta_value().equals(peer.data_view().current_delta_value()));
+                current_delta_checks::check(data, next);
+            }
+        }
+    };
+    check.operator()<Owned<Int>, Int>();
+    check.operator()<Int, Owned<Int>>();
+}
+
 TEST_CASE("Key projections keep enclosing slot lifetime through the removal cycle only",
           "[key_storage_transparency]")
 {
@@ -1726,7 +1796,8 @@ namespace
 {
     enum GrowingRoute : Int
     {
-        Direct, Fixed, SingleRef, ChainedRef, MixedRef, ListField, BundleField, DictValue, Relay
+        Direct, Fixed, SingleRef, ChainedRef, MixedRef, ListField, BundleField, DictValue, Relay,
+        Reordered, ReorderedRef
     };
 
     template <typename Key, bool Dict>
@@ -1737,6 +1808,8 @@ namespace
         using ObservedMixed = UnNamedTSB<Field<"x", TS<Int>>, Field<"items", List>>;
         using Bundle = UnNamedTSB<Field<"items", List>>;
         using RefBundle = UnNamedTSB<Field<"items", REF<List>>>;
+        using RefItems = UnNamedTSB<Field<"x", TS<Int>>, Field<"items", REF<List>>>;
+        using ItemsFirst = UnNamedTSB<Field<"items", List>, Field<"x", TS<Int>>>;
 
         template <typename Shape>
         struct Emit
@@ -1745,7 +1818,8 @@ namespace
             {
                 auto &&list = [&]() -> decltype(auto) {
                     if constexpr (std::same_as<Shape, List>) { return (out); }
-                    else if constexpr (std::same_as<Shape, Mixed>) { return out.template field<"items">(); }
+                    else if constexpr (std::same_as<Shape, Mixed> || std::same_as<Shape, ObservedMixed>)
+                        return out.template field<"items">();
                     else { return out[0]; }
                 }();
                 list.resize(1);
@@ -1764,7 +1838,8 @@ namespace
             {
                 const TimeSeriesReference ref{source.base().bound_output()};
                 if constexpr (std::same_as<Shape, TSL<REF<List>, 1>>) { out[0].set(ref); }
-                else if constexpr (std::same_as<Shape, RefBundle>) { out.template field<"items">().set(ref); }
+                else if constexpr (std::same_as<Shape, RefBundle> || std::same_as<Shape, RefItems>)
+                    out.template field<"items">().set(ref);
                 else if constexpr (std::same_as<Shape, TSD<Int, REF<List>>>)
                 {
                     auto edit = out.begin_mutation(out.evaluation_time());
@@ -1823,9 +1898,21 @@ namespace
                 return wire<typename B::template Read<typename B::ObservedMixed>>(w, ref);
             }
 
+            // Field reordering is resolved by name for erased ports.
+            using ReorderedReader = typename B::template Read<typename B::ItemsFirst>;
+            if (route.value() == Reordered)
+            {
+                auto source = wire<typename A::template Emit<typename A::ObservedMixed>>(w, step);
+                return wire<ReorderedReader>(w, Port<void>{w, source.erased()});
+            }
             auto list = wire<typename A::template Emit<List>>(w, step);
             switch (route.value())
             {
+                case ReorderedRef:
+                {
+                    auto source = wire<typename A::template Designate<List, typename A::RefItems>>(w, list);
+                    return wire<ReorderedReader>(w, Port<void>{w, source.erased()});
+                }
                 case Direct: return wire<Reader>(w, list);
                 case ListField:
                     return wire<FixedReader>(w, wire<typename A::template Designate<List, TSL<REF<List>, 1>>>(w, list));
@@ -1847,14 +1934,28 @@ namespace
     template <typename Key, typename Other, bool Dict>
     void check_growing_edges()
     {
-        for (Int route : {Direct, Fixed, SingleRef, ChainedRef, MixedRef, ListField, BundleField, DictValue, Relay})
+        for (Int route : {Direct, Fixed, SingleRef, ChainedRef, MixedRef, ListField, BundleField, DictValue, Relay,
+                          Reordered, ReorderedRef})
         {
             CAPTURE(route, Dict);
             CHECK_OUTPUT((testing::eval_node<GrowingEdge<Key, Key, Dict>>(values<Int>(1), route)), values<Int>(1));
             CHECK_THROWS_WITH((testing::eval_node<GrowingEdge<Key, Other, Dict>>(values<Int>(1), route)),
-                              Catch::Matchers::ContainsSubstring("wire<T>: unsupported growing-list key layout from '") &&
+                              Catch::Matchers::ContainsSubstring(route == Reordered || route == ReorderedRef
+                                  ? "wire<T>: erased port schema" : "wire<T>: unsupported growing-list key layout from '") &&
                               Catch::Matchers::ContainsSubstring("' to '") &&
                               Catch::Matchers::ContainsSubstring("Owned[int]"));
+        }
+        using A = GrowingShapes<Key, Dict>;
+        using B = GrowingShapes<Other, Dict>;
+        const auto *target = ts_type<typename B::ItemsFirst>();
+        for (const auto *source : {ts_type<typename A::ObservedMixed>(), ts_type<typename A::RefItems>()})
+        {
+            CHECK(TSOutput::binding_compatible(source, *ts_type<typename A::ItemsFirst>()));
+            CHECK_FALSE(TSOutput::binding_compatible(source, *target));
+            auto &registry = TypeRegistry::instance();
+            CHECK_FALSE(TSOutput::binding_compatible(registry.ref(source), *target));
+            CHECK_FALSE(TSOutput::binding_compatible(registry.tsd(scalar_descriptor<Int>::value_meta(), source),
+                                                     *registry.tsd(scalar_descriptor<Int>::value_meta(), target)));
         }
     }
 }

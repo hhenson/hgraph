@@ -10,6 +10,7 @@
 
 #include <hgraph/types/time_series/ts_input/target_link.h>
 
+#include <hgraph/types/metadata/ts_data_plan_factory.h>
 #include <hgraph/types/metadata/ts_data_plan_factory_detail.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/type_realization.h>
@@ -1009,9 +1010,19 @@ namespace hgraph
 
                 live_key_owning_binding     = value_owning_type(key_binding_);
                 live_set_owning_binding     = compact_set_type(live_key_owning_binding);
-                live_element_owning_binding = element_type.schema() == schema->element_ts()
-                    ? value_owning_type(element_layout->value_binding)
-                    : value_owning_type(value_type_for_active_realization(schema->value_schema->element_type));
+                // Use the consumer TS layout for detached values. Its fixed
+                // lists can have unpublished positions, unlike dense arrays
+                // planned from the list's scalar schema alone.
+                if (element_type.schema() == schema->element_ts())
+                    live_element_owning_binding = value_owning_type(element_layout->value_binding);
+                else if (schema->element_ts()->kind == TSTypeKind::TS)
+                    live_element_owning_binding = value_owning_type(value_type_for_active_realization(schema->value_schema->element_type));
+                else
+                {
+                    const auto consumer = TSDataPlanFactory::instance().data_type_for(schema->element_ts()).as_role();
+                    const auto &ops = consumer.ops_ref();
+                    live_element_owning_binding = value_owning_type(ops.layout_impl(ops.context)->value_binding);
+                }
                 live_map_owning_binding     = compact_map_type(live_key_owning_binding, live_element_owning_binding);
 
                 key_set_value_ops             = make_set_value_ops<AdapterSetSurface::Live, true>();

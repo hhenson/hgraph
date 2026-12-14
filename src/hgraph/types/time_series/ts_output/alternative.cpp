@@ -357,7 +357,11 @@ namespace hgraph::detail
                                                       bool allow_dict)
         {
             if (source_schema == nullptr || requested_schema == nullptr) { return false; }
-            if (time_series_schema_equivalent(source_schema, requested_schema)) { return true; }
+            // Reordered bundles reach this point one name-matched field at a
+            // time. Equivalent fields still need the growing-list check. The
+            // equivalent branch of binding_compatible cannot re-enter can_bind.
+            if (time_series_schema_equivalent(source_schema, requested_schema))
+                return TSOutput::binding_compatible(source_schema, *requested_schema);
             if (source_schema->kind == TSTypeKind::REF && requested_schema->kind != TSTypeKind::REF)
             {
                 return is_from_ref_interior_shape(

@@ -810,6 +810,23 @@ namespace hgraph
             return bundle.build();
         }
 
+        // A dictionary may borrow a whole structural child whose scalar
+        // leaves use the producer's storage categories. Read its change
+        // with that layout before assembling the consumer's map entry.
+        [[nodiscard]] Value capture_mapped_delta(const TSInputView &child, bool current)
+        {
+            const auto &data = child.data_view();
+            if (data.valid() && child.schema() != data.schema() && child.schema()->kind != TSTypeKind::TS &&
+                child.schema()->delta_value_schema != data.schema()->delta_value_schema &&
+                time_series_schema_equivalent(child.schema(), data.schema()))
+            {
+                if (current || child.delta_is_sampled_rebind())
+                    return capture_current_data_delta(data, child.evaluation_time());
+                return Value{detail::dictionary_child_view<false>(data)};
+            }
+            return current ? capture_current_delta(child) : capture_delta(child);
+        }
+
         [[nodiscard]] Value capture_current_dict(const TSInputView &input)
         {
             BundleBuilder bundle{canonical_delta_binding(input, "capture_current_delta")};
@@ -826,7 +843,7 @@ namespace hgraph
             const auto dict = input.as_dict();
             for (const auto &[key, child] : dict.valid_items())
             {
-                Value child_delta = capture_current_delta(child);
+                Value child_delta = capture_mapped_delta(child, true);
                 detail::set_projected_item(modified, key_binding, delta_binding, key, child_delta.view());
             }
             SetStorage removed_storage  = removed.build_storage();
@@ -1800,7 +1817,7 @@ namespace hgraph
                 {
                     throw std::logic_error("capture_delta_tsd resolved the wrong child TS schema");
                 }
-                detail::set_projected_item(modified, key_binding, delta_binding, key, capture_delta(child).view());
+                detail::set_projected_item(modified, key_binding, delta_binding, key, capture_mapped_delta(child, false).view());
             }
 
             // No strict removals: a capture reports what happened, and

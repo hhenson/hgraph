@@ -1,6 +1,7 @@
 #pragma once
 
 #include <hgraph/types/time_series/ts_data/key_adapter.h>
+#include <hgraph/types/value/bundle_builder.h>
 #include <hgraph/types/value/value_builder.h>
 
 namespace hgraph::detail
@@ -59,6 +60,90 @@ namespace hgraph::detail
         builder.insert_copy(converted.view.data());
     }
 
+    inline void set_projected_item(MapBuilder &, ValueTypeRef, ValueTypeRef, const ValueView &, const ValueView &);
+
+    // A borrowed child keeps its physical TS layout. When the consumer's
+    // owning value or delta has different scalar wrappers, assemble it
+    // recursively with the child bindings from the destination plan.
+    inline bool assign_projected_value(ValueTypeRef target, void *dst, const ValueView &source)
+    {
+        if (!source.has_value()) { return false; }
+        if (value_owning_type(source.binding()) == target)
+        {
+            source.binding().ops_ref().copy_assign_view(target, dst, source.data());
+            return true;
+        }
+        const auto value = source.concrete();
+        const auto *schema = target.schema();
+        if (!value.has_value() || value.schema()->is_indirect())
+            return schema->is_indirect();
+
+        // Polymorphic scalar handles must retain their concrete descendant.
+        // Only descend through containers, never slice a nominal upcast.
+        if (schema != value.schema() && !schema->is_indirect() && !source.schema()->is_indirect() &&
+            !(schema->is_named_bundle() && value.schema()->is_named_bundle()) &&
+            schema->try_value_kind() == value.schema()->try_value_kind())
+        {
+            switch (schema->value_kind())
+            {
+                case ValueTypeKind::Bundle:
+                case ValueTypeKind::Tuple:
+                {
+                    BundleBuilder fields{target};
+                    const auto values = value.as_indexed_view();
+                    if (fields.size() != values.size()) throw std::invalid_argument("Projected field count mismatch");
+                    for (std::size_t i = 0; i < fields.size(); ++i)
+                    {
+                        const auto type = fields.field_binding(i);
+                        Value::storage_type field{*type.record()};
+                        if (assign_projected_value(type, field.data(), values.at(i)))
+                            fields.set(i, ValueView{type, field.data()});
+                    }
+                    const auto result = fields.build();
+                    target.ops_ref().copy_assign_from(target, dst, result.binding(), result.view().data());
+                    return true;
+                }
+                case ValueTypeKind::Map:
+                {
+                    const auto [key, child] = compact_map_bindings(target);
+                    MapBuilder items{key, child};
+                    for (const auto &[k, v] : value.as_map()) set_projected_item(items, key, child, k, v);
+                    *static_cast<MapStorage *>(dst) = items.build_storage();
+                    return true;
+                }
+                case ValueTypeKind::List:
+                {
+                    const auto values = value.as_list();
+                    const auto &plan = target.checked_plan();
+                    if (plan.is_array())
+                    {
+                        // A count window can be partially filled. The unused
+                        // tail of the fixed owner remains default constructed.
+                        if (values.size() > plan.array_count()) throw std::invalid_argument("Projected list too long");
+                        const auto *ops = checked_value_ops<IndexedValueOps>(target, "projected list");
+                        for (std::size_t i = 0; i < values.size(); ++i)
+                            assign_projected_value(ops->element_binding(ops->context, dst, i),
+                                                   static_cast<std::byte *>(dst) + plan.element_offset(i), values.at(i));
+                        return true;
+                    }
+                    const auto element = compact_element_binding(target);
+                    ListBuilder items{element, *schema};
+                    for (std::size_t i = 0; i < values.size(); ++i)
+                    {
+                        Value::storage_type item{*element.record()};
+                        if (assign_projected_value(element, item.data(), values.at(i))) items.push_back_copy(item.data());
+                        else items.push_back_unset();
+                    }
+                    *static_cast<ListStorage *>(dst) = items.build_storage();
+                    return true;
+                }
+                default: break;
+            }
+        }
+        target.ops_ref().copy_assign_from(target, dst, value.binding(), value.data());
+        return true;
+    }
+
     inline void set_projected_item(MapBuilder &builder, ValueTypeRef key_type, ValueTypeRef value_type,
                                    const ValueView &key, const ValueView &value)
     {
@@ -78,19 +163,8 @@ namespace hgraph::detail
             builder.set_item_copy(key_data, owner.data());
             return;
         }
-        const auto concrete = value.concrete();
-        if (!concrete.has_value() || (concrete.schema()->is_indirect() && !value_type.schema()->is_indirect()))
-        {
-            // An unset handle has no plain payload. Preserve the key without
-            // fabricating a default child.
-            builder.set_item_unset(key_data);
-            return;
-        }
         Value::storage_type stored{*value_type.record()};
-        if (!concrete.schema()->is_indirect())
-        {
-            value_type.ops_ref().copy_assign_from(value_type, stored.data(), concrete.binding(), concrete.data());
-        }
-        builder.set_item_copy(key_data, stored.data());
+        if (assign_projected_value(value_type, stored.data(), value)) builder.set_item_copy(key_data, stored.data());
+        else builder.set_item_unset(key_data);
     }
 }  // namespace hgraph::detail
