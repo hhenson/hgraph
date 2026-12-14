@@ -1,6 +1,8 @@
 #include "current_delta_checks.h"
 #include "../../src/hgraph/types/metadata/detail/ts_data_seams.h"
+#include "../../src/hgraph/types/time_series/ts_data/deferred_publish.h"
 
+#include <hgraph/lib/testing/mock_runtime.h>
 #include <hgraph/runtime/nested_bindings.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/type_realization.h>
@@ -1041,6 +1043,93 @@ TEST_CASE("Peered TSD REF proxies defer reads of a fresh key until the source ti
         REQUIRE(projected.as_set().contains(member.view()));
         REQUIRE(projected.last_modified_time() == now);
     }
+}
+
+TEST_CASE("Peered TSD REF proxies read a written sibling inside a deferred key callback", "[proxy][ref]")
+{
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *set = registry.tss(integer);
+    const auto *plain = registry.tsd(integer, set);
+    const auto *refs = registry.tsd(integer, registry.ref(set));
+
+    NodeTypeMetaData schema;
+    schema.display_name = "deferred_tsd_source";
+    schema.output_schema = plain;
+    schema.node_kind = NodeKind::PullSource;
+    GraphBuilder builder;
+    builder.add_node(NodeBuilder::native(std::move(schema)));
+    testing::MockRootGraph graph{builder};
+    auto node = graph.graph().node_at(0);
+
+    TSOutput references{TSEndpointSchema::peered(refs)};
+    TSOutput result{TSEndpointSchema::peered(plain)};
+    references.view(MIN_DT).bind_forwarding_target(node.output(MIN_DT));
+    result.view(MIN_DT).bind_forwarding_target(references.view(MIN_DT));
+
+    // Runs from the deferred flush, after both keys and the source clock are
+    // recorded but before the sibling's own key relay (hgraph#2172).
+    struct SiblingReader final : Notifiable
+    {
+        TSOutput *result{nullptr};
+        const Value *sibling{nullptr};
+        const Value *member{nullptr};
+        DateTime now{MIN_DT};
+        std::vector<bool> contained;
+        std::vector<DateTime> times;
+        void notify(DateTime) override
+        {
+            // An unbuilt sibling is a failed read, whether it throws or not.
+            try
+            {
+                auto data = result->data_view();
+                auto dict = data.as_dict();
+                auto child = dict.at(sibling->view());
+                contained.push_back(child.as_set().value().as_set().contains(member->view()));
+                times.push_back(child.last_modified_time());
+            }
+            catch (const std::exception &)
+            {
+                contained.push_back(false);
+                times.push_back(MIN_DT);
+            }
+        }
+    };
+
+    const auto now = MIN_ST + MIN_TD;
+    Value first{std::int32_t{1}};
+    Value second{std::int32_t{2}};
+    Value first_member{std::int32_t{41}};
+    Value second_member{std::int32_t{42}};
+    SiblingReader reader;
+    reader.result = &result;
+    reader.sibling = &second;
+    reader.member = &second_member;
+    auto result_data = result.data_view();
+    auto result_dict = result_data.as_dict();
+    auto result_keys = result_dict.key_set().base();
+    result_keys.subscribe_key(first.view(), &reader);
+    auto unsubscribe = make_scope_exit([&] { result_keys.unsubscribe_key(first.view(), &reader); });
+    {
+        detail::DeferredTSDNotificationScope evaluation{node.data(), now};
+        auto output = node.output(now);
+        auto source_dict = output.data_view().as_dict();
+        auto mutation = source_dict.begin_mutation(now);
+        auto first_child = mutation.at(first.view());
+        REQUIRE(first_child.as_set().begin_mutation(now).add(first_member.view()));
+        auto second_child = mutation.at(second.view());
+        REQUIRE(second_child.as_set().begin_mutation(now).add(second_member.view()));
+        REQUIRE(reader.contained.empty());
+    }
+
+    REQUIRE(reader.contained == std::vector<bool>{true});
+    REQUIRE(reader.times == std::vector<DateTime>{now});
+    auto output = result.view(now);
+    REQUIRE(output.modified());
+    auto projected = output.as_dict().at(second.view());
+    REQUIRE(projected.as_set().contains(second_member.view()));
 }
 
 TEST_CASE("TSOutput REF stores TimeSeriesReference as value and delta")

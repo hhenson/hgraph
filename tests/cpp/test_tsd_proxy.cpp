@@ -12,6 +12,7 @@
 #include <hgraph/types/value/value.h>
 #include <hgraph/types/value/value_builder.h>
 #include <hgraph/types/value/mutable_container_ops.h>
+#include <hgraph/util/scope.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -19,6 +20,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -1028,11 +1030,13 @@ TEST_CASE("TSDProxy fresh insert callback may release the proxy", "[proxy][lifet
     {
         std::optional<TSData> *proxy{nullptr};
         std::size_t inserts{0};
+        bool fail{false};
         void on_capacity(std::size_t, std::size_t) override {}
         void on_insert(std::size_t) override
         {
             ++inserts;
             proxy->reset();
+            if (fail) { throw std::runtime_error("injected release-and-throw"); }
         }
         void on_remove(std::size_t) override {}
         void on_erase(std::size_t) override {}
@@ -1044,17 +1048,85 @@ TEST_CASE("TSDProxy fresh insert callback may release the proxy", "[proxy][lifet
         proxy_view.as_dict().key_set().subscribe_slot_observer(&releasing);
     }
 
+    SECTION("the callback returns")
     {
         auto source_view = source.view();
         auto mutation = source_view.as_dict().begin_mutation(t2);
         auto child = mutation.at(key.view());
         REQUIRE(child.begin_mutation(t2).copy_value_from(key.view()));
     }
+    SECTION("the callback throws")
+    {
+        releasing.fail = true;
+        auto source_view = source.view();
+        auto mutation = source_view.as_dict().begin_mutation(t2);
+        REQUIRE_THROWS_AS(mutation.at(key.view()), std::runtime_error);
+    }
     REQUIRE(releasing.inserts == 1);
     REQUIRE_FALSE(proxy.has_value());
     auto source_view = source.view();
     REQUIRE(source_view.observer_count() == 0);
-    REQUIRE(source_view.as_dict().at(key.view()).value().checked_as<std::int32_t>() == 1);
+    REQUIRE(source_view.as_dict().contains(key.view()));
+}
+
+TEST_CASE("TSDProxy builds a fresh key retried in the same tick after its insert callback throws", "[proxy]")
+{
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto source_type = TSDataPlanFactory::instance().data_type_for(tsd);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    TSData source{source_type};
+    TSData proxy{proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()})};
+    Value first{1};
+    Value second{2};
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + TimeDelta{1};
+    auto proxy_view = proxy.view();
+    {
+        auto source_view = source.view();
+        bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, t1);
+    }
+
+    struct ThrowOnce final : SlotObserver
+    {
+        bool armed{false};
+        void on_capacity(std::size_t, std::size_t) override {}
+        void on_insert(std::size_t) override
+        {
+            if (std::exchange(armed, false)) { throw std::runtime_error("injected insert observer failure"); }
+        }
+        void on_remove(std::size_t) override {}
+        void on_erase(std::size_t) override {}
+        void on_clear() override {}
+    } observer;
+    proxy_view.as_dict().key_set().subscribe_slot_observer(&observer);
+    auto detach = make_scope_exit([&] { proxy_view.as_dict().key_set().unsubscribe_slot_observer(&observer); });
+
+    // The first key records t2 on the source root, so the retry below wakes nothing.
+    {
+        auto source_view = source.view();
+        auto mutation = source_view.as_dict().begin_mutation(t2);
+        auto child = mutation.at(first.view());
+        REQUIRE(child.begin_mutation(t2).copy_value_from(first.view()));
+    }
+    observer.armed = true;
+    {
+        auto source_view = source.view();
+        auto mutation = source_view.as_dict().begin_mutation(t2);
+        REQUIRE_THROWS_AS(mutation.at(second.view()), std::runtime_error);
+        // The key is live; the retry finds it and writes the child at t2.
+        auto child = mutation.at(second.view());
+        REQUIRE(child.begin_mutation(t2).copy_value_from(second.view()));
+    }
+
+    proxy_view = proxy.view();
+    auto projected = proxy_view.as_dict().at(second.view());
+    REQUIRE(projected.value().checked_as<std::int32_t>() == 2);
+    REQUIRE(projected.last_modified_time() == t2);
 }
 
 TEST_CASE("TSDProxy insert-owed resurrection survives builder failure and delta rollover")

@@ -512,19 +512,33 @@ key may still show the previous cycle. The proxy therefore marks the new slot
 child in this interval (a downstream proxy subscribing to it from its own
 insert callback, a later slot observer, a nested proxy building from it)
 returns the constructed but unbuilt child; it never builds at a missing or
-stale time (hgraph#2172). The mark clears when the source delivers a concrete
-time: the key relay for that key (the source relays each inserted key, with
-its mutation time, after the slot callback), a whole-key-set replacement, the
-root modification notification, or a successful build. The proxy adopts the
-delivered time into its current lifecycle time, so a read after the key relay
-and before the source root records the cycle builds in the current cycle.
-Each proxy settles its own mark before it relays the key onward, so a nested
-proxy never builds from an upstream child that is still awaiting its time.
+stale time (hgraph#2172). Any concrete time the source then delivers -- a
+key relay (the source relays each inserted key, with its mutation time, after
+the slot callback), a whole-key-set replacement or the root modification
+notification -- settles every mark set before it, as does a successful build
+of the slot. A delivery carries the current mutation time, so it times every
+insert announced before it, including a sibling whose own relay is still
+queued: a node's evaluation defers its output's notifications and the flush
+relays keys one at a time, after every key and value of the evaluation is
+written, and a callback on the first relay must read the second key built. The
+proxy lists the marked slots, so a delivery settles them in time proportional
+to the inserts it times, never a scan per relay. It adopts the delivered time
+into its current lifecycle time, so a read after a relay and before the source
+root records the cycle builds in the current cycle. Each proxy settles before
+it relays the key onward, so a nested proxy never builds from an upstream
+child that is still awaiting its time.
 
-Marking before the callback also keeps the callback last: an insert observer
-may release the proxy it observes (hgraph#2069), so the proxy touches none of
-its state after ``notify_insert`` returns or throws. The key relay likewise
-updates the proxy before relaying to its own key observers.
+Marking before the callback also keeps the callback last on the normal path:
+an insert observer may release the proxy it observes (hgraph#2069), so the
+proxy touches none of its state after ``notify_insert`` returns. If the
+callback throws, the source insert ends before its key relay, and a same-time
+retry of the key (``at`` finds it live, and the root has already recorded the
+time) delivers nothing. A proxy that survived the callback therefore clears
+that slot's mark before the exception propagates, and a later read builds it
+at the current lifecycle time. The proxy learns whether it survived from a
+stack record of the dispatch that its destructor marks dead; a released proxy
+is not touched. The key relay likewise updates the proxy before relaying to
+its own key observers.
 
 For the to-``REF`` alternative, the builder creates a
 ``TimeSeriesReference`` only when the proxy child is the ``REF`` leaf.
@@ -789,8 +803,8 @@ same evaluation time remain visible, including after restarting iteration.
 
 Structural callbacks index pending builds, identity rechecks and fresh
 inserts awaiting a source time in one slot-keyed table with independent
-flags. A key relay clears its own slot's awaiting flag with one lookup; a root
-notification or key-set replacement clears every awaiting flag. A source wake retries
+flags. The awaiting slots are also listed in insertion order; any source
+delivery clears their flags and empties the list. A source wake retries
 only those pending live slots and visits the source's modified slots. A
 successful build removes its pending entry; a failure retains it. Eager
 resurrection retains an identity recheck until the next source wake, since a

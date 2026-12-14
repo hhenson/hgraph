@@ -1595,7 +1595,7 @@ namespace hgraph
     void TSDProxySlotSync::key_modified(const ValueView &key, DateTime modified_time)
     {
         if (owner_->source_suspended_) { return; }
-        owner_->on_source_key_modified(key, modified_time);
+        owner_->settle_awaiting_inserts(modified_time);
         owner_->key_set_tracking().observers.notify_key(key, modified_time);
     }
 
@@ -1650,6 +1650,8 @@ namespace hgraph
 
     TSDProxy::~TSDProxy()
     {
+        for (auto *dispatch = insert_dispatch_; dispatch != nullptr; dispatch = dispatch->outer)
+            dispatch->alive = false;
         unsubscribe_source(false);
     }
 
@@ -1703,6 +1705,7 @@ namespace hgraph
             if (element_type_ && has_constructed_children()) on_slots_cleared();
             else values_.destroy_all();
             pending_slots_.clear();
+            awaiting_slots_.clear();
             self_type_             = self_type;
             element_type_          = element_type;
             source_storage_        = TSDDataStorageRef{source.base().storage_ref(), TSTypeKind::TSD};
@@ -1803,10 +1806,30 @@ namespace hgraph
         // The source announces a slot before it records the mutation time, so
         // no clock here is known to be current: the first key has none, and a
         // later one may still show the previous cycle. Reads expose the unbuilt
-        // child until the source delivers a time (hgraph#2172). Set before the
-        // callback, which may release this proxy: nothing may follow it.
+        // child until the source delivers a time (hgraph#2172).
         pending_slots_[slot] |= AwaitingSourceTime;
-        slot_observers_.notify_insert(slot);
+        awaiting_slots_.push_back(slot);
+
+        // An observer may release this proxy (hgraph#2069): only the stack
+        // record says whether it survived. A throw ends the source insert
+        // before its key relay, so a surviving proxy stops awaiting the time
+        // it would have carried; a same-time retry then builds on read.
+        InsertDispatch dispatch{.alive = true, .outer = insert_dispatch_};
+        insert_dispatch_ = &dispatch;
+        try
+        {
+            slot_observers_.notify_insert(slot);
+        }
+        catch (...)
+        {
+            if (dispatch.alive)
+            {
+                insert_dispatch_ = dispatch.outer;
+                clear_pending(slot, AwaitingSourceTime);
+            }
+            throw;
+        }
+        if (dispatch.alive) { insert_dispatch_ = dispatch.outer; }
     }
 
     void TSDProxy::on_slot_removed(std::size_t slot)
@@ -1854,6 +1877,7 @@ namespace hgraph
             return;
         }
         pending_slots_.clear();
+        awaiting_slots_.clear();
         source_children_.clear();
         for (std::size_t slot = 0; slot < values_.slot_capacity(); ++slot)
         {
@@ -1888,27 +1912,16 @@ namespace hgraph
         if (built(modified_time) && modified_time > source_time_) { source_time_ = modified_time; }
     }
 
-    void TSDProxy::on_source_key_modified(const ValueView &key, DateTime modified_time)
-    {
-        if (!built(modified_time)) { return; }
-        adopt_source_time(modified_time);
-        // The source relays a key after its slot callback, with the mutation
-        // time: that key's insert is now timed.
-        if (pending_slots_.empty() || !source_storage_.valid()) { return; }
-        const auto slot = source_dict().find_slot(key);
-        if (slot != TS_DATA_NO_CHILD_ID) { clear_pending(slot, AwaitingSourceTime); }
-    }
-
     void TSDProxy::settle_awaiting_inserts(DateTime modified_time)
     {
         if (!built(modified_time)) { return; }
         adopt_source_time(modified_time);
-        for (auto entry = pending_slots_.begin(); entry != pending_slots_.end();)
-        {
-            entry->second = static_cast<std::uint8_t>(entry->second & ~AwaitingSourceTime);
-            if (entry->second == 0) { entry = pending_slots_.erase(entry); }
-            else { ++entry; }
-        }
+        // Deliveries carry the current mutation time and none precedes the
+        // cycle it times, so one delivery times every insert announced before
+        // it - including a sibling whose own key relay is still queued in a
+        // deferred flush. Each slot is listed once per insert.
+        for (const auto slot : awaiting_slots_) { clear_pending(slot, AwaitingSourceTime); }
+        awaiting_slots_.clear();
     }
 
     void TSDProxy::on_source_modified(DateTime modified_time)
@@ -2227,6 +2240,7 @@ namespace hgraph
         values_.destroy_all();
         std::ranges::fill(built_times_, MIN_DT);
         pending_slots_.clear();
+        awaiting_slots_.clear();
         suspended_slots_.clear();
         source_suspended_ = false;
         updated_window_ = MIN_DT;

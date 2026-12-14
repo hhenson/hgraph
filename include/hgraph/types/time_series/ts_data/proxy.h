@@ -164,8 +164,8 @@ namespace hgraph
         void on_slot_erased(std::size_t slot);
         void on_slots_cleared();
         void on_source_modified(DateTime modified_time);
-        void on_source_key_modified(const ValueView &key, DateTime modified_time);
-        /** The source delivered ``modified_time`` for every key: time each awaiting insert. */
+        /** The source delivered a concrete time: every insert announced
+            before it belongs to that cycle, so none is awaiting any longer. */
         void settle_awaiting_inserts(DateTime modified_time);
         void on_source_invalidated(const TSDataTracking *source) noexcept;
         /** Record a concrete time the source delivered; see ``AwaitingSourceTime``. */
@@ -189,7 +189,9 @@ namespace hgraph
         [[nodiscard]] std::size_t next_updated_child(std::size_t previous) const noexcept;
         /** ``AwaitingSourceTime``: a fresh insert whose source has not yet
             delivered a concrete time since the slot callback. Reads expose the
-            unbuilt child instead of building it at a missing or stale time. */
+            unbuilt child instead of building it at a missing or stale time.
+            ``awaiting_slots_`` lists these slots so a delivery settles them in
+            time proportional to the inserts it times. */
         enum PendingSlot : std::uint8_t { BuildPending = 1, RecheckPending = 2, AwaitingSourceTime = 4 };
         [[nodiscard]] bool has_pending(std::size_t slot, PendingSlot flag) const noexcept;
         void clear_pending(std::size_t slot, std::uint8_t flags) noexcept;
@@ -204,6 +206,15 @@ namespace hgraph
         std::vector<DateTime>         built_times_{};
         ankerl::unordered_dense::map<std::size_t, std::uint8_t> pending_slots_{};
         std::vector<std::unique_ptr<SourceChildNotifier>> source_children_{};
+        std::vector<std::size_t>      awaiting_slots_{};
+        /** Stack record of an insert dispatch; the destructor clears ``alive``
+            so the dispatch can tell whether an observer released this proxy. */
+        struct InsertDispatch
+        {
+            bool            alive{true};
+            InsertDispatch *outer{nullptr};
+        };
+        InsertDispatch               *insert_dispatch_{nullptr};
         DateTime                      updated_window_{MIN_DT};   // lazy delta-window roll
         // Newest concrete time the source delivered through a key relay or
         // root notification; part of the current lifecycle time.
