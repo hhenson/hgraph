@@ -1874,4 +1874,28 @@ TEST_CASE("Runtime binding refuses growing-list key conversions through a REF", 
     TSOutput source{ts_type<From>()};
     CHECK_FALSE(TSOutput::binding_compatible(source.schema(), *ts_type<To>()));
     CHECK_THROWS_AS(source.view().binding_for(*ts_type<To>()), std::invalid_argument);
+
+    // A REF inside the growing list also has a common token layout.
+    using InnerFrom = TSL<REF<TSD<Owned<Int>, TS<Int>>>>;
+    using InnerTo = TSL<REF<TSD<Int, TS<Int>>>>;
+    TSOutput inner{ts_type<InnerFrom>()};
+    CHECK_FALSE(TSOutput::binding_compatible(inner.schema(), *ts_type<InnerTo>()));
+    CHECK_FALSE(TSOutput::binding_compatible(inner.schema(), *ts_type<TSL<TSD<Int, TS<Int>>>>()));
+    CHECK_THROWS_AS(inner.checkpoint_binding_for(inner.view(), *ts_type<InnerTo>()), std::invalid_argument);
+}
+
+TEST_CASE("Direct REF borrows tolerate a bundle named like the dereferenced target", "[key_storage_transparency]")
+{
+    auto &registry = TypeRegistry::instance();
+    const auto *quote = registry.tsb("KeyStorageQuote", {{"px", ts_type<REF<TS<Int>>>()}});
+    const auto *other = registry.tsb("KeyStorageQuote_deref", {{"other", ts_type<TS<Int>>()}});
+    REQUIRE(other != quote);
+    TSOutput source{registry.ref(quote)};
+    const auto &requested = *ts_type<REF<UnNamedTSB<Field<"px", REF<TS<Int>>>>>>();
+    const auto view = source.view();
+    REQUIRE(TSOutput::binding_compatible(source.schema(), requested));
+    CHECK(view.binding_for(requested).same_as(view.handle()));
+    CHECK(source.checkpoint_binding_for(view, requested).same_as(view.handle()));
+    CHECK_THROWS_WITH(source.restore_checkpoint_alternative(view, requested, {}, MIN_DT),
+                      "checkpoint adapter restore requires a schema adaptation");
 }
