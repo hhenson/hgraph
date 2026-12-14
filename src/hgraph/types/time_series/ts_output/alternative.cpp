@@ -2,6 +2,7 @@
 #include "from_ref_descriptor.h"
 #include "nullable.h"
 #include "../ts_data/ownership.h"
+#include "../ts_input/target_link_ops.h"
 #include <hgraph/types/time_series/ts_output/alternative.h>
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/util/scope.h>
@@ -1297,27 +1298,13 @@ namespace hgraph::detail
             apply_output_to_from_ref_data(*plan.endpoint, target, source_view, modified_time);
         }
 
-        // A value proxy owns its children but delegates membership and slot
-        // traversal to its source, which may itself be another proxy.
-        [[nodiscard]] bool slot_answers_from_link(const TSDataView &data) noexcept
-        {
-            auto current = data.borrowed_ref();
-            while (current.valid())
-            {
-                if (target_link_storage(current) != nullptr) { return true; }
-                if (current.storage_type().plan() != &MemoryUtils::plan_for<TSDProxy>()) { return false; }
-                current = static_cast<const TSDProxy *>(current.data())->source_view();
-            }
-            return false;
-        }
-
         void check_proxy_key_projection(const TSDataView &target, const TSOutputView &source)
         {
             // Match TSDProxy::bind's decision to adapt keys. A value-only
             // projection can still read slot-store children of a linked TSD.
             if (source.bound() &&
                 target.as_dict().layout().key_binding != source.data_view().as_dict().layout().key_binding &&
-                (source.forwarding() || slot_answers_from_link(source.data_view())))
+                (source.forwarding() || slot_source_link(source.data_view()) != nullptr))
             {
                 throw std::invalid_argument("Cannot project keys from forwarding output '" +
                                             std::string{source.schema()->name()} + "' to '" +
@@ -2253,7 +2240,7 @@ namespace hgraph::detail
     {
         // A sampled link can report removals in its previous producer's slot
         // space. A key projection needs a single slot store for the whole tick.
-        if (source.forwarding() || slot_answers_from_link(source.data_view()))
+        if (source.forwarding() || slot_source_link(source.data_view()) != nullptr)
         {
             throw std::invalid_argument("Cannot project keys from forwarding output '" +
                                         std::string{source.schema()->name()} + "' to '" +

@@ -1353,6 +1353,87 @@ TEST_CASE("Cross-layout forwarding cannot hide a cycle or replace the previous t
     check(ts_type<TSD<Int, TS<Int>>>(), ts_type<TSD<Owned<Int>, TS<Int>>>());
 }
 
+TEST_CASE("Dictionary value proxies cannot hide forwarding cycles", "[key_storage_transparency]")
+{
+    const auto *plain = ts_type<TSD<Int, TSS<Int>>>();
+    const auto *wrapped = ts_type<TSD<Int, TSS<Owned<Int>>>>();
+    const auto endpoint = TSEndpointSchema::peered(plain);
+    TSOutput first{plain}, second{wrapped};
+    TSOutput left{endpoint}, right{TSEndpointSchema::peered(wrapped)};
+    auto x = left.view(MIN_DT);
+    auto y = right.view(MIN_DT);
+    x.bind_forwarding_target(first.view(MIN_DT));
+    y.bind_forwarding_target(second.view(MIN_DT));
+    const auto original = x.forwarding_target();
+    const auto cycle = Catch::Matchers::ContainsSubstring("forwarding output cycle");
+    const auto check_route = [&](const TSOutputView &source) {
+        REQUIRE(source.forwarding_target().same_as(original));
+        const auto data = first.data_view();
+        CHECK(source.data_view().as_dict().slot_capacity() == data.as_dict().slot_capacity());
+        const auto now = MIN_ST + MIN_TD;
+        const Value key{Int{1}};
+        auto producer = first.view(now);
+        auto child = producer.as_dict().begin_mutation(now).at(key.view());
+        REQUIRE(child.as_set().begin_mutation(now).add(Value{Int{10}}.view()));
+        const auto observed = right.data_view();
+        const auto item = observed.as_dict().at(key.view());
+        CHECK(item.as_set().contains(make_key_value<Owned<Int>>(10).view()));
+    };
+
+    SECTION("One-way projection")
+    {
+        y.bind_forwarding_target(x);
+        check_route(x);
+    }
+    SECTION("Ordinary bind with no registered follower")
+    {
+        y.bind_forwarding_target(x);
+        const auto observers = y.data_view().observer_count();
+        REQUIRE_THROWS_WITH(x.bind_forwarding_target(y), cycle);
+        CHECK(y.data_view().observer_count() == observers);
+        check_route(x);
+    }
+    SECTION("Sampled bind with no registered follower")
+    {
+        y.bind_forwarding_target(x);
+        REQUIRE_THROWS_WITH(left.view(MIN_ST).bind_forwarding_target_sampled(right.view(MIN_ST)), cycle);
+        check_route(x);
+    }
+    SECTION("Restore into a fresh endpoint already observed through a proxy")
+    {
+        TSOutput fresh{endpoint};
+        auto restored = fresh.view(MIN_ST);
+        y.bind_forwarding_target(restored);
+        const auto previous = y.forwarding_target();
+        REQUIRE_THROWS_WITH(restored.restore_checkpoint_forwarding(y, x.checkpoint_forwarding()), cycle);
+        CHECK_FALSE(restored.forwarding_bound());
+        CHECK(y.forwarding_target().same_as(previous));
+        restored.restore_checkpoint_forwarding(first.view(MIN_ST), x.checkpoint_forwarding());
+        check_route(restored);
+    }
+    SECTION("A same-layout bind can also close a path through proxies")
+    {
+        TSOutput relay{endpoint};
+        auto z = relay.view(MIN_DT);
+        y.bind_forwarding_target(x);
+        z.bind_forwarding_target(y);
+        const auto previous = z.forwarding_target();
+        REQUIRE_THROWS_WITH(x.bind_forwarding_target(z), cycle);
+        REQUIRE(x.forwarding_target().same_as(original));
+        CHECK(z.forwarding_target().same_as(previous));
+        CHECK(z.data_view().as_dict().slot_capacity() == x.data_view().as_dict().slot_capacity());
+    }
+    SECTION("A proxy can lead back through a registered follower")
+    {
+        TSOutput relay{endpoint};
+        auto z = relay.view(MIN_DT);
+        z.bind_forwarding_target(x);
+        y.bind_forwarding_target(z);
+        REQUIRE_THROWS_WITH(x.bind_forwarding_target(y), cycle);
+        check_route(x);
+    }
+}
+
 TEST_CASE("Sampled set switch refuses a projection before it can lose removals", "[key_storage_transparency]")
 {
     const auto *schema = ts_type<TSS<Owned<Int>>>();
