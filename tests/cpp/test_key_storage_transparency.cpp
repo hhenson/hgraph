@@ -1490,7 +1490,8 @@ TEST_CASE("Dictionary proxies refuse key projections over forwarding links", "[k
 
         const auto data = from.binding_for(*ts_type<Requested>()).data_view();
         const auto item = data.as_dict().at(make_key_value<Owned<Int>>(1).view());
-        const auto &ref = item.value().checked_as<TimeSeriesReference>();
+        const auto value = item.value();
+        const auto &ref = value.checked_as<TimeSeriesReference>();
         CHECK(ref.target_output().view(MIN_ST).value().checked_as<Int>() == 42);
     }
 }
