@@ -1783,7 +1783,7 @@ namespace hgraph
             // with the source's once-per-time wake already consumed by removal.
             detail::stop_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
             if (child_refresh_ == TSDProxyChildRefresh::OnChildTick) { pending_slots_[slot] |= RecheckPending; }
-            static_cast<void>(retry_pending_child_at_slot(slot, modified_time));
+            static_cast<void>(retry_pending_child_at_slot(slot, modified_time, true));
             mark_modified(modified_time);
             return;
         }
@@ -1985,7 +1985,7 @@ namespace hgraph
                     refresh_stale_child(slot);
                     clear_pending(slot, BuildPending);
                 }
-                else { static_cast<void>(retry_pending_child_at_slot(slot, modified_time)); }
+                else if (!retry_pending_child_at_slot(slot, modified_time)) { continue; }
                 touched = true;
             }
         }
@@ -2020,14 +2020,9 @@ namespace hgraph
             }
 
             const auto state = slot < built_times_.size() ? built_times_[slot] : MIN_DT;
-            // An upstream replay can tick while rebuilding its retained
-            // child, before it sends us the insert. Removal cleared the
-            // pending flags. Only the insert can start a new build.
-            if (pending_owed(state) && !has_pending(slot, BuildPending)) { continue; }
             if (pending_announced(state) || pending_owed(state))
             {
-                static_cast<void>(retry_pending_child_at_slot(slot, modified_time));
-                touched = true;
+                if (retry_pending_child_at_slot(slot, modified_time)) { touched = true; }
                 continue;
             }
             if (!built(state)) { throw std::logic_error("TSDProxy child has an invalid build stamp"); }
@@ -2317,8 +2312,7 @@ namespace hgraph
                 const auto state = slot < built_times_.size() ? built_times_[slot] : MIN_DT;
                 if (pending_announced(state) || pending_owed(state))
                 {
-                    static_cast<void>(retry_pending_child_at_slot(slot, modified_time));
-                    changed = true;
+                    if (retry_pending_child_at_slot(slot, modified_time)) { changed = true; }
                 }
                 else if (!built(state)) { throw std::logic_error("TSDProxy child has an invalid build stamp"); }
                 continue;
@@ -2364,7 +2358,7 @@ namespace hgraph
         detail::attach_owned_ts_data_parents(target.borrowed_ref());
     }
 
-    bool TSDProxy::retry_pending_child_at_slot(std::size_t slot, DateTime modified_time)
+    bool TSDProxy::retry_pending_child_at_slot(std::size_t slot, DateTime modified_time, bool from_insert)
     {
         if (!has_child(slot) || value_ops_ == nullptr || !source_available())
         {
@@ -2381,8 +2375,31 @@ namespace hgraph
             throw std::logic_error("TSDProxy child has an invalid pending build stamp");
         }
 
+        if (owes_insert && !from_insert)
+        {
+            // Reads, root ticks and same-source sync may retry a missed or
+            // failed insert. Only the slot callback can take a replay step
+            // still owed here or upstream in this slot-aligned proxy chain.
+            const auto *proxy = this;
+            while (true)
+            {
+                if (proxy->has_pending(slot, BuildingInsert) ||
+                    (slot < proxy->suspended_slots_.size() &&
+                     proxy->suspended_slots_[slot].state == SuspendedSlot::State::Removed))
+                    return false;
+                // Once a proxy has announced this child, earlier links in
+                // the chain cannot still owe us its insert.
+                if (slot >= proxy->built_times_.size() || !pending_owed(proxy->built_times_[slot])) { break; }
+                const auto &source = proxy->source_storage_;
+                if (!source.valid() || source.storage_type().plan() != &MemoryUtils::plan_for<TSDProxy>()) { break; }
+                proxy = &proxy_storage(source.data());
+            }
+        }
+
         require_concrete_build_time(modified_time);
-        pending_slots_[slot] |= BuildPending;
+        auto &flags = pending_slots_[slot];
+        flags |= BuildPending;
+        if (owes_insert) { flags |= BuildingInsert; }
         refresh_child_at_slot(slot, modified_time);
         if (owes_insert) { slot_observers_.notify_insert(slot); }
         return true;
@@ -2423,6 +2440,7 @@ namespace hgraph
             value_ops_->build(*this, slot, target, source_child_at_slot(slot), modified_time,
                               value_builder_context_);
         }, [&] {
+            clear_pending(slot, BuildingInsert);
             pending_slots_[slot] |= BuildPending;
         });
         stamp_built(slot, modified_time);
@@ -2436,7 +2454,7 @@ namespace hgraph
         // for the initial bind, so this only defends against a stale call.
         if (built_times_.size() <= slot) { built_times_.resize(slot + 1, MIN_DT); }
         built_times_[slot] = modified_time;
-        clear_pending(slot, BuildPending | AwaitingSourceTime);
+        clear_pending(slot, BuildPending | AwaitingSourceTime | BuildingInsert);
     }
 
     bool TSDProxy::has_constructed_children() const noexcept
@@ -2501,13 +2519,10 @@ namespace hgraph
         if (!source_child.valid()) { return; }
         auto *self = const_cast<TSDProxy *>(this);
         auto built_time = slot < built_times_.size() ? built_times_[slot] : MIN_DT;
-        // As in on_source_modified, a downstream reader must wait for the
-        // insert. A failed insert already has BuildPending and can retry.
-        if (pending_owed(built_time) && !has_pending(slot, BuildPending)) { return; }
         if (pending_announced(built_time) && has_pending(slot, AwaitingSourceTime)) { return; }
         if (pending_announced(built_time) || pending_owed(built_time))
         {
-            static_cast<void>(self->retry_pending_child_at_slot(slot, current_lifecycle_time(slot)));
+            if (!self->retry_pending_child_at_slot(slot, current_lifecycle_time(slot))) { return; }
             built_time = built_times_[slot];
         }
         if (!built(built_time)) { throw std::logic_error("TSDProxy child has an invalid build stamp"); }
@@ -2639,13 +2654,16 @@ namespace hgraph
     {
         if (!subscribed_ || !source_storage_.valid() || source_suspended_) { return; }
         const bool snapshot_taken = fallback_on_exception(false, [&] {
-            // A child whose insert was never announced is dropped without a
-            // notification; the resume announces the slot as it then is.
+            // Drop unannounced initial builds. A removed snapshot child was
+            // already published and must remain readable until its replay.
             auto dict = source_dict();
             for (std::size_t slot = 0; slot < values_.slot_capacity(); ++slot)
             {
                 if (!values_.has_slot(slot) || slot >= dict.slot_capacity() || !dict.slot_live(slot) ||
                     slot >= built_times_.size() || !pending_owed(built_times_[slot]))
+                    continue;
+                if (keep_snapshot && slot < suspended_slots_.size() &&
+                    suspended_slots_[slot].state == SuspendedSlot::State::Removed)
                     continue;
                 detail::invalidate_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
                 values_.destroy_at(slot);
@@ -2766,9 +2784,14 @@ namespace hgraph
                 }
                 else if (state == State::Removed && live)
                 {
+                    // The stamp commits the build before dispatch. A throwing
+                    // observer owns its retry; never announce our insert again.
+                    auto record_insert = make_scope_exit([&]() noexcept {
+                        if (slot >= built_times_.size() || !built(built_times_[slot])) { return; }
+                        entry.state = State::Live;
+                        changed = true;
+                    });
                     on_slot_inserted(slot, true);
-                    entry.state = State::Live;
-                    changed = true;
                     continue;
                 }
                 else { continue; }

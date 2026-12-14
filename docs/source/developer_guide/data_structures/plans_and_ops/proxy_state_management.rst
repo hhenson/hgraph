@@ -556,10 +556,18 @@ Replay owns each retained child's insert (hgraph#2177). Its snapshot entry
 stays removed until the insert callback returns. A read before that slot's
 turn or during its build sees the child as it stands, without rebuilding it
 or announcing the insert. The builder's write can wake a downstream proxy
-before the insert arrives. Removal cleared that proxy's ``BuildPending``
-flag, so both reads and source ticks leave the downstream child alone until
-the insert sets the flag. A failed build keeps the flag for retry. Release
-from callbacks other than a live fresh insert is tracked in hgraph#2176.
+before the insert arrives. Reads, source ticks and same-source synchronisation
+wait while a proxy in the source chain owes that replay step or is building
+the insert. The slot callback itself can proceed. A missed live callback
+leaves neither condition in effect, so a later read or tick can recover it.
+
+If the builder throws, the proxy clears ``BuildingInsert`` and keeps
+``BuildPending`` for retry. An interrupted replay retains the failed child
+and the siblings it has yet to visit. If a downstream builder throws during
+insert dispatch, the upstream build has already committed. The upstream
+snapshot records that step as live and the downstream proxy retries its own
+build without a second upstream insert. Release from callbacks other than a
+live fresh insert is tracked in hgraph#2176.
 
 For the to-``REF`` alternative, the builder creates a
 ``TimeSeriesReference`` only when the proxy child is the ``REF`` leaf.

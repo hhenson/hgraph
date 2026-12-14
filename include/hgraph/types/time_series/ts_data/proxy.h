@@ -187,7 +187,7 @@ namespace hgraph
         void unsubscribe_source(bool strict = true) noexcept;
         void sync_from_source(DateTime modified_time, bool force_modified);
         void construct_child_at_slot(std::size_t slot);
-        bool retry_pending_child_at_slot(std::size_t slot, DateTime modified_time);
+        bool retry_pending_child_at_slot(std::size_t slot, DateTime modified_time, bool from_insert = false);
         [[nodiscard]] DateTime current_lifecycle_time(std::size_t slot) const;
         void refresh_child_at_slot(std::size_t slot, DateTime modified_time);
         void stamp_built(std::size_t slot, DateTime modified_time);
@@ -200,7 +200,9 @@ namespace hgraph
             unbuilt child instead of building it at a missing or stale time.
             ``awaiting_slots_`` lists these slots so a delivery settles them in
             time proportional to the inserts it times. */
-        enum PendingSlot : std::uint8_t { BuildPending = 1, RecheckPending = 2, AwaitingSourceTime = 4, AwaitingListed = 8 };
+        enum PendingSlot : std::uint8_t {
+            BuildPending = 1, RecheckPending = 2, AwaitingSourceTime = 4, AwaitingListed = 8, BuildingInsert = 16
+        };
         [[nodiscard]] bool has_pending(std::size_t slot, PendingSlot flag) const noexcept;
         void clear_pending(std::size_t slot, std::uint8_t flags) noexcept;
         /** Drop every pending flag of ``slot`` (its source slot left). */
