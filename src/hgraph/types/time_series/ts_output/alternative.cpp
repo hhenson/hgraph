@@ -1927,7 +1927,8 @@ namespace hgraph::detail
             for (std::size_t i = 0; i < plan.children.size(); ++i)
             {
                 auto child_source = source.bound()
-                    ? output_child_view(source, *plan.schema.schema(), i) : TSOutputView{};
+                    ? output_child_view(source, *plan.schema.schema(), plan.children[i].source_index)
+                    : TSOutputView{};
                 restore_from_ref_output(plan.children[i], endpoint_child_view(target, i), child_source,
                                         image.children[i]);
             }
@@ -1961,7 +1962,7 @@ namespace hgraph::detail
             for (std::size_t i = 0; i < plan.children.size(); ++i)
             {
                 restore_from_ref_reference(plan.children[i], endpoint_child_view(target, i),
-                                           reference[i], image.children[i], time);
+                                           reference[plan.children[i].source_index], image.children[i], time);
             }
             restore_adapter_clock(target, image.last_modified_time);
         }
