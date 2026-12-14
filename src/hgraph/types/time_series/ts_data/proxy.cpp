@@ -555,7 +555,8 @@ namespace hgraph
                 MapBuilder builder{key_binding, value_binding};
                 for (const auto [key, value] : map_kv_range<Surface>(context, memory))
                 {
-                    detail::set_projected_item(builder, key_binding, value_binding, key, value);
+                    detail::set_projected_item(builder, key_binding, value_binding, key, value,
+                                               ctx(context)->schema->element_ts());
                 }
                 return builder.build_storage();
             }

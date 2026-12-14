@@ -1448,6 +1448,96 @@ TEST_CASE("Adapted dictionary materializes structured children in the consumer l
     check.operator()<Int, Owned<Int>>();
 }
 
+TEST_CASE("Adapted dictionary current deltas preserve projected presence for empty nested handles",
+          "[key_storage_transparency]")
+{
+    const auto check = []<typename From, typename To>() {
+        using Source = TSD<Owned<Int>, UnNamedTSB<Field<"x", TS<From>>>>;
+        using Target = TSD<Int, UnNamedTSB<Field<"x", TS<To>>>>;
+        TSOutput source{ts_type<Source>()};
+        const auto key = make_key_value<Owned<Int>>(1);
+        const Value empty{make_key_value<From>(1).binding()};
+        auto from = source.data_view();
+        auto child = from.as_dict().begin_mutation(MIN_ST).at(key.view());
+        REQUIRE(child.indexed_child_at(0).begin_mutation(MIN_ST).copy_value_from(empty.view()));
+        const auto data = source.view(MIN_ST).binding_for(*ts_type<Target>()).data_view();
+        current_delta_checks::check(data, MIN_ST);
+        const auto borrowed = data.current_delta_value();
+        const Value copy{borrowed};
+        const auto field = copy.view().as_bundle().at(1).as_map().at(Value{Int{1}}.view()).as_indexed_view().at(0);
+        CHECK(field.has_value() == scalar_descriptor<To>::value_meta()->is_indirect());
+        CHECK(borrowed.equals(copy.view()));
+        CHECK(copy.view().equals(borrowed));
+        CHECK(borrowed.hash() == copy.hash());
+        for (const auto &view : {data.value(), data.delta_value(MIN_ST)})
+        {
+            const Value detached{view};
+            CHECK(view.equals(detached.view()));
+            CHECK(detached.view().equals(view));
+            CHECK(view.hash() == detached.hash());
+        }
+    };
+    check.operator()<Owned<Int>, Int>();
+    check.operator()<SharedKeyBundle, KeyBundle>();
+    check.operator()<OwnedKeyBundle, SharedKeyBundle>();
+    check.operator()<SharedKeyBundle, OwnedKeyBundle>();
+}
+
+TEST_CASE("Adapted dictionaries reject empty window samples before plain capture or replay",
+          "[key_storage_transparency]")
+{
+    const auto key = make_key_value<Owned<Int>>(1);
+    const Value empty{key.binding()};
+    auto *target = ts_type<TSD<Int, TSW<Int, 2, 1>>>();
+    auto *producer = ts_type<TSD<Owned<Int>, TSW<Owned<Int>, 2, 1>>>();
+    SECTION("count window") {}
+    SECTION("duration window")
+    {
+        auto &registry = TypeRegistry::instance();
+        const auto duration = [&](const TSValueTypeMetaData *dict) {
+            return registry.tsd(dict->key_type(), registry.tsw_duration(dict->element_ts()->value_type, MIN_TD * 2));
+        };
+        target = duration(target);
+        producer = duration(producer);
+    }
+    TSOutput source{producer};
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*target, TSEndpointSchema::peered(target))};
+    auto in = input.view(nullptr, MIN_ST);
+    in.bind_output(source.view(MIN_ST));
+    auto from = source.data_view();
+    auto child = from.as_dict().begin_mutation(MIN_ST).at(key.view());
+    child.as_window().begin_mutation(MIN_ST).push(empty.view());
+    const auto data = source.view(MIN_ST).binding_for(*target).data_view();
+    CHECK_THROWS_AS(Value{data.value()}, std::invalid_argument);
+    CHECK_THROWS_AS(Value{data.delta_value(MIN_ST)}, std::invalid_argument);
+    CHECK_THROWS_AS(Value{data.current_delta_value()}, std::invalid_argument);
+    CHECK_THROWS_AS(capture_delta(in), std::invalid_argument);
+    CHECK_THROWS_AS(capture_current_delta(in), std::invalid_argument);
+    TSInput sampled{TSInputBuilderFactory::checked_builder_for(*target, TSEndpointSchema::peered(target))};
+    const auto later = MIN_ST + MIN_TD;
+    auto held = sampled.view(nullptr, later);
+    held.bind_output_sampled(source.view(later), later);
+    CHECK_THROWS_AS(capture_delta(held), std::invalid_argument);
+    CHECK_THROWS_AS(Value{held.value()}, std::invalid_argument);
+
+    // A subsequent representable change still captures and replays.
+    const auto next = later + MIN_TD;
+    child.as_window().begin_mutation(next).push(make_key_value<Owned<Int>>(42).view());
+    const auto change = capture_delta(input.view(nullptr, next));
+    TSOutput replay{target};
+    auto out = replay.view(next);
+    apply_delta(out, change.view());
+    CHECK(out.as_dict().at(Value{Int{1}}.view()).value().as_list().at(0).checked_as<Int>() == 42);
+    CHECK_THROWS_AS(capture_current_delta(input.view(nullptr, next)), std::invalid_argument);
+    const auto eviction = next + MIN_TD;
+    child.as_window().begin_mutation(eviction).push(make_key_value<Owned<Int>>(43).view());
+    CHECK_THROWS_AS(capture_delta(input.view(nullptr, eviction)), std::invalid_argument);
+    const auto snapshot = capture_current_delta(input.view(nullptr, eviction));
+    auto restored = replay.view(eviction);
+    apply_delta(restored, snapshot.view());
+    CHECK(restored.as_dict().at(Value{Int{1}}.view()).value().as_list().at(1).checked_as<Int>() == 43);
+}
+
 TEST_CASE("Key projections keep enclosing slot lifetime through the removal cycle only",
           "[key_storage_transparency]")
 {

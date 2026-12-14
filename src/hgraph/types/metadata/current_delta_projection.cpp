@@ -13,6 +13,11 @@
 
 namespace hgraph::ts_data_detail
 {
+    ValueTypeRef CurrentDeltaProjection::mapped_type() const
+    {
+        return compact_map_bindings(map_owner).second;
+    }
+
     struct CurrentDeltaOps
     {
         using Projection = CurrentDeltaProjection;
@@ -224,8 +229,9 @@ namespace hgraph::ts_data_detail
             }
             else if constexpr (S == Surface::Map)
             {
+                const auto target = self(c).mapped_type();
                 for (const auto &[k, v] : self(c).map_ops.make_kv_range(c, m))
-                    seed ^= combine_hash(k.hash(), v.has_value() ? v.hash() : 0x9e3779b97f4a7c15ULL);
+                    seed ^= combine_hash(k.hash(), realized_detail::mapped_value_hash(target, v));
             }
             else if constexpr (S == Surface::Keys)
             {
@@ -343,7 +349,7 @@ namespace hgraph::ts_data_detail
             {
                 const auto &ops = producer.ops_ref();
                 p.live_key_type = static_cast<const TSDDataLayout *>(ops.layout_impl(ops.context))->key_binding;
-                p.unset_value = realized_detail::unset_mapped_value(compact_map_bindings(p.map_owner).second);
+                p.unset_value = realized_detail::unset_mapped_value(p.mapped_type());
             }
             auto &set = p.keys_ops;
             set.kind = ValueOpsKind::Set;

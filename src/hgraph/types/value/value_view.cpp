@@ -1,6 +1,8 @@
 #include <hgraph/types/value/specialized_views.h>
 
+#include "../metadata/detail/realized_value_seams.h"
 #include <hgraph/types/metadata/value_plan_factory.h>
+#include <hgraph/types/value/compact_container_ops.h>
 #include <hgraph/types/value/value.h>
 #include <hgraph/util/scope.h>
 
@@ -197,6 +199,13 @@ namespace hgraph
 
         [[nodiscard]] bool semantic_map_equals(const ValueView &lhs, const ValueView &rhs);
 
+        [[nodiscard]] bool empty_handle(const ValueView &value)
+        {
+            if (!value.has_value() || !value.schema()->is_indirect()) return false;
+            const auto payload = value.concrete();
+            return !payload.has_value() || payload.schema()->is_indirect();
+        }
+
         // The maps already agree on their declared element schema. A
         // projection can borrow an entry with different physical wrappers
         // inside it. Compare those entries through their own child views,
@@ -205,8 +214,12 @@ namespace hgraph
         {
             const auto *left = lhs.schema();
             const auto *right = rhs.schema();
-            if (left == right || !left || !right || (left->is_named_bundle() && right->is_named_bundle()))
-                return lhs.equals(rhs);
+            if (left == right || !left || !right) return lhs.equals(rhs);
+            // An empty handle converts to a hole in a plain field, but
+            // remains a present empty handle in another indirect layout.
+            if (empty_handle(lhs)) return realized_detail::unset_mapped_value(rhs.binding()).equals(rhs);
+            if (empty_handle(rhs)) return lhs.equals(realized_detail::unset_mapped_value(lhs.binding()));
+            if (left->is_named_bundle() && right->is_named_bundle()) return lhs.equals(rhs);
             if (!lhs.has_value() || !rhs.has_value()) return lhs.has_value() == rhs.has_value();
             if (left->is_indirect() || right->is_indirect() || left->try_value_kind() != right->try_value_kind())
                 return lhs.equals(rhs);
@@ -301,6 +314,47 @@ namespace hgraph
             return std::partial_ordering::unordered;
         }
     }  // namespace
+
+    std::size_t realized_detail::mapped_value_hash(ValueTypeRef target, const ValueView &value)
+    {
+        using container_ops_detail::combine_hash;
+        constexpr std::size_t missing = 0x9e3779b97f4a7c15ULL;
+        if (!value.has_value()) return missing;
+        const auto *schema = target.schema();
+        if (schema == value.schema()) return value.hash();
+        if (empty_handle(value)) return schema->is_indirect() ? unset_mapped_value(target).hash() : missing;
+        if (schema->is_indirect() || value.schema()->is_indirect() ||
+            schema->try_value_kind() != value.schema()->try_value_kind() ||
+            (schema->is_named_bundle() && value.schema()->is_named_bundle())) return value.hash();
+
+        // Match the compact owner's hash without allocating a detached copy.
+        std::size_t seed = 0;
+        if (schema->value_kind() == ValueTypeKind::Map)
+        {
+            const auto child = compact_map_bindings(target).second;
+            for (const auto &[key, item] : value.as_map())
+                seed ^= combine_hash(key.hash(), mapped_value_hash(child, item));
+            return seed;
+        }
+        if (schema->value_kind() == ValueTypeKind::List && !target.checked_plan().is_array())
+        {
+            const auto child = compact_element_binding(target);
+            const auto items = value.as_list();
+            for (std::size_t i = 0; i < items.size(); ++i)
+                seed = combine_hash(seed, mapped_value_hash(child, items.at(i)));
+            return seed;
+        }
+        if (schema->value_kind() == ValueTypeKind::Tuple || schema->value_kind() == ValueTypeKind::Bundle ||
+            schema->value_kind() == ValueTypeKind::List)
+        {
+            const auto items = value.as_indexed_view();
+            const auto *ops = checked_value_ops<IndexedValueOps>(target, "mapped value hash");
+            for (std::size_t i = 0; i < items.size(); ++i)
+                seed = combine_hash(seed, mapped_value_hash(ops->element_binding(ops->context, nullptr, i), items.at(i)));
+            return seed;
+        }
+        return value.hash();
+    }
 
     Value ValueView::clone() const
     {

@@ -706,8 +706,9 @@ namespace hgraph
                     for (const auto &[key, child] : dict.valid_items())
                     {
                         if (!child.valid() || !child.has_current_value()) { continue; }
-                        detail::set_projected_item(modified, key_binding, delta_binding, key,
-                                                   capture_current_data_delta(child, evaluation_time).view());
+                        detail::set_projected_item(
+                            modified, key_binding, delta_binding, key,
+                            capture_current_data_delta(child, evaluation_time).view(), schema.element_ts());
                     }
                     SetStorage removed_storage  = removed.build_storage();
                     MapStorage modified_storage = modified.build_storage();
@@ -844,7 +845,8 @@ namespace hgraph
             for (const auto &[key, child] : dict.valid_items())
             {
                 Value child_delta = capture_mapped_delta(child, true);
-                detail::set_projected_item(modified, key_binding, delta_binding, key, child_delta.view());
+                detail::set_projected_item(modified, key_binding, delta_binding, key,
+                                           child_delta.view(), input.schema()->element_ts());
             }
             SetStorage removed_storage  = removed.build_storage();
             MapStorage modified_storage = modified.build_storage();
@@ -1817,7 +1819,8 @@ namespace hgraph
                 {
                     throw std::logic_error("capture_delta_tsd resolved the wrong child TS schema");
                 }
-                detail::set_projected_item(modified, key_binding, delta_binding, key, capture_mapped_delta(child, false).view());
+                detail::set_projected_item(modified, key_binding, delta_binding, key,
+                                           capture_mapped_delta(child, false).view(), in.schema()->element_ts());
             }
 
             // No strict removals: a capture reports what happened, and
@@ -2657,7 +2660,7 @@ namespace hgraph
                         if (!child.valid() || !child.has_current_value()) { continue; }
                         detail::set_projected_item(
                             modified, key_binding, delta_binding, key,
-                            capture_current_data_delta(child, evaluation_time).view());
+                            capture_current_data_delta(child, evaluation_time).view(), schema.element_ts());
                     }
                 }
                 else if (has_transition)
@@ -2670,13 +2673,13 @@ namespace hgraph
                         if (child_delta.valid() && child_delta.data() != nullptr)
                         {
                             detail::set_projected_item(
-                                modified, key_binding, delta_binding, key, child_delta);
+                                modified, key_binding, delta_binding, key, child_delta, schema.element_ts());
                         }
                         else if (child.valid() && child.has_current_value())
                         {
                             detail::set_projected_item(
                                 modified, key_binding, delta_binding, key,
-                                capture_current_data_delta(child, evaluation_time).view());
+                                capture_current_data_delta(child, evaluation_time).view(), schema.element_ts());
                         }
                     }
                 }

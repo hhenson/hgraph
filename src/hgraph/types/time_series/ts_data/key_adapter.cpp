@@ -4,6 +4,7 @@
 #include <hgraph/types/python_ops.h>
 
 #include "../../metadata/detail/current_delta_projection.h"
+#include "../../metadata/detail/realized_value_seams.h"
 #include "../../metadata/detail/ts_data_seams.h"
 #include "collection_materialization.h"
 #include "ownership.h"
@@ -1969,14 +1970,13 @@ namespace hgraph
             template <AdapterMapSurface Surface>
             [[nodiscard]] static std::size_t map_hash(const void *context, const void *memory)
             {
+                const auto *state = ctx(context);
+                const auto target = Surface == AdapterMapSurface::Live
+                    ? state->live_element_owning_binding : state->current_delta.mapped_type();
                 std::size_t result = 0;
                 for (const auto &[key, value] : map_kv_range<Surface>(context, memory))
                 {
-                    const auto key_hash = key.hash();
-                    constexpr std::size_t unset_hash = Surface == AdapterMapSurface::Live
-                        ? 0x9e3779b97f4a7c15ULL : std::size_t{0};
-                    const auto val_hash = value.has_value() ? value.hash() : unset_hash;
-                    result ^= combine_hash(key_hash, val_hash);
+                    result ^= combine_hash(key.hash(), realized_detail::mapped_value_hash(target, value));
                 }
                 return result;
             }
@@ -2036,7 +2036,8 @@ namespace hgraph
                 MapBuilder builder{key_binding, value_binding};
                 for (const auto &[key, value] : map_kv_range<Surface>(context, memory))
                 {
-                    detail::set_projected_item(builder, key_binding, value_binding, key, value);
+                    detail::set_projected_item(builder, key_binding, value_binding, key, value,
+                                               ctx(context)->schema->element_ts());
                 }
                 return builder.build_storage();
             }
@@ -2134,7 +2135,7 @@ namespace hgraph
 
             [[nodiscard]] static std::size_t delta_hash(const void *context, const void *memory)
             {
-                std::size_t seed = set_hash<AdapterSetSurface::Removed>(context, memory);
+                const auto seed = combine_hash(0, set_hash<AdapterSetSurface::Removed>(context, memory));
                 return combine_hash(seed, map_hash<AdapterMapSurface::Modified>(context, memory));
             }
 

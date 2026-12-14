@@ -60,12 +60,14 @@ namespace hgraph::detail
         builder.insert_copy(converted.view.data());
     }
 
-    inline void set_projected_item(MapBuilder &, ValueTypeRef, ValueTypeRef, const ValueView &, const ValueView &);
+    inline void set_projected_item(MapBuilder &, ValueTypeRef, ValueTypeRef, const ValueView &, const ValueView &,
+                                   const TSValueTypeMetaData *);
 
     // A borrowed child keeps its physical TS layout. When the consumer's
     // owning value or delta has different scalar wrappers, assemble it
     // recursively with the child bindings from the destination plan.
-    inline bool assign_projected_value(ValueTypeRef target, void *dst, const ValueView &source)
+    inline bool assign_projected_value(ValueTypeRef target, void *dst, const ValueView &source,
+                                       const TSValueTypeMetaData *series)
     {
         if (!source.has_value()) { return false; }
         if (value_owning_type(source.binding()) == target)
@@ -76,7 +78,13 @@ namespace hgraph::detail
         const auto value = source.concrete();
         const auto *schema = target.schema();
         if (!value.has_value() || value.schema()->is_indirect())
+        {
+            // A window has no holes. Every occupied position, arrival,
+            // departure and replacement sample needs a payload.
+            if (!schema->is_indirect() && series && series->kind == TSTypeKind::TSW)
+                throw std::invalid_argument("cannot project an unset window sample to a plain value");
             return schema->is_indirect();
+        }
 
         // Polymorphic scalar handles must retain their concrete descendant.
         // Only descend through containers, never slice a nominal upcast.
@@ -96,7 +104,8 @@ namespace hgraph::detail
                     {
                         const auto type = fields.field_binding(i);
                         Value::storage_type field{*type.record()};
-                        if (assign_projected_value(type, field.data(), values.at(i)))
+                        const auto *child = series && series->kind == TSTypeKind::TSB ? series->fields()[i].type : series;
+                        if (assign_projected_value(type, field.data(), values.at(i), child))
                             fields.set(i, ValueView{type, field.data()});
                     }
                     const auto result = fields.build();
@@ -107,7 +116,8 @@ namespace hgraph::detail
                 {
                     const auto [key, child] = compact_map_bindings(target);
                     MapBuilder items{key, child};
-                    for (const auto &[k, v] : value.as_map()) set_projected_item(items, key, child, k, v);
+                    for (const auto &[k, v] : value.as_map())
+                        set_projected_item(items, key, child, k, v, series ? series->element_ts() : nullptr);
                     *static_cast<MapStorage *>(dst) = items.build_storage();
                     return true;
                 }
@@ -115,6 +125,7 @@ namespace hgraph::detail
                 {
                     const auto values = value.as_list();
                     const auto &plan = target.checked_plan();
+                    const auto *child = series && series->kind == TSTypeKind::TSL ? series->element_ts() : series;
                     if (plan.is_array())
                     {
                         // A count window can be partially filled. The unused
@@ -122,8 +133,12 @@ namespace hgraph::detail
                         if (values.size() > plan.array_count()) throw std::invalid_argument("Projected list too long");
                         const auto *ops = checked_value_ops<IndexedValueOps>(target, "projected list");
                         for (std::size_t i = 0; i < values.size(); ++i)
-                            assign_projected_value(ops->element_binding(ops->context, dst, i),
-                                                   static_cast<std::byte *>(dst) + plan.element_offset(i), values.at(i));
+                        {
+                            const auto type = ops->element_binding(ops->context, dst, i);
+                            auto *slot = static_cast<std::byte *>(dst) + plan.element_offset(i);
+                            if (!assign_projected_value(type, slot, values.at(i), child))
+                                throw std::invalid_argument("cannot project an unset position into a dense list");
+                        }
                         return true;
                     }
                     const auto element = compact_element_binding(target);
@@ -131,7 +146,8 @@ namespace hgraph::detail
                     for (std::size_t i = 0; i < values.size(); ++i)
                     {
                         Value::storage_type item{*element.record()};
-                        if (assign_projected_value(element, item.data(), values.at(i))) items.push_back_copy(item.data());
+                        if (assign_projected_value(element, item.data(), values.at(i), child))
+                            items.push_back_copy(item.data());
                         else items.push_back_unset();
                     }
                     *static_cast<ListStorage *>(dst) = items.build_storage();
@@ -145,7 +161,7 @@ namespace hgraph::detail
     }
 
     inline void set_projected_item(MapBuilder &builder, ValueTypeRef key_type, ValueTypeRef value_type,
-                                   const ValueView &key, const ValueView &value)
+                                   const ValueView &key, const ValueView &value, const TSValueTypeMetaData *series)
     {
         ConvertedKeyView converted;
         if (!try_convert_key_for_lookup(converted, key_type, key))
@@ -164,7 +180,8 @@ namespace hgraph::detail
             return;
         }
         Value::storage_type stored{*value_type.record()};
-        if (assign_projected_value(value_type, stored.data(), value)) builder.set_item_copy(key_data, stored.data());
+        if (assign_projected_value(value_type, stored.data(), value, series))
+            builder.set_item_copy(key_data, stored.data());
         else builder.set_item_unset(key_data);
     }
 }  // namespace hgraph::detail
