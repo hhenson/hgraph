@@ -239,7 +239,7 @@ namespace hgraph
     void TSOutputView::validate_checkpoint_forwarding(const TSCheckpointImage &image) const
     {
         if (!bound() || image.version != TSCheckpointImage::current_version ||
-            !time_series_schema_equivalent(schema(), image.schema) ||
+            schema() != image.schema ||
             !image.keys.empty() || !image.slots.empty() || !image.free_slots.empty() ||
             !image.published.empty() || !image.window_times.empty() || image.slot_capacity != 0 ||
             image.reference.has_value() ||

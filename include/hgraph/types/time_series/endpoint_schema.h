@@ -111,6 +111,35 @@ namespace hgraph
         const TSValueTypeMetaData *lhs, const TSValueTypeMetaData *rhs) noexcept;
 
     /**
+     * Whether two time-series schemas use identical key/element storage layouts
+     * across every TSS and TSD node (including nested collections).
+     *
+     * Two schemas can be ``time_series_schema_equivalent`` while differing in
+     * key storage category (for example ``TSS[Owned[K]]`` vs ``TSS[K]`` or
+     * ``TSD[Shared[K], V]`` vs ``TSD[K, V]``). Direct zero-cost handle
+     * borrowing requires matching layouts. Fixed positions can project keys
+     * from a slot store. A forwarding output can consume that projection,
+     * but cannot serve as its source (#2166). This includes projecting keys
+     * beneath a whole forwarded bundle or fixed list from a switch_, map_,
+     * component or nested graph. A dictionary proxy can project its values
+     * while retaining the forwarded keys. It cannot project those keys
+     * itself or supply their slots to a later key projection.
+     *
+     * Binding decides whether a projection is safe. Unsupported static
+     * edges fail no later than attachment, before the first evaluation.
+     * Wiring can report the error earlier. When key layouts differ, wiring
+     * also rejects a forwarded bundle wired directly to a REF of the other
+     * layout and a forwarded root fixed list of length zero, even though
+     * binding can serve both.
+     * A REF is checked at designation. It can expand a forwarded bundle or
+     * fixed list when the projected leaves read slot stores.
+     * Wiring and runtime binding reject differing key layouts beneath an
+     * unbounded TSL, including through REF edges (#2162).
+     */
+    [[nodiscard]] HGRAPH_EXPORT bool time_series_key_layouts_match(
+        const TSValueTypeMetaData *lhs, const TSValueTypeMetaData *rhs) noexcept;
+
+    /**
      * ``time_series_schema_equivalent`` after following references on both
      * sides: the REF transparency rule of ``operators.rst`` applied to two
      * schemas (RFC 0036, "equivalence is reference-transparent").
@@ -142,10 +171,11 @@ namespace hgraph
      * resolution ignores them everywhere** — the same transparency REF already
      * has when schemas are compared.
      *
-     * They differ from REF in one way that matters: a storage category is not
-     * an *alternative*. There is nothing to bind, present, or choose between,
-     * because the two schemas are the same type. Comparison normalises through
-     * the category and the question never arises.
+     * Binding still respects the physical layout. A keyed consumer whose
+     * element or key storage differs sees a read-only projection in its own
+     * representation at fixed positions. The unbounded TSL restriction
+     * above applies after dereferencing both schemas. An unset handle has
+     * no plain key. Lookup misses and projection to a plain value throws.
      *
      * Stripping loops, so a category stacked over another reduces to the type
      * underneath. Returns ``schema`` unchanged when it carries no category.

@@ -440,7 +440,9 @@ namespace hgraph::stdlib
         {
             const auto *out = time_series_schema_as<AnyTSD>(output_schema(resolution));
             const auto *in = time_series_schema_at_as<AnyTSD>(context, 0);
-            if (out == nullptr || in == nullptr || out->key_type() != in->key_type()) { return false; }
+            if (out == nullptr || in == nullptr ||
+                value_schema_without_storage(out->key_type()) != value_schema_without_storage(in->key_type()))
+                return false;
 
             const auto *out_element = time_series_schema_as<AnyTS>(out->element_ts());
             const auto *in_element = time_series_schema_as<AnyTS>(in->element_ts());
@@ -448,7 +450,8 @@ namespace hgraph::stdlib
                    out_element->value_schema != nullptr && in_element->value_schema != nullptr &&
                    !time_series_schema_equivalent(out_element, in_element) &&
                    TypeRegistry::instance().value_is_a(
-                       in_element->value_schema, out_element->value_schema);
+                       value_schema_without_storage(in_element->value_schema),
+                       value_schema_without_storage(out_element->value_schema));
         }
 
         static void eval(In<"ts", TsVar<"S">> ts, Out<TsVar<"__out__">> out)
@@ -462,11 +465,25 @@ namespace hgraph::stdlib
             {
                 static_cast<void>(mutation.erase(key));
             }
+            // TS-19 membership is independent of the child's publication.
+            for (const auto key : input.added_keys()) { static_cast<void>(mutation.at(key)); }
+            if (input.structure_modified())
+            {
+                const auto data = input.data_view();
+                for (const auto key : data.removed_keys())
+                {
+                    if (input.contains(key))
+                    {
+                        static_cast<void>(mutation.at(key).begin_mutation(erased.evaluation_time()).invalidate());
+                    }
+                }
+            }
             for (const auto [key, child] : input.modified_items())
             {
                 if (child.valid()) { mutation.set(key, child.value()); }
+                else { static_cast<void>(mutation.at(key).begin_mutation(erased.evaluation_time()).invalidate()); }
             }
-            if (!erased.valid()) { mutation.touch(); }
+            if (!erased.valid() || (input.modified() && !erased.modified())) { mutation.touch(); }
         }
     };
 

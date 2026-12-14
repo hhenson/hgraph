@@ -33,19 +33,23 @@ namespace hgraph
                 {
                     return false;
                 }
-                parent = owner.parent_link();
+                parent = lifetime_parent(owner);
             }
             return true;
         }
 
+        TSParentLink lifetime_parent(const TSDataView &endpoint) noexcept
+        {
+            const auto &ops = endpoint.ops();
+            const auto *ownership = ops.ownership_ops;
+            return ownership != nullptr && ownership->lifetime_parent != nullptr
+                       ? ownership->lifetime_parent(ops.context, endpoint.data())
+                       : endpoint.parent_link();
+        }
+
         bool ts_data_enclosing_slots_alive(const TSDataView &endpoint, DateTime time) noexcept
         {
-            const auto &endpoint_ops = endpoint.ops();
-            const auto *ownership    = endpoint_ops.ownership_ops;
-            auto parent = ownership != nullptr && ownership->lifetime_parent != nullptr
-                              ? *ownership->lifetime_parent(endpoint_ops.context, endpoint.data())
-                              : endpoint.parent_link();
-            return enclosing_slots_alive(parent, time);
+            return enclosing_slots_alive(lifetime_parent(endpoint), time);
         }
 
         bool ts_data_alive_at(TSDataView endpoint, DateTime time) noexcept
@@ -74,10 +78,11 @@ namespace hgraph
                     if (!endpoint.valid()) { return true; }
                     continue;
                 }
-                const auto parent = endpoint.parent_link();
+                const auto parent = lifetime_parent(endpoint);
                 if (!parent.has_ts_data_parent()) { return true; }
                 endpoint = TSDataView{parent.parent_storage_type(), parent.parent_data()};
-                if (!parent_slot_alive(endpoint, parent.child_id, time)) { return false; }
+                if (parent.child_id != TS_DATA_NO_CHILD_ID &&
+                    !parent_slot_alive(endpoint, parent.child_id, time)) { return false; }
             }
             return false;
         }

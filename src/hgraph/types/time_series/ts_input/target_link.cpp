@@ -8,6 +8,7 @@
 
 #include <hgraph/runtime/node.h>
 #include <hgraph/types/metadata/type_registry.h>
+#include <hgraph/types/time_series/ts_data/proxy.h>
 #include <hgraph/types/time_series/ts_input/detail.h>
 
 #include <hgraph/util/scope.h>
@@ -22,6 +23,18 @@
 
 namespace hgraph::detail
 {
+    const TSInputTargetLinkStorage *slot_source_link(const TSDataView &data) noexcept
+    {
+        auto current = data.borrowed_ref();
+        while (current.valid())
+        {
+            if (const auto *link = target_link_storage(current)) { return link; }
+            if (current.storage_type().plan() != &MemoryUtils::plan_for<TSDProxy>()) { return nullptr; }
+            current = static_cast<const TSDProxy *>(current.data())->source_view();
+        }
+        return nullptr;
+    }
+
     struct TSInputTargetLinkStructuralStorage::StructuralTransition : Notifiable
     {
         struct KeySetNotifier final : KeyedNotifiable
@@ -286,26 +299,47 @@ namespace hgraph::detail
             return static_cast<const TSInputTargetLinkStructuralStorage &>(owner);
         }
 
-        /** P10: a bind that closes a direct or indirect cycle is rejected.
-            A cycle back to this link must enter through a registered follower,
-            so the proposed followed path is walked only when one exists. */
-        void check_forwarding_cycle(const TSInputTargetLinkStorage &owner,
+        /** A proxy delegates slot reads without registering as a follower.
+            Check each ordinary chain for a path to the owner when it has
+            followers (P10). Always resume from the chain's cached producer:
+            a silent stop can leave a proxy alive past an unbound endpoint (P7). */
+        void check_forwarding_cycle(TSInputTargetLinkStorage &owner,
                                     const TSOutputHandle &target)
         {
-            const auto *source = target_link_storage(target.data_view());
-            if (source == &owner) { throw std::logic_error("Time-series forwarding output cycle"); }
-            auto &destination = const_cast<TSInputTargetLinkStorage &>(owner);
-            if (owner.structural_ops().followers_list(destination).empty() || source == nullptr ||
-                !source->tracks_producer())
+            const bool has_followers = !owner.structural_ops().followers_list(owner).empty();
+            auto *source = slot_source_link(target.data_view());
+            while (source != nullptr)
             {
-                return;
+                auto *endpoint = source;
+                do
+                {
+                    if (endpoint == &owner) { throw std::logic_error("Time-series forwarding output cycle"); }
+                    if (!has_followers || !endpoint->tracks_producer()) { break; }
+                    endpoint = target_link_storage(endpoint->target_view());
+                } while (endpoint != nullptr);
+                if (!source->tracks_producer()) { return; }
+                source = slot_source_link(source->producer_view());
             }
-            for (const auto *link = source; link != nullptr;
-                 link = link->structural_ops().followed_endpoint(
-                     const_cast<TSInputTargetLinkStorage &>(*link)))
+        }
+
+        [[nodiscard]] TSOutputHandle checked_target_handle(TSInputTargetLinkStorage &owner,
+                                                          const TSValueTypeMetaData &schema,
+                                                          const TSOutputView &output)
+        {
+            if (!owner.tracks_producer()) { return bind_target_handle(schema, output); }
+            // Adapting just the dictionary values preserves the slot source.
+            // Check it before binding_for can cache a proxy and subscribe it
+            // to the route we are about to reject.
+            const auto *source = output.schema();
+            if (schema.kind == TSTypeKind::TSD && source != nullptr && source->kind == TSTypeKind::TSD &&
+                schema.key_type() == source->key_type())
             {
-                if (link == &owner) { throw std::logic_error("Time-series forwarding output cycle"); }
+                check_forwarding_cycle(owner, output.handle());
+                return bind_target_handle(schema, output);
             }
+            auto target = bind_target_handle(schema, output);
+            check_forwarding_cycle(owner, target);
+            return target;
         }
 
         [[nodiscard]] TSInputTargetLinkStructuralStorage::StructuralTransition &
@@ -1138,7 +1172,7 @@ namespace hgraph::detail
                 walk_free = false;
                 break;
             }
-            const auto link = endpoint.parent_link();
+            const auto link = lifetime_parent(endpoint);
             if (!link.has_ts_data_parent()) { break; }
             endpoint = TSDataView{link.parent_storage_type(), link.parent_data()};
             if (const auto &ops = endpoint.ops(); ops.ownership_ops != nullptr)
@@ -1836,13 +1870,12 @@ namespace hgraph::detail
         if (!adopts_declared_view) { clear_declared_source_view(); }
         if (output.bound())
         {
-            target = bind_target_handle(schema, output);
+            target = checked_target_handle(*this, schema, output);
             if (schema.kind != TSTypeKind::SIGNAL &&
                 !time_series_schema_equivalent(target.schema(), &schema))
             {
                 throw std::invalid_argument("checkpoint alias source schema mismatch");
             }
-            if (tracks_producer()) { check_forwarding_cycle(*this, target); }
         }
         auto rollback = make_scope_exit<true>([this] { unbind(); tracking.last_modified_time = MIN_DT; });
         state_.target = target;
@@ -1872,7 +1905,7 @@ namespace hgraph::detail
         }
 
         const bool closed_union_narrowing = is_closed_union_narrowing(schema, output.schema());
-        auto       target                 = bind_target_handle(schema, output);
+        auto       target                 = checked_target_handle(*this, schema, output);
         if (schema.kind != TSTypeKind::SIGNAL && !closed_union_narrowing &&
             !time_series_schema_equivalent(target.schema(), &schema))
         {
@@ -1893,7 +1926,6 @@ namespace hgraph::detail
         // source at the same address would read the dead route.
         const bool adopts_declared_view = declared_view_.bound() && output.handle().same_as(declared_view_);
         if (!adopts_declared_view && !state_.target.same_as(target)) { clear_declared_source_view(); }
-        if (tracked) { check_forwarding_cycle(*this, target); }
         invalidate_sampled_delta();
         const auto previous_producer = producer_output();
         // A route change can happen inside the producer's own dispatch.

@@ -160,9 +160,32 @@ namespace hgraph::ts_data_seams
     template <ProxyMapSurface Surface>
     [[nodiscard]] bool proxy_slot_in_map_surface(const void *context, const void *memory, std::size_t slot);
     template <ProxyMapSurface Surface>
-    [[nodiscard]] ValueTypeRef proxy_map_value_binding(const void *context, const void *memory) noexcept;
-    template <ProxyMapSurface Surface>
-    [[nodiscard]] const void *proxy_map_value_at_slot(const void *context, const void *memory, std::size_t slot);
+    [[nodiscard]] ValueView proxy_map_value_at_slot(const void *context, const void *memory, std::size_t slot);
+
+    // -- key-layout adapters (src/hgraph/types/time_series/ts_data/key_adapter.cpp) --
+    [[nodiscard]] const TSSDataLayout &key_adapter_set_layout(const void *context) noexcept;
+    [[nodiscard]] const TSDataTracking &key_adapter_set_tracking(const void *memory) noexcept;
+    [[nodiscard]] ValueTypeRef key_adapter_set_added_binding(const void *context) noexcept;
+    [[nodiscard]] ValueTypeRef key_adapter_set_removed_binding(const void *context) noexcept;
+    template <SetSurface Surface>
+    [[nodiscard]] Range<ValueView> key_adapter_set_keys(const void *context, const void *memory);
+
+    [[nodiscard]] const TSDDataLayout &key_adapter_dict_layout(const void *context) noexcept;
+    [[nodiscard]] const TSDataTracking &key_adapter_dict_tracking(const void *memory) noexcept;
+    [[nodiscard]] const TSDataTracking &key_adapter_dict_key_set_tracking(const void *memory) noexcept;
+    [[nodiscard]] ValueTypeRef key_adapter_dict_removed_binding(const void *context) noexcept;
+    [[nodiscard]] ValueTypeRef key_adapter_dict_modified_binding(const void *context) noexcept;
+    [[nodiscard]] std::size_t key_adapter_dict_slot_capacity(const void *memory);
+    [[nodiscard]] bool key_adapter_dict_slot_live(const void *memory, std::size_t slot);
+    [[nodiscard]] bool key_adapter_dict_slot_modified(const void *memory, std::size_t slot);
+    [[nodiscard]] ValueView key_adapter_dict_key_at_slot(const void *context, const void *memory, std::size_t slot);
+    [[nodiscard]] TSDataView key_adapter_dict_child_at_slot(const void *memory, std::size_t slot);
+    template <SetSurface Surface>
+    [[nodiscard]] Range<ValueView> key_adapter_dict_keys(const void *context, const void *memory);
+    template <SetSurface Surface>
+    [[nodiscard]] Range<ValueView> key_adapter_dict_membership_keys(const void *context, const void *memory);
+    template <MapSurface Surface>
+    [[nodiscard]] KeyValueRange<ValueView, ValueView> key_adapter_dict_map_entries(const void *context, const void *memory);
 }  // namespace hgraph::ts_data_seams
 
 #endif  // HGRAPH_TYPES_METADATA_DETAIL_TS_DATA_SEAMS_H

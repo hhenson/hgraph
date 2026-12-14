@@ -182,7 +182,6 @@ namespace hgraph
         switch (lhs->kind)
         {
             case TSTypeKind::TS:
-            case TSTypeKind::TSS:
             case TSTypeKind::TSW:
             case TSTypeKind::SIGNAL:
                 return value_schema_without_storage(lhs->value_type) ==
@@ -193,8 +192,21 @@ namespace hgraph
                        lhs->time_range() == rhs->time_range() &&
                        lhs->min_time_range() == rhs->min_time_range();
 
+            case TSTypeKind::TSS:
+            {
+                const auto *lhs_set = value_schema_without_storage(lhs->value_type);
+                const auto *rhs_set = value_schema_without_storage(rhs->value_type);
+                if (lhs_set == rhs_set) { return true; }
+                if (lhs_set == nullptr || rhs_set == nullptr) { return false; }
+                return lhs_set->try_value_kind() == ValueTypeKind::Set &&
+                       rhs_set->try_value_kind() == ValueTypeKind::Set &&
+                       value_schema_without_storage(lhs_set->element_type) ==
+                           value_schema_without_storage(rhs_set->element_type);
+            }
+
             case TSTypeKind::TSD:
-                return lhs->key_type() == rhs->key_type() &&
+                return value_schema_without_storage(lhs->key_type()) ==
+                           value_schema_without_storage(rhs->key_type()) &&
                        time_series_schema_equivalent(lhs->element_ts(), rhs->element_ts());
 
             case TSTypeKind::TSL:
@@ -223,6 +235,52 @@ namespace hgraph
 
             case TSTypeKind::REF:
                 return time_series_schema_equivalent(lhs->element_ts(), rhs->element_ts());
+        }
+        return false;
+    }
+
+    bool time_series_key_layouts_match(const TSValueTypeMetaData *lhs,
+                                       const TSValueTypeMetaData *rhs) noexcept
+    {
+        if (lhs == rhs) { return true; }
+        if (lhs == nullptr || rhs == nullptr || lhs->kind != rhs->kind) { return false; }
+
+        switch (lhs->kind)
+        {
+            case TSTypeKind::TS:
+            case TSTypeKind::TSW:
+            case TSTypeKind::SIGNAL:
+            case TSTypeKind::REF:
+                return true;
+
+            case TSTypeKind::TSS:
+            {
+                const auto *lhs_set = value_schema_without_storage(lhs->value_type);
+                const auto *rhs_set = value_schema_without_storage(rhs->value_type);
+                if (lhs_set == rhs_set) { return true; }
+                if (lhs_set == nullptr || rhs_set == nullptr) { return false; }
+                return lhs_set->try_value_kind() == ValueTypeKind::Set &&
+                       rhs_set->try_value_kind() == ValueTypeKind::Set &&
+                       lhs_set->element_type == rhs_set->element_type;
+            }
+
+            case TSTypeKind::TSD:
+                return lhs->key_type() == rhs->key_type() &&
+                       time_series_key_layouts_match(lhs->element_ts(), rhs->element_ts());
+
+            case TSTypeKind::TSL:
+                return time_series_key_layouts_match(lhs->element_ts(), rhs->element_ts());
+
+            case TSTypeKind::TSB:
+                if (lhs->field_count() != rhs->field_count()) { return false; }
+                for (std::size_t index = 0; index < lhs->field_count(); ++index)
+                {
+                    if (!time_series_key_layouts_match(lhs->fields()[index].type, rhs->fields()[index].type))
+                    {
+                        return false;
+                    }
+                }
+                return true;
         }
         return false;
     }

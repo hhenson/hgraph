@@ -1389,7 +1389,9 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
 
 void graph_wiring_detail::check_erased_input(const TSValueTypeMetaData *expected, const TSValueTypeMetaData *source) {
   if (!input_binds_output_schema(expected, source)) {
-    throw std::logic_error("wire<T>: erased port schema does not match the node's time-series input");
+    throw std::logic_error("wire<T>: erased port schema mismatch from '" +
+                           std::string{source ? source->name() : "<null>"} + "' to '" +
+                           std::string{expected ? expected->name() : "<null>"} + "'");
   }
 }
 
@@ -1456,6 +1458,51 @@ std::optional<WiringPortRef> reference_projection_for_path(Wiring &w, const Wiri
   return projected;
 }
 
+// Wiring has already matched the dereferenced fields in order. Stop at
+// physical REF positions: their designation selects the leaf binding.
+bool projects_keys_before_ref(const TSValueTypeMetaData *source,
+                              const TSValueTypeMetaData *requested) {
+  if (source == requested || source->kind != requested->kind) { return false; }
+  switch (source->kind) {
+  case TSTypeKind::TSS:
+    return !time_series_key_layouts_match(source, requested);
+  case TSTypeKind::TSD:
+    if (source->key_type() != requested->key_type()) { return true; }
+    [[fallthrough]];
+  case TSTypeKind::TSL:
+    return projects_keys_before_ref(source->element_ts(), requested->element_ts());
+  case TSTypeKind::TSB:
+    for (std::size_t i = 0; i < source->field_count(); ++i) {
+      if (projects_keys_before_ref(source->fields()[i].type,
+                                   requested->fields()[i].type)) { return true; }
+    }
+    return false;
+  default:
+    return false;
+  }
+}
+
+bool projects_forwarded_keys(const TSEndpointSchema &endpoint,
+                             const TSValueTypeMetaData &requested) {
+  const auto *source = endpoint.schema();
+  if (!source || source->kind != requested.kind || endpoint.is_local()) {
+    return false;
+  }
+  if (endpoint.is_peered()) {
+    // A forwarded dictionary can still project keys inside its values.
+    return source->kind == TSTypeKind::TSD
+               ? source->key_type() != requested.key_type()
+               : projects_keys_before_ref(source, &requested);
+  }
+  for (std::size_t i = 0; i < endpoint.child_count(); ++i) {
+    const auto *child = requested.kind == TSTypeKind::TSB
+                            ? requested.fields()[i].type
+                            : requested.element_ts();
+    if (projects_forwarded_keys(endpoint.child(i), *child)) { return true; }
+  }
+  return false;
+}
+
 WiringPortRef adapt_source_for_input_impl(Wiring &w,
                                           const TSValueTypeMetaData *input_schema,
                                           WiringPortRef source,
@@ -1473,6 +1520,35 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
   auto &registry = TypeRegistry::instance();
   const auto *input = registry.dereference(input_schema);
   const auto *output = registry.dereference(source.schema);
+  // Equivalent types can still require an unsupported key projection
+  // beneath a growing list. Check before a REF edge loses its source type.
+  if (input != output && time_series_schema_equivalent(input, output) &&
+      !TSOutput::binding_compatible(output, *input)) {
+    throw std::invalid_argument("wire<T>: unsupported growing-list key layout from '" +
+                                std::string{source.schema->name()} + "' to '" +
+                                std::string{input_schema->name()} + "'");
+  }
+  if (input != output && time_series_schema_equivalent(input, output) &&
+      !time_series_key_layouts_match(input, output) && source.is_peered_source() &&
+      source.peered_output_kind() == GraphEdgeSourceKind::Output) {
+    const auto &builder = source.peered_node()->builder;
+    const auto *endpoint = &builder.output_endpoint();
+    if (endpoint->empty() && builder.type().schema()) {
+      endpoint = &builder.type().schema()->output_endpoint_schema;
+    }
+    for (const auto index : source.peered_path()) {
+      if (index >= endpoint->child_count()) {
+        endpoint = nullptr;
+        break;
+      }
+      endpoint = &endpoint->child(index);
+    }
+    if (endpoint && projects_forwarded_keys(*endpoint, *input)) {
+      throw std::invalid_argument("wire<T>: cannot project keys from forwarding output '" +
+                                  std::string{source.schema->name()} + "' to '" +
+                                  std::string{input_schema->name()} + "' (#2166)");
+    }
+  }
   const bool nominal_upcast =
       input_schema->kind == TSTypeKind::TS && source.schema != nullptr &&
       input != nullptr && output != nullptr && input->kind == TSTypeKind::TS &&
@@ -1483,7 +1559,8 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
   const bool keyed_nominal_upcast =
       input_schema->kind == TSTypeKind::TSD && source.schema != nullptr &&
       source.schema->kind == TSTypeKind::TSD &&
-      input_schema->key_type() == source.schema->key_type() &&
+      value_schema_without_storage(input_schema->key_type()) ==
+          value_schema_without_storage(source.schema->key_type()) &&
       input_schema->element_ts()->kind == TSTypeKind::TS &&
       source.schema->element_ts()->kind == TSTypeKind::TS &&
       input_accepts_output_schema(input_schema->element_ts(),
