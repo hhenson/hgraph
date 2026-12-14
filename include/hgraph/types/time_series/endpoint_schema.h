@@ -117,9 +117,15 @@ namespace hgraph
      * Two schemas can be ``time_series_schema_equivalent`` while differing in
      * key storage category (for example ``TSS[Owned[K]]`` vs ``TSS[K]`` or
      * ``TSD[Shared[K], V]`` vs ``TSD[K, V]``). Direct zero-cost handle
-     * borrowing requires matching layouts. A fixed position can use a
-     * key-layout adapter. Wiring and runtime binding reject differing key
-     * layouts beneath an unbounded TSL, including through REF edges (#2162).
+     * borrowing requires matching layouts. Fixed positions can project keys
+     * from a slot store. A forwarding output can consume that projection,
+     * but cannot serve as its source (#2166). This includes projecting keys
+     * beneath a whole forwarded bundle or fixed list from a switch_, map_,
+     * component or nested graph. Static edges fail at wiring or attach.
+     * A REF is checked at designation. It can expand a forwarded bundle or
+     * fixed list when the projected leaves read slot stores.
+     * Wiring and runtime binding reject differing key layouts beneath an
+     * unbounded TSL, including through REF edges (#2162).
      */
     [[nodiscard]] HGRAPH_EXPORT bool time_series_key_layouts_match(
         const TSValueTypeMetaData *lhs, const TSValueTypeMetaData *rhs) noexcept;

@@ -1193,6 +1193,8 @@ namespace hgraph::detail
             const FromRefBuildContext          *build_context{nullptr};
             const FromRefInteriorOps           *ops{nullptr};
             std::size_t                         source_index{0};
+            // A REF's designation selects its own binding at publication.
+            bool                                projects_keys{false};
             std::optional<FromRefEndpointPlan>  endpoint{};
             std::vector<FromRefInteriorPlan>    children{};
         };
@@ -1306,13 +1308,27 @@ namespace hgraph::detail
                            &plan, modified_time, TSDProxyChildRefresh::OnChildTick);
         }
 
+        // Following a whole fixed link and sampling its children separately
+        // would give keyed children a different transition from their parent.
+        [[nodiscard]] TSOutputView fixed_projection_source(const FromRefInteriorPlan &plan,
+                                                           const TSOutputView &source)
+        {
+            if (source.bound() && source.forwarding() && plan.projects_keys)
+            {
+                throw std::invalid_argument("Cannot project keys from forwarding output '" +
+                                            std::string{plan.source_schema->name()} + "' to '" +
+                                            std::string{plan.requested_schema->name()} + "' (#2166)");
+            }
+            return fixed_structural_source(source);
+        }
+
         void apply_from_ref_interior_fixed(const FromRefInteriorPlan &plan,
                                            const TSDataView &target,
                                            const TSOutputView &source_view,
                                            DateTime modified_time)
         {
             // An unavailable source passes an unbound view to every child.
-            const auto structural = fixed_structural_source(source_view);
+            const auto structural = fixed_projection_source(plan, source_view);
             for (std::size_t index = 0; index < plan.children.size(); ++index)
             {
                 const auto &child_plan = plan.children[index];
@@ -1502,6 +1518,7 @@ namespace hgraph::detail
                  requested.kind == source.kind))
             {
                 plan.ops = &from_ref_interior_equivalent_ops();
+                plan.projects_keys = !time_series_key_layouts_match(&source, &requested);
                 plan.endpoint = make_from_ref_endpoint_plan(TSEndpointSchema::peered(&requested));
                 return plan;
             }
@@ -1528,6 +1545,7 @@ namespace hgraph::detail
                         *requested.fields()[index].type,
                         *source.fields()[*source_index].type, build_context, false);
                     child.source_index = *source_index;
+                    plan.projects_keys |= child.projects_keys;
                     plan.children.push_back(std::move(child));
                 }
                 return plan;
@@ -1542,6 +1560,7 @@ namespace hgraph::detail
                     auto child = make_from_ref_interior_plan(
                         *requested.element_ts(), *source.element_ts(), build_context, false);
                     child.source_index = index;
+                    plan.projects_keys |= child.projects_keys;
                     plan.children.push_back(std::move(child));
                 }
             }
@@ -2037,7 +2056,7 @@ namespace hgraph::detail
                 else { restore_from_ref_output(*plan.endpoint, target, source, image); }
                 return;
             }
-            const auto structural = fixed_structural_source(source);
+            const auto structural = fixed_projection_source(plan, source);
             for (std::size_t i = 0; i < plan.children.size(); ++i)
             {
                 // Plan child ``i`` reads source field ``source_index``: a
@@ -2201,6 +2220,14 @@ namespace hgraph::detail
     TSOutputHandle TSOutputAlternativeStore::key_adapter_binding(const AlternativeKey &key,
         const TSOutputView &source, const TSValueTypeMetaData &requested_schema)
     {
+        // A sampled link can report removals in its previous producer's slot
+        // space. A key projection needs a single slot store for the whole tick.
+        if (source.forwarding() || target_link_storage(source.data_view()) != nullptr)
+        {
+            throw std::invalid_argument("Cannot project keys from forwarding output '" +
+                                        std::string{source.schema()->name()} + "' to '" +
+                                        std::string{requested_schema.name()} + "' (#2166)");
+        }
         auto *state = key_adapter_alternatives_.find(key);
         if (state == nullptr)
         {

@@ -1289,40 +1289,369 @@ TEST_CASE("An adapted dictionary with an unpublished child hashes like its owned
     CHECK(observed.hash() == retained.view().hash());
 }
 
-TEST_CASE("Forwarded map reads follow the live child layout across a switch", "[key_storage_transparency]")
+namespace
 {
-    using Wrapped = TSD<Owned<Int>, TS<Owned<Int>>>;
-    using Mixed = TSD<Owned<Int>, TS<Int>>;
-    using Plain = TSD<Int, TS<Int>>;
-    TSOutput first{schema_descriptor<Wrapped>::ts_meta()};
-    TSOutput second{schema_descriptor<Mixed>::ts_meta()};
-    TSOutput forwarding{TSEndpointSchema::peered(schema_descriptor<Wrapped>::ts_meta())};
+    void check_forwarding_refusal(const TSOutputView &link, const TSValueTypeMetaData *requested)
+    {
+        const auto before = link.forwarding_target();
+        CHECK_THROWS_AS(link.binding_for(*requested), std::invalid_argument);
+        CHECK_THROWS_WITH(link.binding_for(*requested),
+                          Catch::Matchers::ContainsSubstring(std::string{link.schema()->name()}) &&
+                          Catch::Matchers::ContainsSubstring(std::string{requested->name()}) &&
+                          Catch::Matchers::ContainsSubstring("#2166"));
+        CHECK(link.forwarding_target().same_as(before));
+    }
+}
+
+TEST_CASE("Forwarded map refuses key projection before key-set removal iteration", "[key_storage_transparency]")
+{
+    const auto *wrapped = ts_type<TSD<Owned<Int>, TS<Owned<Int>>>>();
+    const auto *plain = ts_type<TSD<Int, TS<Int>>>();
+    TSOutput first{wrapped}, second{ts_type<TSD<Owned<Int>, TS<Int>>>()};
+    TSOutput forwarding{TSEndpointSchema::peered(wrapped)};
     const auto key = make_key_value<Owned<Int>>(1);
-    const Value lookup{Int{1}};
     const auto check = [&](TSOutput &producer, DateTime now, const Value &value) {
         auto from = producer.view(now);
         from.as_dict().begin_mutation(now).set(key.view(), value.view());
-        forwarding.view(now).bind_forwarding_target(producer.view(now));
-        const auto handle = forwarding.view(now).binding_for(*schema_descriptor<Plain>::ts_meta());
-        const auto data = handle.data_view();
-        const auto verify = [&](const ValueView &map) {
-            const auto item = map.as_map().at(lookup.view());
-            REQUIRE(item.binding() == value.binding());
-            const auto *ops = specialized_view_detail::checked_map_ops(map.binding(), "forwarded map");
-            REQUIRE(ops->value_view_at != nullptr);
-            CHECK(ops->value_binding(ops->context, map.data()) == item.binding());
-            CHECK(ops->value_at(ops->context, map.data(), lookup.view().data()) == item.data());
-            CHECK(item.concrete().checked_as<Int>() == value.view().concrete().checked_as<Int>());
-            CHECK_NOTHROW(map.hash());
-            const Value owned{map};
-            CHECK(owned.view().as_map().at(lookup.view()).concrete().checked_as<Int>() ==
-                  value.view().concrete().checked_as<Int>());
-        };
-        verify(data.value());
-        verify(data.delta_value(now).as_bundle().at(1));
+        auto link = forwarding.view(now);
+        link.bind_forwarding_target(from);
+        check_forwarding_refusal(link, plain);
+        CHECK_THROWS_AS(forwarding.checkpoint_binding_for(link, *plain), std::invalid_argument);
+        CHECK_THROWS_AS(forwarding.restore_checkpoint_alternative(link, *plain, {}, now), std::invalid_argument);
+        CHECK(link.as_dict().at(key.view()).value().concrete().checked_as<Int>() ==
+              value.view().concrete().checked_as<Int>());
     };
     check(first, MIN_ST, make_key_value<Owned<Int>>(41));
     check(second, MIN_ST + MIN_TD, Value{Int{42}});
+    const auto next = MIN_ST + 2 * MIN_TD;
+    auto from = second.view(next);
+    REQUIRE(from.as_dict().begin_mutation(next).erase(key.view()));
+    check_forwarding_refusal(forwarding.view(next), plain);
+}
+
+TEST_CASE("Cross-layout forwarding cannot hide a cycle or replace the previous target", "[key_storage_transparency]")
+{
+    const auto check = [](const TSValueTypeMetaData *a, const TSValueTypeMetaData *b) {
+        TSOutput first{a}, second{b};
+        TSOutput left{TSEndpointSchema::peered(a)}, right{TSEndpointSchema::peered(b)};
+        auto x = left.view(MIN_DT);
+        auto y = right.view(MIN_DT);
+        x.bind_forwarding_target(first.view(MIN_DT));
+        y.bind_forwarding_target(second.view(MIN_DT));
+        CHECK_THROWS_WITH(y.bind_forwarding_target(x), Catch::Matchers::ContainsSubstring("#2166"));
+        CHECK_THROWS_WITH(left.view(MIN_ST).bind_forwarding_target_sampled(right.view(MIN_ST)),
+                          Catch::Matchers::ContainsSubstring("#2166"));
+        CHECK(x.forwarding_target().same_as(first.view(MIN_ST).handle()));
+        CHECK(y.forwarding_target().same_as(second.view(MIN_ST).handle()));
+        TSOutput fresh{TSEndpointSchema::peered(a)};
+        auto restored = fresh.view(MIN_ST);
+        CHECK_THROWS_WITH(restored.restore_checkpoint_forwarding(y, x.checkpoint_forwarding()),
+                          Catch::Matchers::ContainsSubstring("#2166"));
+        CHECK_FALSE(restored.forwarding_bound());
+    };
+    check(ts_type<TSS<Int>>(), ts_type<TSS<Owned<Int>>>());
+    check(ts_type<TSD<Int, TS<Int>>>(), ts_type<TSD<Owned<Int>, TS<Int>>>());
+}
+
+TEST_CASE("Sampled set switch refuses a projection before it can lose removals", "[key_storage_transparency]")
+{
+    const auto *schema = ts_type<TSS<Owned<Int>>>();
+    TSOutput first{schema}, second{schema}, link{TSEndpointSchema::peered(schema)};
+    auto a = first.view(MIN_ST);
+    auto b = second.view(MIN_ST);
+    REQUIRE(a.as_set().begin_mutation(MIN_ST).add(make_key_value<Owned<Int>>(1).view()));
+    REQUIRE(b.as_set().begin_mutation(MIN_ST).add(make_key_value<Owned<Int>>(2).view()));
+    link.view(MIN_ST).bind_forwarding_target(a);
+    const auto move = MIN_ST + MIN_TD;
+    link.view(move).bind_forwarding_target_sampled(second.view(move));
+    check_forwarding_refusal(link.view(move), ts_type<TSS<Int>>());
+}
+
+TEST_CASE("Sampled dictionary refuses a projection before it can truncate a child delta", "[key_storage_transparency]")
+{
+    const auto *schema = ts_type<TSD<Owned<Int>, TSS<Int>>>();
+    TSOutput producer{schema}, link{TSEndpointSchema::peered(schema)};
+    const auto key = make_key_value<Owned<Int>>(1);
+    auto now = MIN_ST;
+    for (Int item : {10, 20})
+    {
+        auto from = producer.view(now);
+        auto child = from.as_dict().begin_mutation(now).at(key.view());
+        REQUIRE(child.as_set().begin_mutation(now).add(Value{item}.view()));
+        now += MIN_TD;
+    }
+    link.view(now).bind_forwarding_target_sampled(producer.view(now));
+    check_forwarding_refusal(link.view(now), ts_type<TSD<Int, TSS<Int>>>());
+}
+
+TEST_CASE("REF refuses a forwarding source when the designation needs a key projection", "[key_storage_transparency]")
+{
+    using Source = TSS<Owned<Int>>;
+    TSOutput producer{ts_type<Source>()}, forwarding{TSEndpointSchema::peered(ts_type<Source>())};
+    TSOutput reference{ts_type<REF<Source>>()};
+    const auto reader = reference.view(MIN_ST).binding_for(*ts_type<TSS<Int>>());
+    auto from = producer.view(MIN_ST);
+    REQUIRE(from.as_set().begin_mutation(MIN_ST).add(make_key_value<Owned<Int>>(1).view()));
+    forwarding.view(MIN_ST).bind_forwarding_target(from);
+    const Value direct{TimeSeriesReference{from}};
+    REQUIRE(reference.view(MIN_ST).begin_mutation(MIN_ST).copy_value_from(direct.view()));
+    const auto now = MIN_ST + MIN_TD;
+    const Value indirect{TimeSeriesReference{forwarding.view(now)}};
+    CHECK_THROWS_WITH(reference.view(now).begin_mutation(now).copy_value_from(indirect.view()),
+                      Catch::Matchers::ContainsSubstring("#2166"));
+    CHECK(reader.view(now).valid());
+}
+
+TEST_CASE("Fixed key projections refuse a whole forwarding link at any depth", "[key_storage_transparency]")
+{
+    using Items = UnNamedTSB<Field<"items", TSS<Int>>>;
+    using Requested = UnNamedTSB<Field<"items", TSS<Owned<Int>>>>;
+    const auto *source = ts_type<Items>();
+    const auto *target = ts_type<Requested>();
+    TSOutput producer{source};
+    SECTION("An unbound forwarding endpoint and a restore with valid clocks both refuse")
+    {
+        TSOutput upstream{TSEndpointSchema::peered(source)};
+        auto link = upstream.view(MIN_ST);
+        CHECK_THROWS_WITH(link.binding_for(*target), Catch::Matchers::ContainsSubstring("#2166"));
+        CHECK_FALSE(link.forwarding_bound());
+        CHECK(upstream.capture_checkpoint_alternatives().empty());
+
+        static_cast<void>(producer.view(MIN_ST).binding_for(*target));
+        const auto images = producer.capture_checkpoint_alternatives();
+        REQUIRE(images.size() == 1);
+        link.bind_forwarding_target(producer.view(MIN_ST));
+        // The coordinator retries a failed restore while other bindings make progress.
+        for (int attempt = 0; attempt < 2; ++attempt)
+        {
+            CAPTURE(attempt);
+            try
+            {
+                upstream.restore_checkpoint_alternative(link, *target, images.front().clocks, MIN_ST);
+                FAIL("Restore accepted a projection across a forwarded bundle");
+            }
+            catch (const std::invalid_argument &error)
+            {
+                CHECK_THAT(std::string{error.what()}, Catch::Matchers::ContainsSubstring(std::string{source->name()}) &&
+                                                      Catch::Matchers::ContainsSubstring(std::string{target->name()}) &&
+                                                      Catch::Matchers::ContainsSubstring("#2166"));
+            }
+            CHECK(link.forwarding_target().same_as(producer.view(MIN_ST).handle()));
+        }
+    }
+    SECTION("A REF beside the differing child does not bypass the refusal")
+    {
+        using WithRef = UnNamedTSB<Field<"items", TSS<Int>>, Field<"other", REF<TS<Int>>>>;
+        using Read = UnNamedTSB<Field<"items", TSS<Owned<Int>>>, Field<"other", TS<Int>>>;
+        TSOutput from{ts_type<WithRef>()}, upstream{TSEndpointSchema::peered(ts_type<WithRef>())};
+        upstream.view(MIN_ST).bind_forwarding_target(from.view(MIN_ST));
+        const auto leaf = from.view(MIN_ST).indexed_child_at(1);
+        const auto root_observers = upstream.data_view().observer_count();
+        const auto leaf_observers = leaf.data_view().observer_count();
+        check_forwarding_refusal(upstream.view(MIN_ST), ts_type<Read>());
+        CHECK(upstream.data_view().observer_count() == root_observers);
+        CHECK(leaf.data_view().observer_count() == leaf_observers);
+        CHECK(upstream.capture_checkpoint_alternatives().empty());
+    }
+    SECTION("A locally owned parent can have a whole forwarded child")
+    {
+        using Parent = UnNamedTSB<Field<"inner", Items>>;
+        using Read = UnNamedTSB<Field<"inner", Requested>>;
+        TSOutput outer{TSEndpointSchema::non_peered(ts_type<Parent>(), {TSEndpointSchema::peered(source)})};
+        auto child = outer.view(MIN_ST).indexed_child_at(0);
+        child.bind_forwarding_target(producer.view(MIN_ST));
+        CHECK_THROWS_WITH(outer.view(MIN_ST).binding_for(*ts_type<Read>()),
+                          Catch::Matchers::ContainsSubstring("#2166"));
+        CHECK(child.forwarding_target().same_as(producer.view(MIN_ST).handle()));
+        CHECK(outer.capture_checkpoint_alternatives().empty());
+    }
+}
+
+TEST_CASE("REF bundle projections match the same-layout reader across forwarding switches",
+          "[key_storage_transparency]")
+{
+    const auto check = []<typename From, typename To>(bool child_ref) {
+        using Items = UnNamedTSB<Field<"items", TSS<From>>>;
+        using Requested = UnNamedTSB<Field<"items", TSS<To>>>;
+        using RefItems = UnNamedTSB<Field<"items", REF<TSS<From>>>>;
+        CAPTURE(child_ref, ts_type<Items>()->name());
+        const auto *schema = ts_type<Items>();
+        TSOutput first{schema}, second{schema}, third{schema}, fourth{schema};
+        TSOutput upstream{TSEndpointSchema::peered(schema)};
+        TSOutput reference{child_ref ? ts_type<RefItems>() : ts_type<REF<Items>>()};
+        TSOutput container{TSEndpointSchema::peered(ts_type<RefItems>())};
+        if (child_ref) { container.view(MIN_ST).bind_forwarding_target(reference.view(MIN_ST)); }
+        auto source = (child_ref ? container : reference).view(MIN_ST);
+        const auto control = source.binding_for(*schema);
+        const auto projected = source.binding_for(*ts_type<Requested>());
+        auto now = MIN_ST;
+        const auto designate = [&](TSOutput &out) {
+            auto ref = child_ref ? reference.view(now).indexed_child_at(0) : reference.view(now);
+            auto dest = child_ref ? out.view(now).indexed_child_at(0) : out.view(now);
+            REQUIRE(ref.begin_mutation(now).copy_value_from(Value{TimeSeriesReference{dest}}.view()));
+        };
+        const auto ids = [](const ValueView &set, const ValueTypeMetaData *key) {
+            std::vector<Int> result;
+            for (const auto element : set.as_set()) { result.push_back(extract_key_id(element, key)); }
+            std::sort(result.begin(), result.end());
+            return result;
+        };
+        const auto step = [&](TSOutput &out, Int id) {
+            CAPTURE(id);
+            auto child = out.view(MIN_ST).indexed_child_at(0);
+            REQUIRE(child.as_set().begin_mutation(MIN_ST).add(make_key_value<From>(id).view()));
+            if (child_ref || id == 4) { designate(out); }
+            else if (id == 3) { upstream.view(now).bind_forwarding_target_sampled(out.view(now)); }
+            else
+            {
+                upstream.view(now).bind_forwarding_target(out.view(now));
+                if (id == 1) { designate(upstream); }
+            }
+            auto expected = control.view(now);
+            auto actual = projected.view(now);
+            REQUIRE(expected.valid());
+            REQUIRE(actual.valid());
+            const auto *from = scalar_descriptor<From>::value_meta();
+            const auto *to = scalar_descriptor<To>::value_meta();
+            const auto values = ids(expected.value().as_bundle().at(0), from);
+            CHECK(values == std::vector<Int>{id});
+            CHECK(ids(actual.value().as_bundle().at(0), to) == values);
+            CHECK(actual.modified() == expected.modified());
+            const auto delta = expected.delta_value().as_bundle().at(0);
+            const auto adapted = actual.delta_value().as_bundle().at(0);
+            for (std::size_t i : {0, 1})
+                CHECK(ids(adapted.as_bundle().at(i), to) == ids(delta.as_bundle().at(i), from));
+            now += MIN_TD;
+        };
+        step(first, 1);
+        step(second, 2);
+        step(third, 3);
+        step(fourth, 4);
+    };
+    SECTION("Root REF to a forwarded plain bundle") { check.operator()<Int, Owned<Int>>(false); }
+    SECTION("Root REF to a forwarded wrapped bundle") { check.operator()<Owned<Int>, Int>(false); }
+    SECTION("Only a REF child of the forwarded bundle changes layout") { check.operator()<Int, Owned<Int>>(true); }
+}
+
+TEST_CASE("Static wiring rejects key projections from forwarding endpoints", "[key_storage_transparency]")
+{
+    const auto check = []<typename Source, typename Same, typename Other>(bool use_override, bool through_ref = false) {
+        const auto *schema = ts_type<Source>();
+        Wiring w;
+        NodeTypeMetaData meta;
+        meta.display_name = "forward_keys";
+        meta.output_schema = schema;
+        if (!use_override) { meta.output_endpoint_schema = TSEndpointSchema::peered(schema); }
+        auto builder = NodeBuilder::native(std::move(meta));
+        if (use_override) { builder.output_endpoint(TSEndpointSchema::peered(schema)); }
+        const auto port = w.add_node(typeid(Source), std::move(builder), std::span<const WiringPortRef>{}, Value{});
+        const Port<Source> output{w, port};
+        CHECK_NOTHROW(wire<Same>(w, output));
+        if (through_ref)
+        {
+            CHECK_NOTHROW(wire<Other>(w, output));
+            return;
+        }
+        CHECK_THROWS_WITH(wire<Other>(w, output),
+                          Catch::Matchers::ContainsSubstring("wire<T>") &&
+                          Catch::Matchers::ContainsSubstring("#2166"));
+    };
+    for (bool use_override : {false, true})
+    {
+        check.operator()<TSS<Owned<Int>>, ErasedObserveSet<Owned<Int>>, TypedObservePlainIntSet>(use_override);
+        check.operator()<TSD<Int, TS<Int>>, TypedObservePlainIntDict, ErasedObserveDict<Owned<Int>>>(use_override);
+        struct Same { static void eval(In<"sets", TSL<TSS<Int>, 1>>) {} };
+        struct Other { static void eval(In<"sets", TSL<TSS<Owned<Int>>, 1>>) {} };
+        check.operator()<TSL<TSS<Int>, 1>, Same, Other>(use_override);
+        check.operator()<TSL<REF<TSS<Int>>, 1>, Same, Other>(use_override, true);
+    }
+}
+
+TEST_CASE("Forwarding outputs read slot-store key projections across switches", "[key_storage_transparency]")
+{
+    const auto check = [](const TSValueTypeMetaData *source, const TSValueTypeMetaData *target,
+                          auto position, auto key) {
+        DYNAMIC_SECTION(source->name() << " to " << target->name())
+        {
+            const auto publish = [&](TSOutput &out, const Value &k, Int id) {
+                auto child = position(out.data_view());
+                if (child.schema()->kind == TSTypeKind::TSS)
+                    REQUIRE(child.as_set().begin_mutation(MIN_ST).add(k.view()));
+                else
+                    child.as_dict().begin_mutation(MIN_ST).set(k.view(), Value{id}.view());
+            };
+            TSOutput first{source}, second{source}, third{source};
+            TSOutput a{target}, b{target}, c{target};
+            TSOutput link{TSEndpointSchema::peered(target)}, control{TSEndpointSchema::peered(target)};
+            TSOutput upstream{TSEndpointSchema::peered(source)};
+            TSOutputHandle below;
+            auto now = MIN_ST;
+            const auto move = [&](TSOutput &producer, TSOutput &peer, Int id, bool sampled) {
+                CAPTURE(id, sampled);
+                publish(producer, key(id, false), id);
+                publish(peer, key(id, true), id);
+                auto actual = link.view(now);
+                auto expected = control.view(now);
+                if (sampled)
+                {
+                    actual.bind_forwarding_target_sampled(producer.view(now));
+                    expected.bind_forwarding_target_sampled(peer.view(now));
+                }
+                else
+                {
+                    actual.bind_forwarding_target(producer.view(now));
+                    expected.bind_forwarding_target(peer.view(now));
+                }
+                REQUIRE(actual.valid());
+                CHECK(actual.value().equals(expected.value()));
+                CHECK(actual.delta_value().equals(expected.delta_value()));
+                if (source->kind == TSTypeKind::TSB || source->kind == TSTypeKind::TSL)
+                {
+                    if (id == 1)
+                    {
+                        auto forwarded = upstream.view(now);
+                        forwarded.bind_forwarding_target(producer.view(now));
+                        check_forwarding_refusal(forwarded, target);
+                        CHECK(upstream.capture_checkpoint_alternatives().empty());
+                    }
+                }
+                else if (source->kind == TSTypeKind::TSD && source->key_type() == target->key_type())
+                {
+                    auto forwarded = upstream.view(now);
+                    if (sampled) { forwarded.bind_forwarding_target_sampled(producer.view(now)); }
+                    else { forwarded.bind_forwarding_target(producer.view(now)); }
+                    if (!below.bound()) { below = forwarded.binding_for(*target); }
+                    auto nested = below.view(now);
+                    CHECK(nested.value().equals(expected.value()));
+                    CHECK(nested.delta_value().equals(expected.delta_value()));
+                }
+                now += MIN_TD;
+            };
+            move(first, a, 1, false);
+            move(second, b, 2, false);
+            move(third, c, 3, true);
+        }
+    };
+    const auto rows = [&]<typename From, typename To>() {
+        const auto key = [](Int id, bool control) {
+            return control ? make_key_value<To>(id) : make_key_value<From>(id);
+        };
+        const auto root = [](TSDataView data) { return data; };
+        const auto fixed = [](TSDataView data) { return data.indexed_child_at(0); };
+        const auto dict = [](TSDataView data) {
+            return data.as_dict().begin_mutation(MIN_ST).at(Value{Int{8}}.view());
+        };
+        const auto shapes = [&]<typename A, typename B>() {
+            check(ts_type<A>(), ts_type<B>(), root, key);
+            check(ts_type<TSD<Int, A>>(), ts_type<TSD<Int, B>>(), dict, key);
+            check(ts_type<UnNamedTSB<Field<"items", A>>>(), ts_type<UnNamedTSB<Field<"items", B>>>(), fixed, key);
+            check(ts_type<TSL<A, 1>>(), ts_type<TSL<B, 1>>(), fixed, key);
+        };
+        shapes.template operator()<TSS<From>, TSS<To>>();
+        shapes.template operator()<TSD<From, TS<Int>>, TSD<To, TS<Int>>>();
+    };
+    rows.template operator()<Int, Owned<Int>>();
+    rows.template operator()<Owned<Int>, Int>();
 }
 
 TEST_CASE("Adapted dictionary captures current and sampled child deltas in the requested storage",
@@ -1665,6 +1994,11 @@ TEST_CASE("Key projections keep enclosing slot lifetime through the removal cycl
         if (forwarded) { forwarding.view(MIN_ST).bind_forwarding_target(direct); }
         const auto child = forwarded ? forwarding.view(MIN_ST) : direct.borrowed_ref();
         const auto *schema = schema_descriptor<To>::ts_meta();
+        if (forwarded)
+        {
+            check_forwarding_refusal(child, schema);
+            return;
+        }
         const auto projected = child.binding_for(*schema);
         TSInput input{TSInputBuilderFactory::checked_builder_for(*schema, TSEndpointSchema::peered(schema))};
         input.view(nullptr, MIN_ST).bind_output(child);
