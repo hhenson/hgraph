@@ -1380,6 +1380,10 @@ namespace hgraph::ts_data_plan_factory_detail
                     .has_current_value_impl    = &window_has_current_value,
                     .dynamic_storage_metrics_impl = &window_dynamic_storage_metrics,
                     .delta_view_impl           = &window_arrival_view,
+                    .current_delta_view_impl   = [](const void *c, const void *m) {
+                        if (!m) return ValueView{ctx(c)->layout->canonical_delta_binding, nullptr};
+                        return window_change_view(c, m, window_tracking(c, m)->last_modified_time, true);
+                    },
                     .value_memory_impl         = &window_value_memory,
                     .mutable_value_memory_impl = &window_mutable_value_memory,
                     .delta_memory_impl         = &window_delta_memory,

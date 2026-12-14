@@ -24,6 +24,7 @@
 
 #include <hgraph/types/python_ops.h>
 
+#include "detail/current_delta_projection.h"
 #include "detail/ts_data_seams.h"
 
 namespace hgraph::ts_data_seams
@@ -1369,6 +1370,7 @@ namespace hgraph::ts_data_plan_factory_detail
 
         struct SlotContextCommon
         {
+            ts_data_detail::CurrentDeltaProjection current_delta{};
             const TSValueTypeMetaData      *schema{nullptr};
             const MemoryUtils::StoragePlan *plan{nullptr};
             TSSDataOps                      set_ops{};
@@ -1443,6 +1445,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     .has_current_value_impl    = &tss_has_current_value,
                     .all_valid_impl            = &tss_all_valid,
                     .dynamic_storage_metrics_impl = &tss_dynamic_storage_metrics,
+                    .current_delta_view_impl   = [](const void *c, const void *m) { return ctx(c)->current_delta.view(m); },
                     .value_memory_impl         = &tss_value_memory,
                     .mutable_value_memory_impl = &tss_mutable_value_memory,
                     .delta_memory_impl         = &tss_delta_memory,
@@ -2330,6 +2333,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 set_ops.checkpoint_ops = &checkpoint_ops();
                 root_type = TSRoleTypeRef{intern_ts_type(
                     schema, role, plan, set_ops, keyed_root_label(schema.kind, role, embedded))};
+                current_delta.bind_set(root_type);
             }
         };
 
@@ -2374,6 +2378,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 initialise_tsd(schema, plan, key_binding, element_type);
                 root_type = TSRoleTypeRef{intern_ts_type(
                     schema, role, plan, dict_ops, keyed_root_label(schema.kind, role, embedded, composite))};
+                current_delta.bind_dict(root_type);
             }
 
             [[nodiscard]] static const detail::TSDataOwnershipOps &ownership_ops() noexcept
@@ -2881,6 +2886,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 const auto role_label = ts_labels::tsd_key_set_label(role);
                 key_set_ts_type = TSRoleTypeRef{intern_ts_type(
                     *key_set_schema, role, plan_, key_set_ts_ops, role_label)};
+                key_set_context.current_delta.bind_set(key_set_ts_type);
                 dict_layout.key_set_type = key_set_ts_type;
             }
 

@@ -1,3 +1,4 @@
+#include "current_delta_checks.h"
 #include "../../src/hgraph/types/metadata/detail/ts_data_seams.h"
 
 #include <hgraph/runtime/nested_bindings.h>
@@ -18,6 +19,7 @@
 #include <cstdint>
 
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -1100,6 +1102,8 @@ TEST_CASE("forwarding TSS inputs preserve realized bindings for derived keys and
         REQUIRE(mutation.add(large_key.view()));
     }
     auto forwarding_data = forwarding.data_view();
+    current_delta_checks::check(first.data_view(), t1);
+    current_delta_checks::check(forwarding_data, t1);
     auto linked = forwarding_data.as_set();
     REQUIRE(linked.layout().key_binding == ValuePlanFactory::instance().type_for(base));
     std::vector<const ValueTypeMetaData *> added;
@@ -1309,6 +1313,7 @@ TEST_CASE("forwarding output trees can follow endpoints that bind later")
     const auto forwarded_value = target_bundle.field("value");
     REQUIRE(forwarded_value.valid());
     CHECK(forwarded_value.value().checked_as<std::int32_t>() == 17);
+    current_delta_checks::check(target.data_view(), MIN_ST + MIN_TD);
 }
 
 TEST_CASE("TSBOutputView keys range retains the output view as its context")
@@ -2359,4 +2364,285 @@ TEST_CASE("TSW window_replace disposes retained OwnedRingRemoval before freeing 
         REQUIRE(w.size() == 1);
         CHECK(w.at(0).checked_as<std::string>() == "eta_long_owned_str_0007");
     }
+}
+
+TEST_CASE("Producer current delta projects atomic, signal, window and borrowed storage", "[current_delta]")
+{
+    using namespace hgraph;
+    using current_delta_checks::check;
+    auto &r = TypeRegistry::instance();
+    const auto *integer = r.register_scalar<std::int32_t>("int32");
+    const auto *scalar = r.ts(integer);
+    const auto later = MIN_ST + MIN_TD;
+    TSOutput source{scalar};
+    const auto nullable = source.view(MIN_ST).binding_for(*r.ts(r.optional(integer)));
+    CHECK_FALSE(source.data_view().current_delta_value().has_value());
+    CHECK_FALSE(nullable.data_view().current_delta_value().has_value());
+    REQUIRE(source.data_view().begin_mutation(MIN_ST).copy_value_from(Value{42}.view()));
+    check(source.data_view(), later);
+    check(nullable.data_view(), later);
+
+    TSOutput signal{r.signal()};
+    CHECK_FALSE(signal.data_view().current_delta_value().has_value());
+    signal.data_view().begin_mutation(MIN_ST).mark_modified();
+    check(signal.data_view(), later);
+    CHECK(signal.data_view().current_delta_value().checked_as<bool>());
+
+    TSOutput reference{r.ref(scalar)};
+    const Value token{TimeSeriesReference{source.view(MIN_ST)}};
+    REQUIRE(reference.data_view().begin_mutation(MIN_ST).copy_value_from(token.view()));
+    const auto ref = reference.data_view().current_delta_value();
+    const auto captured = hgraph::detail::capture_current_delta(reference.data_view(), later);
+    CHECK(ref.data() == reference.data_view().value().data());
+    CHECK(ref.equals(captured.view()));
+    CHECK(captured.equals(ref));
+    CHECK(Value{ref}.equals(captured));
+    // Live references deliberately have no erased hash or ordering. Their
+    // designation hash, like equality, reflects expiry at the time of use.
+    CHECK(ref.compare(captured.view()) == captured.view().compare(ref));
+    CHECK_THROWS_AS(ref.hash(), std::logic_error);
+    CHECK_THROWS_AS(captured.hash(), std::logic_error);
+    CHECK(ref.checked_as<TimeSeriesReference>().hash() == captured.view().checked_as<TimeSeriesReference>().hash());
+
+    TSOutput empty{r.tsl(r.ref(scalar), 0)};
+    empty.data_view().begin_mutation(MIN_ST).mark_empty_delta();
+    const auto empty_delta = empty.data_view().current_delta_value();
+    CHECK_THROWS_AS(empty_delta.hash(), std::logic_error);
+    CHECK_THROWS_AS(empty_delta.as_bundle().at("modified").hash(), std::logic_error);
+    CHECK_THROWS_AS(Value{empty_delta}.hash(), std::logic_error);
+    const auto borrowed = empty.view(MIN_ST).binding_for(*r.tsl(scalar, 0));
+    check(borrowed.data_view(), later);
+
+    for (const auto *schema : {r.tsw(integer, 3, 1), r.tsw_duration(integer, 10 * MIN_TD)})
+    {
+        TSOutput output{schema};
+        auto data = output.data_view();
+        CHECK_FALSE(data.current_delta_value().has_value());
+        auto window = data.as_window();
+        window.begin_mutation(MIN_ST).push(Value{1}.view());
+        window.begin_mutation(later).push(Value{2}.view());
+        check(data, later + MIN_TD);
+    }
+}
+
+TEST_CASE("Producer current delta projects sparse nested collections without copying", "[current_delta]")
+{
+    using namespace hgraph;
+    using current_delta_checks::check;
+    auto &r = TypeRegistry::instance();
+    const auto *integer = r.register_scalar<std::int32_t>("int32");
+    const auto *key = r.register_scalar<TSSMoveTrackedKey>("TSSMoveTrackedKey");
+    const auto *row = r.tsb("CurrentDeltaRow", {{"keys", r.tss(key)}, {"number", r.ts(integer)}});
+    const auto *dict_type = r.tsd(integer, row);
+    const auto now = MIN_ST + MIN_TD;
+    const Value k{7}, other{8}, missing{9};
+    const Value a{TSSMoveTrackedKey{1}}, b{TSSMoveTrackedKey{2}};
+    for (const auto *schema : {r.tsl(dict_type, 3), r.tsl(dict_type)})
+    {
+        CAPTURE(schema->name());
+        TSOutput output{schema}, peer{schema};
+        auto data = output.data_view();
+        CHECK_FALSE(data.current_delta_value().has_value());
+        auto list = data.as_list();
+        if (list.supports_resize()) list.resize(3, MIN_ST);
+        auto dict = list.at(2);
+        auto entries = dict.as_dict();
+        auto item = entries.begin_mutation(MIN_ST).at(k.view());
+        auto fields = item.as_bundle();
+        auto keys = fields.at(0);
+        REQUIRE(keys.as_set().begin_mutation(MIN_ST).add(a.view()));
+        REQUIRE(keys.as_set().begin_mutation(MIN_ST).add(b.view()));
+        check(item, MIN_ST);
+        REQUIRE(keys.as_set().begin_mutation(now).remove(a.view()));
+        check(keys, now);
+        const auto set_delta = keys.current_delta_value().as_bundle();
+        CHECK(set_delta.at("added").as_set().contains(b.view()));
+        CHECK(set_delta.at("removed").as_set().empty());
+        CHECK(Value{set_delta.at("removed")}.as_set().empty());
+        static_cast<void>(entries.begin_mutation(now).at(missing.view()));
+        check(dict, now);
+        check(entries.key_set().base(), now);
+        check(data, now);
+
+        TSOutput forwarding{TSEndpointSchema::peered(schema)};
+        forwarding.view(now).bind_forwarding_target(output.view(now));
+        check(forwarding.data_view(), now);
+        const auto captured = hgraph::detail::capture_current_delta(data, now);
+        TSSMoveTrackedKey::reset_counts();
+        const auto view = data.current_delta_value();
+        CHECK(view.binding() == peer.data_view().current_delta_value().binding());
+        CHECK(view.data() == data.data());
+        CHECK(view.equals(captured.view()));
+        CHECK(captured.equals(view));
+        CHECK(view.compare(captured.view()) == std::partial_ordering::equivalent);
+        CHECK(captured.compare(view) == std::partial_ordering::equivalent);
+        CHECK(view.hash() == captured.hash());
+        CHECK(TSSMoveTrackedKey::copy_construct_count == 0);
+        CHECK(TSSMoveTrackedKey::move_construct_count == 0);
+
+        auto delta = view.as_bundle();
+        CHECK(delta.at(2).has_value() == list.supports_resize());
+        const auto modified = delta.at("modified").as_map();
+        const Value index{std::int64_t{2}};
+        REQUIRE(modified.size() == 1);
+        CHECK(modified.key_set().contains(index.view()));
+        CHECK(Value{modified.key_set()}.as_set().size() == 1);
+        CHECK(Value{modified}.equals(captured.view().as_bundle().at("modified")));
+        const auto children = modified.at(index.view()).as_bundle().at("modified").as_map();
+        REQUIRE(children.size() == 1);
+        CHECK_FALSE(children.contains(missing.view()));
+        const auto held = children.at(k.view()).as_bundle();
+        CHECK_FALSE(held.at("number").has_value());
+        REQUIRE(fields.at(1).begin_mutation(now).copy_value_from(other.view()));
+        CHECK(held.at("number").checked_as<std::int32_t>() == 8);
+        CHECK_FALSE(view.equals(captured.view()));
+        check(data, now);
+        REQUIRE(entries.begin_mutation(now).erase(k.view()));
+        CHECK(dict.current_delta_value().as_bundle().at(1).as_map().empty());
+        check(data, now);
+    }
+}
+
+TEST_CASE("Producer current delta looks up fixed children at their own embedded offsets", "[current_delta]")
+{
+    using namespace hgraph;
+    auto &r = TypeRegistry::instance();
+    const auto *scalar = r.ts(r.register_scalar<std::int32_t>("int32"));
+    for (const auto *inner : {r.tsl(scalar, 2), r.tsb("CurrentDeltaPair", {{"a", scalar}, {"b", scalar}})})
+    {
+        TSOutput output{r.tsl(inner, 2)};
+        const auto data = output.data_view();
+        auto first = data.indexed_child_at(0);
+        auto second = data.indexed_child_at(1);
+        REQUIRE(first.indexed_child_at(0).begin_mutation(MIN_ST).copy_value_from(Value{10}.view()));
+        REQUIRE(second.indexed_child_at(1).begin_mutation(MIN_ST).copy_value_from(Value{20}.view()));
+        current_delta_checks::check(data, MIN_ST);
+        const auto map = data.current_delta_value().as_bundle().at(1).as_map();
+        const auto at_one = map.at(Value{std::int64_t{1}}.view());
+        CHECK(at_one.binding() == second.current_delta_value().binding());
+        const auto &ops = static_cast<const MapValueOps &>(map.binding().ops_ref());
+        const auto by_index = ops.value_view_at_index(ops.context, map.data(), 1);
+        CHECK(by_index.binding() == at_one.binding());
+        CHECK(by_index.data() == at_one.data());
+        CHECK_THROWS_AS(map.at(Value{std::int64_t{-1}}.view()), std::out_of_range);
+        CHECK(at_one.equals(second.current_delta_value()));
+        CHECK_FALSE(at_one.equals(first.current_delta_value()));
+    }
+}
+
+TEST_CASE("Producer current delta retains the realized atomic owner", "[current_delta]")
+{
+    using namespace hgraph;
+    auto &r = TypeRegistry::instance();
+    const auto *integer = r.register_scalar<std::int32_t>("int32");
+    const auto *base = r.bundle("tests.current_delta", "Base", {{"id", integer}}, {}, true);
+    const auto *leaf = r.bundle("tests.current_delta", "Leaf", {{"id", integer}, {"key", integer}}, {base});
+    const auto *schema = r.tsb("CurrentDeltaRealized", {{"item", r.ts(base)}});
+    const auto snapshot = TypeRealizationSnapshot::capture(r);
+    TypeRealizationScope scope{snapshot.get()};
+    TSOutput output{schema};
+    auto field = output.data_view().indexed_child_at(0);
+    BundleBuilder builder{ValuePlanFactory::instance().type_for(leaf)};
+    builder.set("id", Value{1});
+    builder.set("key", Value{2});
+    REQUIRE(field.begin_mutation(MIN_ST).copy_value_from(builder.build().view()));
+    current_delta_checks::check(field, MIN_ST);
+    current_delta_checks::check(output.data_view(), MIN_ST);
+}
+
+TEST_CASE("Current delta metadata is readable without producer memory", "[current_delta]")
+{
+    using namespace hgraph;
+    auto &r = TypeRegistry::instance();
+    const auto *integer = r.register_scalar<std::int32_t>("int32");
+    const auto *scalar = r.ts(integer);
+    const auto *set = r.tss(integer);
+    const auto *list = r.tsl(scalar);
+    const auto *bundle = r.tsb("CurrentDeltaMetadata",
+        {{"first", scalar}, {"set", set}, {"list", list}, {"dict", r.tsd(integer, scalar)}});
+    for (const auto *schema : {set, list, bundle})
+    {
+        TSOutput output{schema};
+        const auto delta = output.data_view().current_delta_value();
+        REQUIRE(delta.bound());
+        REQUIRE_FALSE(delta.has_value());
+        const auto &ops = static_cast<const IndexedValueOps &>(delta.binding().ops_ref());
+        CHECK(ops.to_string(nullptr).empty());
+        CHECK(ops.to_python_impl(ops.context, nullptr).ptr == nullptr);
+        for (std::size_t i = 0; i < delta.schema()->field_count; ++i)
+        {
+            CAPTURE(schema->name(), i);
+            const auto field = ops.element_binding(ops.context, nullptr, i);
+            REQUIRE(field);
+            CHECK(field.schema() == delta.schema()->fields[i].type);
+            CHECK(ops.element_at(ops.context, nullptr, i) == nullptr);
+        }
+    }
+}
+
+TEST_CASE("Current delta comparison follows field and key semantics", "[current_delta]")
+{
+    using namespace hgraph;
+    auto &r = TypeRegistry::instance();
+    const auto *integer = r.register_scalar<std::int32_t>("int32");
+    const auto *scalar = r.ts(integer);
+    const auto *row = r.tsb("CurrentDeltaOrdered", {{"a", scalar}, {"b", scalar}, {"ref", r.ref(scalar)}});
+    TSOutput left{row}, right{row};
+    const auto a = left.data_view(), b = right.data_view();
+    REQUIRE(a.indexed_child_at(0).begin_mutation(MIN_ST).copy_value_from(Value{1}.view()));
+    REQUIRE(b.indexed_child_at(0).begin_mutation(MIN_ST).copy_value_from(Value{1}.view()));
+    REQUIRE(b.indexed_child_at(1).begin_mutation(MIN_ST).copy_value_from(Value{3}.view()));
+    const auto x = a.current_delta_value(), y = b.current_delta_value();
+    REQUIRE(x.binding() == y.binding());
+    const auto &ops = x.binding().ops_ref();
+    CHECK(ops.compare(nullptr, x.data()) == std::partial_ordering::less);
+    CHECK(ops.compare(x.data(), nullptr) == std::partial_ordering::greater);
+    CHECK_THROWS_AS(x.hash(), std::logic_error);
+    CHECK(x.compare(y) == std::partial_ordering::less);
+    CHECK(y.compare(x) == std::partial_ordering::greater);
+    REQUIRE(a.indexed_child_at(1).begin_mutation(MIN_ST).copy_value_from(Value{2}.view()));
+    CHECK(x.compare(y) == std::partial_ordering::less);
+    TSOutput target{scalar};
+    const Value ref{TimeSeriesReference{target.view(MIN_ST)}};
+    REQUIRE(a.indexed_child_at(1).begin_mutation(MIN_ST + MIN_TD).copy_value_from(Value{3}.view()));
+    REQUIRE(a.indexed_child_at(2).begin_mutation(MIN_ST).copy_value_from(ref.view()));
+    REQUIRE(b.indexed_child_at(2).begin_mutation(MIN_ST).copy_value_from(ref.view()));
+    CHECK(x.equals(y));
+    CHECK(x.compare(y) == std::partial_ordering::unordered);
+
+    TSOutput first{r.tss(integer)}, second{r.tss(integer)};
+    auto first_set = first.data_view(), second_set = second.data_view();
+    REQUIRE(first_set.as_set().begin_mutation(MIN_ST).add(Value{1}.view()));
+    REQUIRE(second_set.as_set().begin_mutation(MIN_ST).add(Value{1}.view()));
+    REQUIRE(second_set.as_set().begin_mutation(MIN_ST).add(Value{2}.view()));
+    CHECK(first_set.current_delta_value().compare(second_set.current_delta_value()) == std::partial_ordering::less);
+
+    TSOutput small{r.tsl(scalar)}, large{r.tsl(scalar)};
+    auto small_data = small.data_view(), large_data = large.data_view();
+    auto short_list = small_data.as_list(), long_list = large_data.as_list();
+    short_list.resize(1, MIN_ST);
+    long_list.resize(2, MIN_ST);
+    REQUIRE(short_list.at(0).begin_mutation(MIN_ST).copy_value_from(Value{1}.view()));
+    REQUIRE(long_list.at(0).begin_mutation(MIN_ST).copy_value_from(Value{1}.view()));
+    const auto one = small.data_view().current_delta_value(), two = large.data_view().current_delta_value();
+    CHECK(one.compare(two) == std::partial_ordering::less);
+    REQUIRE(long_list.at(1).begin_mutation(MIN_ST).copy_value_from(Value{1}.view()));
+    const auto keys = [](const ValueView &v) { return v.as_bundle().at("modified").as_map().key_set(); };
+    CHECK(keys(one).compare(keys(two)) == std::partial_ordering::less);
+    CHECK(keys(two).compare(keys(one)) == std::partial_ordering::greater);
+}
+
+TEST_CASE("Current delta self-comparison visits a nested NaN", "[current_delta]")
+{
+    using namespace hgraph;
+    auto &r = TypeRegistry::instance();
+    TSOutput list{r.tsl(r.ts(r.register_scalar<double>("double")), 1)};
+    const Value nan{std::numeric_limits<double>::quiet_NaN()};
+    REQUIRE(list.data_view().indexed_child_at(0).begin_mutation(MIN_ST).copy_value_from(nan.view()));
+    const auto delta = list.data_view().current_delta_value();
+    const auto captured = hgraph::detail::capture_current_delta(list.data_view(), MIN_ST);
+    CHECK_FALSE(delta.equals(delta));
+    CHECK_FALSE(delta.equals(captured.view()));
+    CHECK(delta.compare(delta) == std::partial_ordering::unordered);
+    CHECK(delta.compare(delta) == captured.view().compare(captured.view()));
 }

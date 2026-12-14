@@ -95,10 +95,11 @@ TEST_CASE("current type-erasure records retain their baseline layouts")
     // ABI 28 adds sparse range cursors and bounds dictionary modified-slot searches.
     // ABI 29 adds the list removal range, including invalidations in place.
     // ABI 30 adds duration-window expiry and canonical change projections.
-    static_assert(TS_DATA_OPS_ABI_VERSION == 30);
+    // ABI 31 adds the producer current-state delta view.
+    static_assert(TS_DATA_OPS_ABI_VERSION == 31);
     static_assert(sizeof(TSWDataOps) == sizeof(TSDataOps) + 18 * sizeof(void *),
                   "TSWDataOps changed shape: update the TSData ABI ledger");
-    static_assert(sizeof(TSDataOps) == 288,
+    static_assert(sizeof(TSDataOps) == 296,
                   "TSDataOps changed shape: bump TS_DATA_OPS_ABI_VERSION and this size");
     static_assert(std::is_same_v<decltype(TSDataLayout::canonical_delta_binding), ValueTypeRef>);
     static_assert(std::is_same_v<decltype(TSDataOps::python_family), PythonTSDataFamily>);
@@ -171,11 +172,11 @@ TEST_CASE("value type boundary rejects previous ops ABI records")
     auto stale = *type.record();
     stale.ops_abi_version = VALUE_OPS_ABI_VERSION - 1;
     REQUIRE_THROWS_WITH(ValueTypeRef::checked(AnyPtr::typed_null(stale)),
-                        "ValueTypeRef requires value ops ABI version 12");
+                        "ValueTypeRef requires value ops ABI version " + std::to_string(VALUE_OPS_ABI_VERSION));
     // This table cannot be registered: ABI rejection must precede reading kind.
     const ValueOps unusable_ops{};
     REQUIRE_THROWS_WITH(intern_value_type(*type.schema(), type.checked_plan(), unusable_ops, nullptr, VALUE_OPS_ABI_VERSION - 1),
-                        "intern_value_type requires value ops ABI version 12");
+                        "intern_value_type requires value ops ABI version " + std::to_string(VALUE_OPS_ABI_VERSION));
 }
 
 TEST_CASE("time-series type boundaries reject previous ops ABI records")
@@ -368,10 +369,11 @@ TEST_CASE("value ops discriminator has a fixed byte ABI at offset zero")
     // VALUE_OPS_ABI_VERSION with it so the mismatch is refused at load.
     // ABI 10 adds clear_element to IndexedValueOps and shifts derived tables.
     // ABI 12 adds value_view_at to MapValueOps and shifts MutableMapValueOps.
-    static_assert(VALUE_OPS_ABI_VERSION == 12);
+    // ABI 13 adds value_view_at_index to the same table.
+    static_assert(VALUE_OPS_ABI_VERSION == 13);
     static_assert(sizeof(IndexedValueOps) == 248,
                   "IndexedValueOps changed shape: bump VALUE_OPS_ABI_VERSION and this size");
-    static_assert(sizeof(MapValueOps) == 320,
+    static_assert(sizeof(MapValueOps) == 328,
                   "MapValueOps changed shape: bump VALUE_OPS_ABI_VERSION and this size");
 
     // Pinning the version alone does NOT catch the failure it exists for.

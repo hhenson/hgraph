@@ -216,10 +216,14 @@ namespace hgraph
          * ``value_binding``; for such a map that raw pair is only correct for
          * keys whose layout matches ``value_binding``. An absent key returns a
          * view with null data. The view borrows the map's memory and owns
-         * nothing. Null means every entry pairs with ``value_binding``.
-         * LAST member so positional initializers stay valid.
+         * nothing. Without this hook every entry pairs with ``value_binding``.
          */
         ValueView (*value_view_at)(const void *context, const void *memory, const void *key) = nullptr;
+
+        /** Typed lookup by entry ordinal. Read-only projections may supply
+            both typed lookups instead of value_at, value_at_index and
+            value_binding. Mutable maps still require the raw operations. */
+        ValueView (*value_view_at_index)(const void *context, const void *memory, std::size_t index) = nullptr;
     };
 
     /**

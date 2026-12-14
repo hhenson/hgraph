@@ -15,8 +15,8 @@ namespace hgraph
     struct TSDataOps;
     struct TSParentLink;
 
-    // 28: sparse range return layout and bounded dictionary modified cursor.
-    inline constexpr std::uint16_t TS_DATA_OPS_ABI_VERSION = 30;
+    // 31: current-state delta projection on producer storage.
+    inline constexpr std::uint16_t TS_DATA_OPS_ABI_VERSION = 31;
 
     class HGRAPH_CLASS_EXPORT TSRoleTypeRef
     {

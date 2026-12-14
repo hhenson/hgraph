@@ -542,7 +542,7 @@ namespace hgraph::ts_data_plan_factory_detail
         // receives temporaries (the moved vectors).
         const auto *ops = &fixed_structured_ts_data_ops(schema, root_plan, role, value_offset, aux_offset,
                                                         tracking_offset, std::move(element_types),
-                                                        std::move(element_data_offsets), empty_tsl_element_type);
+                                                        std::move(element_data_offsets), empty_tsl_element_type, root_record);
         return TSRoleTypeRef{
             intern_ts_type(schema, role, root_plan, *ops, fixed_record_label(schema, role, root_record))};
     }
