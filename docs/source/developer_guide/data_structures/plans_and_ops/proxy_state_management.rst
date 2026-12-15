@@ -504,6 +504,82 @@ added slots and materialises the child value.
       J --> K
       K --> L
 
+The insert event arrives before the source records the mutation time, so
+between the slot callback and the first time the source delivers, no clock
+the proxy can see is known to be current: the first key has none, and a later
+key may still show the previous cycle. The proxy therefore marks the new slot
+*awaiting source time* before it notifies its own observers. A read of that
+child in this interval (a downstream proxy subscribing to it from its own
+insert callback, a later slot observer, a nested proxy building from it)
+returns the constructed but unbuilt child; it never builds at a missing or
+stale time (hgraph#2172). Any concrete time the source then delivers -- a
+key relay (the source relays each inserted key, with its mutation time, after
+the slot callback), a whole-key-set replacement or the root modification
+notification -- settles every mark set before it, as does a successful build
+of the slot. A delivery carries the current mutation time, so it times every
+insert announced before it, including a sibling whose own relay is still
+queued: a node's evaluation defers its output's notifications and the flush
+relays keys one at a time, after every key and value of the evaluation is
+written, and a callback on the first relay must read the second key built. The
+proxy lists the marked slots, so a delivery settles them in time proportional
+to the inserts it times, never a scan per relay. It adopts the delivered time
+into its current lifecycle time, so a read after a relay and before the source
+root records the cycle builds in the current cycle. Each proxy settles before
+it relays the key onward, so a nested proxy never builds from an upstream
+child that is still awaiting its time.
+
+Marking before the callback also keeps the callback last on the normal path:
+an insert observer may release the proxy it observes (hgraph#2069), so the
+proxy touches none of its state after ``notify_insert`` returns. If the
+callback throws, the source insert ends before its key relay, and a same-time
+retry of the key (``at`` finds it live, and the root has already recorded the
+time) delivers nothing. A proxy that survived the callback therefore clears
+that slot's mark before the exception propagates, and a later read builds it
+at the current lifecycle time. The proxy learns whether it survived from a
+stack record of the dispatch that its destructor marks dead; a released proxy
+is not touched. A proxy that survived restores the record after
+``notify_insert`` returns. The key relay likewise updates the proxy before
+relaying to its own key observers.
+
+Resume reconciliation replays the inserts the source made while the proxy was
+suspended, and no source delivery follows them: the source recorded their
+time while the proxy ignored it. The resume time is concrete and current, and
+the source timed every insert announced before the resume no later than it.
+So during a resume no slot is awaiting: reconciliation settles every mark with
+the resume time once, before its first callback, and a replayed insert sets
+no mark and opens no dispatch record -- it constructs the child, stamps it
+announced and notifies its observers, as an insert did before hgraph#2172. A
+callback of the resume, or a downstream proxy woken by it, reads no child that
+awaits a delivery.
+
+Replay owns each retained child's insert (hgraph#2177). Its snapshot entry
+stays removed until the insert callback returns. A read before that slot's
+turn or during its build sees the child as it stands, without rebuilding it
+or announcing the insert. The builder's write can wake a downstream proxy
+before the insert arrives. Reads, source ticks and same-source synchronisation
+wait while a proxy in the source chain owes that replay step or is building
+the insert. Key adapters preserve slot IDs, so the check follows the same
+slot through each adapter. The slot callback itself can proceed.
+
+A live source can mark the slot live before the proxy's turn in the insert
+callbacks. A read waits if the proxy or its key adapter still has a callback
+queued for that slot. Each active traversal records its position and original
+limit on the calling thread's stack. Nested callbacks can check outer
+traversals. Once a live dispatch unwinds after an earlier observer throws,
+the skipped callback is no longer queued and a later read or tick can
+recover the insert.
+
+If the builder throws, the proxy clears ``BuildingInsert`` and keeps
+``BuildPending`` for retry. An interrupted replay retains the failed child
+and the siblings it has yet to visit. If a downstream builder throws during
+insert dispatch, the upstream build has already committed. The upstream
+snapshot records that step as live and the downstream proxy retries its own
+build without a second upstream insert. A committed replay finishes the
+remaining callbacks before propagating the first exception. Proxies and key
+adapters forwarding that same insert preserve this rule. Ordinary live
+inserts still stop at the first exception. Release from callbacks other than
+a live fresh insert is tracked in hgraph#2176.
+
 For the to-``REF`` alternative, the builder creates a
 ``TimeSeriesReference`` only when the proxy child is the ``REF`` leaf.
 If the requested child is a structural prefix, the builder constructs
@@ -524,7 +600,8 @@ resurrects the retained child in place. The builder rebinds the stopped
 tree at the current lifecycle time before the proxy emits ``insert``.
 This ordering means downstream observers never see an inserted but stale
 child. The current lifecycle time is the newest concrete clock among the
-proxy, the source dictionary and the source child. The proxy's own clock
+proxy, the newest time the source delivered to it (see Key Add Flow), the
+source dictionary and the source child. The proxy's own clock
 alone is not enough: a node's evaluation defers the source's notifications,
 so the re-add can arrive before the proxy has heard of the removal and while
 its clock still holds an earlier cycle. The source records the cycle before
@@ -764,8 +841,17 @@ an exclusive upper bound, so dense mixed updates cannot repeatedly search a
 distant source bit. Each call reads the current bitmaps; later writes at the
 same evaluation time remain visible, including after restarting iteration.
 
-Structural callbacks index pending builds and identity rechecks in one
-slot-keyed table with independent flags. A source wake retries
+Structural callbacks index pending builds, identity rechecks and fresh
+inserts awaiting a source time in one slot-keyed table with independent
+flags. The awaiting slots are also listed, with a count of the marks still
+set; any source delivery clears the listed marks and empties the list. A
+cancelled insert (removed or erased before any delivery, as when a deferred
+evaluation adds and erases a key and its clocks rewind) leaves a stale entry;
+setting a mark or dropping a slot compacts the list once stale entries
+outnumber the marks (more than twice the marks plus eight entries), keeping
+one entry per marked slot. Each compaction removes at least half of what it
+scans, so the list stays proportional to the outstanding marks at amortised
+O(1) per insert. A source wake retries
 only those pending live slots and visits the source's modified slots. A
 successful build removes its pending entry; a failure retains it. Eager
 resurrection retains an identity recheck until the next source wake, since a

@@ -134,6 +134,10 @@ namespace hgraph
 
         /** Ops hooks used by the proxy TSData binding. */
         void record_child_modified(std::size_t slot, DateTime modified_time);
+        /** Diagnostic: entries in the awaiting-insert list, never more than
+            twice the outstanding marks plus a small constant after a mark
+            is set or a slot leaves. */
+        [[nodiscard]] std::size_t awaiting_insert_records() const noexcept { return awaiting_slots_.size(); }
         /** Snapshot key of the slot being retired on resume, else null. */
         [[nodiscard]] const Value *retiring_key(std::size_t slot) const noexcept;
         /** Slot being retired on resume, else ``TS_DATA_NO_CHILD_ID``. */
@@ -161,12 +165,19 @@ namespace hgraph
 
         /** Source slot lifecycle callbacks, invoked by ``TSDProxySlotSync``. */
         void on_slot_capacity(std::size_t old_capacity, std::size_t new_capacity);
-        void on_slot_inserted(std::size_t slot);
+        /** ``replay``: resume reconciliation replays an insert the source
+            already timed; the slot is announced without an awaiting mark. */
+        void on_slot_inserted(std::size_t slot, bool replay = false);
         void on_slot_removed(std::size_t slot);
         void on_slot_erased(std::size_t slot);
         void on_slots_cleared();
         void on_source_modified(DateTime modified_time);
+        /** The source delivered a concrete time: every insert announced
+            before it belongs to that cycle, so none is awaiting any longer. */
+        void settle_awaiting_inserts(DateTime modified_time);
         void on_source_invalidated(const TSDataTracking *source) noexcept;
+        /** Record a concrete time the source delivered; see ``AwaitingSourceTime``. */
+        void adopt_source_time(DateTime modified_time) noexcept;
 
         void subscribe_source();
         void subscribe_source_children();
@@ -176,17 +187,29 @@ namespace hgraph
         void unsubscribe_source(bool strict = true) noexcept;
         void sync_from_source(DateTime modified_time, bool force_modified);
         void construct_child_at_slot(std::size_t slot);
-        bool retry_pending_child_at_slot(std::size_t slot, DateTime modified_time);
+        bool retry_pending_child_at_slot(std::size_t slot, DateTime modified_time, bool from_insert = false);
         [[nodiscard]] DateTime current_lifecycle_time(std::size_t slot) const;
-        void refresh_child_at_slot(std::size_t slot, DateTime modified_time);
+        void refresh_child_at_slot(std::size_t slot, DateTime modified_time, const TSDataView &source_child);
         void stamp_built(std::size_t slot, DateTime modified_time);
         void mark_modified(DateTime modified_time);
         void mark_structure_modified(DateTime modified_time);
         [[nodiscard]] bool has_constructed_children() const noexcept;
         [[nodiscard]] std::size_t next_updated_child(std::size_t previous) const noexcept;
-        enum PendingSlot : std::uint8_t { BuildPending = 1, RecheckPending = 2 };
+        /** ``AwaitingSourceTime``: a fresh insert whose source has not yet
+            delivered a concrete time since the slot callback. Reads expose the
+            unbuilt child instead of building it at a missing or stale time.
+            ``awaiting_slots_`` lists these slots so a delivery settles them in
+            time proportional to the inserts it times. */
+        enum PendingSlot : std::uint8_t {
+            BuildPending = 1, RecheckPending = 2, AwaitingSourceTime = 4, AwaitingListed = 8, BuildingInsert = 16
+        };
         [[nodiscard]] bool has_pending(std::size_t slot, PendingSlot flag) const noexcept;
-        void clear_pending(std::size_t slot, PendingSlot flag) noexcept;
+        void clear_pending(std::size_t slot, std::uint8_t flags) noexcept;
+        /** Drop every pending flag of ``slot`` (its source slot left). */
+        void erase_pending(std::size_t slot) noexcept;
+        void clear_all_pending() noexcept;
+        void mark_awaiting(std::size_t slot);
+        void compact_awaiting() noexcept;
 
         TSRoleTypeRef              self_type_{};
         TSRoleTypeRef              element_type_{};
@@ -198,7 +221,22 @@ namespace hgraph
         std::vector<DateTime>         built_times_{};
         ankerl::unordered_dense::map<std::size_t, std::uint8_t> pending_slots_{};
         std::vector<std::unique_ptr<SourceChildNotifier>> source_children_{};
+        std::vector<std::size_t>      awaiting_slots_{};
+        // Slots whose AwaitingSourceTime bit is set; awaiting_slots_ holds
+        // each of them and at most about as many stale entries again.
+        std::size_t                   awaiting_count_{0};
+        /** Stack record of an insert dispatch; the destructor clears ``alive``
+            so the dispatch can tell whether an observer released this proxy. */
+        struct InsertDispatch
+        {
+            bool            alive{true};
+            InsertDispatch *outer{nullptr};
+        };
+        InsertDispatch               *insert_dispatch_{nullptr};
         DateTime                      updated_window_{MIN_DT};   // lazy delta-window roll
+        // Newest concrete time the source delivered through a key relay or
+        // root notification; part of the current lifecycle time.
+        DateTime                      source_time_{MIN_DT};
         // The bitmap has no set bit in [updated_search_begin_, updated_search_next_).
         // Child records maintain this interval; window/structural changes discard it.
         mutable std::size_t            updated_search_begin_{TS_DATA_NO_CHILD_ID};

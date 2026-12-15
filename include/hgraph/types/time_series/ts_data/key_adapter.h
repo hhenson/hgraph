@@ -224,6 +224,10 @@ namespace hgraph
         [[nodiscard]] DynamicStorageMetrics dynamic_storage_metrics() const noexcept;
 
       private:
+        // A proxy following this slot-preserving relay checks whether the
+        // source still owes the relay its insert callback.
+        friend class TSDProxy;
+
         class RootObserver final : public Notifiable
         {
           public:
