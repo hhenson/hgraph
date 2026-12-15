@@ -1884,19 +1884,33 @@ namespace hgraph
         updated_search_begin_ = TS_DATA_NO_CHILD_ID;
     }
 
+    std::uint8_t &TSDProxy::PendingSlots::operator[](std::size_t slot) {
+        if (!entries) { entries = std::make_unique<Map>(); }
+        return (*entries)[slot];
+    }
+
+    TSDProxy::PendingSlots::Map::value_container_type TSDProxy::PendingSlots::snapshot() const {
+        if (!entries) { return {}; }
+        return entries->values();
+    }
+
     bool TSDProxy::has_pending(std::size_t slot, PendingSlot flag) const noexcept
     {
-        const auto entry = pending_slots_.find(slot);
-        return entry != pending_slots_.end() && (entry->second & flag) != 0;
+        const auto &entries = pending_slots_.entries;
+        if (!entries) { return false; }
+        const auto entry = entries->find(slot);
+        return entry != entries->end() && (entry->second & flag) != 0;
     }
 
     void TSDProxy::clear_pending(std::size_t slot, std::uint8_t flags) noexcept
     {
-        const auto entry = pending_slots_.find(slot);
-        if (entry == pending_slots_.end()) { return; }
+        auto &entries = pending_slots_.entries;
+        if (!entries) { return; }
+        const auto entry = entries->find(slot);
+        if (entry == entries->end()) { return; }
         if ((entry->second & flags & AwaitingSourceTime) != 0) { --awaiting_count_; }
         entry->second = static_cast<std::uint8_t>(entry->second & ~flags);
-        if (entry->second == 0) { pending_slots_.erase(entry); }
+        if (entry->second == 0) { entries->erase(entry); }
     }
 
     void TSDProxy::erase_pending(std::size_t slot) noexcept
@@ -1909,7 +1923,7 @@ namespace hgraph
 
     void TSDProxy::clear_all_pending() noexcept
     {
-        pending_slots_.clear();
+        if (pending_slots_.entries) { pending_slots_.entries->clear(); }
         awaiting_slots_.clear();
         awaiting_count_ = 0;
     }
@@ -1933,8 +1947,8 @@ namespace hgraph
         std::size_t kept = 0;
         for (const auto slot : awaiting_slots_)
         {
-            const auto entry = pending_slots_.find(slot);
-            if (entry == pending_slots_.end() || (entry->second & AwaitingSourceTime) == 0 ||
+            const auto entry = pending_slots_.entries->find(slot);
+            if (entry == pending_slots_.entries->end() || (entry->second & AwaitingSourceTime) == 0 ||
                 (entry->second & AwaitingListed) != 0)
                 continue;
             entry->second = static_cast<std::uint8_t>(entry->second | AwaitingListed);
@@ -1975,7 +1989,7 @@ namespace hgraph
         bool touched = dict.next_removed_slot() != TS_DATA_NO_CHILD_ID;
         // Retry only lifecycle debt. Copy the small pending table because a
         // successful build erases itself and observers may re-enter lifecycle hooks.
-        const std::vector<std::pair<std::size_t, std::uint8_t>> pending(pending_slots_.begin(), pending_slots_.end());
+        const auto pending = pending_slots_.snapshot();
         for (const auto &[slot, flags] : pending)
         {
             if ((flags & BuildPending) != 0 && has_pending(slot, BuildPending) && dict.slot_live(slot))
@@ -1994,7 +2008,7 @@ namespace hgraph
                 touched = true;
             }
         }
-        const std::vector<std::pair<std::size_t, std::uint8_t>> rechecks(pending_slots_.begin(), pending_slots_.end());
+        const auto rechecks = pending_slots_.snapshot();
         for (const auto &[slot, flags] : rechecks)
         {
             if ((flags & RecheckPending) != 0 && has_pending(slot, RecheckPending) && dict.slot_live(slot) && has_child(slot))
