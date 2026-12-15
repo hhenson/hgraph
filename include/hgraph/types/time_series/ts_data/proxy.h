@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace hgraph
@@ -219,7 +220,17 @@ namespace hgraph
         const void                   *value_builder_context_{nullptr};
         ValueSlotStore                values_{};
         std::vector<DateTime>         built_times_{};
-        ankerl::unordered_dense::map<std::size_t, std::uint8_t> pending_slots_{};
+        // Keep the sparse table out of the fixed proxy layout. Only a write
+        // allocates it, and clearing pending work retains its capacity.
+        struct PendingSlots
+        {
+            using Map = ankerl::unordered_dense::map<std::size_t, std::uint8_t>;
+            std::unique_ptr<Map> entries{};
+
+            std::uint8_t                           &operator[](std::size_t slot);
+            [[nodiscard]] Map::value_container_type snapshot() const;
+        };
+        PendingSlots                                      pending_slots_{};
         std::vector<std::unique_ptr<SourceChildNotifier>> source_children_{};
         std::vector<std::size_t>      awaiting_slots_{};
         // Slots whose AwaitingSourceTime bit is set; awaiting_slots_ holds
