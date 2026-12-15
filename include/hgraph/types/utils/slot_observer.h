@@ -14,6 +14,8 @@
 
 namespace hgraph
 {
+    namespace detail { struct SlotInsertDispatch; }
+
     /**
      * Observer for stable-slot structural lifecycle events.
      *
@@ -115,6 +117,7 @@ namespace hgraph
         void notify_clear() const;
 
       private:
+        friend struct detail::SlotInsertDispatch;
         struct ObserverList;
 
         enum class Representation : std::uintptr_t

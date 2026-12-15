@@ -9,6 +9,7 @@
 #include "../../metadata/detail/current_delta_projection.h"
 #include "../../metadata/detail/realized_value_seams.h"
 #include "../../metadata/detail/ts_data_seams.h"
+#include "../../utils/slot_insert.h"
 
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/ts_data_plan_factory_detail.h>
@@ -1739,9 +1740,13 @@ namespace hgraph
             reconcile_suspended_slots(modified_time);
             reconciled = true;
         }
-        suspended_slots_.clear();
-        // Suspension dropped the per-child observers.
-        if (was_suspended) { subscribe_source_children(); }
+        // A same-source bind from a replay callback is already active.
+        // Only the outer resume owns the snapshot and its outstanding steps.
+        if (was_suspended)
+        {
+            suspended_slots_.clear();
+            subscribe_source_children();
+        }
 
         // The initial sync only FORCES a modified mark when the source has
         // actually ticked - binding over a never-ticked source must not
@@ -1783,7 +1788,7 @@ namespace hgraph
             // with the source's once-per-time wake already consumed by removal.
             detail::stop_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
             if (child_refresh_ == TSDProxyChildRefresh::OnChildTick) { pending_slots_[slot] |= RecheckPending; }
-            static_cast<void>(retry_pending_child_at_slot(slot, modified_time));
+            static_cast<void>(retry_pending_child_at_slot(slot, modified_time, true));
             mark_modified(modified_time);
             return;
         }
@@ -1794,7 +1799,7 @@ namespace hgraph
         {
             // Resume replays an insert the source timed while this proxy was
             // suspended; the resume time is current and settled on entry.
-            slot_observers_.notify_insert(slot);
+            detail::SlotInsertDispatch::notify(slot_observers_, slot, true);
             return;
         }
         // The source announces a slot before it records the mutation time, so
@@ -1809,7 +1814,7 @@ namespace hgraph
         // it would have carried; a same-time retry then builds on read.
         InsertDispatch dispatch{.alive = true, .outer = insert_dispatch_};
         insert_dispatch_ = &dispatch;
-        annotate_on_exception([&] { slot_observers_.notify_insert(slot); }, [&]() noexcept {
+        annotate_on_exception([&] { detail::SlotInsertDispatch::forward(slot_observers_, &source_sync_, slot); }, [&]() noexcept {
             if (!dispatch.alive) { return; }
             insert_dispatch_ = dispatch.outer;
             clear_pending(slot, AwaitingSourceTime);
@@ -1999,7 +2004,7 @@ namespace hgraph
                     refresh_stale_child(slot);
                     clear_pending(slot, BuildPending);
                 }
-                else { static_cast<void>(retry_pending_child_at_slot(slot, modified_time)); }
+                else if (!retry_pending_child_at_slot(slot, modified_time)) { continue; }
                 touched = true;
             }
         }
@@ -2036,8 +2041,7 @@ namespace hgraph
             const auto state = slot < built_times_.size() ? built_times_[slot] : MIN_DT;
             if (pending_announced(state) || pending_owed(state))
             {
-                static_cast<void>(retry_pending_child_at_slot(slot, modified_time));
-                touched = true;
+                if (retry_pending_child_at_slot(slot, modified_time)) { touched = true; }
                 continue;
             }
             if (!built(state)) { throw std::logic_error("TSDProxy child has an invalid build stamp"); }
@@ -2327,8 +2331,7 @@ namespace hgraph
                 const auto state = slot < built_times_.size() ? built_times_[slot] : MIN_DT;
                 if (pending_announced(state) || pending_owed(state))
                 {
-                    static_cast<void>(retry_pending_child_at_slot(slot, modified_time));
-                    changed = true;
+                    if (retry_pending_child_at_slot(slot, modified_time)) { changed = true; }
                 }
                 else if (!built(state)) { throw std::logic_error("TSDProxy child has an invalid build stamp"); }
                 continue;
@@ -2374,7 +2377,7 @@ namespace hgraph
         detail::attach_owned_ts_data_parents(target.borrowed_ref());
     }
 
-    bool TSDProxy::retry_pending_child_at_slot(std::size_t slot, DateTime modified_time)
+    bool TSDProxy::retry_pending_child_at_slot(std::size_t slot, DateTime modified_time, bool from_insert)
     {
         if (!has_child(slot) || value_ops_ == nullptr || !source_available())
         {
@@ -2391,10 +2394,55 @@ namespace hgraph
             throw std::logic_error("TSDProxy child has an invalid pending build stamp");
         }
 
+        if (owes_insert && !from_insert)
+        {
+            // Reads, root ticks and same-source sync may retry a missed or
+            // failed insert. Only the slot callback can take a replay step
+            // still owed here or upstream in this slot-aligned proxy chain.
+            const auto *proxy = this;
+            while (true)
+            {
+                if (proxy->has_pending(slot, BuildingInsert) ||
+                    (slot < proxy->suspended_slots_.size() &&
+                     proxy->suspended_slots_[slot].state == SuspendedSlot::State::Removed))
+                    return false;
+                // Once a proxy has announced this child, earlier links in
+                // the chain cannot still owe us its insert.
+                if (slot >= proxy->built_times_.size() || !pending_owed(proxy->built_times_[slot])) { break; }
+                if (detail::SlotInsertDispatch::queued(&proxy->source_sync_, slot)) { return false; }
+                // Key adapters preserve the slot id and relay the insert.
+                // Its turn may still be queued on either side of the relay.
+                const auto *source = &proxy->source_storage_;
+                while (source->valid() && source->storage_type().plan() == &MemoryUtils::plan_for<KeyAdaptingTSD>())
+                {
+                    const auto &adapter = *static_cast<const KeyAdaptingTSD *>(source->data());
+                    if (detail::SlotInsertDispatch::queued(&adapter.key_set_sync_, slot)) { return false; }
+                    source = &adapter.source_storage_;
+                }
+                if (!source->valid() || source->storage_type().plan() != &MemoryUtils::plan_for<TSDProxy>()) { break; }
+                proxy = &proxy_storage(source->data());
+            }
+        }
+
         require_concrete_build_time(modified_time);
-        pending_slots_[slot] |= BuildPending;
-        refresh_child_at_slot(slot, modified_time);
-        if (owes_insert) { slot_observers_.notify_insert(slot); }
+        auto &flags = pending_slots_[slot];
+        flags |= BuildPending;
+        if (owes_insert) { flags |= BuildingInsert; }
+        // Reading the source can retry its failed build and synchronously
+        // deliver our insert. That callback commits our stamp and delivery.
+        auto source_child = annotate_on_exception([&] { return source_child_at_slot(slot); },
+                                                  [&] { clear_pending(slot, BuildingInsert); });
+        if (owes_insert && !pending_owed(built_times_[slot])) { return false; }
+        refresh_child_at_slot(slot, modified_time, source_child);
+        if (owes_insert)
+        {
+            if (slot < suspended_slots_.size() && suspended_slots_[slot].state == SuspendedSlot::State::Removed)
+                detail::SlotInsertDispatch::notify(slot_observers_, slot, true);
+            else if (from_insert)
+                detail::SlotInsertDispatch::forward(slot_observers_, &source_sync_, slot);
+            else
+                slot_observers_.notify_insert(slot);
+        }
         return true;
     }
 
@@ -2422,7 +2470,7 @@ namespace hgraph
         return lifecycle_time;
     }
 
-    void TSDProxy::refresh_child_at_slot(std::size_t slot, DateTime modified_time)
+    void TSDProxy::refresh_child_at_slot(std::size_t slot, DateTime modified_time, const TSDataView &source_child)
     {
         if (!element_type_ || value_ops_ == nullptr)
         {
@@ -2430,9 +2478,9 @@ namespace hgraph
         }
         auto target = TSDataView{element_type_, values_.value_memory(slot)};
         annotate_on_exception([&] {
-            value_ops_->build(*this, slot, target, source_child_at_slot(slot), modified_time,
-                              value_builder_context_);
+            value_ops_->build(*this, slot, target, source_child, modified_time, value_builder_context_);
         }, [&] {
+            clear_pending(slot, BuildingInsert);
             pending_slots_[slot] |= BuildPending;
         });
         stamp_built(slot, modified_time);
@@ -2446,7 +2494,7 @@ namespace hgraph
         // for the initial bind, so this only defends against a stale call.
         if (built_times_.size() <= slot) { built_times_.resize(slot + 1, MIN_DT); }
         built_times_[slot] = modified_time;
-        clear_pending(slot, BuildPending | AwaitingSourceTime);
+        clear_pending(slot, BuildPending | AwaitingSourceTime | BuildingInsert);
     }
 
     bool TSDProxy::has_constructed_children() const noexcept
@@ -2500,6 +2548,11 @@ namespace hgraph
         // A retiring child is read as retained: the source slot may already
         // hold a later occupant, which must not rebuild it (hgraph#2067).
         if (slot == retiring_slot()) { return; }
+        // The snapshot stays Removed until replay finishes this insert.
+        // A sibling callback or the builder's own downstream wake can read
+        // the retained child before then. Only the replay may rebuild it.
+        if (slot < suspended_slots_.size() && suspended_slots_[slot].state == SuspendedSlot::State::Removed)
+            return;
         auto dict = source_dict();
         if (!dict.slot_live(slot)) { return; }
         auto source_child = dict.at_slot(slot);
@@ -2509,7 +2562,7 @@ namespace hgraph
         if (pending_announced(built_time) && has_pending(slot, AwaitingSourceTime)) { return; }
         if (pending_announced(built_time) || pending_owed(built_time))
         {
-            static_cast<void>(self->retry_pending_child_at_slot(slot, current_lifecycle_time(slot)));
+            if (!self->retry_pending_child_at_slot(slot, current_lifecycle_time(slot))) { return; }
             built_time = built_times_[slot];
         }
         if (!built(built_time)) { throw std::logic_error("TSDProxy child has an invalid build stamp"); }
@@ -2524,7 +2577,7 @@ namespace hgraph
         if (source_time < built_time) { return; }
         if (source_time > built_time)
         {
-            self->refresh_child_at_slot(slot, source_time);
+            self->refresh_child_at_slot(slot, source_time, source_child);
             return;
         }
 
@@ -2538,7 +2591,7 @@ namespace hgraph
                                                 value_builder_context_))
             return;
 
-        self->refresh_child_at_slot(slot, source_time);
+        self->refresh_child_at_slot(slot, source_time, source_child);
     }
 
     void TSDProxy::mark_modified(DateTime modified_time)
@@ -2641,13 +2694,16 @@ namespace hgraph
     {
         if (!subscribed_ || !source_storage_.valid() || source_suspended_) { return; }
         const bool snapshot_taken = fallback_on_exception(false, [&] {
-            // A child whose insert was never announced is dropped without a
-            // notification; the resume announces the slot as it then is.
+            // Drop unannounced initial builds. A removed snapshot child was
+            // already published and must remain readable until its replay.
             auto dict = source_dict();
             for (std::size_t slot = 0; slot < values_.slot_capacity(); ++slot)
             {
                 if (!values_.has_slot(slot) || slot >= dict.slot_capacity() || !dict.slot_live(slot) ||
                     slot >= built_times_.size() || !pending_owed(built_times_[slot]))
+                    continue;
+                if (keep_snapshot && slot < suspended_slots_.size() &&
+                    suspended_slots_[slot].state == SuspendedSlot::State::Removed)
                     continue;
                 detail::invalidate_owned_ts_data_tree(TSDataView{element_type_, values_.value_memory(slot)});
                 values_.destroy_at(slot);
@@ -2768,9 +2824,14 @@ namespace hgraph
                 }
                 else if (state == State::Removed && live)
                 {
+                    // The stamp commits the build before dispatch. A throwing
+                    // observer owns its retry; never announce our insert again.
+                    auto record_insert = make_scope_exit([&]() noexcept {
+                        if (slot >= built_times_.size() || !built(built_times_[slot])) { return; }
+                        entry.state = State::Live;
+                        changed = true;
+                    });
                     on_slot_inserted(slot, true);
-                    entry.state = State::Live;
-                    changed = true;
                     continue;
                 }
                 else { continue; }
