@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -1211,6 +1212,7 @@ TEST_CASE("TSDProxy resume reads a retained child without taking over its later 
     struct Reader final : SlotObserver
     {
         const TSData *proxy{nullptr};
+        std::function<void()> rebind;
         std::vector<std::size_t> inserts;
         std::int32_t retained_value{};
         DateTime retained_time{MIN_DT};
@@ -1220,6 +1222,7 @@ TEST_CASE("TSDProxy resume reads a retained child without taking over its later 
         {
             inserts.push_back(slot);
             if (slot != 0) { return; }
+            if (rebind) { rebind(); }
             auto view = proxy->view();
             auto child = view.as_dict().at_slot(1);
             retained_value = child.value().checked_as<std::int32_t>();
@@ -1230,13 +1233,20 @@ TEST_CASE("TSDProxy resume reads a retained child without taking over its later 
         void on_erase(std::size_t) override {}
         void on_clear() override {}
     } reader;
+    RecordingSlotObserver after;
     reader.proxy = &proxy;
     view.as_dict().key_set().subscribe_slot_observer(&reader);
+    view.as_dict().key_set().subscribe_slot_observer(&after);
     auto unsubscribe = make_scope_exit([&]() noexcept {
         view.as_dict().key_set().unsubscribe_slot_observer(&reader);
+        view.as_dict().key_set().unsubscribe_slot_observer(&after);
     });
     std::size_t expected_builds = 4;
     SECTION("the first replay build succeeds") {}
+    SECTION("the first observer rebinds the resuming proxy to the same source")
+    {
+        reader.rebind = [&] { bind_tsd_proxy(view, dict, &failing_value_ops, &builds, t2); };
+    }
     SECTION("the first replay build fails once")
     {
         builds.failures_remaining = 1;
@@ -1246,6 +1256,7 @@ TEST_CASE("TSDProxy resume reads a retained child without taking over its later 
         ++expected_builds;
     }
     REQUIRE_NOTHROW(bind_tsd_proxy(view, dict, &failing_value_ops, &builds, t2));
+    REQUIRE(after.events == std::vector<std::string>{"insert:0", "insert:1"});
     REQUIRE(reader.retained_value == 2);
     REQUIRE(reader.retained_time == t1);
     REQUIRE(reader.inserts_after_read == 1);
@@ -1326,6 +1337,12 @@ TEST_CASE("TSDProxy mixed resume announces a retained insert once when its build
     upstream_view.as_dict().key_set().subscribe_slot_observer(&after);
     if (adapter) { input_view.as_dict().key_set().subscribe_slot_observer(&after_relay); }
     downstream_view.as_dict().key_set().subscribe_slot_observer(&downstream_inserts);
+    FailingValueBuilderContext third_builds{};
+    TSData third{proxy_type};
+    auto third_view = third.view();
+    bind_tsd_proxy(third_view, downstream_view.as_dict(), &failing_value_ops, &third_builds, t1);
+    RecordingSlotObserver third_inserts;
+    third_view.as_dict().key_set().subscribe_slot_observer(&third_inserts);
     auto &a = *static_cast<TSDProxy *>(const_cast<void *>(upstream_view.data()));
 
     // The preceding cycle frees slot 0.
@@ -1357,7 +1374,9 @@ TEST_CASE("TSDProxy mixed resume announces a retained insert once when its build
     } reader;
     bool read_downstream_build = false;
     bool fail_downstream_build = false;
+    bool rebind_third = false;
     auto unsubscribe = make_scope_exit([&]() noexcept {
+        third_view.as_dict().key_set().unsubscribe_slot_observer(&third_inserts);
         upstream_view.as_dict().key_set().unsubscribe_slot_observer(&inserts);
         upstream_view.as_dict().key_set().unsubscribe_slot_observer(&after);
         if (adapter) { input_view.as_dict().key_set().unsubscribe_slot_observer(&after_relay); }
@@ -1399,6 +1418,8 @@ TEST_CASE("TSDProxy mixed resume announces a retained insert once when its build
             has_fresh = false;
             a.suspend_source();
             fail_downstream_build = true;
+            SECTION("recover by reading B") {}
+            SECTION("recover by rebinding C before reading B") { rebind_third = true; }
         }
         SECTION("the downstream build wakes a reader of its own slot")
         {
@@ -1456,6 +1477,17 @@ TEST_CASE("TSDProxy mixed resume announces a retained insert once when its build
     if (adapter) { REQUIRE(after_relay.events == inserts.events); }
     REQUIRE(std::ranges::count(inserts.events, "insert:0") == (has_fresh ? 1 : 0));
     REQUIRE(upstream_builds.calls == (has_fresh ? 4u : 3u));
+    if (rebind_third)
+    {
+        // Reading B to build C can itself retry B and deliver C's insert.
+        REQUIRE(third_builds.calls == 2);
+        REQUIRE_NOTHROW(bind_tsd_proxy(third_view, downstream_view.as_dict(), &failing_value_ops, &third_builds, t3));
+        REQUIRE(third_builds.calls == 3);
+        REQUIRE(std::ranges::count(third_inserts.events, "insert:1") == 1);
+        auto child = third_view.as_dict().at_slot(1);
+        REQUIRE(child.value().checked_as<std::int32_t>() == 2);
+        REQUIRE(child.last_modified_time() == t3);
+    }
     downstream_view = downstream.view();
     if (has_fresh)
     {

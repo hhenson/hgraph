@@ -189,7 +189,7 @@ namespace hgraph
         void construct_child_at_slot(std::size_t slot);
         bool retry_pending_child_at_slot(std::size_t slot, DateTime modified_time, bool from_insert = false);
         [[nodiscard]] DateTime current_lifecycle_time(std::size_t slot) const;
-        void refresh_child_at_slot(std::size_t slot, DateTime modified_time);
+        void refresh_child_at_slot(std::size_t slot, DateTime modified_time, const TSDataView &source_child);
         void stamp_built(std::size_t slot, DateTime modified_time);
         void mark_modified(DateTime modified_time);
         void mark_structure_modified(DateTime modified_time);

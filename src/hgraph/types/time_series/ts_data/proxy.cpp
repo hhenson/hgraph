@@ -1740,9 +1740,13 @@ namespace hgraph
             reconcile_suspended_slots(modified_time);
             reconciled = true;
         }
-        suspended_slots_.clear();
-        // Suspension dropped the per-child observers.
-        if (was_suspended) { subscribe_source_children(); }
+        // A same-source bind from a replay callback is already active.
+        // Only the outer resume owns the snapshot and its outstanding steps.
+        if (was_suspended)
+        {
+            suspended_slots_.clear();
+            subscribe_source_children();
+        }
 
         // The initial sync only FORCES a modified mark when the source has
         // actually ticked - binding over a never-ticked source must not
@@ -2410,7 +2414,12 @@ namespace hgraph
         auto &flags = pending_slots_[slot];
         flags |= BuildPending;
         if (owes_insert) { flags |= BuildingInsert; }
-        refresh_child_at_slot(slot, modified_time);
+        // Reading the source can retry its failed build and synchronously
+        // deliver our insert. That callback commits our stamp and delivery.
+        auto source_child = annotate_on_exception([&] { return source_child_at_slot(slot); },
+                                                  [&] { clear_pending(slot, BuildingInsert); });
+        if (owes_insert && !pending_owed(built_times_[slot])) { return false; }
+        refresh_child_at_slot(slot, modified_time, source_child);
         if (owes_insert)
         {
             if (slot < suspended_slots_.size() && suspended_slots_[slot].state == SuspendedSlot::State::Removed)
@@ -2447,7 +2456,7 @@ namespace hgraph
         return lifecycle_time;
     }
 
-    void TSDProxy::refresh_child_at_slot(std::size_t slot, DateTime modified_time)
+    void TSDProxy::refresh_child_at_slot(std::size_t slot, DateTime modified_time, const TSDataView &source_child)
     {
         if (!element_type_ || value_ops_ == nullptr)
         {
@@ -2455,8 +2464,7 @@ namespace hgraph
         }
         auto target = TSDataView{element_type_, values_.value_memory(slot)};
         annotate_on_exception([&] {
-            value_ops_->build(*this, slot, target, source_child_at_slot(slot), modified_time,
-                              value_builder_context_);
+            value_ops_->build(*this, slot, target, source_child, modified_time, value_builder_context_);
         }, [&] {
             clear_pending(slot, BuildingInsert);
             pending_slots_[slot] |= BuildPending;
@@ -2555,7 +2563,7 @@ namespace hgraph
         if (source_time < built_time) { return; }
         if (source_time > built_time)
         {
-            self->refresh_child_at_slot(slot, source_time);
+            self->refresh_child_at_slot(slot, source_time, source_child);
             return;
         }
 
@@ -2569,7 +2577,7 @@ namespace hgraph
                                                 value_builder_context_))
             return;
 
-        self->refresh_child_at_slot(slot, source_time);
+        self->refresh_child_at_slot(slot, source_time, source_child);
     }
 
     void TSDProxy::mark_modified(DateTime modified_time)
