@@ -1,4 +1,5 @@
 #include <hgraph/types/utils/slot_observer.h>
+#include "slot_insert.h"
 
 #include <hgraph/util/scope.h>
 
@@ -6,18 +7,67 @@
 
 #include <algorithm>
 #include <cassert>
+#include <exception>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace hgraph
 {
+    namespace
+    {
+        // The traversal pins the spill across removals, list moves and nested
+        // callbacks. A single replay observer needs only the forwarding rule.
+        struct InsertPass
+        {
+            const detail::ObserverListStorage<SlotObserver> *observers;
+            std::size_t slot;
+            std::size_t limit;
+            bool replay;
+            const InsertPass *outer;
+            std::size_t next{0};
+            const SlotObserver *current{nullptr};
+        };
+        thread_local const InsertPass *active_insert = nullptr;
+    }
+
+    bool detail::SlotInsertDispatch::queued(const SlotObserver *observer, std::size_t slot) noexcept
+    {
+        for (auto *pass = active_insert; pass; pass = pass->outer)
+        {
+            if (pass->slot != slot || !pass->observers) { continue; }
+            const auto index = pass->observers->find(observer);
+            if (index >= pass->next && index < pass->limit) { return true; }
+        }
+        return false;
+    }
+
+    void detail::SlotInsertDispatch::forward(const SlotObserverList &observers, const SlotObserver *relay, std::size_t slot)
+    {
+        const bool replay = active_insert && active_insert->replay &&
+                            active_insert->current == relay && active_insert->slot == slot;
+        notify(observers, slot, replay);
+    }
+
     struct SlotObserverList::ObserverList : detail::ObserverListStorage<SlotObserver>
     {
         /** The list holding this spill; null once ``clear`` detaches it during
             a traversal. Traversal cleanup reads this, never the list it started
             from, so a visitor may destroy or move that list (hgraph#2069). */
         SlotObserverList *owner{nullptr};
+
+        template <typename Visitor>
+        void visit(Visitor &&visitor)
+        {
+            ++notify_depth;
+            auto guard = make_scope_exit([this]() noexcept { finish_traversal(this); });
+            const auto limit = entries.size();
+            for (std::size_t index = 0; index < limit; ++index)
+            {
+                auto *observer = entries[index];
+                if (observer != nullptr) { visitor(observer, index); }
+            }
+        }
     };
 
     SlotObserverList::SlotObserverList(const SlotObserverList &other)
@@ -186,7 +236,43 @@ namespace hgraph
 
     void SlotObserverList::notify_insert(std::size_t slot) const
     {
-        for_each([=](SlotObserver *observer) { observer->on_insert(slot); });
+        detail::SlotInsertDispatch::notify(*this, slot, false);
+    }
+
+    void detail::SlotInsertDispatch::notify(const SlotObserverList &observers, std::size_t slot, bool replay)
+    {
+        auto *single = observers.single();
+        auto *spill = observers.many();
+        if (!single && !spill) { return; }
+        if (single && !replay && !active_insert)
+        {
+            single->on_insert(slot);
+            return;
+        }
+
+        std::exception_ptr failure;
+        {
+            InsertPass pass{spill, slot, spill ? spill->entries.size() : 0, replay, active_insert};
+            active_insert = &pass;
+            auto restore = make_scope_exit([&]() noexcept { active_insert = pass.outer; });
+            if (single)
+            {
+                pass.current = single;
+                single->on_insert(slot);
+                return;
+            }
+            spill->visit([&](SlotObserver *observer, std::size_t index) {
+                pass.next = index + 1;
+                pass.current = observer;
+                if (!replay) { observer->on_insert(slot); return; }
+                try { observer->on_insert(slot); }
+                catch (...)
+                {
+                    if (!failure) { failure = std::current_exception(); }
+                }
+            });
+        }
+        if (failure) { std::rethrow_exception(failure); }
     }
 
     void SlotObserverList::notify_remove(std::size_t slot) const
@@ -281,14 +367,6 @@ namespace hgraph
         auto *entries = many();
         if (entries == nullptr) { return; }
 
-        ++entries->notify_depth;
-        auto guard = make_scope_exit([entries]() noexcept { finish_traversal(entries); });
-
-        const auto limit = entries->entries.size();
-        for (std::size_t index = 0; index < limit; ++index)
-        {
-            auto *observer = entries->entries[index];
-            if (observer != nullptr) { visitor(context, observer); }
-        }
+        entries->visit([&](SlotObserver *observer, std::size_t) { visitor(context, observer); });
     }
 }  // namespace hgraph

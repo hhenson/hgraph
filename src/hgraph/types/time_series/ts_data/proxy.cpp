@@ -9,6 +9,7 @@
 #include "../../metadata/detail/current_delta_projection.h"
 #include "../../metadata/detail/realized_value_seams.h"
 #include "../../metadata/detail/ts_data_seams.h"
+#include "../../utils/slot_insert.h"
 
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/ts_data_plan_factory_detail.h>
@@ -1794,7 +1795,7 @@ namespace hgraph
         {
             // Resume replays an insert the source timed while this proxy was
             // suspended; the resume time is current and settled on entry.
-            slot_observers_.notify_insert(slot);
+            detail::SlotInsertDispatch::notify(slot_observers_, slot, true);
             return;
         }
         // The source announces a slot before it records the mutation time, so
@@ -1809,7 +1810,7 @@ namespace hgraph
         // it would have carried; a same-time retry then builds on read.
         InsertDispatch dispatch{.alive = true, .outer = insert_dispatch_};
         insert_dispatch_ = &dispatch;
-        annotate_on_exception([&] { slot_observers_.notify_insert(slot); }, [&]() noexcept {
+        annotate_on_exception([&] { detail::SlotInsertDispatch::forward(slot_observers_, &source_sync_, slot); }, [&]() noexcept {
             if (!dispatch.alive) { return; }
             insert_dispatch_ = dispatch.outer;
             clear_pending(slot, AwaitingSourceTime);
@@ -2390,9 +2391,18 @@ namespace hgraph
                 // Once a proxy has announced this child, earlier links in
                 // the chain cannot still owe us its insert.
                 if (slot >= proxy->built_times_.size() || !pending_owed(proxy->built_times_[slot])) { break; }
-                const auto &source = proxy->source_storage_;
-                if (!source.valid() || source.storage_type().plan() != &MemoryUtils::plan_for<TSDProxy>()) { break; }
-                proxy = &proxy_storage(source.data());
+                if (detail::SlotInsertDispatch::queued(&proxy->source_sync_, slot)) { return false; }
+                // Key adapters preserve the slot id and relay the insert.
+                // Its turn may still be queued on either side of the relay.
+                const auto *source = &proxy->source_storage_;
+                while (source->valid() && source->storage_type().plan() == &MemoryUtils::plan_for<KeyAdaptingTSD>())
+                {
+                    const auto &adapter = *static_cast<const KeyAdaptingTSD *>(source->data());
+                    if (detail::SlotInsertDispatch::queued(&adapter.key_set_sync_, slot)) { return false; }
+                    source = &adapter.source_storage_;
+                }
+                if (!source->valid() || source->storage_type().plan() != &MemoryUtils::plan_for<TSDProxy>()) { break; }
+                proxy = &proxy_storage(source->data());
             }
         }
 
@@ -2401,7 +2411,15 @@ namespace hgraph
         flags |= BuildPending;
         if (owes_insert) { flags |= BuildingInsert; }
         refresh_child_at_slot(slot, modified_time);
-        if (owes_insert) { slot_observers_.notify_insert(slot); }
+        if (owes_insert)
+        {
+            if (slot < suspended_slots_.size() && suspended_slots_[slot].state == SuspendedSlot::State::Removed)
+                detail::SlotInsertDispatch::notify(slot_observers_, slot, true);
+            else if (from_insert)
+                detail::SlotInsertDispatch::forward(slot_observers_, &source_sync_, slot);
+            else
+                slot_observers_.notify_insert(slot);
+        }
         return true;
     }
 

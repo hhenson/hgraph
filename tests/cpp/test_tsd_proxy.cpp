@@ -1,6 +1,7 @@
 #include "current_delta_checks.h"
 #include "../../src/hgraph/types/time_series/ts_data/deferred_publish.h"
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <cstdint>
 
@@ -1277,6 +1278,7 @@ TEST_CASE("TSDProxy mixed resume announces a retained insert once when its build
     auto node = graph.graph().node_at(0);
 
     TSData upstream{proxy_type};
+    std::optional<TSData> adapter;
     TSData downstream{proxy_type};
     Value removed{1};
     Value revived{2};
@@ -1307,10 +1309,22 @@ TEST_CASE("TSDProxy mixed resume announces a retained insert once when its build
         REQUIRE(source_dict.find_slot(revived.view()) == 1);
         bind_tsd_proxy(upstream_view, source_dict, &failing_value_ops, &upstream_builds, t1);
     }
-    // Count A's inserts before B gets them, including when B throws.
-    RecordingSlotObserver inserts, downstream_inserts;
+    // Count deliveries on both sides of B, including when B throws.
+    RecordingSlotObserver inserts, after, after_relay, downstream_inserts;
     upstream_view.as_dict().key_set().subscribe_slot_observer(&inserts);
-    bind_tsd_proxy(downstream_view, upstream_view.as_dict(), &failing_value_ops, &builds, t1);
+    const bool adapt_keys = GENERATE(false, true);
+    CAPTURE(adapt_keys);
+    if (adapt_keys)
+    {
+        adapter.emplace(tsd_key_adapter_data_type_for(*tsd, element_type.as_role(),
+                                                       ValuePlanFactory::instance().type_for(integer)));
+        bind_tsd_key_adapter(adapter->view(), upstream_view.as_dict());
+    }
+    const auto &input = adapter ? *adapter : upstream;
+    auto input_view = input.view();
+    bind_tsd_proxy(downstream_view, input_view.as_dict(), &failing_value_ops, &builds, t1);
+    upstream_view.as_dict().key_set().subscribe_slot_observer(&after);
+    if (adapter) { input_view.as_dict().key_set().subscribe_slot_observer(&after_relay); }
     downstream_view.as_dict().key_set().subscribe_slot_observer(&downstream_inserts);
     auto &a = *static_cast<TSDProxy *>(const_cast<void *>(upstream_view.data()));
 
@@ -1345,6 +1359,8 @@ TEST_CASE("TSDProxy mixed resume announces a retained insert once when its build
     bool fail_downstream_build = false;
     auto unsubscribe = make_scope_exit([&]() noexcept {
         upstream_view.as_dict().key_set().unsubscribe_slot_observer(&inserts);
+        upstream_view.as_dict().key_set().unsubscribe_slot_observer(&after);
+        if (adapter) { input_view.as_dict().key_set().unsubscribe_slot_observer(&after_relay); }
         downstream_view.as_dict().key_set().unsubscribe_slot_observer(&downstream_inserts);
         if (reader.upstream) { (read_downstream_build ? downstream_view : upstream_view).unsubscribe(&reader); }
     });
@@ -1399,7 +1415,7 @@ TEST_CASE("TSDProxy mixed resume announces a retained insert once when its build
         {
             has_fresh = false;
             a.suspend_source();
-            reader.upstream = &upstream;
+            reader.upstream = &input;
             reader.downstream = &downstream;
             reader.rebind = &builds;
             upstream_view.subscribe(&reader);
@@ -1430,10 +1446,14 @@ TEST_CASE("TSDProxy mixed resume announces a retained insert once when its build
                               std::runtime_error);
             REQUIRE(builds.failures_remaining == 0);
             REQUIRE(std::ranges::count(downstream_inserts.events, "insert:1") == 0);
+            REQUIRE(after.events == inserts.events);
+            if (adapter) { REQUIRE(after_relay.events == inserts.events); }
         }
         REQUIRE_NOTHROW(bind_tsd_proxy(upstream_view, source_dict, &failing_value_ops, &upstream_builds, t3));
     }
     REQUIRE(std::ranges::count(inserts.events, "insert:1") == 1);
+    REQUIRE(after.events == inserts.events);
+    if (adapter) { REQUIRE(after_relay.events == inserts.events); }
     REQUIRE(std::ranges::count(inserts.events, "insert:0") == (has_fresh ? 1 : 0));
     REQUIRE(upstream_builds.calls == (has_fresh ? 4u : 3u));
     downstream_view = downstream.view();
@@ -3485,6 +3505,83 @@ namespace
         std::size_t throw_on_insert{hgraph::TS_DATA_NO_CHILD_ID};
         std::vector<std::string> events;
     };
+}
+
+TEST_CASE("TSDProxy waits for a live insert still queued behind a reader", "[proxy]")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto element = TSDataPlanFactory::instance().data_type_for(ts);
+    TSData source{TSDataPlanFactory::instance().data_type_for(tsd)};
+    std::optional<TSData> adapter;
+    TSData proxy{proxy_data_type_for(*tsd, element.as_role())};
+    auto source_view = source.view();
+    auto dict = source_view.as_dict();
+    auto view = proxy.view();
+    Value key{1};
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + TimeDelta{1};
+    {
+        auto mutation = dict.begin_mutation(t1);
+        REQUIRE(mutation.at(key.view()).begin_mutation(t1).copy_value_from(key.view()));
+    }
+
+    struct First final : SlotObserver
+    {
+        const TSData *proxy{};
+        SlotObserverList *nested{};
+        DateTime seen{MIN_DT};
+        void on_capacity(std::size_t, std::size_t) override {}
+        void on_insert(std::size_t slot) override
+        {
+            if (auto *pass = std::exchange(nested, nullptr))
+            {
+                pass->notify_insert(slot);
+                return;
+            }
+            auto data = proxy->view();
+            seen = data.as_dict().at_slot(slot).last_modified_time();
+        }
+        void on_remove(std::size_t) override {}
+        void on_erase(std::size_t) override {}
+        void on_clear() override {}
+    } first;
+    first.proxy = &proxy;
+    SlotObserverList nested;
+    RecordingSlotObserver other;
+    const bool adapt_keys = GENERATE(false, true);
+    CAPTURE(adapt_keys);
+    SECTION("read directly") {}
+    SECTION("read inside another insert traversal")
+    {
+        nested.add(&first);
+        nested.add(&other);
+        first.nested = &nested;
+    }
+    dict.key_set().subscribe_slot_observer(&first);
+    auto detach = make_scope_exit([&] { dict.key_set().unsubscribe_slot_observer(&first); });
+    if (adapt_keys)
+    {
+        adapter.emplace(tsd_key_adapter_data_type_for(*tsd, element.as_role(),
+                                                       ValuePlanFactory::instance().type_for(integer)));
+        bind_tsd_key_adapter(adapter->view(), dict);
+    }
+    auto input = (adapter ? *adapter : source).view();
+    bind_tsd_proxy(view, input.as_dict(), &key_value_ops, nullptr, t1);
+    RecordingSlotObserver slots;
+    view.as_dict().key_set().subscribe_slot_observer(&slots);
+    auto unsubscribe = make_scope_exit([&] { view.as_dict().key_set().unsubscribe_slot_observer(&slots); });
+    {
+        auto mutation = dict.begin_mutation(t2);
+        REQUIRE(mutation.erase(key.view()));
+        REQUIRE_NOTHROW(mutation.at(key.view()));
+    }
+    REQUIRE(first.seen == t1);
+    REQUIRE(slots.events == std::vector<std::string>{"remove:0", "insert:0"});
+    REQUIRE(view.as_dict().at(key.view()).last_modified_time() == t2);
 }
 
 TEST_CASE("TSDProxy recovers a retained live insert missed after an earlier observer throws", "[proxy]")

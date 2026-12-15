@@ -558,16 +558,27 @@ turn or during its build sees the child as it stands, without rebuilding it
 or announcing the insert. The builder's write can wake a downstream proxy
 before the insert arrives. Reads, source ticks and same-source synchronisation
 wait while a proxy in the source chain owes that replay step or is building
-the insert. The slot callback itself can proceed. A missed live callback
-leaves neither condition in effect, so a later read or tick can recover it.
+the insert. Key adapters preserve slot IDs, so the check follows the same
+slot through each adapter. The slot callback itself can proceed.
+
+A live source can mark the slot live before the proxy's turn in the insert
+callbacks. A read waits if the proxy or its key adapter still has a callback
+queued for that slot. Each active traversal records its position and original
+limit on the calling thread's stack. Nested callbacks can check outer
+traversals. Once a live dispatch unwinds after an earlier observer throws,
+the skipped callback is no longer queued and a later read or tick can
+recover the insert.
 
 If the builder throws, the proxy clears ``BuildingInsert`` and keeps
 ``BuildPending`` for retry. An interrupted replay retains the failed child
 and the siblings it has yet to visit. If a downstream builder throws during
 insert dispatch, the upstream build has already committed. The upstream
 snapshot records that step as live and the downstream proxy retries its own
-build without a second upstream insert. Release from callbacks other than a
-live fresh insert is tracked in hgraph#2176.
+build without a second upstream insert. A committed replay finishes the
+remaining callbacks before propagating the first exception. Proxies and key
+adapters forwarding that same insert preserve this rule. Ordinary live
+inserts still stop at the first exception. Release from callbacks other than
+a live fresh insert is tracked in hgraph#2176.
 
 For the to-``REF`` alternative, the builder creates a
 ``TimeSeriesReference`` only when the proxy child is the ``REF`` leaf.
