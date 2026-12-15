@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <exception>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -250,7 +249,7 @@ namespace hgraph
             return;
         }
 
-        std::exception_ptr failure;
+        FirstExceptionRecorder failures;
         {
             InsertPass pass{spill, slot, spill ? spill->entries.size() : 0, replay, active_insert};
             active_insert = &pass;
@@ -264,15 +263,11 @@ namespace hgraph
             spill->visit([&](SlotObserver *observer, std::size_t index) {
                 pass.next = index + 1;
                 pass.current = observer;
-                if (!replay) { observer->on_insert(slot); return; }
-                try { observer->on_insert(slot); }
-                catch (...)
-                {
-                    if (!failure) { failure = std::current_exception(); }
-                }
+                if (replay) { failures.capture([&] { observer->on_insert(slot); }); }
+                else { observer->on_insert(slot); }
             });
         }
-        if (failure) { std::rethrow_exception(failure); }
+        failures.rethrow_if_any();
     }
 
     void SlotObserverList::notify_remove(std::size_t slot) const
