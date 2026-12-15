@@ -2882,8 +2882,8 @@ namespace
             for (const auto key : range) { keys.push_back(key.checked_as<std::int32_t>()); }
             return keys;
         }
-        void read(std::map<std::size_t, Seen> &into, std::size_t slot, const hgraph::ValueView &retiring,
-                  const hgraph::ValueView &replacement)
+        void read(std::map<std::size_t, Seen> &into, std::size_t slot, const hgraph::ValueView &retiring_key,
+                  const hgraph::ValueView &replacement_key)
         {
             auto set = dict.key_set();
             Seen seen;
@@ -2891,9 +2891,9 @@ namespace
             seen.added_keys = collect(set.added());
             seen.live_keys = collect(set.values());
             seen.live_size = set.size();
-            seen.removed_slot = set.find_stored_slot(retiring);
-            seen.live_contains = set.contains(retiring) || set.contains(replacement) ||
-                                 set.find_slot(retiring) == slot || set.find_slot(replacement) == slot;
+            seen.removed_slot = set.find_stored_slot(retiring_key);
+            seen.live_contains = set.contains(retiring_key) || set.contains(replacement_key) ||
+                                 set.find_slot(retiring_key) == slot || set.find_slot(replacement_key) == slot;
             // Map surfaces agree with the set surfaces.
             REQUIRE(collect(dict.removed_keys()) == seen.removed_keys);
             REQUIRE(collect(dict.keys()) == seen.live_keys);
@@ -2906,7 +2906,7 @@ namespace
             reading = true;
             for (const auto [key, child] : dict.removed_items())
             {
-                if (key.equals(retiring) && child.has_current_value())
+                if (key.equals(retiring_key) && child.has_current_value())
                     seen.removed_child_values.push_back(child.value().checked_as<std::int32_t>());
             }
             if (const auto child = dict.at_slot(slot); child.has_current_value())

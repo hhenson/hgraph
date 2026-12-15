@@ -1298,8 +1298,11 @@ namespace
             static_cast<void>(clock);
             const auto child = [&]() -> TSInputView {
                 if constexpr (Mode == ChildAccessMode::Indexed) { return seed.base().indexed_child_at(0); }
-                const auto bundle = seed.base().as_bundle();
-                return bundle.at(0);
+                else
+                {
+                    const auto bundle = seed.base().as_bundle();
+                    return bundle.at(0);
+                }
             }();
             const auto bo = child.bound_output();
             CHECK(child.has_parent_input());
