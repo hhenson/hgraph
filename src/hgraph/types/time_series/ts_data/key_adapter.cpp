@@ -6,6 +6,7 @@
 #include "../../metadata/detail/current_delta_projection.h"
 #include "../../metadata/detail/realized_value_seams.h"
 #include "../../metadata/detail/ts_data_seams.h"
+#include "../../utils/slot_insert.h"
 #include "collection_materialization.h"
 #include "ownership.h"
 
@@ -2582,7 +2583,7 @@ namespace hgraph
     void KeyAdaptingTSD::KeySetObserver::on_insert(std::size_t slot)
     {
         owner_->key_adapter_.invalidate_slot(slot);
-        owner_->slot_observers_.notify_insert(slot);
+        detail::SlotInsertDispatch::forward(owner_->slot_observers_, this, slot);
     }
 
     void KeyAdaptingTSD::KeySetObserver::on_remove(std::size_t slot)
