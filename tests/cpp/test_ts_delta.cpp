@@ -1922,10 +1922,36 @@ struct ReplaySetWrites {
       apply_delta(out.base(), set_delta<Int>({8}, {}).view());
       apply_delta(out.base(), set_delta<Int>({5}, {8}).view());
       break;
-    case 7:
-      out.begin_mutation(out.evaluation_time()).touch();
+    case 7: case 8: case 9:
+    case 10: case 11: case 12: {
+      const auto publish_empty = [&] {
+        if (step.value() < 10) { out.begin_mutation(out.evaluation_time()).touch(); }
+        else { apply_observed_delta(out.base(), set_delta<Int>({}, {}).view()); }
+      };
+      const auto position = (step.value() - 7) % 3;
+      if (position == 0) { publish_empty(); }
       out.add(8);
+      if (position == 1) { publish_empty(); }
       out.remove(8);
+      if (position == 2) { publish_empty(); }
+      break;
+    }
+    case 13:
+      out.add(8);
+      apply_delta(out.base(), set_delta<Int>({}, {}).view());
+      out.remove(8);
+      break;
+    case 14: case 15: {
+      auto stale = out.begin_mutation(out.evaluation_time() - TimeDelta{1});
+      out.add(8);
+      REQUIRE(stale.remove(Value{Int{8}}.view()));
+      CHECK_FALSE(out.modified());
+      if (step.value() == 15) { REQUIRE(stale.add(Value{Int{9}}.view())); }
+      break;
+    }
+    case 16:
+      out.add(8);
+      out.clear();
       break;
     }
   }
@@ -2038,7 +2064,12 @@ TEST_CASE("collection publication: cancelling TSS writes do not wake a direct su
   CHECK_OUTPUT(eval_node<ReplaySetWrites>(values<Int>(2, 2)), values<Value>(set_delta<Int>({}, {}), none));
   CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(2, 2)), values<Int>(0, none));
 
-  CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(1, 6, 7)), values<Int>(1, none, 0));
+  // Explicit empty publications survive before, between and after inverse edits.
+  // An authored no-effect delta between the edits does not request a publication.
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(1, 6, 7, 8, 9, 10, 11, 12, 13)),
+               values<Int>(1, none, 0, 0, 0, 0, 0, 0, none));
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(1, 14, 15)), values<Int>(1, none, 1));
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(16, 16)), values<Int>(0, none));
 }
 
 TEST_CASE("collection publication: cancelling nested TSS writes preserve a sibling's delta") {

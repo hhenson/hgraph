@@ -823,9 +823,9 @@ namespace hgraph::detail
             return list.at(index);
         }
 
-        // A slot edit can stamp the forwarding endpoint before a later whole
-        // value or delta restores membership on the producer. Withdraw the
-        // endpoint's own pending tick and its parent's child mark as well.
+        // Producer notification is deferred during evaluation. Keep the writing
+        // endpoint and its parent readable immediately, including a rewind when
+        // the last membership change cancels.
         template <typename Ops>
         void sync_target_link_after_write(TSInputTargetLinkStorage &link, const TSDataView &target,
                                           DateTime modified_time)
@@ -834,10 +834,20 @@ namespace hgraph::detail
             {
                 link.sync_key_set_clock_from_target(target.as_dict().key_set().last_modified_time(), modified_time);
             }
-            if (link.tracking.last_modified_time != modified_time) { return; }
             const DateTime target_time = target.last_modified_time();
-            if (target_time != modified_time)
+            if constexpr (std::is_same_v<Ops, TSSDataOps>)
             {
+                // A stale write can join a newer window already open on the link.
+                modified_time = std::max(modified_time, link.tracking.last_modified_time);
+                if (target_time >= modified_time)
+                {
+                    link.record_target_modified(target_time);
+                    return;
+                }
+            }
+            if (link.tracking.last_modified_time == modified_time && target_time != modified_time)
+            {
+                link.invalidate_sampled_delta();
                 link.tracking.last_modified_time = target_time;
                 link.tracking.parent.notify_child_cancelled(modified_time);
             }
@@ -1158,6 +1168,8 @@ namespace hgraph::detail
             {
                 auto mutation = target.begin_mutation(modified_time);
                 mutation.mark_modified();
+                const auto &state = *static_cast<const TSInputTargetLinkContext *>(context);
+                state.slot_access->sync_after_write(*target_link_storage_at(state, memory), target, modified_time);
             }
             return touched;
         }

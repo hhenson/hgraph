@@ -289,22 +289,47 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 validate_mutation_time(modified_time);
                 prepare_delta(modified_time);
-                return tracking_.last_modified_time != modified_time;
+                return tracking_.last_modified_time != delta_time_;
+            }
+
+            // An older write joins the open window even if a cancellation
+            // just rewound tracking. Record that window before the caller's
+            // ordinary (monotonic) write can stamp the historical time.
+            void record_joined_write(DateTime requested_time)
+            {
+                if (requested_time < delta_time_ && tracking_.record_modified(delta_time_))
+                {
+                    tracking_.parent.notify_child_modified(delta_time_);
+                }
             }
 
             // Check at the end of a write. A whole-set replacement can pass
             // through the original membership before changing another key.
-            bool cancel_if_unchanged(DateTime modified_time)
+            bool cancel_if_unchanged()
             {
-                if (delta_time_ != modified_time || tracking_.last_modified_time != modified_time ||
-                    prior_last_modified_time_ == MIN_DT || prior_last_modified_time_ >= modified_time ||
-                    tracking_.last_empty_delta_time == modified_time || added_.any() || removed_.any())
+                if (tracking_.last_modified_time != delta_time_ ||
+                    prior_last_modified_time_ == MIN_DT || prior_last_modified_time_ >= delta_time_ ||
+                    tracking_.last_empty_delta_time == delta_time_ || added_.any() || removed_.any())
                 {
                     return false;
                 }
                 tracking_.last_modified_time = prior_last_modified_time_;
-                tracking_.parent.notify_child_cancelled(modified_time);
+                tracking_.parent.notify_child_cancelled(delta_time_);
                 return true;
+            }
+
+            // Bulk writers defer cancellation until both halves of the
+            // replacement have been applied. Return true only if the caller
+            // still owes a clock update at its requested time.
+            [[nodiscard]] bool finish_bulk_write(DateTime requested_time, bool first_write)
+            {
+                if (!first_write)
+                {
+                    cancel_if_unchanged();
+                    return false;
+                }
+                record_joined_write(requested_time);
+                return requested_time == delta_time_;
             }
 
             [[nodiscard]] SlotTSDataMutationResult insert_key(const ValueView &key, DateTime modified_time)
@@ -1764,7 +1789,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 }
                 if constexpr (std::is_same_v<Storage, TSSSlotStorage>)
                 {
-                    if (!first_write && changed) { target.cancel_if_unchanged(modified_time); }
+                    return changed && target.finish_bulk_write(modified_time, first_write);
                 }
                 return first_write && changed;
             }
@@ -1815,7 +1840,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 }
                 if constexpr (std::is_same_v<Storage, TSSSlotStorage>)
                 {
-                    if (!first_write && changed) { target.cancel_if_unchanged(modified_time); }
+                    return changed && target.finish_bulk_write(modified_time, first_write);
                 }
                 return first_write && changed;
             }
@@ -1898,8 +1923,9 @@ namespace hgraph::ts_data_plan_factory_detail
                     // Only an inverse edit can clear the last delta bit.
                     if (result.changed && !store.slot_added(result.slot) && !store.slot_removed(result.slot))
                     {
-                        result.cancelled = store.cancel_if_unchanged(modified_time);
+                        result.cancelled = store.cancel_if_unchanged();
                     }
+                    if (result.changed && !result.cancelled) { store.record_joined_write(modified_time); }
                 }
                 return result;
             }
@@ -1962,7 +1988,17 @@ namespace hgraph::ts_data_plan_factory_detail
 
             [[nodiscard]] static bool tss_touch(const void *, void *memory, DateTime modified_time)
             {
-                return storage<Storage>(memory).touch(modified_time);
+                auto &store = storage<Storage>(memory);
+                const bool first = store.touch(modified_time);
+                if constexpr (std::is_same_v<Storage, TSSSlotStorage>)
+                {
+                    // An explicit empty publication survives inverse edits
+                    // even when its clock update coalesces with a prior write.
+                    store.mutable_tracking().last_empty_delta_time = store.delta_time();
+                    store.record_joined_write(modified_time);
+                    return first && modified_time == store.delta_time();
+                }
+                return first;
             }
 
             static void tss_reserve(const void *, void *memory, std::size_t capacity)
@@ -4208,7 +4244,11 @@ namespace hgraph::ts_data_seams
                    : SlotSeamAccess::keys<SlotSeamAccess::SetBase>(context, memory, surface);
     }
 
-    bool tss_touch(void *memory, DateTime modified_time) { return storage<TSSSlotStorage>(memory).touch(modified_time); }
+    bool tss_finish_import(void *memory, DateTime modified_time)
+    {
+        auto &store = storage<TSSSlotStorage>(memory);
+        return store.finish_bulk_write(modified_time, store.touch(modified_time));
+    }
 
     void tss_insert_key(void *memory, const ValueView &key, DateTime modified_time)
     {

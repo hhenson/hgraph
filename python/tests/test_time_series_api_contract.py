@@ -995,13 +995,20 @@ def test_tsd_pop_same_evaluation_and_held_keys_preserve_readable_views():
 def test_tss_switch_sibling_sees_forwarded_result_cancellation():
     observations = []
     flags = []
+    wakes = []
 
     @compute_node
     def produce(step: TS[int], _output: TSS_OUT[int] = None) -> TSS[int]:
         if step.value == 1:
             return frozenset({5})
         prior = _output.last_modified_time
-        assert _output.add(8)
+        if step.value in (2, 5):
+            _output.value = frozenset({5, 8})
+            assert _output.last_modified_time == step.last_modified_time
+            assert tuple(_output.added()) == (8,)
+            assert not tuple(_output.removed())
+        else:
+            assert _output.add(8)
         assert _output.modified
         if step.value == 2:
             _output.value = frozenset({5})
@@ -1011,7 +1018,14 @@ def test_tss_switch_sibling_sees_forwarded_result_cancellation():
         elif step.value == 4:
             return {Removed(8)}
         else:
-            return {Removed(8), 9}
+            _output.value = frozenset({5, 9})
+            assert _output.modified
+            assert tuple(_output.added()) == (9,)
+            assert not tuple(_output.removed())
+
+    @sink_node
+    def count_wakes(members: TSS[int]):
+        wakes.append((members.value, members.delta_value))
 
     @sink_node(active=("step",))
     def observe(step: TS[int], members: TSS[int]):
@@ -1021,6 +1035,7 @@ def test_tss_switch_sibling_sees_forwarded_result_cancellation():
     def branch(step: TS[int]) -> TSS[int]:
         members = produce(step)
         observe(step, members)
+        count_wakes(members)
         return members
 
     @graph
@@ -1032,6 +1047,7 @@ def test_tss_switch_sibling_sees_forwarded_result_cancellation():
     ]
     assert observations == [(True, True), (False, False), (False, False), (False, False), (True, True)]
     assert flags == [(False, True)]
+    assert wakes == [({5}, {5}), ({5, 9}, {9})]
 
 
 def test_tsd_forwarded_switch_and_map_cancellation_does_not_tick():

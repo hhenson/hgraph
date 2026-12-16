@@ -106,7 +106,7 @@ namespace hgraph::ts_data_seams
     [[nodiscard]] ValueTypeRef tss_removed_set_binding(const void *context) noexcept;
     [[nodiscard]] const TSDataTracking &tss_tracking(const void *context, const void *memory) noexcept;
     [[nodiscard]] Range<ValueView> tss_keys(const void *context, const void *memory, SetSurface surface);
-    [[nodiscard]] bool tss_touch(void *memory, DateTime modified_time);
+    [[nodiscard]] bool tss_finish_import(void *memory, DateTime modified_time);
     void tss_insert_key(void *memory, const ValueView &key, DateTime modified_time);
     void tss_remove_key(void *memory, const ValueView &key, DateTime modified_time);
 

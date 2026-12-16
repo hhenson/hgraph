@@ -2042,6 +2042,46 @@ TEST_CASE("TSDataPlanFactory: TSS stale mutations join the current delta window"
     REQUIRE(delta.at("removed").as_set().empty());
 }
 
+TEST_CASE("TSDataPlanFactory: TSS stale edits cancel and resume in the open window")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *tss = registry.tss(registry.register_scalar<std::int32_t>("int32"));
+    TSData data{TSDataPlanFactory::instance().data_type_for(tss)};
+    auto view = data.view();
+    auto set = view.as_set();
+    const auto t1 = MIN_ST, t2 = t1 + TimeDelta{1}, t3 = t2 + TimeDelta{1};
+    Value five{5}, eight{8}, nine{9};
+    REQUIRE(set.begin_mutation(t1).add(five.view()));
+    auto stale = set.begin_mutation(t2);
+    auto current = set.begin_mutation(t3);
+    SECTION("stale removal cancels an addition")
+    {
+        REQUIRE(current.add(eight.view()));
+        REQUIRE(stale.remove(eight.view()));
+    }
+    SECTION("stale addition restores a removal")
+    {
+        REQUIRE(current.remove(five.view()));
+        REQUIRE(stale.add(five.view()));
+    }
+    SECTION("stale addition after a current cancellation")
+    {
+        REQUIRE(current.add(eight.view()));
+        REQUIRE(current.remove(eight.view()));
+    }
+    CHECK(view.last_modified_time() == t1);
+    CHECK(std::ranges::empty(set.added()));
+    CHECK(std::ranges::empty(set.removed()));
+    REQUIRE(stale.add(nine.view()));
+    CHECK(view.last_modified_time() == t3);
+    CHECK(view.modified(t3));
+    CHECK_FALSE(view.modified(t2));
+    REQUIRE(view.delta_value(t3).has_value());
+    CHECK(view.delta_value(t3).as_bundle().at("added").as_set().contains(nine.view()));
+    CHECK(view.delta_value(t3).as_bundle().at("removed").as_set().empty());
+}
+
 TEST_CASE("TSDataPlanFactory: TSD uses slot storage with key-set and modified deltas")
 {
     using namespace hgraph;

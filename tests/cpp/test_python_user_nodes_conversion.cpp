@@ -409,6 +409,36 @@ TEST_CASE("python-user-nodes: a whole-value import removes exactly the keys it d
     CHECK(contains(value, nb::int_{95}));
 }
 
+TEST_CASE("python-user-nodes: cancelling TSS imports rewind the output")
+{
+    ensure_interpreter();
+    TSOutput set{*TypeRegistry::instance().tss(int_meta())};
+    const auto t1 = tick(1), t2 = tick(2);
+    nb::set initial;
+    initial.add(nb::int_{5});
+    REQUIRE(from_python(set.view(t1).begin_mutation(t1), initial));
+    auto out = set.view(t2);
+    REQUIRE(out.data_view().as_set().begin_mutation(t2).add(Value{Int{8}}.view()));
+    REQUIRE(out.modified());
+
+    SECTION("whole replacement")
+    {
+        CHECK_FALSE(from_python(out.begin_mutation(t2), initial));
+    }
+    SECTION("named removal")
+    {
+        nb::dict update;
+        update["removed"] = nb::make_tuple(8);
+        CHECK_FALSE(from_python(out.begin_mutation(t2), update));
+    }
+    CHECK_FALSE(out.modified());
+    CHECK(out.last_modified_time() == t1);
+    CHECK(delta_value_to_python(out.data_view(), t2).is_none());
+    CHECK(nb::len(value_to_python(out.data_view())) == 1);
+    CHECK_FALSE(module_loaded("hgraph"));
+    CHECK_FALSE(module_loaded("_hgraph"));
+}
+
 TEST_CASE("python-user-nodes: whole-value import scaling", "[.][from-python-scaling]")
 {
     // The doubling check CLAUDE.md asks for (guardrail iv): replace n live keys

@@ -492,7 +492,6 @@ namespace hgraph::python_bridge
             const bool has_removed = python_named_field(source, "removed", removed);
             if (has_added || has_removed)
             {
-                const bool first_for_parent = seams::tss_tracking(context, memory).last_modified_time != modified_time;
                 if (has_added && !added.is_none())
                 {
                     for_each_python_iterable(added, "TSS added update", [&](nb::handle item) {
@@ -507,7 +506,7 @@ namespace hgraph::python_bridge
                         seams::tss_remove_key(memory, key.view(), modified_time);
                     });
                 }
-                return first_for_parent;
+                return seams::tss_finish_import(memory, modified_time);
             }
 
             nb::object object = nb::borrow<nb::object>(source);
@@ -523,7 +522,6 @@ namespace hgraph::python_bridge
                 replacement.push_back(value_from_python(key_binding, item, "TSS value"));
             });
 
-            const bool newly_touched = seams::tss_touch(memory, modified_time);
             for (const auto &key : replacement) { seams::tss_insert_key(memory, key.view(), modified_time); }
 
             // One set of the keys to keep, asked once per live key: searching
@@ -537,7 +535,7 @@ namespace hgraph::python_bridge
                 if (wanted.find(key) == wanted.end()) { removals.emplace_back(key); }
             }
             for (const auto &key : removals) { seams::tss_remove_key(memory, key.view(), modified_time); }
-            return newly_touched;
+            return seams::tss_finish_import(memory, modified_time);
         }
 
         template <seams::SetSurface Surface>

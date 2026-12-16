@@ -4777,11 +4777,30 @@ namespace
             if (step.value() == 1) { out.add(5); return; }
             const auto prior = out.last_modified_time();
             CAPTURE(step.value());
-            if (step.value() == 2) { REQUIRE(out.remove(5)); }
-            else if (step.value() == 3) { apply_current_value(out.base(), make_int_set_value({5, 8}).view()); }
-            else { REQUIRE(out.add(8)); }
-            REQUIRE(out.modified());
             const auto now = out.evaluation_time();
+            switch (step.value())
+            {
+            case 2: REQUIRE(out.remove(5)); break;
+            case 3: apply_current_value(out.base(), make_int_set_value({5, 8}).view()); break;
+            case 6: case 8: apply_delta(out.base(), set_delta<Int>({8}, {}).view()); break;
+            case 7: apply_observed_delta(out.base(), set_delta<Int>({8}, {}).view()); break;
+            case 9: out.begin_mutation(now).touch(); break;
+            default: REQUIRE(out.add(8)); break;
+            }
+            CHECK(out.modified());
+            CHECK(out.last_modified_time() == now);
+            if (step.value() == 9)
+            {
+                CHECK(std::ranges::empty(out.added()));
+                CHECK(std::ranges::empty(out.removed()));
+                return;
+            }
+            if (step.value() != 2)
+            {
+                const auto added = out.added();
+                REQUIRE_FALSE(std::ranges::empty(added));
+                CHECK((*added.begin()).checked_as<Int>() == 8);
+            }
             switch (step.value())
             {
             case 2: REQUIRE(out.add(5)); break;
@@ -4790,7 +4809,12 @@ namespace
             case 5: (void)out.base().begin_mutation(now).move_value_from(make_int_set_value({5})); break;
             case 6: apply_delta(out.base(), set_delta<Int>({}, {8}).view()); break;
             case 7: apply_observed_delta(out.base(), set_delta<Int>({}, {8}).view()); break;
-            case 8: apply_delta(out.base(), set_delta<Int>({9}, {8}).view()); return;
+            case 8:
+                apply_delta(out.base(), set_delta<Int>({9}, {8}).view());
+                REQUIRE(out.modified());
+                REQUIRE_FALSE(std::ranges::empty(out.added()));
+                CHECK((*out.added().begin()).checked_as<Int>() == 9);
+                return;
             }
             CHECK_FALSE(out.modified());
             CHECK(out.last_modified_time() == prior);
@@ -4803,9 +4827,21 @@ namespace
         {
             // Check the forwarding endpoint even on ticks where the producer
             // it exposes is quiet and would not schedule this sibling.
-            const bool changed = step.value() == 1 || step.value() == 8;
+            const bool changed = step.value() == 1 || step.value() == 8 || step.value() == 9;
             CHECK(members.modified() == changed);
             CHECK(members.base().bound_output().modified() == changed);
+        }
+    };
+
+    struct ForwardedSetWakeProbe
+    {
+        static void eval(In<"members", TSS<Int>> members, State<Int> wakes)
+        {
+            wakes.set(wakes.get() + 1);
+            REQUIRE(members.modified());
+            if (members.contains(9)) { CHECK(wakes.get() == 3); }
+            else if (members.added().empty()) { CHECK(wakes.get() == 2); }
+            else { CHECK(wakes.get() == 1); }
         }
     };
 
@@ -4815,6 +4851,7 @@ namespace
         {
             auto members = wire<ForwardedCancelSetProducer>(w, step);
             wire<ForwardedSetObserver>(w, step, members);
+            wire<ForwardedSetWakeProbe>(w, members);
             return members;
         }
     };
@@ -5009,9 +5046,10 @@ TEST_CASE("compiled switch: forwarded TSS writes cancel before publication", "[s
     using namespace hgraph;
     using namespace hgraph::testing;
     stdlib::register_standard_operators();
-    CHECK_OUTPUT(eval_node<ForwardedCancelSetGraph>(values<Str>(Str{"a"}, none, none, none, none, none, none, none),
-                                                   values<Int>(1, 2, 3, 4, 5, 6, 7, 8)),
-                 values<Value>(set_delta<Int>({5}, {}), none, none, none, none, none, none, set_delta<Int>({9}, {})));
+    CHECK_OUTPUT(eval_node<ForwardedCancelSetGraph>(values<Str>(Str{"a"}, none, none, none, none, none, none, none, none),
+                                                   values<Int>(1, 2, 3, 4, 5, 6, 7, 9, 8)),
+                 values<Value>(set_delta<Int>({5}, {}), none, none, none, none, none, none,
+                               set_delta<Int>({}, {}), set_delta<Int>({9}, {})));
 }
 
 TEST_CASE("compiled switch and map: forwarded TSD output cancellation does not tick or wake consumers",

@@ -267,10 +267,10 @@ namespace hgraph
     {
         std::vector<Value> keys;
         for (const auto key : values()) { keys.emplace_back(key); }
-        const auto &ops           = set_ops();
-        const bool  newly_touched = ops.touch_impl(ops.context, mutation_.mutable_data(), current_mutation_time());
+        // Removing live members already opens the window. An extra touch
+        // would turn a cancelling clear into an explicit empty publication.
+        if (keys.empty()) { touch(); }
         for (const auto &key : keys) { static_cast<void>(remove(key.view())); }
-        if (newly_touched) { mutation_.mark_modified(); }
     }
 
     bool TSSDataMutationView::copy_value_from(const ValueView &source)
