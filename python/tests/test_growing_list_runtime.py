@@ -562,6 +562,12 @@ def test_dynamic_tsl_map_forwards_boundary_outputs_and_key_sets():
         TSLDelta(removed=(0,), size_modified=0),
         TSLDelta({0: 40}, size_modified=1),
     ]
+    assert eval_node(map_identity, [(4, 9), {1: REMOVE}, {1: 12}, TSLDelta(size_modified=1)]) == [
+        TSLDelta({0: 4, 1: 9}, size_modified=2),
+        TSLDelta(removed={1}),
+        TSLDelta({1: 12}),
+        TSLDelta(removed={1}, size_modified=1),
+    ]
 
     assert eval_node(
         map_index,
