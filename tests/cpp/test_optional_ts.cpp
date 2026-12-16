@@ -2,10 +2,13 @@
 // be a null. A native node publishes a value that holds a payload, a value
 // that is unset, or nothing, and ``eval_node`` tells the three apart.
 
+#include <hgraph/lib/std/component.h>
 #include <hgraph/lib/std/operators/impl/json_impl.h>
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
+#include <hgraph/runtime/checkpoint_codec.h>
+#include <hgraph/runtime/component_checkpoint.h>
 #include <hgraph/types/compiled_subgraph.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
@@ -21,6 +24,7 @@
 
 #include <optional>
 #include <array>
+#include <type_traits>
 #include <vector>
 
 namespace
@@ -336,6 +340,67 @@ namespace
         }
     };
 
+    // The active input follows the value. Inspect the physical switch output
+    // separately so an input adapter cannot hide an incorrect designation.
+    template <bool RefCopy>
+    struct ReadRestoredSwitch
+    {
+        using Endpoint = std::conditional_t<RefCopy, NullableRef, TS<Optional<Int>>>;
+
+        static void eval(In<"clock", TS<Int>, InputValidity::Unchecked> clock,
+                         In<"value", TS<Optional<Int>>> value,
+                         In<"endpoint", Endpoint, InputActivity::Passive> endpoint,
+                         Out<TS<Optional<Int>>> out)
+        {
+            const auto *nullable = schema_descriptor<TS<Optional<Int>>>::ts_meta();
+            if (clock.modified())
+            {
+                CHECK_FALSE(value.modified());
+                CHECK_FALSE(endpoint.modified());
+            }
+            if constexpr (RefCopy)
+            {
+                const auto token = endpoint.value();
+                REQUIRE(token.is_peered());
+                CHECK(token.target_schema() == nullable);
+                CHECK(token.target_output().schema() == nullable);
+                CHECK(endpoint.modified() == (endpoint.evaluation_time() == MIN_ST));
+            }
+            else
+            {
+                const auto source = endpoint.base().bound_output().forwarding_target();
+                REQUIRE(source.bound());
+                CHECK(source.schema() == nullable);
+            }
+            out.set(value.value());
+        }
+    };
+
+    template <bool RefCopy>
+    struct SwitchRecovery
+    {
+        static Port<TS<Optional<Int>>> compose(Wiring &w, Port<TS<Bool>> key, Port<TS<Int>> plain,
+                                               Port<TS<Optional<Int>>> nullable, Port<TS<Int>> clock)
+        {
+            auto selected = compiled::switch_(w, key, std::array{plain.erased(), nullable.erased()},
+                {{Value{true}, compile_subgraph<NullableBranch<RefCopy>>(w)},
+                 {Value{false}, compile_subgraph<WidenedBranch>(w)}});
+            using Reader = ReadRestoredSwitch<RefCopy>;
+            const Port<typename Reader::Endpoint> endpoint{w, std::move(selected)};
+            return wire<Reader>(w, clock, endpoint.template as<TS<Optional<Int>>>(), endpoint);
+        }
+    };
+
+    template <bool RefCopy>
+    struct SwitchRecoveryComponent
+    {
+        static Port<TS<Optional<Int>>> compose(Wiring &w, Port<TS<Bool>> key, Port<TS<Int>> plain,
+                                               Port<TS<Optional<Int>>> nullable, Port<TS<Int>> clock)
+        {
+            return stdlib::component<SwitchRecovery<RefCopy>>(w, "nullable-switch", key, plain, nullable, clock);
+        }
+    };
+
     // A malformed deferred child claims the declared logical result even
     // though its physical terminal cannot supply that view.
     template <typename Branch, typename Declared>
@@ -552,6 +617,40 @@ TEST_CASE("nullable binding: switch_ borrows a widened branch terminal", "[switc
     SECTION("value output with two computed branches") { check.operator()<false, false>(); }
     SECTION("deferred terminal under a reference output") { check.operator()<true, true>(); }
     SECTION("deferred terminal under a forwarding output") { check.operator()<false, true>(); }
+}
+
+TEST_CASE("nullable binding: switch_ restores the active widened terminal", "[checkpoint][switch][hgraph#2189]")
+{
+    stdlib::register_standard_operators();
+    const auto check = []<bool RefCopy>() {
+        using Graph = SwitchRecoveryComponent<RefCopy>;
+        GlobalContext context;
+        std::optional<ComponentCheckpoint> completed;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "nullable-switch",
+            .load = [&] { return completed; },
+            .commit = [&](const auto &image) {
+                std::string bytes;
+                encode_component_checkpoint(image, bytes);
+                completed = decode_component_checkpoint(bytes);
+            }});
+
+        const auto cut = MIN_ST + MIN_TD;
+        CHECK_OUTPUT(eval_node_with_options<Graph>(
+                         {.start_time = MIN_ST, .end_time = cut},
+                         values<Bool>(false), values<Int>(8), values<Value>(null_int()), values<Int>(none)),
+                     values<Value>(some_int(8)));
+        REQUIRE(completed);
+        // Only the reader's clock ticks at restore. Subsequent writes must
+        // reach the reader without another clock tick or branch selection.
+        CHECK_OUTPUT(eval_node_with_options<Graph>(
+                         {.start_time = cut, .end_time = cut + 3 * MIN_TD},
+                         values<Bool>(none, none, none), values<Int>(none, 9, 0),
+                         values<Value>(none, none, none), values<Int>(1, none, none)),
+                     values<Value>(some_int(8), some_int(9), some_int(0)));
+    };
+    SECTION("Forwarding") { check.operator()<false>(); }
+    SECTION("RefCopy") { check.operator()<true>(); }
 }
 
 TEST_CASE("nullable binding: switch_ rejects a wrong payload and narrowing", "[switch][hgraph#2189]")
