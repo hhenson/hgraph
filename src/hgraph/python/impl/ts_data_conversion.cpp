@@ -356,8 +356,8 @@ namespace hgraph::python_bridge
             {
                 static_cast<void>(mutation.add(value.view()));
             }
-            // Touch LAST (the empty-tick validation rule, as apply_delta_tss).
-            mutation.touch();
+            // Only an empty first publication needs a separate validity tick.
+            if (to_remove.empty() && to_add.empty()) { mutation.touch(); }
         }
 
         [[nodiscard]] bool dict_requires_authored(TSRoleTypeRef type,

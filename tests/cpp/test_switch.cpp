@@ -4769,6 +4769,30 @@ TEST_CASE("compiled switch: custom checkpoint state is validated", "[checkpoint]
 
 namespace
 {
+    struct ForwardedCancelSetProducer
+    {
+        static constexpr auto name = "switch_forwarded_cancel_set_producer";
+        static void eval(In<"step", TS<Int>> step, Out<TSS<Int>> out)
+        {
+            if (step.value() == 1) { out.add(5); return; }
+            REQUIRE(out.remove(5));
+            REQUIRE(out.modified());
+            REQUIRE(out.add(5));
+            REQUIRE_FALSE(out.modified());
+            if (step.value() == 3) { out.add(9); }
+        }
+    };
+
+    struct ForwardedCancelSetGraph
+    {
+        static Port<TSS<Int>> compose(Wiring &w, Port<TS<Str>> key, Port<TS<Int>> step)
+        {
+            return wire<stdlib::switch_>(
+                       w, key, stdlib::switch_cases({{Value{Str{"a"}}, fn<ForwardedCancelSetProducer>()}}), step)
+                .as<TSS<Int>>();
+        }
+    };
+
     struct ForwardedCancelDictProducer
     {
         static constexpr auto name = "switch_forwarded_cancel_dict_producer";
@@ -4943,6 +4967,15 @@ namespace
         }
     };
 }  // namespace
+
+TEST_CASE("compiled switch: forwarded TSS writes cancel before publication", "[switch][tss]")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(eval_node<ForwardedCancelSetGraph>(values<Str>(Str{"a"}, none, none), values<Int>(1, 2, 3)),
+                 values<Value>(set_delta<Int>({5}, {}), none, set_delta<Int>({9}, {})));
+}
 
 TEST_CASE("compiled switch and map: forwarded TSD output cancellation does not tick or wake consumers",
           "[switch][map][tsd]")

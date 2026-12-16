@@ -12,11 +12,11 @@ namespace hgraph::detail
 {
     /**
      * Thread-local deferral scope active while a non-Nested node with a
-     * TSD-bearing owned output runs its evaluation callback.
+     * TSS- or TSD-bearing owned output runs its evaluation callback.
      *
      * Defers observer notifications (and TSD key-set notifications) on the
      * evaluating node's owned output tree until the evaluation callback ends,
-     * so writes that cancel out to an empty net delta (hgraph#2005) rewind
+     * so writes that cancel out to an empty net delta rewind
      * their clocks and never wake downstream subscribers or schedule nodes.
      */
     class DeferredTSDNotificationScope

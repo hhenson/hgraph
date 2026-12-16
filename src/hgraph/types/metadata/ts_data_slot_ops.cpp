@@ -292,6 +292,21 @@ namespace hgraph::ts_data_plan_factory_detail
                 return tracking_.last_modified_time != modified_time;
             }
 
+            // Check at the end of a write. A whole-set replacement can pass
+            // through the original membership before changing another key.
+            bool cancel_if_unchanged(DateTime modified_time)
+            {
+                if (delta_time_ != modified_time || tracking_.last_modified_time != modified_time ||
+                    prior_last_modified_time_ == MIN_DT || prior_last_modified_time_ >= modified_time ||
+                    tracking_.last_empty_delta_time == modified_time || added_.any() || removed_.any())
+                {
+                    return false;
+                }
+                tracking_.last_modified_time = prior_last_modified_time_;
+                tracking_.parent.notify_child_cancelled(modified_time);
+                return true;
+            }
+
             [[nodiscard]] SlotTSDataMutationResult insert_key(const ValueView &key, DateTime modified_time)
             {
                 validate_mutation_time(modified_time);
@@ -391,6 +406,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 removed_.reset();
                 set_replacement_pending(false);
                 delta_time_ = MIN_DT;
+                prior_last_modified_time_ = MIN_DT;
             }
 
             void reset_for_retired_clone(const TSSSlotStorage &source, DateTime cycle_time)
@@ -477,6 +493,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     // members and resurrect surviving ones.
                     added_.reset();
                     delta_time_ = modified_time;
+                    prior_last_modified_time_ = tracking_.last_modified_time;
                     ensure_delta_capacity();
                     return;
                 }
@@ -484,6 +501,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 keys_.erase_pending();
                 reset_delta();
                 delta_time_ = modified_time;
+                prior_last_modified_time_ = tracking_.last_modified_time;
                 ensure_delta_capacity();
             }
 
@@ -507,6 +525,7 @@ namespace hgraph::ts_data_plan_factory_detail
             sul::dynamic_bitset<>  added_{};
             sul::dynamic_bitset<>  removed_{};
             DateTime          delta_time_{MIN_DT};
+            DateTime          prior_last_modified_time_{MIN_DT};
             bool              replacement_pending_{false};
         };
 
@@ -1219,7 +1238,8 @@ namespace hgraph::ts_data_plan_factory_detail
 #if defined(__APPLE__) && defined(__aarch64__)
         // One reusable Value normalizes concrete closed-union leaves into the
         // preplanned key layout without per-operation allocation.
-        static_assert(sizeof(TSSSlotStorage) <= 416);
+        // One pre-cycle clock for same-cycle set cancellation.
+        static_assert(sizeof(TSSSlotStorage) <= 424);
         // Two transient membership masks and two pre-cycle clocks for
         // same-cycle cancellation rewind.
         static_assert(sizeof(TSDSlotStorage) <= 824);
@@ -1742,6 +1762,10 @@ namespace hgraph::ts_data_plan_factory_detail
                 {
                     changed |= target.remove_key(key.view(), modified_time).changed;
                 }
+                if constexpr (std::is_same_v<Storage, TSSSlotStorage>)
+                {
+                    if (!first_write && changed) { target.cancel_if_unchanged(modified_time); }
+                }
                 return first_write && changed;
             }
 
@@ -1788,6 +1812,10 @@ namespace hgraph::ts_data_plan_factory_detail
                 for (const auto slot : removal_slots)
                 {
                     changed |= target.remove_slot(slot, modified_time).changed;
+                }
+                if constexpr (std::is_same_v<Storage, TSSSlotStorage>)
+                {
+                    if (!first_write && changed) { target.cancel_if_unchanged(modified_time); }
                 }
                 return first_write && changed;
             }
@@ -1862,6 +1890,20 @@ namespace hgraph::ts_data_plan_factory_detail
                 return storage<Storage>(memory).find_stored_slot(key);
             }
 
+            [[nodiscard]] static SlotTSDataMutationResult finish_slot_write(
+                Storage &store, SlotTSDataMutationResult result, DateTime modified_time)
+            {
+                if constexpr (std::is_same_v<Storage, TSSSlotStorage>)
+                {
+                    // Only an inverse edit can clear the last delta bit.
+                    if (result.changed && !store.slot_added(result.slot) && !store.slot_removed(result.slot))
+                    {
+                        result.cancelled = store.cancel_if_unchanged(modified_time);
+                    }
+                }
+                return result;
+            }
+
             [[nodiscard]] static SlotTSDataMutationResult tss_insert_key(const void *context, void *memory,
                                                                          const ValueView &key,
                                                                          DateTime modified_time)
@@ -1879,7 +1921,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     }
                     return result;
                 }
-                return store.insert_key(key, modified_time);
+                return finish_slot_write(store, store.insert_key(key, modified_time), modified_time);
             }
 
             [[nodiscard]] static SlotTSDataMutationResult tss_insert_key_move(const void *context, void *memory,
@@ -1899,21 +1941,23 @@ namespace hgraph::ts_data_plan_factory_detail
                     }
                     return result;
                 }
-                return store.insert_key_move(key, modified_time);
+                return finish_slot_write(store, store.insert_key_move(key, modified_time), modified_time);
             }
 
             [[nodiscard]] static SlotTSDataMutationResult tss_remove_key(const void *, void *memory,
                                                                          const ValueView &key,
                                                                          DateTime modified_time)
             {
-                return storage<Storage>(memory).remove_key(key, modified_time);
+                auto &store = storage<Storage>(memory);
+                return finish_slot_write(store, store.remove_key(key, modified_time), modified_time);
             }
 
             [[nodiscard]] static SlotTSDataMutationResult tss_remove_slot(const void *, void *memory,
                                                                           std::size_t slot,
                                                                           DateTime modified_time)
             {
-                return storage<Storage>(memory).remove_slot(slot, modified_time);
+                auto &store = storage<Storage>(memory);
+                return finish_slot_write(store, store.remove_slot(slot, modified_time), modified_time);
             }
 
             [[nodiscard]] static bool tss_touch(const void *, void *memory, DateTime modified_time)

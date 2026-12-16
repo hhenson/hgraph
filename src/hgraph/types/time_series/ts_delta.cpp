@@ -2113,11 +2113,9 @@ namespace hgraph
             for (std::size_t i = 0; i < removed.size(); ++i) { (void)mutation.remove(removed.at(i)); }
             const auto added = bundle.at(tss_delta_added).as_indexed_view();
             for (std::size_t i = 0; i < added.size(); ++i) { (void)mutation.add(added.at(i)); }
-            // Touch LAST: the once-per-time notification rides the FIRST
-            // record and must carry the real changes; the trailing touch
-            // VALIDATES an explicitly-empty tick (hgraph: an empty first
-            // tick makes the set valid with the empty value).
-            mutation.touch();
+            // A nonempty patch records its own writes. Touching after the
+            // last change cancelled would publish the withdrawn tick again.
+            if (removed.size() == 0 && added.size() == 0) { mutation.touch(); }
         }
 
         template <auto ApplyChild>

@@ -1998,11 +1998,10 @@ TEST_CASE("TSDataPlanFactory: TSS uses slot storage with added and removed delta
     }
 
     REQUIRE_FALSE(set.contains(three.view()));
-    REQUIRE(view.modified(t3));
-    auto netted_delta = view.delta_value(t3).as_bundle();
-    REQUIRE(netted_delta.at("added").as_set().empty());
-    REQUIRE(netted_delta.at("removed").as_set().empty());
-    REQUIRE(view.last_modified_time() == t3);
+    REQUIRE_FALSE(view.modified(t3));
+    REQUIRE(std::ranges::empty(set.added()));
+    REQUIRE(std::ranges::empty(set.removed()));
+    REQUIRE(view.last_modified_time() == t2);
 }
 
 TEST_CASE("TSDataPlanFactory: TSS stale mutations join the current delta window")

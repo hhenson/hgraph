@@ -15,6 +15,7 @@
 #include <array>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace hgraph::detail
@@ -1089,25 +1090,16 @@ namespace hgraph::detail
             return target_link_set_range(context, memory, &target_link_set_slot_removed);
         }
 
-        [[nodiscard]] SlotTSDataMutationResult target_link_set_insert_key(const void *context, void *memory,
-                                                                          const ValueView &key,
-                                                                          DateTime modified_time)
-        {
-            auto target = target_link_target_view(context, memory);
-            if (!target.valid()) { return {}; }
-
-            auto set      = target.as_set();
-            auto mutation = set.begin_mutation(modified_time);
-            const bool changed = mutation.add(key);
-            return SlotTSDataMutationResult{.slot = set.find_slot(key), .changed = changed};
-        }
-
-        void sync_target_link_after_dict_mutation(TSInputTargetLinkStorage &link,
+        template <typename Ops>
+        void sync_target_link_after_slot_mutation(TSInputTargetLinkStorage &link,
                                                   const TSDataView         &target,
                                                   const SlotTSDataMutationResult &result,
                                                   DateTime                  modified_time)
         {
-            link.sync_key_set_clock_from_target(target.as_dict().key_set().last_modified_time(), modified_time);
+            if constexpr (std::is_same_v<Ops, TSDDataOps>)
+            {
+                link.sync_key_set_clock_from_target(target.as_dict().key_set().last_modified_time(), modified_time);
+            }
             const DateTime target_time = target.last_modified_time();
             if ((result.cancelled || target_time != modified_time) &&
                 link.tracking.last_modified_time == modified_time)
@@ -1117,49 +1109,37 @@ namespace hgraph::detail
             }
         }
 
-        [[nodiscard]] SlotTSDataMutationResult target_link_dict_insert_key(const void *context, void *memory,
-                                                                           const ValueView &key,
-                                                                           DateTime modified_time)
+        template <typename Ops>
+        [[nodiscard]] SlotTSDataMutationResult target_link_insert_key(const void *context, void *memory,
+                                                                      const ValueView &key,
+                                                                      DateTime modified_time)
         {
             auto *link = target_link_storage_at(*static_cast<const TSInputTargetLinkContext *>(context), memory);
             auto target = target_link_target_view(context, memory);
             if (link == nullptr || !target.valid()) { return {}; }
 
             auto mutation = target.begin_mutation(modified_time);
-            const auto &ops = static_cast<const TSDDataOps &>(target.ops());
+            const auto &ops = static_cast<const Ops &>(target.ops());
             const auto result = ops.insert_key_impl(ops.context, target.mutable_data(), key, modified_time);
             apply_slot_mutation_result(mutation, result);
-            sync_target_link_after_dict_mutation(*link, target, result, modified_time);
+            sync_target_link_after_slot_mutation<Ops>(*link, target, result, modified_time);
             return result;
         }
 
-        [[nodiscard]] SlotTSDataMutationResult target_link_set_remove_key(const void *context, void *memory,
-                                                                          const ValueView &key,
-                                                                          DateTime modified_time)
-        {
-            auto target = target_link_target_view(context, memory);
-            if (!target.valid()) { return {}; }
-
-            auto set = target.as_set();
-            const std::size_t slot = set.find_slot(key);
-            auto mutation = set.begin_mutation(modified_time);
-            const bool changed = mutation.remove(key);
-            return SlotTSDataMutationResult{.slot = slot, .changed = changed};
-        }
-
-        [[nodiscard]] SlotTSDataMutationResult target_link_dict_remove_key(const void *context, void *memory,
-                                                                           const ValueView &key,
-                                                                           DateTime modified_time)
+        template <typename Ops>
+        [[nodiscard]] SlotTSDataMutationResult target_link_remove_key(const void *context, void *memory,
+                                                                      const ValueView &key,
+                                                                      DateTime modified_time)
         {
             auto *link = target_link_storage_at(*static_cast<const TSInputTargetLinkContext *>(context), memory);
             auto target = target_link_target_view(context, memory);
             if (link == nullptr || !target.valid()) { return {}; }
 
             auto mutation = target.begin_mutation(modified_time);
-            const auto &ops = static_cast<const TSDDataOps &>(target.ops());
+            const auto &ops = static_cast<const Ops &>(target.ops());
             const auto result = ops.remove_key_impl(ops.context, target.mutable_data(), key, modified_time);
             apply_slot_mutation_result(mutation, result);
-            sync_target_link_after_dict_mutation(*link, target, result, modified_time);
+            sync_target_link_after_slot_mutation<Ops>(*link, target, result, modified_time);
             return result;
         }
 
@@ -1917,7 +1897,8 @@ namespace hgraph::detail
             static_cast<TSDataOps &>(context->ops).clear_collection_impl = &ts_data_detail::clear_tss_collection;
             context->ops.delta_to_python_impl =
                 &python_ops_detail::forwarder<&PythonOps::TSData::target_link_set_delta_to_python>::call;
-            configure_target_link_set_ops(context->ops, &target_link_set_insert_key, &target_link_set_remove_key);
+            configure_target_link_set_ops(context->ops, &target_link_insert_key<TSSDataOps>,
+                                          &target_link_remove_key<TSSDataOps>);
             configure_target_link_delta_binding(*context, schema, root_plan, context->layout, context->ops);
             context->slot_access = &target_link_set_access;
             context->active_layout = &context->layout;
@@ -1944,8 +1925,8 @@ namespace hgraph::detail
             context->dict_ops = TSDDataOps{};
             static_cast<TSDataOps &>(context->dict_ops) = target_link_base_ops(*context);
             static_cast<TSDataOps &>(context->dict_ops).clear_collection_impl = &ts_data_detail::clear_tsd_collection;
-            configure_target_link_set_ops(context->dict_ops, &target_link_dict_insert_key,
-                                          &target_link_dict_remove_key);
+            configure_target_link_set_ops(context->dict_ops, &target_link_insert_key<TSDDataOps>,
+                                          &target_link_remove_key<TSDDataOps>);
             context->dict_ops.delta_to_python_impl =
                 &python_ops_detail::forwarder<&PythonOps::TSData::target_link_dict_delta_to_python>::call;
             context->dict_ops.child_binding_at_slot_impl = &target_link_dict_child_binding_at_slot;
@@ -2026,8 +2007,8 @@ namespace hgraph::detail
             key_set_base_ops.delta_has_effect_impl = &ts_data_detail::delta_has_effect_tss;
             key_set_base_ops.apply_delta_impl = &ts_data_detail::apply_delta_tss;
             static_cast<TSDataOps &>(context->key_set_ops) = key_set_base_ops;
-            configure_target_link_set_ops(context->key_set_ops, &target_link_dict_insert_key,
-                                          &target_link_dict_remove_key);
+            configure_target_link_set_ops(context->key_set_ops, &target_link_insert_key<TSDDataOps>,
+                                          &target_link_remove_key<TSDDataOps>);
             context->dict_layout.key_set_type = TSRoleTypeRef{intern_ts_type(
                 *key_set_schema, storage_role, root_plan, context->key_set_ops,
                 ts_labels::tsd_key_set_label(storage_role))};

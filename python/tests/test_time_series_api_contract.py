@@ -511,6 +511,44 @@ def test_mutable_tss_output_views_report_membership_and_exact_changes():
     ]
 
 
+def test_tss_cancelled_writes_only_publish_initial_validity_and_net_changes():
+    wakes = []
+
+    @compute_node
+    def produce(step: TS[int], _output: TSS_OUT[int] = None) -> TSS[int]:
+        if step.value == 1:
+            assert _output.add(5)
+        elif step.value == 2:
+            assert _output.add(8)
+            assert _output.remove(8)
+        elif step.value == 3:
+            assert _output.remove(5)
+            assert _output.add(5)
+        elif step.value == 4:
+            assert _output.add(8)
+            return frozenset({5})
+        else:
+            assert _output.add(9)
+            assert _output.add(8)
+            assert _output.remove(8)
+
+    @compute_node(valid=())
+    def watch(members: TSS[int]) -> TS[int]:
+        assert members.valid and members.modified
+        wakes.append((members.value, members.delta_value))
+        return len(wakes)
+
+    @graph
+    def probe(step: TS[int]) -> TS[int]:
+        return watch(produce(step))
+
+    assert eval_node(probe, [1, 2, 3, 4, 5]) == [1, None, None, None, 2]
+    assert wakes == [({5}, {5}), ({5, 9}, {9})]
+    wakes.clear()
+    assert eval_node(probe, [2, 2]) == [1, None]
+    assert wakes == [(set(), set())]
+
+
 def test_mutable_structural_outputs_expose_complete_child_ranges():
     list_observations = []
     bundle_observations = []

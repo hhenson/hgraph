@@ -458,19 +458,20 @@ namespace hgraph
             bool        defer_output_notifications{false};
         };
 
-        [[nodiscard]] bool schema_contains_tsd(const TSValueTypeMetaData *schema) noexcept
+        [[nodiscard]] bool schema_contains_keyed_output(const TSValueTypeMetaData *schema) noexcept
         {
             if (schema == nullptr) { return false; }
             switch (schema->kind)
             {
+                case TSTypeKind::TSS:
                 case TSTypeKind::TSD:
                     return true;
                 case TSTypeKind::TSL:
-                    return schema_contains_tsd(schema->element_ts());
+                    return schema_contains_keyed_output(schema->element_ts());
                 case TSTypeKind::TSB:
                     for (std::size_t i = 0; i < schema->field_count(); ++i)
                     {
-                        if (schema_contains_tsd(schema->fields()[i].type)) { return true; }
+                        if (schema_contains_keyed_output(schema->fields()[i].type)) { return true; }
                     }
                     return false;
                 default:
@@ -1518,7 +1519,7 @@ namespace hgraph
             const auto layout = layout_for(plan);
             const bool defer_output_notifications =
                 layout.has_output() && schema.node_kind != NodeKind::Nested &&
-                schema_contains_tsd(schema.output_schema);
+                schema_contains_keyed_output(schema.output_schema);
             contexts.push_back(NodeRuntimeContext{
                 .callbacks = std::move(callbacks),
                 .layout = layout,

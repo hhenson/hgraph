@@ -239,7 +239,7 @@ namespace hgraph
         const auto &ops = set_ops();
         if (ops.touch_impl(ops.context, mutation_.mutable_data(), current_mutation_time()))
         {
-            mutation_.mark_modified();
+            mutation_.mark_empty_delta();
         }
     }
 
@@ -248,10 +248,9 @@ namespace hgraph
         const auto &ops    = set_ops();
         const auto  result = ops.insert_key_impl(ops.context, mutation_.mutable_data(), key, current_mutation_time());
         apply_slot_mutation_result(mutation_, result);
-        if (!result.changed && ops.touch_impl(ops.context, mutation_.mutable_data(), current_mutation_time()))
-        {
-            mutation_.mark_modified();
-        }
+        // A redundant edit can validate an unset set, but must not revive
+        // a tick cancelled by an earlier edit in the same patch.
+        if (!result.changed && !base().has_current_value()) { touch(); }
         return result.changed;
     }
 
@@ -260,10 +259,7 @@ namespace hgraph
         const auto &ops    = set_ops();
         const auto  result = ops.remove_key_impl(ops.context, mutation_.mutable_data(), key, current_mutation_time());
         apply_slot_mutation_result(mutation_, result);
-        if (!result.changed && ops.touch_impl(ops.context, mutation_.mutable_data(), current_mutation_time()))
-        {
-            mutation_.mark_modified();
-        }
+        if (!result.changed && !base().has_current_value()) { touch(); }
         return result.changed;
     }
 

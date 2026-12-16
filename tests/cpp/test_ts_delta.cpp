@@ -1889,6 +1889,70 @@ struct SetPublicationGraph {
   }
 };
 
+struct ReplaySetWrites {
+  static constexpr auto name = "replay_set_writes";
+  static void eval(In<"step", TS<Int>> step, Out<TSS<Int>> out) {
+    const auto publish_five = [&] {
+      SetBuilder whole{ValuePlanFactory::instance().type_for(scalar_descriptor<Int>::value_meta())};
+      whole.insert(Int{5});
+      apply_current_value(out.base(), whole.build().view());
+    };
+    switch (step.value()) {
+    case 1:
+      publish_five();
+      break;
+    case 2:
+      apply_delta(out.base(), set_delta<Int>({8}, {}).view());
+      apply_delta(out.base(), set_delta<Int>({}, {8}).view());
+      break;
+    case 3:
+      apply_delta(out.base(), set_delta<Int>({}, {5}).view());
+      apply_delta(out.base(), set_delta<Int>({5}, {}).view());
+      break;
+    case 4:
+      apply_delta(out.base(), set_delta<Int>({8}, {}).view());
+      publish_five();
+      break;
+    case 5:
+      apply_delta(out.base(), set_delta<Int>({8}, {}).view());
+      apply_delta(out.base(), set_delta<Int>({9}, {8}).view());
+      break;
+    case 6:
+      // The redundant addition comes after the removal cancels the edit.
+      apply_delta(out.base(), set_delta<Int>({8}, {}).view());
+      apply_delta(out.base(), set_delta<Int>({5}, {8}).view());
+      break;
+    case 7:
+      out.begin_mutation(out.evaluation_time()).touch();
+      out.add(8);
+      out.remove(8);
+      break;
+    }
+  }
+};
+
+struct WatchSetWrites {
+  static constexpr auto name = "watch_set_writes";
+  static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> step) {
+    return wire<CountChangedMembers>(w, wire<ReplaySetWrites>(w, step));
+  }
+};
+
+struct EditNestedSet {
+  static constexpr auto name = "edit_nested_set";
+  static void eval(In<"step", TS<Int>> step, Out<TSD<Int, TSS<Int>>> out) {
+    auto members = out[1];
+    if (step.value() == 1) {
+      members.add(5);
+      return;
+    }
+    if (step.value() == 3) { out[2].add(9); }
+    members.remove(5);
+    members.add(5);
+    CHECK_FALSE(members.modified());
+  }
+};
+
 using PublicationBook = TSD<Int, Quote>;
 using PublicationShelf = TSB<"PublicationShelf", Field<"tag", TS<Int>>, Field<"book", PublicationBook>,
                              Field<"members", TSS<Int>>>;
@@ -1960,6 +2024,27 @@ struct CollectionInvalidationGraph {
 
 TEST_CASE("collection publication: whole sets tick only on initialization and membership changes") {
   CHECK_OUTPUT(eval_node<SetPublicationGraph>(values<Int>(0, 1, 2, 3, 4)), values<Int>(1, none, none, 1, none));
+}
+
+TEST_CASE("collection publication: cancelling TSS writes do not wake a direct subscriber") {
+  // Add/remove an unheld member, remove/restore a held one, then restore
+  // the whole set. The final pair of deltas still adds 9.
+  const auto steps = values<Int>(1, 2, 3, 4, 5);
+  CHECK_OUTPUT(eval_node<ReplaySetWrites>(steps),
+               values<Value>(set_delta<Int>({5}, {}), none, none, none, set_delta<Int>({9}, {})));
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(steps), values<Int>(1, none, none, none, 1));
+
+  // An unset set becomes valid and empty once. Repeating the pair is silent.
+  CHECK_OUTPUT(eval_node<ReplaySetWrites>(values<Int>(2, 2)), values<Value>(set_delta<Int>({}, {}), none));
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(2, 2)), values<Int>(0, none));
+
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(1, 6, 7)), values<Int>(1, none, 0));
+}
+
+TEST_CASE("collection publication: cancelling nested TSS writes preserve a sibling's delta") {
+  const auto first = dict_delta<Int, TSS<Int>>({{1, set_delta<Int>({5}, {})}});
+  const auto sibling = dict_delta<Int, TSS<Int>>({{2, set_delta<Int>({9}, {})}});
+  CHECK_OUTPUT(eval_node<EditNestedSet>(values<Int>(1, 2, 3)), values<Value>(first, none, sibling));
 }
 
 TEST_CASE("collection publication: whole set and dictionary assignments preserve first and changed writes") {

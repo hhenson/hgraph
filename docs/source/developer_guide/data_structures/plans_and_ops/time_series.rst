@@ -1597,6 +1597,12 @@ used throughout the rest of the time-series layer. A TSS has no child
 time-series values, so key-level modification time is not a concept on
 this storage shape.
 
+When a node restores an already-valid set's membership within one
+evaluation, both delta bitsets become empty. The set restores its previous
+modification time and withdraws its change from its parent. Deferred
+notifications then skip the set. An initially unset set still publishes
+its first valid empty value, and an explicit empty tick is preserved.
+
 A TSS instance can be **owning** — a TSS output written by a node — or
 **read-only** — a TSS view exposed by another container (see TSD).
 Both modes share the same TSS surface: ``value``, ``delta_value``,
