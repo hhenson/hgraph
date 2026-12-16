@@ -331,12 +331,21 @@ namespace hgraph::ts_data_plan_factory_detail
                 if (ops.is_target_link)
                 {
                     const auto producer = ts_input_seams::target_link_producer_view(ops.context, data);
-                    if (producer.valid() && producer.tracking().cleared_at(time)) { return ChildChange::Removed; }
-                    // A withdrawal or a move to an unpublished producer wakes
-                    // observers without publishing a value. Only keyed input
-                    // followers can still carry transition removals (TS-15).
                     if (!producer.valid() || (!producer.has_current_value() && producer.last_modified_time() == MIN_DT))
                     {
+                        // A retarget can wake the link at the time the new producer
+                        // cleared. Only forward edits observed while following it.
+                        if (producer.valid() && ts_input_seams::target_link_producer_notified(ops.context, data))
+                        {
+                            if (producer.tracking().cleared_at(time)) { return ChildChange::Removed; }
+                            // Losing the last live position hides the list's
+                            // public clock but retains its structural edit.
+                            if (producer.schema()->is_unbounded_tsl() && producer.tracking().last_modified_time == time)
+                            {
+                                return ChildChange::Updated;
+                            }
+                        }
+                        // Keyed input followers can still carry transition removals (TS-15).
                         const bool keyed_input = element_type_.role() != TypeRole::Output &&
                                                  (ops.kind == TSTypeKind::TSS || ops.kind == TSTypeKind::TSD);
                         if (!keyed_input || !ts_input_seams::target_link_transition(ops.context, data, time))

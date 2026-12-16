@@ -274,6 +274,15 @@ namespace hgraph::detail
             }
 
             const auto target     = link.producer_view();
+            // A vacant growing list hides its public clock but its containing
+            // delta still needs the original extent/position edits. Sampling
+            // its current value would lose those removals.
+            if (target.valid() && target.schema()->is_unbounded_tsl() && link.state_.producer_notified &&
+                target.tracking().last_modified_time == evaluation_time && !target.has_current_value())
+            {
+                const auto &ops = target.ops();
+                return ValueView{target.layout().delta_binding, ops.delta_memory_impl(ops.context, target.data())};
+            }
             const bool transition = link.structural_transition_active();
             const bool sampled_now =
                 link.last_sample_time == evaluation_time ||
@@ -2351,6 +2360,12 @@ namespace hgraph::ts_input_seams
         return link != nullptr && link->producer_output().bound()
                    ? link->producer_output().data_view()
                    : TSDataView{};
+    }
+
+    bool target_link_producer_notified(const void *context, const void *memory)
+    {
+        const auto *link = detail::target_link_for(context, memory);
+        return link != nullptr && link->state_.producer_notified;
     }
 
     TSOutputView target_link_delta_target(const void *context, const TSOutputView &output)

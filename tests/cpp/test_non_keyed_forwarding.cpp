@@ -363,7 +363,7 @@ namespace
 
     TEST_CASE("Growing list forwarding refreshes a previously read delta within one evaluation", "[non-keyed-forwarding]")
     {
-        TSOutput first{ts_type<N>()}, second{ts_type<N>()};
+        TSOutput first{ts_type<N>()}, second{ts_type<N>()}, third{ts_type<N>()};
         TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), TSEndpointSchema::peered(ts_type<N>()))};
         auto start = list.view(MIN_ST);
         auto initial = start.as_list();
@@ -376,6 +376,53 @@ namespace
         const auto now = MIN_ST + MIN_TD;
         auto output = list.view(now);
         auto child = second.view(now);
+        SECTION("only clears observed on the current route remove a position")
+        {
+            apply_delta(third.view(MIN_ST), Value{Int{15}}.view());
+            auto items = output.as_list();
+            auto next  = third.view(now);
+            SECTION("clear before retarget")
+            {
+                REQUIRE(next.begin_mutation(now).invalidate());
+                items.at(1).bind_forwarding_target(next);
+                CHECK(modified_positions(output).empty());
+                CHECK(output.delta_value().as_bundle().at("removed").as_set().size() == 0);
+                CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}).view()));
+            }
+            SECTION("clear after retarget")
+            {
+                items.at(1).bind_forwarding_target(next);
+                REQUIRE(modified_positions(output) == std::vector<Int>{1});
+                REQUIRE(next.begin_mutation(now).invalidate());
+                CHECK(modified_positions(output).empty());
+                CHECK(output.delta_value().as_bundle().at("removed").as_set().contains(Value{Int{1}}.view()));
+                CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}, {1}).view()));
+            }
+        }
+        SECTION("a synchronous read during clear cannot cache a missing payload")
+        {
+            struct Reader final : Notifiable
+            {
+                TSOutput *list{};
+                std::vector<std::size_t> sizes;
+                void notify(DateTime time) override
+                {
+                    sizes.push_back(list->view(time).delta_value().as_bundle().at("modified").as_map().size());
+                }
+            } reader;
+            reader.list = &list;
+            output.subscribe(&reader);
+            const bool cleared = child.begin_mutation(now).invalidate();
+            output.unsubscribe(&reader);
+            REQUIRE(cleared);
+            CHECK(reader.sizes == std::vector<std::size_t>{0});
+            const auto delta = output.delta_value().as_bundle();
+            CHECK_FALSE(delta.at("modified").as_map().contains(Value{Int{1}}.view()));
+            CHECK(delta.at("modified").as_map().size() == 0);
+            CHECK(delta.at("removed").as_set().contains(Value{Int{1}}.view()));
+            CHECK(modified_positions(output).empty());
+            CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}, {1}).view()));
+        }
         SECTION("write then clear")
         {
             apply_delta(child, Value{Int{10}}.view());
@@ -400,6 +447,44 @@ namespace
             CHECK(modified_positions(output) == std::vector<Int>{0});
             CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({{0, 5}}).view()));
         }
+    }
+
+    TEST_CASE("Growing list forwarding retains a nested shrink to a vacant extent", "[non-keyed-forwarding]")
+    {
+        using Nested = TSL<DynList>;
+        TSOutput sibling{ts_type<DynList>()}, nested{ts_type<DynList>()};
+        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<Nested>(), TSEndpointSchema::peered(ts_type<DynList>()))};
+        auto start = list.view(MIN_ST);
+        auto initial = start.as_list();
+        initial.resize(2);
+        initial.at(0).bind_forwarding_target(sibling.view(MIN_ST));
+        initial.at(1).bind_forwarding_target(nested.view(MIN_ST));
+        apply_delta(sibling.view(MIN_ST), dynamic_list_delta<N>({{0, 4}}, {}, 1).view());
+        apply_delta(nested.view(MIN_ST), dynamic_list_delta<N>({{1, 9}}, {}, 2).view());
+        TSOutput replay{ts_type<Nested>()};
+        apply_delta(replay.view(MIN_ST), start.delta_value());
+
+        const auto now = MIN_ST + MIN_TD;
+        auto child = nested.view(now);
+        child.as_list().resize(1);
+        REQUIRE_FALSE(child.valid());
+        auto output = list.view(now);
+        REQUIRE(modified_positions(output) == std::vector<Int>{1});
+        const auto modified = output.delta_value().as_bundle().at("modified").as_map();
+        const auto edit = modified.at(Value{Int{1}}.view()).as_bundle();
+        CHECK(edit.at("size_modified").checked_as<Int>() == 1);
+        CHECK(edit.at("removed").as_set().contains(Value{Int{1}}.view()));
+        const auto shrink = dynamic_list_delta<N>({}, {1}, 1);
+        const auto expected = dynamic_list_delta<DynList>({{1, shrink}});
+        CHECK(output.delta_value().equals(expected.view()));
+        const Value copy{output.delta_value()};
+        CHECK(copy.view().equals(expected.view()));
+        apply_delta(replay.view(now), copy.view());
+        auto result = replay.view(now);
+        auto items = result.as_list();
+        auto inner = items.at(1);
+        CHECK(inner.as_list().size() == 1);
+        CHECK_FALSE(inner.valid());
     }
 
     TEST_CASE("Assembled fixed-list delta omits a withdrawn non-keyed child", "[non-keyed-forwarding]")

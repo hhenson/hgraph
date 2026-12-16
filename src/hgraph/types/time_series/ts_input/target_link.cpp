@@ -1237,6 +1237,7 @@ namespace hgraph::detail
         writes_parent_output = std::exchange(other.writes_parent_output, false);
         tracks_structure = std::exchange(other.tracks_structure, false);
         tracks_key = std::exchange(other.tracks_key, false);
+        producer_notified = std::exchange(other.producer_notified, false);
         if (producer().bound())
         {
             if (tracks_key)
@@ -1262,6 +1263,7 @@ namespace hgraph::detail
         {
             owner->invalidate_sampled_delta();
             if (!detail::enclosing_slots_alive(owner->tracking.parent, modified_time)) { return; }
+            producer_notified = true;
         }
         // A retarget or in-place tail flush may have left active positions out
         // of range. Skip retries while a root growing list keeps a fixed or
@@ -1348,6 +1350,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkState::unsubscribe_tracking()
     {
+        producer_notified = false;
         auto previous = tracking_source();
         if (!previous.bound()) { return; }
         const auto view = previous.data_view();
@@ -1362,6 +1365,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkState::source_invalidated(const TSDataTracking *source) noexcept
     {
+        producer_notified = false;
         if (owner != nullptr) { owner->source_invalidated(source); }
     }
 
