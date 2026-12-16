@@ -320,7 +320,8 @@ namespace
         static Port<TS<Optional<Int>>> compose(Wiring &w, Port<TS<Bool>> key, Port<TS<Int>> plain,
                                                Port<TS<Optional<Int>>> nullable)
         {
-            SwitchBranchGraph widened{.key = Value{false}};
+            SwitchBranchGraph widened;
+            widened.key = Value{false};
             if constexpr (Deferred)
             {
                 widened.boundary = boundary_of<WidenedBranch>();
@@ -343,7 +344,8 @@ namespace
         static Port<Declared> compose(Wiring &w, Port<TS<Bool>> key, Port<TS<Int>> plain,
                                       Port<TS<Optional<Int>>> nullable)
         {
-            SwitchBranchGraph branch{.key = Value{true}};
+            SwitchBranchGraph branch;
+            branch.key = Value{true};
             branch.boundary = boundary_of<Branch>();
             branch.boundary.output_schema = schema_descriptor<Declared>::ts_meta();
             branch.boundary.preserve_terminal = true;
