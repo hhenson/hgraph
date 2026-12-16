@@ -107,6 +107,7 @@ def test_all_publishers_wait_for_installed_wheels_on_both_release_paths():
     assert steps.index(download) < steps.index(restamp) < steps.index(check) < steps.index(upload)
     assert "if" not in upload and "continue-on-error" not in check
     assert upload["with"]["name"] == "verified-core"
+    assert upload["with"]["path"].splitlines() == ["dist/*.whl", "dist/*.tar.gz"]
     assert jobs["publish"]["steps"][0]["with"] == {"name": "verified-core", "path": "dist"}
 
     for job in jobs.values():

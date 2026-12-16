@@ -739,7 +739,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: python tools/restamp_distribution.py dist "$RELEASE_TAG"
-      - name: Verify installed metadata and SDK stamps
+      - name: Verify core source archive, installed metadata and SDK stamps
         env:
           RELEASE_TAG: ${{ needs.validate-release.outputs.release-version }}
           RELEASE_COMMIT: ${{ needs.validate-release.outputs.release-commit }}

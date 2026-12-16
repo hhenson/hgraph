@@ -1,5 +1,7 @@
 """Offline fixtures for the tag workflow's core wheel checks."""
 
+import io
+import tarfile
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -11,6 +13,15 @@ from tools.restamp_distribution import restamp_directory
 TAG = "0.9.36rc1"
 COMMIT = "d920dd2b313c6c44e782cc6f1a13cc845b8560c0"
 TEMPLATE = Path(__file__).resolve().parents[2] / "include/hgraph/version.h.in"
+
+
+def make_sdist(directory, version="0.0.0"):
+    root = f"hgraph-{version}"
+    with tarfile.open(directory / f"{root}.tar.gz", "w:gz") as archive:
+        data = f"Name: hgraph\nVersion: {version}\n".encode()
+        member = tarfile.TarInfo(f"{root}/PKG-INFO")
+        member.size = len(data)
+        archive.addfile(member, io.BytesIO(data))
 
 
 def make_wheels(directory, version=TAG, commit=COMMIT, *, filenames=None, internal=None):
@@ -61,9 +72,23 @@ def test_matching_push_wheels_pass_before_and_after_restamping(tmp_path, install
     make_wheels(tmp_path)
     release.verify_wheels(tmp_path, TAG, COMMIT, candidate=True)
     assert not installs
+    make_sdist(tmp_path)
     restamp_directory(tmp_path, TAG)
     release.verify_wheels(tmp_path, TAG, COMMIT)
     assert len(set(installs)) == 3
+
+
+@pytest.mark.parametrize("versions", [(), ("0.9.35",), (TAG, "0.9.35")])
+def test_final_download_requires_exactly_the_tagged_core_sdist(tmp_path, installs, versions):
+    make_wheels(tmp_path)
+    # The reuse probe downloads only wheels. A successful pattern download
+    # can return the same three wheels if the source artifact has expired.
+    release.verify_wheels(tmp_path, TAG, COMMIT, candidate=True)
+    restamp_directory(tmp_path, TAG)
+    for version in versions:
+        make_sdist(tmp_path, version)
+    with pytest.raises(ValueError, match="expected exactly hgraph-0.9.36rc1.tar.gz"):
+        release.verify_wheels(tmp_path, TAG, COMMIT)
 
 
 @pytest.mark.parametrize("candidate", [True, False])
@@ -84,6 +109,7 @@ def test_conflicting_platforms_block_reuse_and_publication(
 ):
     make_wheels(tmp_path, filenames=filenames, internal=internal)
     if not candidate:
+        make_sdist(tmp_path)
         restamp_directory(tmp_path, TAG)
     with pytest.raises(ValueError, match="platform|WHEEL"):
         release.verify_wheels(tmp_path, TAG, COMMIT, candidate=candidate)
@@ -93,6 +119,7 @@ def test_compatible_manylinux_tags_count_as_one_platform(tmp_path, installs):
     linux = "manylinux_2_28_x86_64"
     make_wheels(tmp_path, filenames={linux: f"manylinux2014_x86_64.{linux}.manylinux_2_17_x86_64"})
     release.verify_wheels(tmp_path, TAG, COMMIT, candidate=True)
+    make_sdist(tmp_path)
     restamp_directory(tmp_path, TAG)
     release.verify_wheels(tmp_path, TAG, COMMIT)
     assert len(installs) == 3
@@ -114,6 +141,7 @@ def test_wrong_stamp_rejects_reuse_and_blocks_publication(
 ):
     make_wheels(tmp_path, version, commit)
     if not candidate:
+        make_sdist(tmp_path)
         restamp_directory(tmp_path, TAG)
     with pytest.raises(ValueError, match=field):
         release.verify_wheels(tmp_path, TAG, COMMIT, candidate=candidate)
@@ -121,6 +149,7 @@ def test_wrong_stamp_rejects_reuse_and_blocks_publication(
 
 def test_installed_metadata_must_also_match_the_tag(tmp_path, installs):
     make_wheels(tmp_path)
+    make_sdist(tmp_path, TAG)
     with pytest.raises(ValueError, match="found hgraph 0.0.0"):
         release.verify_wheels(tmp_path, TAG, COMMIT)
 
