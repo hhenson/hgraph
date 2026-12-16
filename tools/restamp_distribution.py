@@ -187,8 +187,18 @@ def restamp_sdist(path: Path, version: str) -> Path:
     return new_path
 
 
-def restamp_directory(directory: Path, version: str) -> None:
-    distributions = sorted(directory.glob("*.whl")) + sorted(directory.glob("*.tar.gz"))
+def require_sdist(archives: list[Path], expected: Path) -> None:
+    if archives != [expected] or not expected.is_file():
+        raise ValueError(f"expected exactly {expected.name}, found {[p.name for p in archives]}")
+
+
+def restamp_directory(directory: Path, version: str, *, expected_sdist: str | None = None) -> None:
+    archives = sorted(directory.glob("*.tar.gz"))
+    if expected_sdist is not None:
+        # Different input versions would overwrite the same tagged archive.
+        # Check the download before changing any file in the distribution set.
+        require_sdist(archives, directory / expected_sdist)
+    distributions = sorted(directory.glob("*.whl")) + archives
     if not distributions:
         raise FileNotFoundError(f"no wheel or sdist found in {directory}")
     for distribution in distributions:
@@ -202,8 +212,9 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
     parser.add_argument("version")
+    parser.add_argument("--expected-sdist", help="Require this sole source archive before restamping")
     args = parser.parse_args()
-    restamp_directory(args.directory, args.version)
+    restamp_directory(args.directory, args.version, expected_sdist=args.expected_sdist)
 
 
 if __name__ == "__main__":

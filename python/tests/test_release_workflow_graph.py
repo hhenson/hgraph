@@ -2,6 +2,7 @@
 
 import importlib.util
 import re
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -94,6 +95,12 @@ def test_all_publishers_wait_for_installed_wheels_on_both_release_paths():
     assert "continue-on-error" not in download and "if" not in download
     assert download["with"]["run-id"] == "${{ needs.reuse-build.outputs.run-id || github.run_id }}"
     restamp = next(s for s in steps if "restamp_distribution.py" in s.get("run", ""))
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    assert restamp["run"] == (
+        'python tools/restamp_distribution.py dist "$RELEASE_TAG" '
+        f"--expected-sdist hgraph-{version}.tar.gz"
+    )
+    assert "if" not in restamp and "continue-on-error" not in restamp
     check = next(s for s in steps if "tools.verify_release_wheels" in s.get("run", ""))
     assert (
         check["run"]

@@ -73,17 +73,26 @@ def test_matching_push_wheels_pass_before_and_after_restamping(tmp_path, install
     release.verify_wheels(tmp_path, TAG, COMMIT, candidate=True)
     assert not installs
     make_sdist(tmp_path)
-    restamp_directory(tmp_path, TAG)
+    restamp_directory(tmp_path, TAG, expected_sdist="hgraph-0.0.0.tar.gz")
     release.verify_wheels(tmp_path, TAG, COMMIT)
     assert len(set(installs)) == 3
 
 
-@pytest.mark.parametrize("versions", [(), ("0.9.35",), (TAG, "0.9.35")])
-def test_final_download_requires_exactly_the_tagged_core_sdist(tmp_path, installs, versions):
+@pytest.mark.parametrize("versions", [(), ("0.9.35",), ("0.0.0", "0.9.35")])
+def test_invalid_download_is_rejected_before_any_restamping(tmp_path, versions):
     make_wheels(tmp_path)
-    # The reuse probe downloads only wheels. A successful pattern download
-    # can return the same three wheels if the source artifact has expired.
     release.verify_wheels(tmp_path, TAG, COMMIT, candidate=True)
+    for version in versions:
+        make_sdist(tmp_path, version)
+    downloaded = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    with pytest.raises(ValueError, match="expected exactly hgraph-0.0.0.tar.gz"):
+        restamp_directory(tmp_path, TAG, expected_sdist="hgraph-0.0.0.tar.gz")
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == downloaded
+
+
+@pytest.mark.parametrize("versions", [(), ("0.9.35",), (TAG, "0.9.35")])
+def test_upload_requires_exactly_the_tagged_core_sdist(tmp_path, installs, versions):
+    make_wheels(tmp_path)
     restamp_directory(tmp_path, TAG)
     for version in versions:
         make_sdist(tmp_path, version)

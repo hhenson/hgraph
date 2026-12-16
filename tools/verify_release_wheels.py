@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
+from tools.restamp_distribution import require_sdist
 from tools.validate_release import parse_release_tag
 
 HEADER = "include/hgraph/version.h"
@@ -65,15 +66,9 @@ def verify_wheels(directory: Path, tag: str, commit: str, *, candidate: bool = F
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError(f"expected full tagged commit, got {commit!r}")
 
-    # Only the final download includes the sdist. The artifact pattern can
-    # still match all three wheels after the source archive has expired.
+    # Only the final download includes the sdist. Check its tagged name before upload.
     if not candidate:
-        expected = directory / f"hgraph-{tag}.tar.gz"
-        archives = sorted(directory.glob("*.tar.gz"))
-        if archives != [expected] or not expected.is_file():
-            raise ValueError(
-                f"expected exactly {expected.name}, found {[p.name for p in archives]}"
-            )
+        require_sdist(sorted(directory.glob("*.tar.gz")), directory / f"hgraph-{tag}.tar.gz")
 
     remaining = PLATFORMS.copy()
     for wheel in sorted(directory.glob("*.whl")):
