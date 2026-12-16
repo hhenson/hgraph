@@ -15,6 +15,7 @@
 #include <hgraph/types/static_node.h>
 #include <hgraph/types/lift.h>
 #include <hgraph/types/operator_dispatch.h>
+#include <hgraph/types/utils/counted_mutex.h>
 #include <hgraph/types/value/value_builder.h>
 #include <hgraph/types/value/specialized_views.h>
 #include <hgraph/types/value/value.h>
@@ -22,8 +23,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
-#include <optional>
 #include <array>
+#include <cstdint>
+#include <optional>
 #include <type_traits>
 #include <vector>
 
@@ -340,6 +342,55 @@ namespace
         }
     };
 
+    struct PlainPassThrough
+    {
+        static Port<TS<Int>> compose(Wiring &, Port<TS<Int>> value) { return value; }
+    };
+
+    // Measure only the switch, from the upstream write to the first downstream
+    // read. The initial tick includes branch construction and binding.
+    struct BeforeSwitch
+    {
+        static inline std::uint64_t locks{};
+        static void eval(In<"value", TS<Int>> value, Out<TS<Int>> out)
+        {
+            out.set(value.value());
+            locks = type_system_lock_count();
+        }
+    };
+
+    template <typename Series>
+    struct AfterSwitch
+    {
+        static void eval(In<"value", Series> value, Out<TS<Int>> out)
+        {
+            const auto locks = type_system_lock_count() - BeforeSwitch::locks;
+            if (value.evaluation_time() != MIN_ST) { CHECK(locks == 0); }
+            if constexpr (std::is_same_v<Series, TS<Int>>) { out.set(value.value()); }
+            else { out.set(value.try_value().template checked_as<Int>()); }
+        }
+    };
+
+    template <bool Widen, bool RefCopy>
+    struct SwitchLockGraph
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> key, Port<TS<Int>> input)
+        {
+            auto value = wire<BeforeSwitch>(w, input);
+            if constexpr (Widen)
+            {
+                auto result = NullableSwitch<RefCopy, false>::compose(w, key, value, value.as<TS<Optional<Int>>>());
+                return wire<AfterSwitch<TS<Optional<Int>>>>(w, result);
+            }
+            else
+            {
+                auto result = compiled::switch_(w, key, std::array{value.erased()},
+                    {{Value{false}, compile_subgraph<PlainPassThrough>(w)}});
+                return wire<AfterSwitch<TS<Int>>>(w, Port<void>{w, std::move(result)}.as<TS<Int>>());
+            }
+        }
+    };
+
     // The active input follows the value. Inspect the physical switch output
     // separately so an input adapter cannot hide an incorrect designation.
     template <bool RefCopy>
@@ -617,6 +668,18 @@ TEST_CASE("nullable binding: switch_ borrows a widened branch terminal", "[switc
     SECTION("value output with two computed branches") { check.operator()<false, false>(); }
     SECTION("deferred terminal under a reference output") { check.operator()<true, true>(); }
     SECTION("deferred terminal under a forwarding output") { check.operator()<false, true>(); }
+}
+
+TEST_CASE("nullable binding: stable switch_ terminals take no type-system locks", "[switch][hgraph#2189]")
+{
+    const auto check = []<bool Widen, bool RefCopy>() {
+        using Graph = SwitchLockGraph<Widen, RefCopy>;
+        CHECK_OUTPUT(testing::eval_node<Graph>(values<Bool>(false, none, none, none), values<Int>(5, 0, 7, 9)),
+                     {5, 0, 7, 9});
+    };
+    SECTION("plain REF pass-through") { check.operator()<false, true>(); }
+    SECTION("widened Forwarding") { check.operator()<true, false>(); }
+    SECTION("widened RefCopy") { check.operator()<true, true>(); }
 }
 
 TEST_CASE("nullable binding: switch_ restores the active widened terminal", "[checkpoint][switch][hgraph#2189]")
