@@ -29,6 +29,8 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      release-version: ${{ steps.tag.outputs.version }}
+      release-commit: ${{ steps.tag.outputs.commit }}
       run-kafka-integration: ${{ steps.kafka-integration-gate.outputs.run }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -45,10 +47,16 @@ jobs:
             "packaging==26.3" "trove-classifiers==2026.6.1.19"
           python python/tests/test_packaging.py
       - name: Validate release tag
+        id: tag
         if: github.ref_type == 'tag'
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-        run: python tools/validate_release.py "$RELEASE_TAG"
+        run: |
+          python tools/validate_release.py "$RELEASE_TAG"
+          commit="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+          test "$commit" = "$(git rev-parse HEAD)"
+          echo "version=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - name: Collect changed files for path-gated integration tiers
         id: changed-files
         if: github.event_name == 'pull_request'
@@ -98,7 +106,7 @@ jobs:
     needs: validate-release
     runs-on: ubuntu-latest
     outputs:
-      run-id: ${{ steps.find.outputs.run-id }}
+      run-id: ${{ steps.check.outputs.run-id }}
     steps:
       - name: Find successful build by commit SHA
         id: find
@@ -161,7 +169,7 @@ jobs:
                   .map((artifact) => artifact.name),
               );
               if ([...requiredArtifacts].every((name) => availableArtifacts.has(name))) {
-                core.notice(`Reusing tested distributions from workflow run ${run.id}`);
+                core.notice(`Checking tested distributions from workflow run ${run.id}`);
                 core.setOutput("run-id", String(run.id));
                 return;
               }
@@ -169,6 +177,34 @@ jobs:
 
             core.notice(`No reusable distributions found for commit ${context.sha}`);
             core.setOutput("run-id", "");
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: steps.find.outputs.run-id != ''
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        id: candidate
+        if: steps.find.outputs.run-id != ''
+        # A listed artifact can expire before download. Fall back to a fresh build.
+        continue-on-error: true
+        with:
+          pattern: distribution-wheel-*
+          path: candidate
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.find.outputs.run-id }}
+      - name: Reuse only wheels built for this tag
+        id: check
+        if: steps.candidate.outcome == 'success'
+        env:
+          RUN_ID: ${{ steps.find.outputs.run-id }}
+          RELEASE_TAG: ${{ needs.validate-release.outputs.release-version }}
+          RELEASE_COMMIT: ${{ needs.validate-release.outputs.release-commit }}
+        run: |
+          if python3 -m tools.verify_release_wheels candidate "$RELEASE_TAG" "$RELEASE_COMMIT" --candidate; then
+            echo "run-id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Rebuilding distributions with the release stamp"
+          fi
 
   build-windows-wheel:
     name: Build Windows wheel artifacts
@@ -185,6 +221,7 @@ jobs:
       # generator. /Z7 keeps debug-carrying configurations cacheable because
       # sccache cannot cache /Zi's shared PDB.
       cmake_args: >-
+        -DHGRAPH_RELEASE_VERSION=${{ needs.validate-release.outputs.release-version }}
         -DHGRAPH_WARNINGS_AS_ERRORS=OFF
         -DCMAKE_POLICY_DEFAULT_CMP0141=NEW
         "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>"
@@ -199,7 +236,9 @@ jobs:
     with:
       os: macos-26
       parallel: "1"
-      cmake_args: -DHGRAPH_WARNINGS_AS_ERRORS=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0
+      cmake_args: >-
+        -DHGRAPH_RELEASE_VERSION=${{ needs.validate-release.outputs.release-version }}
+        -DHGRAPH_WARNINGS_AS_ERRORS=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0
 
   build-linux-wheel:
     name: Build manylinux 2.28 / GCC 14 wheel
@@ -238,7 +277,9 @@ jobs:
       - name: Build stable ABI wheel
         env:
           CMAKE_GENERATOR: Ninja
-          CMAKE_ARGS: -DHGRAPH_WARNINGS_AS_ERRORS=ON
+          CMAKE_ARGS: >-
+            -DHGRAPH_RELEASE_VERSION=${{ needs.validate-release.outputs.release-version }}
+            -DHGRAPH_WARNINGS_AS_ERRORS=ON
           CMAKE_BUILD_PARALLEL_LEVEL: "2"
         run: /opt/python/cp312-cp312/bin/python -m build --wheel
       - name: Audit wheel contents
@@ -656,6 +697,65 @@ jobs:
           path: parity-results
           if-no-files-found: error
 
+  verify-core:
+    name: Verify installed core release wheels
+    needs:
+      - validate-release
+      - reuse-build
+      - build-sdist
+      - build-windows-wheel
+      - build-macos-wheel
+      - build-linux-wheel
+    if: >-
+      github.ref_type == 'tag' &&
+      !cancelled() &&
+      needs.validate-release.result == 'success' &&
+      needs.reuse-build.result == 'success' &&
+      (
+        needs.reuse-build.outputs.run-id != '' ||
+        (
+          needs.build-sdist.result == 'success' &&
+          needs.build-windows-wheel.result == 'success' &&
+          needs.build-macos-wheel.result == 'success' &&
+          needs.build-linux-wheel.result == 'success'
+        )
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: distribution-*
+          path: dist
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.reuse-build.outputs.run-id || github.run_id }}
+      - name: Restamp distributions to the tag version
+        env:
+          RELEASE_TAG: ${{ needs.validate-release.outputs.release-version }}
+          RELEASE_COMMIT: ${{ needs.validate-release.outputs.release-commit }}
+        run: |
+          python -m tools.verify_release_wheels dist "$RELEASE_TAG" "$RELEASE_COMMIT" --candidate || exit 1
+          python tools/restamp_distribution.py dist "$RELEASE_TAG" --expected-sdist hgraph-0.0.0.tar.gz
+      - name: Verify core source archive, installed metadata and SDK stamps
+        env:
+          RELEASE_TAG: ${{ needs.validate-release.outputs.release-version }}
+          RELEASE_COMMIT: ${{ needs.validate-release.outputs.release-commit }}
+        run: python -m tools.verify_release_wheels dist "$RELEASE_TAG" "$RELEASE_COMMIT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: verified-core
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
   publish:
     name: Publish hgraph to PyPI
     if: >-
@@ -663,6 +763,7 @@ jobs:
       github.ref_type == 'tag' &&
       needs.validate-release.result == 'success' &&
       needs.reuse-build.result == 'success' &&
+      needs.verify-core.result == 'success' &&
       (
         needs.reuse-build.outputs.run-id != '' ||
         (
@@ -675,6 +776,7 @@ jobs:
     needs:
       - validate-release
       - reuse-build
+      - verify-core
       - build-sdist
       - test-windows-wheel
       - test-macos-wheel
@@ -688,22 +790,10 @@ jobs:
       actions: read
       id-token: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Initialize pinned shared sources
-        run: python3 tools/shared_artifacts.py
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          pattern: distribution-*
+          name: verified-core
           path: dist
-          merge-multiple: true
-          github-token: ${{ github.token }}
-          run-id: ${{ needs.reuse-build.outputs.run-id || github.run_id }}
-      - name: Restamp distributions to the tag version
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: python tools/restamp_distribution.py dist "$RELEASE_TAG"
       - name: Publish package distributions to PyPI
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
         with:
@@ -716,6 +806,7 @@ jobs:
       github.ref_type == 'tag' &&
       needs.validate-release.result == 'success' &&
       needs.reuse-build.result == 'success' &&
+      needs.verify-core.result == 'success' &&
       (
         needs.reuse-build.outputs.run-id != '' ||
         (
@@ -731,6 +822,7 @@ jobs:
     needs:
       - validate-release
       - reuse-build
+      - verify-core
       - build-sdist
       - test-windows-wheel
       - test-macos-wheel
@@ -775,6 +867,7 @@ jobs:
       github.ref_type == 'tag' &&
       needs.validate-release.result == 'success' &&
       needs.reuse-build.result == 'success' &&
+      needs.verify-core.result == 'success' &&
       (
         needs.reuse-build.outputs.run-id != '' ||
         (
@@ -787,6 +880,7 @@ jobs:
     needs:
       - validate-release
       - reuse-build
+      - verify-core
       - build-sdist
       - test-windows-wheel
       - test-macos-wheel
@@ -828,6 +922,7 @@ jobs:
       github.ref_type == 'tag' &&
       needs.validate-release.result == 'success' &&
       needs.reuse-build.result == 'success' &&
+      needs.verify-core.result == 'success' &&
       (
         needs.reuse-build.outputs.run-id != '' ||
         (
@@ -840,6 +935,7 @@ jobs:
     needs:
       - validate-release
       - reuse-build
+      - verify-core
       - build-sdist
       - test-windows-wheel
       - test-macos-wheel
@@ -881,6 +977,7 @@ jobs:
       github.ref_type == 'tag' &&
       needs.validate-release.result == 'success' &&
       needs.reuse-build.result == 'success' &&
+      needs.verify-core.result == 'success' &&
       (
         needs.reuse-build.outputs.run-id != '' ||
         (
@@ -893,6 +990,7 @@ jobs:
     needs:
       - validate-release
       - reuse-build
+      - verify-core
       - build-sdist
       - test-windows-wheel
       - test-macos-wheel

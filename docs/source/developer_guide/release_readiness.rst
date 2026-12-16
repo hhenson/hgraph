@@ -94,8 +94,10 @@ requires all of the following from a clean checkout:
 - the benchmark correctness guards plus a recorded Linux benchmark run.
 
 GitHub CI is post-push platform evidence, not a substitute for the local gates.
-Tagged releases reuse the successful distribution artifacts for the exact
-commit SHA and restamp ``hgraph``, ``hgraph-kafka``, ``hgraph-analytics``,
+Tagged releases reuse successful builds for the exact commit SHA only when
+every core wheel already carries the release tag and full commit hash.
+Otherwise the tag workflow rebuilds the distributions. Both paths restamp
+``hgraph``, ``hgraph-kafka``, ``hgraph-analytics``,
 ``hgraph-web``, and ``hgraph-persistence`` package metadata to the shared
 bare-version tag. For example, ``0.8.3`` publishes all five packages as version
 ``0.8.3``; prereleases use the same form, such as ``0.8.3rc1``. Tag validation
@@ -121,7 +123,8 @@ The release reviewer should verify:
 
 - the untagged packages use their sentinel versions, both native CMake baseline
   versions agree, and all tagged artifacts have been restamped to the validated
-  shared PEP 440 tag version;
+  shared PEP 440 tag version. Check the installed core SDK release version
+  and full tagged commit on all three platforms;
 - no public Python name relies on a private bridge-only runtime implementation;
 - the parity matrix and roadmap contain no stale implemented-as-missing rows;
 - every remaining skip has a ``deviation:`` or ``gap:`` reason and an owner or

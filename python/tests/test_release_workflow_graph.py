@@ -1,13 +1,13 @@
 """Release builds expose independent work without weakening artifact gates."""
 
 import importlib.util
-from pathlib import Path
 import re
+import tomllib
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import yaml
-
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
@@ -39,6 +39,98 @@ def test_core_tests_and_extensions_start_after_only_the_matching_core():
         assert needs(jobs[f"test-{platform}-wheel"]) == {
             "reuse-build", core, f"build-{platform}-extensions",
         }
+
+
+def test_tag_builds_and_reuse_use_the_validated_tag_and_peeled_commit():
+    jobs = workflow("release-wheels.yml")["jobs"]
+    tag = next(step for step in jobs["validate-release"]["steps"] if step.get("id") == "tag")
+    assert 'git rev-parse "refs/tags/${RELEASE_TAG}^{commit}"' in tag["run"]
+    assert 'test "$commit" = "$(git rev-parse HEAD)"' in tag["run"]
+
+    stamp = "-DHGRAPH_RELEASE_VERSION=${{ needs.validate-release.outputs.release-version }}"
+    for platform in ("windows", "macos", "linux"):
+        build = jobs[f"build-{platform}-wheel"]
+        assert "needs.reuse-build.outputs.run-id == ''" in build["if"]
+        if platform == "linux":
+            step = next(s for s in build["steps"] if s.get("name") == "Build stable ABI wheel")
+            assert stamp in step["env"]["CMAKE_ARGS"]
+        else:
+            assert stamp in build["with"]["cmake_args"]
+
+    reuse = jobs["reuse-build"]
+    assert reuse["outputs"]["run-id"] == "${{ steps.check.outputs.run-id }}"
+    check = next(step for step in reuse["steps"] if step.get("id") == "check")
+    assert check["env"]["RUN_ID"] == "${{ steps.find.outputs.run-id }}"
+    assert (
+        'if python3 -m tools.verify_release_wheels candidate "$RELEASE_TAG" "$RELEASE_COMMIT" --candidate; then'
+        in check["run"]
+    )
+    assert 'echo "run-id=$RUN_ID" >> "$GITHUB_OUTPUT"' in check["run"].split("else")[0]
+
+
+def test_failed_candidate_download_leaves_reuse_unset_for_all_fresh_builds():
+    jobs = workflow("release-wheels.yml")["jobs"]
+    reuse = jobs["reuse-build"]
+    steps = reuse["steps"]
+    download = next(s for s in steps if s.get("uses", "").startswith("actions/download-artifact@"))
+    assert download["with"]["run-id"] == "${{ steps.find.outputs.run-id }}"
+    assert download["continue-on-error"] == "true"
+    # A failed download has outcome=failure even though its conclusion is success.
+    # Skip the only step that exports an ID, even if partial files were written.
+    check = next(step for step in steps if step.get("id") == "check")
+    assert steps.index(download) < steps.index(check)
+    assert check["if"] == f"steps.{download['id']}.outcome == 'success'"
+    assert reuse["outputs"]["run-id"] == "${{ steps.check.outputs.run-id }}"
+    for job in ("build-sdist", "build-linux-wheel", "build-macos-wheel", "build-windows-wheel"):
+        assert needs(jobs[job]) == {"validate-release", "reuse-build"}
+        assert jobs[job]["if"] == "needs.reuse-build.outputs.run-id == ''"
+
+
+def test_all_publishers_wait_for_installed_wheels_on_both_release_paths():
+    jobs = workflow("release-wheels.yml")["jobs"]
+    verify = jobs["verify-core"]
+    assert "needs.reuse-build.outputs.run-id != '' ||" in verify["if"]
+    steps = verify["steps"]
+    download = next(s for s in steps if s.get("uses", "").startswith("actions/download-artifact@"))
+    assert "continue-on-error" not in download and "if" not in download
+    assert download["with"]["run-id"] == "${{ needs.reuse-build.outputs.run-id || github.run_id }}"
+    restamp = next(s for s in steps if "restamp_distribution.py" in s.get("run", ""))
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    assert restamp["run"].splitlines() == [
+        'python -m tools.verify_release_wheels dist "$RELEASE_TAG" "$RELEASE_COMMIT" --candidate || exit 1',
+        f'python tools/restamp_distribution.py dist "$RELEASE_TAG" --expected-sdist hgraph-{version}.tar.gz',
+    ]
+    assert "if" not in restamp and "continue-on-error" not in restamp
+    check = next(
+        s for s in steps if s is not restamp and "tools.verify_release_wheels" in s.get("run", "")
+    )
+    assert (
+        check["run"]
+        == 'python -m tools.verify_release_wheels dist "$RELEASE_TAG" "$RELEASE_COMMIT"'
+    )
+    assert (
+        restamp["env"]
+        == check["env"]
+        == {
+            "RELEASE_TAG": "${{ needs.validate-release.outputs.release-version }}",
+            "RELEASE_COMMIT": "${{ needs.validate-release.outputs.release-commit }}",
+        }
+    )
+    upload = next(s for s in steps if s.get("uses", "").startswith("actions/upload-artifact@"))
+    assert steps.index(download) < steps.index(restamp) < steps.index(check) < steps.index(upload)
+    assert "if" not in upload and "continue-on-error" not in check
+    assert upload["with"]["name"] == "verified-core"
+    assert upload["with"]["path"].splitlines() == ["dist/*.whl", "dist/*.tar.gz"]
+    assert jobs["publish"]["steps"][0]["with"] == {"name": "verified-core", "path": "dist"}
+
+    for job in jobs.values():
+        if any(
+            step.get("uses", "").startswith("pypa/gh-action-pypi-publish@")
+            for step in job.get("steps", [])
+        ):
+            assert "verify-core" in needs(job)
+            before_reuse = job["if"].split("needs.reuse-build.outputs.run-id")[0]
+            assert "needs.verify-core.result == 'success' &&" in before_reuse
 
 
 def test_extension_wheels_build_independently():

@@ -179,15 +179,29 @@ plus a fully optimized Linux shared-library build with IPO, the complete native
 test suite, installation, and downstream core, Kafka, analytics, web, and
 persistence SDK consumers. This deliberately expensive validation remains visible on pull
 requests and ``main`` without delaying or gating publication of wheel artifacts.
-The tag is the shared release version authority: the publish jobs restamp the
-metadata of artifacts already tested for that exact commit, rather than
-rebuilding them. The CMake ``project(VERSION)`` declarations identify the native
-API line and are intentionally independent of the shared Python distribution
-version. Reused wheels therefore retain the native API version they were built
-and tested with; a patch release tag does not require a source commit that only
-bumps CMake metadata. The release's numeric core may not predate any native
-API version. A prerelease suffix likewise belongs only to the Python distribution
-metadata.
+
+The bare tag supplies the shared release version, including any prerelease
+suffix. Fresh core wheel builds pass it to CMake as ``HGRAPH_RELEASE_VERSION``.
+A successful push build for the same commit can supply the distributions
+only when all three core SDKs already carry the tag and its full commit hash.
+Otherwise the workflow rebuilds and tests the distributions for the tag.
+
+Before restamping, ``verify-core`` checks the downloaded set again for both
+fresh and reused builds. It requires one core wheel per platform and one
+core source archive. Wheel filenames and metadata, the source archive name,
+``PKG-INFO`` and ``pyproject.toml`` must all identify ``hgraph`` at ``0.0.0``.
+This prevents two input versions from overwriting the same tagged file.
+
+After restamping, ``verify-core`` checks the tagged source archive name and
+both source metadata files against the tag. It installs each core wheel
+into a separate directory and checks its distribution version and the
+``release_version_string`` and ``git_commit_hash`` fields in the installed
+``include/hgraph/version.h``. All five publishers wait for this check. Only
+the core wheels ship that generated header. Extension wheels consume the core
+SDK, and source distributions contain no generated SDK.
+
+The CMake ``project(VERSION)`` declarations identify the native API line.
+The release's numeric core may not predate any native API version.
 ``pyproject.toml`` therefore uses ``0.0.0`` as an explicit untagged-artifact
 sentinel; it is never the version published to PyPI.  CMake's numeric
 ``project(VERSION)`` and ``docs/source/conf.py`` track the current C++ API line
@@ -250,7 +264,7 @@ to ``RUNNER_TEMP`` on self-hosted runners, keeping test files separate from
 other host users and clearing them between jobs.
 
 Release artifacts never come from the self-hosted host. ``release-wheels.yml``
-is not routed at all, because a tag publishes the wheels that the push run of
+is not routed at all, because a tag can reuse the wheels that the push run of
 the same commit built (``reuse-build``). Routing that push build would
 therefore route the release. The parity campaign shards and every job with a
 write scope also stay on hosted runners.
