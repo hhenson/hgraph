@@ -186,7 +186,14 @@ A successful push build for the same commit can supply the distributions
 only when all three core SDKs already carry the tag and its full commit hash.
 Otherwise the workflow rebuilds and tests the distributions for the tag.
 
-After restamping package metadata, ``verify-core`` installs each core wheel
+Before restamping, ``verify-core`` checks the downloaded set again for both
+fresh and reused builds. It requires one core wheel per platform and one
+core source archive. Wheel filenames and metadata, the source archive name,
+``PKG-INFO`` and ``pyproject.toml`` must all identify ``hgraph`` at ``0.0.0``.
+This prevents two input versions from overwriting the same tagged file.
+
+After restamping, ``verify-core`` checks the tagged source archive name and
+both source metadata files against the tag. It installs each core wheel
 into a separate directory and checks its distribution version and the
 ``release_version_string`` and ``git_commit_hash`` fields in the installed
 ``include/hgraph/version.h``. All five publishers wait for this check. Only

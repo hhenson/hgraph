@@ -737,8 +737,11 @@ jobs:
           run-id: ${{ needs.reuse-build.outputs.run-id || github.run_id }}
       - name: Restamp distributions to the tag version
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: python tools/restamp_distribution.py dist "$RELEASE_TAG" --expected-sdist hgraph-0.0.0.tar.gz
+          RELEASE_TAG: ${{ needs.validate-release.outputs.release-version }}
+          RELEASE_COMMIT: ${{ needs.validate-release.outputs.release-commit }}
+        run: |
+          python -m tools.verify_release_wheels dist "$RELEASE_TAG" "$RELEASE_COMMIT" --candidate || exit 1
+          python tools/restamp_distribution.py dist "$RELEASE_TAG" --expected-sdist hgraph-0.0.0.tar.gz
       - name: Verify core source archive, installed metadata and SDK stamps
         env:
           RELEASE_TAG: ${{ needs.validate-release.outputs.release-version }}

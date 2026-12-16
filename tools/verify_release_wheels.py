@@ -10,18 +10,21 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from tools.restamp_distribution import require_sdist
+from tools.restamp_distribution import require_metadata, require_sdist
 from tools.validate_release import parse_release_tag
 
 HEADER = "include/hgraph/version.h"
+UNTAGGED_VERSION = "0.0.0"
 LINUX = "manylinux_2_28_x86_64"
 PLATFORMS = {LINUX, "macosx_26_0_arm64", "win_amd64"}
 
 
-def wheel_platform(wheel: Path, archive: ZipFile) -> str:
+def wheel_platform(wheel: Path, archive: ZipFile, expected_version: str) -> str:
     name, version, python, abi, platform_list = wheel.stem.split("-")
     if (name, python, abi) != ("hgraph", "cp312", "abi3"):
         raise ValueError(f"unexpected core wheel: {wheel.name}")
+    if version != expected_version:
+        raise ValueError(f"expected hgraph {expected_version}, found {name} {version}")
 
     platforms = set(platform_list.split("."))
     # auditwheel can advertise several compatible glibc baselines for x86_64.
@@ -34,7 +37,12 @@ def wheel_platform(wheel: Path, archive: ZipFile) -> str:
     else:
         raise ValueError(f"unexpected core wheel platforms: {wheel.name}")
 
-    info = archive.read(f"{name}-{version}.dist-info/WHEEL")
+    dist_info = f"{name}-{version}.dist-info"
+    metadata_files = [p for p in archive.namelist() if p.endswith(".dist-info/METADATA")]
+    if metadata_files != [f"{dist_info}/METADATA"]:
+        raise ValueError(f"{wheel.name}: expected one {dist_info}/METADATA")
+    require_metadata(archive.read(metadata_files[0]), name, version, wheel.name)
+    info = archive.read(f"{dist_info}/WHEEL")
     tags = BytesHeaderParser().parsebytes(info).get_all("Tag", [])
     if set(tags) != {f"{python}-{abi}-{p}" for p in platforms}:
         raise ValueError(f"WHEEL tags {tags!r} do not match {wheel.name}")
@@ -74,7 +82,7 @@ def verify_wheels(directory: Path, tag: str, commit: str, *, candidate: bool = F
     for wheel in sorted(directory.glob("*.whl")):
         print(f"Checking {wheel.name}", flush=True)
         with ZipFile(wheel) as archive:
-            platform = wheel_platform(wheel, archive)
+            platform = wheel_platform(wheel, archive, UNTAGGED_VERSION if candidate else tag)
             if platform not in remaining:
                 raise ValueError(f"duplicate core wheel: {wheel.name}")
             remaining.remove(platform)

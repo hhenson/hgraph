@@ -96,20 +96,26 @@ def test_all_publishers_wait_for_installed_wheels_on_both_release_paths():
     assert download["with"]["run-id"] == "${{ needs.reuse-build.outputs.run-id || github.run_id }}"
     restamp = next(s for s in steps if "restamp_distribution.py" in s.get("run", ""))
     version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
-    assert restamp["run"] == (
-        'python tools/restamp_distribution.py dist "$RELEASE_TAG" '
-        f"--expected-sdist hgraph-{version}.tar.gz"
-    )
+    assert restamp["run"].splitlines() == [
+        'python -m tools.verify_release_wheels dist "$RELEASE_TAG" "$RELEASE_COMMIT" --candidate || exit 1',
+        f'python tools/restamp_distribution.py dist "$RELEASE_TAG" --expected-sdist hgraph-{version}.tar.gz',
+    ]
     assert "if" not in restamp and "continue-on-error" not in restamp
-    check = next(s for s in steps if "tools.verify_release_wheels" in s.get("run", ""))
+    check = next(
+        s for s in steps if s is not restamp and "tools.verify_release_wheels" in s.get("run", "")
+    )
     assert (
         check["run"]
         == 'python -m tools.verify_release_wheels dist "$RELEASE_TAG" "$RELEASE_COMMIT"'
     )
-    assert check["env"] == {
-        "RELEASE_TAG": "${{ needs.validate-release.outputs.release-version }}",
-        "RELEASE_COMMIT": "${{ needs.validate-release.outputs.release-commit }}",
-    }
+    assert (
+        restamp["env"]
+        == check["env"]
+        == {
+            "RELEASE_TAG": "${{ needs.validate-release.outputs.release-version }}",
+            "RELEASE_COMMIT": "${{ needs.validate-release.outputs.release-commit }}",
+        }
+    )
     upload = next(s for s in steps if s.get("uses", "").startswith("actions/upload-artifact@"))
     assert steps.index(download) < steps.index(restamp) < steps.index(check) < steps.index(upload)
     assert "if" not in upload and "continue-on-error" not in check

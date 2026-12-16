@@ -11,7 +11,9 @@ import posixpath
 import re
 import stat
 import tarfile
+import tomllib
 import zipfile
+from email.parser import BytesHeaderParser
 from pathlib import Path, PurePosixPath
 
 
@@ -187,9 +189,35 @@ def restamp_sdist(path: Path, version: str) -> Path:
     return new_path
 
 
+def require_metadata(data: bytes, name: str, version: str, source: str) -> None:
+    headers = BytesHeaderParser().parsebytes(data)
+    for field, expected in (("Name", name), ("Version", version)):
+        values = headers.get_all(field, [])
+        if values != [expected]:
+            raise ValueError(f"{source}: expected {field} {expected!r}, found {values!r}")
+
+
 def require_sdist(archives: list[Path], expected: Path) -> None:
     if archives != [expected] or not expected.is_file():
         raise ValueError(f"expected exactly {expected.name}, found {[p.name for p in archives]}")
+
+    root = expected.name.removesuffix(".tar.gz")
+    name, version = root.rsplit("-", 1)
+    with tarfile.open(expected, "r:gz") as archive:
+        members = archive.getmembers()
+        for filename in ("PKG-INFO", "pyproject.toml"):
+            matches = [m for m in members if m.name == f"{root}/{filename}"]
+            if len(matches) != 1 or not matches[0].isfile():
+                raise ValueError(f"{expected}: expected one regular {root}/{filename}")
+            with archive.extractfile(matches[0]) as source:
+                if filename == "PKG-INFO":
+                    require_metadata(source.read(), name, version, filename)
+                else:
+                    project = tomllib.load(source).get("project", {})
+                    if project.get("name") != name or project.get("version") != version:
+                        raise ValueError(
+                            f"{expected}: pyproject.toml must declare {name} {version}"
+                        )
 
 
 def restamp_directory(directory: Path, version: str, *, expected_sdist: str | None = None) -> None:
@@ -212,7 +240,9 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
     parser.add_argument("version")
-    parser.add_argument("--expected-sdist", help="Require this sole source archive before restamping")
+    parser.add_argument(
+        "--expected-sdist", help="Require this sole source archive before restamping"
+    )
     args = parser.parse_args()
     restamp_directory(args.directory, args.version, expected_sdist=args.expected_sdist)
 
