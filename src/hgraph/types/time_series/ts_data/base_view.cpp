@@ -674,10 +674,11 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history) {
 
   auto &state =
       *table.mutable_tracking_impl(table.context, memory);
-  // A synchronous follower can read and cache its containing list's
-  // delta during dispatch. Publish the clear before waking it.
+  // A root scalar's follower can cache a containing list's delta during
+  // dispatch. Dictionary slots still need the old publication state when
+  // their parent records an in-place invalidation.
   const auto parent_type = state.parent.parent_storage_type();
-  if (table.kind == TSTypeKind::TS || table.kind == TSTypeKind::REF ||
+  if ((!parent_type && table.kind == TSTypeKind::TS) || table.kind == TSTypeKind::REF ||
       (parent_type && parent_type.ops_ref().kind == TSTypeKind::TSL)) {
     state.last_modified_time = MIN_DT;
     state.last_empty_delta_time = now;

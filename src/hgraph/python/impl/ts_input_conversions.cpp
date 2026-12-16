@@ -162,6 +162,13 @@ namespace hgraph::python_bridge
                                                              DateTime evaluation_time)
         {
             auto target = seams::target_link_target_view(context, memory);
+            // The containing list can carry a structural edit even when the
+            // child itself reads unmodified after losing its last value.
+            if (seams::target_link_vacant_edit(context, memory, target, evaluation_time) == seams::VacantEdit::List)
+            {
+                const auto &ops = target.ops();
+                return take(ops.delta_to_python_impl(ops.context, target.data(), evaluation_time));
+            }
             const bool sampled = seams::target_link_sampled(context, memory, evaluation_time);
             // A sampled re-point carries the transition's removals (TS-18,
             // hgraph#1964): the previous owner's key set minus the new

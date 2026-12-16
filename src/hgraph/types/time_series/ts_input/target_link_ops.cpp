@@ -263,6 +263,22 @@ namespace hgraph::detail
             return target_link_atomic_delta_view(context, memory, evaluation_time).data();
         }
 
+        [[nodiscard]] ts_input_seams::VacantEdit vacant_edit(const TSInputTargetLinkStorage &link,
+                                                              const TSDataView &producer, DateTime time)
+        {
+            using ts_input_seams::VacantEdit;
+            // A retarget can wake the link at the time the new producer
+            // cleared. Only forward edits observed while following it.
+            if (!link.state_.producer_notified || !producer.valid() || time == MIN_DT) { return VacantEdit::None; }
+            if (producer.tracking().cleared_at(time)) { return VacantEdit::Clear; }
+            if (producer.schema()->is_unbounded_tsl() && producer.tracking().last_modified_time == time &&
+                !producer.has_current_value())
+            {
+                return VacantEdit::List;
+            }
+            return VacantEdit::None;
+        }
+
         [[nodiscard]] ValueView resolve_collection_delta(const TSInputTargetLinkContext &state,
                                                          const void *memory,
                                                          const TSInputTargetLinkStorage &link,
@@ -273,12 +289,11 @@ namespace hgraph::detail
                 return {};
             }
 
-            const auto target     = link.producer_view();
+            const auto target = link.producer_view();
             // A vacant growing list hides its public clock but its containing
             // delta still needs the original extent/position edits. Sampling
             // its current value would lose those removals.
-            if (target.valid() && target.schema()->is_unbounded_tsl() && link.state_.producer_notified &&
-                target.tracking().last_modified_time == evaluation_time && !target.has_current_value())
+            if (vacant_edit(link, target, evaluation_time) == ts_input_seams::VacantEdit::List)
             {
                 const auto &ops = target.ops();
                 return ValueView{target.layout().delta_binding, ops.delta_memory_impl(ops.context, target.data())};
@@ -2362,10 +2377,11 @@ namespace hgraph::ts_input_seams
                    : TSDataView{};
     }
 
-    bool target_link_producer_notified(const void *context, const void *memory)
+    VacantEdit target_link_vacant_edit(const void *context, const void *memory,
+                                       const TSDataView &producer, DateTime time)
     {
         const auto *link = detail::target_link_for(context, memory);
-        return link != nullptr && link->state_.producer_notified;
+        return link != nullptr ? detail::vacant_edit(*link, producer, time) : VacantEdit::None;
     }
 
     TSOutputView target_link_delta_target(const void *context, const TSOutputView &output)

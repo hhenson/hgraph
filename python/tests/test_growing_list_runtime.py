@@ -511,6 +511,31 @@ def test_zero_sized_elements_in_non_empty_and_growing_outer_lists():
     assert eval_node(read_empty_tsb, [{0: {}, 1: {}}]) == [3]
 
 
+def test_dynamic_tsl_map_forwards_a_shrink_that_leaves_the_nested_list_vacant():
+    nested = TSL[Growing, Size[-1]]
+    observed = []
+
+    @graph
+    def identity(item: Growing) -> Growing:
+        return item
+
+    @sink_node
+    def observe(items: nested):
+        observed.append((items.value, items.delta_value, items.size_modified, len(items[1])))
+
+    @graph
+    def run(items: nested) -> nested:
+        result = map_(identity, items)
+        observe(result)
+        return result
+
+    edits = [((4,), TSLDelta({1: 9}, size_modified=2)), {1: TSLDelta(size_modified=1)}, {1: {0: 12}}]
+    shrink = TSLDelta({1: TSLDelta(removed={1}, size_modified=1)})
+    update = TSLDelta({1: TSLDelta({0: 12})})
+    assert eval_node(run, edits)[1:] == [shrink, update]
+    assert observed[1:] == [(((4,), None), shrink, None, 1), (((4,), (12,)), update, None, 1)]
+
+
 def test_dynamic_tsl_map_forwards_boundary_outputs_and_key_sets():
     @graph
     def identity_child(item: TS[int]) -> TS[int]:
