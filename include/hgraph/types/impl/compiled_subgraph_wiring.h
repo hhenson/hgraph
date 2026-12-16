@@ -337,6 +337,12 @@ namespace hgraph::subgraph_wiring_detail
             terminal_meta != nullptr ? terminal_meta->output_schema : nullptr;
         const auto *branch_output_schema =
             switch_branch_output_schema_at(terminal_schema, source.path);
+        // A nullable view borrows the plain terminal. The producer cannot
+        // write its T directly into switch-owned Optional<T> storage.
+        if (graph_wiring_detail::binding_adapts_to_optional(switch_output_schema, branch_output_schema))
+        {
+            return true;
+        }
         if (switch_output_schema != nullptr &&
             !time_series_schema_equivalent(
                 branch_output_schema, switch_output_schema) &&

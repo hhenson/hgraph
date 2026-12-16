@@ -25,8 +25,39 @@ constexpr std::string_view switch_storage_field_name{"switch"};
 constexpr std::string_view switch_graph_memory_field_name{
     "switch_graph_memory"};
 
+// Both handles borrow the active child. Remember the physical cursor as well
+// as its nullable alternative so a changed source gets a fresh binding.
+struct SwitchTerminalBinding {
+  TSOutputHandle source{};
+  TSOutputHandle endpoint{};
+
+  TSOutputView resolve(const GraphView &child, const SingleNestedGraphNodeSpec &spec,
+                       const TSOutputView &output, SwitchOutputMode mode) {
+    const auto &location = spec.output_binding->source;
+    const auto time = output.evaluation_time();
+    auto terminal = walk_ts_path(child.node_at(location.node).output(time), location.path);
+    if (mode == SwitchOutputMode::Local ||
+        (mode == SwitchOutputMode::RefCopy && spec.output_terminal_is_reference)) {
+      // An actual REF terminal supplies a live token, not a value to widen.
+      return terminal;
+    }
+    const auto current = terminal.handle();
+    if (!source.same_as(current)) {
+      const auto *target = mode == SwitchOutputMode::RefCopy
+                               ? output.schema()->referenced_ts()
+                               : output.schema();
+      const bool widen = terminal.schema() != target &&
+                         graph_wiring_detail::binding_adapts_to_optional(target, terminal.schema());
+      endpoint = widen ? terminal.binding_for(*target) : current;
+      source = current;
+    }
+    return endpoint.view(time);
+  }
+};
+
 struct SwitchNodeStorage {
   std::array<GraphValue, 2> graphs{};
+  SwitchTerminalBinding terminal{};
   std::array<SingleNestedGraphNodeSpec, 2> specs{};
   std::array<Value, 2> composition_states{};
   std::optional<std::size_t> active_slot{};
@@ -199,7 +230,8 @@ void bind_branch_inputs(const NodeView &view,
 // output describing the active branch.
 bool bind_branch_output(const NodeView &view, const SwitchNodeContext &context,
                         const SingleNestedGraphNodeSpec &spec,
-                        const GraphView &child, DateTime evaluation_time,
+                        const GraphView &child, SwitchTerminalBinding &terminal,
+                        DateTime evaluation_time,
                         bool sampled = false) {
   if (!spec.output_binding.has_value()) {
     return true;
@@ -211,14 +243,12 @@ bool bind_branch_output(const NodeView &view, const SwitchNodeContext &context,
     throw std::logic_error("switch_ branches must terminate at a child output");
   }
 
-  auto branch_terminal =
-      walk_ts_path(child.node_at(binding.source.node).output(evaluation_time),
-                   binding.source.path);
   auto switch_output =
       walk_ts_path(view.output(evaluation_time), binding.target_path);
+  const bool copy_ref = context.spec.output_mode == SwitchOutputMode::RefCopy;
+  auto branch_terminal = terminal.resolve(child, spec, switch_output, context.spec.output_mode);
 
-  if (context.spec.output_mode == SwitchOutputMode::RefCopy &&
-      branch_terminal.schema() != nullptr) {
+  if (copy_ref && branch_terminal.schema() != nullptr) {
     if (spec.output_terminal_is_reference && !branch_terminal.valid()) {
       return false;
     }
@@ -335,6 +365,7 @@ void switch_teardown(const NodeView &view, const SwitchNodeContext &context,
   if (storage.active_spec != nullptr) {
     clear_branch_output(view, context, *storage.active_spec, evaluation_time);
   }
+  storage.terminal = {};
   active->view().stop(evaluation_time);
   if (reset_output) {
     reset_switch_output(view, context, evaluation_time);
@@ -405,11 +436,13 @@ void validate_switch_branch_spec(const NodeTypeMetaData &meta,
       throw std::invalid_argument(
           "switch_node branch reference output terminal must have a REF schema");
     }
-    const auto output_compatible = [](const TSValueTypeMetaData *expected,
+    const auto output_compatible = [&](const TSValueTypeMetaData *expected,
                                       const TSValueTypeMetaData *actual) {
       return expected == nullptr ||
              time_series_schema_equivalent(expected, actual) ||
-             time_series_value_equivalent(expected, actual);
+             time_series_value_equivalent(expected, actual) ||
+             (node_spec.output_mode != SwitchOutputMode::Local &&
+              graph_wiring_detail::binding_adapts_to_optional(expected, actual));
     };
     if (branch.compose && branch.deferred_output_schema != nullptr &&
         !output_compatible(branch.deferred_output_schema, terminal_schema)) {
@@ -522,6 +555,8 @@ void activate_branch(const NodeView &view, const SwitchNodeContext &context,
     validate_switch_branch_spec(*view.schema(), context.spec, branch,
                                 composed.spec);
   }
+  // Slot reuse can give an unrelated terminal the same physical address.
+  storage.terminal = {};
   storage.graphs[next_slot] = GraphValue{};
   storage.previous_slot.reset();
   storage.specs[next_slot] = std::move(composed.spec);
@@ -541,7 +576,7 @@ void activate_branch(const NodeView &view, const SwitchNodeContext &context,
 
   if (context.spec.output_mode == SwitchOutputMode::Forwarding) {
     GraphValue *active = storage.active_graph();
-    bind_branch_output(view, context, spec, next, evaluation_time, true);
+    bind_branch_output(view, context, spec, next, storage.terminal, evaluation_time, true);
     if (active != nullptr && active->has_value()) {
       active->view().stop(evaluation_time);
     }
@@ -565,7 +600,7 @@ void activate_branch(const NodeView &view, const SwitchNodeContext &context,
   storage.active_spec = &spec;
 
   if (context.spec.output_mode != SwitchOutputMode::Forwarding) {
-    if (bind_branch_output(view, context, spec, next, evaluation_time)) {
+    if (bind_branch_output(view, context, spec, next, storage.terminal, evaluation_time)) {
       storage.output_token_pending = false;
     }
   }
@@ -622,13 +657,17 @@ bool switch_evaluate(const NodeView &view, DateTime evaluation_time) {
     // its cached next scheduled time back to this node before returning.
     const SingleNestedGraphNodeSpec &spec = *storage.active_spec;
     bind_branch_inputs(view, spec, active->view(), evaluation_time);
-    bool bound = bind_branch_output(view, context, spec, active->view(), evaluation_time);
+    const auto bind_output = [&] {
+      return bind_branch_output(view, context, spec, active->view(),
+                                storage.terminal, evaluation_time);
+    };
+    bool bound = bind_output();
     const bool complete = active->view().evaluate(evaluation_time);
     if (context.spec.output_mode == SwitchOutputMode::RefCopy) {
       // A REF terminal can become valid or repoint while evaluating the
       // child. Refresh the copied token after that mutation; value terminals
       // propagate through their forwarding endpoints without a second bind.
-      bound = bind_branch_output(view, context, spec, active->view(), evaluation_time) || bound;
+      bound = bind_output() || bound;
     }
     if (storage.output_token_pending && (bound || complete)) {
       // The newly selected branch supplied no token this cycle: only now is
@@ -769,14 +808,18 @@ void restore_switch_checkpoint(const NodeView &view, const NodeCheckpointState &
   auto &graph = storage.graphs[saved.slot];
   bind_branch_inputs(view, *storage.active_spec, graph.view(), time);
   restore_graph(graph.view(), *saved.graph, time);
-  if (context.spec.output_mode == SwitchOutputMode::Forwarding) {
+  if (context.spec.output_mode == SwitchOutputMode::Local) {
+    static_cast<void>(bind_branch_output(view, context, *storage.active_spec, graph.view(),
+                                         storage.terminal, time));
+  } else if (storage.active_spec->output_binding.has_value()) {
     const auto &binding = *storage.active_spec->output_binding;
-    auto terminal = walk_ts_path(
-        graph.view().node_at(binding.source.node).output(time), binding.source.path);
     auto output = walk_ts_path(view.output(time), binding.target_path);
-    output.restore_checkpoint_forwarding(terminal, image.endpoints.front());
-  } else if (context.spec.output_mode != SwitchOutputMode::RefCopy) {
-    static_cast<void>(bind_branch_output(view, context, *storage.active_spec, graph.view(), time));
+    // Rebuild the borrowed view without publishing the restored REF again.
+    auto terminal = storage.terminal.resolve(graph.view(), *storage.active_spec, output,
+                                             context.spec.output_mode);
+    if (context.spec.output_mode == SwitchOutputMode::Forwarding) {
+      output.restore_checkpoint_forwarding(terminal, image.endpoints.front());
+    }
   }
 }
 
