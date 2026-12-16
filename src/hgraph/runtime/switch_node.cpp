@@ -194,6 +194,17 @@ void bind_branch_inputs(const NodeView &view,
   }
 }
 
+// Use the same borrowed endpoint for forwarding, REF designation and restore.
+// A REF must designate the nullable view of the plain producer.
+TSOutputView branch_output_view(TSOutputView terminal,
+                                const TSValueTypeMetaData *target) {
+  if (terminal.schema() != target &&
+      graph_wiring_detail::binding_adapts_to_optional(target, terminal.schema())) {
+    return terminal.binding_for(*target).view(terminal.evaluation_time());
+  }
+  return terminal;
+}
+
 // Returns false only when a REF switch could not take the branch terminal's
 // token yet (the terminal is not valid); every other path leaves the switch
 // output describing the active branch.
@@ -211,14 +222,15 @@ bool bind_branch_output(const NodeView &view, const SwitchNodeContext &context,
     throw std::logic_error("switch_ branches must terminate at a child output");
   }
 
-  auto branch_terminal =
-      walk_ts_path(child.node_at(binding.source.node).output(evaluation_time),
-                   binding.source.path);
   auto switch_output =
       walk_ts_path(view.output(evaluation_time), binding.target_path);
+  const bool copy_ref = context.spec.output_mode == SwitchOutputMode::RefCopy;
+  auto branch_terminal = branch_output_view(
+      walk_ts_path(child.node_at(binding.source.node).output(evaluation_time),
+                   binding.source.path),
+      copy_ref ? switch_output.schema()->referenced_ts() : switch_output.schema());
 
-  if (context.spec.output_mode == SwitchOutputMode::RefCopy &&
-      branch_terminal.schema() != nullptr) {
+  if (copy_ref && branch_terminal.schema() != nullptr) {
     if (spec.output_terminal_is_reference && !branch_terminal.valid()) {
       return false;
     }
@@ -405,11 +417,13 @@ void validate_switch_branch_spec(const NodeTypeMetaData &meta,
       throw std::invalid_argument(
           "switch_node branch reference output terminal must have a REF schema");
     }
-    const auto output_compatible = [](const TSValueTypeMetaData *expected,
+    const auto output_compatible = [&](const TSValueTypeMetaData *expected,
                                       const TSValueTypeMetaData *actual) {
       return expected == nullptr ||
              time_series_schema_equivalent(expected, actual) ||
-             time_series_value_equivalent(expected, actual);
+             time_series_value_equivalent(expected, actual) ||
+             (node_spec.output_mode != SwitchOutputMode::Local &&
+              graph_wiring_detail::binding_adapts_to_optional(expected, actual));
     };
     if (branch.compose && branch.deferred_output_schema != nullptr &&
         !output_compatible(branch.deferred_output_schema, terminal_schema)) {
@@ -774,7 +788,8 @@ void restore_switch_checkpoint(const NodeView &view, const NodeCheckpointState &
     auto terminal = walk_ts_path(
         graph.view().node_at(binding.source.node).output(time), binding.source.path);
     auto output = walk_ts_path(view.output(time), binding.target_path);
-    output.restore_checkpoint_forwarding(terminal, image.endpoints.front());
+    output.restore_checkpoint_forwarding(
+        branch_output_view(std::move(terminal), output.schema()), image.endpoints.front());
   } else if (context.spec.output_mode != SwitchOutputMode::RefCopy) {
     static_cast<void>(bind_branch_output(view, context, *storage.active_spec, graph.view(), time));
   }

@@ -6,6 +6,7 @@
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
+#include <hgraph/types/compiled_subgraph.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/static_node.h>
@@ -295,6 +296,68 @@ namespace
         }
     };
 
+    struct WidenedBranch
+    {
+        static Port<TS<Optional<Int>>> compose(Wiring &w, Port<TS<Int>> value, Port<TS<Optional<Int>>>)
+        {
+            return wire<PlainLifecycle>(w, value).as<TS<Optional<Int>>>();
+        }
+    };
+
+    template <bool PassThrough>
+    struct NullableBranch
+    {
+        static Port<TS<Optional<Int>>> compose(Wiring &w, Port<TS<Int>>, Port<TS<Optional<Int>>> value)
+        {
+            if constexpr (PassThrough) { return value; }
+            return wire<PassOn>(w, value);
+        }
+    };
+
+    template <bool PassThrough, bool Deferred>
+    struct NullableSwitch
+    {
+        static Port<TS<Optional<Int>>> compose(Wiring &w, Port<TS<Bool>> key, Port<TS<Int>> plain,
+                                               Port<TS<Optional<Int>>> nullable)
+        {
+            SwitchBranchGraph widened{.key = Value{false}};
+            if constexpr (Deferred)
+            {
+                widened.boundary = boundary_of<WidenedBranch>();
+                widened.boundary.preserve_terminal = !PassThrough;
+                widened.compose = [](Wiring &live) { return compile_subgraph<WidenedBranch>(live); };
+                widened.checkpoint_signature = "widened-branch-v1";
+            }
+            else { widened.graph = compile_subgraph<WidenedBranch>(w); }
+            auto result = compiled::switch_(w, key, std::array{plain.erased(), nullable.erased()},
+                {{Value{true}, compile_subgraph<NullableBranch<PassThrough>>(w)}, std::move(widened)});
+            return Port<void>{w, std::move(result)}.as<TS<Optional<Int>>>();
+        }
+    };
+
+    // A malformed deferred child claims the declared logical result even
+    // though its physical terminal cannot supply that view.
+    template <typename Branch, typename Declared>
+    struct IncompatibleSwitch
+    {
+        static Port<Declared> compose(Wiring &w, Port<TS<Bool>> key, Port<TS<Int>> plain,
+                                      Port<TS<Optional<Int>>> nullable)
+        {
+            SwitchBranchGraph branch{.key = Value{true}};
+            branch.boundary = boundary_of<Branch>();
+            branch.boundary.output_schema = schema_descriptor<Declared>::ts_meta();
+            branch.boundary.preserve_terminal = true;
+            branch.compose = [](Wiring &live) {
+                auto child = compile_subgraph<Branch>(live);
+                child.output_schema = schema_descriptor<Declared>::ts_meta();
+                return child;
+            };
+            branch.checkpoint_signature = "incompatible-branch-v1";
+            return Port<Declared>{w, compiled::switch_(w, key, std::array{plain.erased(), nullable.erased()},
+                                                       {std::move(branch)})};
+        }
+    };
+
     using Pair = Tuple<Int, Str>;
     struct OptionalPair
     {
@@ -471,6 +534,34 @@ TEST_CASE("nullable binding: references retarget and subsequent ticks remain vis
     stdlib::register_standard_operators();
     CHECK_OUTPUT(testing::eval_node<RefWideningGraph>(values<Bool>(true, none, false, none),
         values<Int>(5, none, none, none), values<Int>(7, none, none, 9)), {5, none, 7, 9});
+}
+
+TEST_CASE("nullable binding: switch_ borrows a widened branch terminal", "[switch][hgraph#2189]")
+{
+    const auto check = []<bool PassThrough, bool Deferred>() {
+        using Graph = NullableSwitch<PassThrough, Deferred>;
+        CHECK_OUTPUT(testing::eval_node<Graph>(
+                         values<Bool>(true, false, none, none, true, false),
+                         values<Int>(5, none, 0, none, 7, none),
+                         values<Value>(null_int(), none, none, some_int(9), none, none)),
+                     values<Value>(null_int(), some_int(5), some_int(0), none, some_int(9), some_int(7)));
+    };
+    SECTION("reference output with a pass-through branch") { check.operator()<true, false>(); }
+    SECTION("value output with two computed branches") { check.operator()<false, false>(); }
+    SECTION("deferred terminal under a reference output") { check.operator()<true, true>(); }
+    SECTION("deferred terminal under a forwarding output") { check.operator()<false, true>(); }
+}
+
+TEST_CASE("nullable binding: switch_ rejects a wrong payload and narrowing", "[switch][hgraph#2189]")
+{
+    using WrongPayload = IncompatibleSwitch<WidenedBranch, TS<Optional<Str>>>;
+    using Narrowed = IncompatibleSwitch<NullableBranch<false>, TS<Int>>;
+    const auto mismatch = Catch::Matchers::ContainsSubstring(
+        "branch output schema differs from its declared deferred boundary");
+    CHECK_THROWS_WITH(testing::eval_node<WrongPayload>(values<Bool>(true), values<Int>(5), values<Value>(null_int())),
+                      mismatch);
+    CHECK_THROWS_WITH(testing::eval_node<Narrowed>(values<Bool>(true), values<Int>(5), values<Value>(null_int())),
+                      mismatch);
 }
 
 TEST_CASE("nullable binding: composite payloads borrow and recordings own their values")
