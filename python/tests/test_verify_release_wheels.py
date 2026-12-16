@@ -1,0 +1,116 @@
+"""Offline fixtures for the tag workflow's core wheel checks."""
+
+from pathlib import Path
+from zipfile import ZipFile
+
+import pytest
+
+from tools import verify_release_wheels as release
+from tools.restamp_distribution import restamp_directory
+
+TAG = "0.9.36rc1"
+COMMIT = "d920dd2b313c6c44e782cc6f1a13cc845b8560c0"
+TEMPLATE = Path(__file__).resolve().parents[2] / "include/hgraph/version.h.in"
+
+
+def make_wheels(directory, version=TAG, commit=COMMIT):
+    template = TEMPLATE.read_text().replace("@PROJECT_VERSION@", "0.8.0")
+    for platform in ("manylinux_2_28_x86_64", "macosx_26_0_arm64", "win_amd64"):
+        header = template.replace(
+            "@HGRAPH_RELEASE_VERSION_STRING@", version if platform.startswith("manylinux") else TAG
+        ).replace("@HGRAPH_GIT_COMMIT_HASH@", commit)
+        if platform == "win_amd64":
+            header = header.replace("\n", "\r\n")
+        info = "hgraph-0.0.0.dist-info"
+        wheel = directory / f"hgraph-0.0.0-cp312-abi3-{platform}.whl"
+        with ZipFile(wheel, "w") as archive:
+            archive.writestr("include/hgraph/version.h", header)
+            archive.writestr(
+                f"{info}/METADATA", "Metadata-Version: 2.1\nName: hgraph\nVersion: 0.0.0\n"
+            )
+            archive.writestr(
+                f"{info}/WHEEL",
+                f"Wheel-Version: 1.0\nRoot-Is-Purelib: false\nTag: cp312-abi3-{platform}\n",
+            )
+            archive.writestr(
+                f"{info}/RECORD",
+                "".join(f"{name},,\n" for name in [*archive.namelist(), f"{info}/RECORD"]),
+            )
+
+
+@pytest.fixture
+def installs(monkeypatch):
+    targets = []
+
+    def install(command, *, check):
+        assert check and "--no-deps" in command and "--no-index" in command
+        target = Path(command[command.index("--target") + 1])
+        targets.append(target)
+        assert command[command.index("--platform") + 1] in command[-1]
+        with ZipFile(command[-1]) as archive:
+            archive.extractall(target)
+
+    monkeypatch.setattr(release.subprocess, "run", install)
+    return targets
+
+
+def test_matching_push_wheels_pass_before_and_after_restamping(tmp_path, installs):
+    make_wheels(tmp_path)
+    release.verify_wheels(tmp_path, TAG, COMMIT, candidate=True)
+    assert not installs
+    restamp_directory(tmp_path, TAG)
+    release.verify_wheels(tmp_path, TAG, COMMIT)
+    assert len(set(installs)) == 3
+
+
+@pytest.mark.parametrize("candidate", [True, False])
+@pytest.mark.parametrize(
+    ("version", "commit", "field"),
+    [
+        ("0.8.0-dev", COMMIT, "release_version_string"),
+        ("0.9.36", COMMIT, "release_version_string"),
+        (TAG, COMMIT[:-1] + "1", "git_commit_hash"),
+        (TAG, COMMIT[:12], "git_commit_hash"),
+        (TAG, "unknown", "git_commit_hash"),
+    ],
+)
+def test_wrong_stamp_rejects_reuse_and_blocks_publication(
+    tmp_path, installs, candidate, version, commit, field
+):
+    make_wheels(tmp_path, version, commit)
+    if not candidate:
+        restamp_directory(tmp_path, TAG)
+    with pytest.raises(ValueError, match=field):
+        release.verify_wheels(tmp_path, TAG, COMMIT, candidate=candidate)
+
+
+def test_installed_metadata_must_also_match_the_tag(tmp_path, installs):
+    make_wheels(tmp_path)
+    with pytest.raises(ValueError, match="found hgraph 0.0.0"):
+        release.verify_wheels(tmp_path, TAG, COMMIT)
+
+
+def test_missing_platform_cannot_pass_by_checking_other_wheels(tmp_path):
+    make_wheels(tmp_path)
+    next(tmp_path.glob("*win_amd64.whl")).unlink()
+    with pytest.raises(ValueError, match="missing core wheels.*win_amd64"):
+        release.verify_wheels(tmp_path, TAG, COMMIT, candidate=True)
+
+
+def test_abbreviated_expected_commit_is_never_accepted(tmp_path):
+    make_wheels(tmp_path, commit=COMMIT[:12])
+    with pytest.raises(ValueError, match="full tagged commit"):
+        release.verify_wheels(tmp_path, TAG, COMMIT[:12], candidate=True)
+
+
+@pytest.mark.parametrize("field", ["git_commit_hash", "release_version_string"])
+def test_missing_or_duplicate_stamp_is_rejected(field):
+    header = (
+        TEMPLATE.read_text()
+        .replace("@HGRAPH_RELEASE_VERSION_STRING@", TAG)
+        .replace("@HGRAPH_GIT_COMMIT_HASH@", COMMIT)
+    )
+    declaration = next(line for line in header.splitlines() if field in line)
+    for replacement in ("", declaration + "\n" + declaration):
+        with pytest.raises(ValueError, match=field):
+            release.verify_stamp(header.replace(declaration, replacement), TAG, COMMIT)
