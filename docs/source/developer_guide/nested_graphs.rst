@@ -939,6 +939,13 @@ ts…)``).
   or compiles into a child graph; the caller chooses). All branches must
   produce the same output schema after dereferencing. If branches differ only
   in root ``REF``-ness, the switch output takes the ``REF`` shape.
+- A branch can return a plain ``TS<T>`` terminal through
+  ``Port::as<TS<Optional<T>>>()``. The switch borrows the same read-only
+  nullable view as an ordinary node input. The terminal retains its storage
+  and the switch forwards to that view or publishes a reference to it.
+  The payload type must match exactly. For a deferred branch under a value
+  output, set ``boundary.preserve_terminal`` so wiring reserves a forwarding
+  endpoint before the branch composes.
 - **A branch that passes series through publishes their reference**
   (``switch_branch_published_schema``, shared by ``switch_`` and
   ``dispatch_``). This covers a boundary input returned unchanged, and a
