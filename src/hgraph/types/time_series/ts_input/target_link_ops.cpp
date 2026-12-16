@@ -5,7 +5,7 @@
 #include <hgraph/types/time_series/ts_data/ts_labels.h>
 
 #include <hgraph/types/metadata/type_registry.h>
-#include <hgraph/types/value/bundle_builder.h>
+#include <hgraph/types/value/value_builder.h>
 #include <hgraph/types/value/value.h>
 #include <hgraph/util/scope.h>
 
@@ -279,6 +279,33 @@ namespace hgraph::detail
             return VacantEdit::None;
         }
 
+        // Replay still holds the previous producer's positions. A vacant
+        // replacement removes its published positions and truncates its tail,
+        // irrespective of which positions the new producer just lost.
+        [[nodiscard]] Value capture_vacant_list_move(const TSDataView &prior, const TSDataView &target, DateTime time)
+        {
+            const auto previous = prior.as_list();
+            const auto size = target.as_list().size();
+            BundleBuilder delta{target.layout().canonical_delta_binding};
+            const auto removed_type = delta.field_binding("removed");
+            SetBuilder removed{compact_element_binding(removed_type)};
+            for (const auto &[index, child] : previous.valid_items())
+            {
+                if (index < size) { removed.insert(static_cast<Int>(index)); }
+            }
+            for (const auto index : previous.removed_positions(time)) { removed.insert(static_cast<Int>(index)); }
+            const auto extent = previous.previous_size(time);
+            for (auto index = size; index < extent; ++index) { removed.insert(static_cast<Int>(index)); }
+            auto positions = removed.build_storage();
+            delta.set("removed", ValueView{removed_type, &positions});
+            const auto modified_type = delta.field_binding("modified");
+            const auto [key, value] = compact_map_bindings(modified_type);
+            auto empty = MapBuilder{key, value}.build_storage();
+            delta.set("modified", ValueView{modified_type, &empty});
+            delta.set("size_modified", Value{static_cast<Int>(size)});
+            return delta.build();
+        }
+
         [[nodiscard]] ValueView resolve_collection_delta(const TSInputTargetLinkContext &state,
                                                          const void *memory,
                                                          const TSInputTargetLinkStorage &link,
@@ -290,15 +317,18 @@ namespace hgraph::detail
             }
 
             const auto target = link.producer_view();
+            const bool transition = link.structural_transition_active();
+            const bool vacant_list = vacant_edit(link, target, evaluation_time) == ts_input_seams::VacantEdit::List;
             // A vacant growing list hides its public clock but its containing
             // delta still needs the original extent/position edits. Sampling
             // its current value would lose those removals.
-            if (vacant_edit(link, target, evaluation_time) == ts_input_seams::VacantEdit::List)
+            const bool moved_list = vacant_list && transition && link.previous_target_output().bound() &&
+                                    !link.previous_target_output().same_as(link.producer_output());
+            if (vacant_list && !moved_list)
             {
                 const auto &ops = target.ops();
                 return ValueView{target.layout().delta_binding, ops.delta_memory_impl(ops.context, target.data())};
             }
-            const bool transition = link.structural_transition_active();
             const bool sampled_now =
                 link.last_sample_time == evaluation_time ||
                 (transition && link.sampled_structural_transition());
@@ -316,7 +346,11 @@ namespace hgraph::detail
             }
 
             Value captured{};
-            if (state.schema != nullptr &&
+            if (moved_list)
+            {
+                captured = capture_vacant_list_move(link.previous_target_view(), target, evaluation_time);
+            }
+            else if (state.schema != nullptr &&
                 (state.schema->kind == TSTypeKind::TSS || state.schema->kind == TSTypeKind::TSD) &&
                 transition)
             {
@@ -2382,6 +2416,11 @@ namespace hgraph::ts_input_seams
     {
         const auto *link = detail::target_link_for(context, memory);
         return link != nullptr ? detail::vacant_edit(*link, producer, time) : VacantEdit::None;
+    }
+
+    ValueView target_link_collection_delta(const void *context, const void *memory, DateTime time)
+    {
+        return detail::target_link_collection_delta_view(context, memory, time);
     }
 
     TSOutputView target_link_delta_target(const void *context, const TSOutputView &output)

@@ -60,6 +60,8 @@ namespace hgraph::ts_input_seams
     enum class VacantEdit { None, Clear, List };
     [[nodiscard]] VacantEdit target_link_vacant_edit(const void *context, const void *memory,
                                                      const TSDataView &producer, DateTime time);
+    /** The aggregate edit including any sampled change of producer. */
+    [[nodiscard]] ValueView target_link_collection_delta(const void *context, const void *memory, DateTime time);
     [[nodiscard]] Range<ValueView> target_link_removed_keys(const void *context, const void *memory);
     [[nodiscard]] TSDataView target_link_set_target_view(const void *context, const void *memory);
     [[nodiscard]] Range<ValueView> target_link_added_set_keys(const void *context, const void *memory);

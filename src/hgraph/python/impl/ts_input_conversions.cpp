@@ -166,8 +166,7 @@ namespace hgraph::python_bridge
             // child itself reads unmodified after losing its last value.
             if (seams::target_link_vacant_edit(context, memory, target, evaluation_time) == seams::VacantEdit::List)
             {
-                const auto &ops = target.ops();
-                return take(ops.delta_to_python_impl(ops.context, target.data(), evaluation_time));
+                return to_python(seams::target_link_collection_delta(context, memory, evaluation_time));
             }
             const bool sampled = seams::target_link_sampled(context, memory, evaluation_time);
             // A sampled re-point carries the transition's removals (TS-18,

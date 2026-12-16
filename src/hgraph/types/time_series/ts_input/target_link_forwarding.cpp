@@ -45,8 +45,7 @@ namespace hgraph::detail
                     {
                         owner.tracking.last_modified_time = MIN_DT;
                     }
-                    record->begin(owner.producer_output(), modified_time,
-                                  owner.tracking.last_modified_time, owner.last_sample_time);
+                    record->begin(owner, modified_time);
                 }
                 record->sampled_current = false;
             }
@@ -112,8 +111,12 @@ namespace hgraph::detail
                 producer.bound() && producer.data_view().modified(time)
                     ? time : storage.move_record->prior_link_time;
             owner.last_sample_time = storage.move_record->prior_sample_time;
+            owner.state_.producer_notified = storage.move_record->prior_producer_notified;
             storage.move_record->clear();
             if (owner.tracking.last_modified_time != time) { owner.tracking.parent.notify_child_cancelled(time); }
+            // A growing list may have cached the transient producer's update.
+            // Refresh its positions even when the restored clock is unchanged.
+            else { owner.record_target_modified(time); }
             return true;
         }
 
@@ -231,15 +234,17 @@ namespace hgraph::detail
     }
 
     void TSInputTargetLinkForwardingStorage::MoveRecord::begin(
-        const TSOutputHandle &prior, DateTime move_time, DateTime link_time, DateTime sample_time) noexcept
+        const TSInputTargetLinkStorage &owner, DateTime move_time) noexcept
     {
         if (modified_time == move_time) { return; }
         clear();
+        const auto &prior = owner.producer_output();
         if (prior.bound()) { prior.data_view().subscribe(this); }
         previous_producer = prior;
         modified_time = move_time;
-        prior_link_time = link_time;
-        prior_sample_time = sample_time;
+        prior_link_time = owner.tracking.last_modified_time;
+        prior_sample_time = owner.last_sample_time;
+        prior_producer_notified = owner.state_.producer_notified;
         sampled_current = false;
     }
 
@@ -259,6 +264,7 @@ namespace hgraph::detail
         modified_time = MIN_DT;
         prior_link_time = MIN_DT;
         prior_sample_time = MIN_DT;
+        prior_producer_notified = false;
         sampled_current = false;
     }
 

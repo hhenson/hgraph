@@ -381,6 +381,20 @@ namespace
             apply_delta(third.view(MIN_ST), Value{Int{15}}.view());
             auto items = output.as_list();
             auto next  = third.view(now);
+            const Value seed{start.delta_value()};
+            const auto check_clear = [&] {
+                CHECK(modified_positions(output).empty());
+                CHECK(output.delta_value().as_bundle().at("removed").as_set().contains(Value{Int{1}}.view()));
+                const Value copy{output.delta_value()};
+                CHECK(copy.view().equals(dynamic_list_delta<N>({}, {1}).view()));
+                TSOutput replay{ts_type<DynList>()};
+                apply_delta(replay.view(MIN_ST), seed.view());
+                apply_delta(replay.view(now), copy.view());
+                auto result = replay.view(now);
+                auto restored = result.as_list();
+                CHECK(restored.size() == 2);
+                CHECK_FALSE(restored.at(1).valid());
+            };
             SECTION("clear before retarget")
             {
                 REQUIRE(next.begin_mutation(now).invalidate());
@@ -394,9 +408,20 @@ namespace
                 items.at(1).bind_forwarding_target(next);
                 REQUIRE(modified_positions(output) == std::vector<Int>{1});
                 REQUIRE(next.begin_mutation(now).invalidate());
-                CHECK(modified_positions(output).empty());
-                CHECK(output.delta_value().as_bundle().at("removed").as_set().contains(Value{Int{1}}.view()));
-                CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}, {1}).view()));
+                SECTION("read immediately") { check_clear(); }
+                SECTION("re-offer the same timeless source")
+                {
+                    items.at(1).bind_forwarding_target(third.view());
+                    check_clear();
+                }
+            }
+            SECTION("a cancelled sampled round trip retains the original producer's clear")
+            {
+                REQUIRE(child.begin_mutation(now).invalidate());
+                items.at(1).bind_forwarding_target_sampled(next);
+                REQUIRE(modified_positions(output) == std::vector<Int>{1});
+                items.at(1).bind_forwarding_target_sampled(child);
+                check_clear();
             }
         }
         SECTION("a synchronous read during clear cannot cache a missing payload")
@@ -485,6 +510,54 @@ namespace
         auto inner = items.at(1);
         CHECK(inner.as_list().size() == 1);
         CHECK_FALSE(inner.valid());
+    }
+
+    TEST_CASE("Growing list forwarding replays a sampled move followed by a vacant shrink", "[non-keyed-forwarding]")
+    {
+        using Nested = TSL<DynList>;
+        TSOutput sibling{ts_type<DynList>()}, first{ts_type<DynList>()}, second{ts_type<DynList>()};
+        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<Nested>(), TSEndpointSchema::peered(ts_type<DynList>()))};
+        auto start = list.view(MIN_ST);
+        auto initial = start.as_list();
+        initial.resize(2);
+        initial.at(0).bind_forwarding_target(sibling.view(MIN_ST));
+        initial.at(1).bind_forwarding_target(first.view(MIN_ST));
+        apply_delta(sibling.view(MIN_ST), dynamic_list_delta<N>({{0, 4}}, {}, 1).view());
+        std::size_t prior_size = 2;
+        SECTION("both producers start at size two") { prior_size = 2; }
+        SECTION("only the new producer had a tail") { prior_size = 1; }
+        apply_delta(first.view(MIN_ST), dynamic_list_delta<N>({{0, 7}}, {}, prior_size).view());
+        apply_delta(second.view(MIN_ST), dynamic_list_delta<N>({{1, 9}}, {}, 2).view());
+        const Value seed{start.delta_value()};
+
+        const auto now = MIN_ST + MIN_TD;
+        auto output = list.view(now);
+        auto items = output.as_list();
+        auto next = second.view(now);
+        items.at(1).bind_forwarding_target_sampled(next);
+        next.as_list().resize(1);
+        REQUIRE_FALSE(items.at(1).valid());
+        REQUIRE(modified_positions(output) == std::vector<Int>{1});
+        const auto borrowed = output.delta_value();
+        const Value copy{borrowed};
+        const auto check_replay = [&](const ValueView &delta) {
+            const auto edit = delta.as_bundle().at("modified").as_map().at(Value{Int{1}}.view()).as_bundle();
+            CHECK(edit.at("size_modified").checked_as<Int>() == 1);
+            CHECK(edit.at("removed").as_set().contains(Value{Int{0}}.view()));
+            CHECK(edit.at("removed").as_set().contains(Value{Int{1}}.view()) == (prior_size == 2));
+            CHECK(edit.at("removed").as_set().size() == prior_size);
+            TSOutput replay{ts_type<Nested>()};
+            apply_delta(replay.view(MIN_ST), seed.view());
+            apply_delta(replay.view(now), delta);
+            auto result = replay.view(now);
+            auto restored = result.as_list();
+            CHECK(restored.at(0).valid());
+            auto inner = restored.at(1);
+            CHECK(inner.as_list().size() == 1);
+            CHECK_FALSE(inner.valid());
+        };
+        check_replay(borrowed);
+        check_replay(copy.view());
     }
 
     TEST_CASE("Assembled fixed-list delta omits a withdrawn non-keyed child", "[non-keyed-forwarding]")

@@ -1935,7 +1935,12 @@ namespace hgraph::detail
         // A route change can happen inside the producer's own dispatch.
         // Re-registering its observers would lose the pending tick. Only
         // move the follower registration, leaving the active paths intact.
-        const bool same_producer = sampled && tracked && !tracks_keyed_producer() && state_.sampled_binding &&
+        // A timeless re-offer of a forwarding output also keeps the live
+        // subscription. Replaying a vacant producer's clock cannot recover
+        // a clear already observed on this route.
+        const bool plain_reoffer = !sampled && replay_source_time && !quiet_replay && previous_producer.bound();
+        const bool same_producer = tracked && !tracks_keyed_producer() &&
+                                   (plain_reoffer || (sampled && state_.sampled_binding)) &&
                                    previous_producer.same_as(forwarding_producer_for(target));
         const bool previous_was_valid = !tracked && sampled && state_.target.view(modified_time).valid();
         // P6: the cycle record must pre-date this bind for the round trip to
@@ -1953,7 +1958,7 @@ namespace hgraph::detail
 
         auto &state = state_;
         state.target = target;
-        state.sampled_binding = sampled;
+        state.sampled_binding = sampled || (same_producer && state.sampled_binding);
         auto rollback = make_scope_exit<true>([this] { unbind_noexcept(); expire_followers(); });
         structural_ops_->attach_endpoint(*this);
         // RFC 0036: whether the bound endpoint can move is a property of the

@@ -312,6 +312,46 @@ TEST_CASE("python-user-nodes: a structural TSB materializes its associated Pytho
     CHECK_FALSE(module_loaded("hgraph"));
 }
 
+TEST_CASE("python-user-nodes: a sampled list move and vacant shrink clear the prior position",
+          "[python_user_nodes][non-keyed-forwarding]")
+{
+    ensure_interpreter();
+    auto &registry = TypeRegistry::instance();
+    const auto *inner = registry.tsl(registry.ts(int_meta()), hgraph::unbounded_tsl_size);
+    const auto *outer = registry.tsl(inner, hgraph::unbounded_tsl_size);
+    TSOutput sibling{inner}, first{inner}, second{inner};
+    TSOutput list{hgraph::TSEndpointSchema::non_peered_list(outer, hgraph::TSEndpointSchema::peered(inner))};
+    const auto start = tick(1);
+    auto initial = list.view(start);
+    auto items = initial.as_list();
+    items.resize(2);
+    items.at(0).bind_forwarding_target(sibling.view(start));
+    items.at(1).bind_forwarding_target(first.view(start));
+    const auto publish = [&](TSOutput &source, std::size_t position) {
+        auto output = source.view(start);
+        auto values = output.as_list();
+        values.resize(2);
+        hgraph::apply_delta(values.at(position), Value{Int{9}}.view());
+    };
+    publish(sibling, 0);
+    publish(first, 0);
+    publish(second, 1);
+
+    const auto now = tick(2);
+    auto output = list.view(now);
+    auto current = output.as_list();
+    auto next = second.view(now);
+    current.at(1).bind_forwarding_target_sampled(next);
+    next.as_list().resize(1);
+    const nb::object delta = delta_value_to_python(output);
+    const nb::object edit = delta["modified"][nb::int_{1}];
+    CHECK(nb::cast<Int>(edit["size_modified"]) == 1);
+    const nb::object modified = edit["modified"];
+    CHECK(nb::len(modified) == 0);
+    CHECK(contains(edit["removed"], nb::int_{0}));
+    CHECK_FALSE(module_loaded("_hgraph"));
+}
+
 TEST_CASE("python-user-nodes: a TSD output converts through the registered table",
           "[python_user_nodes][rfc0035]")
 {
