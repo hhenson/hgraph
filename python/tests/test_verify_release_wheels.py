@@ -13,7 +13,7 @@ COMMIT = "d920dd2b313c6c44e782cc6f1a13cc845b8560c0"
 TEMPLATE = Path(__file__).resolve().parents[2] / "include/hgraph/version.h.in"
 
 
-def make_wheels(directory, version=TAG, commit=COMMIT):
+def make_wheels(directory, version=TAG, commit=COMMIT, *, filenames=None, internal=None):
     template = TEMPLATE.read_text().replace("@PROJECT_VERSION@", "0.8.0")
     for platform in ("manylinux_2_28_x86_64", "macosx_26_0_arm64", "win_amd64"):
         header = template.replace(
@@ -22,7 +22,9 @@ def make_wheels(directory, version=TAG, commit=COMMIT):
         if platform == "win_amd64":
             header = header.replace("\n", "\r\n")
         info = "hgraph-0.0.0.dist-info"
-        wheel = directory / f"hgraph-0.0.0-cp312-abi3-{platform}.whl"
+        platforms = (filenames or {}).get(platform, platform)
+        wheel = directory / f"hgraph-0.0.0-cp312-abi3-{platforms}.whl"
+        tags = (internal or {}).get(platform, platforms).split(".")
         with ZipFile(wheel, "w") as archive:
             archive.writestr("include/hgraph/version.h", header)
             archive.writestr(
@@ -30,7 +32,8 @@ def make_wheels(directory, version=TAG, commit=COMMIT):
             )
             archive.writestr(
                 f"{info}/WHEEL",
-                f"Wheel-Version: 1.0\nRoot-Is-Purelib: false\nTag: cp312-abi3-{platform}\n",
+                "Wheel-Version: 1.0\nRoot-Is-Purelib: false\n"
+                + "".join(f"Tag: cp312-abi3-{tag}\n" for tag in tags),
             )
             archive.writestr(
                 f"{info}/RECORD",
@@ -61,6 +64,38 @@ def test_matching_push_wheels_pass_before_and_after_restamping(tmp_path, install
     restamp_directory(tmp_path, TAG)
     release.verify_wheels(tmp_path, TAG, COMMIT)
     assert len(set(installs)) == 3
+
+
+@pytest.mark.parametrize("candidate", [True, False])
+@pytest.mark.parametrize(
+    ("filenames", "internal"),
+    [
+        ({"win_amd64": "macosx_26_0_arm64.win_amd64"}, {}),
+        ({}, {"win_amd64": "manylinux_2_28_x86_64"}),
+        ({"manylinux_2_28_x86_64": "manylinux_2_28_x86_64.manylinux_2_28_aarch64"}, {}),
+        (
+            {"manylinux_2_28_x86_64": "manylinux_2_28_x86_64.manylinux2014_x86_64"},
+            {"manylinux_2_28_x86_64": "manylinux_2_28_x86_64"},
+        ),
+    ],
+)
+def test_conflicting_platforms_block_reuse_and_publication(
+    tmp_path, installs, candidate, filenames, internal
+):
+    make_wheels(tmp_path, filenames=filenames, internal=internal)
+    if not candidate:
+        restamp_directory(tmp_path, TAG)
+    with pytest.raises(ValueError, match="platform|WHEEL"):
+        release.verify_wheels(tmp_path, TAG, COMMIT, candidate=candidate)
+
+
+def test_compatible_manylinux_tags_count_as_one_platform(tmp_path, installs):
+    linux = "manylinux_2_28_x86_64"
+    make_wheels(tmp_path, filenames={linux: f"manylinux2014_x86_64.{linux}.manylinux_2_17_x86_64"})
+    release.verify_wheels(tmp_path, TAG, COMMIT, candidate=True)
+    restamp_directory(tmp_path, TAG)
+    release.verify_wheels(tmp_path, TAG, COMMIT)
+    assert len(installs) == 3
 
 
 @pytest.mark.parametrize("candidate", [True, False])

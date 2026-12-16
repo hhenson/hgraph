@@ -182,7 +182,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        id: candidate
         if: steps.find.outputs.run-id != ''
+        # A listed artifact can expire before download. Fall back to a fresh build.
+        continue-on-error: true
         with:
           pattern: distribution-wheel-*
           path: candidate
@@ -191,7 +194,7 @@ jobs:
           run-id: ${{ steps.find.outputs.run-id }}
       - name: Reuse only wheels built for this tag
         id: check
-        if: steps.find.outputs.run-id != ''
+        if: steps.candidate.outcome == 'success'
         env:
           RUN_ID: ${{ steps.find.outputs.run-id }}
           RELEASE_TAG: ${{ needs.validate-release.outputs.release-version }}

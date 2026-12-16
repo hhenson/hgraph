@@ -4,6 +4,7 @@ import argparse
 import re
 import subprocess
 import sys
+from email.parser import BytesHeaderParser
 from importlib import metadata
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,7 +13,31 @@ from zipfile import ZipFile
 from tools.validate_release import parse_release_tag
 
 HEADER = "include/hgraph/version.h"
-PLATFORMS = {"manylinux_2_28_x86_64", "macosx_26_0_arm64", "win_amd64"}
+LINUX = "manylinux_2_28_x86_64"
+PLATFORMS = {LINUX, "macosx_26_0_arm64", "win_amd64"}
+
+
+def wheel_platform(wheel: Path, archive: ZipFile) -> str:
+    name, version, python, abi, platform_list = wheel.stem.split("-")
+    if (name, python, abi) != ("hgraph", "cp312", "abi3"):
+        raise ValueError(f"unexpected core wheel: {wheel.name}")
+
+    platforms = set(platform_list.split("."))
+    # auditwheel can advertise several compatible glibc baselines for x86_64.
+    if LINUX in platforms and all(
+        re.fullmatch(r"manylinux(?:1|2010|2014|_[0-9]+_[0-9]+)_x86_64", p) for p in platforms
+    ):
+        platform = LINUX
+    elif len(platforms) == 1 and platforms <= PLATFORMS:
+        (platform,) = platforms
+    else:
+        raise ValueError(f"unexpected core wheel platforms: {wheel.name}")
+
+    info = archive.read(f"{name}-{version}.dist-info/WHEEL")
+    tags = BytesHeaderParser().parsebytes(info).get_all("Tag", [])
+    if set(tags) != {f"{python}-{abi}-{p}" for p in platforms}:
+        raise ValueError(f"WHEEL tags {tags!r} do not match {wheel.name}")
+    return platform
 
 
 def verify_stamp(header: str, tag: str, commit: str) -> None:
@@ -43,18 +68,15 @@ def verify_wheels(directory: Path, tag: str, commit: str, *, candidate: bool = F
     remaining = PLATFORMS.copy()
     for wheel in sorted(directory.glob("*.whl")):
         print(f"Checking {wheel.name}", flush=True)
-        name, _, python, abi, platforms = wheel.stem.split("-")
-        matches = remaining.intersection(platforms.split("."))
-        if (name, python, abi) != ("hgraph", "cp312", "abi3") or len(matches) != 1:
-            raise ValueError(f"unexpected or duplicate core wheel: {wheel.name}")
-        platform = matches.pop()
-        remaining.remove(platform)
-        if candidate:
-            # A push artifact still has sentinel package metadata. Only its
-            # native stamp determines whether it is worth reusing.
-            with ZipFile(wheel) as archive:
+        with ZipFile(wheel) as archive:
+            platform = wheel_platform(wheel, archive)
+            if platform not in remaining:
+                raise ValueError(f"duplicate core wheel: {wheel.name}")
+            remaining.remove(platform)
+            if candidate:
+                # Push artifacts still have sentinel package versions.
                 verify_stamp(archive.read(HEADER).decode(), tag, commit)
-            continue
+                continue
 
         # Install each foreign platform into its own prefix without importing
         # the binaries. Platform-native execution is covered by the test jobs.

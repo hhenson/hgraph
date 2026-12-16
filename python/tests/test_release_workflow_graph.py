@@ -67,12 +67,31 @@ def test_tag_builds_and_reuse_use_the_validated_tag_and_peeled_commit():
     assert 'echo "run-id=$RUN_ID" >> "$GITHUB_OUTPUT"' in check["run"].split("else")[0]
 
 
+def test_failed_candidate_download_leaves_reuse_unset_for_all_fresh_builds():
+    jobs = workflow("release-wheels.yml")["jobs"]
+    reuse = jobs["reuse-build"]
+    steps = reuse["steps"]
+    download = next(s for s in steps if s.get("uses", "").startswith("actions/download-artifact@"))
+    assert download["with"]["run-id"] == "${{ steps.find.outputs.run-id }}"
+    assert download["continue-on-error"] == "true"
+    # A failed download has outcome=failure even though its conclusion is success.
+    # Skip the only step that exports an ID, even if partial files were written.
+    check = next(step for step in steps if step.get("id") == "check")
+    assert steps.index(download) < steps.index(check)
+    assert check["if"] == f"steps.{download['id']}.outcome == 'success'"
+    assert reuse["outputs"]["run-id"] == "${{ steps.check.outputs.run-id }}"
+    for job in ("build-sdist", "build-linux-wheel", "build-macos-wheel", "build-windows-wheel"):
+        assert needs(jobs[job]) == {"validate-release", "reuse-build"}
+        assert jobs[job]["if"] == "needs.reuse-build.outputs.run-id == ''"
+
+
 def test_all_publishers_wait_for_installed_wheels_on_both_release_paths():
     jobs = workflow("release-wheels.yml")["jobs"]
     verify = jobs["verify-core"]
     assert "needs.reuse-build.outputs.run-id != '' ||" in verify["if"]
     steps = verify["steps"]
     download = next(s for s in steps if s.get("uses", "").startswith("actions/download-artifact@"))
+    assert "continue-on-error" not in download and "if" not in download
     assert download["with"]["run-id"] == "${{ needs.reuse-build.outputs.run-id || github.run_id }}"
     restamp = next(s for s in steps if "restamp_distribution.py" in s.get("run", ""))
     check = next(s for s in steps if "tools.verify_release_wheels" in s.get("run", ""))
