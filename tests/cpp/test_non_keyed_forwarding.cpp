@@ -331,16 +331,16 @@ namespace
         return children;
     }
 
-    /** The positions an assembled fixed list's ``modified`` map reports, after
+    /** The positions a list's ``modified`` map reports, after
         checking that every reading of the delta names the same positions. */
-    [[nodiscard]] std::vector<Int> modified_positions(const TSInputView &list)
+    [[nodiscard]] std::vector<Int> modified_positions(const auto &list)
     {
-        const auto       delta    = list.delta_value().as_bundle();
+        const BundleView delta    = list.delta_value().as_bundle();
         const auto       modified = delta.at("modified").as_map();
         std::vector<Int> positions;
         for (const auto &[key, value] : modified)
         {
-            static_cast<void>(value);
+            REQUIRE(value.has_value());
             positions.push_back(key.checked_as<Int>());
         }
         CHECK(modified.size() == positions.size());
@@ -359,6 +359,47 @@ namespace
             CHECK(keys.view().as_set().contains(key.view()) == reported);
         }
         return positions;
+    }
+
+    TEST_CASE("Growing list forwarding refreshes a previously read delta within one evaluation", "[non-keyed-forwarding]")
+    {
+        TSOutput first{ts_type<N>()}, second{ts_type<N>()};
+        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), TSEndpointSchema::peered(ts_type<N>()))};
+        auto start = list.view(MIN_ST);
+        auto initial = start.as_list();
+        initial.resize(2);
+        initial.at(0).bind_forwarding_target(first.view(MIN_ST));
+        initial.at(1).bind_forwarding_target(second.view(MIN_ST));
+        apply_delta(first.view(MIN_ST), Value{Int{4}}.view());
+        apply_delta(second.view(MIN_ST), Value{Int{9}}.view());
+
+        const auto now = MIN_ST + MIN_TD;
+        auto output = list.view(now);
+        auto child = second.view(now);
+        SECTION("write then clear")
+        {
+            apply_delta(child, Value{Int{10}}.view());
+            REQUIRE(modified_positions(output) == std::vector<Int>{1});
+            REQUIRE(child.begin_mutation(now).invalidate());
+            CHECK(modified_positions(output).empty());
+            CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}, {1}).view()));
+        }
+        SECTION("clear then publish")
+        {
+            REQUIRE(child.begin_mutation(now).invalidate());
+            REQUIRE(modified_positions(output).empty());
+            apply_delta(child, Value{Int{12}}.view());
+            CHECK(modified_positions(output) == std::vector<Int>{1});
+            CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({{1, 12}}).view()));
+        }
+        SECTION("unbind while the sibling publishes")
+        {
+            auto items = output.as_list();
+            items.at(1).clear_forwarding_target();
+            apply_delta(first.view(now), Value{Int{5}}.view());
+            CHECK(modified_positions(output) == std::vector<Int>{0});
+            CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({{0, 5}}).view()));
+        }
     }
 
     TEST_CASE("Assembled fixed-list delta omits a withdrawn non-keyed child", "[non-keyed-forwarding]")

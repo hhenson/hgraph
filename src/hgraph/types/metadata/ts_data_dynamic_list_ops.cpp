@@ -332,6 +332,18 @@ namespace hgraph::ts_data_plan_factory_detail
                 {
                     const auto producer = ts_input_seams::target_link_producer_view(ops.context, data);
                     if (producer.valid() && producer.tracking().cleared_at(time)) { return ChildChange::Removed; }
+                    // A withdrawal or a move to an unpublished producer wakes
+                    // observers without publishing a value. Only keyed input
+                    // followers can still carry transition removals (TS-15).
+                    if (!producer.valid() || (!producer.has_current_value() && producer.last_modified_time() == MIN_DT))
+                    {
+                        const bool keyed_input = element_type_.role() != TypeRole::Output &&
+                                                 (ops.kind == TSTypeKind::TSS || ops.kind == TSTypeKind::TSD);
+                        if (!keyed_input || !ts_input_seams::target_link_transition(ops.context, data, time))
+                        {
+                            return ChildChange::None;
+                        }
+                    }
                 }
                 return ChildChange::Updated;
             }
@@ -1592,6 +1604,10 @@ namespace hgraph::ts_data_plan_factory_detail
                 for (const auto index : store.published())
                 {
                     Value child_delta{child_delta_view(state, memory, index)};
+                    if (!child_delta.has_value())
+                    {
+                        throw std::logic_error("dynamic TSL update has no child delta");
+                    }
                     if (child_delta.binding() != value_binding)
                     {
                         throw std::logic_error("dynamic TSL delta copy materialized the wrong value binding");

@@ -2127,7 +2127,15 @@ namespace hgraph::detail
     {
         invalidate_sampled_delta();
         if (!detail::enclosing_slots_alive(tracking.parent, modified_time)) { return; }
-        if (!tracking.record_modified(modified_time)) { return; }
+        if (!tracking.record_modified(modified_time))
+        {
+            // A clear or republication can change a growing list's published
+            // positions after a reader has cached them in this evaluation.
+            // The list refreshes its snapshot and coalesces its own wake.
+            if (tracking.last_modified_time != modified_time) { return; }
+            const auto *parent = tracking.parent.parent_storage_type().schema();
+            if (parent == nullptr || !parent->is_unbounded_tsl()) { return; }
+        }
         tracking.parent.notify_child_modified(modified_time);
     }
 

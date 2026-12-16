@@ -894,6 +894,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     if (slot_live(slot)) { static_cast<void>(remove_slot(slot, now)); }
                 if (publish_replacement && removed_.any()) { set_replacement_pending(true); }
                 key_set_tracking_.last_modified_time = MIN_DT;
+                key_set_tracking_.last_empty_delta_time = now;
                 key_set_tracking_.observers.notify_keys(now);
                 key_set_tracking_.observers.notify(now);
             }

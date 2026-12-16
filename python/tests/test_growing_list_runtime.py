@@ -604,6 +604,11 @@ def test_dynamic_tsl_map_forwards_boundary_outputs_and_key_sets():
         TSLDelta({0: {Removed("b")}, 1: {"c"}}, size_modified=2),
         TSLDelta(removed=(1,), size_modified=1),
     ]
+    assert eval_node(map_key_sets, [({"a": 4}, {"b": 9}), {1: REMOVE}, {1: {"c": 12}}]) == [
+        TSLDelta({0: {"a"}, 1: {"b"}}, size_modified=2),
+        TSLDelta(removed={1}),
+        TSLDelta({1: {"c"}}),
+    ]
 
 
 def test_dynamic_tsl_and_tsd_map_with_fixed_empty_direct_and_structural_child_outputs():

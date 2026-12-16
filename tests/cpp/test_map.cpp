@@ -728,6 +728,34 @@ namespace
         }
     };
 
+    struct CheckRetargetedListDelta
+    {
+        static void eval(In<"mapped", GrowingIntList> mapped)
+        {
+            const auto delta = mapped.delta_value();
+            const auto updates = delta.as_bundle().at("modified").as_map();
+            if (!mapped[1].valid())
+            {
+                CHECK(std::ranges::empty(mapped.removed_positions()));
+                CHECK_FALSE(mapped.size_modified());
+                REQUIRE_FALSE(updates.contains(Value{Int{1}}.view()));
+                REQUIRE(updates.size() == 1);
+            }
+            CHECK(Value{delta}.view().equals(capture_delta(mapped.base()).view()));
+        }
+    };
+
+    struct ObservedRetargetedList
+    {
+        static Port<GrowingIntList> compose(Wiring &w, Port<TS<Bool>> pick_b,
+                                            Port<GrowingIntList> a, Port<GrowingIntList> b)
+        {
+            auto mapped = CompiledDynamicListRetargetedIdentityMap::compose(w, pick_b, a, b);
+            wire<CheckRetargetedListDelta>(w, mapped);
+            return mapped;
+        }
+    };
+
     struct CompiledDynamicListKeySetMap
     {
         static constexpr auto name = "compiled_dynamic_list_key_set_map";
@@ -4978,6 +5006,38 @@ TEST_CASE("compiled map forwards in-range removals and republication without ret
         dynamic_list_delta<TS<Int>>({}, {1}, 1));
     CHECK_OUTPUT(eval_node<ObservedListPassThrough>(input), input);
     CHECK(dynamic_tsl_active_counts == std::vector<std::size_t>{2, 2, 2, 1});
+}
+
+TEST_CASE("compiled map omits a vacant position when retargeting a growing list", "[map]")
+{
+    const auto a = dynamic_list_delta<TS<Int>>({{0, 4}, {1, 9}}, {}, 2);
+    for (const bool previously_published : {false, true})
+    {
+        CAPTURE(previously_published);
+        const auto b = previously_published ? dynamic_list_delta<TS<Int>>({{0, 10}, {1, 11}}, {}, 2)
+                                            : dynamic_list_delta<TS<Int>>({{0, 10}}, {}, 2);
+        const auto publish = dynamic_list_delta<TS<Int>>({{1, 12}});
+        auto edits = values<Value>(b, none, none, publish);
+        if (previously_published) { edits[1] = dynamic_list_delta<TS<Int>>({}, {1}); }
+        CHECK_OUTPUT(eval_node<ObservedRetargetedList>(values<Bool>(false, none, true, none), values<Value>(a), edits),
+                     values<Value>(a, none, dynamic_list_delta<TS<Int>>({{0, 10}}), publish));
+    }
+}
+
+TEST_CASE("compiled map forwards a growing dictionary position's key-set clear and republication", "[map]")
+{
+    stdlib::register_standard_operators();
+    using Dict = TSD<Str, TS<Int>>;
+    const auto input = values<Value>(
+        dynamic_list_delta<Dict>({{0, dict_delta<Str, TS<Int>>({{"a"s, 4}})},
+                                  {1, dict_delta<Str, TS<Int>>({{"b"s, 9}})}}, {}, 2),
+        dynamic_list_delta<Dict>({}, {1}),
+        dynamic_list_delta<Dict>({{1, dict_delta<Str, TS<Int>>({{"c"s, 12}})}}));
+    CHECK_OUTPUT(eval_node<CompiledDynamicListKeySetMap>(input),
+                 values<Value>(dynamic_list_delta<TSS<Str>>({{0, set_delta<Str>({"a"s}, {})},
+                                                              {1, set_delta<Str>({"b"s}, {})}}, {}, 2),
+                               dynamic_list_delta<TSS<Str>>({}, {1}),
+                               dynamic_list_delta<TSS<Str>>({{1, set_delta<Str>({"c"s}, {})}})));
 }
 
 TEST_CASE("compiled::map_ over dynamic TSL: pass-through boundary outputs forward elements, indices, broadcasts, and key sets (hgraph#2004)",
