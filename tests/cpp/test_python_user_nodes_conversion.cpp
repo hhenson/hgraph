@@ -412,29 +412,56 @@ TEST_CASE("python-user-nodes: a whole-value import removes exactly the keys it d
 TEST_CASE("python-user-nodes: cancelling TSS imports rewind the output")
 {
     ensure_interpreter();
-    TSOutput set{*TypeRegistry::instance().tss(int_meta())};
-    const auto t1 = tick(1), t2 = tick(2);
+    const auto t1 = tick(1), t2 = tick(2), t3 = tick(3);
     nb::set initial;
     initial.add(nb::int_{5});
-    REQUIRE(from_python(set.view(t1).begin_mutation(t1), initial));
-    auto out = set.view(t2);
-    REQUIRE(out.data_view().as_set().begin_mutation(t2).add(Value{Int{8}}.view()));
-    REQUIRE(out.modified());
+    nb::dict removal;
+    removal["removed"] = nb::make_tuple(8);
+    nb::object restore;
+    SECTION("whole replacement") { restore = initial; }
+    SECTION("named removal") { restore = removal; }
 
-    SECTION("whole replacement")
+    for (const auto repeat_time : {t3, t2})
     {
-        CHECK_FALSE(from_python(out.begin_mutation(t2), initial));
+        CAPTURE(repeat_time == t3);
+        TSOutput set{*TypeRegistry::instance().tss(int_meta())};
+        REQUIRE(from_python(set.view(t1).begin_mutation(t1), initial));
+        auto out = set.view(t3);
+        REQUIRE(out.data_view().as_set().begin_mutation(t3).add(Value{Int{8}}.view()));
+        REQUIRE(out.modified());
+
+        // Restore membership, then repeat the import at the current or a
+        // stale time. Neither write should leave a pending publication.
+        for (const auto time : {t3, repeat_time})
+        {
+            CHECK_FALSE(from_python(out.begin_mutation(time), restore));
+            CHECK_FALSE(out.modified());
+            CHECK(out.last_modified_time() == t1);
+            CHECK(delta_value_to_python(out.data_view(), t3).is_none());
+            CHECK(nb::len(value_to_python(out.data_view())) == 1);
+        }
+
+        nb::dict addition;
+        addition["added"] = nb::make_tuple(9);
+        CHECK(from_python(out.begin_mutation(t3), addition));
+        CHECK(out.modified());
+        CHECK(contains(delta_value_to_python(out.data_view(), t3)["added"], nb::int_{9}));
     }
-    SECTION("named removal")
-    {
-        nb::dict update;
-        update["removed"] = nb::make_tuple(8);
-        CHECK_FALSE(from_python(out.begin_mutation(t2), update));
-    }
-    CHECK_FALSE(out.modified());
-    CHECK(out.last_modified_time() == t1);
-    CHECK(delta_value_to_python(out.data_view(), t2).is_none());
-    CHECK(nb::len(value_to_python(out.data_view())) == 1);
+    CHECK_FALSE(module_loaded("hgraph"));
+    CHECK_FALSE(module_loaded("_hgraph"));
+}
+
+TEST_CASE("python-user-nodes: an empty TSS import establishes validity once")
+{
+    ensure_interpreter();
+    TSOutput set{*TypeRegistry::instance().tss(int_meta())};
+    const auto t1 = tick(1), t2 = tick(2);
+    nb::set empty;
+    REQUIRE(from_python(set.view(t1).begin_mutation(t1), empty));
+    REQUIRE(set.view(t1).valid());
+    CHECK_FALSE(from_python(set.view(t2).begin_mutation(t2), empty));
+    CHECK(set.view(t2).last_modified_time() == t1);
+    CHECK(delta_value_to_python(set.view(t2).data_view(), t2).is_none());
     CHECK_FALSE(module_loaded("hgraph"));
     CHECK_FALSE(module_loaded("_hgraph"));
 }

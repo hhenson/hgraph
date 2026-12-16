@@ -200,6 +200,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 return replacement_pending_ && tracking_.last_modified_time == MIN_DT;
             }
             [[nodiscard]] bool has_removed_slots() const noexcept { return removed_.any(); }
+            [[nodiscard]] bool has_membership_delta() const noexcept { return added_.any() || removed_.any(); }
             [[nodiscard]] DateTime delta_time() const noexcept { return delta_time_; }
             [[nodiscard]] const TSDataTracking &tracking() const noexcept { return tracking_; }
             [[nodiscard]] TSDataTracking &mutable_tracking() noexcept { return tracking_; }
@@ -309,7 +310,7 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 if (tracking_.last_modified_time != delta_time_ ||
                     prior_last_modified_time_ == MIN_DT || prior_last_modified_time_ >= delta_time_ ||
-                    tracking_.last_empty_delta_time == delta_time_ || added_.any() || removed_.any())
+                    tracking_.last_empty_delta_time == delta_time_ || has_membership_delta())
                 {
                     return false;
                 }
@@ -4247,7 +4248,14 @@ namespace hgraph::ts_data_seams
     bool tss_finish_import(void *memory, DateTime modified_time)
     {
         auto &store = storage<TSSSlotStorage>(memory);
-        return store.finish_bulk_write(modified_time, store.touch(modified_time));
+        const bool first_write = store.touch(modified_time);
+        // A rewind also looks like a first write. Check the live window
+        // before a redundant import can stamp it again, even at a stale time.
+        if (first_write && store.tracking().last_modified_time != MIN_DT && !store.has_membership_delta())
+        {
+            return false;
+        }
+        return store.finish_bulk_write(modified_time, first_write);
     }
 
     void tss_insert_key(void *memory, const ValueView &key, DateTime modified_time)

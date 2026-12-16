@@ -267,9 +267,9 @@ namespace hgraph
     {
         std::vector<Value> keys;
         for (const auto key : values()) { keys.emplace_back(key); }
-        // Removing live members already opens the window. An extra touch
-        // would turn a cancelling clear into an explicit empty publication.
-        if (keys.empty()) { touch(); }
+        // Only an unset set needs an empty publication. A redundant clear
+        // between inverse edits must leave the window free to cancel.
+        if (keys.empty() && !base().has_current_value()) { touch(); }
         for (const auto &key : keys) { static_cast<void>(remove(key.view())); }
     }
 

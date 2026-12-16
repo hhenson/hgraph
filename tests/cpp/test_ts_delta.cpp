@@ -1953,6 +1953,21 @@ struct ReplaySetWrites {
       out.add(8);
       out.clear();
       break;
+    case 17: case 18: {
+      const auto prior = out.last_modified_time();
+      REQUIRE(out.remove(5));
+      if (step.value() == 17) { out.clear(); }
+      else { out.begin_mutation(out.evaluation_time()).touch(); }
+      REQUIRE(out.add(5));
+      if (step.value() == 17) {
+        CHECK_FALSE(out.modified());
+        CHECK(out.last_modified_time() == prior);
+      }
+      break;
+    }
+    case 19:
+      out.clear();
+      break;
     }
   }
 };
@@ -2070,6 +2085,11 @@ TEST_CASE("collection publication: cancelling TSS writes do not wake a direct su
                values<Int>(1, none, 0, 0, 0, 0, 0, 0, none));
   CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(1, 14, 15)), values<Int>(1, none, 1));
   CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(16, 16)), values<Int>(0, none));
+
+  // A redundant clear between inverse edits is silent. Only an explicit
+  // touch requests an empty tick. Clear still validates and removes members.
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(1, 17, 18)), values<Int>(1, none, 0));
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(19, 19, 1, 19, 19)), values<Int>(0, none, 1, 1, none));
 }
 
 TEST_CASE("collection publication: cancelling nested TSS writes preserve a sibling's delta") {
