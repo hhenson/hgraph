@@ -4775,11 +4775,47 @@ namespace
         static void eval(In<"step", TS<Int>> step, Out<TSS<Int>> out)
         {
             if (step.value() == 1) { out.add(5); return; }
-            REQUIRE(out.remove(5));
+            const auto prior = out.last_modified_time();
+            CAPTURE(step.value());
+            if (step.value() == 2) { REQUIRE(out.remove(5)); }
+            else if (step.value() == 3) { apply_current_value(out.base(), make_int_set_value({5, 8}).view()); }
+            else { REQUIRE(out.add(8)); }
             REQUIRE(out.modified());
-            REQUIRE(out.add(5));
-            REQUIRE_FALSE(out.modified());
-            if (step.value() == 3) { out.add(9); }
+            const auto now = out.evaluation_time();
+            switch (step.value())
+            {
+            case 2: REQUIRE(out.add(5)); break;
+            case 3: apply_current_value(out.base(), make_int_set_value({5}).view()); break;
+            case 4: (void)out.begin_mutation(now).copy_value_from(make_int_set_value({5}).view()); break;
+            case 5: (void)out.base().begin_mutation(now).move_value_from(make_int_set_value({5})); break;
+            case 6: apply_delta(out.base(), set_delta<Int>({}, {8}).view()); break;
+            case 7: apply_observed_delta(out.base(), set_delta<Int>({}, {8}).view()); break;
+            case 8: apply_delta(out.base(), set_delta<Int>({9}, {8}).view()); return;
+            }
+            CHECK_FALSE(out.modified());
+            CHECK(out.last_modified_time() == prior);
+        }
+    };
+
+    struct ForwardedSetObserver
+    {
+        static void eval(In<"step", TS<Int>> step, In<"members", TSS<Int>, InputActivity::Passive> members)
+        {
+            // Check the forwarding endpoint even on ticks where the producer
+            // it exposes is quiet and would not schedule this sibling.
+            const bool changed = step.value() == 1 || step.value() == 8;
+            CHECK(members.modified() == changed);
+            CHECK(members.base().bound_output().modified() == changed);
+        }
+    };
+
+    struct ForwardedSetBranch
+    {
+        static Port<TSS<Int>> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            auto members = wire<ForwardedCancelSetProducer>(w, step);
+            wire<ForwardedSetObserver>(w, step, members);
+            return members;
         }
     };
 
@@ -4788,7 +4824,7 @@ namespace
         static Port<TSS<Int>> compose(Wiring &w, Port<TS<Str>> key, Port<TS<Int>> step)
         {
             return wire<stdlib::switch_>(
-                       w, key, stdlib::switch_cases({{Value{Str{"a"}}, fn<ForwardedCancelSetProducer>()}}), step)
+                       w, key, stdlib::switch_cases({{Value{Str{"a"}}, fn<ForwardedSetBranch>()}}), step)
                 .as<TSS<Int>>();
         }
     };
@@ -4973,8 +5009,9 @@ TEST_CASE("compiled switch: forwarded TSS writes cancel before publication", "[s
     using namespace hgraph;
     using namespace hgraph::testing;
     stdlib::register_standard_operators();
-    CHECK_OUTPUT(eval_node<ForwardedCancelSetGraph>(values<Str>(Str{"a"}, none, none), values<Int>(1, 2, 3)),
-                 values<Value>(set_delta<Int>({5}, {}), none, set_delta<Int>({9}, {})));
+    CHECK_OUTPUT(eval_node<ForwardedCancelSetGraph>(values<Str>(Str{"a"}, none, none, none, none, none, none, none),
+                                                   values<Int>(1, 2, 3, 4, 5, 6, 7, 8)),
+                 values<Value>(set_delta<Int>({5}, {}), none, none, none, none, none, none, set_delta<Int>({9}, {})));
 }
 
 TEST_CASE("compiled switch and map: forwarded TSD output cancellation does not tick or wake consumers",

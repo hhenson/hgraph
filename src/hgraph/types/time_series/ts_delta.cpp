@@ -2483,7 +2483,9 @@ namespace hgraph
         if (!data.valid() || !delta.has_value()) { apply_delta(out, delta); return; }
         const auto &ops = data.ops();
         if (ops.is_target_link) {
-            apply_observed_delta(ts_input_seams::target_link_delta_target(ops.context, out), delta);
+            auto target = ts_input_seams::target_link_delta_target(ops.context, out);
+            apply_observed_delta(target, delta);
+            ts_input_seams::sync_target_link_after_write(out, target);
             return;
         }
         // A structural capture names precisely the children that published. Recurse

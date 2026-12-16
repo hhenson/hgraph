@@ -44,6 +44,7 @@ from hgraph import (
     compute_node,
     graph,
     map_,
+    sink_node,
     switch_,
     to_window,
 )
@@ -989,6 +990,48 @@ def test_tsd_pop_same_evaluation_and_held_keys_preserve_readable_views():
 
     assert eval_node(pop_object, [1, 2]) == [{"held": ("keep", 1)}, None]
     assert obj_obs == [(True, ("fresh", 7))]
+
+
+def test_tss_switch_sibling_sees_forwarded_result_cancellation():
+    observations = []
+    flags = []
+
+    @compute_node
+    def produce(step: TS[int], _output: TSS_OUT[int] = None) -> TSS[int]:
+        if step.value == 1:
+            return frozenset({5})
+        prior = _output.last_modified_time
+        assert _output.add(8)
+        assert _output.modified
+        if step.value == 2:
+            _output.value = frozenset({5})
+            flags.append((_output.modified, _output.last_modified_time == prior))
+        elif step.value == 3:
+            return frozenset({5})
+        elif step.value == 4:
+            return {Removed(8)}
+        else:
+            return {Removed(8), 9}
+
+    @sink_node(active=("step",))
+    def observe(step: TS[int], members: TSS[int]):
+        observations.append((members.output.modified, members.modified))
+
+    @graph
+    def branch(step: TS[int]) -> TSS[int]:
+        members = produce(step)
+        observe(step, members)
+        return members
+
+    @graph
+    def run(key: TS[str], step: TS[int]) -> TSS[int]:
+        return switch_(key, {"a": branch}, step)
+
+    assert eval_node(run, ["a", None, None, None, None], [1, 2, 3, 4, 5]) == [
+        {5}, None, None, None, {9}
+    ]
+    assert observations == [(True, True), (False, False), (False, False), (False, False), (True, True)]
+    assert flags == [(False, True)]
 
 
 def test_tsd_forwarded_switch_and_map_cancellation_does_not_tick():

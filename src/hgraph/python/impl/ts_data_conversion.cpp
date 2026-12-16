@@ -991,7 +991,9 @@ namespace hgraph::python_bridge
         void target_link_apply_python_result(const TSOutputView &output, nb::handle result)
         {
             const auto &ops = output.data_view().ops();
-            apply_python_result(ts_input_seams::target_link_delta_target(ops.context, output), result);
+            auto target = ts_input_seams::target_link_delta_target(ops.context, output);
+            apply_python_result(target, result);
+            ts_input_seams::sync_target_link_after_write(output, target);
         }
     }  // namespace
 
