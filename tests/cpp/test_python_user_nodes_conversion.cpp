@@ -295,35 +295,39 @@ TEST_CASE("python-user-nodes: a structural TSB materializes its associated Pytho
         nb::module_::import_("dataclasses").attr("make_dataclass")(
             "StreamSnapshot", scalar_fields);
 
-    const auto registrations = scoped_bundle_registrations();
-    auto &class_info = bundle_class_info_registry()[scalar];
-    class_info.type = std::move(scalar_type);
-    class_info.field_names = {nb::str{"weights"}};
-    class_info.field_overrides = {nb::object{}};
-    class_info.constructor_fields = {true};
-    class_info.defaulted_constructor_fields = {false};
-    class_info.requires_constructor = true;
-    tsb_compound_value_registry()[bundle] = scalar;
-
-    TSOutput output{*bundle};
-    nb::dict values;
-    values["front"] = 7;
-    nb::dict source;
-    source["weights"] = values;
-    const DateTime t1 = tick(1);
     {
-        auto mutation = output.view(t1).begin_mutation(t1);
-        REQUIRE(from_python(mutation, source));
+        const auto registrations = scoped_bundle_registrations();
+        auto &class_info = bundle_class_info_registry()[scalar];
+        class_info.type = std::move(scalar_type);
+        class_info.field_names = {nb::str{"weights"}};
+        class_info.field_overrides = {nb::object{}};
+        class_info.constructor_fields = {true};
+        class_info.defaulted_constructor_fields = {false};
+        class_info.requires_constructor = true;
+        tsb_compound_value_registry()[bundle] = scalar;
+
+        TSOutput output{*bundle};
+        nb::dict values;
+        values["front"] = 7;
+        nb::dict source;
+        source["weights"] = values;
+        const DateTime t1 = tick(1);
+        {
+            auto mutation = output.view(t1).begin_mutation(t1);
+            REQUIRE(from_python(mutation, source));
+        }
+
+        const nb::object value = value_to_python(output.view(t1).data_view());
+        CHECK(value.type().is(class_info.type));
+        CHECK(nb::cast<std::int64_t>(value.attr("weights")["front"]) == 7);
+
+        // Delta conversion remains structural: only complete values materialize
+        // the associated scalar object.
+        const nb::object delta = delta_value_to_python(output.view(t1).data_view(), t1);
+        REQUIRE(nb::isinstance<nb::dict>(delta));
     }
-
-    const nb::object value = value_to_python(output.view(t1).data_view());
-    CHECK(value.type().is(class_info.type));
-    CHECK(nb::cast<std::int64_t>(value.attr("weights")["front"]) == 7);
-
-    // Delta conversion remains structural: only complete values materialize
-    // the associated scalar object.
-    const nb::object delta = delta_value_to_python(output.view(t1).data_view(), t1);
-    REQUIRE(nb::isinstance<nb::dict>(delta));
+    CHECK(tsb_compound_value_registry().empty());
+    CHECK(bundle_class_info_registry().empty());
     CHECK_FALSE(module_loaded("_hgraph"));
     CHECK_FALSE(module_loaded("hgraph"));
 }
