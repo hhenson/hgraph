@@ -74,6 +74,8 @@ namespace hgraph::ts_data_seams
     [[nodiscard]] ValueTypeRef dynamic_removed_set_binding(const void *context) noexcept;
     [[nodiscard]] ValueTypeRef dynamic_modified_map_binding(const void *context) noexcept;
     [[nodiscard]] const TSDataTracking &dynamic_tracking(const void *memory) noexcept;
+    /** Borrow a live or retained tail key when projecting a move between growing lists. */
+    [[nodiscard]] const std::int64_t &dynamic_ordinal_key(const TSDataView &list, std::size_t index);
     [[nodiscard]] std::size_t dynamic_size(const void *memory) noexcept;
     [[nodiscard]] const void *dynamic_child_memory(const void *memory, std::size_t index);
     [[nodiscard]] void *dynamic_mutable_child_memory(void *memory, std::size_t index);

@@ -327,21 +327,28 @@ TEST_CASE("python-user-nodes: a sampled list move and vacant shrink clear the pr
     items.resize(2);
     items.at(0).bind_forwarding_target(sibling.view(start));
     items.at(1).bind_forwarding_target(first.view(start));
-    const auto publish = [&](TSOutput &source, std::size_t position) {
+    const auto publish = [&](TSOutput &source, std::size_t size, std::size_t position) {
         auto output = source.view(start);
         auto values = output.as_list();
-        values.resize(2);
+        values.resize(size);
         hgraph::apply_delta(values.at(position), Value{Int{9}}.view());
     };
-    publish(sibling, 0);
-    publish(first, 0);
-    publish(second, 1);
+    publish(sibling, 2, 0);
+    publish(first, 2, 0);
+    publish(second, 3, 2);
 
     const auto now = tick(2);
     auto output = list.view(now);
     auto current = output.as_list();
     auto next = second.view(now);
     current.at(1).bind_forwarding_target_sampled(next);
+    next.as_list().resize(2);
+    const nb::object first_delta = delta_value_to_python(output);
+    const nb::object before = first_delta["modified"][nb::int_{1}];
+    CHECK(nb::cast<Int>(before["size_modified"]) == 2);
+    CHECK(contains(before["removed"], nb::int_{0}));
+    CHECK_FALSE(contains(before["removed"], nb::int_{1}));
+
     next.as_list().resize(1);
     const nb::object delta = delta_value_to_python(output);
     const nb::object edit = delta["modified"][nb::int_{1}];
@@ -349,6 +356,8 @@ TEST_CASE("python-user-nodes: a sampled list move and vacant shrink clear the pr
     const nb::object modified = edit["modified"];
     CHECK(nb::len(modified) == 0);
     CHECK(contains(edit["removed"], nb::int_{0}));
+    CHECK(contains(edit["removed"], nb::int_{1}));
+    CHECK(nb::cast<Int>(before["size_modified"]) == 2);
     CHECK_FALSE(module_loaded("_hgraph"));
 }
 

@@ -524,24 +524,59 @@ namespace
         initial.at(1).bind_forwarding_target(first.view(MIN_ST));
         apply_delta(sibling.view(MIN_ST), dynamic_list_delta<N>({{0, 4}}, {}, 1).view());
         std::size_t prior_size = 2;
+        std::size_t next_size = 2;
+        bool prior_shrank = false;
+        SECTION("two vacant shrinks at the same timestamp") { next_size = 3; }
+        SECTION("the previous producer already truncated its tail") { prior_shrank = true; }
         SECTION("both producers start at size two") { prior_size = 2; }
         SECTION("only the new producer had a tail") { prior_size = 1; }
         apply_delta(first.view(MIN_ST), dynamic_list_delta<N>({{0, 7}}, {}, prior_size).view());
-        apply_delta(second.view(MIN_ST), dynamic_list_delta<N>({{1, 9}}, {}, 2).view());
+        apply_delta(second.view(MIN_ST), dynamic_list_delta<N>({{next_size - 1, 9}}, {}, next_size).view());
         const Value seed{start.delta_value()};
 
         const auto now = MIN_ST + MIN_TD;
         auto output = list.view(now);
         auto items = output.as_list();
         auto next = second.view(now);
+        if (prior_shrank) {
+            auto old = first.view(now);
+            old.as_list().resize(1);
+        }
         items.at(1).bind_forwarding_target_sampled(next);
-        next.as_list().resize(1);
+        const auto inner_edit = [](const ValueView &delta) {
+            return delta.as_bundle().at("modified").as_map().at(Value{Int{1}}.view()).as_bundle();
+        };
+        if (next_size == 3) {
+            next.as_list().resize(2);
+            const auto first_read = output.delta_value();
+            const auto edit = inner_edit(first_read);
+            const auto size = edit.at("size_modified");
+            const auto removed = edit.at("removed").as_set();
+            CHECK(size.checked_as<Int>() == 2);
+            CHECK(removed.contains(Value{Int{0}}.view()));
+            REQUIRE(removed.size() == 1);
+            const auto key = *removed.begin();
+            const auto modified = edit.at("modified").as_map();
+            const Value snapshot{first_read};
+
+            next.as_list().resize(1);
+            const Value refreshed{output.delta_value()};
+            CHECK(inner_edit(refreshed.view()).at("size_modified").checked_as<Int>() == 1);
+            CHECK(size.checked_as<Int>() == 1);
+            CHECK(removed.size() == 2);
+            CHECK(key.checked_as<Int>() == 0);
+            CHECK(modified.empty());
+            CHECK(inner_edit(snapshot.view()).at("size_modified").checked_as<Int>() == 2);
+            CHECK(inner_edit(snapshot.view()).at("removed").as_set().size() == 1);
+        } else {
+            next.as_list().resize(1);
+        }
         REQUIRE_FALSE(items.at(1).valid());
         REQUIRE(modified_positions(output) == std::vector<Int>{1});
         const auto borrowed = output.delta_value();
         const Value copy{borrowed};
         const auto check_replay = [&](const ValueView &delta) {
-            const auto edit = delta.as_bundle().at("modified").as_map().at(Value{Int{1}}.view()).as_bundle();
+            const auto edit = inner_edit(delta);
             CHECK(edit.at("size_modified").checked_as<Int>() == 1);
             CHECK(edit.at("removed").as_set().contains(Value{Int{0}}.view()));
             CHECK(edit.at("removed").as_set().contains(Value{Int{1}}.view()) == (prior_size == 2));

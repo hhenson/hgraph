@@ -2042,6 +2042,14 @@ namespace hgraph::ts_data_seams
         return ts_data_plan_factory_detail::storage(memory).tracking();
     }
 
+    const std::int64_t &dynamic_ordinal_key(const TSDataView &list, std::size_t index)
+    {
+        const auto *plan = list.storage_type().plan();
+        if (plan == nullptr || plan->lifecycle.destroy != &ts_data_plan_factory_detail::dynamic_list_storage_destroy)
+            throw std::logic_error("growing-list ordinal requires native list storage");
+        return ts_data_plan_factory_detail::storage(list.data()).ordinal_key(index);
+    }
+
     std::size_t dynamic_size(const void *memory) noexcept { return ts_data_plan_factory_detail::storage(memory).size(); }
 
     const void *dynamic_child_memory(const void *memory, std::size_t index)
