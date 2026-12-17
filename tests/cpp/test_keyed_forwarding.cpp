@@ -788,15 +788,30 @@ namespace
     TEST_CASE("whole TSD cancellation restores each sampled writer clock", "[keyed-forwarding]")
     {
         const auto *schema = book_schema();
-        TSOutput producer{schema}, link{TSEndpointSchema::peered(schema)};
+        TSOutput producer{schema}, other{schema}, link{TSEndpointSchema::peered(schema)};
         const Value empty{ValuePlanFactory::instance().type_for(schema->value_schema)};
         const auto sample = MIN_ST + MIN_TD;
-        const auto now = sample + MIN_TD;
+        const auto move = sample + MIN_TD;
+        const auto now = move + MIN_TD;
         const auto update = dict_delta<Int, N>({{1, 22}});
         const auto held = GENERATE(false, true);
+        CAPTURE(held);
         if (held) { set_book(producer, MIN_ST, 1, 11); }
         else { apply_current_value(producer.view(MIN_ST), empty.view()); }
+        apply_current_value(other.view(MIN_ST), empty.view());
         link.view(sample).bind_forwarding_target_sampled(producer.view(sample));
+        SECTION("plain sample") {}
+        SECTION("sampled round trip")
+        {
+            auto writer = link.view(move);
+            writer.bind_forwarding_target_sampled(other.view(move));
+            REQUIRE(writer.modified());
+            REQUIRE(writer.as_dict().key_set().modified());
+            writer.bind_forwarding_target_sampled(producer.view(move));
+            REQUIRE(writer.last_modified_time() == sample);
+            REQUIRE(writer.as_dict().key_set().last_modified_time() == sample);
+            REQUIRE_FALSE(writer.delta_value().has_value());
+        }
         auto writer = link.view(now);
         REQUIRE(writer.last_modified_time() == sample);
         REQUIRE(writer.as_dict().key_set().last_modified_time() == sample);
@@ -813,6 +828,9 @@ namespace
         CHECK(producer.view(now).last_modified_time() == (held ? now : MIN_ST));
         const auto source = producer.view(now);
         CHECK(source.as_dict().key_set().last_modified_time() == MIN_ST);
+        const auto alternate = other.view(now);
+        CHECK(alternate.last_modified_time() == MIN_ST);
+        CHECK(alternate.as_dict().key_set().last_modified_time() == MIN_ST);
     }
 
     TEST_CASE("whole TSD cancellation retains a later value tick and an earlier key sample", "[keyed-forwarding]")
