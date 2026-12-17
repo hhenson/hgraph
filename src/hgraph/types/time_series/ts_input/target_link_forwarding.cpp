@@ -416,6 +416,12 @@ namespace hgraph::detail
         last_sample_time = MIN_DT;
         invalidate_sampled_delta();
         if (next.bound()) { next.data_view().subscribe(&state_); }
+        else if (!running)
+        {
+            // Expiry through a surviving relay drops the producer without
+            // ticking this link or its parent. Discard any cached update.
+            ts_data_seams::invalidate_dynamic_parent_snapshot(tracking.parent);
+        }
         resubscribe_active_target(*target_output().schema());
 
         const bool cancelled = running && forwarding_cancel_transition(*this, time);

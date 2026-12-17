@@ -8,6 +8,7 @@
 #include <hgraph/types/time_series/ts_delta.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -363,7 +364,15 @@ namespace
 
     TEST_CASE("Growing list forwarding forgets notifications when a relay expires", "[non-keyed-forwarding]")
     {
+        const bool two_hops = GENERATE(false, true);
+        CAPTURE(two_hops);
+        struct Counter final : Notifiable
+        {
+            void notify(DateTime) override { ++calls; }
+            int calls{0};
+        } wakes;
         TSOutput sibling{ts_type<N>()}, first{ts_type<N>()}, second{ts_type<N>()};
+        TSOutput surviving{TSEndpointSchema::peered(ts_type<N>())};
         TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), TSEndpointSchema::peered(ts_type<N>()))};
         auto start = list.view(MIN_ST);
         auto initial = start.as_list();
@@ -378,13 +387,23 @@ namespace
         {
             TSOutput relay{TSEndpointSchema::peered(ts_type<N>())};
             relay.view(MIN_ST).bind_forwarding_target(first.view(MIN_ST));
-            initial.at(1).bind_forwarding_target(relay.view(MIN_ST));
+            if (two_hops) { surviving.view(MIN_ST).bind_forwarding_target(relay.view(MIN_ST)); }
+            initial.at(1).bind_forwarding_target((two_hops ? surviving : relay).view(MIN_ST));
+            output.subscribe(&wakes);
             apply_delta(first.view(now), Value{Int{9}}.view());
+            REQUIRE(wakes.calls == 1);
             REQUIRE(items.at(1).valid());
             REQUIRE(modified_positions(output) == std::vector<Int>{1});
+            items.at(1).subscribe(&wakes);
         }
+        items.at(1).unsubscribe(&wakes);
+        output.unsubscribe(&wakes);
+        CHECK(wakes.calls == 1);
         REQUIRE_FALSE(items.at(1).valid());
         REQUIRE(first.view(now).valid());
+        REQUIRE(items.at(0).valid());
+        CHECK(items.at(0).value().checked_as<Int>() == 4);
+        CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}).view()));
         CHECK(modified_positions(output).empty());
         auto next = second.view(now);
         SECTION("the new producer cleared before binding")
