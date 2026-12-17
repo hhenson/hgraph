@@ -878,6 +878,15 @@ namespace hgraph::ts_data_plan_factory_detail
                 return remove_live_slot(slot, modified_time);
             }
 
+            // Child cancellation can rewind the dictionary during import.
+            // Publish once for surviving value or membership edits, but leave
+            // a fully cancelled window quiet.
+            [[nodiscard]] bool import_needs_publication(DateTime modified_time) const noexcept
+            {
+                return tracking_.last_modified_time != modified_time &&
+                       (delta_time_ != modified_time || !dict_cancelled_at(modified_time));
+            }
+
             [[nodiscard]] bool cancel_child_modified(std::size_t slot, DateTime modified_time)
             {
                 if (modified_time == MIN_DT || delta_time_ != modified_time || !slot_live(slot)) { return false; }
@@ -1503,7 +1512,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     .capture_delta_impl        = &ts_data_detail::capture_delta_tss,
                     .delta_has_effect_impl     = &ts_data_detail::delta_has_effect_tss,
                     .apply_delta_impl          = &ts_data_detail::apply_delta_tss,
-                    .clear_collection_impl     = &ts_data_detail::clear_tss_collection,
+                    .clear_collection_impl     = &tss_clear_collection,
                     .python_family             = PythonTSDataFamily::set,
                     .from_python_impl          = &python_ops_detail::forwarder<&PythonOps::TSData::tss_from_python>::call,
                     .to_python_impl            = &python_ops_detail::forwarder<&PythonOps::TSData::tss_to_python>::call,
@@ -1986,6 +1995,22 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 auto &store = storage<Storage>(memory);
                 return finish_slot_write(store, store.remove_slot(slot, modified_time), modified_time);
+            }
+
+            [[nodiscard]] static bool tss_clear_collection(const TSDataView &view, DateTime modified_time)
+            {
+                if constexpr (std::is_same_v<Storage, TSSSlotStorage>)
+                {
+                    auto &store = storage<Storage>(view.mutable_data());
+                    if (store.size() == 0 && view.has_current_value())
+                    {
+                        // Retire earlier removals even on a silent clear. A stale
+                        // replay must join this window, not undo a published tick.
+                        static_cast<void>(store.touch(modified_time));
+                        return true;
+                    }
+                }
+                return ts_data_detail::clear_tss_collection(view, modified_time);
             }
 
             [[nodiscard]] static bool tss_touch(const void *, void *memory, DateTime modified_time)
@@ -4316,6 +4341,11 @@ namespace hgraph::ts_data_seams
     }
 
     bool tsd_touch(void *memory, DateTime modified_time) { return storage<TSDSlotStorage>(memory).touch(modified_time); }
+
+    bool tsd_finish_import(const void *memory, DateTime modified_time)
+    {
+        return storage<TSDSlotStorage>(memory).import_needs_publication(modified_time);
+    }
 
     SlotInsert tsd_insert_key(void *memory, const ValueView &key, DateTime modified_time)
     {

@@ -341,9 +341,10 @@ namespace hgraph::python_bridge
                                                     DateTime modified_time)
         {
             require_source(memory, source, modified_time, "fixed TSData from_python");
-            const bool first_for_parent = seams::fixed_tracking(context, memory).last_modified_time != modified_time;
-            const bool touched          = fixed_from_python_bundle(context, memory, source, modified_time);
-            return first_for_parent && touched;
+            // A child can cancel its earlier write and rewind this parent.
+            // Decide whether to publish only after importing all siblings.
+            const bool touched = fixed_from_python_bundle(context, memory, source, modified_time);
+            return touched && seams::fixed_tracking(context, memory).last_modified_time != modified_time;
         }
 
         [[nodiscard]] bool fixed_list_from_python(const void *context, void *memory, nb::handle source,
@@ -354,7 +355,6 @@ namespace hgraph::python_bridge
             if (is_python_sequence(source) && nb::len(source) != count)
                 throw std::invalid_argument("fixed TSL replacement has the wrong length");
             const ListDeltaSource delta{source, false, count};
-            const bool            first     = seams::fixed_tracking(context, memory).last_modified_time != modified_time;
             const bool            was_valid = seams::fixed_tracking(context, memory).last_modified_time != MIN_DT;
             bool                  touched   = false;
             for (auto key : delta.removed) {
@@ -365,7 +365,7 @@ namespace hgraph::python_bridge
             for (auto [key, item] : delta.modified)
                 touched |= fixed_child_update_from_python(context, memory, nb::cast<std::size_t>(key), item, modified_time);
             if (count == 0 && !was_valid) { touched = true; }
-            return first && touched && seams::fixed_tracking(context, memory).last_modified_time != modified_time;
+            return touched && seams::fixed_tracking(context, memory).last_modified_time != modified_time;
         }
 
         // -- dynamic TSL ---------------------------------------------------------------------
@@ -436,9 +436,8 @@ namespace hgraph::python_bridge
         [[nodiscard]] bool dynamic_from_python(const void *context, void *memory, nb::handle source, DateTime modified_time)
         {
             require_source(memory, source, modified_time, "dynamic TSL from_python");
-            const auto &ops              = seams::dynamic_element_type(context).ops_ref();
-            const bool  first_for_parent = seams::dynamic_tracking(memory).last_modified_time != modified_time;
-            bool        touched          = false;
+            const auto &ops = seams::dynamic_element_type(context).ops_ref();
+            bool touched = false;
 
             const auto update = [&](std::size_t index, nb::handle item) {
                 seams::dynamic_ensure_size(context, memory, index + 1, modified_time);
@@ -466,7 +465,7 @@ namespace hgraph::python_bridge
                 }
             }
             for (auto [key,item] : delta.modified) update(nb::cast<std::size_t>(key),item);
-            return first_for_parent && touched && seams::dynamic_tracking(memory).last_modified_time != modified_time;
+            return touched && seams::dynamic_tracking(memory).last_modified_time != modified_time;
         }
 
         // -- slot-backed TSS -----------------------------------------------------------------
@@ -630,7 +629,6 @@ namespace hgraph::python_bridge
             const bool has_modified = python_named_field(source, "modified", modified);
             if (has_removed || has_modified)
             {
-                const bool first_for_parent = seams::tsd_tracking(memory).last_modified_time != modified_time;
                 if (has_removed && !removed.is_none())
                 {
                     for_each_python_iterable(removed, "TSD removed update", [&](nb::handle item) {
@@ -658,7 +656,7 @@ namespace hgraph::python_bridge
                         rollback_insert.release();
                     });
                 }
-                return first_for_parent;
+                return seams::tsd_finish_import(memory, modified_time);
             }
 
             std::vector<std::pair<Value, nb::object>> entries;
@@ -668,7 +666,7 @@ namespace hgraph::python_bridge
                                      nb::borrow<nb::object>(value_source));
             });
 
-            const bool newly_touched = seams::tsd_touch(memory, modified_time);
+            static_cast<void>(seams::tsd_touch(memory, modified_time));
             for (const auto &[key, value_source] : entries)
             {
                 const auto result       = seams::tsd_insert_key(memory, key.view(), modified_time);
@@ -690,7 +688,7 @@ namespace hgraph::python_bridge
                 if (wanted.find(key) == wanted.end()) { removals.emplace_back(key); }
             }
             for (const auto &key : removals) { seams::tsd_remove_key(memory, key.view(), modified_time); }
-            return newly_touched;
+            return seams::tsd_finish_import(memory, modified_time);
         }
 
         template <seams::MapSurface Surface>

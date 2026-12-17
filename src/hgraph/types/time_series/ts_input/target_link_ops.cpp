@@ -1269,6 +1269,18 @@ namespace hgraph::detail
             return result;
         }
 
+        [[nodiscard]] bool target_link_clear_set(const TSDataView &view, DateTime modified_time)
+        {
+            const auto &state = *static_cast<const TSInputTargetLinkContext *>(view.ops().context);
+            auto *link = target_link_storage_at(state, view.mutable_data());
+            if (link == nullptr) { return false; }
+            auto target = link->producer_view();
+            if (!target.valid()) { return false; }
+            const bool cleared = target.clear_collection(modified_time);
+            sync_target_link_after_write<TSSDataOps>(*link, target, modified_time);
+            return cleared;
+        }
+
         [[nodiscard]] bool target_link_touch_slots(const void *context, void *memory, DateTime modified_time)
         {
             auto target = target_link_target_view(context, memory);
@@ -2032,7 +2044,7 @@ namespace hgraph::detail
             context->layout.tracking_offset = storage_offset;
             context->ops = TSSDataOps{};
             static_cast<TSDataOps &>(context->ops) = target_link_base_ops(*context);
-            static_cast<TSDataOps &>(context->ops).clear_collection_impl = &ts_data_detail::clear_tss_collection;
+            static_cast<TSDataOps &>(context->ops).clear_collection_impl = &target_link_clear_set;
             context->ops.delta_to_python_impl =
                 &python_ops_detail::forwarder<&PythonOps::TSData::target_link_set_delta_to_python>::call;
             configure_target_link_set_ops(context->ops, &target_link_insert_key<TSSDataOps>,

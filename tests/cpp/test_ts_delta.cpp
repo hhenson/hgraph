@@ -8,6 +8,7 @@
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/lib/std/operators/impl/record_replay_memory_impl.h>
+#include <hgraph/lib/std/operators/higher_order.h>
 #include <hgraph/lib/std/operators/registration.h>
 #include <hgraph/lib/std/operators/stream.h>
 #include <hgraph/lib/testing/record_replay.h>
@@ -1968,7 +1969,28 @@ struct ReplaySetWrites {
     case 19:
       out.clear();
       break;
+    case 20: {
+      const auto prior = out.last_modified_time();
+      const Value five{Int{5}};
+      REQUIRE(out.empty());
+      out.clear();
+      CHECK_FALSE(out.modified());
+      CHECK(out.last_modified_time() == prior);
+      CHECK(std::ranges::empty(out.data_view().removed()));
+      CHECK(out.data_view().find_stored_slot(five.view()) == TS_DATA_NO_CHILD_ID);
+      REQUIRE(out.begin_mutation(prior).add(five.view()));
+      CHECK(out.modified());
+      CHECK(out.last_modified_time() == out.evaluation_time());
+      break;
     }
+    }
+  }
+};
+
+struct ForwardedSetWrites {
+  static Port<TSS<Int>> compose(Wiring &w, Port<TS<Str>> key, Port<TS<Int>> step) {
+    return wire<stdlib::switch_>(w, key, stdlib::switch_cases({{Value{Str{"a"}}, fn<ReplaySetWrites>()}}), step)
+        .as<TSS<Int>>();
   }
 };
 
@@ -2090,6 +2112,14 @@ TEST_CASE("collection publication: cancelling TSS writes do not wake a direct su
   // touch requests an empty tick. Clear still validates and removes members.
   CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(1, 17, 18)), values<Int>(1, none, 0));
   CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(19, 19, 1, 19, 19)), values<Int>(0, none, 1, 1, none));
+
+  // The silent clear retires the previous removal before an older replay joins this window.
+  const auto replay = values<Int>(1, 19, 20);
+  const auto expected = values<Value>(set_delta<Int>({5}, {}), set_delta<Int>({}, {5}), set_delta<Int>({5}, {}));
+  CHECK_OUTPUT(eval_node<ReplaySetWrites>(replay), expected);
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(replay), values<Int>(1, 1, 1));
+  stdlib::register_standard_operators();
+  CHECK_OUTPUT(eval_node<ForwardedSetWrites>(values<Str>(Str{"a"}, none, none), replay), expected);
 }
 
 TEST_CASE("collection publication: cancelling nested TSS writes preserve a sibling's delta") {

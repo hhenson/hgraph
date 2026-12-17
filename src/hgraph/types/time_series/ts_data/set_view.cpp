@@ -1,8 +1,6 @@
 #include <hgraph/types/time_series/ts_data.h>
-#include <hgraph/types/value/value.h>
 
 #include <stdexcept>
-#include <vector>
 
 namespace hgraph
 {
@@ -265,12 +263,7 @@ namespace hgraph
 
     void TSSDataMutationView::clear()
     {
-        std::vector<Value> keys;
-        for (const auto key : values()) { keys.emplace_back(key); }
-        // Only an unset set needs an empty publication. A redundant clear
-        // between inverse edits must leave the window free to cancel.
-        if (keys.empty() && !base().has_current_value()) { touch(); }
-        for (const auto &key : keys) { static_cast<void>(remove(key.view())); }
+        static_cast<void>(base().clear_collection(current_mutation_time()));
     }
 
     bool TSSDataMutationView::copy_value_from(const ValueView &source)

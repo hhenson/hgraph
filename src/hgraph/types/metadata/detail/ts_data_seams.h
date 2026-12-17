@@ -131,6 +131,7 @@ namespace hgraph::ts_data_seams
     [[nodiscard]] KeyValueRange<ValueView, ValueView> tsd_map_items(const void *context, const void *memory,
                                                                      MapSurface surface);
     [[nodiscard]] bool tsd_touch(void *memory, DateTime modified_time);
+    [[nodiscard]] bool tsd_finish_import(const void *memory, DateTime modified_time);
     [[nodiscard]] SlotInsert tsd_insert_key(void *memory, const ValueView &key, DateTime modified_time);
     void tsd_remove_key(void *memory, const ValueView &key, DateTime modified_time);
     [[nodiscard]] void *tsd_child_memory_for_write(void *memory, std::size_t slot);
