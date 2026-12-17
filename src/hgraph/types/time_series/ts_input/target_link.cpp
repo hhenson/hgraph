@@ -1237,6 +1237,7 @@ namespace hgraph::detail
         writes_parent_output = std::exchange(other.writes_parent_output, false);
         tracks_structure = std::exchange(other.tracks_structure, false);
         tracks_key = std::exchange(other.tracks_key, false);
+        producer_notified = std::exchange(other.producer_notified, false);
         if (producer().bound())
         {
             if (tracks_key)
@@ -1262,6 +1263,7 @@ namespace hgraph::detail
         {
             owner->invalidate_sampled_delta();
             if (!detail::enclosing_slots_alive(owner->tracking.parent, modified_time)) { return; }
+            producer_notified = true;
         }
         // A retarget or in-place tail flush may have left active positions out
         // of range. Skip retries while a root growing list keeps a fixed or
@@ -1348,6 +1350,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkState::unsubscribe_tracking()
     {
+        producer_notified = false;
         auto previous = tracking_source();
         if (!previous.bound()) { return; }
         const auto view = previous.data_view();
@@ -1362,6 +1365,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkState::source_invalidated(const TSDataTracking *source) noexcept
     {
+        producer_notified = false;
         if (owner != nullptr) { owner->source_invalidated(source); }
     }
 
@@ -1931,7 +1935,12 @@ namespace hgraph::detail
         // A route change can happen inside the producer's own dispatch.
         // Re-registering its observers would lose the pending tick. Only
         // move the follower registration, leaving the active paths intact.
-        const bool same_producer = sampled && tracked && !tracks_keyed_producer() && state_.sampled_binding &&
+        // A timeless re-offer of a forwarding output also keeps the live
+        // subscription. Replaying a vacant producer's clock cannot recover
+        // a clear already observed on this route.
+        const bool plain_reoffer = !sampled && replay_source_time && !quiet_replay && previous_producer.bound();
+        const bool same_producer = tracked && !tracks_keyed_producer() &&
+                                   (plain_reoffer || (sampled && state_.sampled_binding)) &&
                                    previous_producer.same_as(forwarding_producer_for(target));
         const bool previous_was_valid = !tracked && sampled && state_.target.view(modified_time).valid();
         // P6: the cycle record must pre-date this bind for the round trip to
@@ -1949,7 +1958,7 @@ namespace hgraph::detail
 
         auto &state = state_;
         state.target = target;
-        state.sampled_binding = sampled;
+        state.sampled_binding = sampled || (same_producer && state.sampled_binding);
         auto rollback = make_scope_exit<true>([this] { unbind_noexcept(); expire_followers(); });
         structural_ops_->attach_endpoint(*this);
         // RFC 0036: whether the bound endpoint can move is a property of the
@@ -2074,6 +2083,9 @@ namespace hgraph::detail
         }
         else
         {
+            // Relay expiry detaches without going through unsubscribe_tracking.
+            // Its notification cannot witness a clear on the next route.
+            state_.producer_notified = false;
             auto observed = state_.tracking_source();
             unsubscribe_handle_noexcept(observed, &state_);
         }
@@ -2127,7 +2139,15 @@ namespace hgraph::detail
     {
         invalidate_sampled_delta();
         if (!detail::enclosing_slots_alive(tracking.parent, modified_time)) { return; }
-        if (!tracking.record_modified(modified_time)) { return; }
+        if (!tracking.record_modified(modified_time))
+        {
+            // A clear or republication can change a growing list's published
+            // positions after a reader has cached them in this evaluation.
+            // The list refreshes its snapshot and coalesces its own wake.
+            if (tracking.last_modified_time != modified_time) { return; }
+            const auto *parent = tracking.parent.parent_storage_type().schema();
+            if (parent == nullptr || !parent->is_unbounded_tsl()) { return; }
+        }
         tracking.parent.notify_child_modified(modified_time);
     }
 

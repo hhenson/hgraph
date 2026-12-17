@@ -1,17 +1,20 @@
 #include "target_link_ops.h"
 #include "../ts_data/ownership.h"
+#include "../../metadata/detail/list_delta_projection.h"
+#include "../../metadata/detail/ts_data_seams.h"
 #include <hgraph/types/time_series/ts_data/impl/current_state_ops.h>
 #include <hgraph/types/time_series/ts_delta.h>
 #include <hgraph/types/time_series/ts_data/ts_labels.h>
 
 #include <hgraph/types/metadata/type_registry.h>
-#include <hgraph/types/value/bundle_builder.h>
+#include <hgraph/types/value/value_builder.h>
 #include <hgraph/types/value/value.h>
 #include <hgraph/util/scope.h>
 
 #include "../detail/ts_input_seams.h"
 #include <hgraph/types/python_ops.h>
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <stdexcept>
@@ -265,6 +268,100 @@ namespace hgraph::detail
             return target_link_atomic_delta_view(context, memory, evaluation_time).data();
         }
 
+        [[nodiscard]] ts_input_seams::VacantEdit vacant_edit(const TSInputTargetLinkStorage &link,
+                                                              const TSDataView &producer, DateTime time)
+        {
+            using ts_input_seams::VacantEdit;
+            // A retarget can wake the link at the time the new producer
+            // cleared. Only forward edits observed while following it.
+            if (!link.state_.producer_notified || !producer.valid() || time == MIN_DT) { return VacantEdit::None; }
+            if (producer.tracking().cleared_at(time)) { return VacantEdit::Clear; }
+            if (producer.schema()->is_unbounded_tsl() && producer.tracking().last_modified_time == time &&
+                !producer.has_current_value())
+            {
+                return VacantEdit::List;
+            }
+            return VacantEdit::None;
+        }
+
+        // A second vacant resize can coalesce with the first notification.
+        // Borrow the new producer's current extent and empty map directly.
+        // Replay still holds the old producer's positions, so the removal
+        // set projects that producer against the live extent on every read.
+        struct VacantListMove
+        {
+            SetValueOps removed_set_ops{};
+            IndexedValueOps list_delta_bundle_ops{};
+            ValueTypeRef binding{}, canonical{}, removed_set_binding{}, removed_owned_binding{}, ordinal_key_binding{};
+
+            void bind(ValueTypeRef owner, const MemoryUtils::StoragePlan &plan)
+            {
+                canonical = owner;
+                removed_owned_binding = BundleBuilder{owner}.field_binding(0);
+                ordinal_key_binding = compact_element_binding(removed_owned_binding);
+                ts_data_plan_factory_detail::ListDeltaProjection<VacantListMove>::configure(*this);
+                removed_set_binding = intern_value_type(*removed_owned_binding.schema(), plan, removed_set_ops);
+                binding = intern_value_type(*owner.schema(), plan, list_delta_bundle_ops);
+            }
+
+            ValueTypeRef canonical_delta() const { return canonical; }
+            static const TSInputTargetLinkStorage &link(const void *m)
+            {
+                return *static_cast<const TSInputTargetLinkStorage *>(m);
+            }
+            static ValueView current_field(const void *m, std::size_t i)
+            {
+                if (!m) { return {}; }
+                const auto target = link(m).producer_view();
+                const auto &ops = target.ops();
+                return ops.current_delta_view_impl(ops.context, target.data()).as_bundle().at(i);
+            }
+            static std::size_t candidate_count(const void *m)
+            {
+                const auto &move = link(m);
+                const auto prior = move.previous_target_view();
+                const auto time = move.tracking.last_modified_time;
+                if (prior.tracking().cleared_at(time)) { return ts_data_seams::dynamic_cleared_extent(prior, time); }
+                const auto previous = prior.as_list();
+                return std::max(previous.size(), previous.previous_size(time));
+            }
+            static std::size_t candidate(const void *, std::size_t i) { return i; }
+            static const std::int64_t &index_key(const void *m, std::size_t i)
+            {
+                return ts_data_seams::dynamic_ordinal_key(link(m).previous_target_view(), i);
+            }
+            bool is_removed(const void *m, std::size_t i) const
+            {
+                const auto &move = link(m);
+                const auto prior = move.previous_target_view();
+                const auto previous = prior.as_list();
+                const auto time = move.tracking.last_modified_time;
+                const auto target = move.producer_view();
+                const auto size = target.as_list().size();
+                if (prior.tracking().cleared_at(time))
+                {
+                    return i >= size ? i < ts_data_seams::dynamic_cleared_extent(prior, time)
+                                     : ts_data_seams::dynamic_cleared_position(prior, time, i);
+                }
+                if (i >= size && i < previous.previous_size(time)) { return true; }
+                if (i < size && i < previous.size() && previous.at(i).has_current_value()) { return true; }
+
+                // The old producer may itself have lost a position this tick.
+                if (prior.tracking().last_modified_time != time) { return false; }
+                const auto &ops = prior.ops();
+                const ValueView delta{prior.layout().delta_binding, ops.delta_memory_impl(ops.context, prior.data())};
+                const auto key = static_cast<Int>(i);
+                return delta.as_bundle().at(0).as_set().contains(ValueView{ordinal_key_binding, &key});
+            }
+        };
+
+        struct TargetLinkListContext final : TSInputTargetLinkContext
+        {
+            TSDataLayout layout{};
+            IndexedTSDataOps ops{};
+            std::unique_ptr<VacantListMove> vacant_move{};
+        };
+
         [[nodiscard]] ValueView resolve_collection_delta(const TSInputTargetLinkContext &state,
                                                          const void *memory,
                                                          const TSInputTargetLinkStorage &link,
@@ -275,8 +372,23 @@ namespace hgraph::detail
                 return {};
             }
 
-            const auto target     = link.producer_view();
+            const auto target = link.producer_view();
             const bool transition = link.structural_transition_active();
+            const bool vacant_list = vacant_edit(link, target, evaluation_time) == ts_input_seams::VacantEdit::List;
+            // A vacant growing list hides its public clock but its containing
+            // delta still needs the original extent/position edits. Sampling
+            // its current value would lose those removals.
+            const bool moved_list = vacant_list && transition && link.previous_target_output().bound() &&
+                                    !link.previous_target_output().same_as(link.producer_output());
+            if (vacant_list)
+            {
+                if (moved_list)
+                {
+                    return {static_cast<const TargetLinkListContext &>(state).vacant_move->binding, &link};
+                }
+                const auto &ops = target.ops();
+                return ValueView{target.layout().delta_binding, ops.delta_memory_impl(ops.context, target.data())};
+            }
             const bool sampled_now =
                 link.last_sample_time == evaluation_time ||
                 (transition && link.sampled_structural_transition());
@@ -2081,7 +2193,7 @@ namespace hgraph::detail
                 context->active_ops = &context->ops;
                 return finish_target_link_context(std::move(storage), *context);
             }
-            using Context = TargetLinkContextFor<TSDataLayout, IndexedTSDataOps>;
+            using Context = TargetLinkListContext;
             auto storage = make_target_link_context_storage<Context>();
             auto *context = storage.as<Context>();
             initialise_target_link_context(*context, schema, storage_offset, storage_role);
@@ -2111,6 +2223,11 @@ namespace hgraph::detail
             context->ops.element_memory_impl = &target_link_indexed_element_memory;
             context->ops.mutable_element_memory_impl = &target_link_indexed_mutable_element_memory;
             configure_target_link_delta_binding(*context, schema, root_plan, context->layout, context->ops);
+            if (schema.is_unbounded_tsl())
+            {
+                context->vacant_move = std::make_unique<VacantListMove>();
+                context->vacant_move->bind(context->layout.canonical_delta_binding, root_plan);
+            }
             context->indexed_access = schema.kind == TSTypeKind::TSB ? &target_link_bundle_access
                                                                      : &target_link_list_access;
             context->active_layout = &context->layout;
@@ -2358,6 +2475,18 @@ namespace hgraph::ts_input_seams
         return link != nullptr && link->producer_output().bound()
                    ? link->producer_output().data_view()
                    : TSDataView{};
+    }
+
+    VacantEdit target_link_vacant_edit(const void *context, const void *memory,
+                                       const TSDataView &producer, DateTime time)
+    {
+        const auto *link = detail::target_link_for(context, memory);
+        return link != nullptr ? detail::vacant_edit(*link, producer, time) : VacantEdit::None;
+    }
+
+    ValueView target_link_collection_delta(const void *context, const void *memory, DateTime time)
+    {
+        return detail::target_link_collection_delta_view(context, memory, time);
     }
 
     TSOutputView target_link_delta_target(const void *context, const TSOutputView &output)
