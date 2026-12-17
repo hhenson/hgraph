@@ -312,6 +312,101 @@ TEST_CASE("python-user-nodes: a structural TSB materializes its associated Pytho
     CHECK_FALSE(module_loaded("hgraph"));
 }
 
+TEST_CASE("python-user-nodes: a sampled list move and vacant shrink clear the prior position",
+          "[python_user_nodes][non-keyed-forwarding]")
+{
+    ensure_interpreter();
+    auto &registry = TypeRegistry::instance();
+    bool clear_prior = false;
+    bool retarget_hole = false;
+    bool clear_published = false;
+    SECTION("the previous producer stays published") {}
+    SECTION("the previous producer is invalidated between reads") { clear_prior = true; }
+    SECTION("a hole in the previous producer changes route before the whole clear")
+    {
+        clear_prior = true;
+        retarget_hole = true;
+        SECTION("the other position stays published until the whole clear") {}
+        SECTION("the other position already observed a clear") { clear_published = true; }
+    }
+    const auto *scalar = registry.ts(int_meta());
+    const auto *inner = registry.tsl(scalar, hgraph::unbounded_tsl_size);
+    const auto *outer = registry.tsl(inner, hgraph::unbounded_tsl_size);
+    TSOutput published{scalar}, u{scalar}, v{scalar};
+    TSOutput sibling{inner}, second{inner};
+    TSOutput first = retarget_hole
+        ? TSOutput{hgraph::TSEndpointSchema::non_peered_list(inner, hgraph::TSEndpointSchema::peered(scalar))}
+        : TSOutput{inner};
+    TSOutput list{hgraph::TSEndpointSchema::non_peered_list(outer, hgraph::TSEndpointSchema::peered(inner))};
+    const auto start = tick(1);
+    auto initial = list.view(start);
+    auto items = initial.as_list();
+    items.resize(2);
+    items.at(0).bind_forwarding_target(sibling.view(start));
+    items.at(1).bind_forwarding_target(first.view(start));
+    const auto publish = [&](TSOutput &source, std::size_t size, std::size_t position) {
+        auto output = source.view(start);
+        auto values = output.as_list();
+        values.resize(size);
+        hgraph::apply_delta(values.at(position), Value{Int{9}}.view());
+    };
+    publish(sibling, 2, 0);
+    if (retarget_hole) {
+        auto old = first.view(start);
+        auto positions = old.as_list();
+        positions.resize(2);
+        positions.at(0).bind_forwarding_target(published.view(start));
+        positions.at(1).bind_forwarding_target(u.view(start));
+        hgraph::apply_delta(published.view(start), Value{Int{7}}.view());
+    } else {
+        publish(first, 2, 0);
+    }
+    publish(second, 3, 2);
+
+    const auto now = tick(2);
+    auto output = list.view(now);
+    auto current = output.as_list();
+    auto next = second.view(now);
+    current.at(1).bind_forwarding_target_sampled(next);
+    next.as_list().resize(2);
+    const nb::object first_delta = delta_value_to_python(output);
+    const nb::object before = first_delta["modified"][nb::int_{1}];
+    CHECK(nb::cast<Int>(before["size_modified"]) == 2);
+    CHECK(contains(before["removed"], nb::int_{0}));
+    CHECK_FALSE(contains(before["removed"], nb::int_{1}));
+
+    if (clear_prior) {
+        auto old = first.view(now);
+        if (retarget_hole) {
+            auto positions = old.as_list();
+            positions.at(1).bind_forwarding_target(v.view(now));
+            if (clear_published) {
+                auto source = published.view(now);
+                REQUIRE(source.begin_mutation(now).invalidate());
+            }
+        }
+        REQUIRE(old.begin_mutation(now).invalidate());
+        const nb::object after_clear = delta_value_to_python(output);
+        const nb::object retained = after_clear["modified"][nb::int_{1}];
+        CHECK(nb::cast<Int>(retained["size_modified"]) == 2);
+        const nb::object removals = retained["removed"];
+        CHECK(nb::len(removals) == 1);
+        CHECK(contains(removals, nb::int_{0}));
+        CHECK_FALSE(contains(removals, nb::int_{1}));
+    }
+    next.as_list().resize(1);
+    const nb::object delta = delta_value_to_python(output);
+    const nb::object edit = delta["modified"][nb::int_{1}];
+    CHECK(nb::cast<Int>(edit["size_modified"]) == 1);
+    const nb::object modified = edit["modified"];
+    CHECK(nb::len(modified) == 0);
+    CHECK(contains(edit["removed"], nb::int_{0}));
+    CHECK(contains(edit["removed"], nb::int_{1}));
+    CHECK(nb::cast<Int>(before["size_modified"]) == 2);
+    CHECK_FALSE(contains(before["removed"], nb::int_{1}));
+    CHECK_FALSE(module_loaded("_hgraph"));
+}
+
 TEST_CASE("python-user-nodes: a TSD output converts through the registered table",
           "[python_user_nodes][rfc0035]")
 {

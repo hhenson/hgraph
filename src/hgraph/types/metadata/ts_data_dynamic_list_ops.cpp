@@ -19,6 +19,7 @@
 #include "detail/ts_data_seams.h"
 #include "detail/list_delta_projection.h"
 
+#include "../time_series/detail/ts_input_seams.h"
 #include "../time_series/ts_data/ownership.h"
 
 #include <fmt/format.h>
@@ -144,7 +145,11 @@ namespace hgraph::ts_data_plan_factory_detail
                     index = std::exchange(elements_[index].next_modified, no_modified_index);
                 }
                 flush_retained();
-                if (modified_snapshot_) { modified_snapshot_->reset_end = 0; }
+                if (modified_snapshot_)
+                {
+                    modified_snapshot_->reset_end = 0;
+                    modified_snapshot_->cleared_links.clear();
+                }
                 delta_time_ = modified_time;
                 previous_size_ = this->size();
             }
@@ -154,6 +159,26 @@ namespace hgraph::ts_data_plan_factory_detail
                 // Truncation retains child cursors through this cycle and
                 // preserves the delta baseline if another write follows.
                 prepare_delta(now);
+                // Stopping a forwarding child drops its producer. Before that
+                // happens retain only published positions and witnessed clears.
+                // A plain retarget between two holes also enters the modified
+                // ring, but carries neither kind of value edit.
+                const auto count = std::min(size(), previous_size_);
+                if (count && element_type_.ops_ref().is_target_link)
+                {
+                    if (!modified_snapshot_) { modified_snapshot_ = std::make_unique<ModifiedSnapshot>(); }
+                    auto &cleared = modified_snapshot_->cleared_links;
+                    cleared.resize(count);
+                    const auto &ops = element_type_.ops_ref();
+                    for (std::size_t i = 0; i < count; ++i)
+                    {
+                        if (ops.has_current_value_impl(ops.context, child_memory(i)) ||
+                            (tracking_.last_modified_time == now && child_change(i) == ChildChange::Removed))
+                        {
+                            cleared[i] = true;
+                        }
+                    }
+                }
                 if (size() < retained_size())
                 {
                     if (!modified_snapshot_) { modified_snapshot_ = std::make_unique<ModifiedSnapshot>(); }
@@ -161,6 +186,23 @@ namespace hgraph::ts_data_plan_factory_detail
                     modified_snapshot_->reset_end = retained_size();
                 }
                 truncate_to(0);
+            }
+
+            void invalidate_modified_snapshot() const noexcept
+            {
+                if (modified_snapshot_) { modified_snapshot_->valid = false; }
+            }
+
+            [[nodiscard]] bool cleared_position(std::size_t index) const noexcept
+            {
+                if (index >= previous_size_ || index >= retained_size()) { return false; }
+                // A tail truncated before the whole clear was already removed.
+                if (modified_snapshot_ && index >= modified_snapshot_->reset_begin &&
+                    index < modified_snapshot_->reset_end) { return true; }
+                const auto &ops = element_type_.ops_ref();
+                if (!ops.is_target_link) { return ops.tracking_impl(ops.context, child_memory(index))->cleared_at(delta_time_); }
+                return modified_snapshot_ && index < modified_snapshot_->cleared_links.size() &&
+                       modified_snapshot_->cleared_links[index];
             }
 
             void record_child_modified(std::size_t index, DateTime modified_time)
@@ -176,7 +218,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 // at a given evaluation time. Append its index to the ring so
                 // readers see children in notification order.
                 auto &entry = elements_[index];
-                if (modified_snapshot_) { modified_snapshot_->valid = false; }
+                invalidate_modified_snapshot();
                 if (entry.next_modified != no_modified_index) { return; }
                 if (modified_tail_ == no_modified_index)
                 {
@@ -201,7 +243,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 }
                 if (index < elements_.size() && elements_[index].next_modified != no_modified_index)
                 {
-                    if (modified_snapshot_) { modified_snapshot_->valid = false; }
+                    invalidate_modified_snapshot();
                     if (elements_[index].next_modified == index)
                     {
                         elements_[index].next_modified = no_modified_index;
@@ -314,6 +356,44 @@ namespace hgraph::ts_data_plan_factory_detail
                 return this->size() + ordinal;
             }
 
+            enum class ChildChange { None, Updated, Removed };
+
+            [[nodiscard]] ChildChange child_change(std::size_t index) const
+            {
+                const auto time = tracking_.last_modified_time;
+                if (time == MIN_DT) { return ChildChange::None; }
+                const auto &ops = element_type_.ops_ref();
+                const auto *data = child_memory(index);
+                const auto &child = *ops.tracking_impl(ops.context, data);
+                if (child.cleared_at(time)) { return ChildChange::Removed; }
+                if (child.last_modified_time != time) { return ChildChange::None; }
+                // Forwarding links stamp the notification even when their producer
+                // cleared its value. Keep the link clock for sampled updates.
+                if (ops.is_target_link)
+                {
+                    const auto producer = ts_input_seams::target_link_producer_view(ops.context, data);
+                    if (!producer.valid() || (!producer.has_current_value() && producer.last_modified_time() == MIN_DT))
+                    {
+                        const auto edit = ts_input_seams::target_link_vacant_edit(ops.context, data, producer, time);
+                        if (edit == ts_input_seams::VacantEdit::Clear) { return ChildChange::Removed; }
+                        if (edit == ts_input_seams::VacantEdit::List) { return ChildChange::Updated; }
+                        // Keyed input followers can still carry transition removals (TS-15).
+                        const bool keyed_input = element_type_.role() != TypeRole::Output &&
+                                                 (ops.kind == TSTypeKind::TSS || ops.kind == TSTypeKind::TSD);
+                        if (!keyed_input || !ts_input_seams::target_link_transition(ops.context, data, time))
+                        {
+                            return ChildChange::None;
+                        }
+                    }
+                }
+                return ChildChange::Updated;
+            }
+
+            [[nodiscard]] bool child_updated(std::size_t index) const
+            {
+                return child_change(index) == ChildChange::Updated;
+            }
+
             const std::vector<std::size_t> &published() const { return modified_snapshot().published; }
             const std::int64_t             *changed_size() const {
                 if (!structural_delta_current() || this->size() == previous_size_) return nullptr;
@@ -375,6 +455,8 @@ namespace hgraph::ts_data_plan_factory_detail
                     const auto &cache = *modified_snapshot_;
                     result.live_bytes += sizeof(cache) + (cache.visible.size() + cache.published.size()) * sizeof(std::size_t);
                     result.reserved_bytes += sizeof(cache) + (cache.visible.capacity() + cache.published.capacity()) * sizeof(std::size_t);
+                    result.live_bytes += cache.cleared_links.size();
+                    result.reserved_bytes += cache.cleared_links.capacity();
                     result += cache.slots.dynamic_storage_metrics();
                 }
                 const auto *ops = element_type_.ops();
@@ -413,6 +495,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 ModifiedSnapshotKey      key{};
                 std::vector<std::size_t> visible{};
                 std::vector<std::size_t> published{};
+                std::vector<std::uint8_t> cleared_links{};
                 bool                     valid{false};
                 // Retained before the last whole-owner reset: clear on revival.
                 std::size_t              reset_begin{0};
@@ -432,9 +515,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     snapshot.published.clear();
                     for_each_modified_index([&](std::size_t index) {
                         snapshot.visible.push_back(index);
-                        const auto &ops = element_type_.ops_ref();
-                        if (ops.tracking_impl(ops.context,child_memory(index))->last_modified_time == delta_time())
-                            snapshot.published.push_back(index);
+                        if (child_updated(index)) { snapshot.published.push_back(index); }
                         return true;
                     });
                     snapshot.key   = key;
@@ -536,6 +617,9 @@ namespace hgraph::ts_data_plan_factory_detail
 
             TSRoleTypeRef                   element_type_{};
             TSDataTracking                    tracking_{};
+            // A relay may detach a sibling while the elements are being destroyed.
+            // Keep the modified ring's snapshot alive until all children are gone.
+            mutable std::unique_ptr<ModifiedSnapshot> modified_snapshot_{};
             // Handles may move as the vector grows, but the child TSData bytes
             // must not. The heap-only policy above keeps published child
             // addresses stable while preserving vector locality for handles.
@@ -545,8 +629,6 @@ namespace hgraph::ts_data_plan_factory_detail
             std::int64_t                    live_size_{0};
             std::size_t                     previous_size_{0};
             ListValidity                    validity_{};
-            // Transient slot subscriptions and a snapshot derived from the modified ring.
-            mutable std::unique_ptr<ModifiedSnapshot> modified_snapshot_{};
         };
 
         void dynamic_list_storage_construct(void *dst, const void *)
@@ -1026,10 +1108,7 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 const auto &ops = child_ops(state->element_type);
                 const auto *data = storage(memory).child_memory(index);
-                const auto  parent_time = storage(memory).tracking().last_modified_time;
-                const auto *child_tracking = ops.tracking_impl(ops.context, data);
-                if (parent_time == MIN_DT || child_tracking == nullptr ||
-                    child_tracking->last_modified_time != parent_time)
+                if (!storage(memory).child_updated(index))
                 {
                     return ValueView{state->element_delta_binding, nullptr};
                 }
@@ -1313,17 +1392,6 @@ namespace hgraph::ts_data_plan_factory_detail
                 return builder.build_storage();
             }
 
-            [[nodiscard]] static bool child_modified_for_parent_time(const DynamicTSLContext *state,
-                                                                     const void *memory,
-                                                                     std::size_t index) noexcept
-            {
-                const auto &ops = child_ops(state->element_type);
-                const auto *data = storage(memory).child_memory(index);
-                const auto  time = storage(memory).tracking().last_modified_time;
-                const auto *child_tracking = ops.tracking_impl(ops.context, data);
-                return time != MIN_DT && child_tracking != nullptr && child_tracking->last_modified_time == time;
-            }
-
             [[nodiscard]] static std::size_t dynamic_delta_map_size(const void *context,
                                                                     const void *memory) noexcept
             {
@@ -1334,7 +1402,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 if (count != unavailable) return count;
                 std::size_t valid = 0;
                 for (std::size_t i = 0; i < store.size(); ++i)
-                    if (child_modified_for_parent_time(ctx(context), memory, i)) ++valid;
+                    if (store.child_updated(i)) ++valid;
                 return valid;
             }
 
@@ -1376,14 +1444,13 @@ namespace hgraph::ts_data_plan_factory_detail
                 return ctx(context)->element_delta_binding;
             }
 
-            [[nodiscard]] static bool dynamic_delta_map_contains(const void *context,
+            [[nodiscard]] static bool dynamic_delta_map_contains(const void *,
                                                                  const void *memory,
                                                                  const void *key)
             {
-                const auto *state = ctx(context);
                 const auto index = *MemoryUtils::cast<std::int64_t>(key);
                 return index >= 0 && static_cast<std::size_t>(index) < storage(memory).size() &&
-                       child_modified_for_parent_time(state, memory, static_cast<std::size_t>(index));
+                       storage(memory).child_updated(static_cast<std::size_t>(index));
             }
 
             [[nodiscard]] static const void *dynamic_delta_map_value_at(const void *context,
@@ -1394,7 +1461,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 const auto index = *MemoryUtils::cast<std::int64_t>(key);
                 if (index < 0) { return nullptr; }
                 const auto slot = static_cast<std::size_t>(index);
-                if (slot >= storage(memory).size() || !child_modified_for_parent_time(state, memory, slot))
+                if (slot >= storage(memory).size())
                 {
                     return nullptr;
                 }
@@ -1498,8 +1565,8 @@ namespace hgraph::ts_data_plan_factory_detail
                     }
                     for (std::size_t index = 0; index < max_size; ++index)
                     {
-                        const bool lhs_modified = index < lhs_size && child_modified_for_parent_time(state, lhs, index);
-                        const bool rhs_modified = index < rhs_size && child_modified_for_parent_time(state, rhs, index);
+                        const bool lhs_modified = index < lhs_size && storage(lhs).child_updated(index);
+                        const bool rhs_modified = index < rhs_size && storage(rhs).child_updated(index);
                         if (lhs_modified != rhs_modified) { return false; }
                         if (lhs_modified &&
                             !child_delta_view(state, lhs, index).equals(child_delta_view(state, rhs, index)))
@@ -1582,6 +1649,10 @@ namespace hgraph::ts_data_plan_factory_detail
                 for (const auto index : store.published())
                 {
                     Value child_delta{child_delta_view(state, memory, index)};
+                    if (!child_delta.has_value())
+                    {
+                        throw std::logic_error("dynamic TSL update has no child delta");
+                    }
                     if (child_delta.binding() != value_binding)
                     {
                         throw std::logic_error("dynamic TSL delta copy materialized the wrong value binding");
@@ -1610,20 +1681,19 @@ namespace hgraph::ts_data_plan_factory_detail
                 return result;
             }
 
-            [[nodiscard]] static bool dynamic_delta_key_set_equals(const void *context,
+            [[nodiscard]] static bool dynamic_delta_key_set_equals(const void *,
                                                                    const void *lhs,
                                                                    const void *rhs) noexcept
             {
                 if (lhs == nullptr || rhs == nullptr) { return lhs == rhs; }
                 return fallback_on_exception(false, [&] {
-                    const auto *state = ctx(context);
                     const auto lhs_size = storage(lhs).size();
                     const auto rhs_size = storage(rhs).size();
                     const auto max_size = std::max(lhs_size, rhs_size);
                     for (std::size_t index = 0; index < max_size; ++index)
                     {
-                        const bool lhs_modified = index < lhs_size && child_modified_for_parent_time(state, lhs, index);
-                        const bool rhs_modified = index < rhs_size && child_modified_for_parent_time(state, rhs, index);
+                        const bool lhs_modified = index < lhs_size && storage(lhs).child_updated(index);
+                        const bool rhs_modified = index < rhs_size && storage(rhs).child_updated(index);
                         if (lhs_modified != rhs_modified) { return false; }
                     }
                     return true;
@@ -1715,10 +1785,7 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 const auto &v = storage(m);
                 if (i >= v.size()) return i - v.size() < v.removed_index_count();
-                const auto &o = element_type.ops_ref();
-                const auto &t = *o.tracking_impl(o.context, v.child_memory(i));
-                return t.last_modified_time == MIN_DT && t.last_empty_delta_time != MIN_DT &&
-                       t.last_empty_delta_time == v.tracking().last_modified_time;
+                return v.child_change(i) == DynamicTSLStorage::ChildChange::Removed;
             }
             const std::int64_t &index_key(const void *m,std::size_t i) const { return storage(m).ordinal_key(i); }
             const std::int64_t *changed_size(const void *m) const { return storage(m).changed_size(); }
@@ -2018,6 +2085,45 @@ namespace hgraph::ts_data_seams
     const TSDataTracking &dynamic_tracking(const void *memory) noexcept
     {
         return ts_data_plan_factory_detail::storage(memory).tracking();
+    }
+
+    namespace
+    {
+        bool is_dynamic_list_storage(TSRoleTypeRef type) noexcept
+        {
+            const auto *plan = type.plan();
+            return plan && plan->lifecycle.destroy == &ts_data_plan_factory_detail::dynamic_list_storage_destroy;
+        }
+
+        const auto &dynamic_list_storage(const TSDataView &list)
+        {
+            if (!is_dynamic_list_storage(list.storage_type()))
+                throw std::logic_error("growing-list projection requires native list storage");
+            return ts_data_plan_factory_detail::storage(list.data());
+        }
+    }
+
+    void invalidate_dynamic_parent_snapshot(const TSParentLink &parent) noexcept
+    {
+        if (parent.parent_data() && is_dynamic_list_storage(parent.parent_storage_type()))
+            ts_data_plan_factory_detail::storage(parent.parent_data()).invalidate_modified_snapshot();
+    }
+
+    std::size_t dynamic_cleared_extent(const TSDataView &list, DateTime time)
+    {
+        const auto &store = dynamic_list_storage(list);
+        return store.delta_time() == time ? std::min(store.previous_size(), store.retained_size()) : 0;
+    }
+
+    bool dynamic_cleared_position(const TSDataView &list, DateTime time, std::size_t index)
+    {
+        const auto &store = dynamic_list_storage(list);
+        return store.delta_time() == time && store.cleared_position(index);
+    }
+
+    const std::int64_t &dynamic_ordinal_key(const TSDataView &list, std::size_t index)
+    {
+        return dynamic_list_storage(list).ordinal_key(index);
     }
 
     std::size_t dynamic_size(const void *memory) noexcept { return ts_data_plan_factory_detail::storage(memory).size(); }

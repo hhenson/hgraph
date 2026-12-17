@@ -143,6 +143,9 @@ namespace hgraph::detail
         // and lifetime notifications, not every value tick in the collection.
         bool tracks_structure{false};
         bool tracks_key{false};
+        // A route change can stamp the link at the producer's edit time.
+        // Only a notification on this subscription witnesses the edit.
+        bool producer_notified{false};
         // True when a nested writer uses the target as its output storage.
         bool writes_parent_output{false};
         SchedulingNotifier  scheduling_notifier;

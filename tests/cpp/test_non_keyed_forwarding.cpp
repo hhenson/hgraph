@@ -331,16 +331,16 @@ namespace
         return children;
     }
 
-    /** The positions an assembled fixed list's ``modified`` map reports, after
+    /** The positions a list's ``modified`` map reports, after
         checking that every reading of the delta names the same positions. */
-    [[nodiscard]] std::vector<Int> modified_positions(const TSInputView &list)
+    [[nodiscard]] std::vector<Int> modified_positions(const auto &list)
     {
-        const auto       delta    = list.delta_value().as_bundle();
+        const BundleView delta    = list.delta_value().as_bundle();
         const auto       modified = delta.at("modified").as_map();
         std::vector<Int> positions;
         for (const auto &[key, value] : modified)
         {
-            static_cast<void>(value);
+            REQUIRE(value.has_value());
             positions.push_back(key.checked_as<Int>());
         }
         CHECK(modified.size() == positions.size());
@@ -359,6 +359,338 @@ namespace
             CHECK(keys.view().as_set().contains(key.view()) == reported);
         }
         return positions;
+    }
+
+    TEST_CASE("Growing list forwarding forgets notifications when a relay expires", "[non-keyed-forwarding]")
+    {
+        TSOutput sibling{ts_type<N>()}, first{ts_type<N>()}, second{ts_type<N>()};
+        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), TSEndpointSchema::peered(ts_type<N>()))};
+        auto start = list.view(MIN_ST);
+        auto initial = start.as_list();
+        initial.resize(2);
+        initial.at(0).bind_forwarding_target(sibling.view(MIN_ST));
+        apply_delta(sibling.view(MIN_ST), Value{Int{4}}.view());
+        apply_delta(second.view(MIN_ST), Value{Int{15}}.view());
+
+        const auto now = MIN_ST + MIN_TD;
+        auto output = list.view(now);
+        auto items = output.as_list();
+        {
+            TSOutput relay{TSEndpointSchema::peered(ts_type<N>())};
+            relay.view(MIN_ST).bind_forwarding_target(first.view(MIN_ST));
+            initial.at(1).bind_forwarding_target(relay.view(MIN_ST));
+            apply_delta(first.view(now), Value{Int{9}}.view());
+            REQUIRE(items.at(1).valid());
+            REQUIRE(modified_positions(output) == std::vector<Int>{1});
+        }
+        REQUIRE_FALSE(items.at(1).valid());
+        REQUIRE(first.view(now).valid());
+        CHECK(modified_positions(output).empty());
+        auto next = second.view(now);
+        SECTION("the new producer cleared before binding")
+        {
+            REQUIRE(next.begin_mutation(now).invalidate());
+            items.at(1).bind_forwarding_target(next);
+            CHECK(output.delta_value().as_bundle().at("removed").as_set().empty());
+            CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}).view()));
+        }
+        SECTION("the new producer cleared after binding")
+        {
+            items.at(1).bind_forwarding_target(next);
+            REQUIRE(items.at(1).valid());
+            REQUIRE(next.begin_mutation(now).invalidate());
+            CHECK(output.delta_value().as_bundle().at("removed").as_set().contains(Value{Int{1}}.view()));
+            CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}, {1}).view()));
+        }
+        CHECK(items.at(0).valid());
+        CHECK(items.size() == 2);
+        CHECK(modified_positions(output).empty());
+    }
+
+    TEST_CASE("Growing list forwarding refreshes a previously read delta within one evaluation", "[non-keyed-forwarding]")
+    {
+        TSOutput first{ts_type<N>()}, second{ts_type<N>()}, third{ts_type<N>()};
+        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), TSEndpointSchema::peered(ts_type<N>()))};
+        auto start = list.view(MIN_ST);
+        auto initial = start.as_list();
+        initial.resize(2);
+        initial.at(0).bind_forwarding_target(first.view(MIN_ST));
+        initial.at(1).bind_forwarding_target(second.view(MIN_ST));
+        apply_delta(first.view(MIN_ST), Value{Int{4}}.view());
+        apply_delta(second.view(MIN_ST), Value{Int{9}}.view());
+
+        const auto now = MIN_ST + MIN_TD;
+        auto output = list.view(now);
+        auto child = second.view(now);
+        SECTION("only clears observed on the current route remove a position")
+        {
+            apply_delta(third.view(MIN_ST), Value{Int{15}}.view());
+            auto items = output.as_list();
+            auto next  = third.view(now);
+            const Value seed{start.delta_value()};
+            const auto check_clear = [&] {
+                CHECK(modified_positions(output).empty());
+                CHECK(output.delta_value().as_bundle().at("removed").as_set().contains(Value{Int{1}}.view()));
+                const Value copy{output.delta_value()};
+                CHECK(copy.view().equals(dynamic_list_delta<N>({}, {1}).view()));
+                TSOutput replay{ts_type<DynList>()};
+                apply_delta(replay.view(MIN_ST), seed.view());
+                apply_delta(replay.view(now), copy.view());
+                auto result = replay.view(now);
+                auto restored = result.as_list();
+                CHECK(restored.size() == 2);
+                CHECK_FALSE(restored.at(1).valid());
+            };
+            SECTION("clear before retarget")
+            {
+                REQUIRE(next.begin_mutation(now).invalidate());
+                items.at(1).bind_forwarding_target(next);
+                CHECK(modified_positions(output).empty());
+                CHECK(output.delta_value().as_bundle().at("removed").as_set().size() == 0);
+                CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}).view()));
+            }
+            SECTION("clear after retarget")
+            {
+                items.at(1).bind_forwarding_target(next);
+                REQUIRE(modified_positions(output) == std::vector<Int>{1});
+                REQUIRE(next.begin_mutation(now).invalidate());
+                SECTION("read immediately") { check_clear(); }
+                SECTION("re-offer the same timeless source")
+                {
+                    items.at(1).bind_forwarding_target(third.view());
+                    check_clear();
+                }
+            }
+            SECTION("a cancelled sampled round trip retains the original producer's clear")
+            {
+                REQUIRE(child.begin_mutation(now).invalidate());
+                items.at(1).bind_forwarding_target_sampled(next);
+                REQUIRE(modified_positions(output) == std::vector<Int>{1});
+                items.at(1).bind_forwarding_target_sampled(child);
+                check_clear();
+            }
+        }
+        SECTION("a synchronous read during clear cannot cache a missing payload")
+        {
+            struct Reader final : Notifiable
+            {
+                TSOutput *list{};
+                std::vector<std::size_t> sizes;
+                void notify(DateTime time) override
+                {
+                    sizes.push_back(list->view(time).delta_value().as_bundle().at("modified").as_map().size());
+                }
+            } reader;
+            reader.list = &list;
+            output.subscribe(&reader);
+            const bool cleared = child.begin_mutation(now).invalidate();
+            output.unsubscribe(&reader);
+            REQUIRE(cleared);
+            CHECK(reader.sizes == std::vector<std::size_t>{0});
+            const auto delta = output.delta_value().as_bundle();
+            CHECK_FALSE(delta.at("modified").as_map().contains(Value{Int{1}}.view()));
+            CHECK(delta.at("modified").as_map().size() == 0);
+            CHECK(delta.at("removed").as_set().contains(Value{Int{1}}.view()));
+            CHECK(modified_positions(output).empty());
+            CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}, {1}).view()));
+        }
+        SECTION("write then clear")
+        {
+            apply_delta(child, Value{Int{10}}.view());
+            REQUIRE(modified_positions(output) == std::vector<Int>{1});
+            REQUIRE(child.begin_mutation(now).invalidate());
+            CHECK(modified_positions(output).empty());
+            CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}, {1}).view()));
+        }
+        SECTION("clear then publish")
+        {
+            REQUIRE(child.begin_mutation(now).invalidate());
+            REQUIRE(modified_positions(output).empty());
+            apply_delta(child, Value{Int{12}}.view());
+            CHECK(modified_positions(output) == std::vector<Int>{1});
+            CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({{1, 12}}).view()));
+        }
+        SECTION("unbind while the sibling publishes")
+        {
+            auto items = output.as_list();
+            items.at(1).clear_forwarding_target();
+            apply_delta(first.view(now), Value{Int{5}}.view());
+            CHECK(modified_positions(output) == std::vector<Int>{0});
+            CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({{0, 5}}).view()));
+        }
+    }
+
+    TEST_CASE("Growing list forwarding retains a nested shrink to a vacant extent", "[non-keyed-forwarding]")
+    {
+        using Nested = TSL<DynList>;
+        TSOutput sibling{ts_type<DynList>()}, nested{ts_type<DynList>()};
+        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<Nested>(), TSEndpointSchema::peered(ts_type<DynList>()))};
+        auto start = list.view(MIN_ST);
+        auto initial = start.as_list();
+        initial.resize(2);
+        initial.at(0).bind_forwarding_target(sibling.view(MIN_ST));
+        initial.at(1).bind_forwarding_target(nested.view(MIN_ST));
+        apply_delta(sibling.view(MIN_ST), dynamic_list_delta<N>({{0, 4}}, {}, 1).view());
+        apply_delta(nested.view(MIN_ST), dynamic_list_delta<N>({{1, 9}}, {}, 2).view());
+        TSOutput replay{ts_type<Nested>()};
+        apply_delta(replay.view(MIN_ST), start.delta_value());
+
+        const auto now = MIN_ST + MIN_TD;
+        auto child = nested.view(now);
+        child.as_list().resize(1);
+        REQUIRE_FALSE(child.valid());
+        auto output = list.view(now);
+        REQUIRE(modified_positions(output) == std::vector<Int>{1});
+        const auto modified = output.delta_value().as_bundle().at("modified").as_map();
+        const auto edit = modified.at(Value{Int{1}}.view()).as_bundle();
+        CHECK(edit.at("size_modified").checked_as<Int>() == 1);
+        CHECK(edit.at("removed").as_set().contains(Value{Int{1}}.view()));
+        const auto shrink = dynamic_list_delta<N>({}, {1}, 1);
+        const auto expected = dynamic_list_delta<DynList>({{1, shrink}});
+        CHECK(output.delta_value().equals(expected.view()));
+        const Value copy{output.delta_value()};
+        CHECK(copy.view().equals(expected.view()));
+        apply_delta(replay.view(now), copy.view());
+        auto result = replay.view(now);
+        auto items = result.as_list();
+        auto inner = items.at(1);
+        CHECK(inner.as_list().size() == 1);
+        CHECK_FALSE(inner.valid());
+    }
+
+    TEST_CASE("Growing list forwarding replays a sampled move followed by a vacant shrink", "[non-keyed-forwarding]")
+    {
+        using Nested = TSL<DynList>;
+        std::size_t prior_size = 2;
+        std::size_t next_size = 2;
+        bool prior_shrank = false;
+        bool clear_prior = false;
+        bool retarget_hole = false;
+        bool clear_published = false;
+        SECTION("two vacant shrinks at the same timestamp") { next_size = 3; }
+        SECTION("the previous producer is invalidated between reads")
+        {
+            next_size = 3;
+            clear_prior = true;
+        }
+        SECTION("a hole in the previous producer changes route before the whole clear")
+        {
+            next_size = 3;
+            clear_prior = true;
+            retarget_hole = true;
+            SECTION("the other position stays published until the whole clear") {}
+            SECTION("the other position already observed a clear") { clear_published = true; }
+        }
+        SECTION("the previous producer already truncated its tail") { prior_shrank = true; }
+        SECTION("both producers start at size two") { prior_size = 2; }
+        SECTION("only the new producer had a tail") { prior_size = 1; }
+
+        TSOutput published{ts_type<N>()}, u{ts_type<N>()}, v{ts_type<N>()};
+        TSOutput sibling{ts_type<DynList>()}, second{ts_type<DynList>()};
+        TSOutput first = retarget_hole
+            ? TSOutput{TSEndpointSchema::non_peered_list(ts_type<DynList>(), TSEndpointSchema::peered(ts_type<N>()))}
+            : TSOutput{ts_type<DynList>()};
+        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<Nested>(), TSEndpointSchema::peered(ts_type<DynList>()))};
+        auto start = list.view(MIN_ST);
+        auto initial = start.as_list();
+        initial.resize(2);
+        initial.at(0).bind_forwarding_target(sibling.view(MIN_ST));
+        initial.at(1).bind_forwarding_target(first.view(MIN_ST));
+        apply_delta(sibling.view(MIN_ST), dynamic_list_delta<N>({{0, 4}}, {}, 1).view());
+        if (retarget_hole) {
+            auto old = first.view(MIN_ST);
+            auto positions = old.as_list();
+            positions.resize(prior_size);
+            positions.at(0).bind_forwarding_target(published.view(MIN_ST));
+            positions.at(1).bind_forwarding_target(u.view(MIN_ST));
+            apply_delta(published.view(MIN_ST), Value{Int{7}}.view());
+        } else {
+            apply_delta(first.view(MIN_ST), dynamic_list_delta<N>({{0, 7}}, {}, prior_size).view());
+        }
+        apply_delta(second.view(MIN_ST), dynamic_list_delta<N>({{next_size - 1, 9}}, {}, next_size).view());
+        const Value seed{start.delta_value()};
+
+        const auto now = MIN_ST + MIN_TD;
+        auto output = list.view(now);
+        auto items = output.as_list();
+        auto next = second.view(now);
+        if (prior_shrank) {
+            auto old = first.view(now);
+            old.as_list().resize(1);
+        }
+        items.at(1).bind_forwarding_target_sampled(next);
+        const auto inner_edit = [](const ValueView &delta) {
+            return delta.as_bundle().at("modified").as_map().at(Value{Int{1}}.view()).as_bundle();
+        };
+        if (next_size == 3) {
+            next.as_list().resize(2);
+            const auto first_read = output.delta_value();
+            const auto edit = inner_edit(first_read);
+            const auto size = edit.at("size_modified");
+            const auto removed = edit.at("removed").as_set();
+            CHECK(size.checked_as<Int>() == 2);
+            CHECK(removed.contains(Value{Int{0}}.view()));
+            REQUIRE(removed.size() == 1);
+            const auto key = *removed.begin();
+            const auto modified = edit.at("modified").as_map();
+            const Value snapshot{first_read};
+
+            if (clear_prior) {
+                auto old = first.view(now);
+                if (retarget_hole) {
+                    auto positions = old.as_list();
+                    positions.at(1).bind_forwarding_target(v.view(now));
+                    REQUIRE(modified_positions(old).empty());
+                    REQUIRE(old.delta_value().as_bundle().at("removed").as_set().empty());
+                    if (clear_published) {
+                        auto source = published.view(now);
+                        REQUIRE(source.begin_mutation(now).invalidate());
+                    }
+                }
+                REQUIRE(old.begin_mutation(now).invalidate());
+                const Value after_clear{output.delta_value()};
+                CHECK(inner_edit(after_clear.view()).at("size_modified").checked_as<Int>() == 2);
+                const auto copied_removals = inner_edit(after_clear.view()).at("removed").as_set();
+                CHECK(copied_removals.size() == 1);
+                CHECK(copied_removals.contains(Value{Int{0}}.view()));
+                CHECK(removed.size() == 1);
+                CHECK(removed.contains(Value{Int{0}}.view()));
+                CHECK_FALSE(removed.contains(Value{Int{1}}.view()));
+            }
+            next.as_list().resize(1);
+            const Value refreshed{output.delta_value()};
+            CHECK(inner_edit(refreshed.view()).at("size_modified").checked_as<Int>() == 1);
+            CHECK(size.checked_as<Int>() == 1);
+            CHECK(removed.size() == 2);
+            CHECK(key.checked_as<Int>() == 0);
+            CHECK(modified.empty());
+            CHECK(inner_edit(snapshot.view()).at("size_modified").checked_as<Int>() == 2);
+            CHECK(inner_edit(snapshot.view()).at("removed").as_set().size() == 1);
+        } else {
+            next.as_list().resize(1);
+        }
+        REQUIRE_FALSE(items.at(1).valid());
+        REQUIRE(modified_positions(output) == std::vector<Int>{1});
+        const auto borrowed = output.delta_value();
+        const Value copy{borrowed};
+        const auto check_replay = [&](const ValueView &delta) {
+            const auto edit = inner_edit(delta);
+            CHECK(edit.at("size_modified").checked_as<Int>() == 1);
+            CHECK(edit.at("removed").as_set().contains(Value{Int{0}}.view()));
+            CHECK(edit.at("removed").as_set().contains(Value{Int{1}}.view()) == (prior_size == 2));
+            CHECK(edit.at("removed").as_set().size() == prior_size);
+            TSOutput replay{ts_type<Nested>()};
+            apply_delta(replay.view(MIN_ST), seed.view());
+            apply_delta(replay.view(now), delta);
+            auto result = replay.view(now);
+            auto restored = result.as_list();
+            CHECK(restored.at(0).valid());
+            auto inner = restored.at(1);
+            CHECK(inner.as_list().size() == 1);
+            CHECK_FALSE(inner.valid());
+        };
+        check_replay(borrowed);
+        check_replay(copy.view());
     }
 
     TEST_CASE("Assembled fixed-list delta omits a withdrawn non-keyed child", "[non-keyed-forwarding]")
