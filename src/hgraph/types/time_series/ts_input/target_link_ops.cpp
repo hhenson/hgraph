@@ -944,10 +944,24 @@ namespace hgraph::detail
         {
             if constexpr (std::is_same_v<Ops, TSDDataOps>)
             {
-                link.sync_key_set_clock_from_target(target.as_dict().key_set().last_modified_time(), modified_time);
+                // A sampled bind publishes both clocks independently of the
+                // producer. A silent or cancelled write cannot undo that sample.
+                if (link.last_sample_time == modified_time)
+                {
+                    link.invalidate_sampled_delta();
+                    return;
+                }
+                // The producer rewinds to its own prior time. A later sample
+                // belongs to the link alone and remains a floor for each clock.
+                const auto keys_time = target.as_dict().key_set().last_modified_time();
+                link.sync_key_set_clock_from_target(std::max(keys_time, link.last_sample_time), modified_time);
             }
-            const DateTime target_time = target.last_modified_time();
-            if constexpr (std::is_same_v<Ops, TSSDataOps>)
+            DateTime target_time = target.last_modified_time();
+            if constexpr (std::is_same_v<Ops, TSDDataOps>)
+            {
+                target_time = std::max(target_time, link.last_sample_time);
+            }
+            else
             {
                 // A stale write can join a newer window already open on the link.
                 modified_time = std::max(modified_time, link.tracking.last_modified_time);
@@ -998,7 +1012,12 @@ namespace hgraph::detail
             .contains = &dict_access_contains,
             .find_slot = &dict_access_find_slot,
             .find_stored_slot = &dict_access_find_stored_slot,
-            .sync_after_write = &sync_target_link_after_write<TSDDataOps>,
+            .sync_after_write = [](TSInputTargetLinkStorage &link, const TSDataView &target, DateTime time) {
+                sync_target_link_after_write<TSDDataOps>(link, target, time);
+                // A completed dictionary write can change a held child alone.
+                // A slot lookup may still be followed by a cancelling child edit.
+                if (target.modified(time)) { link.record_target_modified(time); }
+            },
         };
 
         const TSInputTargetLinkIndexedAccess target_link_bundle_access{
@@ -1896,8 +1915,10 @@ namespace hgraph::detail
         {
             const auto &out_ops = out.data_view().ops();
             auto target = target_link_delta_target(out_ops.context, out);
+            // A strict removal can throw after earlier removals have committed.
+            auto sync = UnwindCleanupGuard([&] { ts_input_seams::sync_target_link_after_write(out, target); });
             ::hgraph::apply_delta(target, delta);
-            ts_input_seams::sync_target_link_after_write(out, target);
+            sync.complete();
         }
 
 
@@ -2513,6 +2534,17 @@ namespace hgraph::ts_input_seams
     TSOutputView target_link_delta_target(const void *context, const TSOutputView &output)
     {
         return detail::target_link_delta_target(context, output);
+    }
+
+    void sync_cancelled_tsd_link(Notifiable &observer, const TSDataTracking &producer, DateTime modified_time)
+    {
+        auto *state = dynamic_cast<detail::TSInputTargetLinkState *>(&observer);
+        if (!state || !state->owner || state->tracks_structure) { return; }
+        auto &link = *state->owner;
+        if (link.tracking.last_modified_time != modified_time || !link.producer_output().bound()) { return; }
+        const auto target = link.producer_view();
+        if (&target.tracking() != &producer) { return; }
+        detail::sync_target_link_after_write<TSDDataOps>(link, target, modified_time);
     }
 
     void sync_target_link_after_write(const TSOutputView &output, const TSOutputView &target)

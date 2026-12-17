@@ -80,20 +80,23 @@ namespace hgraph::detail
 
         void source_invalidated(const TSDataTracking *) noexcept override { previous_target.reset(); }
 
-        void begin(const TSOutputHandle &prior, DateTime time, DateTime link_time, DateTime keys_time)
+        void begin(const TSInputTargetLinkStorage &owner, DateTime time, DateTime keys_time)
         {
             if (modified_time == time) { return; }
             clear();
+            const auto &prior = owner.producer_output();
             if (prior.bound()) { prior.data_view().subscribe(this); }
             previous_target = prior;
             modified_time = time;
-            prior_link_time = link_time;
+            prior_link_time = owner.tracking.last_modified_time;
             prior_key_set_time = keys_time;
+            prior_sample_time = owner.last_sample_time;
         }
 
         TSOutputHandle previous_target{};
         DateTime       prior_link_time{MIN_DT};
         DateTime       prior_key_set_time{MIN_DT};
+        DateTime       prior_sample_time{MIN_DT};
         DateTime       modified_time{MIN_DT};
         bool           sampled_current{false};
         TSDataTracking key_set_tracking{};
@@ -110,6 +113,7 @@ namespace hgraph::detail
             }
             previous_target.reset();
             modified_time = MIN_DT;
+            prior_sample_time = MIN_DT;
             sampled_current = false;
         }
 
@@ -492,8 +496,10 @@ namespace hgraph::detail
             const auto keys_time = producer.bound() ? target_slot_set(owner).last_modified_time() : MIN_DT;
             owner.tracking.last_modified_time = producer.data_view().modified(time) ? time : transition->prior_link_time;
             transition->key_set_tracking.last_modified_time = keys_time == time ? time : transition->prior_key_set_time;
+            // A later write can cancel back to this sample even when the
+            // producer's own clocks predate it.
+            owner.last_sample_time = transition->prior_sample_time;
             transition->clear();
-            owner.last_sample_time = MIN_DT;
             return true;
         }
 
@@ -557,8 +563,7 @@ namespace hgraph::detail
                         transition.key_set_tracking.last_modified_time = MIN_DT;
                     }
                 }
-                const auto key_time = structural_checkpoint_key_set_time(owner);
-                transition.begin(owner.producer_output(), modified_time, owner.tracking.last_modified_time, key_time);
+                transition.begin(owner, modified_time, structural_checkpoint_key_set_time(owner));
                 transition.sampled_current = false;
             }
             else { structural_clear_transition(owner); }

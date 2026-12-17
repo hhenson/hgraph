@@ -71,6 +71,8 @@ namespace hgraph::ts_input_seams
     [[nodiscard]] TSOutputView target_link_delta_target(const void *context, const TSOutputView &output);
     /** Reconcile keyed clocks after a delta or result wrote directly to the producer. */
     void sync_target_link_after_write(const TSOutputView &output, const TSOutputView &target);
+    /** Reconcile a subscribed dictionary link after a nested child cancels. */
+    void sync_cancelled_tsd_link(Notifiable &observer, const TSDataTracking &producer, DateTime modified_time);
 }  // namespace hgraph::ts_input_seams
 
 #endif  // HGRAPH_TYPES_TIME_SERIES_DETAIL_TS_INPUT_SEAMS_H

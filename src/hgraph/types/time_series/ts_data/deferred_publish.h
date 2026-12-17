@@ -35,7 +35,11 @@ namespace hgraph::detail
         /** Also defer notifications on an additional owning node's output tree
             (used when a nested-boundary writer forwards writes into an
             enclosing switch_/map_ output). */
-        void add_owner_node(const void *owner_node_data);
+        void add_forwarded_output(TSOutput &output);
+
+        /** A nested child can stamp or rewind the producer without a write on the link. */
+        static void sync_modified_writer(const TSDataTracking &producer, DateTime modified_time);
+        static void sync_cancelled_writer(const TSDataTracking &producer, DateTime modified_time);
 
         /** Flush all surviving notifications explicitly (idempotent; also called on destruction). */
         void flush();
@@ -75,6 +79,7 @@ namespace hgraph::detail
 
         [[nodiscard]] bool matches_owner_node(const void *node_data) const noexcept;
         [[nodiscard]] bool owns_tracking(const TSDataTracking &tracking) const noexcept;
+        void               add_owner_node(const void *owner_node_data);
         void               record_tracking(TSDataTracking *tracking);
         void               record_key_set(void *storage, FlushKeySetFn flush_fn);
         void               unlink() noexcept;
@@ -85,6 +90,7 @@ namespace hgraph::detail
         std::size_t                   owner_node_count_{0};
         std::vector<const void *>     overflow_owner_nodes_{};
         DateTime                      evaluation_time_{MIN_DT};
+        TSOutput                     *forwarded_output_{nullptr};
         DeferredTSDNotificationScope *previous_{nullptr};
         bool                          linked_{false};
         bool                          flushed_{false};

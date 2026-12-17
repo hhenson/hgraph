@@ -894,6 +894,9 @@ namespace hgraph::ts_data_plan_factory_detail
                 if (dict_cancelled_at(modified_time))
                 {
                     tracking_.last_modified_time = prior_last_modified_time_;
+                    // Direct child edits bubble only through the owning tree.
+                    // A whole write may already have stamped a forwarding writer.
+                    detail::DeferredTSDNotificationScope::sync_cancelled_writer(tracking_, modified_time);
                     return true;
                 }
                 return false;
