@@ -27,6 +27,7 @@
 #include <hgraph/types/time_series/ts_delta.h>
 #include <hgraph/types/value/value.h>
 #include <hgraph/util/date_time.h>
+#include <hgraph/util/scope.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -64,8 +65,8 @@ namespace
      * The process's one embedded interpreter. Isolated: no environment
      * variables, no ``site``, the stdlib located through the home the build
      * configured from the interpreter it links; the configured interpreter's
-     * site-packages appended afterwards. Never finalised -- the runtime's
-     * registries outlive every test case.
+     * site-packages appended afterwards. The interpreter stays alive across
+     * the native registry resets between test cases.
      */
     void ensure_interpreter()
     {
@@ -94,6 +95,20 @@ namespace
             return true;
         }();
         REQUIRE(started);
+    }
+
+    // The standalone host installs its own Python associations. Both maps
+    // borrow schema addresses, which Catch2's native registry reset can
+    // recycle for unrelated bundles (hgraph#2204). Check for leaks on each
+    // section entry so the regression doesn't depend on allocator reuse.
+    [[nodiscard]] auto scoped_bundle_registrations()
+    {
+        REQUIRE(bundle_class_info_registry().empty());
+        REQUIRE(tsb_compound_value_registry().empty());
+        return hgraph::make_scope_exit([] {
+            tsb_compound_value_registry().clear();
+            bundle_class_info_registry().clear();
+        });
     }
 
     bool module_loaded(const char *name) { return PyDict_GetItemString(PyImport_GetModuleDict(), name) != nullptr; }
@@ -280,6 +295,7 @@ TEST_CASE("python-user-nodes: a structural TSB materializes its associated Pytho
         nb::module_::import_("dataclasses").attr("make_dataclass")(
             "StreamSnapshot", scalar_fields);
 
+    const auto registrations = scoped_bundle_registrations();
     auto &class_info = bundle_class_info_registry()[scalar];
     class_info.type = std::move(scalar_type);
     class_info.field_names = {nb::str{"weights"}};
@@ -739,6 +755,7 @@ namespace
         so its graph-local binding is not the owning one. */
     struct PooledEventFamily
     {
+        decltype(scoped_bundle_registrations()) registrations{scoped_bundle_registrations()};
         const hgraph::ValueTypeMetaData *event{nullptr};
         const hgraph::ValueTypeMetaData *heartbeat{nullptr};
         const hgraph::ValueTypeMetaData *created{nullptr};
