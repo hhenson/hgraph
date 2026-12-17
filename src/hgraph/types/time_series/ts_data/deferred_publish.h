@@ -37,7 +37,8 @@ namespace hgraph::detail
             enclosing switch_/map_ output). */
         void add_forwarded_output(TSOutput &output);
 
-        /** A nested child can rewind the producer without a write on the link. */
+        /** A nested child can stamp or rewind the producer without a write on the link. */
+        static void sync_modified_writer(const TSDataTracking &producer, DateTime modified_time);
         static void sync_cancelled_writer(const TSDataTracking &producer, DateTime modified_time);
 
         /** Flush all surviving notifications explicitly (idempotent; also called on destruction). */

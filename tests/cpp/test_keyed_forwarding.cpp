@@ -10,6 +10,7 @@
 #include <hgraph/util/scope.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 
 #include <array>
@@ -782,6 +783,91 @@ namespace
         CHECK(writer.delta_value().has_value());
         CHECK_FALSE(source.modified());
         CHECK_FALSE(source.as_dict().key_set().modified());
+    }
+
+    TEST_CASE("whole TSD cancellation restores each sampled writer clock", "[keyed-forwarding]")
+    {
+        const auto *schema = book_schema();
+        TSOutput producer{schema}, link{TSEndpointSchema::peered(schema)};
+        const Value empty{ValuePlanFactory::instance().type_for(schema->value_schema)};
+        const auto sample = MIN_ST + MIN_TD;
+        const auto now = sample + MIN_TD;
+        const auto update = dict_delta<Int, N>({{1, 22}});
+        const auto held = GENERATE(false, true);
+        if (held) { set_book(producer, MIN_ST, 1, 11); }
+        else { apply_current_value(producer.view(MIN_ST), empty.view()); }
+        link.view(sample).bind_forwarding_target_sampled(producer.view(sample));
+        auto writer = link.view(now);
+        REQUIRE(writer.last_modified_time() == sample);
+        REQUIRE(writer.as_dict().key_set().last_modified_time() == sample);
+        apply_current_value(writer, held ? empty.view() : update.view().as_bundle().at("modified"));
+        REQUIRE(writer.modified());
+        REQUIRE(writer.as_dict().key_set().modified());
+        if (held) { apply_delta(writer, update.view()); }
+        else { apply_delta(writer, dict_delta<Int, N>({}, {1}).view()); }
+        CHECK(writer.modified() == held);
+        CHECK(writer.last_modified_time() == (held ? now : sample));
+        CHECK(writer.delta_value().has_value() == held);
+        CHECK_FALSE(writer.as_dict().key_set().modified());
+        CHECK(writer.as_dict().key_set().last_modified_time() == sample);
+        CHECK(producer.view(now).last_modified_time() == (held ? now : MIN_ST));
+        const auto source = producer.view(now);
+        CHECK(source.as_dict().key_set().last_modified_time() == MIN_ST);
+    }
+
+    TEST_CASE("whole TSD cancellation retains a later value tick and an earlier key sample", "[keyed-forwarding]")
+    {
+        const auto *schema = book_schema();
+        TSOutput producer{schema}, link{TSEndpointSchema::peered(schema)};
+        const auto sample = MIN_ST + MIN_TD;
+        const auto update = sample + MIN_TD;
+        const auto now = update + MIN_TD;
+        set_book(producer, MIN_ST, 1, 11);
+        link.view(sample).bind_forwarding_target_sampled(producer.view(sample));
+        set_book(producer, update, 1, 22);
+        auto writer = link.view(now);
+        REQUIRE(writer.last_modified_time() == update);
+        REQUIRE(writer.as_dict().key_set().last_modified_time() == sample);
+        const Value empty{ValuePlanFactory::instance().type_for(schema->value_schema)};
+        apply_current_value(writer, empty.view());
+        REQUIRE(writer.as_dict().key_set().modified());
+        apply_delta(writer, dict_delta<Int, N>({{1, 33}}).view());
+        CHECK(writer.last_modified_time() == now);
+        CHECK(writer.as_dict().key_set().last_modified_time() == sample);
+    }
+
+    TEST_CASE("a direct peered writer sees nested whole TSD cancellation", "[keyed-forwarding]")
+    {
+        const auto *schema = schema_descriptor<TSD<Int, Book>>::ts_meta();
+        TSOutput producer{schema}, link{TSEndpointSchema::peered(schema)};
+        apply_delta(producer.view(MIN_ST), dict_delta<Int, Book>({{1, dict_delta<Int, N>({})}}).view());
+        const auto now = MIN_ST + MIN_TD;
+        auto writer = link.view(now);
+        writer.bind_forwarding_target(producer.view(now));
+        const auto prior = writer.last_modified_time();
+        struct Counter final : Notifiable
+        {
+            void notify(DateTime) override { ++calls; }
+            int calls{0};
+        } observer;
+        producer.data_view().subscribe(&observer);
+        auto unsubscribe = make_scope_exit([&] { producer.data_view().unsubscribe(&observer); });
+        const auto insert = dict_delta<Int, N>({{1, 11}});
+        const auto inner = insert.view().as_bundle().at("modified");
+        const Value key{Int{1}};
+        MapBuilder whole{key.view().binding(), inner.binding()};
+        whole.set_item(key.view(), inner);
+        apply_current_value(writer, whole.build().view());
+        REQUIRE(writer.modified());
+        REQUIRE(observer.calls == 1);
+        auto child = writer.as_dict().at(key.view());
+        REQUIRE(child.as_dict().begin_mutation(now).erase(key.view()));
+        CHECK_FALSE(producer.view(now).modified());
+        CHECK(observer.calls == 1);
+        CHECK_FALSE(writer.modified());
+        CHECK(writer.last_modified_time() == prior);
+        CHECK_FALSE(writer.delta_value().has_value());
+        CHECK_FALSE(writer.as_dict().key_set().modified());
     }
 
     TEST_CASE("Keyed delta write-through requires a bound producer", "[keyed-forwarding]")

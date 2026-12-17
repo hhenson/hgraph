@@ -4921,6 +4921,34 @@ namespace
                 CHECK((delta == update.view()));
                 return;
             }
+            case 7:
+                out.clear();
+                return;
+            case 8:
+            {
+                const auto prior = out.last_modified_time();
+                const auto prior_keys = out.key_set().last_modified_time();
+                const auto insert = dict_delta<Str, TS<Int>>({{Str{"tmp"}, Int{11}}});
+                apply_current_value(out.base(), insert.view().as_bundle().at("modified"));
+                REQUIRE(out.modified());
+                REQUIRE(out.key_set().modified());
+
+                const auto remove = dict_delta<Str, TS<Int>>({}, {Str{"tmp"}});
+                const auto missing = dict_delta<Str, TS<Int>>({}, {Str{"missing"}});
+                const auto *schema = out.base().data_view().schema()->authored_delta_schema;
+                BundleBuilder delta{ValuePlanFactory::instance().type_for(schema)};
+                delta.set("removed", remove.view().as_bundle().at("removed"));
+                delta.set("modified", remove.view().as_bundle().at("modified"));
+                delta.set("removed_strict", missing.view().as_bundle().at("removed"));
+                CHECK_THROWS_AS(apply_delta(out.base(), delta.build().view()), std::runtime_error);
+                CHECK_FALSE(out.contains(Str{"tmp"}));
+                CHECK_FALSE(out.modified());
+                CHECK(out.last_modified_time() == prior);
+                CHECK_FALSE(out.base().delta_value().has_value());
+                CHECK_FALSE(out.key_set().modified());
+                CHECK(out.key_set().last_modified_time() == prior_keys);
+                return;
+            }
             default:
                 return;
             }
@@ -5040,6 +5068,8 @@ namespace
                 return;
             case 5:
             case 6:
+            case 7:
+            case 8:
             {
                 const auto prior = out.last_modified_time();
                 const auto insert = dict_delta<Str, TS<Int>>({{Str{"tmp"}, Int{1}}});
@@ -5061,6 +5091,22 @@ namespace
                 CHECK(out.last_modified_time() == prior);
                 CHECK_FALSE(out.base().delta_value().has_value());
                 CHECK_FALSE(out.key_set().modified());
+
+                if (step.value() >= 7)
+                {
+                    const auto edit = dict_delta<Str, TS<Int>>({{Str{"kept"}, Int{22}}});
+                    auto child = out[Str{"outer"}];
+                    if (step.value() == 7) { child.set(Str{"kept"}, Int{22}); }
+                    else { apply_delta(child.base(), edit.view()); }
+                    CHECK(child.modified());
+                    CHECK(out.modified());
+                    CHECK(out.last_modified_time() == out.evaluation_time());
+                    CHECK_FALSE(out.key_set().modified());
+                    const auto expected = dict_delta<Str, TSD<Str, TS<Int>>>({{Str{"outer"}, edit}});
+                    const auto delta = out.base().delta_value();
+                    CHECK(delta.has_value());
+                    if (delta.has_value()) { CHECK((delta == expected.view())); }
+                }
                 return;
             }
             default:
@@ -5155,6 +5201,38 @@ TEST_CASE("a nested whole TSD write cancels through a root delta or child erase"
     CHECK_OUTPUT(eval_node<ForwardedCancelNestedProducer>(steps), values<Value>(initial, none, none));
     CHECK_OUTPUT(eval_node<ForwardedCancelNestedSwitchGraph>(values<Str>(Str{"a"}, none, none), steps),
                  values<Value>(initial, none, none));
+}
+
+TEST_CASE("a surviving nested edit after whole TSD cancellation is visible immediately", "[switch][tsd]")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    const auto initial = dict_delta<Str, TSD<Str, TS<Int>>>({{Str{"outer"}, dict_delta<Str, TS<Int>>({})}});
+    const auto edit = dict_delta<Str, TS<Int>>({{Str{"kept"}, Int{22}}});
+    const auto expected = dict_delta<Str, TSD<Str, TS<Int>>>({{Str{"outer"}, edit}});
+    for (Int step : {7, 8})
+    {
+        CAPTURE(step);
+        const auto steps = values<Int>(4, step);
+        CHECK_OUTPUT(eval_node<ForwardedCancelNestedProducer>(steps), values<Value>(initial, expected));
+        CHECK_OUTPUT(eval_node<ForwardedCancelNestedSwitchGraph>(values<Str>(Str{"a"}, none), steps),
+                     values<Value>(initial, expected));
+    }
+}
+
+TEST_CASE("a caught strict removal after whole TSD cancellation leaves no tick", "[switch][tsd]")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    const auto steps = values<Int>(7, 8);
+    const auto keys = values<Str>(Str{"a"}, none);
+    const auto empty = dict_delta<Str, TS<Int>>({});
+    CHECK_OUTPUT(eval_node<ForwardedCancelDictProducer>(steps), values<Value>(empty, none));
+    CHECK_OUTPUT(eval_node<ForwardedCancelSwitchGraph>(keys, steps), values<Value>(empty, none));
+    CHECK_OUTPUT(eval_node<ForwardedCancelSwitchDictWakeGraph>(keys, steps), values<Int>(1, none));
+    CHECK_OUTPUT(eval_node<ForwardedCancelSwitchKeySetWakeGraph>(keys, steps), values<Int>(1, none));
 }
 
 TEST_CASE("a rejected fixed-list child leaves the surviving TSD insertion visible", "[switch][tsd]")

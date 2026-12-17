@@ -21,7 +21,7 @@
 namespace hgraph
 {
     struct TSDataOps;
-    namespace detail { struct KeyedObserverIndex; }
+    namespace detail { struct KeyedObserverIndex; class DeferredTSDNotificationScope; }
 
     class GraphView;
     struct TSDataTracking;
@@ -339,6 +339,8 @@ namespace hgraph
         void set_single(Notifiable *observer) noexcept;
         void set_many(ObserverList *observers) noexcept;
         void compact_many(ObserverList &observers) noexcept;
+        friend class detail::DeferredTSDNotificationScope;
+        template <typename Visit> void visit_observers(const Visit &visit) const;
         void notify_many(DateTime modified_time) const;
         [[nodiscard]] InvalidationFrame *invalidation_frame() const noexcept;
         void rebind_owner() noexcept;

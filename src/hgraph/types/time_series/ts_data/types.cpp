@@ -368,11 +368,13 @@ namespace hgraph
         static_cast<void>(replaced);
     }
 
-    void TSDataObserverSet::notify_many(DateTime modified_time) const
+    template <typename Visit>
+    void TSDataObserverSet::visit_observers(const Visit &visit) const
     {
+        if (auto *entry = single()) { visit(entry); return; }
         if (const auto *frame = invalidation_frame())
         {
-            frame->current.notify(modified_time);
+            frame->current.visit_observers(visit);
             return;
         }
         auto *entries = many();
@@ -385,8 +387,13 @@ namespace hgraph
         {
             auto *observer = entries->entries[index];
             if (observer == nullptr) { continue; }
-            observer->notify(modified_time);
+            visit(observer);
         }
+    }
+
+    void TSDataObserverSet::notify_many(DateTime modified_time) const
+    {
+        visit_observers([modified_time](Notifiable *observer) { observer->notify(modified_time); });
     }
 
     void TSDataObserverSet::invalidate(const TSDataTracking *source) noexcept
@@ -553,7 +560,7 @@ namespace hgraph
         void DeferredTSDNotificationScope::add_forwarded_output(TSOutput &output)
         {
             // The node's output endpoint lives throughout this evaluation.
-            // Resolve its links again on cancellation since child slots can move.
+            // Resolve its links again on publication since child slots can move.
             forwarded_output_ = &output;
             visit_forwarded_writers(output.data_view(), [&](const TSDataView &, const TSInputTargetLinkStorage &link) {
                 TSDataView current = link.producer_view();
@@ -573,11 +580,24 @@ namespace hgraph
 
         void DeferredTSDNotificationScope::sync_cancelled_writer(const TSDataTracking &producer, DateTime modified_time)
         {
+            // A direct peer has no evaluating node. Its normal subscription
+            // already identifies the live link, even after a move or rebind.
+            // Rewind only links which followed this publication. Never send
+            // a second notification or wake ordinary subscribers.
+            producer.observers.visit_observers([&](Notifiable *observer) {
+                ts_input_seams::sync_cancelled_tsd_link(*observer, producer, modified_time);
+            });
+        }
+
+        void DeferredTSDNotificationScope::sync_modified_writer(const TSDataTracking &producer, DateTime modified_time)
+        {
             auto *scope = active_deferred_tsd_scope;
             if (!scope || !scope->forwarded_output_ || scope->evaluation_time_ != modified_time) { return; }
+            // A held child's edit bubbles through the owning dictionary. The
+            // writing branch must see it before deferred observers are flushed.
             auto *output = scope->forwarded_output_;
             visit_forwarded_writers(output->data_view(), [&](const TSDataView &view, const TSInputTargetLinkStorage &link) {
-                if (link.tracking.last_modified_time != modified_time || !link.producer_output().bound()) { return; }
+                if (!link.producer_output().bound()) { return; }
                 const auto target = link.producer_output().view(modified_time);
                 if (&target.data_view().tracking() != &producer) { return; }
                 ts_input_seams::sync_target_link_after_write(TSOutputView{output, view, modified_time}, target);
@@ -998,6 +1018,10 @@ namespace hgraph
             table.record_child_modified_impl(table.context, memory, child_id, mutation_time);
             auto &state = *table.mutable_tracking_impl(table.context, memory);
             bool notify_parent = state.record_modified(mutation_time);
+            if (notify_parent && table.kind == TSTypeKind::TSD)
+            {
+                detail::DeferredTSDNotificationScope::sync_modified_writer(state, mutation_time);
+            }
             if (table.kind == TSTypeKind::TSL && state.parent.has_ts_data_parent()) {
                 // A second child edit in this cycle can change whether the
                 // containing slot holds a value, even though notifications coalesce.
