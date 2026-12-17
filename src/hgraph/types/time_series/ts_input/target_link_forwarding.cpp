@@ -1,6 +1,7 @@
 #include "impl/target_link_forwarding_storage.h"
 
 #include "target_link_ops.h"
+#include "../../metadata/detail/ts_data_seams.h"
 
 #include <hgraph/types/time_series/ts_input/detail.h>
 #include <hgraph/util/scope.h>
@@ -440,6 +441,7 @@ namespace hgraph::detail
         followers.for_each([](SlotObserver *observer) {
             auto &link = static_cast<TSInputTargetLinkFollower *>(observer)->owner;
             link.unbind_noexcept();
+            ts_data_seams::invalidate_dynamic_parent_snapshot(link.tracking.parent);
             // Descendants still follow this endpoint, which now has no producer.
             static_cast<void>(fallback_on_exception(false, [&] {
                 link.structural_ops_->producer_changed(link, MIN_DT);

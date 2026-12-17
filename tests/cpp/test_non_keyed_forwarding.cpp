@@ -361,6 +361,52 @@ namespace
         return positions;
     }
 
+    TEST_CASE("Growing list forwarding forgets notifications when a relay expires", "[non-keyed-forwarding]")
+    {
+        TSOutput sibling{ts_type<N>()}, first{ts_type<N>()}, second{ts_type<N>()};
+        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), TSEndpointSchema::peered(ts_type<N>()))};
+        auto start = list.view(MIN_ST);
+        auto initial = start.as_list();
+        initial.resize(2);
+        initial.at(0).bind_forwarding_target(sibling.view(MIN_ST));
+        apply_delta(sibling.view(MIN_ST), Value{Int{4}}.view());
+        apply_delta(second.view(MIN_ST), Value{Int{15}}.view());
+
+        const auto now = MIN_ST + MIN_TD;
+        auto output = list.view(now);
+        auto items = output.as_list();
+        {
+            TSOutput relay{TSEndpointSchema::peered(ts_type<N>())};
+            relay.view(MIN_ST).bind_forwarding_target(first.view(MIN_ST));
+            initial.at(1).bind_forwarding_target(relay.view(MIN_ST));
+            apply_delta(first.view(now), Value{Int{9}}.view());
+            REQUIRE(items.at(1).valid());
+            REQUIRE(modified_positions(output) == std::vector<Int>{1});
+        }
+        REQUIRE_FALSE(items.at(1).valid());
+        REQUIRE(first.view(now).valid());
+        CHECK(modified_positions(output).empty());
+        auto next = second.view(now);
+        SECTION("the new producer cleared before binding")
+        {
+            REQUIRE(next.begin_mutation(now).invalidate());
+            items.at(1).bind_forwarding_target(next);
+            CHECK(output.delta_value().as_bundle().at("removed").as_set().empty());
+            CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}).view()));
+        }
+        SECTION("the new producer cleared after binding")
+        {
+            items.at(1).bind_forwarding_target(next);
+            REQUIRE(items.at(1).valid());
+            REQUIRE(next.begin_mutation(now).invalidate());
+            CHECK(output.delta_value().as_bundle().at("removed").as_set().contains(Value{Int{1}}.view()));
+            CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}, {1}).view()));
+        }
+        CHECK(items.at(0).valid());
+        CHECK(items.size() == 2);
+        CHECK(modified_positions(output).empty());
+    }
+
     TEST_CASE("Growing list forwarding refreshes a previously read delta within one evaluation", "[non-keyed-forwarding]")
     {
         TSOutput first{ts_type<N>()}, second{ts_type<N>()}, third{ts_type<N>()};
@@ -526,7 +572,13 @@ namespace
         std::size_t prior_size = 2;
         std::size_t next_size = 2;
         bool prior_shrank = false;
+        bool clear_prior = false;
         SECTION("two vacant shrinks at the same timestamp") { next_size = 3; }
+        SECTION("the previous producer is invalidated between reads")
+        {
+            next_size = 3;
+            clear_prior = true;
+        }
         SECTION("the previous producer already truncated its tail") { prior_shrank = true; }
         SECTION("both producers start at size two") { prior_size = 2; }
         SECTION("only the new producer had a tail") { prior_size = 1; }
@@ -559,6 +611,13 @@ namespace
             const auto modified = edit.at("modified").as_map();
             const Value snapshot{first_read};
 
+            if (clear_prior) {
+                auto old = first.view(now);
+                REQUIRE(old.begin_mutation(now).invalidate());
+                CHECK(removed.size() == 1);
+                CHECK(removed.contains(Value{Int{0}}.view()));
+                CHECK_FALSE(removed.contains(Value{Int{1}}.view()));
+            }
             next.as_list().resize(1);
             const Value refreshed{output.delta_value()};
             CHECK(inner_edit(refreshed.view()).at("size_modified").checked_as<Int>() == 1);

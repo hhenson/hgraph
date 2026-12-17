@@ -2083,6 +2083,9 @@ namespace hgraph::detail
         }
         else
         {
+            // Relay expiry detaches without going through unsubscribe_tracking.
+            // Its notification cannot witness a clear on the next route.
+            state_.producer_notified = false;
             auto observed = state_.tracking_source();
             unsubscribe_handle_noexcept(observed, &state_);
         }

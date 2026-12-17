@@ -164,6 +164,22 @@ namespace hgraph::ts_data_plan_factory_detail
                 truncate_to(0);
             }
 
+            void invalidate_modified_snapshot() const noexcept
+            {
+                if (modified_snapshot_) { modified_snapshot_->valid = false; }
+            }
+
+            [[nodiscard]] bool cleared_position(std::size_t index) const noexcept
+            {
+                // Whole invalidation records each published child's clear before
+                // truncating to zero. An earlier truncation already removed its
+                // retained tail. Untouched holes have neither kind of edit.
+                return index < previous_size_ && index < retained_size() &&
+                       (elements_[index].next_modified != no_modified_index ||
+                        (modified_snapshot_ && index >= modified_snapshot_->reset_begin &&
+                         index < modified_snapshot_->reset_end));
+            }
+
             void record_child_modified(std::size_t index, DateTime modified_time)
             {
                 validity_.changed(index);
@@ -177,7 +193,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 // at a given evaluation time. Append its index to the ring so
                 // readers see children in notification order.
                 auto &entry = elements_[index];
-                if (modified_snapshot_) { modified_snapshot_->valid = false; }
+                invalidate_modified_snapshot();
                 if (entry.next_modified != no_modified_index) { return; }
                 if (modified_tail_ == no_modified_index)
                 {
@@ -202,7 +218,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 }
                 if (index < elements_.size() && elements_[index].next_modified != no_modified_index)
                 {
-                    if (modified_snapshot_) { modified_snapshot_->valid = false; }
+                    invalidate_modified_snapshot();
                     if (elements_[index].next_modified == index)
                     {
                         elements_[index].next_modified = no_modified_index;
@@ -573,6 +589,9 @@ namespace hgraph::ts_data_plan_factory_detail
 
             TSRoleTypeRef                   element_type_{};
             TSDataTracking                    tracking_{};
+            // A relay may detach a sibling while the elements are being destroyed.
+            // Keep the modified ring's snapshot alive until all children are gone.
+            mutable std::unique_ptr<ModifiedSnapshot> modified_snapshot_{};
             // Handles may move as the vector grows, but the child TSData bytes
             // must not. The heap-only policy above keeps published child
             // addresses stable while preserving vector locality for handles.
@@ -582,8 +601,6 @@ namespace hgraph::ts_data_plan_factory_detail
             std::int64_t                    live_size_{0};
             std::size_t                     previous_size_{0};
             ListValidity                    validity_{};
-            // Transient slot subscriptions and a snapshot derived from the modified ring.
-            mutable std::unique_ptr<ModifiedSnapshot> modified_snapshot_{};
         };
 
         void dynamic_list_storage_construct(void *dst, const void *)
@@ -2042,12 +2059,43 @@ namespace hgraph::ts_data_seams
         return ts_data_plan_factory_detail::storage(memory).tracking();
     }
 
+    namespace
+    {
+        bool is_dynamic_list_storage(TSRoleTypeRef type) noexcept
+        {
+            const auto *plan = type.plan();
+            return plan && plan->lifecycle.destroy == &ts_data_plan_factory_detail::dynamic_list_storage_destroy;
+        }
+
+        const auto &dynamic_list_storage(const TSDataView &list)
+        {
+            if (!is_dynamic_list_storage(list.storage_type()))
+                throw std::logic_error("growing-list projection requires native list storage");
+            return ts_data_plan_factory_detail::storage(list.data());
+        }
+    }
+
+    void invalidate_dynamic_parent_snapshot(const TSParentLink &parent) noexcept
+    {
+        if (parent.parent_data() && is_dynamic_list_storage(parent.parent_storage_type()))
+            ts_data_plan_factory_detail::storage(parent.parent_data()).invalidate_modified_snapshot();
+    }
+
+    std::size_t dynamic_cleared_extent(const TSDataView &list, DateTime time)
+    {
+        const auto &store = dynamic_list_storage(list);
+        return store.delta_time() == time ? std::min(store.previous_size(), store.retained_size()) : 0;
+    }
+
+    bool dynamic_cleared_position(const TSDataView &list, DateTime time, std::size_t index)
+    {
+        const auto &store = dynamic_list_storage(list);
+        return store.delta_time() == time && store.cleared_position(index);
+    }
+
     const std::int64_t &dynamic_ordinal_key(const TSDataView &list, std::size_t index)
     {
-        const auto *plan = list.storage_type().plan();
-        if (plan == nullptr || plan->lifecycle.destroy != &ts_data_plan_factory_detail::dynamic_list_storage_destroy)
-            throw std::logic_error("growing-list ordinal requires native list storage");
-        return ts_data_plan_factory_detail::storage(list.data()).ordinal_key(index);
+        return dynamic_list_storage(list).ordinal_key(index);
     }
 
     std::size_t dynamic_size(const void *memory) noexcept { return ts_data_plan_factory_detail::storage(memory).size(); }

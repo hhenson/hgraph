@@ -349,6 +349,12 @@ TEST_CASE("python-user-nodes: a sampled list move and vacant shrink clear the pr
     CHECK(contains(before["removed"], nb::int_{0}));
     CHECK_FALSE(contains(before["removed"], nb::int_{1}));
 
+    SECTION("the previous producer stays published") {}
+    SECTION("the previous producer is invalidated between reads")
+    {
+        auto old = first.view(now);
+        REQUIRE(old.begin_mutation(now).invalidate());
+    }
     next.as_list().resize(1);
     const nb::object delta = delta_value_to_python(output);
     const nb::object edit = delta["modified"][nb::int_{1}];

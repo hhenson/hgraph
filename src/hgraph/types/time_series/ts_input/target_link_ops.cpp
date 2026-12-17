@@ -318,8 +318,10 @@ namespace hgraph::detail
             {
                 const auto &move = link(m);
                 const auto prior = move.previous_target_view();
+                const auto time = move.tracking.last_modified_time;
+                if (prior.tracking().cleared_at(time)) { return ts_data_seams::dynamic_cleared_extent(prior, time); }
                 const auto previous = prior.as_list();
-                return std::max(previous.size(), previous.previous_size(move.tracking.last_modified_time));
+                return std::max(previous.size(), previous.previous_size(time));
             }
             static std::size_t candidate(const void *, std::size_t i) { return i; }
             static const std::int64_t &index_key(const void *m, std::size_t i)
@@ -334,6 +336,11 @@ namespace hgraph::detail
                 const auto time = move.tracking.last_modified_time;
                 const auto target = move.producer_view();
                 const auto size = target.as_list().size();
+                if (prior.tracking().cleared_at(time))
+                {
+                    return i >= size ? i < ts_data_seams::dynamic_cleared_extent(prior, time)
+                                     : ts_data_seams::dynamic_cleared_position(prior, time, i);
+                }
                 if (i >= size && i < previous.previous_size(time)) { return true; }
                 if (i < size && i < previous.size() && previous.at(i).has_current_value()) { return true; }
 
