@@ -415,6 +415,12 @@ namespace hgraph::detail
         if (running) { state_.sampled_binding = true; }
         last_sample_time = MIN_DT;
         invalidate_sampled_delta();
+        if (!running)
+        {
+            // A relay can lose and regain its producer without ticking this
+            // link or its parent. Both changes invalidate the cached positions.
+            ts_data_seams::invalidate_dynamic_parent_snapshot(tracking.parent);
+        }
         if (next.bound()) { next.data_view().subscribe(&state_); }
         resubscribe_active_target(*target_output().schema());
 
