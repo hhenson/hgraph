@@ -405,11 +405,34 @@ namespace
         CHECK(items.at(0).value().checked_as<Int>() == 4);
         CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}).view()));
         CHECK(modified_positions(output).empty());
+        if (two_hops)
+        {
+            SECTION("the surviving relay quietly rebinds after the gap was read")
+            {
+                const bool sibling_tick = GENERATE(false, true);
+                const bool original = GENERATE(false, true);
+                CAPTURE(sibling_tick, original);
+                if (sibling_tick)
+                {
+                    apply_delta(sibling.view(now), Value{Int{5}}.view());
+                    REQUIRE(modified_positions(output) == std::vector<Int>{0});
+                }
+                surviving.view(now).bind_forwarding_target((original ? first : second).view(now));
+                const Int expected = original ? 9 : 15;
+                REQUIRE(items.at(1).valid());
+                CHECK(items.at(1).value().checked_as<Int>() == expected);
+                CHECK(modified_positions(output) == (sibling_tick ? std::vector<Int>{1, 0} : std::vector<Int>{1}));
+                const Value delta = sibling_tick ? dynamic_list_delta<N>({{0, 5}, {1, expected}})
+                                                : dynamic_list_delta<N>({{1, expected}});
+                CHECK(Value{output.delta_value()}.view().equals(delta.view()));
+            }
+        }
         auto next = second.view(now);
         SECTION("the new producer cleared before binding")
         {
             REQUIRE(next.begin_mutation(now).invalidate());
             items.at(1).bind_forwarding_target(next);
+            CHECK(modified_positions(output).empty());
             CHECK(output.delta_value().as_bundle().at("removed").as_set().empty());
             CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}).view()));
         }
@@ -418,12 +441,12 @@ namespace
             items.at(1).bind_forwarding_target(next);
             REQUIRE(items.at(1).valid());
             REQUIRE(next.begin_mutation(now).invalidate());
+            CHECK(modified_positions(output).empty());
             CHECK(output.delta_value().as_bundle().at("removed").as_set().contains(Value{Int{1}}.view()));
             CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}, {1}).view()));
         }
         CHECK(items.at(0).valid());
         CHECK(items.size() == 2);
-        CHECK(modified_positions(output).empty());
     }
 
     TEST_CASE("Growing list forwarding refreshes a previously read delta within one evaluation", "[non-keyed-forwarding]")

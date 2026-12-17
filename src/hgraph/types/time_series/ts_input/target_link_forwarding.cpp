@@ -415,13 +415,13 @@ namespace hgraph::detail
         if (running) { state_.sampled_binding = true; }
         last_sample_time = MIN_DT;
         invalidate_sampled_delta();
-        if (next.bound()) { next.data_view().subscribe(&state_); }
-        else if (!running)
+        if (!running)
         {
-            // Expiry through a surviving relay drops the producer without
-            // ticking this link or its parent. Discard any cached update.
+            // A relay can lose and regain its producer without ticking this
+            // link or its parent. Both changes invalidate the cached positions.
             ts_data_seams::invalidate_dynamic_parent_snapshot(tracking.parent);
         }
+        if (next.bound()) { next.data_view().subscribe(&state_); }
         resubscribe_active_target(*target_output().schema());
 
         const bool cancelled = running && forwarding_cancel_transition(*this, time);
