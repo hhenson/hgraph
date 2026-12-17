@@ -512,11 +512,16 @@ namespace hgraph
             auto       mutation   = dict_out.begin_mutation(out.evaluation_time());
             const auto source_map = value.as_map();
 
-            if (source_map.empty() && dict_out.empty() && out.valid()) { return; }
+            if (source_map.empty() && dict_out.empty())
+            {
+                // Only initial empty validation needs an explicit tick. Otherwise
+                // let membership and child writes publish so later edits can cancel them.
+                if (!out.valid()) { mutation.touch(); }
+                return;
+            }
             const auto *ops = specialized_view_detail::checked_map_ops(source_map.binding(), "apply_current_value");
             const auto source_key = ops->element_binding(ops->context, source_map.data(), 0);
             detail::validate_replacement_keys(value.schema()->key_type, out.schema()->key_type(), source_map.keys());
-            mutation.touch();
             for (const auto &[key, child_value] : source_map)
             {
                 TSOutputView child{out.output(), mutation.at(key), out.evaluation_time()};
