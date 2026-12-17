@@ -68,8 +68,8 @@ namespace
      * The process's one embedded interpreter. Isolated: no environment
      * variables, no ``site``, the stdlib located through the home the build
      * configured from the interpreter it links; the configured interpreter's
-     * site-packages appended afterwards. Never finalised -- the runtime's
-     * registries outlive every test case.
+     * site-packages appended afterwards. The interpreter stays alive across
+     * the native registry resets between test cases.
      */
     void ensure_interpreter()
     {
@@ -98,6 +98,20 @@ namespace
             return true;
         }();
         REQUIRE(started);
+    }
+
+    // The standalone host installs its own Python associations. Both maps
+    // borrow schema addresses, which Catch2's native registry reset can
+    // recycle for unrelated bundles (hgraph#2204). Check for leaks on each
+    // section entry so the regression doesn't depend on allocator reuse.
+    [[nodiscard]] auto scoped_bundle_registrations()
+    {
+        REQUIRE(bundle_class_info_registry().empty());
+        REQUIRE(tsb_compound_value_registry().empty());
+        return hgraph::make_scope_exit([] {
+            tsb_compound_value_registry().clear();
+            bundle_class_info_registry().clear();
+        });
     }
 
     bool module_loaded(const char *name) { return PyDict_GetItemString(PyImport_GetModuleDict(), name) != nullptr; }
@@ -284,34 +298,39 @@ TEST_CASE("python-user-nodes: a structural TSB materializes its associated Pytho
         nb::module_::import_("dataclasses").attr("make_dataclass")(
             "StreamSnapshot", scalar_fields);
 
-    auto &class_info = bundle_class_info_registry()[scalar];
-    class_info.type = std::move(scalar_type);
-    class_info.field_names = {nb::str{"weights"}};
-    class_info.field_overrides = {nb::object{}};
-    class_info.constructor_fields = {true};
-    class_info.defaulted_constructor_fields = {false};
-    class_info.requires_constructor = true;
-    tsb_compound_value_registry()[bundle] = scalar;
-
-    TSOutput output{*bundle};
-    nb::dict values;
-    values["front"] = 7;
-    nb::dict source;
-    source["weights"] = values;
-    const DateTime t1 = tick(1);
     {
-        auto mutation = output.view(t1).begin_mutation(t1);
-        REQUIRE(from_python(mutation, source));
+        const auto registrations = scoped_bundle_registrations();
+        auto &class_info = bundle_class_info_registry()[scalar];
+        class_info.type = std::move(scalar_type);
+        class_info.field_names = {nb::str{"weights"}};
+        class_info.field_overrides = {nb::object{}};
+        class_info.constructor_fields = {true};
+        class_info.defaulted_constructor_fields = {false};
+        class_info.requires_constructor = true;
+        tsb_compound_value_registry()[bundle] = scalar;
+
+        TSOutput output{*bundle};
+        nb::dict values;
+        values["front"] = 7;
+        nb::dict source;
+        source["weights"] = values;
+        const DateTime t1 = tick(1);
+        {
+            auto mutation = output.view(t1).begin_mutation(t1);
+            REQUIRE(from_python(mutation, source));
+        }
+
+        const nb::object value = value_to_python(output.view(t1).data_view());
+        CHECK(value.type().is(class_info.type));
+        CHECK(nb::cast<std::int64_t>(value.attr("weights")["front"]) == 7);
+
+        // Delta conversion remains structural: only complete values materialize
+        // the associated scalar object.
+        const nb::object delta = delta_value_to_python(output.view(t1).data_view(), t1);
+        REQUIRE(nb::isinstance<nb::dict>(delta));
     }
-
-    const nb::object value = value_to_python(output.view(t1).data_view());
-    CHECK(value.type().is(class_info.type));
-    CHECK(nb::cast<std::int64_t>(value.attr("weights")["front"]) == 7);
-
-    // Delta conversion remains structural: only complete values materialize
-    // the associated scalar object.
-    const nb::object delta = delta_value_to_python(output.view(t1).data_view(), t1);
-    REQUIRE(nb::isinstance<nb::dict>(delta));
+    CHECK(tsb_compound_value_registry().empty());
+    CHECK(bundle_class_info_registry().empty());
     CHECK_FALSE(module_loaded("_hgraph"));
     CHECK_FALSE(module_loaded("hgraph"));
 }
@@ -901,6 +920,7 @@ namespace
         so its graph-local binding is not the owning one. */
     struct PooledEventFamily
     {
+        decltype(scoped_bundle_registrations()) registrations{scoped_bundle_registrations()};
         const hgraph::ValueTypeMetaData *event{nullptr};
         const hgraph::ValueTypeMetaData *heartbeat{nullptr};
         const hgraph::ValueTypeMetaData *created{nullptr};
