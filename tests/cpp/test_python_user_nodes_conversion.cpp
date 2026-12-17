@@ -13,7 +13,10 @@
  * is compiled only under the preset (``tests/cpp/CMakeLists.txt``); see
  * ``python_integration.rst``, "Standalone conversions".
  */
+#include "../../src/hgraph/types/time_series/ts_data/deferred_publish.h"
+
 #include <hgraph/lib/std/operators/arithmetic.h>
+#include <hgraph/lib/testing/mock_runtime.h>
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/python/bridge_state.h>
 #include <hgraph/python/conversion.h>
@@ -27,6 +30,7 @@
 #include <hgraph/types/time_series/ts_delta.h>
 #include <hgraph/types/value/value.h>
 #include <hgraph/util/date_time.h>
+#include <hgraph/util/scope.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -502,6 +506,164 @@ TEST_CASE("python-user-nodes: a whole-value import removes exactly the keys it d
     CHECK_FALSE(contains(value, nb::int_{31}));
     CHECK(contains(value, nb::int_{32}));
     CHECK(contains(value, nb::int_{95}));
+}
+
+TEST_CASE("python-user-nodes: a restoring TSS import keeps the parent delta and wake in sync")
+{
+    using namespace hgraph;
+    ensure_interpreter();
+    auto &registry = TypeRegistry::instance();
+    const auto *members = registry.tss(int_meta());
+    const auto *bundle = registry.tsb("SetImportProbe", {{"members", members}, {"count", registry.ts(int_meta())}});
+    const auto *dict = registry.tsd(int_meta(), members);
+    const auto t1 = tick(1), t2 = tick(2);
+
+    struct Subscriber final : Notifiable
+    {
+        std::vector<DateTime> times;
+        void notify(DateTime now) override { times.push_back(now); }
+    };
+
+    enum class Order { restore_first, sibling_first, restore_only, fresh };
+    const auto check = [&](const TSValueTypeMetaData *schema, bool patch) {
+        const bool named = schema == bundle;
+        const nb::object key = named ? nb::object(nb::str("members")) : nb::object(nb::int_(0));
+        const nb::object sibling = named ? nb::object(nb::str("count")) : nb::object(nb::int_(1));
+        nb::set five, one, two;
+        five.add(nb::int_(5));
+        one.add(nb::int_(1));
+        two.add(nb::int_(2));
+        nb::dict initial;
+        initial[key] = five;
+        initial[sibling] = named ? nb::object(nb::int_(1)) : nb::object(one);
+        for (auto order : {Order::restore_first, Order::sibling_first, Order::restore_only, Order::fresh})
+        {
+            CAPTURE(static_cast<int>(order));
+            NodeTypeMetaData meta;
+            meta.display_name = "set_import";
+            meta.output_schema = schema;
+            meta.node_kind = NodeKind::PullSource;
+            GraphBuilder builder;
+            builder.add_node(NodeBuilder::native(std::move(meta)));
+            testing::MockRootGraph graph{builder};
+            auto node = graph.graph().node_at(0);
+            REQUIRE(from_python(node.output(t1).begin_mutation(t1), initial));
+            auto out = node.output(t2);
+            const auto &data = out.data_view();
+            Subscriber subscriber;
+            data.subscribe(&subscriber);
+            auto unsubscribe = make_scope_exit([&] { data.unsubscribe(&subscriber); });
+            const bool changed = order != Order::restore_only;
+            {
+                detail::DeferredTSDNotificationScope evaluation{node.data(), t2};
+                if (order != Order::fresh)
+                {
+                    auto child = [&] {
+                        if (named) { auto fields = data.as_bundle(); return fields.at("members"); }
+                        if (schema == dict) { return data.as_dict().at(Value{Int{0}}.view()); }
+                        auto list = data.as_list();
+                        return list.at(0);
+                    }();
+                    REQUIRE(child.as_set().begin_mutation(t2).add(Value{Int{8}}.view()));
+                    REQUIRE(out.modified());
+                }
+
+                nb::dict update;
+                if (order == Order::restore_first || order == Order::restore_only) { update[key] = five; }
+                if (changed) { update[sibling] = named ? nb::object(nb::int_(2)) : nb::object(two); }
+                else if (schema == dict && !patch) { update[sibling] = one; }
+                if (order == Order::sibling_first || (order == Order::fresh && schema == dict && !patch))
+                {
+                    update[key] = five;
+                }
+                nb::dict source;
+                if (patch) { source["modified"] = update; }
+                else { source = update; }
+                static_cast<void>(from_python(out.begin_mutation(t2), source));
+                CHECK(subscriber.times.empty());
+                CHECK(out.modified() == changed);
+                CHECK(out.last_modified_time() == (changed ? t2 : t1));
+            }
+            CHECK(subscriber.times == (changed ? std::vector<DateTime>{t2} : std::vector<DateTime>{}));
+            const auto delta = delta_value_to_python(data, t2);
+            if (!changed) { CHECK(delta.is_none()); continue; }
+            REQUIRE_FALSE(delta.is_none());
+            const nb::object modified = named ? delta : nb::object(delta["modified"]);
+            REQUIRE(nb::len(modified) == 1);
+            REQUIRE(contains(modified, sibling));
+            if (named) { CHECK(nb::cast<Int>(modified[sibling]) == 2); }
+            else
+            {
+                CHECK(contains(modified[sibling]["added"], nb::int_(2)));
+                CHECK(contains(modified[sibling]["removed"], nb::int_(1)));
+            }
+        }
+    };
+
+    SECTION("bundle") { check(bundle, false); }
+    SECTION("fixed list") { check(registry.tsl(members, 2), false); }
+    SECTION("dynamic list") { check(registry.tsl(members), false); }
+    SECTION("dictionary replacement") { check(dict, false); }
+    SECTION("dictionary patch") { check(dict, true); }
+    CHECK_FALSE(module_loaded("hgraph"));
+    CHECK_FALSE(module_loaded("_hgraph"));
+}
+
+TEST_CASE("python-user-nodes: cancelling TSS imports rewind the output")
+{
+    ensure_interpreter();
+    const auto t1 = tick(1), t2 = tick(2), t3 = tick(3);
+    nb::set initial;
+    initial.add(nb::int_{5});
+    nb::dict removal;
+    removal["removed"] = nb::make_tuple(8);
+    nb::object restore;
+    SECTION("whole replacement") { restore = initial; }
+    SECTION("named removal") { restore = removal; }
+
+    for (const auto repeat_time : {t3, t2})
+    {
+        CAPTURE(repeat_time == t3);
+        TSOutput set{*TypeRegistry::instance().tss(int_meta())};
+        REQUIRE(from_python(set.view(t1).begin_mutation(t1), initial));
+        auto out = set.view(t3);
+        REQUIRE(out.data_view().as_set().begin_mutation(t3).add(Value{Int{8}}.view()));
+        REQUIRE(out.modified());
+
+        // Restore membership, then repeat the import at the current or a
+        // stale time. Neither write should leave a pending publication.
+        for (const auto time : {t3, repeat_time})
+        {
+            CHECK_FALSE(from_python(out.begin_mutation(time), restore));
+            CHECK_FALSE(out.modified());
+            CHECK(out.last_modified_time() == t1);
+            CHECK(delta_value_to_python(out.data_view(), t3).is_none());
+            CHECK(nb::len(value_to_python(out.data_view())) == 1);
+        }
+
+        nb::dict addition;
+        addition["added"] = nb::make_tuple(9);
+        CHECK(from_python(out.begin_mutation(t3), addition));
+        CHECK(out.modified());
+        CHECK(contains(delta_value_to_python(out.data_view(), t3)["added"], nb::int_{9}));
+    }
+    CHECK_FALSE(module_loaded("hgraph"));
+    CHECK_FALSE(module_loaded("_hgraph"));
+}
+
+TEST_CASE("python-user-nodes: an empty TSS import establishes validity once")
+{
+    ensure_interpreter();
+    TSOutput set{*TypeRegistry::instance().tss(int_meta())};
+    const auto t1 = tick(1), t2 = tick(2);
+    nb::set empty;
+    REQUIRE(from_python(set.view(t1).begin_mutation(t1), empty));
+    REQUIRE(set.view(t1).valid());
+    CHECK_FALSE(from_python(set.view(t2).begin_mutation(t2), empty));
+    CHECK(set.view(t2).last_modified_time() == t1);
+    CHECK(delta_value_to_python(set.view(t2).data_view(), t2).is_none());
+    CHECK_FALSE(module_loaded("hgraph"));
+    CHECK_FALSE(module_loaded("_hgraph"));
 }
 
 TEST_CASE("python-user-nodes: whole-value import scaling", "[.][from-python-scaling]")

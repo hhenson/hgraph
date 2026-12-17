@@ -8,6 +8,7 @@
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/lib/std/operators/impl/record_replay_memory_impl.h>
+#include <hgraph/lib/std/operators/higher_order.h>
 #include <hgraph/lib/std/operators/registration.h>
 #include <hgraph/lib/std/operators/stream.h>
 #include <hgraph/lib/testing/record_replay.h>
@@ -1889,6 +1890,132 @@ struct SetPublicationGraph {
   }
 };
 
+struct ReplaySetWrites {
+  static constexpr auto name = "replay_set_writes";
+  static void eval(In<"step", TS<Int>> step, Out<TSS<Int>> out) {
+    const auto publish_five = [&] {
+      SetBuilder whole{ValuePlanFactory::instance().type_for(scalar_descriptor<Int>::value_meta())};
+      whole.insert(Int{5});
+      apply_current_value(out.base(), whole.build().view());
+    };
+    switch (step.value()) {
+    case 1:
+      publish_five();
+      break;
+    case 2:
+      apply_delta(out.base(), set_delta<Int>({8}, {}).view());
+      apply_delta(out.base(), set_delta<Int>({}, {8}).view());
+      break;
+    case 3:
+      apply_delta(out.base(), set_delta<Int>({}, {5}).view());
+      apply_delta(out.base(), set_delta<Int>({5}, {}).view());
+      break;
+    case 4:
+      apply_delta(out.base(), set_delta<Int>({8}, {}).view());
+      publish_five();
+      break;
+    case 5:
+      apply_delta(out.base(), set_delta<Int>({8}, {}).view());
+      apply_delta(out.base(), set_delta<Int>({9}, {8}).view());
+      break;
+    case 6:
+      // The redundant addition comes after the removal cancels the edit.
+      apply_delta(out.base(), set_delta<Int>({8}, {}).view());
+      apply_delta(out.base(), set_delta<Int>({5}, {8}).view());
+      break;
+    case 7: case 8: case 9:
+    case 10: case 11: case 12: {
+      const auto publish_empty = [&] {
+        if (step.value() < 10) { out.begin_mutation(out.evaluation_time()).touch(); }
+        else { apply_observed_delta(out.base(), set_delta<Int>({}, {}).view()); }
+      };
+      const auto position = (step.value() - 7) % 3;
+      if (position == 0) { publish_empty(); }
+      out.add(8);
+      if (position == 1) { publish_empty(); }
+      out.remove(8);
+      if (position == 2) { publish_empty(); }
+      break;
+    }
+    case 13:
+      out.add(8);
+      apply_delta(out.base(), set_delta<Int>({}, {}).view());
+      out.remove(8);
+      break;
+    case 14: case 15: {
+      auto stale = out.begin_mutation(out.evaluation_time() - TimeDelta{1});
+      out.add(8);
+      REQUIRE(stale.remove(Value{Int{8}}.view()));
+      CHECK_FALSE(out.modified());
+      if (step.value() == 15) { REQUIRE(stale.add(Value{Int{9}}.view())); }
+      break;
+    }
+    case 16:
+      out.add(8);
+      out.clear();
+      break;
+    case 17: case 18: {
+      const auto prior = out.last_modified_time();
+      REQUIRE(out.remove(5));
+      if (step.value() == 17) { out.clear(); }
+      else { out.begin_mutation(out.evaluation_time()).touch(); }
+      REQUIRE(out.add(5));
+      if (step.value() == 17) {
+        CHECK_FALSE(out.modified());
+        CHECK(out.last_modified_time() == prior);
+      }
+      break;
+    }
+    case 19:
+      out.clear();
+      break;
+    case 20: {
+      const auto prior = out.last_modified_time();
+      const Value five{Int{5}};
+      REQUIRE(out.empty());
+      out.clear();
+      CHECK_FALSE(out.modified());
+      CHECK(out.last_modified_time() == prior);
+      CHECK(std::ranges::empty(out.data_view().removed()));
+      CHECK(out.data_view().find_stored_slot(five.view()) == TS_DATA_NO_CHILD_ID);
+      REQUIRE(out.begin_mutation(prior).add(five.view()));
+      CHECK(out.modified());
+      CHECK(out.last_modified_time() == out.evaluation_time());
+      break;
+    }
+    }
+  }
+};
+
+struct ForwardedSetWrites {
+  static Port<TSS<Int>> compose(Wiring &w, Port<TS<Str>> key, Port<TS<Int>> step) {
+    return wire<stdlib::switch_>(w, key, stdlib::switch_cases({{Value{Str{"a"}}, fn<ReplaySetWrites>()}}), step)
+        .as<TSS<Int>>();
+  }
+};
+
+struct WatchSetWrites {
+  static constexpr auto name = "watch_set_writes";
+  static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> step) {
+    return wire<CountChangedMembers>(w, wire<ReplaySetWrites>(w, step));
+  }
+};
+
+struct EditNestedSet {
+  static constexpr auto name = "edit_nested_set";
+  static void eval(In<"step", TS<Int>> step, Out<TSD<Int, TSS<Int>>> out) {
+    auto members = out[1];
+    if (step.value() == 1) {
+      members.add(5);
+      return;
+    }
+    if (step.value() == 3) { out[2].add(9); }
+    members.remove(5);
+    members.add(5);
+    CHECK_FALSE(members.modified());
+  }
+};
+
 using PublicationBook = TSD<Int, Quote>;
 using PublicationShelf = TSB<"PublicationShelf", Field<"tag", TS<Int>>, Field<"book", PublicationBook>,
                              Field<"members", TSS<Int>>>;
@@ -1960,6 +2087,83 @@ struct CollectionInvalidationGraph {
 
 TEST_CASE("collection publication: whole sets tick only on initialization and membership changes") {
   CHECK_OUTPUT(eval_node<SetPublicationGraph>(values<Int>(0, 1, 2, 3, 4)), values<Int>(1, none, none, 1, none));
+}
+
+TEST_CASE("collection publication: cancelling TSS writes do not wake a direct subscriber") {
+  // Add/remove an unheld member, remove/restore a held one, then restore
+  // the whole set. The final pair of deltas still adds 9.
+  const auto steps = values<Int>(1, 2, 3, 4, 5);
+  CHECK_OUTPUT(eval_node<ReplaySetWrites>(steps),
+               values<Value>(set_delta<Int>({5}, {}), none, none, none, set_delta<Int>({9}, {})));
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(steps), values<Int>(1, none, none, none, 1));
+
+  // An unset set becomes valid and empty once. Repeating the pair is silent.
+  CHECK_OUTPUT(eval_node<ReplaySetWrites>(values<Int>(2, 2)), values<Value>(set_delta<Int>({}, {}), none));
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(2, 2)), values<Int>(0, none));
+
+  // Explicit empty publications survive before, between and after inverse edits.
+  // An authored no-effect delta between the edits does not request a publication.
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(1, 6, 7, 8, 9, 10, 11, 12, 13)),
+               values<Int>(1, none, 0, 0, 0, 0, 0, 0, none));
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(1, 14, 15)), values<Int>(1, none, 1));
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(16, 16)), values<Int>(0, none));
+
+  // A redundant clear between inverse edits is silent. Only an explicit
+  // touch requests an empty tick. Clear still validates and removes members.
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(1, 17, 18)), values<Int>(1, none, 0));
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(values<Int>(19, 19, 1, 19, 19)), values<Int>(0, none, 1, 1, none));
+
+  // The silent clear retires the previous removal before an older replay joins this window.
+  const auto replay = values<Int>(1, 19, 20);
+  const auto expected = values<Value>(set_delta<Int>({5}, {}), set_delta<Int>({}, {5}), set_delta<Int>({5}, {}));
+  CHECK_OUTPUT(eval_node<ReplaySetWrites>(replay), expected);
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(replay), values<Int>(1, 1, 1));
+  stdlib::register_standard_operators();
+  CHECK_OUTPUT(eval_node<ForwardedSetWrites>(values<Str>(Str{"a"}, none, none), replay), expected);
+  CHECK_OUTPUT(eval_node<ForwardedSetWrites>(values<Str>(Str{"a"}, none), values<Int>(16, 16)),
+               values<Value>(set_delta<Int>({}, {}), none));
+}
+
+TEST_CASE("collection publication: an empty clear preserves a sampled TSS removal") {
+  const auto *schema = schema_descriptor<TSS<Int>>::ts_meta();
+  TSOutput first{schema}, empty{schema}, forwarded{TSEndpointSchema::peered(schema)};
+  const auto t1 = MIN_ST, t2 = t1 + MIN_TD;
+  const Value five{Int{5}};
+  apply_delta(first.view(t1), set_delta<Int>({5}, {}).view());
+  apply_observed_delta(empty.view(t1), set_delta<Int>({}, {}).view());
+  forwarded.view(t1).bind_forwarding_target(first.view(t1));
+
+  auto out = forwarded.view(t2);
+  out.bind_forwarding_target_sampled(empty.view(t2));
+  const auto check_removal = [&] {
+    CHECK(out.modified());
+    CHECK(out.last_modified_time() == t2);
+    CHECK_FALSE(std::ranges::empty(out.as_set().removed()));
+    const auto delta = out.delta_value();
+    REQUIRE(delta.has_value());
+    CHECK(delta.as_bundle().at("added").as_set().empty());
+    CHECK(delta.as_bundle().at("removed").as_set().contains(five.view()));
+  };
+  check_removal();
+  auto mutation = out.as_set().begin_mutation(t2);
+  SECTION("clear only advances the empty producer's window") {
+    mutation.clear();
+  }
+  SECTION("clear cancels a temporary producer addition") {
+    const Value eight{Int{8}};
+    REQUIRE(mutation.add(eight.view()));
+    REQUIRE(out.delta_value().as_bundle().at("added").as_set().contains(eight.view()));
+    mutation.clear();
+  }
+  CHECK_FALSE(empty.view(t2).modified());
+  CHECK(empty.view(t2).last_modified_time() == t1);
+  check_removal();
+}
+
+TEST_CASE("collection publication: cancelling nested TSS writes preserve a sibling's delta") {
+  const auto first = dict_delta<Int, TSS<Int>>({{1, set_delta<Int>({5}, {})}});
+  const auto sibling = dict_delta<Int, TSS<Int>>({{2, set_delta<Int>({9}, {})}});
+  CHECK_OUTPUT(eval_node<EditNestedSet>(values<Int>(1, 2, 3)), values<Value>(first, none, sibling));
 }
 
 TEST_CASE("collection publication: whole set and dictionary assignments preserve first and changed writes") {
