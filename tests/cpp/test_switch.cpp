@@ -4907,6 +4907,20 @@ namespace
                 REQUIRE_FALSE(out.modified());
                 REQUIRE_FALSE(out.key_set().modified());
                 return;
+            case 6:
+            {
+                const auto prior_keys = out.key_set().last_modified_time();
+                const auto update = dict_delta<Str, TS<Int>>({{Str{"held"}, Int{20}}});
+                apply_current_value(out.base(), update.view().as_bundle().at("modified"));
+                CHECK(out.modified());
+                CHECK(out.last_modified_time() == out.evaluation_time());
+                CHECK_FALSE(out.key_set().modified());
+                CHECK(out.key_set().last_modified_time() == prior_keys);
+                const auto delta = out.base().delta_value();
+                REQUIRE(delta.has_value());
+                CHECK((delta == update.view()));
+                return;
+            }
             default:
                 return;
             }
@@ -5021,6 +5035,29 @@ namespace
             case 3:
                 out[Str{"outer"}].set(Str{"held"}, Int{20});
                 return;
+            case 4:
+                out[Str{"outer"}].clear();
+                return;
+            case 5:
+            {
+                const auto prior = out.last_modified_time();
+                const auto insert = dict_delta<Str, TS<Int>>({{Str{"tmp"}, Int{1}}});
+                const auto inner = insert.view().as_bundle().at("modified");
+                const Value outer{Str{"outer"}};
+                MapBuilder whole{outer.view().binding(), inner.binding()};
+                whole.set_item(outer.view(), inner);
+                apply_current_value(out.base(), whole.build().view());
+                CHECK(out.modified());
+                CHECK_FALSE(out.key_set().modified());
+
+                const auto remove = dict_delta<Str, TS<Int>>({}, {Str{"tmp"}});
+                apply_delta(out.base(), dict_delta<Str, TSD<Str, TS<Int>>>({{Str{"outer"}, remove}}).view());
+                CHECK_FALSE(out.modified());
+                CHECK(out.last_modified_time() == prior);
+                CHECK_FALSE(out.base().delta_value().has_value());
+                CHECK_FALSE(out.key_set().modified());
+                return;
+            }
             default:
                 return;
             }
@@ -5050,6 +5087,34 @@ TEST_CASE("compiled switch: forwarded TSS writes cancel before publication", "[s
                                                    values<Int>(1, 2, 3, 4, 5, 6, 7, 9, 8)),
                  values<Value>(set_delta<Int>({5}, {}), none, none, none, none, none, none,
                                set_delta<Int>({}, {}), set_delta<Int>({9}, {})));
+}
+
+TEST_CASE("compiled switch: a held-key whole TSD write is visible before the branch returns", "[switch][tsd]")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+
+    const auto keys = values<Str>(Str{"a"}, none);
+    const auto steps = values<Int>(1, 6);
+    CHECK_OUTPUT(eval_node<ForwardedCancelSwitchGraph>(keys, steps),
+                 values<Value>(dict_delta<Str, TS<Int>>({{Str{"held"}, Int{10}}}),
+                               dict_delta<Str, TS<Int>>({{Str{"held"}, Int{20}}})));
+    CHECK_OUTPUT(eval_node<ForwardedCancelSwitchDictWakeGraph>(keys, steps), values<Int>(1, 2));
+    CHECK_OUTPUT(eval_node<ForwardedCancelSwitchKeySetWakeGraph>(keys, steps), values<Int>(1, none));
+}
+
+TEST_CASE("a nested whole TSD write and inverse delta cancel on owned and forwarded outputs", "[switch][tsd]")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+
+    const auto initial = dict_delta<Str, TSD<Str, TS<Int>>>({{Str{"outer"}, dict_delta<Str, TS<Int>>({})}});
+    const auto steps = values<Int>(4, 5);
+    CHECK_OUTPUT(eval_node<ForwardedCancelNestedProducer>(steps), values<Value>(initial, none));
+    CHECK_OUTPUT(eval_node<ForwardedCancelNestedSwitchGraph>(values<Str>(Str{"a"}, none), steps),
+                 values<Value>(initial, none));
 }
 
 TEST_CASE("compiled switch and map: forwarded TSD output cancellation does not tick or wake consumers",

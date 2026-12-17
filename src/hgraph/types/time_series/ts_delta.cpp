@@ -508,6 +508,18 @@ namespace hgraph
         template <bool Sample = false>
         void apply_current_value_dict(const TSOutputView &out, const ValueView &value)
         {
+            // Held children notify their producer, whose observers run after
+            // the callback. Mirror the completed write on the branch now,
+            // just as for apply_delta, without forcing an empty publication.
+            const auto &output_ops = out.data_view().ops();
+            if (output_ops.is_target_link)
+            {
+                auto target = ts_input_seams::target_link_delta_target(output_ops.context, out);
+                apply_boxed_current_value<Sample>(target, value);
+                ts_input_seams::sync_target_link_after_write(out, target);
+                return;
+            }
+
             auto       dict_out   = out.as_dict();
             auto       mutation   = dict_out.begin_mutation(out.evaluation_time());
             const auto source_map = value.as_map();

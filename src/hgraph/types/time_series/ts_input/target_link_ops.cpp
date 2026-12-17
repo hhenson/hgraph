@@ -998,7 +998,12 @@ namespace hgraph::detail
             .contains = &dict_access_contains,
             .find_slot = &dict_access_find_slot,
             .find_stored_slot = &dict_access_find_stored_slot,
-            .sync_after_write = &sync_target_link_after_write<TSDDataOps>,
+            .sync_after_write = [](TSInputTargetLinkStorage &link, const TSDataView &target, DateTime time) {
+                sync_target_link_after_write<TSDDataOps>(link, target, time);
+                // A completed dictionary write can change a held child alone.
+                // A slot lookup may still be followed by a cancelling child edit.
+                if (target.modified(time)) { link.record_target_modified(time); }
+            },
         };
 
         const TSInputTargetLinkIndexedAccess target_link_bundle_access{

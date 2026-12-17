@@ -1,11 +1,12 @@
 // Tests for the eval_node harness: feed a node a per-cycle input sequence and
 // read back its per-cycle outputs (wiring replay -> node -> record internally).
 
+#include <hgraph/lib/std/operators/collection.h>
+#include <hgraph/lib/std/operators/registration.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/static_node.h>
-#include <hgraph/types/subgraph_wiring.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -501,7 +502,7 @@ namespace
         {
             const auto dict = wire<WholeThenDelta>(w, step);
             if constexpr (std::same_as<S, Fills>) { return wire<CountWakes<S>>(w, dict); }
-            else { return wire<CountWakes<S>>(w, Port<S>{w, subgraph_wiring_detail::tsd_key_set_ref(dict.erased())}); }
+            else { return wire<CountWakes<S>>(w, wire<stdlib::keys_>(w, dict).as<TSS<Int>>()); }
         }
     };
 
@@ -948,6 +949,7 @@ TEST_CASE("eval_node: TSD output whose writes cancel in one evaluation does not 
 TEST_CASE("eval_node: a whole TSD write followed by a delta publishes only surviving changes")
 {
     using namespace hgraph;
+    stdlib::register_standard_operators();
     const auto steps = values<Int>(1, 2, 3, 4, 5, 6);
     CHECK_OUTPUT(testing::eval_node<WholeThenDelta>(steps),
                  values<Value>(fill_delta({}), none, fill_delta({{1, 10}}), fill_delta({{1, 11}}),
