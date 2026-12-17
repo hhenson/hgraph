@@ -2120,6 +2120,44 @@ TEST_CASE("collection publication: cancelling TSS writes do not wake a direct su
   CHECK_OUTPUT(eval_node<WatchSetWrites>(replay), values<Int>(1, 1, 1));
   stdlib::register_standard_operators();
   CHECK_OUTPUT(eval_node<ForwardedSetWrites>(values<Str>(Str{"a"}, none, none), replay), expected);
+  CHECK_OUTPUT(eval_node<ForwardedSetWrites>(values<Str>(Str{"a"}, none), values<Int>(16, 16)),
+               values<Value>(set_delta<Int>({}, {}), none));
+}
+
+TEST_CASE("collection publication: an empty clear preserves a sampled TSS removal") {
+  const auto *schema = schema_descriptor<TSS<Int>>::ts_meta();
+  TSOutput first{schema}, empty{schema}, forwarded{TSEndpointSchema::peered(schema)};
+  const auto t1 = MIN_ST, t2 = t1 + MIN_TD;
+  const Value five{Int{5}};
+  apply_delta(first.view(t1), set_delta<Int>({5}, {}).view());
+  apply_observed_delta(empty.view(t1), set_delta<Int>({}, {}).view());
+  forwarded.view(t1).bind_forwarding_target(first.view(t1));
+
+  auto out = forwarded.view(t2);
+  out.bind_forwarding_target_sampled(empty.view(t2));
+  const auto check_removal = [&] {
+    CHECK(out.modified());
+    CHECK(out.last_modified_time() == t2);
+    CHECK_FALSE(std::ranges::empty(out.as_set().removed()));
+    const auto delta = out.delta_value();
+    REQUIRE(delta.has_value());
+    CHECK(delta.as_bundle().at("added").as_set().empty());
+    CHECK(delta.as_bundle().at("removed").as_set().contains(five.view()));
+  };
+  check_removal();
+  auto mutation = out.as_set().begin_mutation(t2);
+  SECTION("clear only advances the empty producer's window") {
+    mutation.clear();
+  }
+  SECTION("clear cancels a temporary producer addition") {
+    const Value eight{Int{8}};
+    REQUIRE(mutation.add(eight.view()));
+    REQUIRE(out.delta_value().as_bundle().at("added").as_set().contains(eight.view()));
+    mutation.clear();
+  }
+  CHECK_FALSE(empty.view(t2).modified());
+  CHECK(empty.view(t2).last_modified_time() == t1);
+  check_removal();
 }
 
 TEST_CASE("collection publication: cancelling nested TSS writes preserve a sibling's delta") {

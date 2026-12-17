@@ -960,6 +960,12 @@ namespace hgraph::detail
             if (link.tracking.last_modified_time == modified_time && target_time != modified_time)
             {
                 link.invalidate_sampled_delta();
+                // A producer edit can cancel while the link still owes its
+                // own sample. Recompute the delta against the previous set.
+                if constexpr (std::is_same_v<Ops, TSSDataOps>)
+                {
+                    if (link.last_sample_time == modified_time) { return; }
+                }
                 link.tracking.last_modified_time = target_time;
                 link.tracking.parent.notify_child_cancelled(modified_time);
             }
@@ -1276,8 +1282,11 @@ namespace hgraph::detail
             if (link == nullptr) { return false; }
             auto target = link->producer_view();
             if (!target.valid()) { return false; }
+            // Clearing a valid empty producer only advances its storage
+            // window. Its older publication clock says nothing about the link.
+            const bool silent = target.has_current_value() && target.as_set().empty();
             const bool cleared = target.clear_collection(modified_time);
-            sync_target_link_after_write<TSSDataOps>(*link, target, modified_time);
+            if (!silent) { sync_target_link_after_write<TSSDataOps>(*link, target, modified_time); }
             return cleared;
         }
 
