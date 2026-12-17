@@ -19,6 +19,7 @@
 #include <hgraph/types/value/value.h>
 #include <hgraph/types/value/value_builder.h>
 #include <hgraph/types/value/value_view.h>
+#include <hgraph/util/scope.h>
 
 #include <ankerl/unordered_dense.h>
 #include <fmt/format.h>
@@ -515,8 +516,11 @@ namespace hgraph
             if (output_ops.is_target_link)
             {
                 auto target = ts_input_seams::target_link_delta_target(output_ops.context, out);
+                // A rejected child can leave earlier edits (including its own
+                // key insertion) published. Keep them visible to a catching writer.
+                auto sync = UnwindCleanupGuard([&] { ts_input_seams::sync_target_link_after_write(out, target); });
                 apply_boxed_current_value<Sample>(target, value);
-                ts_input_seams::sync_target_link_after_write(out, target);
+                sync.complete();
                 return;
             }
 

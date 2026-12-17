@@ -2,10 +2,12 @@
 #include "deferred_publish.h"
 #include "ownership.h"
 #include "impl/keyed_observer_index.h"
+#include "../detail/ts_input_seams.h"
 
 #include <hgraph/runtime/graph.h>
 #include <hgraph/runtime/node.h>
 #include <hgraph/types/time_series/ts_input.h>
+#include <hgraph/types/time_series/ts_input/target_link.h>
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/util/scope.h>
 
@@ -512,6 +514,26 @@ namespace hgraph
         {
             thread_local DeferredTSDNotificationScope *active_deferred_tsd_scope = nullptr;
             constexpr std::size_t                      deferred_set_threshold    = 16;
+
+            template <typename Visit>
+            void visit_forwarded_writers(const TSDataView &view, const Visit &visit, std::size_t depth = 0)
+            {
+                if (depth >= 32 || !view.valid()) { return; }
+                if (const auto *link = target_link_storage(view))
+                {
+                    if (link->state_.writes_parent_output) { visit(view, *link); }
+                    return;
+                }
+                const auto *schema = view.schema();
+                if (schema != nullptr && (schema->kind == TSTypeKind::TSB || schema->kind == TSTypeKind::TSL))
+                {
+                    const std::size_t count = view.indexed_child_count();
+                    for (std::size_t i = 0; i < count; ++i)
+                    {
+                        visit_forwarded_writers(view.indexed_child_at(i), visit, depth + 1);
+                    }
+                }
+            }
         }  // namespace
 
         DeferredTSDNotificationScope::DeferredTSDNotificationScope(const void *owner_node_data,
@@ -526,6 +548,40 @@ namespace hgraph
                 owner_node_count_ = 1;
             }
             if (linked_) { active_deferred_tsd_scope = this; }
+        }
+
+        void DeferredTSDNotificationScope::add_forwarded_output(TSOutput &output)
+        {
+            // The node's output endpoint lives throughout this evaluation.
+            // Resolve its links again on cancellation since child slots can move.
+            forwarded_output_ = &output;
+            visit_forwarded_writers(output.data_view(), [&](const TSDataView &, const TSInputTargetLinkStorage &link) {
+                TSDataView current = link.producer_view();
+                for (std::size_t hops = 0; hops < 32 && current.valid(); ++hops)
+                {
+                    if (const auto owner = current.root_endpoint_owner();
+                        owner.has_node_endpoint_parent() && owner.port() == TSEndpointOwnerPort::Output)
+                    {
+                        add_owner_node(owner.parent_node_data());
+                    }
+                    const auto *next = target_link_storage(current);
+                    if (next == nullptr || !next->state_.writes_parent_output) { break; }
+                    current = next->producer_view();
+                }
+            });
+        }
+
+        void DeferredTSDNotificationScope::sync_cancelled_writer(const TSDataTracking &producer, DateTime modified_time)
+        {
+            auto *scope = active_deferred_tsd_scope;
+            if (!scope || !scope->forwarded_output_ || scope->evaluation_time_ != modified_time) { return; }
+            auto *output = scope->forwarded_output_;
+            visit_forwarded_writers(output->data_view(), [&](const TSDataView &view, const TSInputTargetLinkStorage &link) {
+                if (link.tracking.last_modified_time != modified_time || !link.producer_output().bound()) { return; }
+                const auto target = link.producer_output().view(modified_time);
+                if (&target.data_view().tracking() != &producer) { return; }
+                ts_input_seams::sync_target_link_after_write(TSOutputView{output, view, modified_time}, target);
+            });
         }
 
         void DeferredTSDNotificationScope::add_owner_node(const void *owner_node_data)

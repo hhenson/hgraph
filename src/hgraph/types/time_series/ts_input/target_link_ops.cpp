@@ -944,6 +944,13 @@ namespace hgraph::detail
         {
             if constexpr (std::is_same_v<Ops, TSDDataOps>)
             {
+                // A sampled bind publishes both clocks independently of the
+                // producer. A silent or cancelled write cannot undo that sample.
+                if (link.last_sample_time == modified_time)
+                {
+                    link.invalidate_sampled_delta();
+                    return;
+                }
                 link.sync_key_set_clock_from_target(target.as_dict().key_set().last_modified_time(), modified_time);
             }
             const DateTime target_time = target.last_modified_time();

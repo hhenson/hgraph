@@ -5039,6 +5039,7 @@ namespace
                 out[Str{"outer"}].clear();
                 return;
             case 5:
+            case 6:
             {
                 const auto prior = out.last_modified_time();
                 const auto insert = dict_delta<Str, TS<Int>>({{Str{"tmp"}, Int{1}}});
@@ -5050,8 +5051,12 @@ namespace
                 CHECK(out.modified());
                 CHECK_FALSE(out.key_set().modified());
 
-                const auto remove = dict_delta<Str, TS<Int>>({}, {Str{"tmp"}});
-                apply_delta(out.base(), dict_delta<Str, TSD<Str, TS<Int>>>({{Str{"outer"}, remove}}).view());
+                if (step.value() == 5)
+                {
+                    const auto remove = dict_delta<Str, TS<Int>>({}, {Str{"tmp"}});
+                    apply_delta(out.base(), dict_delta<Str, TSD<Str, TS<Int>>>({{Str{"outer"}, remove}}).view());
+                }
+                else { REQUIRE(out[Str{"outer"}].erase(Str{"tmp"})); }
                 CHECK_FALSE(out.modified());
                 CHECK(out.last_modified_time() == prior);
                 CHECK_FALSE(out.base().delta_value().has_value());
@@ -5074,6 +5079,41 @@ namespace
                        stdlib::switch_cases({{Value{Str{"a"}}, fn<ForwardedCancelNestedProducer>()}}),
                        step)
                 .as<MappedCancelDict>();
+        }
+    };
+
+    using FixedListBook = TSD<Str, TSL<TS<Int>, 2>>;
+
+    struct RejectedListWriter
+    {
+        static void eval(In<"step", TS<Int>> step, Out<FixedListBook> out)
+        {
+            if (step.value() == 1) { out.clear(); return; }
+            const Value key{Str{"new"}};
+            ListBuilder list{ValuePlanFactory::instance().type_for(scalar_descriptor<Int>::value_meta())};
+            list.push_back(Int{1});
+            const auto short_list = list.build();
+            MapBuilder whole{key.view().binding(), short_list.view().binding()};
+            whole.set_item(key.view(), short_list.view());
+            CHECK_THROWS_AS(apply_current_value(out.base(), whole.build().view()), std::invalid_argument);
+            // Insertion precedes the child write. The failed child stays invalid,
+            // but the successful membership change is visible immediately.
+            CHECK(out.contains(Str{"new"}));
+            CHECK_FALSE(out.all_valid());
+            CHECK(out.modified());
+            CHECK(out.last_modified_time() == out.evaluation_time());
+            CHECK(out.base().delta_value().has_value());
+            CHECK(out.key_set().modified());
+        }
+    };
+
+    struct RejectedListSwitch
+    {
+        static Port<FixedListBook> compose(Wiring &w, Port<TS<Str>> key, Port<TS<Int>> step)
+        {
+            return wire<stdlib::switch_>(
+                       w, key, stdlib::switch_cases({{Value{Str{"a"}}, fn<RejectedListWriter>()}}), step)
+                .as<FixedListBook>();
         }
     };
 }  // namespace
@@ -5104,17 +5144,28 @@ TEST_CASE("compiled switch: a held-key whole TSD write is visible before the bra
     CHECK_OUTPUT(eval_node<ForwardedCancelSwitchKeySetWakeGraph>(keys, steps), values<Int>(1, none));
 }
 
-TEST_CASE("a nested whole TSD write and inverse delta cancel on owned and forwarded outputs", "[switch][tsd]")
+TEST_CASE("a nested whole TSD write cancels through a root delta or child erase", "[switch][tsd]")
 {
     using namespace hgraph;
     using namespace hgraph::testing;
     stdlib::register_standard_operators();
 
     const auto initial = dict_delta<Str, TSD<Str, TS<Int>>>({{Str{"outer"}, dict_delta<Str, TS<Int>>({})}});
-    const auto steps = values<Int>(4, 5);
-    CHECK_OUTPUT(eval_node<ForwardedCancelNestedProducer>(steps), values<Value>(initial, none));
-    CHECK_OUTPUT(eval_node<ForwardedCancelNestedSwitchGraph>(values<Str>(Str{"a"}, none), steps),
-                 values<Value>(initial, none));
+    const auto steps = values<Int>(4, 5, 6);
+    CHECK_OUTPUT(eval_node<ForwardedCancelNestedProducer>(steps), values<Value>(initial, none, none));
+    CHECK_OUTPUT(eval_node<ForwardedCancelNestedSwitchGraph>(values<Str>(Str{"a"}, none, none), steps),
+                 values<Value>(initial, none, none));
+}
+
+TEST_CASE("a rejected fixed-list child leaves the surviving TSD insertion visible", "[switch][tsd]")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    const auto empty = dict_delta<Str, TSL<TS<Int>, 2>>({});
+    const auto steps = values<Int>(1, 2);
+    CHECK_OUTPUT(eval_node<RejectedListWriter>(steps), values<Value>(empty, empty));
+    CHECK_OUTPUT(eval_node<RejectedListSwitch>(values<Str>(Str{"a"}, none), steps), values<Value>(empty, empty));
 }
 
 TEST_CASE("compiled switch and map: forwarded TSD output cancellation does not tick or wake consumers",

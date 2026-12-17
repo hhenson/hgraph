@@ -760,6 +760,30 @@ namespace
         CHECK(resolve_forwarding_source(inner.view(next)).handle().same_as(producer.view(next).handle()));
     }
 
+    TEST_CASE("An empty whole TSD write preserves the forwarding sample", "[keyed-forwarding]")
+    {
+        const auto *schema = book_schema();
+        TSOutput producer{schema}, link{TSEndpointSchema::peered(schema)};
+        const Value empty{ValuePlanFactory::instance().type_for(schema->value_schema)};
+        apply_current_value(producer.view(MIN_ST), empty.view());
+        const auto now = MIN_ST + MIN_TD;
+        const auto source = producer.view(now);
+        auto writer = link.view(now);
+        writer.bind_forwarding_target_sampled(source);
+        REQUIRE(writer.modified());
+        REQUIRE(writer.as_dict().key_set().modified());
+        REQUIRE(writer.delta_value().has_value());
+
+        apply_current_value(writer, empty.view());
+        CHECK(writer.last_modified_time() == now);
+        CHECK(writer.modified());
+        CHECK(writer.as_dict().key_set().last_modified_time() == now);
+        CHECK(writer.as_dict().key_set().modified());
+        CHECK(writer.delta_value().has_value());
+        CHECK_FALSE(source.modified());
+        CHECK_FALSE(source.as_dict().key_set().modified());
+    }
+
     TEST_CASE("Keyed delta write-through requires a bound producer", "[keyed-forwarding]")
     {
         const auto *schema = book_schema();
