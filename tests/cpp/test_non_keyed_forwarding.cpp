@@ -561,7 +561,35 @@ namespace
     TEST_CASE("Growing list forwarding replays a sampled move followed by a vacant shrink", "[non-keyed-forwarding]")
     {
         using Nested = TSL<DynList>;
-        TSOutput sibling{ts_type<DynList>()}, first{ts_type<DynList>()}, second{ts_type<DynList>()};
+        std::size_t prior_size = 2;
+        std::size_t next_size = 2;
+        bool prior_shrank = false;
+        bool clear_prior = false;
+        bool retarget_hole = false;
+        bool clear_published = false;
+        SECTION("two vacant shrinks at the same timestamp") { next_size = 3; }
+        SECTION("the previous producer is invalidated between reads")
+        {
+            next_size = 3;
+            clear_prior = true;
+        }
+        SECTION("a hole in the previous producer changes route before the whole clear")
+        {
+            next_size = 3;
+            clear_prior = true;
+            retarget_hole = true;
+            SECTION("the other position stays published until the whole clear") {}
+            SECTION("the other position already observed a clear") { clear_published = true; }
+        }
+        SECTION("the previous producer already truncated its tail") { prior_shrank = true; }
+        SECTION("both producers start at size two") { prior_size = 2; }
+        SECTION("only the new producer had a tail") { prior_size = 1; }
+
+        TSOutput published{ts_type<N>()}, u{ts_type<N>()}, v{ts_type<N>()};
+        TSOutput sibling{ts_type<DynList>()}, second{ts_type<DynList>()};
+        TSOutput first = retarget_hole
+            ? TSOutput{TSEndpointSchema::non_peered_list(ts_type<DynList>(), TSEndpointSchema::peered(ts_type<N>()))}
+            : TSOutput{ts_type<DynList>()};
         TSOutput list{TSEndpointSchema::non_peered_list(ts_type<Nested>(), TSEndpointSchema::peered(ts_type<DynList>()))};
         auto start = list.view(MIN_ST);
         auto initial = start.as_list();
@@ -569,20 +597,16 @@ namespace
         initial.at(0).bind_forwarding_target(sibling.view(MIN_ST));
         initial.at(1).bind_forwarding_target(first.view(MIN_ST));
         apply_delta(sibling.view(MIN_ST), dynamic_list_delta<N>({{0, 4}}, {}, 1).view());
-        std::size_t prior_size = 2;
-        std::size_t next_size = 2;
-        bool prior_shrank = false;
-        bool clear_prior = false;
-        SECTION("two vacant shrinks at the same timestamp") { next_size = 3; }
-        SECTION("the previous producer is invalidated between reads")
-        {
-            next_size = 3;
-            clear_prior = true;
+        if (retarget_hole) {
+            auto old = first.view(MIN_ST);
+            auto positions = old.as_list();
+            positions.resize(prior_size);
+            positions.at(0).bind_forwarding_target(published.view(MIN_ST));
+            positions.at(1).bind_forwarding_target(u.view(MIN_ST));
+            apply_delta(published.view(MIN_ST), Value{Int{7}}.view());
+        } else {
+            apply_delta(first.view(MIN_ST), dynamic_list_delta<N>({{0, 7}}, {}, prior_size).view());
         }
-        SECTION("the previous producer already truncated its tail") { prior_shrank = true; }
-        SECTION("both producers start at size two") { prior_size = 2; }
-        SECTION("only the new producer had a tail") { prior_size = 1; }
-        apply_delta(first.view(MIN_ST), dynamic_list_delta<N>({{0, 7}}, {}, prior_size).view());
         apply_delta(second.view(MIN_ST), dynamic_list_delta<N>({{next_size - 1, 9}}, {}, next_size).view());
         const Value seed{start.delta_value()};
 
@@ -613,7 +637,22 @@ namespace
 
             if (clear_prior) {
                 auto old = first.view(now);
+                if (retarget_hole) {
+                    auto positions = old.as_list();
+                    positions.at(1).bind_forwarding_target(v.view(now));
+                    REQUIRE(modified_positions(old).empty());
+                    REQUIRE(old.delta_value().as_bundle().at("removed").as_set().empty());
+                    if (clear_published) {
+                        auto source = published.view(now);
+                        REQUIRE(source.begin_mutation(now).invalidate());
+                    }
+                }
                 REQUIRE(old.begin_mutation(now).invalidate());
+                const Value after_clear{output.delta_value()};
+                CHECK(inner_edit(after_clear.view()).at("size_modified").checked_as<Int>() == 2);
+                const auto copied_removals = inner_edit(after_clear.view()).at("removed").as_set();
+                CHECK(copied_removals.size() == 1);
+                CHECK(copied_removals.contains(Value{Int{0}}.view()));
                 CHECK(removed.size() == 1);
                 CHECK(removed.contains(Value{Int{0}}.view()));
                 CHECK_FALSE(removed.contains(Value{Int{1}}.view()));

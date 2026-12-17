@@ -145,7 +145,11 @@ namespace hgraph::ts_data_plan_factory_detail
                     index = std::exchange(elements_[index].next_modified, no_modified_index);
                 }
                 flush_retained();
-                if (modified_snapshot_) { modified_snapshot_->reset_end = 0; }
+                if (modified_snapshot_)
+                {
+                    modified_snapshot_->reset_end = 0;
+                    modified_snapshot_->cleared_links.clear();
+                }
                 delta_time_ = modified_time;
                 previous_size_ = this->size();
             }
@@ -155,6 +159,26 @@ namespace hgraph::ts_data_plan_factory_detail
                 // Truncation retains child cursors through this cycle and
                 // preserves the delta baseline if another write follows.
                 prepare_delta(now);
+                // Stopping a forwarding child drops its producer. Before that
+                // happens retain only published positions and witnessed clears.
+                // A plain retarget between two holes also enters the modified
+                // ring, but carries neither kind of value edit.
+                const auto count = std::min(size(), previous_size_);
+                if (count && element_type_.ops_ref().is_target_link)
+                {
+                    if (!modified_snapshot_) { modified_snapshot_ = std::make_unique<ModifiedSnapshot>(); }
+                    auto &cleared = modified_snapshot_->cleared_links;
+                    cleared.resize(count);
+                    const auto &ops = element_type_.ops_ref();
+                    for (std::size_t i = 0; i < count; ++i)
+                    {
+                        if (ops.has_current_value_impl(ops.context, child_memory(i)) ||
+                            (tracking_.last_modified_time == now && child_change(i) == ChildChange::Removed))
+                        {
+                            cleared[i] = true;
+                        }
+                    }
+                }
                 if (size() < retained_size())
                 {
                     if (!modified_snapshot_) { modified_snapshot_ = std::make_unique<ModifiedSnapshot>(); }
@@ -171,13 +195,14 @@ namespace hgraph::ts_data_plan_factory_detail
 
             [[nodiscard]] bool cleared_position(std::size_t index) const noexcept
             {
-                // Whole invalidation records each published child's clear before
-                // truncating to zero. An earlier truncation already removed its
-                // retained tail. Untouched holes have neither kind of edit.
-                return index < previous_size_ && index < retained_size() &&
-                       (elements_[index].next_modified != no_modified_index ||
-                        (modified_snapshot_ && index >= modified_snapshot_->reset_begin &&
-                         index < modified_snapshot_->reset_end));
+                if (index >= previous_size_ || index >= retained_size()) { return false; }
+                // A tail truncated before the whole clear was already removed.
+                if (modified_snapshot_ && index >= modified_snapshot_->reset_begin &&
+                    index < modified_snapshot_->reset_end) { return true; }
+                const auto &ops = element_type_.ops_ref();
+                if (!ops.is_target_link) { return ops.tracking_impl(ops.context, child_memory(index))->cleared_at(delta_time_); }
+                return modified_snapshot_ && index < modified_snapshot_->cleared_links.size() &&
+                       modified_snapshot_->cleared_links[index];
             }
 
             void record_child_modified(std::size_t index, DateTime modified_time)
@@ -430,6 +455,8 @@ namespace hgraph::ts_data_plan_factory_detail
                     const auto &cache = *modified_snapshot_;
                     result.live_bytes += sizeof(cache) + (cache.visible.size() + cache.published.size()) * sizeof(std::size_t);
                     result.reserved_bytes += sizeof(cache) + (cache.visible.capacity() + cache.published.capacity()) * sizeof(std::size_t);
+                    result.live_bytes += cache.cleared_links.size();
+                    result.reserved_bytes += cache.cleared_links.capacity();
                     result += cache.slots.dynamic_storage_metrics();
                 }
                 const auto *ops = element_type_.ops();
@@ -468,6 +495,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 ModifiedSnapshotKey      key{};
                 std::vector<std::size_t> visible{};
                 std::vector<std::size_t> published{};
+                std::vector<std::uint8_t> cleared_links{};
                 bool                     valid{false};
                 // Retained before the last whole-owner reset: clear on revival.
                 std::size_t              reset_begin{0};
