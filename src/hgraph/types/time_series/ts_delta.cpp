@@ -19,6 +19,7 @@
 #include <hgraph/types/value/value.h>
 #include <hgraph/types/value/value_builder.h>
 #include <hgraph/types/value/value_view.h>
+#include <hgraph/util/scope.h>
 
 #include <ankerl/unordered_dense.h>
 #include <fmt/format.h>
@@ -508,15 +509,35 @@ namespace hgraph
         template <bool Sample = false>
         void apply_current_value_dict(const TSOutputView &out, const ValueView &value)
         {
+            // Held children notify their producer, whose observers run after
+            // the callback. Mirror the completed write on the branch now,
+            // just as for apply_delta, without forcing an empty publication.
+            const auto &output_ops = out.data_view().ops();
+            if (output_ops.is_target_link)
+            {
+                auto target = ts_input_seams::target_link_delta_target(output_ops.context, out);
+                // A rejected child can leave earlier edits (including its own
+                // key insertion) published. Keep them visible to a catching writer.
+                auto sync = UnwindCleanupGuard([&] { ts_input_seams::sync_target_link_after_write(out, target); });
+                apply_boxed_current_value<Sample>(target, value);
+                sync.complete();
+                return;
+            }
+
             auto       dict_out   = out.as_dict();
             auto       mutation   = dict_out.begin_mutation(out.evaluation_time());
             const auto source_map = value.as_map();
 
-            if (source_map.empty() && dict_out.empty() && out.valid()) { return; }
+            if (source_map.empty() && dict_out.empty())
+            {
+                // Only initial empty validation needs an explicit tick. Otherwise
+                // let membership and child writes publish so later edits can cancel them.
+                if (!out.valid()) { mutation.touch(); }
+                return;
+            }
             const auto *ops = specialized_view_detail::checked_map_ops(source_map.binding(), "apply_current_value");
             const auto source_key = ops->element_binding(ops->context, source_map.data(), 0);
             detail::validate_replacement_keys(value.schema()->key_type, out.schema()->key_type(), source_map.keys());
-            mutation.touch();
             for (const auto &[key, child_value] : source_map)
             {
                 TSOutputView child{out.output(), mutation.at(key), out.evaluation_time()};
@@ -2113,11 +2134,9 @@ namespace hgraph
             for (std::size_t i = 0; i < removed.size(); ++i) { (void)mutation.remove(removed.at(i)); }
             const auto added = bundle.at(tss_delta_added).as_indexed_view();
             for (std::size_t i = 0; i < added.size(); ++i) { (void)mutation.add(added.at(i)); }
-            // Touch LAST: the once-per-time notification rides the FIRST
-            // record and must carry the real changes; the trailing touch
-            // VALIDATES an explicitly-empty tick (hgraph: an empty first
-            // tick makes the set valid with the empty value).
-            mutation.touch();
+            // A nonempty patch records its own writes. Touching after the
+            // last change cancelled would publish the withdrawn tick again.
+            if (removed.size() == 0 && added.size() == 0) { mutation.touch(); }
         }
 
         template <auto ApplyChild>
@@ -2485,7 +2504,9 @@ namespace hgraph
         if (!data.valid() || !delta.has_value()) { apply_delta(out, delta); return; }
         const auto &ops = data.ops();
         if (ops.is_target_link) {
-            apply_observed_delta(ts_input_seams::target_link_delta_target(ops.context, out), delta);
+            auto target = ts_input_seams::target_link_delta_target(ops.context, out);
+            apply_observed_delta(target, delta);
+            ts_input_seams::sync_target_link_after_write(out, target);
             return;
         }
         // A structural capture names precisely the children that published. Recurse

@@ -74,6 +74,13 @@ namespace hgraph::ts_data_seams
     [[nodiscard]] ValueTypeRef dynamic_removed_set_binding(const void *context) noexcept;
     [[nodiscard]] ValueTypeRef dynamic_modified_map_binding(const void *context) noexcept;
     [[nodiscard]] const TSDataTracking &dynamic_tracking(const void *memory) noexcept;
+    /** Silent relay expiry can withdraw a previously read child without a parent tick. */
+    void invalidate_dynamic_parent_snapshot(const TSParentLink &parent) noexcept;
+    /** A whole clear hides the public delta but retains the old list for the rest of the cycle. */
+    [[nodiscard]] std::size_t dynamic_cleared_extent(const TSDataView &list, DateTime time);
+    [[nodiscard]] bool dynamic_cleared_position(const TSDataView &list, DateTime time, std::size_t index);
+    /** Borrow a live or retained tail key when projecting a move between growing lists. */
+    [[nodiscard]] const std::int64_t &dynamic_ordinal_key(const TSDataView &list, std::size_t index);
     [[nodiscard]] std::size_t dynamic_size(const void *memory) noexcept;
     [[nodiscard]] const void *dynamic_child_memory(const void *memory, std::size_t index);
     [[nodiscard]] void *dynamic_mutable_child_memory(void *memory, std::size_t index);
@@ -106,7 +113,7 @@ namespace hgraph::ts_data_seams
     [[nodiscard]] ValueTypeRef tss_removed_set_binding(const void *context) noexcept;
     [[nodiscard]] const TSDataTracking &tss_tracking(const void *context, const void *memory) noexcept;
     [[nodiscard]] Range<ValueView> tss_keys(const void *context, const void *memory, SetSurface surface);
-    [[nodiscard]] bool tss_touch(void *memory, DateTime modified_time);
+    [[nodiscard]] bool tss_finish_import(void *memory, DateTime modified_time);
     void tss_insert_key(void *memory, const ValueView &key, DateTime modified_time);
     void tss_remove_key(void *memory, const ValueView &key, DateTime modified_time);
 
@@ -124,6 +131,7 @@ namespace hgraph::ts_data_seams
     [[nodiscard]] KeyValueRange<ValueView, ValueView> tsd_map_items(const void *context, const void *memory,
                                                                      MapSurface surface);
     [[nodiscard]] bool tsd_touch(void *memory, DateTime modified_time);
+    [[nodiscard]] bool tsd_finish_import(const void *memory, DateTime modified_time);
     [[nodiscard]] SlotInsert tsd_insert_key(void *memory, const ValueView &key, DateTime modified_time);
     void tsd_remove_key(void *memory, const ValueView &key, DateTime modified_time);
     [[nodiscard]] void *tsd_child_memory_for_write(void *memory, std::size_t slot);

@@ -15,7 +15,6 @@
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/notifiable.h>
 #include <hgraph/types/time_series/ts_input/detail.h>
-#include <hgraph/types/time_series/ts_input/target_link.h>
 #include <hgraph/runtime/node_scheduler.h>
 #include <hgraph/util/scope.h>
 
@@ -458,19 +457,20 @@ namespace hgraph
             bool        defer_output_notifications{false};
         };
 
-        [[nodiscard]] bool schema_contains_tsd(const TSValueTypeMetaData *schema) noexcept
+        [[nodiscard]] bool schema_contains_keyed_output(const TSValueTypeMetaData *schema) noexcept
         {
             if (schema == nullptr) { return false; }
             switch (schema->kind)
             {
+                case TSTypeKind::TSS:
                 case TSTypeKind::TSD:
                     return true;
                 case TSTypeKind::TSL:
-                    return schema_contains_tsd(schema->element_ts());
+                    return schema_contains_keyed_output(schema->element_ts());
                 case TSTypeKind::TSB:
                     for (std::size_t i = 0; i < schema->field_count(); ++i)
                     {
-                        if (schema_contains_tsd(schema->fields()[i].type)) { return true; }
+                        if (schema_contains_keyed_output(schema->fields()[i].type)) { return true; }
                     }
                     return false;
                 default:
@@ -1273,39 +1273,6 @@ namespace hgraph
             deactivate.complete();
         }
 
-        void collect_forwarded_output_owners(const TSDataView &view,
-                                             detail::DeferredTSDNotificationScope &scope,
-                                             std::size_t depth = 0)
-        {
-            if (depth >= 32 || !view.valid()) { return; }
-            if (const auto *link = detail::target_link_storage(view); link != nullptr)
-            {
-                if (!link->state_.writes_parent_output) { return; }
-                TSDataView current = link->producer_view();
-                for (std::size_t hops = 0; hops < 32 && current.valid(); ++hops)
-                {
-                    if (const auto owner = current.root_endpoint_owner();
-                        owner.has_node_endpoint_parent() && owner.port() == TSEndpointOwnerPort::Output)
-                    {
-                        scope.add_owner_node(owner.parent_node_data());
-                    }
-                    const auto *next = detail::target_link_storage(current);
-                    if (next == nullptr || !next->state_.writes_parent_output) { break; }
-                    current = next->producer_view();
-                }
-                return;
-            }
-            const auto *schema = view.schema();
-            if (schema != nullptr && (schema->kind == TSTypeKind::TSB || schema->kind == TSTypeKind::TSL))
-            {
-                const std::size_t count = view.indexed_child_count();
-                for (std::size_t i = 0; i < count; ++i)
-                {
-                    collect_forwarded_output_owners(view.indexed_child_at(i), scope, depth + 1);
-                }
-            }
-        }
-
         bool evaluate_impl(const void *context, const NodeView &view, DateTime evaluation_time)
         {
             if (!view.started()) { return true; }
@@ -1342,8 +1309,7 @@ namespace hgraph
                             deferred_notifications.emplace(view.data(), evaluation_time);
                             if (!node_storage(runtime, view.data()).owns_output)
                             {
-                                collect_forwarded_output_owners(
-                                    node_output(runtime, view.data()).data_view(), *deferred_notifications);
+                                deferred_notifications->add_forwarded_output(node_output(runtime, view.data()));
                             }
                         }
                         if (callbacks(context).evaluate_result) {
@@ -1518,7 +1484,7 @@ namespace hgraph
             const auto layout = layout_for(plan);
             const bool defer_output_notifications =
                 layout.has_output() && schema.node_kind != NodeKind::Nested &&
-                schema_contains_tsd(schema.output_schema);
+                schema_contains_keyed_output(schema.output_schema);
             contexts.push_back(NodeRuntimeContext{
                 .callbacks = std::move(callbacks),
                 .layout = layout,

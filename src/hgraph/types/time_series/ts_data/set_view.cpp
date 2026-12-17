@@ -1,8 +1,6 @@
 #include <hgraph/types/time_series/ts_data.h>
-#include <hgraph/types/value/value.h>
 
 #include <stdexcept>
-#include <vector>
 
 namespace hgraph
 {
@@ -239,7 +237,7 @@ namespace hgraph
         const auto &ops = set_ops();
         if (ops.touch_impl(ops.context, mutation_.mutable_data(), current_mutation_time()))
         {
-            mutation_.mark_modified();
+            mutation_.mark_empty_delta();
         }
     }
 
@@ -248,10 +246,9 @@ namespace hgraph
         const auto &ops    = set_ops();
         const auto  result = ops.insert_key_impl(ops.context, mutation_.mutable_data(), key, current_mutation_time());
         apply_slot_mutation_result(mutation_, result);
-        if (!result.changed && ops.touch_impl(ops.context, mutation_.mutable_data(), current_mutation_time()))
-        {
-            mutation_.mark_modified();
-        }
+        // A redundant edit can validate an unset set, but must not revive
+        // a tick cancelled by an earlier edit in the same patch.
+        if (!result.changed && !base().has_current_value()) { touch(); }
         return result.changed;
     }
 
@@ -260,21 +257,13 @@ namespace hgraph
         const auto &ops    = set_ops();
         const auto  result = ops.remove_key_impl(ops.context, mutation_.mutable_data(), key, current_mutation_time());
         apply_slot_mutation_result(mutation_, result);
-        if (!result.changed && ops.touch_impl(ops.context, mutation_.mutable_data(), current_mutation_time()))
-        {
-            mutation_.mark_modified();
-        }
+        if (!result.changed && !base().has_current_value()) { touch(); }
         return result.changed;
     }
 
     void TSSDataMutationView::clear()
     {
-        std::vector<Value> keys;
-        for (const auto key : values()) { keys.emplace_back(key); }
-        const auto &ops           = set_ops();
-        const bool  newly_touched = ops.touch_impl(ops.context, mutation_.mutable_data(), current_mutation_time());
-        for (const auto &key : keys) { static_cast<void>(remove(key.view())); }
-        if (newly_touched) { mutation_.mark_modified(); }
+        static_cast<void>(base().clear_collection(current_mutation_time()));
     }
 
     bool TSSDataMutationView::copy_value_from(const ValueView &source)

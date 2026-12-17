@@ -44,6 +44,7 @@ from hgraph import (
     compute_node,
     graph,
     map_,
+    sink_node,
     switch_,
     to_window,
 )
@@ -511,6 +512,44 @@ def test_mutable_tss_output_views_report_membership_and_exact_changes():
     ]
 
 
+def test_tss_cancelled_writes_only_publish_initial_validity_and_net_changes():
+    wakes = []
+
+    @compute_node
+    def produce(step: TS[int], _output: TSS_OUT[int] = None) -> TSS[int]:
+        if step.value == 1:
+            assert _output.add(5)
+        elif step.value == 2:
+            assert _output.add(8)
+            assert _output.remove(8)
+        elif step.value == 3:
+            assert _output.remove(5)
+            assert _output.add(5)
+        elif step.value == 4:
+            assert _output.add(8)
+            return frozenset({5})
+        else:
+            assert _output.add(9)
+            assert _output.add(8)
+            assert _output.remove(8)
+
+    @compute_node(valid=())
+    def watch(members: TSS[int]) -> TS[int]:
+        assert members.valid and members.modified
+        wakes.append((members.value, members.delta_value))
+        return len(wakes)
+
+    @graph
+    def probe(step: TS[int]) -> TS[int]:
+        return watch(produce(step))
+
+    assert eval_node(probe, [1, 2, 3, 4, 5]) == [1, None, None, None, 2]
+    assert wakes == [({5}, {5}), ({5, 9}, {9})]
+    wakes.clear()
+    assert eval_node(probe, [2, 2]) == [1, None]
+    assert wakes == [(set(), set())]
+
+
 def test_mutable_structural_outputs_expose_complete_child_ranges():
     list_observations = []
     bundle_observations = []
@@ -951,6 +990,64 @@ def test_tsd_pop_same_evaluation_and_held_keys_preserve_readable_views():
 
     assert eval_node(pop_object, [1, 2]) == [{"held": ("keep", 1)}, None]
     assert obj_obs == [(True, ("fresh", 7))]
+
+
+def test_tss_switch_sibling_sees_forwarded_result_cancellation():
+    observations = []
+    flags = []
+    wakes = []
+
+    @compute_node
+    def produce(step: TS[int], _output: TSS_OUT[int] = None) -> TSS[int]:
+        if step.value == 1:
+            return frozenset({5})
+        prior = _output.last_modified_time
+        if step.value in (2, 5):
+            _output.value = frozenset({5, 8})
+            assert _output.last_modified_time == step.last_modified_time
+            assert tuple(_output.added()) == (8,)
+            assert not tuple(_output.removed())
+        else:
+            assert _output.add(8)
+        assert _output.modified
+        if step.value == 2:
+            _output.value = frozenset({5})
+            flags.append((_output.modified, _output.last_modified_time == prior))
+        elif step.value == 3:
+            return frozenset({5})
+        elif step.value == 4:
+            return {Removed(8)}
+        else:
+            _output.value = frozenset({5, 9})
+            assert _output.modified
+            assert tuple(_output.added()) == (9,)
+            assert not tuple(_output.removed())
+
+    @sink_node
+    def count_wakes(members: TSS[int]):
+        wakes.append((members.value, members.delta_value))
+
+    @sink_node(active=("step",))
+    def observe(step: TS[int], members: TSS[int]):
+        observations.append((members.output.modified, members.modified))
+
+    @graph
+    def branch(step: TS[int]) -> TSS[int]:
+        members = produce(step)
+        observe(step, members)
+        count_wakes(members)
+        return members
+
+    @graph
+    def run(key: TS[str], step: TS[int]) -> TSS[int]:
+        return switch_(key, {"a": branch}, step)
+
+    assert eval_node(run, ["a", None, None, None, None], [1, 2, 3, 4, 5]) == [
+        {5}, None, None, None, {9}
+    ]
+    assert observations == [(True, True), (False, False), (False, False), (False, False), (True, True)]
+    assert flags == [(False, True)]
+    assert wakes == [({5}, {5}), ({5, 9}, {9})]
 
 
 def test_tsd_forwarded_switch_and_map_cancellation_does_not_tick():

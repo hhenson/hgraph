@@ -1211,7 +1211,8 @@ TEST_CASE("TSOutput slot deltas are reclaimed lazily on the next mutation")
         REQUIRE(mutation.add(one.view()));
         REQUIRE(mutation.remove(one.view()));
     }
-    REQUIRE(output.view(t3).modified());
+    REQUIRE_FALSE(output.view(t3).modified());
+    REQUIRE(output.view(t3).last_modified_time() == t2);
     REQUIRE(output.view(t3).valid());
     REQUIRE(range_count(set.removed()) == 0);
     REQUIRE_THROWS_AS(output.view(MIN_DT).begin_mutation(MIN_DT), std::invalid_argument);

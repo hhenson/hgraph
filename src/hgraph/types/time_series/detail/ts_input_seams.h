@@ -56,6 +56,12 @@ namespace hgraph::ts_input_seams
     [[nodiscard]] TSDataView target_link_previous_target_view(const void *context, const void *memory);
     /** The producer this link shows now (P1); empty when unbound. */
     [[nodiscard]] TSDataView target_link_producer_view(const void *context, const void *memory);
+    /** An edit a vacant producer still contributes to a containing list. */
+    enum class VacantEdit { None, Clear, List };
+    [[nodiscard]] VacantEdit target_link_vacant_edit(const void *context, const void *memory,
+                                                     const TSDataView &producer, DateTime time);
+    /** The aggregate edit including any sampled change of producer. */
+    [[nodiscard]] ValueView target_link_collection_delta(const void *context, const void *memory, DateTime time);
     [[nodiscard]] Range<ValueView> target_link_removed_keys(const void *context, const void *memory);
     [[nodiscard]] TSDataView target_link_set_target_view(const void *context, const void *memory);
     [[nodiscard]] Range<ValueView> target_link_added_set_keys(const void *context, const void *memory);
@@ -63,6 +69,10 @@ namespace hgraph::ts_input_seams
     /** The target output a delta applied through the link lands on (the
         write-through of ``apply_delta``); throws when the link is unbound. */
     [[nodiscard]] TSOutputView target_link_delta_target(const void *context, const TSOutputView &output);
+    /** Reconcile keyed clocks after a delta or result wrote directly to the producer. */
+    void sync_target_link_after_write(const TSOutputView &output, const TSOutputView &target);
+    /** Reconcile a subscribed dictionary link after a nested child cancels. */
+    void sync_cancelled_tsd_link(Notifiable &observer, const TSDataTracking &producer, DateTime modified_time);
 }  // namespace hgraph::ts_input_seams
 
 #endif  // HGRAPH_TYPES_TIME_SERIES_DETAIL_TS_INPUT_SEAMS_H

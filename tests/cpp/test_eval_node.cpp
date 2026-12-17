@@ -1,6 +1,8 @@
 // Tests for the eval_node harness: feed a node a per-cycle input sequence and
 // read back its per-cycle outputs (wiring replay -> node -> record internally).
 
+#include <hgraph/lib/std/operators/collection.h>
+#include <hgraph/lib/std/operators/registration.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/types/metadata/type_registry.h>
@@ -11,10 +13,13 @@
 #include <cstdint>
 
 #include <algorithm>
+#include <concepts>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace
@@ -405,6 +410,99 @@ namespace
         static Port<TS<Int>>  compose(Wiring &w, Port<TS<Int>> step)
         {
             return wire<KeySetWakeProbe>(w, wire<CancelDictWrites>(w, step));
+        }
+    };
+
+    using Fill  = Bundle<"tests.eval_node::Fill", Field<"quantity", Int>>;
+    using Fills = TSD<Int, TS<Fill>>;
+    using FillEntries = std::initializer_list<std::pair<Int, Int>>;
+
+    Value fill_map(FillEntries entries)
+    {
+        const auto key_type  = ValuePlanFactory::instance().type_for(scalar_descriptor<Int>::value_meta());
+        const auto fill_type = delta_value_binding<TS<Fill>>();
+        MapBuilder fills{key_type, fill_type};
+        for (const auto &[key, quantity] : entries)
+        {
+            BundleBuilder fill{fill_type};
+            fill.set("quantity", Value{quantity});
+            fills.set_item(Value{key}.view(), fill.build().view());
+        }
+        return fills.build();
+    }
+
+    Value fill_delta(FillEntries updates, std::initializer_list<Int> removals = {})
+    {
+        SetBuilder removed{ValuePlanFactory::instance().type_for(scalar_descriptor<Int>::value_meta())};
+        for (const auto key : removals) { removed.insert(key); }
+        BundleBuilder delta{delta_value_binding<Fills>()};
+        delta.set("removed", removed.build());
+        delta.set("modified", fill_map(updates));
+        return delta.build();
+    }
+
+    struct WholeThenDelta
+    {
+        static constexpr auto name = "eval_whole_then_delta";
+        static void eval(In<"step", TS<Int>> step, Out<Fills> out)
+        {
+            const auto prior      = out.last_modified_time();
+            const auto prior_keys = out.key_set().last_modified_time();
+            switch (step.value())
+            {
+            case 1:
+                apply_current_value(out.base(), fill_map({}).view());
+                break;
+            case 2:
+                apply_current_value(out.base(), fill_map({{1, 10}}).view());
+                apply_delta(out.base(), fill_delta({}, {1}).view());
+                CHECK(out.valid());
+                CHECK(out.empty());
+                CHECK_FALSE(out.modified());
+                CHECK_FALSE(out.base().delta_value().has_value());
+                CHECK(out.last_modified_time() == prior);
+                CHECK(out.key_set().last_modified_time() == prior_keys);
+                break;
+            case 3:
+                apply_current_value(out.base(), fill_map({{1, 10}}).view());
+                break;
+            case 4:
+                apply_current_value(out.base(), fill_map({}).view());
+                apply_delta(out.base(), fill_delta({{1, 11}}).view());
+                CHECK(out.modified());
+                CHECK(out.key_set().last_modified_time() == prior_keys);
+                break;
+            case 5:
+                apply_current_value(out.base(), fill_map({{1, 12}, {2, 20}}).view());
+                apply_delta(out.base(), fill_delta({}, {2}).view());
+                break;
+            case 6:
+                apply_current_value(out.base(), fill_map({}).view());
+                apply_delta(out.base(), fill_delta({{2, 21}}).view());
+                break;
+            }
+        }
+    };
+
+    template <typename S> struct CountWakes
+    {
+        static constexpr auto name = "eval_count_wakes";
+        static void eval(In<"input", S, InputValidity::Unchecked> input, State<Int> wakes, Out<TS<Int>> out)
+        {
+            CHECK(input.modified());
+            wakes.set(wakes.get() + 1);
+            out.set(wakes.get());
+        }
+    };
+
+    template <typename S> struct ObserveWholeThenDelta
+    {
+        static constexpr auto name = "eval_observe_whole_then_delta";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            const auto dict = wire<WholeThenDelta>(w, step);
+            if constexpr (std::same_as<S, Fills>) { return wire<CountWakes<S>>(w, dict); }
+            else { return wire<CountWakes<S>>(w, wire<stdlib::keys_>(w, dict).as<TSS<Int>>()); }
         }
     };
 
@@ -846,6 +944,18 @@ TEST_CASE("eval_node: TSD output whose writes cancel in one evaluation does not 
 
     CHECK_OUTPUT(testing::eval_node<ObserveCancelKeySetWakeGraph>(values<Int>(1, 2, 3, 4, 5)),
                  values<Int>(1, none, none, none, none));
+}
+
+TEST_CASE("eval_node: a whole TSD write followed by a delta publishes only surviving changes")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const auto steps = values<Int>(1, 2, 3, 4, 5, 6);
+    CHECK_OUTPUT(testing::eval_node<WholeThenDelta>(steps),
+                 values<Value>(fill_delta({}), none, fill_delta({{1, 10}}), fill_delta({{1, 11}}),
+                               fill_delta({{1, 12}}), fill_delta({{2, 21}}, {1})));
+    CHECK_OUTPUT(testing::eval_node<ObserveWholeThenDelta<Fills>>(steps), values<Int>(1, none, 2, 3, 4, 5));
+    CHECK_OUTPUT(testing::eval_node<ObserveWholeThenDelta<TSS<Int>>>(steps), values<Int>(1, none, 2, none, none, 3));
 }
 
 TEST_CASE("eval_node: nested TSD and TSB-of-TSD cancellation does not tick or wake consumers")

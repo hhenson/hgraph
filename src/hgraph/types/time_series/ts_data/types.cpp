@@ -2,10 +2,12 @@
 #include "deferred_publish.h"
 #include "ownership.h"
 #include "impl/keyed_observer_index.h"
+#include "../detail/ts_input_seams.h"
 
 #include <hgraph/runtime/graph.h>
 #include <hgraph/runtime/node.h>
 #include <hgraph/types/time_series/ts_input.h>
+#include <hgraph/types/time_series/ts_input/target_link.h>
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/util/scope.h>
 
@@ -366,11 +368,13 @@ namespace hgraph
         static_cast<void>(replaced);
     }
 
-    void TSDataObserverSet::notify_many(DateTime modified_time) const
+    template <typename Visit>
+    void TSDataObserverSet::visit_observers(const Visit &visit) const
     {
+        if (auto *entry = single()) { visit(entry); return; }
         if (const auto *frame = invalidation_frame())
         {
-            frame->current.notify(modified_time);
+            frame->current.visit_observers(visit);
             return;
         }
         auto *entries = many();
@@ -383,8 +387,13 @@ namespace hgraph
         {
             auto *observer = entries->entries[index];
             if (observer == nullptr) { continue; }
-            observer->notify(modified_time);
+            visit(observer);
         }
+    }
+
+    void TSDataObserverSet::notify_many(DateTime modified_time) const
+    {
+        visit_observers([modified_time](Notifiable *observer) { observer->notify(modified_time); });
     }
 
     void TSDataObserverSet::invalidate(const TSDataTracking *source) noexcept
@@ -512,6 +521,26 @@ namespace hgraph
         {
             thread_local DeferredTSDNotificationScope *active_deferred_tsd_scope = nullptr;
             constexpr std::size_t                      deferred_set_threshold    = 16;
+
+            template <typename Visit>
+            void visit_forwarded_writers(const TSDataView &view, const Visit &visit, std::size_t depth = 0)
+            {
+                if (depth >= 32 || !view.valid()) { return; }
+                if (const auto *link = target_link_storage(view))
+                {
+                    if (link->state_.writes_parent_output) { visit(view, *link); }
+                    return;
+                }
+                const auto *schema = view.schema();
+                if (schema != nullptr && (schema->kind == TSTypeKind::TSB || schema->kind == TSTypeKind::TSL))
+                {
+                    const std::size_t count = view.indexed_child_count();
+                    for (std::size_t i = 0; i < count; ++i)
+                    {
+                        visit_forwarded_writers(view.indexed_child_at(i), visit, depth + 1);
+                    }
+                }
+            }
         }  // namespace
 
         DeferredTSDNotificationScope::DeferredTSDNotificationScope(const void *owner_node_data,
@@ -526,6 +555,53 @@ namespace hgraph
                 owner_node_count_ = 1;
             }
             if (linked_) { active_deferred_tsd_scope = this; }
+        }
+
+        void DeferredTSDNotificationScope::add_forwarded_output(TSOutput &output)
+        {
+            // The node's output endpoint lives throughout this evaluation.
+            // Resolve its links again on publication since child slots can move.
+            forwarded_output_ = &output;
+            visit_forwarded_writers(output.data_view(), [&](const TSDataView &, const TSInputTargetLinkStorage &link) {
+                TSDataView current = link.producer_view();
+                for (std::size_t hops = 0; hops < 32 && current.valid(); ++hops)
+                {
+                    if (const auto owner = current.root_endpoint_owner();
+                        owner.has_node_endpoint_parent() && owner.port() == TSEndpointOwnerPort::Output)
+                    {
+                        add_owner_node(owner.parent_node_data());
+                    }
+                    const auto *next = target_link_storage(current);
+                    if (next == nullptr || !next->state_.writes_parent_output) { break; }
+                    current = next->producer_view();
+                }
+            });
+        }
+
+        void DeferredTSDNotificationScope::sync_cancelled_writer(const TSDataTracking &producer, DateTime modified_time)
+        {
+            // A direct peer has no evaluating node. Its normal subscription
+            // already identifies the live link, even after a move or rebind.
+            // Rewind only links which followed this publication. Never send
+            // a second notification or wake ordinary subscribers.
+            producer.observers.visit_observers([&](Notifiable *observer) {
+                ts_input_seams::sync_cancelled_tsd_link(*observer, producer, modified_time);
+            });
+        }
+
+        void DeferredTSDNotificationScope::sync_modified_writer(const TSDataTracking &producer, DateTime modified_time)
+        {
+            auto *scope = active_deferred_tsd_scope;
+            if (!scope || !scope->forwarded_output_ || scope->evaluation_time_ != modified_time) { return; }
+            // A held child's edit bubbles through the owning dictionary. The
+            // writing branch must see it before deferred observers are flushed.
+            auto *output = scope->forwarded_output_;
+            visit_forwarded_writers(output->data_view(), [&](const TSDataView &view, const TSInputTargetLinkStorage &link) {
+                if (!link.producer_output().bound()) { return; }
+                const auto target = link.producer_output().view(modified_time);
+                if (&target.data_view().tracking() != &producer) { return; }
+                ts_input_seams::sync_target_link_after_write(TSOutputView{output, view, modified_time}, target);
+            });
         }
 
         void DeferredTSDNotificationScope::add_owner_node(const void *owner_node_data)
@@ -942,6 +1018,10 @@ namespace hgraph
             table.record_child_modified_impl(table.context, memory, child_id, mutation_time);
             auto &state = *table.mutable_tracking_impl(table.context, memory);
             bool notify_parent = state.record_modified(mutation_time);
+            if (notify_parent && table.kind == TSTypeKind::TSD)
+            {
+                detail::DeferredTSDNotificationScope::sync_modified_writer(state, mutation_time);
+            }
             if (table.kind == TSTypeKind::TSL && state.parent.has_ts_data_parent()) {
                 // A second child edit in this cycle can change whether the
                 // containing slot holds a value, even though notifications coalesce.

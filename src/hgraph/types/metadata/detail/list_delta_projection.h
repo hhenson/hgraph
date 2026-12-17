@@ -40,16 +40,26 @@ namespace hgraph::ts_data_plan_factory_detail
             const auto i = *static_cast<const std::int64_t *>(raw);
             return i >= 0 && layout(c).is_removed(m, static_cast<std::size_t>(i));
         }
-        static ValueTypeRef field_type(const void *c, const void *, std::size_t i) noexcept {
+        static ValueView field(const void *c, const void *m, std::size_t i) {
             const auto &l = layout(c);
-            return i == 0 ? l.removed_set_binding : i == 1 ? l.modified_map_binding : l.ordinal_key_binding;
+            if (i == 0) return {l.removed_set_binding, m};
+            if constexpr (requires { l.current_field(m, i); }) {
+                return l.current_field(m, i);
+            } else {
+                if (i == 1) return {l.modified_map_binding, m};
+                if (i == 2) return {l.ordinal_key_binding, l.changed_size(m)};
+                throw std::out_of_range("TSL delta field out of range");
+            }
         }
-        static const void *field_data(const void *c, const void *m, std::size_t i) {
-            if (i < 2) return m;
-            if (i == 2) return layout(c).changed_size(m);
-            throw std::out_of_range("TSL delta field out of range");
+        static ValueTypeRef field_type(const void *c, const void *m, std::size_t i) noexcept {
+            const auto &l = layout(c);
+            if constexpr (requires { l.current_field(m, i); }) {
+                return fallback_on_exception(ValueTypeRef{}, [&] { return field(c, m, i).binding(); });
+            } else {
+                return i == 0 ? l.removed_set_binding : i == 1 ? l.modified_map_binding : l.ordinal_key_binding;
+            }
         }
-        static ValueView field(const void *c, const void *m, std::size_t i) { return {field_type(c, m, i), field_data(c, m, i)}; }
+        static const void *field_data(const void *c, const void *m, std::size_t i) { return field(c, m, i).data(); }
         static Range<ValueView> fields(const void *c, const void *m) { return {c, m, 3, nullptr, &field}; }
         static std::size_t      field_count(const void *, const void *) noexcept { return 3; }
 

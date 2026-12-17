@@ -7,6 +7,7 @@
 
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace hgraph::ts_data_detail
 {
@@ -372,7 +373,10 @@ namespace hgraph::ts_data_detail
         if (!view.valid()) { return false; }
         auto set      = view.as_set();
         auto mutation = set.begin_mutation(modified_time);
-        mutation.clear();
+        std::vector<Value> keys;
+        for (const auto key : set.values()) { keys.emplace_back(key); }
+        if (keys.empty() && !view.has_current_value()) { mutation.touch(); }
+        for (const auto &key : keys) { static_cast<void>(mutation.remove(key.view())); }
         return true;
     }
 
