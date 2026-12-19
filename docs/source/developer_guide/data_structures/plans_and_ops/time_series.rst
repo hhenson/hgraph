@@ -1096,8 +1096,11 @@ The exposed order remains oldest-to-newest:
 
 ``all_valid()`` for this model is ``size() >= min_period``. The
 ``value()`` view is bound to custom list ops over the window component,
-so ``value().as_list()`` has the documented list schema while reading
-directly from the cyclic storage.
+so ``value().as_list()`` has the documented dynamic list schema while
+reading directly from the cyclic storage. Its length is the live window
+size, and copying it into a ``Value`` gives the canonical dynamic list of
+the same samples, never padded to the period: the borrowed view and the
+copy agree on length, equality and hash (hgraph#2163).
 
 For a duration ``TSW<T, time_range, min_time_range>``, the window is a
 queue paired with per-element timestamps. Before each push, elements

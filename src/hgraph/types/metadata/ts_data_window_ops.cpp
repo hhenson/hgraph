@@ -1487,8 +1487,8 @@ namespace hgraph::ts_data_plan_factory_detail
                 // sample. It carries no payload, unlike an ordinary empty list.
                 if (window.replacement_pending()) { return image; }
                 image.window_times.reserve(window.size());
-                // The public count-window value schema has a fixed extent and
-                // pads incomplete values. Checkpoint only live samples instead.
+                // The window value schema is the dynamic list of its live
+                // samples; the checkpoint payload is that list.
                 ListBuilder values{self->layout->element_binding};
                 for (std::size_t index = 0; index < window.size(); ++index)
                 {
@@ -1858,27 +1858,18 @@ namespace hgraph::ts_data_plan_factory_detail
                 };
             }
 
+            // The detached copy of a window holds its live samples only, in
+            // the canonical dynamic list of the window value schema. It never
+            // pads a count window to its period, so the borrowed value and
+            // the copy agree on extent, equality and hash (hgraph#2163).
             static void window_value_copy_construct_view(const void *context,
                                                          const ValueTypeRef &binding,
                                                          void *dst,
                                                          const void *memory)
             {
-                if (binding.schema() == nullptr || binding.schema()->value_kind() != ValueTypeKind::List)
-                {
-                    throw std::logic_error("TSW value copy requires a canonical list binding");
-                }
-                if (!binding.schema()->is_fixed_size())
-                {
-                    auto storage = build_dynamic_list_storage(context, binding, memory);
-                    std::construct_at(static_cast<ListStorage *>(dst), std::move(storage));
-                    return;
-                }
-
-                const auto &plan = binding.checked_plan();
-                plan.default_construct(dst);
-                auto rollback = make_scope_exit([&]() noexcept { plan.destroy(dst); });
-                window_value_copy_assign_view(context, binding, dst, memory);
-                rollback.release();
+                require_dynamic_list_binding(binding);
+                auto storage = build_dynamic_list_storage(context, binding, memory);
+                std::construct_at(static_cast<ListStorage *>(dst), std::move(storage));
             }
 
             static void window_value_copy_assign_view(const void *context,
@@ -1886,17 +1877,17 @@ namespace hgraph::ts_data_plan_factory_detail
                                                       void *dst,
                                                       const void *memory)
             {
-                if (binding.schema() == nullptr || binding.schema()->value_kind() != ValueTypeKind::List)
-                {
-                    throw std::logic_error("TSW value copy requires a canonical list binding");
-                }
-                if (!binding.schema()->is_fixed_size())
-                {
-                    *static_cast<ListStorage *>(dst) = build_dynamic_list_storage(context, binding, memory);
-                    return;
-                }
+                require_dynamic_list_binding(binding);
+                *static_cast<ListStorage *>(dst) = build_dynamic_list_storage(context, binding, memory);
+            }
 
-                assign_fixed_list_storage(context, binding, dst, memory);
+            static void require_dynamic_list_binding(const ValueTypeRef &binding)
+            {
+                if (binding.schema() == nullptr || binding.schema()->value_kind() != ValueTypeKind::List ||
+                    binding.schema()->is_fixed_size())
+                {
+                    throw std::logic_error("TSW value copy requires the canonical dynamic list binding");
+                }
             }
 
             [[nodiscard]] static ValueTypeRef
@@ -1922,36 +1913,6 @@ namespace hgraph::ts_data_plan_factory_detail
                     builder.push_back_copy(element.data());
                 }
                 return builder.build_storage();
-            }
-
-            static void assign_fixed_list_storage(const void *context,
-                                                  const ValueTypeRef &binding,
-                                                  void *dst,
-                                                  const void *memory)
-            {
-                const auto *state = ctx(context);
-                const auto element_binding = window_value_element_owning_binding(state, binding);
-                const auto &plan = binding.checked_plan();
-                if (!plan.is_array() || plan.array_count() != binding.schema()->fixed_size)
-                {
-                    throw std::logic_error("TSW fixed value copy requires a matching array plan");
-                }
-
-                const auto &element_plan = plan.array_element_plan();
-                const auto count = window_value_size(context, memory);
-                if (count > binding.schema()->fixed_size)
-                {
-                    throw std::logic_error("TSW fixed value copy source exceeds declared fixed size");
-                }
-
-                auto *bytes = static_cast<std::byte *>(dst);
-                Value default_element{element_binding};
-                for (std::size_t index = 0; index < binding.schema()->fixed_size; ++index)
-                {
-                    const void *source = index < count ? window_value_element_at(context, memory, index)
-                                                       : default_element.view().data();
-                    element_plan.copy_assign(bytes + plan.element_offset(index), source);
-                }
             }
 
             [[nodiscard]] static std::size_t window_value_hash(const void *context, const void *memory)
