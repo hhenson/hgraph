@@ -272,12 +272,15 @@ namespace hgraph::detail
                                                               const TSDataView &producer, DateTime time)
         {
             using ts_input_seams::VacantEdit;
-            // A retarget can wake the link at the time the new producer
-            // cleared. Only forward edits observed while following it.
-            if (!link.state_.producer_notified || !producer.valid() || time == MIN_DT) { return VacantEdit::None; }
-            if (producer.tracking().cleared_at(time)) { return VacantEdit::Clear; }
-            if (producer.schema()->is_unbounded_tsl() && producer.tracking().last_modified_time == time &&
-                !producer.has_current_value())
+            if (!producer.valid() || time == MIN_DT) { return VacantEdit::None; }
+            // A retarget can wake the link at the time the new producer cleared.
+            const bool notified = link.state_.producer_notified;
+            if (notified && producer.tracking().cleared_at(time)) { return VacantEdit::Clear; }
+            // A live sample followed by vacancy also witnesses a list edit on
+            // this route. If the producer ticked before the bind, its later
+            // resize coalesces with that tick and sends no second notification.
+            if ((notified || link.last_sample_time == time) && producer.schema()->is_unbounded_tsl() &&
+                producer.tracking().last_modified_time == time && !producer.has_current_value())
             {
                 return VacantEdit::List;
             }

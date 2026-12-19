@@ -847,6 +847,9 @@ namespace
             items.at(1).bind_forwarding_target_sampled(next);
             CHECK(modified_positions(output).empty());
             CHECK(output.delta_value().as_bundle().at("removed").as_set().empty());
+            REQUIRE(items.at(1).resample_forwarding_target());
+            CHECK(modified_positions(output).empty());
+            CHECK(output.delta_value().as_bundle().at("removed").as_set().empty());
             return;
         }
         if (prior_shrank) {
