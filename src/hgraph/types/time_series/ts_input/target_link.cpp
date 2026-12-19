@@ -1844,10 +1844,14 @@ namespace hgraph::detail
         {
             throw std::invalid_argument("Resampling a TSInput target requires an evaluation time");
         }
-        if (!tracks_producer() || !producer_output().bound() || !producer_view().valid()) { return false; }
+        if (!tracks_producer() || !producer_output().bound()) { return false; }
+        const auto source = producer_view();
+        if (!source.valid()) { return false; }
         invalidate_sampled_delta();
         state_.sampled_binding = true;
-        last_sample_time = modified_time;
+        // As on a sampled bind, only a live list establishes that a later
+        // vacancy happened on this route. Keep any earlier live sample.
+        if (!source.schema()->is_unbounded_tsl() || source.has_current_value()) { last_sample_time = modified_time; }
         structural_ops_->publish_sampled_transition(*this, modified_time, true);
         record_target_modified(modified_time);
         if (target_link_has_active_path(this)) { state_.scheduling_notifier.notify(modified_time); }

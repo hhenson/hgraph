@@ -786,6 +786,14 @@ namespace
         bool clear_prior = false;
         bool retarget_hole = false;
         bool clear_published = false;
+        bool update_before_bind = false;
+        bool shrink_before_bind = false;
+        SECTION("the next producer already woke before the sampled move (#2202)")
+        {
+            update_before_bind = true;
+            SECTION("a shrink before binding does not belong to the new route") { shrink_before_bind = true; }
+            SECTION("a shrink after binding reaches the first read and replay") {}
+        }
         SECTION("two vacant shrinks at the same timestamp") { next_size = 3; }
         SECTION("the previous producer is invalidated between reads")
         {
@@ -833,6 +841,17 @@ namespace
         auto output = list.view(now);
         auto items = output.as_list();
         auto next = second.view(now);
+        if (update_before_bind) { apply_delta(next, dynamic_list_delta<N>({{1, 10}}).view()); }
+        if (shrink_before_bind) {
+            next.as_list().resize(1);
+            items.at(1).bind_forwarding_target_sampled(next);
+            CHECK(modified_positions(output).empty());
+            CHECK(output.delta_value().as_bundle().at("removed").as_set().empty());
+            REQUIRE(items.at(1).resample_forwarding_target());
+            CHECK(modified_positions(output).empty());
+            CHECK(output.delta_value().as_bundle().at("removed").as_set().empty());
+            return;
+        }
         if (prior_shrank) {
             auto old = first.view(now);
             old.as_list().resize(1);
@@ -888,16 +907,11 @@ namespace
         } else {
             next.as_list().resize(1);
         }
-        REQUIRE_FALSE(items.at(1).valid());
-        REQUIRE(modified_positions(output) == std::vector<Int>{1});
         const auto borrowed = output.delta_value();
         const Value copy{borrowed};
+        REQUIRE_FALSE(items.at(1).valid());
+        REQUIRE(next.as_list().size() == 1);
         const auto check_replay = [&](const ValueView &delta) {
-            const auto edit = inner_edit(delta);
-            CHECK(edit.at("size_modified").checked_as<Int>() == 1);
-            CHECK(edit.at("removed").as_set().contains(Value{Int{0}}.view()));
-            CHECK(edit.at("removed").as_set().contains(Value{Int{1}}.view()) == (prior_size == 2));
-            CHECK(edit.at("removed").as_set().size() == prior_size);
             TSOutput replay{ts_type<Nested>()};
             apply_delta(replay.view(MIN_ST), seed.view());
             apply_delta(replay.view(now), delta);
@@ -907,9 +921,16 @@ namespace
             auto inner = restored.at(1);
             CHECK(inner.as_list().size() == 1);
             CHECK_FALSE(inner.valid());
+            REQUIRE(delta.as_bundle().at("modified").as_map().contains(Value{Int{1}}.view()));
+            const auto edit = inner_edit(delta);
+            CHECK(edit.at("size_modified").checked_as<Int>() == 1);
+            CHECK(edit.at("removed").as_set().contains(Value{Int{0}}.view()));
+            CHECK(edit.at("removed").as_set().contains(Value{Int{1}}.view()) == (prior_size == 2));
+            CHECK(edit.at("removed").as_set().size() == prior_size);
         };
-        check_replay(borrowed);
         check_replay(copy.view());
+        check_replay(borrowed);
+        REQUIRE(modified_positions(output) == std::vector<Int>{1});
     }
 
     TEST_CASE("Assembled fixed-list delta omits a withdrawn non-keyed child", "[non-keyed-forwarding]")
