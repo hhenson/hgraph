@@ -562,12 +562,17 @@ namespace
         }
     }
 
-    TEST_CASE("Growing list forwarding drops a position whose forwarded bundle field is cleared synchronously",
-              "[non-keyed-forwarding]")
+    /** Forward position 1 of a growing list to ``"v"`` of an owned bundle,
+        clear that field at the first edit of a later evaluation, and read the
+        list's ``modified`` map from a synchronous observer. Every reading of
+        the delta must agree that position 1 is removed. */
+    template <typename Child, typename Seed>
+    void check_synchronous_bundle_field_clear(Seed seed)
     {
-        using Holder = UnNamedTSB<Field<"v", N>, Field<"w", N>>;
-        TSOutput first{ts_type<N>()}, holder{ts_type<Holder>()};
-        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), TSEndpointSchema::peered(ts_type<N>()))};
+        using Holder = UnNamedTSB<Field<"v", Child>, Field<"w", N>>;
+        using List   = TSL<Child>;
+        TSOutput first{ts_type<Child>()}, holder{ts_type<Holder>()};
+        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<List>(), TSEndpointSchema::peered(ts_type<Child>()))};
         auto start = list.view(MIN_ST);
         auto initial = start.as_list();
         initial.resize(2);
@@ -575,8 +580,8 @@ namespace
         auto holder_start = holder.view(MIN_ST);
         auto start_fields = holder_start.as_bundle();
         initial.at(1).bind_forwarding_target(start_fields.at("v"));
-        apply_delta(first.view(MIN_ST), Value{Int{4}}.view());
-        apply_delta(start_fields.at("v"), Value{Int{9}}.view());
+        seed(first.view(MIN_ST));
+        seed(start_fields.at("v"));
 
         const auto now = MIN_ST + MIN_TD;
         auto output = list.view(now);
@@ -608,7 +613,26 @@ namespace
         CHECK(delta.at("modified").as_map().size() == 0);
         CHECK(delta.at("removed").as_set().contains(Value{Int{1}}.view()));
         const Value copy{output.delta_value()};
-        CHECK(copy.view().equals(dynamic_list_delta<N>({}, {1}).view()));
+        CHECK(copy.view().equals(dynamic_list_delta<Child>({}, {1}).view()));
+    }
+
+    TEST_CASE("Growing list forwarding drops a position whose forwarded bundle field is cleared synchronously",
+              "[non-keyed-forwarding]")
+    {
+        SECTION("scalar field")
+        {
+            check_synchronous_bundle_field_clear<N>([](auto view) { apply_delta(view, Value{Int{9}}.view()); });
+        }
+        SECTION("set field")
+        {
+            check_synchronous_bundle_field_clear<TSS<Int>>(
+                [](auto view) { apply_delta(view, set_delta<Int>({1, 2}, {}).view()); });
+        }
+        SECTION("window field")
+        {
+            check_synchronous_bundle_field_clear<TSW<Int, 3, 1>>(
+                [](auto view) { apply_delta(view, Value{Int{9}}.view()); });
+        }
     }
 
     TEST_CASE("Growing list forwarding retains a nested shrink to a vacant extent", "[non-keyed-forwarding]")
