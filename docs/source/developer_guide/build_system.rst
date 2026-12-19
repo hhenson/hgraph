@@ -72,6 +72,12 @@ explicit rather than a ``find_package`` version argument because simdjson's
 package version file uses same-minor compatibility (requesting 4.5 would
 reject 4.6.x). The installed ``hgraphConfig.cmake`` carries the same floor.
 
+On macOS, PyArrow's ``libarrow`` can export its own copy of simdjson. Link
+the selected simdjson before Arrow so the JSON operators use the library
+that matches their headers. Static SDK consumers should link ``hgraph::core``
+before any explicit Arrow targets. The ``hgraph.simdjson_linkage`` test
+checks for imports from Arrow even when parsing happens to succeed.
+
 ``HGRAPH_WARNINGS_AS_ERRORS`` applies to this project's targets only;
 third-party dependencies such as simdjson build with their own flags and are
 not expected to be warning-clean under ours.
