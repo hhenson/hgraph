@@ -2118,6 +2118,10 @@ namespace hgraph::detail
     void TSInputTargetLinkStorage::source_invalidated(const TSDataTracking *source) noexcept
     {
         invalidate_sampled_delta();
+        // A producer destroyed with this link still bound drops the position
+        // without ticking the link or its parent: discard the parent's cached
+        // modified positions, as relay expiry does.
+        ts_data_seams::invalidate_dynamic_parent_snapshot(tracking.parent);
         const bool tracked = tracks_producer();
         last_sample_time = MIN_DT;
         if (tracked) { unsubscribe_active_target(); }
