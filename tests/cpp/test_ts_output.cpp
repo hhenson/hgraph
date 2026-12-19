@@ -2583,7 +2583,7 @@ TEST_CASE("An adapted dictionary projects copy-only window samples partly filled
         REQUIRE(samples.size() == count);
         for (std::size_t i = 0; i < count; ++i)
         {
-            CHECK(samples.at(i).checked_as<CopyOnlyInt>() == CopyOnlyInt{pushed[i]});
+            CHECK(samples.at(i).concrete().checked_as<CopyOnlyInt>() == CopyOnlyInt{pushed[i]});
         }
         CHECK(borrowed.equals(detached.view()));
         CHECK(detached.view().equals(borrowed));
