@@ -449,6 +449,58 @@ namespace
         CHECK(items.size() == 2);
     }
 
+    /** A growing list whose position 1 follows a dictionary producer through
+        one or two peered dictionary relays (#2209). The farther relay is
+        destroyed after the list's modified-position snapshot was primed. */
+    TEST_CASE("Growing list forwarding forgets a dictionary position when a structural relay expires",
+              "[non-keyed-forwarding][hgraph#2209]")
+    {
+        using Dict     = TSD<Int, N>;
+        using DictList = TSL<Dict>;
+        const bool two_hops = GENERATE(false, true);
+        CAPTURE(two_hops);
+        struct Counter final : Notifiable
+        {
+            void notify(DateTime) override { ++calls; }
+            int calls{0};
+        } wakes;
+        TSOutput sibling{ts_type<Dict>()}, producer{ts_type<Dict>()};
+        TSOutput surviving{TSEndpointSchema::peered(ts_type<Dict>())};
+        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DictList>(), TSEndpointSchema::peered(ts_type<Dict>()))};
+        auto start   = list.view(MIN_ST);
+        auto initial = start.as_list();
+        initial.resize(2);
+        initial.at(0).bind_forwarding_target(sibling.view(MIN_ST));
+        apply_delta(sibling.view(MIN_ST), dict_delta<Int, N>({{1, 4}}).view());
+
+        const auto now    = MIN_ST + MIN_TD;
+        auto       output = list.view(now);
+        auto       items  = output.as_list();
+        {
+            TSOutput relay{TSEndpointSchema::peered(ts_type<Dict>())};
+            relay.view(MIN_ST).bind_forwarding_target(producer.view(MIN_ST));
+            if (two_hops) { surviving.view(MIN_ST).bind_forwarding_target(relay.view(MIN_ST)); }
+            initial.at(1).bind_forwarding_target((two_hops ? surviving : relay).view(MIN_ST));
+            output.subscribe(&wakes);
+            apply_delta(producer.view(now), dict_delta<Int, N>({{2, 9}}).view());
+            REQUIRE(wakes.calls == 1);
+            REQUIRE(items.at(1).valid());
+            REQUIRE(modified_positions(output) == std::vector<Int>{1});
+            items.at(1).subscribe(&wakes);
+        }
+        items.at(1).unsubscribe(&wakes);
+        output.unsubscribe(&wakes);
+        CHECK(wakes.calls == 1);
+        // Keyed lookup, count, iteration and the materialized delta agree.
+        CHECK_FALSE(items.at(1).valid());
+        CHECK(producer.view(now).valid());
+        CHECK(items.at(0).valid());
+        CHECK(items.size() == 2);
+        CHECK(modified_positions(output).empty());
+        CHECK(output.delta_value().as_bundle().at("removed").as_set().empty());
+        CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<Dict>({}).view()));
+    }
+
     TEST_CASE("Growing list forwarding refreshes a previously read delta within one evaluation", "[non-keyed-forwarding]")
     {
         TSOutput first{ts_type<N>()}, second{ts_type<N>()}, third{ts_type<N>()};
