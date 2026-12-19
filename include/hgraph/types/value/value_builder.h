@@ -99,6 +99,15 @@ namespace hgraph
 
             ~ElementAccumulator() { clear(); }
 
+            /** Allocate room for ``count`` elements in total. Appending
+                exactly ``count`` elements then never relocates, and
+                ``release`` finds no headroom to shrink away, so element types
+                without a move constructor can be accumulated. */
+            void reserve(std::size_t count)
+            {
+                if (count > capacity_) { grow(count); }
+            }
+
             void push_back_copy(const void *src)
             {
                 if (size_ == capacity_) { grow(std::max<std::size_t>(capacity_ * 2, 8)); }
@@ -360,6 +369,15 @@ namespace hgraph
                 throw std::invalid_argument(
                     "ListBuilder result schema does not match its element binding");
             }
+        }
+
+        /** Allocate room for ``count`` elements. A caller that knows the
+            final length reserves it, so building copies each element once
+            and never moves one (hgraph#2163: copy-only window samples). */
+        void reserve(std::size_t count)
+        {
+            ensure_not_built();
+            accumulator_.reserve(count);
         }
 
         void push_back_copy(const void *src)

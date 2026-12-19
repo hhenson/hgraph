@@ -1908,6 +1908,9 @@ namespace hgraph::ts_data_plan_factory_detail
                 const auto *state = ctx(context);
                 const auto element_binding = window_value_element_owning_binding(state, binding);
                 ListBuilder builder{element_binding};
+                // Exact allocation: the copy never relocates a sample, so
+                // copy-only element types detach as well.
+                builder.reserve(window_value_size(context, memory));
                 for (const auto element : window_value_make_range(context, memory))
                 {
                     builder.push_back_copy(element.data());

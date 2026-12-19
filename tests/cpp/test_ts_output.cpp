@@ -2485,6 +2485,22 @@ TEST_CASE("TSW window_replace stages copy-only and throwing lifecycles without c
                                           state.values.size(), fill_callback, &state);
         };
 
+        // Detaching copies each live sample once and never moves one
+        // (hgraph#2163), so copy-only samples detach whether the count
+        // window is partly filled or full.
+        const auto require_detached = [](const auto &window, const std::vector<std::int64_t> &expected) {
+            const auto  borrowed = window.value();
+            const Value detached{borrowed};
+            const auto  samples = detached.view().as_list();
+            REQUIRE(samples.size() == expected.size());
+            for (std::size_t i = 0; i < expected.size(); ++i)
+            {
+                CHECK(samples.at(i).checked_as<CopyOnlyInt>() == CopyOnlyInt{expected[i]});
+            }
+            CHECK(borrowed.equals(detached.view()));
+            CHECK(detached.view().equals(borrowed));
+        };
+
         FillState seed{{10, 20}};
         invoke_window_replace(t1, seed);
 
@@ -2498,6 +2514,7 @@ TEST_CASE("TSW window_replace stages copy-only and throwing lifecycles without c
         REQUIRE(w_after_fail.size() == 2);
         CHECK(w_after_fail.at(0).checked_as<CopyOnlyInt>() == CopyOnlyInt{10});
         CHECK(w_after_fail.at(1).checked_as<CopyOnlyInt>() == CopyOnlyInt{20});
+        require_detached(w_after_fail, {10, 20});
 
         // A subsequent valid replacement for the copy-only element still succeeds.
         FillState valid{{30, 40, 50}};
@@ -2508,6 +2525,7 @@ TEST_CASE("TSW window_replace stages copy-only and throwing lifecycles without c
         CHECK(w_updated.at(0).checked_as<CopyOnlyInt>() == CopyOnlyInt{30});
         CHECK(w_updated.at(1).checked_as<CopyOnlyInt>() == CopyOnlyInt{40});
         CHECK(w_updated.at(2).checked_as<CopyOnlyInt>() == CopyOnlyInt{50});
+        require_detached(w_updated, {30, 40, 50});
     }
 }
 

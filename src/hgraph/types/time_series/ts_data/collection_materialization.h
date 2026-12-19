@@ -128,9 +128,11 @@ namespace hgraph::detail
                     const auto *child = series && series->kind == TSTypeKind::TSL ? series->element_ts() : series;
                     if (plan.is_array())
                     {
-                        // A count window can be partially filled. The unused
-                        // tail of the fixed owner remains default constructed.
-                        if (values.size() > plan.array_count()) throw std::invalid_argument("Projected list too long");
+                        // A dense array owns an exact fixed list, which is
+                        // always full. A window is a dynamic list of its live
+                        // samples and never lands here (hgraph#2163).
+                        if (values.size() != plan.array_count())
+                            throw std::invalid_argument("Projected list length does not match its fixed extent");
                         const auto *ops = checked_value_ops<IndexedValueOps>(target, "projected list");
                         for (std::size_t i = 0; i < values.size(); ++i)
                         {
