@@ -75,6 +75,8 @@ namespace hgraph::detail
         owner's clock or notifying observers. Returns false for expired slots. */
     [[nodiscard]] bool record_live_child_modified(const TSDataOps &table, void *memory,
                                                    std::size_t child_id, DateTime time);
+    /** Advance the owner and propagate an already recorded child edit. */
+    void publish_recorded_child_modified(const TSDataOps &table, void *memory, DateTime time);
 
     /** Observe the live child positions of an owned growing list. Callbacks see
         constructed children on insertion and detach on logical truncation,

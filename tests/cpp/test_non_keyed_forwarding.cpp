@@ -16,6 +16,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -666,6 +667,16 @@ namespace
         }
     }
 
+    struct ClearReader final : Notifiable
+    {
+        explicit ClearReader(const TSOutputView &view) : source(view) { source.subscribe(this); }
+        ~ClearReader() override { source.unsubscribe(this); }
+        void notify(DateTime time) override { clears.push_back(source.data_view().tracking().cleared_at(time)); }
+
+        const TSOutputView &source;
+        std::vector<bool> clears;
+    };
+
     /** Read the growing list during its first wake of a later evaluation.
         A synchronous read populates the same delta cache used after dispatch. */
     template <typename Child>
@@ -685,13 +696,7 @@ namespace
 
         const auto now = MIN_ST + MIN_TD;
         auto output = list.view(now);
-        struct ProducerReader final : Notifiable
-        {
-            explicit ProducerReader(const TSOutputView &view) : source(view) {}
-            void notify(DateTime time) override { clears.push_back(source.data_view().tracking().cleared_at(time)); }
-            const TSOutputView &source;
-            std::vector<bool> clears;
-        } wakes{producer};
+        ClearReader wakes{producer};
         struct Reader final : Notifiable
         {
             TSOutput *list{};
@@ -705,11 +710,9 @@ namespace
             }
         } reader;
         reader.list = &list;
-        producer.subscribe(&wakes);
         output.subscribe(&reader);
         const bool cleared = to_clear.begin_mutation(now).invalidate();
         output.unsubscribe(&reader);
-        producer.unsubscribe(&wakes);
         REQUIRE(cleared);
         CHECK(wakes.clears == std::vector<bool>{true});
         CHECK(reader.sizes == std::vector<std::size_t>{0});
@@ -757,9 +760,16 @@ namespace
             SECTION("clear the slot")
             {
                 check_synchronous_clear<Child>(slot, slot, seed);
-                CHECK(holder.view(now).modified());
-                CHECK(dict.contains(key.view()));
-                CHECK_FALSE(slot.valid());
+                auto current = holder.view(now);
+                auto retained = current.as_dict();
+                CHECK(current.modified());
+                REQUIRE(retained.contains(key.view()));
+                CHECK_FALSE(retained.key_set().modified());
+                CHECK_FALSE(retained.at(key.view()).valid());
+                if constexpr (std::is_same_v<Child, N>) {
+                    // A relay needs the changed slot to withdraw the value at a retained key.
+                    CHECK(retained.slot_modified(retained.find_slot(key.view())));
+                }
             }
             SECTION("clear the dictionary")
             {
@@ -811,15 +821,7 @@ namespace
         REQUIRE_FALSE(vacant.valid());
         REQUIRE_FALSE(untouched.valid());
 
-        struct Reader final : Notifiable
-        {
-            explicit Reader(const TSOutputView &view) : source(view) { source.subscribe(this); }
-            ~Reader() override { source.unsubscribe(this); }
-            void notify(DateTime time) override { clears.push_back(source.data_view().tracking().cleared_at(time)); }
-
-            const TSOutputView &source;
-            std::vector<bool> clears;
-        } row_reader{vacant}, untouched_reader{untouched}, field_reader{field};
+        ClearReader row_reader{vacant}, untouched_reader{untouched}, field_reader{field};
         const auto now = MIN_ST + MIN_TD;
         REQUIRE(field.begin_mutation(now).invalidate());
 
