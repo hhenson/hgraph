@@ -71,6 +71,11 @@ namespace hgraph::detail
                                       DateTime modified_time) = nullptr;
     };
 
+    /** Update a live child's contribution to its owner without advancing the
+        owner's clock or notifying observers. Returns false for expired slots. */
+    [[nodiscard]] bool record_live_child_modified(const TSDataOps &table, void *memory,
+                                                   std::size_t child_id, DateTime time);
+
     /** Observe the live child positions of an owned growing list. Callbacks see
         constructed children on insertion and detach on logical truncation,
         including a same-cycle revival of retained storage. Removal is teardown

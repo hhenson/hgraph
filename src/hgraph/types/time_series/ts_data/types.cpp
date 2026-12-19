@@ -995,6 +995,18 @@ namespace hgraph
         return *table.mutable_tracking_impl(table.context, memory);
     }
 
+    bool detail::record_live_child_modified(const TSDataOps &table, void *memory, std::size_t child_id, DateTime time)
+    {
+        if (child_id != TS_DATA_NO_CHILD_ID && table.ownership_ops != nullptr &&
+            table.ownership_ops->child_alive_at != nullptr &&
+            !table.ownership_ops->child_alive_at(table.context, memory, child_id, time))
+        {
+            return false;
+        }
+        table.record_child_modified_impl(table.context, memory, child_id, time);
+        return true;
+    }
+
     void TSParentLink::notify_child_modified_slow(DateTime mutation_time) const
     {
         // The inline front door has already returned for the None and
@@ -1009,13 +1021,7 @@ namespace hgraph
             const auto  type   = TSRoleTypeRef{static_cast<const TypeRecord *>(parent_.ptr())};
             const auto &table  = *type.ops();
             auto       *memory = const_cast<void *>(payload_.ts_data);
-            if (child_id != TS_DATA_NO_CHILD_ID && table.ownership_ops != nullptr &&
-                table.ownership_ops->child_alive_at != nullptr &&
-                !table.ownership_ops->child_alive_at(table.context, memory, child_id, mutation_time))
-            {
-                return;
-            }
-            table.record_child_modified_impl(table.context, memory, child_id, mutation_time);
+            if (!detail::record_live_child_modified(table, memory, child_id, mutation_time)) { return; }
             auto &state = *table.mutable_tracking_impl(table.context, memory);
             bool notify_parent = state.record_modified(mutation_time);
             if (notify_parent && table.kind == TSTypeKind::TSD)

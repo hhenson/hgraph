@@ -693,6 +693,11 @@ namespace
         auto fields = holder_now.as_bundle();
         auto field = fields.at("v");
 
+        struct Counter final : Notifiable
+        {
+            void notify(DateTime) override { ++calls; }
+            int calls{0};
+        } field_wakes;
         struct Reader final : Notifiable
         {
             TSOutput *list{};
@@ -706,10 +711,14 @@ namespace
             }
         } reader;
         reader.list = &list;
+        field.subscribe(&field_wakes);
         output.subscribe(&reader);
         const bool cleared = field.begin_mutation(now).invalidate();
         output.unsubscribe(&reader);
+        field.unsubscribe(&field_wakes);
         REQUIRE(cleared);
+        CHECK(field_wakes.calls == 1);
+        CHECK(holder_now.modified());
         CHECK(reader.sizes == std::vector<std::size_t>{0});
         CHECK(reader.removed);
         auto items = output.as_list();
@@ -761,6 +770,13 @@ namespace
         {
             check_synchronous_bundle_field_clear<TSD<Int, N>>(
                 [](auto view) { apply_delta(view, dict_delta<Int, N>({{1, 9}}).view()); });
+        }
+        SECTION("dictionary field with a nested bundle in a slot")
+        {
+            using Bundle = UnNamedTSB<Field<"x", N>>;
+            check_synchronous_bundle_field_clear<TSD<Int, Bundle>>([](auto view) {
+                apply_delta(view, dict_delta<Int, Bundle>({{1, tsb_delta<Bundle>(Int{9})}}).view());
+            });
         }
     }
 
