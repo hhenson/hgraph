@@ -176,8 +176,9 @@ class _InspectorValuePageHandler(BaseHandler):
 
 class _InspectorSession:
     def __init__(self, diagnostics, port, publish_interval, global_state):
-        if not isinstance(port, int) or not 0 < port < 65536:
-            raise ValueError("inspector port must be an integer in [1, 65535]")
+        # Port 0 requests an ephemeral port, known only once start() has bound it.
+        if not isinstance(port, int) or not 0 <= port < 65536:
+            raise ValueError("inspector port must be an integer in [0, 65535]")
         if publish_interval <= 0:
             raise ValueError("inspector publish_interval must be positive")
         self.diagnostics = diagnostics
@@ -259,24 +260,31 @@ class _InspectorSession:
         layouts = self.manager.configure_layouts_path(
             os.path.join(tempfile.gettempdir(), "inspector_layouts"))
         template = str(Path(__file__).with_name("inspector_template.html"))
-        self.web.add_handlers(
-            [
-                (
-                    r"/inspector/(.*)",
-                    IndexPageHandler,
-                    {
-                        "mgr": self.manager,
-                        "layouts_path": layouts,
-                        "index_template": template,
-                        "host": gethostname(),
-                        "port": self.port,
-                    },
-                ),
-                (r"/inspect(?:/([^/]*))?(?:/(.*))?", _InspectorHttpHandler, {"session": self}),
-                (r"/inspect_value/(.*)", _InspectorValuePageHandler, {"session": self}),
-            ]
-        )
+        # Bind first: the index page advertises the bound port, which for a
+        # requested port 0 is only known once the server is listening.
         self.web.start()
+        try:
+            self.port = self.web.port
+            self.web.add_handlers(
+                [
+                    (
+                        r"/inspector/(.*)",
+                        IndexPageHandler,
+                        {
+                            "mgr": self.manager,
+                            "layouts_path": layouts,
+                            "index_template": template,
+                            "host": gethostname(),
+                            "port": self.port,
+                        },
+                    ),
+                    (r"/inspect(?:/([^/]*))?(?:/(.*))?", _InspectorHttpHandler, {"session": self}),
+                    (r"/inspect_value/(.*)", _InspectorValuePageHandler, {"session": self}),
+                ]
+            )
+        except BaseException:
+            self.web.stop()
+            raise
 
         print(
             f"Inspector running on "
@@ -1213,6 +1221,8 @@ def _start_inspector_lifetime(
     state: STATE = None,
     _global_state: GlobalState = None,
 ):
+    if not isinstance(port, int) or not 0 < port < 65536:
+        raise ValueError("inspector port must be an integer in [1, 65535]")
     state.session = _InspectorSession(
         diagnostics, port, publish_interval, _global_state)
     state.session.start()

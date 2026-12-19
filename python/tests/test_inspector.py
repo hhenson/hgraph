@@ -139,18 +139,12 @@ def test_inspector_retains_the_released_perspective_workspace_interactions():
 def test_inspector_starts_publishes_and_serves_the_released_workspace(capsys):
     pytest.importorskip("perspective")
     import json
-    import socket
     from urllib.parse import quote
     from urllib.request import urlopen
 
     import pyarrow as pa
 
     import hgraph.debug._inspector as implementation
-
-    probe = socket.socket()
-    probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
-    probe.close()
 
     @hg.graph
     def add_one(value: hg.TS[int]) -> hg.TS[int]:
@@ -159,13 +153,17 @@ def test_inspector_starts_publishes_and_serves_the_released_workspace(capsys):
     diagnostics = GraphDiagnostics(capture_values=True)
     assert hg.eval_node(add_one, [1, 2], __observers__=[diagnostics]) == [2, 3]
 
+    # Port 0 lets the kernel pick the port at bind time, so no other process
+    # can take it between choosing and listening.  The session reports it back.
     session = implementation._InspectorSession(
         diagnostics,
-        port,
+        0,
         0.1,
         hg.GlobalState(),
     )
     session.start()
+    port = session.port
+    assert port != 0
     try:
         assert capsys.readouterr().out == (
             f"Inspector running on "
