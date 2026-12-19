@@ -645,6 +645,7 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
   const auto parent_type = state.parent.parent_storage_type();
   const bool indexed_child = parent_type && (parent_type.ops_ref().kind == TSTypeKind::TSL ||
                                              parent_type.ops_ref().kind == TSTypeKind::TSB);
+  bool child_clear_pending = false;
   if (const auto *ownership = table.ownership_ops; ownership != nullptr) {
     // A field or list element publishes its own clear below. Keep descendant
     // edits local throughout that subtree, even across a dictionary slot.
@@ -668,7 +669,10 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
       }
       TSDataMutationView child{TSDataView{child_ref.type, child_ref.data},
                                now};
-      static_cast<void>(invalidate_value(child, child_history, clearing_owner));
+      const bool child_cleared = invalidate_value(child, child_history, clearing_owner);
+      if (child_cleared && clearing_owner != nullptr && child_ref.attach_parent) {
+        child_clear_pending = true;
+      }
     }
     if (history != RetainedHistory::Preserve && ownership->discard_child_history != nullptr) {
       ownership->discard_child_history(table.context, memory, now, history == RetainedHistory::PublishReplacement);
@@ -678,7 +682,9 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
     }
   }
 
-  if (!was_valid && !drop_extent) { return false; }
+  // A vacant fixed list can still lose a growing child's extent. Publish
+  // once for any child clears kept local above, even without a current value.
+  if (!was_valid && !drop_extent && !child_clear_pending) { return false; }
 
   // A root scalar's follower can cache a containing list's delta during
   // dispatch. Dictionary slots still need the old publication state when

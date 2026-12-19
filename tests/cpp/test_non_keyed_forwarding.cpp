@@ -780,6 +780,47 @@ namespace
         }
     }
 
+    TEST_CASE("Clearing a growing list field wakes a vacant fixed list only when it loses child extents",
+              "[non-keyed-forwarding]")
+    {
+        using Fixed = TSL<DynList, 2>;
+        using Holder = UnNamedTSB<Field<"v", TSL<Fixed>>>;
+        TSOutput holder{ts_type<Holder>()};
+        auto start = holder.view(MIN_ST);
+        auto fields = start.as_bundle();
+        auto field = fields.at("v");
+        auto rows = field.as_list();
+        rows.resize(2);
+        auto vacant = rows.at(0);
+        auto untouched = rows.at(1);
+        auto children = vacant.as_list();
+        auto first = children.at(0);
+        auto second = children.at(1);
+        first.as_list().resize(1);
+        second.as_list().resize(2);
+        REQUIRE_FALSE(vacant.valid());
+        REQUIRE_FALSE(untouched.valid());
+
+        struct Reader final : Notifiable
+        {
+            explicit Reader(const TSOutputView &view) : source(view) { source.subscribe(this); }
+            ~Reader() override { source.unsubscribe(this); }
+            void notify(DateTime time) override { clears.push_back(source.data_view().tracking().cleared_at(time)); }
+
+            const TSOutputView &source;
+            std::vector<bool> clears;
+        } row_reader{vacant}, untouched_reader{untouched}, field_reader{field};
+        const auto now = MIN_ST + MIN_TD;
+        REQUIRE(field.begin_mutation(now).invalidate());
+
+        CHECK(row_reader.clears == std::vector<bool>{true});
+        CHECK(untouched_reader.clears.empty());
+        CHECK(field_reader.clears == std::vector<bool>{true});
+        CHECK(first.as_list().empty());
+        CHECK(second.as_list().empty());
+        CHECK(rows.empty());
+    }
+
     TEST_CASE("Growing list forwarding retains a nested shrink to a vacant extent", "[non-keyed-forwarding]")
     {
         using Nested = TSL<DynList>;
