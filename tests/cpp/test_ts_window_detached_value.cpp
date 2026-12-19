@@ -5,6 +5,7 @@
 // the live map of a dictionary adapted to another key and sample storage.
 
 #include <hgraph/types/graph_wiring.h>
+#include <hgraph/types/metadata/ts_data_plan_factory.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/time_series/ts_data.h>
@@ -134,8 +135,9 @@ TEST_CASE("A bundle holding a partly filled count window copies only its live sa
     for (const auto &step : steps)
     {
         CAPTURE(step.sample);
-        auto data = out.data_view();
-        data.indexed_child_at(0).as_window().begin_mutation(step.time).push(Value{step.sample}.view());
+        auto data  = out.data_view();
+        auto field = data.indexed_child_at(0);
+        field.as_window().begin_mutation(step.time).push(Value{step.sample}.view());
         const auto  borrowed = out.data_view().value();
         const Value detached{borrowed};
         require_samples(borrowed.as_bundle().at(0), step.live);
