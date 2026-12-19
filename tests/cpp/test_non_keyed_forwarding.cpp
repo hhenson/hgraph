@@ -693,21 +693,34 @@ namespace
         auto fields = holder_now.as_bundle();
         auto field = fields.at("v");
 
+        struct Counter final : Notifiable
+        {
+            void notify(DateTime) override { ++calls; }
+            int calls{0};
+        } field_wakes;
         struct Reader final : Notifiable
         {
             TSOutput *list{};
             std::vector<std::size_t> sizes;
+            bool removed{};
             void notify(DateTime time) override
             {
-                sizes.push_back(list->view(time).delta_value().as_bundle().at("modified").as_map().size());
+                const auto delta = list->view(time).delta_value().as_bundle();
+                sizes.push_back(delta.at("modified").as_map().size());
+                removed = delta.at("removed").as_set().contains(Value{Int{1}}.view());
             }
         } reader;
         reader.list = &list;
+        field.subscribe(&field_wakes);
         output.subscribe(&reader);
         const bool cleared = field.begin_mutation(now).invalidate();
         output.unsubscribe(&reader);
+        field.unsubscribe(&field_wakes);
         REQUIRE(cleared);
+        CHECK(field_wakes.calls == 1);
+        CHECK(holder_now.modified());
         CHECK(reader.sizes == std::vector<std::size_t>{0});
+        CHECK(reader.removed);
         auto items = output.as_list();
         CHECK(items.size() == 2);
         CHECK(items.at(0).valid());
@@ -737,6 +750,75 @@ namespace
             check_synchronous_bundle_field_clear<TSW<Int, 3, 1>>(
                 [](auto view) { apply_delta(view, Value{Int{9}}.view()); });
         }
+        SECTION("nested bundle field")
+        {
+            using Bundle = UnNamedTSB<Field<"x", N>>;
+            check_synchronous_bundle_field_clear<Bundle>(
+                [](auto view) { apply_delta(view, tsb_delta<Bundle>(Int{9}).view()); });
+        }
+        SECTION("fixed list field")
+        {
+            check_synchronous_bundle_field_clear<TSL<N, 2>>(
+                [](auto view) { apply_delta(view, list_delta<N>({{0, 4}, {1, 9}}).view()); });
+        }
+        SECTION("growing list field")
+        {
+            check_synchronous_bundle_field_clear<DynList>(
+                [](auto view) { apply_delta(view, dynamic_list_delta<N>({{0, 4}, {1, 9}}, {}, 2).view()); });
+        }
+        SECTION("dictionary field")
+        {
+            check_synchronous_bundle_field_clear<TSD<Int, N>>(
+                [](auto view) { apply_delta(view, dict_delta<Int, N>({{1, 9}}).view()); });
+        }
+        SECTION("dictionary field with a nested bundle in a slot")
+        {
+            using Bundle = UnNamedTSB<Field<"x", N>>;
+            check_synchronous_bundle_field_clear<TSD<Int, Bundle>>([](auto view) {
+                apply_delta(view, dict_delta<Int, Bundle>({{1, tsb_delta<Bundle>(Int{9})}}).view());
+            });
+        }
+    }
+
+    TEST_CASE("Clearing a growing list field wakes a vacant fixed list only when it loses child extents",
+              "[non-keyed-forwarding]")
+    {
+        using Fixed = TSL<DynList, 2>;
+        using Holder = UnNamedTSB<Field<"v", TSL<Fixed>>>;
+        TSOutput holder{ts_type<Holder>()};
+        auto start = holder.view(MIN_ST);
+        auto fields = start.as_bundle();
+        auto field = fields.at("v");
+        auto rows = field.as_list();
+        rows.resize(2);
+        auto vacant = rows.at(0);
+        auto untouched = rows.at(1);
+        auto children = vacant.as_list();
+        auto first = children.at(0);
+        auto second = children.at(1);
+        first.as_list().resize(1);
+        second.as_list().resize(2);
+        REQUIRE_FALSE(vacant.valid());
+        REQUIRE_FALSE(untouched.valid());
+
+        struct Reader final : Notifiable
+        {
+            explicit Reader(const TSOutputView &view) : source(view) { source.subscribe(this); }
+            ~Reader() override { source.unsubscribe(this); }
+            void notify(DateTime time) override { clears.push_back(source.data_view().tracking().cleared_at(time)); }
+
+            const TSOutputView &source;
+            std::vector<bool> clears;
+        } row_reader{vacant}, untouched_reader{untouched}, field_reader{field};
+        const auto now = MIN_ST + MIN_TD;
+        REQUIRE(field.begin_mutation(now).invalidate());
+
+        CHECK(row_reader.clears == std::vector<bool>{true});
+        CHECK(untouched_reader.clears.empty());
+        CHECK(field_reader.clears == std::vector<bool>{true});
+        CHECK(first.as_list().empty());
+        CHECK(second.as_list().empty());
+        CHECK(rows.empty());
     }
 
     TEST_CASE("Growing list forwarding retains a nested shrink to a vacant extent", "[non-keyed-forwarding]")
