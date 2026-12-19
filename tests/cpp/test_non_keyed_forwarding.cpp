@@ -697,9 +697,12 @@ namespace
         {
             TSOutput *list{};
             std::vector<std::size_t> sizes;
+            bool removed{};
             void notify(DateTime time) override
             {
-                sizes.push_back(list->view(time).delta_value().as_bundle().at("modified").as_map().size());
+                const auto delta = list->view(time).delta_value().as_bundle();
+                sizes.push_back(delta.at("modified").as_map().size());
+                removed = delta.at("removed").as_set().contains(Value{Int{1}}.view());
             }
         } reader;
         reader.list = &list;
@@ -708,6 +711,7 @@ namespace
         output.unsubscribe(&reader);
         REQUIRE(cleared);
         CHECK(reader.sizes == std::vector<std::size_t>{0});
+        CHECK(reader.removed);
         auto items = output.as_list();
         CHECK(items.size() == 2);
         CHECK(items.at(0).valid());
@@ -736,6 +740,27 @@ namespace
         {
             check_synchronous_bundle_field_clear<TSW<Int, 3, 1>>(
                 [](auto view) { apply_delta(view, Value{Int{9}}.view()); });
+        }
+        SECTION("nested bundle field")
+        {
+            using Bundle = UnNamedTSB<Field<"x", N>>;
+            check_synchronous_bundle_field_clear<Bundle>(
+                [](auto view) { apply_delta(view, tsb_delta<Bundle>(Int{9}).view()); });
+        }
+        SECTION("fixed list field")
+        {
+            check_synchronous_bundle_field_clear<TSL<N, 2>>(
+                [](auto view) { apply_delta(view, list_delta<N>({{0, 4}, {1, 9}}).view()); });
+        }
+        SECTION("growing list field")
+        {
+            check_synchronous_bundle_field_clear<DynList>(
+                [](auto view) { apply_delta(view, dynamic_list_delta<N>({{0, 4}, {1, 9}}, {}, 2).view()); });
+        }
+        SECTION("dictionary field")
+        {
+            check_synchronous_bundle_field_clear<TSD<Int, N>>(
+                [](auto view) { apply_delta(view, dict_delta<Int, N>({{1, 9}}).view()); });
         }
     }
 
