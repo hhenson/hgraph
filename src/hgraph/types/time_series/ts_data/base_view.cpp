@@ -678,8 +678,12 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history) {
   // dispatch. Dictionary slots still need the old publication state when
   // their parent records an in-place invalidation.
   const auto parent_type = state.parent.parent_storage_type();
+  // A bundle's scalar field is published through its own observer dispatch
+  // too: a forwarding link subscribed to the field wakes a containing list,
+  // and the owner's presence-bit update afterwards does not reach that link.
   if ((!parent_type && table.kind == TSTypeKind::TS) || table.kind == TSTypeKind::REF ||
-      (parent_type && parent_type.ops_ref().kind == TSTypeKind::TSL)) {
+      (parent_type && parent_type.ops_ref().kind == TSTypeKind::TSL) ||
+      (parent_type && parent_type.ops_ref().kind == TSTypeKind::TSB && table.kind == TSTypeKind::TS)) {
     state.last_modified_time = MIN_DT;
     state.last_empty_delta_time = now;
   }

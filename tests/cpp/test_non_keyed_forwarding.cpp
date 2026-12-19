@@ -562,6 +562,55 @@ namespace
         }
     }
 
+    TEST_CASE("Growing list forwarding drops a position whose forwarded bundle field is cleared synchronously",
+              "[non-keyed-forwarding]")
+    {
+        using Holder = UnNamedTSB<Field<"v", N>, Field<"w", N>>;
+        TSOutput first{ts_type<N>()}, holder{ts_type<Holder>()};
+        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), TSEndpointSchema::peered(ts_type<N>()))};
+        auto start = list.view(MIN_ST);
+        auto initial = start.as_list();
+        initial.resize(2);
+        initial.at(0).bind_forwarding_target(first.view(MIN_ST));
+        auto holder_start = holder.view(MIN_ST);
+        auto start_fields = holder_start.as_bundle();
+        initial.at(1).bind_forwarding_target(start_fields.at("v"));
+        apply_delta(first.view(MIN_ST), Value{Int{4}}.view());
+        apply_delta(start_fields.at("v"), Value{Int{9}}.view());
+
+        const auto now = MIN_ST + MIN_TD;
+        auto output = list.view(now);
+        auto holder_now = holder.view(now);
+        auto fields = holder_now.as_bundle();
+        auto field = fields.at("v");
+
+        struct Reader final : Notifiable
+        {
+            TSOutput *list{};
+            std::vector<std::size_t> sizes;
+            void notify(DateTime time) override
+            {
+                sizes.push_back(list->view(time).delta_value().as_bundle().at("modified").as_map().size());
+            }
+        } reader;
+        reader.list = &list;
+        output.subscribe(&reader);
+        const bool cleared = field.begin_mutation(now).invalidate();
+        output.unsubscribe(&reader);
+        REQUIRE(cleared);
+        CHECK(reader.sizes == std::vector<std::size_t>{0});
+        auto items = output.as_list();
+        CHECK(items.size() == 2);
+        CHECK(items.at(0).valid());
+        CHECK_FALSE(items.at(1).valid());
+        CHECK(modified_positions(output).empty());
+        const auto delta = output.delta_value().as_bundle();
+        CHECK(delta.at("modified").as_map().size() == 0);
+        CHECK(delta.at("removed").as_set().contains(Value{Int{1}}.view()));
+        const Value copy{output.delta_value()};
+        CHECK(copy.view().equals(dynamic_list_delta<N>({}, {1}).view()));
+    }
+
     TEST_CASE("Growing list forwarding retains a nested shrink to a vacant extent", "[non-keyed-forwarding]")
     {
         using Nested = TSL<DynList>;
