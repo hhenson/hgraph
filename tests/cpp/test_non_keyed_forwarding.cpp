@@ -693,21 +693,34 @@ namespace
         auto fields = holder_now.as_bundle();
         auto field = fields.at("v");
 
+        struct Counter final : Notifiable
+        {
+            void notify(DateTime) override { ++calls; }
+            int calls{0};
+        } field_wakes;
         struct Reader final : Notifiable
         {
             TSOutput *list{};
             std::vector<std::size_t> sizes;
+            bool removed{};
             void notify(DateTime time) override
             {
-                sizes.push_back(list->view(time).delta_value().as_bundle().at("modified").as_map().size());
+                const auto delta = list->view(time).delta_value().as_bundle();
+                sizes.push_back(delta.at("modified").as_map().size());
+                removed = delta.at("removed").as_set().contains(Value{Int{1}}.view());
             }
         } reader;
         reader.list = &list;
+        field.subscribe(&field_wakes);
         output.subscribe(&reader);
         const bool cleared = field.begin_mutation(now).invalidate();
         output.unsubscribe(&reader);
+        field.unsubscribe(&field_wakes);
         REQUIRE(cleared);
+        CHECK(field_wakes.calls == 1);
+        CHECK(holder_now.modified());
         CHECK(reader.sizes == std::vector<std::size_t>{0});
+        CHECK(reader.removed);
         auto items = output.as_list();
         CHECK(items.size() == 2);
         CHECK(items.at(0).valid());
@@ -737,6 +750,75 @@ namespace
             check_synchronous_bundle_field_clear<TSW<Int, 3, 1>>(
                 [](auto view) { apply_delta(view, Value{Int{9}}.view()); });
         }
+        SECTION("nested bundle field")
+        {
+            using Bundle = UnNamedTSB<Field<"x", N>>;
+            check_synchronous_bundle_field_clear<Bundle>(
+                [](auto view) { apply_delta(view, tsb_delta<Bundle>(Int{9}).view()); });
+        }
+        SECTION("fixed list field")
+        {
+            check_synchronous_bundle_field_clear<TSL<N, 2>>(
+                [](auto view) { apply_delta(view, list_delta<N>({{0, 4}, {1, 9}}).view()); });
+        }
+        SECTION("growing list field")
+        {
+            check_synchronous_bundle_field_clear<DynList>(
+                [](auto view) { apply_delta(view, dynamic_list_delta<N>({{0, 4}, {1, 9}}, {}, 2).view()); });
+        }
+        SECTION("dictionary field")
+        {
+            check_synchronous_bundle_field_clear<TSD<Int, N>>(
+                [](auto view) { apply_delta(view, dict_delta<Int, N>({{1, 9}}).view()); });
+        }
+        SECTION("dictionary field with a nested bundle in a slot")
+        {
+            using Bundle = UnNamedTSB<Field<"x", N>>;
+            check_synchronous_bundle_field_clear<TSD<Int, Bundle>>([](auto view) {
+                apply_delta(view, dict_delta<Int, Bundle>({{1, tsb_delta<Bundle>(Int{9})}}).view());
+            });
+        }
+    }
+
+    TEST_CASE("Clearing a growing list field wakes a vacant fixed list only when it loses child extents",
+              "[non-keyed-forwarding]")
+    {
+        using Fixed = TSL<DynList, 2>;
+        using Holder = UnNamedTSB<Field<"v", TSL<Fixed>>>;
+        TSOutput holder{ts_type<Holder>()};
+        auto start = holder.view(MIN_ST);
+        auto fields = start.as_bundle();
+        auto field = fields.at("v");
+        auto rows = field.as_list();
+        rows.resize(2);
+        auto vacant = rows.at(0);
+        auto untouched = rows.at(1);
+        auto children = vacant.as_list();
+        auto first = children.at(0);
+        auto second = children.at(1);
+        first.as_list().resize(1);
+        second.as_list().resize(2);
+        REQUIRE_FALSE(vacant.valid());
+        REQUIRE_FALSE(untouched.valid());
+
+        struct Reader final : Notifiable
+        {
+            explicit Reader(const TSOutputView &view) : source(view) { source.subscribe(this); }
+            ~Reader() override { source.unsubscribe(this); }
+            void notify(DateTime time) override { clears.push_back(source.data_view().tracking().cleared_at(time)); }
+
+            const TSOutputView &source;
+            std::vector<bool> clears;
+        } row_reader{vacant}, untouched_reader{untouched}, field_reader{field};
+        const auto now = MIN_ST + MIN_TD;
+        REQUIRE(field.begin_mutation(now).invalidate());
+
+        CHECK(row_reader.clears == std::vector<bool>{true});
+        CHECK(untouched_reader.clears.empty());
+        CHECK(field_reader.clears == std::vector<bool>{true});
+        CHECK(first.as_list().empty());
+        CHECK(second.as_list().empty());
+        CHECK(rows.empty());
     }
 
     TEST_CASE("Growing list forwarding retains a nested shrink to a vacant extent", "[non-keyed-forwarding]")
@@ -786,6 +868,14 @@ namespace
         bool clear_prior = false;
         bool retarget_hole = false;
         bool clear_published = false;
+        bool update_before_bind = false;
+        bool shrink_before_bind = false;
+        SECTION("the next producer already woke before the sampled move (#2202)")
+        {
+            update_before_bind = true;
+            SECTION("a shrink before binding does not belong to the new route") { shrink_before_bind = true; }
+            SECTION("a shrink after binding reaches the first read and replay") {}
+        }
         SECTION("two vacant shrinks at the same timestamp") { next_size = 3; }
         SECTION("the previous producer is invalidated between reads")
         {
@@ -833,6 +923,17 @@ namespace
         auto output = list.view(now);
         auto items = output.as_list();
         auto next = second.view(now);
+        if (update_before_bind) { apply_delta(next, dynamic_list_delta<N>({{1, 10}}).view()); }
+        if (shrink_before_bind) {
+            next.as_list().resize(1);
+            items.at(1).bind_forwarding_target_sampled(next);
+            CHECK(modified_positions(output).empty());
+            CHECK(output.delta_value().as_bundle().at("removed").as_set().empty());
+            REQUIRE(items.at(1).resample_forwarding_target());
+            CHECK(modified_positions(output).empty());
+            CHECK(output.delta_value().as_bundle().at("removed").as_set().empty());
+            return;
+        }
         if (prior_shrank) {
             auto old = first.view(now);
             old.as_list().resize(1);
@@ -888,16 +989,11 @@ namespace
         } else {
             next.as_list().resize(1);
         }
-        REQUIRE_FALSE(items.at(1).valid());
-        REQUIRE(modified_positions(output) == std::vector<Int>{1});
         const auto borrowed = output.delta_value();
         const Value copy{borrowed};
+        REQUIRE_FALSE(items.at(1).valid());
+        REQUIRE(next.as_list().size() == 1);
         const auto check_replay = [&](const ValueView &delta) {
-            const auto edit = inner_edit(delta);
-            CHECK(edit.at("size_modified").checked_as<Int>() == 1);
-            CHECK(edit.at("removed").as_set().contains(Value{Int{0}}.view()));
-            CHECK(edit.at("removed").as_set().contains(Value{Int{1}}.view()) == (prior_size == 2));
-            CHECK(edit.at("removed").as_set().size() == prior_size);
             TSOutput replay{ts_type<Nested>()};
             apply_delta(replay.view(MIN_ST), seed.view());
             apply_delta(replay.view(now), delta);
@@ -907,9 +1003,16 @@ namespace
             auto inner = restored.at(1);
             CHECK(inner.as_list().size() == 1);
             CHECK_FALSE(inner.valid());
+            REQUIRE(delta.as_bundle().at("modified").as_map().contains(Value{Int{1}}.view()));
+            const auto edit = inner_edit(delta);
+            CHECK(edit.at("size_modified").checked_as<Int>() == 1);
+            CHECK(edit.at("removed").as_set().contains(Value{Int{0}}.view()));
+            CHECK(edit.at("removed").as_set().contains(Value{Int{1}}.view()) == (prior_size == 2));
+            CHECK(edit.at("removed").as_set().size() == prior_size);
         };
-        check_replay(borrowed);
         check_replay(copy.view());
+        check_replay(borrowed);
+        REQUIRE(modified_positions(output) == std::vector<Int>{1});
     }
 
     TEST_CASE("Assembled fixed-list delta omits a withdrawn non-keyed child", "[non-keyed-forwarding]")
