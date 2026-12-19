@@ -111,6 +111,18 @@ def test_inspector_registers_native_diagnostics_without_adding_recurring_ticks(m
     )
 
 
+def test_inspector_refuses_port_zero_at_the_public_entry_point():
+    # Port 0 is an ephemeral-port request for the session only; the public
+    # inspector() keeps the released [1, 65535] contract.
+    @hg.graph
+    def app(value: hg.TS[int]) -> hg.TS[int]:
+        inspector(port=0)
+        return value + 1
+
+    with pytest.raises(ValueError, match=r"inspector port must be an integer in \[1, 65535\]"):
+        hg.eval_node(app, [1])
+
+
 def test_inspector_retains_the_released_perspective_workspace_interactions():
     import hgraph.debug._inspector as implementation
     import hgraph.adaptors.perspective._perspective as perspective_impl
@@ -162,9 +174,9 @@ def test_inspector_starts_publishes_and_serves_the_released_workspace(capsys):
         hg.GlobalState(),
     )
     session.start()
-    port = session.port
-    assert port != 0
     try:
+        port = session.port
+        assert port != 0
         assert capsys.readouterr().out == (
             f"Inspector running on "
             f"http://{implementation.gethostname()}:{port}/inspector/view\n"

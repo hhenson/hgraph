@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 import threading
 
 import tornado.ioloop
@@ -131,12 +132,23 @@ class TornadoWeb:
         def listen():
             try:
                 # Equivalent to ``Application.listen``, but keeps the sockets so
-                # the port chosen for a requested port 0 can be read back.
-                sockets = bind_sockets(self._port)
-                server = HTTPServer(self._app)
-                server.add_sockets(sockets)
-                self._bound_port = sockets[0].getsockname()[1]
-                self._server = server
+                # the port chosen for a requested port 0 can be read back.  An
+                # ephemeral port binds one IPv4 socket only: on a dual-stack host,
+                # binding IPv4 port 0 and then the IPv6 socket on that number can
+                # collide (``Address already in use``), as tornado.testing's
+                # ``bind_unused_port`` avoids by the same choice.
+                family = socket.AF_INET if self._port == 0 else socket.AF_UNSPEC
+                sockets = bind_sockets(self._port, family=family)
+                try:
+                    server = HTTPServer(self._app)
+                    server.add_sockets(sockets)
+                except BaseException:
+                    for sock in sockets:
+                        sock.close()
+                    raise
+                with self._lock:
+                    self._bound_port = sockets[0].getsockname()[1]
+                    self._server = server
             except BaseException as error:
                 failure.append(error)
             finally:
