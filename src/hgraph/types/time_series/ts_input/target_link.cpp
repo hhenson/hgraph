@@ -3,6 +3,7 @@
 #include "impl/target_link_forwarding_storage.h"
 #include "impl/target_link_structural_storage.h"
 #include "target_link_ops.h"
+#include "../../metadata/detail/ts_data_seams.h"
 #include "../ts_data/deferred_publish.h"
 #include "../ts_data/ownership.h"
 
@@ -1674,6 +1675,9 @@ namespace hgraph::detail
         state_.tracks_key = false;
         producer = next;
         last_sample_time = MIN_DT;
+        // A relay can lose and regain its producer without ticking this link
+        // or its parent. Both changes invalidate the cached positions.
+        if (!running) { ts_data_seams::invalidate_dynamic_parent_snapshot(tracking.parent); }
         if (next.bound()) { next.data_view().subscribe(&state_); }
         structural_subscribe_key_set_tracking(*this);
         structural_subscribe_slot_observers(*this);
@@ -1700,6 +1704,9 @@ namespace hgraph::detail
         followers.for_each([](SlotObserver *observer) {
             auto &link = static_cast<TSInputTargetLinkFollower *>(observer)->owner;
             link.unbind_noexcept();
+            // Expiry drops the producer without ticking this link or its
+            // parent. Discard any cached update (as the forwarding link does).
+            ts_data_seams::invalidate_dynamic_parent_snapshot(link.tracking.parent);
             // Descendants still follow this endpoint, which now has no producer.
             static_cast<void>(fallback_on_exception(false, [&] {
                 link.structural_ops().producer_changed(link, MIN_DT);
