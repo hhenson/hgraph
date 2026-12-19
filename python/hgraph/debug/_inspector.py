@@ -174,10 +174,29 @@ class _InspectorValuePageHandler(BaseHandler):
         )
 
 
+class _InspectorIndexPageHandler(IndexPageHandler):
+    """The index page, reading the session's bound port for each request.
+
+    Tornado builds a handler per request, so ``session.port`` is read once the
+    server is listening.  Registering the route before listening is then safe
+    even when the requested port is 0.
+    """
+
+    def initialize(self, mgr, layouts_path, index_template, host, session):
+        super().initialize(
+            mgr=mgr,
+            layouts_path=layouts_path,
+            index_template=index_template,
+            host=host,
+            port=session.port,
+        )
+
+
 class _InspectorSession:
     def __init__(self, diagnostics, port, publish_interval, global_state):
-        if not isinstance(port, int) or not 0 < port < 65536:
-            raise ValueError("inspector port must be an integer in [1, 65535]")
+        # Port 0 requests an ephemeral port, known only once start() has bound it.
+        if not isinstance(port, int) or not 0 <= port < 65536:
+            raise ValueError("inspector port must be an integer in [0, 65535]")
         if publish_interval <= 0:
             raise ValueError("inspector publish_interval must be positive")
         self.diagnostics = diagnostics
@@ -259,17 +278,21 @@ class _InspectorSession:
         layouts = self.manager.configure_layouts_path(
             os.path.join(tempfile.gettempdir(), "inspector_layouts"))
         template = str(Path(__file__).with_name("inspector_template.html"))
+        # Handlers are registered before the server listens, so no request can
+        # reach a route that is not there yet.  The index page reads the bound
+        # port per request (see _InspectorIndexPageHandler), so a requested
+        # port 0 need not be known until start() returns.
         self.web.add_handlers(
             [
                 (
                     r"/inspector/(.*)",
-                    IndexPageHandler,
+                    _InspectorIndexPageHandler,
                     {
                         "mgr": self.manager,
                         "layouts_path": layouts,
                         "index_template": template,
                         "host": gethostname(),
-                        "port": self.port,
+                        "session": self,
                     },
                 ),
                 (r"/inspect(?:/([^/]*))?(?:/(.*))?", _InspectorHttpHandler, {"session": self}),
@@ -277,6 +300,7 @@ class _InspectorSession:
             ]
         )
         self.web.start()
+        self.port = self.web.port
 
         print(
             f"Inspector running on "
@@ -1244,6 +1268,10 @@ def inspector(port: int = 8080, publish_interval: float = 2.5):
     """
     if not _wiring_stack:
         raise RuntimeError("inspector() must be wired inside a graph")
+    # Port 0 is accepted by the session (an ephemeral port, reported back) but
+    # not here: the public inspector() takes a port a user can connect to.
+    if not isinstance(port, int) or not 0 < port < 65536:
+        raise ValueError("inspector port must be an integer in [1, 65535]")
     diagnostics = GraphDiagnostics(capture_values=True)
     publisher = _InspectorPublisher(publish_interval)
     _wiring_stack[0].add_lifecycle_observer(diagnostics)
