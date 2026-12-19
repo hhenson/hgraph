@@ -497,6 +497,18 @@ foreach(_hgraph_test_domain IN LISTS HGRAPH_TEST_OBJECT_LIBS)
     )
 endforeach()
 
+if(APPLE)
+    # Check the Mach-O image that actually links the dynamic JSON operators.
+    if(HGRAPH_BUILD_SHARED)
+        set(_json_image hgraph_stdlib)
+    else()
+        set(_json_image hgraph_unit_tests_record)
+    endif()
+    add_test(NAME hgraph.simdjson_linkage COMMAND "${CMAKE_COMMAND}"
+        "-DNM=${CMAKE_NM}" "-DIMAGE=$<TARGET_FILE:${_json_image}>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_simdjson_linkage.cmake")
+endif()
+
 # Integration tier: real worker processes under wall-clock deadlines. Kept out of
 # HGRAPH_TEST_OBJECT_LIBS, so no unit-test executable runs these cases. CTest
 # labels them: ``ctest -L integration`` selects them, ``-LE integration`` leaves
