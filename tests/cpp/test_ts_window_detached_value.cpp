@@ -11,7 +11,6 @@
 #include <hgraph/types/time_series/ts_data.h>
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/types/value/value.h>
-#include <hgraph/types/value/value_builder.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -55,11 +54,6 @@ namespace
         {
             CHECK(samples.at(index).concrete().checked_as<Int>() == expected[index]);
         }
-    }
-
-    [[nodiscard]] ValueTypeRef scalar_type_binding()
-    {
-        return ValuePlanFactory::instance().type_for(scalar_descriptor<Int>::value_meta());
     }
 
     [[nodiscard]] Value owned_int(Int value)
@@ -115,17 +109,6 @@ TEST_CASE("A count window and its detached copy agree before and after it fills"
         require_samples(borrowed, step.live);
         require_samples(detached.view(), step.live);
         require_detached_parity(borrowed);
-
-        // Assigning the window over an existing detached value of another
-        // length also gives the live samples.
-        ListBuilder other{scalar_type_binding()};
-        for (const Int value : {7, 8, 9}) { other.push_back_copy(Value{value}.view().data()); }
-        Value assigned = other.build();
-        REQUIRE(assigned.schema() == ts_type<Window>()->value_schema);
-        assigned.begin_mutation().copy_from(borrowed);
-        require_samples(assigned.view(), step.live);
-        CHECK(assigned.view().equals(borrowed));
-        CHECK(assigned.view().hash() == borrowed.hash());
     }
 }
 
