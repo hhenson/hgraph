@@ -1490,6 +1490,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 // The window value schema is the dynamic list of its live
                 // samples; the checkpoint payload is that list.
                 ListBuilder values{self->layout->element_binding};
+                values.reserve(window.size());
                 for (std::size_t index = 0; index < window.size(); ++index)
                 {
                     values.push_back_copy(window.element_at(index));

@@ -2529,6 +2529,67 @@ TEST_CASE("TSW window_replace stages copy-only and throwing lifecycles without c
     }
 }
 
+TEST_CASE("An adapted dictionary projects copy-only window samples partly filled and full",
+          "[ts_output][window][hgraph#2163]")
+{
+    using namespace hgraph;
+
+    struct CopyOnlyInt
+    {
+        std::int64_t value{0};
+        CopyOnlyInt() = default;
+        explicit CopyOnlyInt(std::int64_t v) : value(v) {}
+        CopyOnlyInt(const CopyOnlyInt &)            = default;
+        CopyOnlyInt(CopyOnlyInt &&)                 = delete;
+        CopyOnlyInt &operator=(const CopyOnlyInt &) = default;
+        CopyOnlyInt &operator=(CopyOnlyInt &&)      = delete;
+        bool         operator==(const CopyOnlyInt &) const = default;
+    };
+
+    // Owned<CopyOnlyInt> samples read through a plain CopyOnlyInt window: the
+    // schemas differ, so the detached live map projects each window through
+    // the collection materializer rather than the window copy hook.
+    auto       &registry   = TypeRegistry::instance();
+    const auto *int_meta   = registry.register_scalar<std::int32_t>("int32");
+    const auto *plain_meta = registry.register_scalar<CopyOnlyInt>("CopyOnlyInt2163");
+    const auto *owned_meta = registry.owned(plain_meta);
+    const auto  plain_type = ValuePlanFactory::instance().type_for(plain_meta);
+    const auto  owned_type = ValuePlanFactory::instance().type_for(owned_meta);
+    const auto *producer   = registry.tsd(int_meta, registry.tsw(owned_meta, 3, 1));
+    const auto *requested  = registry.tsd(int_meta, registry.tsw(plain_meta, 3, 1));
+
+    TSOutput    source{*producer};
+    const Value key{std::int32_t{1}};
+    const auto  push = [&](DateTime time, std::int64_t sample) {
+        const CopyOnlyInt raw{sample};
+        Value             plain{plain_type};
+        plain.begin_mutation().as<CopyOnlyInt>() = raw;
+        const Value owned{owned_type, plain.view()};
+        auto        from  = source.data_view();
+        auto        child = from.as_dict().begin_mutation(time).at(key.view());
+        child.as_window().begin_mutation(time).push(owned.view());
+    };
+
+    const std::vector<std::int64_t> pushed{10, 20, 30};
+    for (std::size_t count = 1; count <= pushed.size(); ++count)
+    {
+        CAPTURE(count);
+        const DateTime time = MIN_ST + static_cast<std::int64_t>(count - 1) * MIN_TD;
+        push(time, pushed[count - 1]);
+        const auto  data     = source.view(time).binding_for(*requested).data_view();
+        const auto  borrowed = data.value();
+        const Value detached{borrowed};
+        const auto  samples = detached.view().as_map().at(key.view()).as_list();
+        REQUIRE(samples.size() == count);
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            CHECK(samples.at(i).checked_as<CopyOnlyInt>() == CopyOnlyInt{pushed[i]});
+        }
+        CHECK(borrowed.equals(detached.view()));
+        CHECK(detached.view().equals(borrowed));
+    }
+}
+
 TEST_CASE("TSW window_replace disposes retained OwnedRingRemoval before freeing rolled ring",
           "[ts_output][window][hgraph#2094]")
 {

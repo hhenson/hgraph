@@ -145,6 +145,10 @@ namespace hgraph::detail
                     }
                     const auto element = compact_element_binding(target);
                     ListBuilder items{element, *schema};
+                    // Exact allocation: the projection copies each element
+                    // once and never moves one, so copy-only elements (an
+                    // adapted window's samples) project too (hgraph#2163).
+                    items.reserve(values.size());
                     for (std::size_t i = 0; i < values.size(); ++i)
                     {
                         Value::storage_type item{*element.record()};

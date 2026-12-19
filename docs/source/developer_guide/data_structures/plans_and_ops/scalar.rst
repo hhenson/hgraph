@@ -397,9 +397,12 @@ binary codec's column form, RFC 0040):
 - ``ListBuilder::reserve(count)`` allocates room for ``count`` elements. The
   accumulator grows geometrically and ``build`` shrinks it to an exact-size
   allocation by moving the elements, so a caller that knows the final length
-  reserves it: each element is copied once and none is moved, which also lets
-  an element type without a move constructor be built (a window's detached
-  value, hgraph#2163).
+  reserves it on a fresh builder, before any append: each element is then
+  copied once and none is moved, which also lets an element type without a
+  move constructor be built (a window's detached value and an adapted
+  window's projected samples, hgraph#2163). A reserve that grows a builder
+  already holding elements moves them and invalidates ``element_memory``
+  addresses.
 - ``CompositeFieldLayout`` is the one owner of where a composite binding keeps
   its fields and its validity words: a component per field, plus -- for a
   Bundle, not a dense Tuple -- one more holding the validity bits.
