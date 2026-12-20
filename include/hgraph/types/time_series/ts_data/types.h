@@ -282,7 +282,10 @@ namespace hgraph
             observer (tick 700k/0/200k, subscription 150k/60k/40k, dense map
             1004k/201k/203k empty/single/many) — both dispatch without the
             out-of-line call; only the vector path with its re-entrancy
-            depth/compaction bookkeeping stays out-of-line. */
+            depth/compaction bookkeeping stays out-of-line.
+            A callback may destroy or move this set (hgraph#2064); it must not
+            destroy or restructure the record being written (see
+            ``Notifiable::notify``, hgraph#2222). */
         void notify(DateTime modified_time) const
         {
             if (!observers_) { return; }

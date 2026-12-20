@@ -1045,10 +1045,8 @@ namespace hgraph
                 notify_parent = true;
             }
         }
-        // A synchronous observer may erase the dictionary slot holding
-        // ``memory``. Its bookkeeping is complete, and the edit reaches the
-        // owner through a copy of the link, whose dictionary checks that the
-        // slot is still alive before recording it.
+        // Finish the bookkeeping before waking observers, so they see the
+        // finished state. They may not restructure this tree (hgraph#2222).
         const TSParentLink parent = state.parent;
         if (stamped) { dispatch_modified(state, mutation_time); }
         if (notify_parent) { parent.notify_child_modified(mutation_time); }

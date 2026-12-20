@@ -1,4 +1,9 @@
+#include <hgraph/types/generated.h>
+#include <hgraph/types/node_delta_builders.h>
 #include <hgraph/types/time_series/ts_data/types.h>
+#include <hgraph/types/time_series/ts_output.h>
+#include <hgraph/types/time_series/ts_output/apply_value.h>
+#include <hgraph/types/type_resolution.h>
 #include <hgraph/types/utils/slot_observer.h>
 #include <hgraph/types/value/value.h>
 
@@ -439,4 +444,53 @@ TEST_CASE("TSData observer dispatch follows the set when a callback moves it", "
     CHECK(first.invalidations == 1);
     CHECK(second.invalidations == 1);
     CHECK(moved.empty());
+}
+
+// hgraph#2222: the observer of a record being written may change subscriptions
+// on that record's set, its own included, but not the tree itself. The write
+// completes and propagates; an observer added during the pass waits for the
+// next write.
+TEST_CASE("TSData write dispatch allows its observers to change subscriptions", "[observers][write-contract]")
+{
+    using N = TS<Int>;
+    const DateTime written = MIN_ST + MIN_TD;
+    TSOutput       out{ts_type<TSD<Int, N>>()};
+    apply_delta(out.view(MIN_ST), dict_delta<Int, N>({{1, 1}, {2, 2}}).view());
+
+    const Value key{Int{1}};
+    auto        view = out.view(written);
+    auto        dict = view.as_dict();
+    auto        slot = dict.at(key.view());
+    Observer    first, sibling, added, root;
+    slot.subscribe(&first);
+    slot.subscribe(&sibling);
+    view.subscribe(&root);
+    first.callback = [&] {
+        slot.unsubscribe(&first);
+        slot.unsubscribe(&sibling);
+        slot.subscribe(&added);
+    };
+
+    apply_delta(view, dict_delta<Int, N>({{1, 9}}).view());
+
+    CHECK(first.calls == 1);
+    CHECK(sibling.calls == 0);
+    CHECK(added.calls == 0);
+    CHECK(root.calls == 1);
+    CHECK(out.view(written).modified());
+    CHECK(out.view(written).last_modified_time() == written);
+    CHECK(slot.modified());
+    CHECK(slot.value().checked_as<Int>() == 9);
+
+    // The new registration hears the next write; the removed ones do not.
+    const DateTime next = written + MIN_TD;
+    apply_delta(out.view(next), dict_delta<Int, N>({{1, 10}}).view());
+    CHECK(first.calls == 1);
+    CHECK(sibling.calls == 0);
+    CHECK(added.calls == 1);
+    CHECK(root.calls == 2);
+    auto next_view = out.view(next);
+    auto next_dict = next_view.as_dict();
+    next_dict.at(key.view()).unsubscribe(&added);
+    next_view.unsubscribe(&root);
 }

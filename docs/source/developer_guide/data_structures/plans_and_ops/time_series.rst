@@ -123,19 +123,24 @@ TSW intentionally uses ``all_valid`` for minimum-window readiness instead.
     a callback may destroy or move the set it is being notified from
     (hgraph#2064). ``clear`` (and so destruction) during a pass detaches the
     vector, which the outermost pass then frees; a move hands it, and its
-    deferred compaction, to the new owner. A value cleared in place
-    (``TSDataMutationView::invalidate``) wakes its observers synchronously,
-    and one may erase the dictionary slot holding the value, directly or
-    through an enclosing slot, or destroy its root output. Destruction
-    invalidates the set before the storage goes
-    (``invalidate_owned_ts_data_tree``, ``~TSOutput``), so each level of the
-    clear holds a stack probe in its own set (``ClearLivenessProbe``); once it
-    receives ``source_invalidated`` the clear reads nothing more of that
-    level, neither its remaining children nor its parent link (hgraph#2220).
-    A container publishing a child's edit finishes its bookkeeping before it
-    notifies, then passes the edit on through a copy of its parent link, so
-    a dictionary whose slot its observer erased refuses it through
-    ``child_alive_at``. Producer invalidation
+    deferred compaction, to the new owner. That guarantee is about the set,
+    not the record it belongs to. While a write or an in-place clear
+    (``TSDataMutationView::invalidate``) wakes a record's observers, the
+    TSData tree holding the record belongs to the writer, which keeps using
+    it after the dispatch returns. A ``notify`` callback must not destroy
+    that tree or the endpoint that owns it, and must not change its
+    structure: no key inserted or erased, no list resized, no child
+    replaced, anywhere in that tree. The same holds for every tree whose
+    dispatch is still on the stack when a callback writes another tree and
+    so wakes further observers. A callback may subscribe and unsubscribe on
+    any set (its own included), destroy itself, schedule a node, read the
+    tree that woke it, and write or rebuild other trees. Keys are erased and
+    outputs destroyed by the owning node during its evaluation, or at
+    teardown through ``source_invalidated``; neither runs inside a write's
+    dispatch. The write path therefore re-checks no liveness after a
+    dispatch (hgraph#2222). A container publishing a child's edit finishes
+    its bookkeeping before it notifies, so its observers see the finished
+    state. Producer invalidation
     is a distinct detached traversal: the set reports only registrations made
     during the pass (it is ``empty()`` when callbacks start), callbacks receive
     ``source_invalidated``, and the detached storage is reclaimed after the
