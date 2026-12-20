@@ -536,7 +536,35 @@ bool TSDataMutationView::modified(DateTime evaluation_time) const {
   return modified(ops(), evaluation_time);
 }
 
-void TSDataMutationView::mark_modified() { mark_modified(ops()); }
+namespace {
+void prepare_dict_generic_publication(TSDataMutationView &mutation,
+                                      const TSDataOps &table,
+                                      DateTime mutation_time) {
+  // Capture the dictionary's pre-evaluation clocks before generic stamping
+  // advances tracking_.last_modified_time to mutation_time.
+  if (table.kind != TSTypeKind::TSD || table.is_target_link) {
+    return;
+  }
+  const auto &dict_ops = static_cast<const TSDDataOps &>(table);
+  if (dict_ops.touch_impl == nullptr) {
+    return;
+  }
+  if (dict_ops.structural_delta_current_impl != nullptr &&
+      dict_ops.structural_delta_current_impl(
+          dict_ops.context, mutation.mutable_data(), mutation_time)) {
+    return;
+  }
+  static_cast<void>(
+      dict_ops.touch_impl(dict_ops.context, mutation.mutable_data(), mutation_time));
+}
+} // namespace
+
+void TSDataMutationView::mark_modified() {
+  require_active_mutation();
+  const auto &table = ops();
+  prepare_dict_generic_publication(*this, table, mutation_time_);
+  mark_modified(table);
+}
 
 void TSDataMutationView::mark_empty_delta() {
   require_active_mutation();
@@ -551,6 +579,7 @@ void TSDataMutationView::mark_empty_delta() {
     return;
   }
   const auto &table = ops();
+  prepare_dict_generic_publication(*this, table, mutation_time_);
   auto &state = *table.mutable_tracking_impl(table.context, storage_.data());
   state.last_empty_delta_time = mutation_time_;
   if (state.record_modified(mutation_time_)) {
@@ -712,7 +741,18 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
   }
   if (!publish_clear) {
     detail::DeferredTSDNotificationScope::sync_cancelled_writer(state, now);
-  } else if (!detail::DeferredTSDNotificationScope::try_defer_tracking(state, now)) {
+    if (parent != nullptr && state.parent.parent_data() == parent) {
+      // Reconcile parent publication/validity bits after clearing the child
+      // back to invalid, then propagate cancellation without waking observers.
+      static_cast<void>(detail::record_live_child_modified(
+          parent_type.ops_ref(), parent, state.parent.child_id, now));
+      if (parent != clearing_parent && state.parent.parent_data() == parent) {
+        state.parent.notify_child_cancelled(now);
+      }
+    }
+    return true;
+  }
+  if (!detail::DeferredTSDNotificationScope::try_defer_tracking(state, now)) {
     state.observers.notify(now);
   }
   if (dictionary_slot) {

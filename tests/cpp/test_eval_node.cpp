@@ -668,6 +668,294 @@ namespace
 
     using NestedIntDict = TSD<Int, TSD<Int, TS<Int>>>;
 
+    struct EmptyTouchDictSeq
+    {
+        using Dict = TSD<Int, TS<Int>>;
+        static constexpr auto name = "eval_empty_touch_dict_seq";
+        static void           eval(In<"step", TS<Int>> step, Out<Dict> out)
+        {
+            const auto now        = out.evaluation_time();
+            const auto prior_keys = out.key_set().last_modified_time();
+            switch (step.value())
+            {
+            case 1:
+                // Initial empty validation must wake both dictionary and key set.
+                out.base().as_dict().begin_mutation(now).touch();
+                CHECK(out.valid());
+                CHECK(out.modified());
+                CHECK(out.key_set().valid());
+                CHECK(out.key_set().modified());
+                return;
+            case 2:
+                // Valid empty -> invalidate -> republish {}: dict wakes, key set stays quiet.
+                static_cast<void>(out.base().begin_mutation(now).invalidate());
+                out.base().as_dict().begin_mutation(now).touch();
+                CHECK(out.valid());
+                CHECK(out.modified());
+                CHECK(out.key_set().valid());
+                CHECK_FALSE(out.key_set().modified());
+                CHECK(out.key_set().last_modified_time() == prior_keys);
+                return;
+            case 3:
+                out.set(Int{1}, Int{10});
+                return;
+            case 4:
+                // Valid {1} -> invalidate -> touch -> restore key 1: dict wakes, key set stays quiet.
+                static_cast<void>(out.base().begin_mutation(now).invalidate());
+                out.base().as_dict().begin_mutation(now).touch();
+                out.set(Int{1}, Int{20});
+                CHECK(out.valid());
+                CHECK(out.modified());
+                CHECK(out.key_set().valid());
+                CHECK_FALSE(out.key_set().modified());
+                CHECK(out.key_set().last_modified_time() == prior_keys);
+                return;
+            case 5:
+                // Valid {1} -> invalidate -> touch (now {}): membership changed, both wake.
+                static_cast<void>(out.base().begin_mutation(now).invalidate());
+                out.base().as_dict().begin_mutation(now).touch();
+                CHECK(out.valid());
+                CHECK(out.modified());
+                CHECK(out.key_set().modified());
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    template <typename Observed> struct ObserveEmptyTouchDictGraph
+    {
+        using Dict = TSD<Int, TS<Int>>;
+        static constexpr auto name = "eval_observe_empty_touch_dict_graph";
+        static Port<TS<Str>>  compose(Wiring &w, Port<TS<Int>> step)
+        {
+            const auto dict = wire<EmptyTouchDictSeq>(w, step);
+            if constexpr (std::same_as<Observed, Dict>) { return wire<InvalidateWakeProbe<Observed>>(w, dict); }
+            else { return wire<InvalidateWakeProbe<Observed>>(w, wire<stdlib::keys_>(w, dict).template as<TSS<Int>>()); }
+        }
+    };
+
+    struct GenericMarkThenInvalidateSeq
+    {
+        using Dict = TSD<Int, TS<Int>>;
+        static constexpr auto name = "eval_generic_mark_then_invalidate_seq";
+        static void           eval(In<"step", TS<Int>> step, Out<Dict> out)
+        {
+            const auto now = out.evaluation_time();
+            switch (step.value())
+            {
+            case 1:
+            {
+                auto m = out.base().begin_mutation(now);
+                m.mark_modified();
+                static_cast<void>(m.invalidate());
+                CHECK_FALSE(out.valid());
+                CHECK_FALSE(out.modified());
+                CHECK_FALSE(out.key_set().valid());
+                CHECK_FALSE(out.key_set().modified());
+                CHECK_FALSE(out.base().data_view().tracking().cleared_at(now));
+                CHECK_FALSE(out.key_set().data_view().tracking().cleared_at(now));
+                return;
+            }
+            case 2:
+            {
+                auto m = out.base().begin_mutation(now);
+                m.mark_empty_delta();
+                static_cast<void>(m.invalidate());
+                CHECK_FALSE(out.valid());
+                CHECK_FALSE(out.modified());
+                CHECK_FALSE(out.key_set().valid());
+                CHECK_FALSE(out.key_set().modified());
+                CHECK_FALSE(out.base().data_view().tracking().cleared_at(now));
+                CHECK_FALSE(out.key_set().data_view().tracking().cleared_at(now));
+                return;
+            }
+            case 3:
+            {
+                auto m = out.base().begin_mutation(now);
+                m.mark_modified();
+                CHECK(out.valid());
+                CHECK(out.modified());
+                CHECK(out.key_set().valid());
+                CHECK(out.key_set().modified());
+                return;
+            }
+            case 4:
+            {
+                auto m = out.base().begin_mutation(now);
+                m.mark_modified();
+                static_cast<void>(m.invalidate());
+                CHECK_FALSE(out.valid());
+                CHECK(out.base().data_view().tracking().cleared_at(now));
+                CHECK(out.key_set().data_view().tracking().cleared_at(now));
+                return;
+            }
+            default:
+                return;
+            }
+        }
+    };
+
+    template <typename Observed> struct ObserveGenericMarkDictGraph
+    {
+        using Dict = TSD<Int, TS<Int>>;
+        static constexpr auto name = "eval_observe_generic_mark_dict_graph";
+        static Port<TS<Str>>  compose(Wiring &w, Port<TS<Int>> step)
+        {
+            const auto dict = wire<GenericMarkThenInvalidateSeq>(w, step);
+            if constexpr (std::same_as<Observed, Dict>) { return wire<InvalidateWakeProbe<Observed>>(w, dict); }
+            else { return wire<InvalidateWakeProbe<Observed>>(w, wire<stdlib::keys_>(w, dict).template as<TSS<Int>>()); }
+        }
+    };
+
+    struct CancelUnsetNestedDictChildSeq
+    {
+        static constexpr auto name = "eval_cancel_unset_nested_dict_child_seq";
+        static void           eval(In<"step", TS<Int>> step, Out<NestedIntDict> out)
+        {
+            const auto now = out.evaluation_time();
+            switch (step.value())
+            {
+            case 1:
+                // Create key 5 with an unset inner TSD, plus key 6 for sibling writes.
+                static_cast<void>(out.base().as_dict().begin_mutation(now).at(Value{Int{5}}.view()));
+                out[Int{6}][Int{1}].set(Int{10});
+                return;
+            case 2:
+            {
+                // Write into the previously unset inner TSD and cancel it without sibling edits.
+                out[Int{5}][Int{8}].set(Int{80});
+                auto inner = out.base().as_dict().begin_mutation(now).at(Value{Int{5}}.view());
+                static_cast<void>(inner.begin_mutation(now).invalidate());
+                CHECK_FALSE(inner.has_current_value());
+                const auto outer = out.base().as_dict();
+                const auto slot5 = outer.find_slot(Value{Int{5}}.view());
+                CHECK_FALSE(outer.slot_added(slot5));
+                CHECK_FALSE(outer.slot_modified(slot5));
+                CHECK_FALSE(outer.slot_removed(slot5));
+                CHECK_FALSE(out.modified());
+                return;
+            }
+            case 3:
+            {
+                // Write and cancel key 5 alongside a surviving sibling edit on key 6.
+                out[Int{5}][Int{8}].set(Int{81});
+                out[Int{6}][Int{1}].set(Int{20});
+                auto inner = out.base().as_dict().begin_mutation(now).at(Value{Int{5}}.view());
+                static_cast<void>(inner.begin_mutation(now).invalidate());
+                CHECK_FALSE(inner.has_current_value());
+                const auto outer = out.base().as_dict();
+                const auto slot5 = outer.find_slot(Value{Int{5}}.view());
+                CHECK_FALSE(outer.slot_added(slot5));
+                CHECK_FALSE(outer.slot_modified(slot5));
+                CHECK_FALSE(outer.slot_removed(slot5));
+                CHECK(out.modified());
+                return;
+            }
+            case 4:
+                out[Int{5}][Int{9}].set(Int{90});
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    struct UnsetNestedDictWakeProbe
+    {
+        static constexpr auto name = "eval_unset_nested_dict_wake_probe";
+        static void           eval(In<"input", NestedIntDict, InputValidity::Unchecked> input,
+                                   State<Int> wakes, Out<TS<Str>> out)
+        {
+            wakes.set(wakes.get() + 1);
+            CHECK(input.valid());
+            CHECK(input.modified());
+            const auto dict  = input.data_view();
+            const auto slot5 = dict.find_slot(Value{Int{5}}.view());
+            const auto slot6 = dict.find_slot(Value{Int{6}}.view());
+            if (wakes.get() == 2)
+            {
+                CHECK_FALSE(dict.slot_added(slot5));
+                CHECK_FALSE(dict.slot_modified(slot5));
+                CHECK_FALSE(dict.at_slot(slot5).has_current_value());
+                CHECK(dict.slot_modified(slot6));
+            }
+            else if (wakes.get() == 3)
+            {
+                CHECK(dict.at_slot(slot5).has_current_value());
+            }
+            out.set(Str{"v" + std::to_string(wakes.get())});
+        }
+    };
+
+    struct ObserveCancelUnsetNestedDictGraph
+    {
+        static constexpr auto name = "eval_observe_cancel_unset_nested_dict_graph";
+        static Port<TS<Str>>  compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<UnsetNestedDictWakeProbe>(w, wire<CancelUnsetNestedDictChildSeq>(w, step));
+        }
+    };
+
+    using DictInBundle = TSB<"tests.eval_node::DictInBundle",
+                             Field<"d", TSD<Int, TS<Int>>>,
+                             Field<"x", TS<Int>>>;
+
+    struct CancelDictChildInBundleSeq
+    {
+        static constexpr auto name = "eval_cancel_dict_child_in_bundle_seq";
+        static void           eval(In<"step", TS<Int>> step, Out<DictInBundle> out)
+        {
+            const auto now = out.evaluation_time();
+            switch (step.value())
+            {
+            case 1:
+                out.field<"x">().set(Int{1});
+                return;
+            case 2:
+                out.field<"d">().set(Int{8}, Int{80});
+                static_cast<void>(out.field<"d">().base().begin_mutation(now).invalidate());
+                CHECK_FALSE(out.field<"d">().valid());
+                CHECK_FALSE(out.modified());
+                return;
+            case 3:
+                out.field<"d">().set(Int{8}, Int{81});
+                out.field<"x">().set(Int{2});
+                static_cast<void>(out.field<"d">().base().begin_mutation(now).invalidate());
+                CHECK_FALSE(out.field<"d">().valid());
+                CHECK(out.modified());
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    struct DictInBundleWakeProbe
+    {
+        static constexpr auto name = "eval_dict_in_bundle_wake_probe";
+        static void           eval(In<"input", DictInBundle, InputValidity::Unchecked> input,
+                                   State<Int> wakes, Out<TS<Str>> out)
+        {
+            wakes.set(wakes.get() + 1);
+            CHECK(input.valid());
+            CHECK(input.modified());
+            CHECK_FALSE(input.field<"d">().valid());
+            if (wakes.get() == 2) { CHECK(input.field<"x">().value() == Int{2}); }
+            out.set(Str{"v" + std::to_string(wakes.get())});
+        }
+    };
+
+    struct ObserveCancelDictChildInBundleGraph
+    {
+        static constexpr auto name = "eval_observe_cancel_dict_child_in_bundle_graph";
+        static Port<TS<Str>>  compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<DictInBundleWakeProbe>(w, wire<CancelDictChildInBundleSeq>(w, step));
+        }
+    };
+
     struct CancelNestedDictWrites
     {
         static constexpr auto name = "eval_cancel_nested_dict_writes";
@@ -1160,6 +1448,27 @@ TEST_CASE("eval_node: TSD invalidation defers dictionary and key-set notificatio
 
     CHECK_OUTPUT(testing::eval_node<FillDictProbe>(steps), exp_dict);
     CHECK_OUTPUT(testing::eval_node<FillKeysProbe>(steps), exp_keys);
+
+    const auto touch_steps = values<Int>(1, 2, 3, 4, 5);
+    using EmptyDictProbe   = ObserveEmptyTouchDictGraph<ScalarDict>;
+    using EmptyKeysProbe   = ObserveEmptyTouchDictGraph<TSS<Int>>;
+    CHECK_OUTPUT(testing::eval_node<EmptyDictProbe>(touch_steps),
+                 values<Str>(Str{"v1"}, Str{"v2"}, Str{"v3"}, Str{"v4"}, Str{"v5"}));
+    CHECK_OUTPUT(testing::eval_node<EmptyKeysProbe>(touch_steps),
+                 values<Str>(Str{"v1"}, none, Str{"v2"}, none, Str{"v3"}));
+
+    const auto mark_steps = values<Int>(1, 2, 3, 4);
+    using MarkDictProbe   = ObserveGenericMarkDictGraph<ScalarDict>;
+    using MarkKeysProbe   = ObserveGenericMarkDictGraph<TSS<Int>>;
+    CHECK_OUTPUT(testing::eval_node<MarkDictProbe>(mark_steps),
+                 values<Str>(none, none, Str{"v1"}, Str{"i2"}));
+    CHECK_OUTPUT(testing::eval_node<MarkKeysProbe>(mark_steps),
+                 values<Str>(none, none, Str{"v1"}, Str{"i2"}));
+
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelUnsetNestedDictGraph>(values<Int>(1, 2, 3, 4)),
+                 values<Str>(Str{"v1"}, none, Str{"v2"}, Str{"v3"}));
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelDictChildInBundleGraph>(values<Int>(1, 2, 3)),
+                 values<Str>(Str{"v1"}, none, Str{"v2"}));
 }
 
 TEST_CASE("eval_node: nested TSD and TSB-of-TSD cancellation does not tick or wake consumers")

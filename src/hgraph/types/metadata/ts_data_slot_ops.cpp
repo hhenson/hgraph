@@ -771,7 +771,14 @@ namespace hgraph::ts_data_plan_factory_detail
                 prepare_delta(modified_time);
                 if (key_set_tracking_.last_modified_time == MIN_DT)
                 {
-                    record_key_set_modified(modified_time);
+                    if (key_set_cancelled_at(modified_time))
+                    {
+                        rewind_key_set_clock(modified_time);
+                    }
+                    else
+                    {
+                        record_key_set_modified(modified_time);
+                    }
                 }
                 if (tracking_.last_modified_time != modified_time)
                 {
@@ -1027,7 +1034,6 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] bool key_set_cancelled_at(DateTime modified_time) const noexcept
             {
                 return !membership_added_.any() && !membership_removed_.any() &&
-                       !explicit_empty_tick_ &&
                        (tracking_.last_empty_delta_time != modified_time ||
                         detail::DeferredTSDNotificationScope::is_deferring(tracking_, modified_time)) &&
                        prior_key_set_last_modified_time_ != MIN_DT;
@@ -1054,10 +1060,10 @@ namespace hgraph::ts_data_plan_factory_detail
             static void flush_key_set_notifications(void *raw_storage, DateTime evaluation_time)
             {
                 auto &self = *static_cast<TSDSlotStorage *>(raw_storage);
-                if (self.key_set_tracking_.observers.empty()) { return; }
                 if (self.key_set_tracking_.cleared_at(evaluation_time))
                 {
-                    if (self.prior_key_set_last_modified_time_ != MIN_DT)
+                    if (self.prior_key_set_last_modified_time_ != MIN_DT &&
+                        !self.key_set_tracking_.observers.empty())
                     {
                         self.key_set_tracking_.observers.notify_keys(evaluation_time);
                         self.key_set_tracking_.observers.notify(evaluation_time);
@@ -1065,6 +1071,13 @@ namespace hgraph::ts_data_plan_factory_detail
                     return;
                 }
                 if (self.key_set_tracking_.last_modified_time != evaluation_time) { return; }
+                if (!self.membership_added_.any() && !self.membership_removed_.any() &&
+                    self.prior_key_set_last_modified_time_ != MIN_DT)
+                {
+                    self.rewind_key_set_clock(evaluation_time);
+                    return;
+                }
+                if (self.key_set_tracking_.observers.empty()) { return; }
                 for (std::size_t slot = self.membership_added_.find_first();
                      slot != sul::dynamic_bitset<>::npos;
                      slot = self.membership_added_.find_next(slot))

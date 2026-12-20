@@ -1259,6 +1259,52 @@ def test_tsd_invalidation_defers_dict_and_key_set_notifications():
     check_sequence(int_writer, lambda v: v, int)
     check_sequence(entry_writer, lambda v: _InvalidationTestEntry(quantity=v), _InvalidationTestEntry)
 
+    # Empty republication and invalidate/touch/restore key 1 must keep key set quiet.
+    empty_dict_events = []
+    empty_key_events = []
+
+    @compute_node
+    def empty_writer(step: TS[int], _output: TSD_OUT[int, TS[int]] = None) -> TSD[int, TS[int]]:
+        if step.value == 1:
+            _output.value = {}
+        elif step.value == 2:
+            _output.invalidate()
+            _output.value = {}
+            assert _output.valid and _output.modified and not _output.key_set.modified
+        elif step.value == 3:
+            _output[1] = 10
+        elif step.value == 4:
+            _output.invalidate()
+            _output.value = {1: 20}
+            assert _output.valid and _output.modified and not _output.key_set.modified
+        elif step.value == 5:
+            _output.invalidate()
+            _output.value = {}
+            assert _output.valid and _output.modified and _output.key_set.modified
+
+    @compute_node(valid=())
+    def watch_empty_dict(value: TSD[int, TS[int]]) -> TS[str]:
+        empty_dict_events.append((value.valid, value.modified))
+        return f"v{len(empty_dict_events)}"
+
+    @compute_node(valid=())
+    def watch_empty_keys(ks: TSS[int]) -> TS[str]:
+        empty_key_events.append((ks.valid, ks.modified))
+        return f"v{len(empty_key_events)}"
+
+    @graph
+    def probe_empty_dict(step: TS[int]) -> TS[str]:
+        return watch_empty_dict(empty_writer(step))
+
+    @graph
+    def probe_empty_keys(step: TS[int]) -> TS[str]:
+        return watch_empty_keys(empty_writer(step).key_set)
+
+    assert eval_node(probe_empty_dict, [1, 2, 3, 4, 5]) == ["v1", "v2", "v3", "v4", "v5"]
+    assert eval_node(probe_empty_keys, [1, 2, 3, 4, 5]) == ["v1", None, "v2", None, "v3"]
+    assert empty_dict_events == [(True, True)] * 5
+    assert empty_key_events == [(True, True)] * 3
+
 
 def test_tsl_input_views_expose_ordered_complete_modified_and_valid_ranges():
     observations = []
