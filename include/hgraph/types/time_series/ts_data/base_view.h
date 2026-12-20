@@ -448,6 +448,8 @@ namespace hgraph
 
       private:
         friend class TSWDataMutationView;
+        friend void apply_slot_mutation_result(TSDataMutationView &mutation,
+                                               const SlotTSDataMutationResult &result);
 
         [[nodiscard]] void *mutable_data(const TSDataOps &table) const
         {

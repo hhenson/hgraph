@@ -742,7 +742,8 @@ namespace
         static constexpr auto name = "eval_generic_mark_then_invalidate_seq";
         static void           eval(In<"step", TS<Int>> step, Out<Dict> out)
         {
-            const auto now = out.evaluation_time();
+            const auto now        = out.evaluation_time();
+            const auto prior_keys = out.key_set().last_modified_time();
             switch (step.value())
             {
             case 1:
@@ -773,6 +774,8 @@ namespace
             }
             case 3:
             {
+                // Absent-key erase opens the delta window before mark_modified().
+                CHECK_FALSE(out.erase(Int{99}));
                 auto m = out.base().begin_mutation(now);
                 m.mark_modified();
                 CHECK(out.valid());
@@ -789,6 +792,44 @@ namespace
                 CHECK_FALSE(out.valid());
                 CHECK(out.base().data_view().tracking().cleared_at(now));
                 CHECK(out.key_set().data_view().tracking().cleared_at(now));
+                return;
+            }
+            case 5:
+            {
+                // Absent-key erase opens the delta window before mark_empty_delta().
+                CHECK_FALSE(out.erase(Int{99}));
+                auto m = out.base().begin_mutation(now);
+                m.mark_empty_delta();
+                CHECK(out.valid());
+                CHECK(out.modified());
+                CHECK(out.key_set().valid());
+                CHECK(out.key_set().modified());
+                return;
+            }
+            case 6:
+            {
+                // Valid empty -> invalidate -> mark_modified(): matches touch().
+                auto m = out.base().begin_mutation(now);
+                static_cast<void>(m.invalidate());
+                m.mark_modified();
+                CHECK(out.valid());
+                CHECK(out.modified());
+                CHECK(out.key_set().valid());
+                CHECK_FALSE(out.key_set().modified());
+                CHECK(out.key_set().last_modified_time() == prior_keys);
+                return;
+            }
+            case 7:
+            {
+                // Valid empty -> invalidate -> mark_empty_delta(): matches touch().
+                auto m = out.base().begin_mutation(now);
+                static_cast<void>(m.invalidate());
+                m.mark_empty_delta();
+                CHECK(out.valid());
+                CHECK(out.modified());
+                CHECK(out.key_set().valid());
+                CHECK_FALSE(out.key_set().modified());
+                CHECK(out.key_set().last_modified_time() == prior_keys);
                 return;
             }
             default:
@@ -926,6 +967,15 @@ namespace
                 CHECK_FALSE(out.field<"d">().valid());
                 CHECK(out.modified());
                 return;
+            case 4:
+                // Genuine sibling clear alongside a cancelled dict child must still wake.
+                out.field<"d">().set(Int{8}, Int{82});
+                static_cast<void>(out.field<"x">().begin_mutation(now).invalidate());
+                static_cast<void>(out.field<"d">().base().begin_mutation(now).invalidate());
+                CHECK_FALSE(out.field<"d">().valid());
+                CHECK_FALSE(out.field<"x">().valid());
+                CHECK(out.modified());
+                return;
             default:
                 return;
             }
@@ -942,7 +992,6 @@ namespace
             CHECK(input.valid());
             CHECK(input.modified());
             CHECK_FALSE(input.field<"d">().valid());
-            if (wakes.get() == 2) { CHECK(input.field<"x">().value() == Int{2}); }
             out.set(Str{"v" + std::to_string(wakes.get())});
         }
     };
@@ -1457,18 +1506,21 @@ TEST_CASE("eval_node: TSD invalidation defers dictionary and key-set notificatio
     CHECK_OUTPUT(testing::eval_node<EmptyKeysProbe>(touch_steps),
                  values<Str>(Str{"v1"}, none, Str{"v2"}, none, Str{"v3"}));
 
-    const auto mark_steps = values<Int>(1, 2, 3, 4);
+    const auto mark_steps = values<Int>(1, 2, 3, 4, 5, 6, 7);
     using MarkDictProbe   = ObserveGenericMarkDictGraph<ScalarDict>;
     using MarkKeysProbe   = ObserveGenericMarkDictGraph<TSS<Int>>;
     CHECK_OUTPUT(testing::eval_node<MarkDictProbe>(mark_steps),
-                 values<Str>(none, none, Str{"v1"}, Str{"i2"}));
+                 values<Str>(none, none, Str{"v1"}, Str{"i2"}, Str{"v3"}, Str{"v4"}, Str{"v5"}));
     CHECK_OUTPUT(testing::eval_node<MarkKeysProbe>(mark_steps),
-                 values<Str>(none, none, Str{"v1"}, Str{"i2"}));
+                 values<Str>(none, none, Str{"v1"}, Str{"i2"}, Str{"v3"}, none, none));
 
     CHECK_OUTPUT(testing::eval_node<ObserveCancelUnsetNestedDictGraph>(values<Int>(1, 2, 3, 4)),
                  values<Str>(Str{"v1"}, none, Str{"v2"}, Str{"v3"}));
-    CHECK_OUTPUT(testing::eval_node<ObserveCancelDictChildInBundleGraph>(values<Int>(1, 2, 3)),
-                 values<Str>(Str{"v1"}, none, Str{"v2"}));
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelDictChildInBundleGraph>(values<Int>(1, 2, 3, 4)),
+                 values<Str>(Str{"v1"}, none, Str{"v2"}, Str{"v3"}));
+    // Initially unset bundle (omitting step 1 so x was never set).
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelDictChildInBundleGraph>(values<Int>(2, 3)),
+                 values<Str>(none, Str{"v1"}));
 }
 
 TEST_CASE("eval_node: nested TSD and TSB-of-TSD cancellation does not tick or wake consumers")

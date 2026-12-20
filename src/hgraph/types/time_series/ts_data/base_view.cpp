@@ -540,18 +540,14 @@ namespace {
 void prepare_dict_generic_publication(TSDataMutationView &mutation,
                                       const TSDataOps &table,
                                       DateTime mutation_time) {
-  // Capture the dictionary's pre-evaluation clocks before generic stamping
-  // advances tracking_.last_modified_time to mutation_time.
+  // Capture opening validity and reconcile the key-set projection before
+  // generic stamping advances tracking_.last_modified_time, even when a delta
+  // window is already open (e.g. after invalidate() or an absent-key erase()).
   if (table.kind != TSTypeKind::TSD || table.is_target_link) {
     return;
   }
   const auto &dict_ops = static_cast<const TSDDataOps &>(table);
   if (dict_ops.touch_impl == nullptr) {
-    return;
-  }
-  if (dict_ops.structural_delta_current_impl != nullptr &&
-      dict_ops.structural_delta_current_impl(
-          dict_ops.context, mutation.mutable_data(), mutation_time)) {
     return;
   }
   static_cast<void>(
@@ -857,6 +853,8 @@ void apply_slot_mutation_result(TSDataMutationView &mutation,
   if (!result.changed || result.cancelled) {
     return;
   }
-  mutation.mark_modified();
+  // Slot mutations already opened the delta window and reconciled key-set
+  // tracking; avoid routing them through generic publication (touch_impl).
+  mutation.mark_modified(mutation.ops());
 }
 } // namespace hgraph

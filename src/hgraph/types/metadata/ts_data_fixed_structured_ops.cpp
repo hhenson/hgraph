@@ -705,7 +705,6 @@ namespace hgraph::ts_data_plan_factory_detail
                     max_child_time = child_tracking->last_modified_time;
                 }
             }
-            if (max_child_time == MIN_DT) { return false; }
             tracking->last_modified_time = max_child_time;
             return true;
         }
