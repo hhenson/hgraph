@@ -3723,13 +3723,9 @@ TEST_CASE("TSS key adapter over a TSDProxy key set relays a committed replay pas
     write(t2, second);
     const auto replayed_slot = dict.find_slot(second.view());
     thrower.throw_on_insert = replayed_slot;
-    builds.failures_remaining = 1;
-    REQUIRE_THROWS_AS(bind_tsd_proxy(view, dict, &failing_value_ops, &builds, t2), std::runtime_error);
-    // The failed build precedes the replay: nothing was delivered.
-    REQUIRE(inserts(recorder.events).empty());
-    REQUIRE(inserts(thrower.events).empty());
+    const std::vector<std::string> replayed_once{"insert:" + std::to_string(replayed_slot)};
 
-    // The retry commits the replay. The first observer's failure is the one
+    // The resume commits the replay. The first observer's failure is the one
     // that propagates, after the recorder has had its turn.
     try
     {
@@ -3740,8 +3736,15 @@ TEST_CASE("TSS key adapter over a TSDProxy key set relays a committed replay pas
     {
         REQUIRE(std::string{error.what()}.find("injected slot observer failure") != std::string::npos);
     }
-    REQUIRE(inserts(recorder.events) == std::vector<std::string>{"insert:" + std::to_string(replayed_slot)});
-    REQUIRE(inserts(thrower.events) == std::vector<std::string>{"insert:" + std::to_string(replayed_slot)});
+    CAPTURE(inserts(recorder.events), inserts(thrower.events));
+    REQUIRE(inserts(thrower.events) == replayed_once);
+    REQUIRE(inserts(recorder.events) == replayed_once);
+
+    // The retry succeeds and does not announce the committed insert again.
+    REQUIRE_NOTHROW(bind_tsd_proxy(view, dict, &failing_value_ops, &builds, t2));
+    CAPTURE(inserts(recorder.events), inserts(thrower.events));
+    REQUIRE(inserts(thrower.events) == replayed_once);
+    REQUIRE(inserts(recorder.events) == replayed_once);
     REQUIRE(view.as_dict().at(second.view()).value().checked_as<std::int32_t>() == 2);
 
     // Ordinary live delivery is unchanged: a throw stops the traversal.
