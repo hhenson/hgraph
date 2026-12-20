@@ -276,6 +276,24 @@ copying or materialising a second container. The view is read-only
 because the keys belong to the map; structural changes go through the
 map's mutable view.
 
+``key_set()`` holds exactly the keys ``keys()`` yields *for that map
+surface*. A time-series dictionary exposes more than one map surface
+over the same memory: the live map, and the delta's ``modified`` map
+(hgraph#2168). The modified map's ``key_set()`` is the set of modified
+keys, not the live key set: with two live keys and one updated,
+``keys()`` and ``key_set()`` both answer the one updated key. The
+live surface installs the dictionary's live key set. Every other
+surface installs a ``MapKeySetProjection``
+(``types/time_series/ts_data/map_key_set_projection.h``): set ops whose
+size, element access, membership, hash, copy and Python conversion read
+through the *map's own* key ops, so the two accessors cannot diverge in
+any implementation. The slot dictionary, ``TSDProxy`` and the key
+projection (``KeyAdaptingTSD``) each hold one for their modified map.
+``TSDProxy`` and the key projection bind only the live and modified
+maps as value types; they have no added or removed map binding to
+project. A new map surface must install the projection (or a set
+that reads the same keys), never the live key set.
+
 Specialised Views
 -----------------
 

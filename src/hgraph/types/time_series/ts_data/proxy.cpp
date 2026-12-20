@@ -1,4 +1,5 @@
 #include <hgraph/types/time_series/ts_data/proxy.h>
+#include <hgraph/types/time_series/ts_data/map_key_set_projection.h>
 #include <hgraph/types/time_series/ts_data/ts_labels.h>
 
 #include "collection_materialization.h"
@@ -146,11 +147,14 @@ namespace hgraph
             SetValueOps                     removed_set_value_ops{};
             MapValueOps                     value_map_ops{};
             MapValueOps                     modified_map_ops{};
+            /** The key set of the modified map: the modified keys ``keys()`` yields. */
+            MapKeySetProjection             modified_key_set{modified_map_ops};
             IndexedValueOps                 delta_bundle_ops{};
             TSRoleTypeRef                 element_type{};
             TSRoleTypeRef                 key_set_type{};
             TypeRole                         role{TypeRole::Invalid};
             ValueTypeRef key_set_value_binding{nullptr};
+            ValueTypeRef modified_key_set_binding{nullptr};
             ValueTypeRef added_set_binding{nullptr};
             ValueTypeRef removed_set_binding{nullptr};
             ValueTypeRef modified_map_binding{nullptr};
@@ -358,6 +362,7 @@ namespace hgraph
                 layout.canonical_delta_binding = ts_data_detail::canonical_delta_binding_for(*schema);
 
                 key_set_value_binding = intern_value_type(*set_schema, *plan, key_set_value_ops);
+                modified_key_set_binding = intern_value_type(*set_schema, *plan, modified_key_set.set_ops());
                 key_set_layout.key_binding             = layout.key_binding;
                 key_set_layout.value_binding           = key_set_value_binding;
                 key_set_layout.value_offset            = layout.value_offset;
@@ -422,7 +427,7 @@ namespace hgraph
                     &map_key_range<Surface>,
                     &map_value_range<Surface>,
                     &map_kv_range<Surface>,
-                    &map_key_set,
+                    &map_key_set<Surface>,
                     &map_value_view_at<Surface>,
                 };
                 ops.owning_type_impl      = &canonical_value_binding;
@@ -1397,9 +1402,17 @@ namespace hgraph
                 };
             }
 
+            /** The set of the surface's own keys: ``key_set()`` holds what ``keys()`` yields.
+                Only the live and modified maps are bound as value types. */
+            template <TSDProxyMapSurface Surface>
             [[nodiscard]] static SetView map_key_set(const void *context, ValueTypeRef, const void *memory)
             {
-                return ValueView{ctx(context)->key_set_value_binding, memory}.as_set();
+                static_assert(Surface == TSDProxyMapSurface::Live || Surface == TSDProxyMapSurface::Modified,
+                              "TSDProxy binds only the live and modified maps as value types");
+                const auto *state = ctx(context);
+                return ValueView{Surface == TSDProxyMapSurface::Live ? state->key_set_value_binding
+                                                                     : state->modified_key_set_binding,
+                                 memory}.as_set();
             }
 
             [[nodiscard]] static std::size_t delta_size(const void *, const void *) noexcept

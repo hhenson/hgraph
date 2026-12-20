@@ -8,6 +8,7 @@
 #include <hgraph/python/bridge_state.h>
 #include <hgraph/python/conversion.h>
 #include <hgraph/types/metadata/ts_value_type_meta_data.h>
+#include <hgraph/types/time_series/ts_data/map_key_set_projection.h>
 #include <hgraph/types/time_series/ts_data/ops.h>
 #include <hgraph/types/value/value.h>
 #include <hgraph/types/value/value_hash.h>
@@ -713,6 +714,14 @@ namespace hgraph::python_bridge
             return result;
         }
 
+        [[nodiscard]] nb::object map_key_set_projection_to_python(const void *context, const void *memory)
+        {
+            const auto &map = static_cast<const MapKeySetProjection *>(context)->map_ops();
+            nb::set     result;
+            for (const auto key : map.make_keys_range(map.context, memory)) { result.add(to_python(key.binding(), key.data())); }
+            return result;
+        }
+
         [[nodiscard]] nb::object tsd_dict_delta_to_python(const void *context, const void *memory)
         {
             nb::dict result;
@@ -1031,7 +1040,8 @@ namespace hgraph::python_bridge
         section.tsd_to_python                              = &to_python_slot<&tsd_to_python<ValueForm::Value>>;
         section.tsd_delta_to_python                        = &ts_delta_to_python_slot<&tsd_delta_to_python>;
         section.tsd_map_key_set_to_python                  = &to_python_slot<&tsd_map_key_set_to_python>;
-        section.tsd_dict_delta_to_python                   = &to_python_slot<&tsd_dict_delta_to_python>;
+        section.map_key_set_projection_to_python           = &to_python_slot<&map_key_set_projection_to_python>;
+        section.tsd_dict_delta_to_python                 = &to_python_slot<&tsd_dict_delta_to_python>;
         section.tsd_map_live_to_python                     = &to_python_slot<&tsd_map_to_python<seams::MapSurface::live>>;
         section.tsd_map_modified_to_python                 = &to_python_slot<&tsd_map_to_python<seams::MapSurface::modified>>;
         section.proxy_dict_to_python                       = &to_python_slot<&proxy_dict_to_python<ValueForm::Value>>;
