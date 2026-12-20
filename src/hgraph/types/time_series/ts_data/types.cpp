@@ -1130,7 +1130,7 @@ namespace hgraph
                 // have become vacant again; update its enclosing slot's value
                 // flags while preserving the list's own wake.
                 auto &state = *table.mutable_tracking_impl(table.context, memory);
-                if (state.parent.has_ts_data_parent())
+                if (state.last_modified_time == mutation_time && state.parent.has_ts_data_parent())
                 {
                     const bool was_vacant = state.last_empty_delta_time == mutation_time;
                     const bool vacant     = !table.has_current_value_impl(table.context, memory);

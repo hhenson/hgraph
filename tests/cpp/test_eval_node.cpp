@@ -1173,7 +1173,30 @@ namespace
                     CHECK_FALSE(outer.slot_added(slot5));
                     CHECK(outer.slot_modified(slot5));
                     CHECK_FALSE(outer.slot_removed(slot5));
+                    CHECK_FALSE(outer.key_set().modified(now));
                 }
+                return;
+            }
+            case 6:
+            {
+                // Cancelling position 0 after TSLOutputView::resize() has already
+                // stamped both the vacant list and the enclosing dictionary.
+                auto slot_out = out.base().as_dict().at(Value{Int{5}}.view());
+                slot_out.as_list().resize(3);
+                auto slot_view = slot_out.data_view();
+                auto elem0     = slot_view.as_list().at(0);
+                elem0.as_dict().begin_mutation(now).set(Value{Int{8}}.view(), Value{Int{83}}.view());
+                static_cast<void>(elem0.begin_mutation(now).invalidate());
+                CHECK_FALSE(elem0.has_current_value());
+                CHECK_FALSE(slot_view.has_current_value());
+                CHECK(slot_view.as_list().size() == 3);
+                CHECK(out.modified());
+                const auto outer = out.base().as_dict().data_view();
+                const auto slot5 = outer.find_slot(Value{Int{5}}.view());
+                CHECK_FALSE(outer.slot_added(slot5));
+                CHECK(outer.slot_modified(slot5));
+                CHECK_FALSE(outer.slot_removed(slot5));
+                CHECK_FALSE(outer.key_set().modified(now));
                 return;
             }
             default:
@@ -1199,6 +1222,11 @@ namespace
                 if (wakes.get() == 1)
                 {
                     CHECK_FALSE(slot_view.has_current_value());
+                    CHECK(slot_view.as_list().size() == 2);
+                    CHECK_FALSE(dict.slot_added(slot5));
+                    CHECK_FALSE(dict.slot_modified(slot5));
+                    CHECK_FALSE(dict.slot_removed(slot5));
+                    CHECK(dict.key_set().modified(input.evaluation_time()));
                 }
                 else if (wakes.get() == 2)
                 {
@@ -1206,12 +1234,17 @@ namespace
                     CHECK(slot_view.as_list().size() == 3);
                     CHECK_FALSE(dict.slot_added(slot5));
                     CHECK(dict.slot_modified(slot5));
+                    CHECK_FALSE(dict.slot_removed(slot5));
+                    CHECK_FALSE(dict.key_set().modified(input.evaluation_time()));
                 }
                 else if (wakes.get() == 3)
                 {
                     CHECK(slot_view.has_current_value());
+                    CHECK(slot_view.as_list().size() == 3);
                     CHECK(dict.slot_added(slot5));
                     CHECK(dict.slot_modified(slot5));
+                    CHECK_FALSE(dict.slot_removed(slot5));
+                    CHECK_FALSE(dict.key_set().modified(input.evaluation_time()));
                 }
             }
             else
@@ -1224,24 +1257,38 @@ namespace
                 {
                     CHECK(dict.slot_added(slot5));
                     CHECK(dict.slot_modified(slot5));
+                    CHECK_FALSE(dict.slot_removed(slot5));
                     CHECK(dict.at_slot(slot5).has_current_value());
                 }
                 else if (wakes.get() == 4)
                 {
                     auto slot_view = dict.at_slot(slot5);
                     CHECK(slot_view.as_list().size() == 3);
+                    CHECK(slot_view.has_current_value());
+                    CHECK_FALSE(dict.slot_added(slot5));
+                    CHECK(dict.slot_modified(slot5));
+                    CHECK_FALSE(dict.slot_removed(slot5));
+                    CHECK_FALSE(dict.key_set().modified(input.evaluation_time()));
                 }
             }
             out.set(Str{"v" + std::to_string(wakes.get())});
         }
     };
 
-    template <bool VacantResizeFirst = false> struct ObserveCancelDynamicListInDictGraph
+    template <typename Observed, bool VacantResizeFirst = false> struct ObserveCancelDynamicListInDictGraph
     {
         static constexpr auto name = "eval_observe_cancel_dynamic_list_in_dict_graph";
         static Port<TS<Str>>  compose(Wiring &w, Port<TS<Int>> step)
         {
-            return wire<DynamicListInDictWakeProbe<VacantResizeFirst>>(w, wire<CancelDynamicListInDictSeq>(w, step));
+            const auto dict = wire<CancelDynamicListInDictSeq>(w, step);
+            if constexpr (std::same_as<Observed, DictOfDynamicLists>)
+            {
+                return wire<DynamicListInDictWakeProbe<VacantResizeFirst>>(w, dict);
+            }
+            else
+            {
+                return wire<InvalidateWakeProbe<Observed>>(w, wire<stdlib::keys_>(w, dict).template as<TSS<Int>>());
+            }
         }
     };
 
@@ -1763,10 +1810,22 @@ TEST_CASE("eval_node: TSD invalidation defers dictionary and key-set notificatio
                  values<Str>(none, Str{"v1"}));
     CHECK_OUTPUT(testing::eval_node<ObserveCancelBundleInDictGraph>(values<Int>(1, 2, 3)),
                  values<Str>(Str{"v1"}, none, Str{"v2"}));
-    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListInDictGraph<false>>(values<Int>(1, 2, 3, 4, 5)),
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListInDictGraph<DictOfDynamicLists, false>>(
+                     values<Int>(1, 2, 3, 4, 5)),
                  values<Str>(Str{"v1"}, none, Str{"v2"}, Str{"v3"}, Str{"v4"}));
-    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListInDictGraph<true>>(values<Int>(1, 5, 3)),
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListInDictGraph<TSS<Int>, false>>(
+                     values<Int>(1, 2, 3, 4, 5)),
+                 values<Str>(Str{"v1"}, none, none, none, none));
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListInDictGraph<DictOfDynamicLists, true>>(
+                     values<Int>(1, 5, 3)),
                  values<Str>(Str{"v1"}, Str{"v2"}, Str{"v3"}));
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListInDictGraph<TSS<Int>, true>>(values<Int>(1, 5, 3)),
+                 values<Str>(Str{"v1"}, none, none));
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListInDictGraph<DictOfDynamicLists, true>>(
+                     values<Int>(1, 6, 3)),
+                 values<Str>(Str{"v1"}, Str{"v2"}, Str{"v3"}));
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListInDictGraph<TSS<Int>, true>>(values<Int>(1, 6, 3)),
+                 values<Str>(Str{"v1"}, none, none));
 }
 
 TEST_CASE("eval_node: nested TSD and TSB-of-TSD cancellation does not tick or wake consumers")
