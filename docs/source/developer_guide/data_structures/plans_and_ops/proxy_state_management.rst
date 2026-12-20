@@ -576,7 +576,8 @@ insert dispatch, the upstream build has already committed. The upstream
 snapshot records that step as live and the downstream proxy retries its own
 build without a second upstream insert. A committed replay finishes the
 remaining callbacks before propagating the first exception. Proxies and key
-adapters forwarding that same insert preserve this rule. Ordinary live
+adapters, both the TSD and the TSS key-set relay, forward that same insert
+through ``SlotInsertDispatch::forward`` to preserve this rule (hgraph#2182). Ordinary live
 inserts still stop at the first exception. Release from callbacks other than
 a live fresh insert is tracked in hgraph#2176.
 
