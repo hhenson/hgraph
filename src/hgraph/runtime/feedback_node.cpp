@@ -12,6 +12,8 @@
 #include <hgraph/types/value/value_view.h>
 #include <hgraph/util/date_time.h>
 
+#include "../types/metadata/detail/window_change.h"
+
 #include <array>
 #include <cstring>
 #include <stdexcept>
@@ -183,6 +185,11 @@ namespace hgraph
             apply_delta(view.output(evaluation_time), view.state());
         }
 
+        void evaluate_window_feedback_source(const NodeView &view, DateTime evaluation_time)
+        {
+            ts_data_detail::apply_window_feedback_delta(view.output(evaluation_time), view.state());
+        }
+
         /**
          * Node-private runtime cache of the feedback sink (planned as the
          * ``runtime_cache`` component). The sink's ``ts_self`` input is wired
@@ -311,6 +318,24 @@ namespace hgraph
             }
         }
 
+        template <bool ReplicateWindows>
+        [[nodiscard]] bool store_feedback_delta(const NodeView &source, const TSInputView &input,
+                                                FeedbackSinkCache *cache)
+        {
+            if constexpr (ReplicateWindows)
+            {
+                auto change = ts_data_detail::capture_window_feedback_delta(input);
+                if (!change.has_value()) { return false; }
+                source.replace_state(std::move(change));
+            }
+            else if (cache == nullptr || !try_copy_native_feedback_delta(source, input, *cache))
+            {
+                copy_feedback_delta(source, input);
+            }
+            return true;
+        }
+
+        template <bool ReplicateWindows>
         void evaluate_feedback_sink(const NodeView &view, DateTime evaluation_time)
         {
             auto root = view.input(evaluation_time);
@@ -326,11 +351,10 @@ namespace hgraph
                         return bundle[0];
                     }();
                     const NodeView source_node = graph->view().node_at(cache->source_index);
-                    if (!try_copy_native_feedback_delta(source_node, ts, *cache))
+                    if (store_feedback_delta<ReplicateWindows>(source_node, ts, cache))
                     {
-                        copy_feedback_delta(source_node, ts);
+                        graph->schedule_node(cache->source_index, evaluation_time + MIN_TD);
                     }
-                    graph->schedule_node(cache->source_index, evaluation_time + MIN_TD);
                     return;
                 }
             }
@@ -338,7 +362,7 @@ namespace hgraph
             auto     bundle      = root.as_bundle();
             auto     ts          = bundle[0];
             NodeView source_node = resolve_feedback_source(bundle[1]);
-            copy_feedback_delta(source_node, ts);
+            if (!store_feedback_delta<ReplicateWindows>(source_node, ts, nullptr)) { return; }
 
             GraphValue *graph = source_node.graph_value();
             if (graph == nullptr)
@@ -385,7 +409,8 @@ namespace hgraph
         NodeCallbacks callbacks;
         callbacks.start    = has_initial_delta ? &start_feedback_source_with_initial_delta_cached
                                                : &start_feedback_source;
-        callbacks.evaluate = &evaluate_feedback_source;
+        callbacks.evaluate = output_schema.contains_window() ? &evaluate_window_feedback_source
+                                                               : &evaluate_feedback_source;
         callbacks.stop     = &stop_feedback_source;
 
         const std::array cache_field{NodeStorageField{
@@ -414,7 +439,7 @@ namespace hgraph
 
         NodeCallbacks callbacks;
         callbacks.start    = &start_feedback_sink;
-        callbacks.evaluate = &evaluate_feedback_sink;
+        callbacks.evaluate = schema.contains_window() ? &evaluate_feedback_sink<true> : &evaluate_feedback_sink<false>;
         callbacks.stop     = &stop_feedback_sink;
 
         const std::array cache_field{NodeStorageField{
