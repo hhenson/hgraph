@@ -163,6 +163,7 @@ namespace hgraph
         friend class TSDProxySlotSync;
         struct SourceChildNotifier;
         void subscribe_source_child(std::size_t slot);
+        void subscribe_source_child(std::size_t slot, const TSDataView &source_child);
 
         /** Source slot lifecycle callbacks, invoked by ``TSDProxySlotSync``. */
         void on_slot_capacity(std::size_t old_capacity, std::size_t new_capacity);
