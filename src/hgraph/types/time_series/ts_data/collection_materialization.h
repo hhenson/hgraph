@@ -1,11 +1,21 @@
 #pragma once
 
 #include <hgraph/types/time_series/ts_data/key_adapter.h>
+#include <hgraph/types/time_series/ts_data/window_view.h>
 #include <hgraph/types/value/bundle_builder.h>
 #include <hgraph/types/value/value_builder.h>
 
 namespace hgraph::detail
 {
+    inline bool dictionary_child_has_public_delta(const TSDataView &child, DateTime time)
+    {
+        if (child.ops().kind != TSTypeKind::TSW) { return true; }
+
+        // Quiet expiry and sampled history still participate in canonical capture.
+        const auto window = child.as_window();
+        return window.delta_value(time).has_value() || window.cleared(time);
+    }
+
     // A forwarding child can select its representation at read time. Use
     // its typed accessors for both live and sampled reads. Ordinary slots
     // retain the physical handle so a borrowed view still owns no payload.
@@ -21,8 +31,7 @@ namespace hgraph::detail
         }
         else
         {
-            // A window's public delta is its arrival. A dictionary carries
-            // the canonical window change, including removals and clears.
+            // A dictionary carries the full window change for each published child.
             if (ops.kind == TSTypeKind::TSW)
             {
                 const auto &window = static_cast<const TSWDataOps &>(ops);

@@ -805,7 +805,7 @@ namespace hgraph::python_bridge
                  slot < seams::proxy_slot_capacity(memory);
                  slot = seams::proxy_next_map_slot<seams::ProxyMapSurface::modified>(context, memory, slot + 1))
             {
-                if (!seams::proxy_slot_modified(context, memory, slot) || !seams::proxy_has_child(memory, slot)) { continue; }
+                if (!seams::proxy_slot_in_map_surface<seams::ProxyMapSurface::modified>(context, memory, slot)) { continue; }
                 const auto  key   = seams::proxy_key_at_slot(memory, slot);
                 const auto *child = seams::proxy_child_at_slot(memory, slot);
                 nb::object  delta = published_child_delta(child_ops, child, evaluation_time);
@@ -952,7 +952,7 @@ namespace hgraph::python_bridge
             nb::dict modified;
             for (std::size_t slot = 0; slot < seams::key_adapter_dict_slot_capacity(memory); ++slot)
             {
-                if (!seams::key_adapter_dict_slot_modified(memory, slot)) { continue; }
+                if (!seams::key_adapter_dict_slot_in_modified_map(context, memory, slot)) { continue; }
                 const auto child = seams::key_adapter_dict_child_at_slot(memory, slot);
                 nb::object delta = published_child_delta(child.ops(), child.data(), evaluation_time);
                 if (delta.is_valid())

@@ -407,6 +407,11 @@ for all values that left. C++ nodes can iterate ``removed_values()`` and
 ``removed_value_times()`` in parallel, or keep an owned change with
 ``capture_delta(input)``.
 
+A dictionary of windows can tick with an empty ``delta_value``. Expiry alone
+or sampling held history leaves the window key out of the dictionary delta.
+Arrivals and explicit clears include the key. The child window's change
+still records its departures on that cycle.
+
 A completed root step keeps its removals readable while the caller inspects
 it, including after a same-time continuation. The next accepted evaluation
 at a later time releases that payload, even for a quiet window. A caller

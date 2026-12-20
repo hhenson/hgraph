@@ -151,7 +151,6 @@ namespace hgraph::ts_data_seams
     /** Both read the bound source and throw when the proxy is unbound. */
     [[nodiscard]] std::size_t proxy_slot_capacity(const void *memory);
     [[nodiscard]] bool proxy_slot_live(const void *memory, std::size_t slot);
-    [[nodiscard]] bool proxy_slot_modified(const void *context, const void *memory, std::size_t slot);
     [[nodiscard]] bool proxy_has_child(const void *memory, std::size_t slot) noexcept;
     [[nodiscard]] const void *proxy_child_at_slot(const void *memory, std::size_t slot);
     [[nodiscard]] ValueView proxy_key_at_slot(const void *memory, std::size_t slot);
@@ -185,7 +184,7 @@ namespace hgraph::ts_data_seams
     [[nodiscard]] ValueTypeRef key_adapter_dict_modified_binding(const void *context) noexcept;
     [[nodiscard]] std::size_t key_adapter_dict_slot_capacity(const void *memory);
     [[nodiscard]] bool key_adapter_dict_slot_live(const void *memory, std::size_t slot);
-    [[nodiscard]] bool key_adapter_dict_slot_modified(const void *memory, std::size_t slot);
+    [[nodiscard]] bool key_adapter_dict_slot_in_modified_map(const void *context, const void *memory, std::size_t slot);
     [[nodiscard]] ValueView key_adapter_dict_key_at_slot(const void *context, const void *memory, std::size_t slot);
     [[nodiscard]] TSDataView key_adapter_dict_child_at_slot(const void *memory, std::size_t slot);
     template <SetSurface Surface>

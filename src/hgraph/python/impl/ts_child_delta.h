@@ -8,8 +8,8 @@ namespace hgraph::python_bridge
     [[nodiscard]] bool exporting_output_delta() noexcept;
 
     /** An absent handle means the child has no public update. A valid child
-        that changed this cycle can explicitly project Python None, for example
-        when a window loses its last sample without adding another. */
+        that changed this cycle can explicitly project Python None. The
+        enclosing collection selects which children publish a delta. */
     inline nb::object published_child_delta(const TSDataOps &ops, const void *child, DateTime now)
     {
         auto result = take(ops.delta_to_python_impl(ops.context, child, now));
