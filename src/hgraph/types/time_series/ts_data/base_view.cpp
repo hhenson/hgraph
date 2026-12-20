@@ -672,6 +672,17 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
   // Child clears and this value's own dispatch run synchronous observers.
   // Nothing below reads this value once one of them has destroyed it.
   ClearLivenessProbe probe{state.observers};
+
+  // A dictionary records an in-place clear against the slot's prior
+  // publication, before the children below withdraw it: a fixed list has no
+  // value once its elements clear. REF slots report the cleared designation.
+  const auto parent_type = state.parent.parent_storage_type();
+  const bool dictionary_slot = parent_type && parent_type.ops_ref().kind == TSTypeKind::TSD &&
+                               table.kind != TSTypeKind::REF;
+  auto *const parent = const_cast<void *>(state.parent.parent_data());
+  bool recorded = dictionary_slot && was_valid &&
+                  detail::record_live_child_modified(parent_type.ops_ref(), parent, state.parent.child_id, now);
+
   bool child_clear_pending = false;
   if (const auto *ownership = table.ownership_ops; ownership != nullptr) {
     // Every owner publishes its own clear below. Descendant edits must
@@ -713,22 +724,18 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
   // once for any child clears kept local above, even without a current value.
   if (!was_valid && !drop_extent && !child_clear_pending) { return false; }
 
-  // A dictionary records an in-place invalidation against the slot's prior
-  // publication. REF slots already report the cleared designation instead.
-  const auto parent_type = state.parent.parent_storage_type();
-  const bool record_slot_first = parent_type && parent_type.ops_ref().kind == TSTypeKind::TSD &&
-                                 table.kind != TSTypeKind::REF;
-  auto *const parent = const_cast<void *>(state.parent.parent_data());
-  const bool recorded = record_slot_first && detail::record_live_child_modified(
-      parent_type.ops_ref(), parent, state.parent.child_id, now);
-
   // A synchronous follower can cache a containing list's delta on the
   // first wake. Both the producer and its owner must publish the final state.
   state.last_modified_time = MIN_DT;
   state.last_empty_delta_time = !table.is_target_link ? now : MIN_DT;
+  // A vacant list slot only drops its extent, which the dictionary reads
+  // from the clear itself.
+  if (dictionary_slot && !was_valid) {
+    recorded = detail::record_live_child_modified(parent_type.ops_ref(), parent, state.parent.child_id, now);
+  }
   state.observers.notify(now);
   if (probe.destroyed()) { return true; }
-  if (record_slot_first) {
+  if (dictionary_slot) {
     if (recorded && parent != clearing_parent && state.parent.parent_data() == parent) {
       detail::publish_recorded_child_modified(parent_type.ops_ref(), parent, now);
     }

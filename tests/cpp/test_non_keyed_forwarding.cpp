@@ -16,7 +16,6 @@
 #include <iostream>
 #include <optional>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -766,10 +765,8 @@ namespace
                 REQUIRE(retained.contains(key.view()));
                 CHECK_FALSE(retained.key_set().modified());
                 CHECK_FALSE(retained.at(key.view()).valid());
-                if constexpr (std::is_same_v<Child, N>) {
-                    // A relay needs the changed slot to withdraw the value at a retained key.
-                    CHECK(retained.slot_modified(retained.find_slot(key.view())));
-                }
+                // A relay needs the changed slot to withdraw the value at a retained key.
+                CHECK(retained.slot_modified(retained.find_slot(key.view())));
             }
             SECTION("clear the dictionary")
             {
