@@ -1035,11 +1035,14 @@ Window TSData
 
 ``TSW<T>`` stores the current rolling window and exposes a scalar delta:
 the element pushed at the current evaluation time. The value schema is
-still list-shaped:
+the dynamic list of the live samples, ``List<T, 0>``, for both kinds:
 
-- tick-count windows expose ``List<T, period>``;
-- duration windows expose ``List<T, 0>`` because the number of elements
-  in the time range depends on tick rate.
+- a tick-count window holds between zero and ``period`` samples, so it is
+  shorter than its period until it fills;
+- a duration window holds as many as its time range covers, which depends
+  on tick rate.
+
+The period and range stay on the time-series schema (hgraph#2163).
 
 The TSData plan has a window storage component plus the common tracking
 stamp. On an ordinary edit, ``delta_value(t)`` exposes the current arrival.
@@ -1108,8 +1111,11 @@ The exposed order remains oldest-to-newest:
 
 ``all_valid()`` for this model is ``size() >= min_period``. The
 ``value()`` view is bound to custom list ops over the window component,
-so ``value().as_list()`` has the documented list schema while reading
-directly from the cyclic storage.
+so ``value().as_list()`` has the documented dynamic list schema while
+reading directly from the cyclic storage. Its length is the live window
+size, and copying it into a ``Value`` gives the canonical dynamic list of
+the same samples, never padded to the period: the borrowed view and the
+copy agree on length, equality and hash (hgraph#2163).
 
 For a duration ``TSW<T, time_range, min_time_range>``, the window is a
 queue paired with per-element timestamps. Before each push, elements

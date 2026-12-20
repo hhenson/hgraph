@@ -161,12 +161,14 @@ TEST_CASE("ts_schemas: TSW<T> has retained values, a structured delta and scalar
     {
         const auto *win = registry.tsw(double_meta, /*period=*/10, /*min_period=*/3);
 
-        // value_schema = List<double, 10>
-        const auto *expected_value = registry.list(double_meta, 10);
+        // value_schema = List<double>: the live samples, at most the
+        // period of them (hgraph#2163). The period stays on the TS schema.
+        const auto *expected_value = registry.list(double_meta);
         REQUIRE(win->value_schema == expected_value);
         REQUIRE(win->value_schema->value_kind() == ValueTypeKind::List);
         REQUIRE(win->value_schema->element_type == double_meta);
-        REQUIRE(win->value_schema->fixed_size == 10);
+        REQUIRE_FALSE(win->value_schema->is_fixed_size());
+        REQUIRE(win->period() == 10);
 
         const auto *sample = registry.un_named_bundle({
             {"value", double_meta}, {"time", registry.register_scalar<DateTime>("datetime")}});

@@ -265,8 +265,12 @@ namespace hgraph
                            scalar_pattern_match(pattern.scalar, value_schema->key_type, map) &&
                            value_schema_matches_ts_pattern(pattern.children[0], value_schema->element_type, map);
                 case TypePattern::Kind::TSW:
+                    // Every window's value is the dynamic list of its live
+                    // samples (hgraph#2163), so a window parameter accepts a
+                    // dynamic list or variadic tuple of its element type and
+                    // refuses a fixed-extent list here rather than at wiring.
                     return value_schema->value_kind() == ValueTypeKind::List &&
-                           pattern.fixed_size == value_schema->fixed_size &&
+                           !value_schema->is_fixed_size() &&
                            scalar_pattern_match(pattern.scalar, value_schema->element_type, map);
                 case TypePattern::Kind::TSB:
                     if (value_schema->value_kind() != ValueTypeKind::Bundle ||
