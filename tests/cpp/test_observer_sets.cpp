@@ -489,6 +489,8 @@ TEST_CASE("TSData write dispatch allows its observers to change subscriptions", 
     CHECK(sibling.calls == 0);
     CHECK(added.calls == 1);
     CHECK(root.calls == 2);
-    out.view(next).as_dict().at(key.view()).unsubscribe(&added);
-    out.view(next).unsubscribe(&root);
+    auto next_view = out.view(next);
+    auto next_dict = next_view.as_dict();
+    next_dict.at(key.view()).unsubscribe(&added);
+    next_view.unsubscribe(&root);
 }
