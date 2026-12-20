@@ -249,15 +249,6 @@ fingerprinted.
   which is why they went unreported through the whole #819 campaign; the
   template now carries a ``timedelta`` input type and both spellings are
   pinned in the corpus.
-- **Field-name quoting of a TSB's text** (issue #2217). An un-named bundle
-  renders as the dictionary it stands for, ``{'a': 1, 'b': 'x'}``, with its
-  field names quoted, in the borrowed time-series value, the TSB input's value
-  projection and the value-layer bundle (``composite_value_to_string``), so a
-  detached copy quotes its names as its source does. This pins the quoting
-  only, not full text parity: a field that holds no value is written
-  ``<null>`` by the borrowed formatter and ``<unset>`` by the value-layer
-  one, so a partly populated bundle can read differently after detachment. A
-  *named* bundle scalar keeps its type name, ``Pair(a=1, b='x')``.
 - **``format_`` and ``print_`` of a whole TSD.** Same cause, one level up:
   released hgraph formats the TSD's scalar value, which is a ``frozendict``,
   so the placeholder fills with ``frozendict.frozendict({'a': 1})``. This
