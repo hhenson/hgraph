@@ -206,6 +206,20 @@ into a separate directory and checks its distribution version and the
 the core wheels ship that generated header. Extension wheels consume the core
 SDK, and source distributions contain no generated SDK.
 
+Each extension publisher downloads its own ``<package>-distribution-*`` set
+and runs the same two-sided check with
+``tools/verify_extension_distribution.py``. Before restamping, the set must be
+exactly one source archive and one ``cp312-abi3`` wheel per release platform
+(Linux manylinux, macOS arm64, Windows), all named ``hgraph-<extension>`` at
+``0.0.0`` in their filenames, wheel ``METADATA`` and ``WHEEL`` tags,
+``PKG-INFO`` and ``pyproject.toml``. A missing platform, a duplicate platform,
+a stale version, another package's artifact or any other file fails the job
+before a file is rewritten. After restamping, the same check runs against the
+tag and must pass before the PyPI publish step. ``restamp_distribution.py``
+also refuses any set in which two inputs (for example synthetic ``0.0.0`` and
+``0.9.35`` builds of one wheel) would become the same tagged filename, so one
+cannot silently replace the other.
+
 The CMake ``project(VERSION)`` declarations identify the native API line.
 The release's numeric core may not predate any native API version.
 ``pyproject.toml`` therefore uses ``0.0.0`` as an explicit untagged-artifact
