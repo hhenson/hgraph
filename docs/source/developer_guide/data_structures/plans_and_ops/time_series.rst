@@ -123,7 +123,19 @@ TSW intentionally uses ``all_valid`` for minimum-window readiness instead.
     a callback may destroy or move the set it is being notified from
     (hgraph#2064). ``clear`` (and so destruction) during a pass detaches the
     vector, which the outermost pass then frees; a move hands it, and its
-    deferred compaction, to the new owner. Producer invalidation
+    deferred compaction, to the new owner. A value cleared in place
+    (``TSDataMutationView::invalidate``) wakes its observers synchronously,
+    and one may erase the dictionary slot holding the value, directly or
+    through an enclosing slot, or destroy its root output. Destruction
+    invalidates the set before the storage goes
+    (``invalidate_owned_ts_data_tree``, ``~TSOutput``), so each level of the
+    clear holds a stack probe in its own set (``ClearLivenessProbe``); once it
+    receives ``source_invalidated`` the clear reads nothing more of that
+    level, neither its remaining children nor its parent link (hgraph#2220).
+    A container publishing a child's edit finishes its bookkeeping before it
+    notifies, then passes the edit on through a copy of its parent link, so
+    a dictionary whose slot its observer erased refuses it through
+    ``child_alive_at``. Producer invalidation
     is a distinct detached traversal: the set reports only registrations made
     during the pass (it is ``empty()`` when callbacks start), callbacks receive
     ``source_invalidated``, and the detached storage is reclaimed after the

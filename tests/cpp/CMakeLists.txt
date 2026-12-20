@@ -358,6 +358,7 @@ hgraph_add_test_objects(hgraph_value_test_objects
     test_mutable_map.cpp
     test_mutable_set.cpp
     test_observer_sets.cpp
+    test_ts_data_clear_lifetime.cpp
     test_optional_value.cpp
     test_plan_factories.cpp
     test_runtime_value_view.cpp

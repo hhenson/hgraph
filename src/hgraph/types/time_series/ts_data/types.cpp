@@ -858,24 +858,43 @@ namespace hgraph
         }
     }  // namespace detail
 
+    namespace
+    {
+        /** Advance ``tracking``'s clock as ``record_modified`` does, without
+            waking its observers. */
+        [[nodiscard]] bool stamp_modified(TSDataTracking &tracking, DateTime modified_time)
+        {
+            if (modified_time == MIN_DT) { throw std::invalid_argument("TSDataTracking requires a concrete evaluation time"); }
+            // Delta clocks are monotonic. A record carrying an older time (e.g. a
+            // freshly bound link replaying its source's historical timestamp)
+            // must not rewind state already recorded this cycle, nor re-notify
+            // observers with a stale time. A quiet plain-bind sync at the same
+            // timestamp still owes one real notification when a tick arrives.
+            const bool pending_quiet = modified_time == tracking.last_modified_time &&
+                                       tracking.last_empty_delta_time == TSDataTracking::quiet_modified_sentinel;
+            if (modified_time <= tracking.last_modified_time && !pending_quiet) { return false; }
+
+            tracking.last_modified_time = modified_time;
+            if (tracking.last_empty_delta_time == TSDataTracking::quiet_modified_sentinel)
+            {
+                tracking.last_empty_delta_time = MIN_DT;
+            }
+            return true;
+        }
+
+        void dispatch_modified(TSDataTracking &tracking, DateTime modified_time)
+        {
+            if (!detail::DeferredTSDNotificationScope::try_defer_tracking(tracking, modified_time))
+            {
+                tracking.observers.notify(modified_time);
+            }
+        }
+    }  // namespace
+
     bool TSDataTracking::record_modified(DateTime modified_time)
     {
-        if (modified_time == MIN_DT) { throw std::invalid_argument("TSDataTracking requires a concrete evaluation time"); }
-        // Delta clocks are monotonic. A record carrying an older time (e.g. a
-        // freshly bound link replaying its source's historical timestamp)
-        // must not rewind state already recorded this cycle, nor re-notify
-        // observers with a stale time. A quiet plain-bind sync at the same
-        // timestamp still owes one real notification when a tick arrives.
-        const bool pending_quiet =
-            modified_time == last_modified_time && last_empty_delta_time == quiet_modified_sentinel;
-        if (modified_time <= last_modified_time && !pending_quiet) { return false; }
-
-        last_modified_time = modified_time;
-        if (last_empty_delta_time == quiet_modified_sentinel) { last_empty_delta_time = MIN_DT; }
-        if (!detail::DeferredTSDNotificationScope::try_defer_tracking(*this, modified_time))
-        {
-            observers.notify(modified_time);
-        }
+        if (!stamp_modified(*this, modified_time)) { return false; }
+        dispatch_modified(*this, modified_time);
         return true;
     }
 
@@ -1010,8 +1029,9 @@ namespace hgraph
     void detail::publish_recorded_child_modified(const TSDataOps &table, void *memory, DateTime mutation_time)
     {
         auto &state = *table.mutable_tracking_impl(table.context, memory);
-        bool notify_parent = state.record_modified(mutation_time);
-        if (notify_parent && table.kind == TSTypeKind::TSD)
+        const bool stamped = stamp_modified(state, mutation_time);
+        bool notify_parent = stamped;
+        if (stamped && table.kind == TSTypeKind::TSD)
         {
             detail::DeferredTSDNotificationScope::sync_modified_writer(state, mutation_time);
         }
@@ -1025,7 +1045,13 @@ namespace hgraph
                 notify_parent = true;
             }
         }
-        if (notify_parent) { state.parent.notify_child_modified(mutation_time); }
+        // A synchronous observer may erase the dictionary slot holding
+        // ``memory``. Its bookkeeping is complete, and the edit reaches the
+        // owner through a copy of the link, whose dictionary checks that the
+        // slot is still alive before recording it.
+        const TSParentLink parent = state.parent;
+        if (stamped) { dispatch_modified(state, mutation_time); }
+        if (notify_parent) { parent.notify_child_modified(mutation_time); }
     }
 
     void TSParentLink::notify_child_modified_slow(DateTime mutation_time) const
