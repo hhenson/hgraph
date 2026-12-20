@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -3664,6 +3665,98 @@ TEST_CASE("TSDProxy recovers a retained live insert missed after an earlier obse
     REQUIRE(view.as_dict().at(key.view()).value().checked_as<std::int32_t>() == 12);
     REQUIRE(slots.events == std::vector<std::string>{"remove:0", "insert:0"});
     REQUIRE(builds.calls == 2);
+}
+
+TEST_CASE("TSS key adapter over a TSDProxy key set relays a committed replay past a throwing observer", "[proxy][key-adapter]")
+{
+    // hgraph#2182: the adapter relayed through ``notify_insert``, so the
+    // replay flag was lost and a throwing earlier observer starved the later
+    // ones of an insert the proxy had already committed.
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto *tss = registry.tss(integer);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    TSData source{TSDataPlanFactory::instance().data_type_for(tsd)};
+    TSData proxy{proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()})};
+    TSData adapter{tss_key_adapter_data_type_for(*tss, ValuePlanFactory::instance().type_for(integer))};
+    Value first{1}, second{2}, live{3};
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + TimeDelta{1};
+    const auto t3 = t2 + TimeDelta{1};
+    auto source_view = source.view();
+    auto dict = source_view.as_dict();
+    const auto write = [&](DateTime time, const Value &key) {
+        auto mutation = dict.begin_mutation(time);
+        REQUIRE(mutation.at(key.view()).begin_mutation(time).copy_value_from(key.view()));
+    };
+    write(t1, first);
+
+    FailingValueBuilderContext builds{};
+    auto view = proxy.view();
+    bind_tsd_proxy(view, dict, &failing_value_ops, &builds, t1);
+    bind_tss_key_adapter(adapter.view(), view.as_dict().key_set());
+    auto adapter_view = adapter.view();
+    auto adapted = adapter_view.as_set();
+    ThrowingInsertObserver thrower;
+    RecordingSlotObserver recorder;
+    adapted.subscribe_slot_observer(&thrower);
+    adapted.subscribe_slot_observer(&recorder);
+    auto unsubscribe = make_scope_exit([&]() noexcept {
+        adapted.unsubscribe_slot_observer(&thrower);
+        adapted.unsubscribe_slot_observer(&recorder);
+        static_cast<KeyAdaptingTSS *>(const_cast<void *>(adapter_view.data()))->stop();
+    });
+
+    // Capacity growth is not an insert; compare only the insert callbacks.
+    const auto inserts = [](const std::vector<std::string> &events) {
+        std::vector<std::string> only;
+        std::ranges::copy_if(events, std::back_inserter(only), [](const auto &e) { return e.starts_with("insert:"); });
+        return only;
+    };
+
+    // A key written while the proxy is suspended is replayed on resume.
+    static_cast<TSDProxy *>(const_cast<void *>(view.data()))->suspend_source();
+    write(t2, second);
+    const auto replayed_slot = dict.find_slot(second.view());
+    thrower.throw_on_insert = replayed_slot;
+    const std::vector<std::string> replayed_once{"insert:" + std::to_string(replayed_slot)};
+
+    // The resume commits the replay. The first observer's failure is the one
+    // that propagates, after the recorder has had its turn.
+    try
+    {
+        bind_tsd_proxy(view, dict, &failing_value_ops, &builds, t2);
+        FAIL("the committed replay must propagate the first observer failure");
+    }
+    catch (const std::runtime_error &error)
+    {
+        REQUIRE(std::string{error.what()}.find("injected slot observer failure") != std::string::npos);
+    }
+    CAPTURE(inserts(recorder.events), inserts(thrower.events));
+    REQUIRE(inserts(thrower.events) == replayed_once);
+    REQUIRE(inserts(recorder.events) == replayed_once);
+
+    // The retry succeeds and does not announce the committed insert again.
+    REQUIRE_NOTHROW(bind_tsd_proxy(view, dict, &failing_value_ops, &builds, t2));
+    CAPTURE(inserts(recorder.events), inserts(thrower.events));
+    REQUIRE(inserts(thrower.events) == replayed_once);
+    REQUIRE(inserts(recorder.events) == replayed_once);
+    REQUIRE(view.as_dict().at(second.view()).value().checked_as<std::int32_t>() == 2);
+
+    // Ordinary live delivery is unchanged: a throw stops the traversal.
+    const std::size_t live_slot = replayed_slot + 1;
+    thrower.throw_on_insert = live_slot;
+    {
+        auto mutation = dict.begin_mutation(t3);
+        REQUIRE_THROWS_AS(mutation.at(live.view()), std::runtime_error);
+    }
+    REQUIRE(dict.find_slot(live.view()) == live_slot);
+    REQUIRE(inserts(thrower.events).back() == "insert:" + std::to_string(live_slot));
+    REQUIRE(inserts(recorder.events) == std::vector<std::string>{"insert:" + std::to_string(replayed_slot)});
 }
 
 TEST_CASE("TSDProxy interrupted resume keeps the generation of a slot it already announced")

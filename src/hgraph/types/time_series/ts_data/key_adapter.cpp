@@ -2379,7 +2379,7 @@ namespace hgraph
     void KeyAdaptingTSS::SyncObserver::on_insert(std::size_t slot)
     {
         owner_->key_adapter_.invalidate_slot(slot);
-        owner_->slot_observers_.notify_insert(slot);
+        detail::SlotInsertDispatch::forward(owner_->slot_observers_, this, slot);
     }
 
     void KeyAdaptingTSS::SyncObserver::on_remove(std::size_t slot)
