@@ -1183,13 +1183,14 @@ namespace
                 // stamped both the vacant list and the enclosing dictionary.
                 auto slot_out = out.base().as_dict().at(Value{Int{5}}.view());
                 slot_out.as_list().resize(3);
-                auto slot_view = slot_out.data_view();
-                auto elem0     = slot_view.as_list().at(0);
+                const auto &slot_view = slot_out.data_view();
+                auto        list_view = slot_view.as_list();
+                auto        elem0     = list_view.at(0);
                 elem0.as_dict().begin_mutation(now).set(Value{Int{8}}.view(), Value{Int{83}}.view());
                 static_cast<void>(elem0.begin_mutation(now).invalidate());
                 CHECK_FALSE(elem0.has_current_value());
                 CHECK_FALSE(slot_view.has_current_value());
-                CHECK(slot_view.as_list().size() == 3);
+                CHECK(list_view.size() == 3);
                 CHECK(out.modified());
                 const auto outer = out.base().as_dict().data_view();
                 const auto slot5 = outer.find_slot(Value{Int{5}}.view());
@@ -1810,21 +1811,21 @@ TEST_CASE("eval_node: TSD invalidation defers dictionary and key-set notificatio
                  values<Str>(none, Str{"v1"}));
     CHECK_OUTPUT(testing::eval_node<ObserveCancelBundleInDictGraph>(values<Int>(1, 2, 3)),
                  values<Str>(Str{"v1"}, none, Str{"v2"}));
-    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListInDictGraph<DictOfDynamicLists, false>>(
-                     values<Int>(1, 2, 3, 4, 5)),
+    using DynamicListDictProbe       = ObserveCancelDynamicListInDictGraph<DictOfDynamicLists, false>;
+    using DynamicListKeysProbe       = ObserveCancelDynamicListInDictGraph<TSS<Int>, false>;
+    using VacantDynamicListDictProbe = ObserveCancelDynamicListInDictGraph<DictOfDynamicLists, true>;
+    using VacantDynamicListKeysProbe = ObserveCancelDynamicListInDictGraph<TSS<Int>, true>;
+    CHECK_OUTPUT(testing::eval_node<DynamicListDictProbe>(values<Int>(1, 2, 3, 4, 5)),
                  values<Str>(Str{"v1"}, none, Str{"v2"}, Str{"v3"}, Str{"v4"}));
-    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListInDictGraph<TSS<Int>, false>>(
-                     values<Int>(1, 2, 3, 4, 5)),
+    CHECK_OUTPUT(testing::eval_node<DynamicListKeysProbe>(values<Int>(1, 2, 3, 4, 5)),
                  values<Str>(Str{"v1"}, none, none, none, none));
-    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListInDictGraph<DictOfDynamicLists, true>>(
-                     values<Int>(1, 5, 3)),
+    CHECK_OUTPUT(testing::eval_node<VacantDynamicListDictProbe>(values<Int>(1, 5, 3)),
                  values<Str>(Str{"v1"}, Str{"v2"}, Str{"v3"}));
-    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListInDictGraph<TSS<Int>, true>>(values<Int>(1, 5, 3)),
+    CHECK_OUTPUT(testing::eval_node<VacantDynamicListKeysProbe>(values<Int>(1, 5, 3)),
                  values<Str>(Str{"v1"}, none, none));
-    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListInDictGraph<DictOfDynamicLists, true>>(
-                     values<Int>(1, 6, 3)),
+    CHECK_OUTPUT(testing::eval_node<VacantDynamicListDictProbe>(values<Int>(1, 6, 3)),
                  values<Str>(Str{"v1"}, Str{"v2"}, Str{"v3"}));
-    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListInDictGraph<TSS<Int>, true>>(values<Int>(1, 6, 3)),
+    CHECK_OUTPUT(testing::eval_node<VacantDynamicListKeysProbe>(values<Int>(1, 6, 3)),
                  values<Str>(Str{"v1"}, none, none));
 }
 
