@@ -20,6 +20,8 @@
 #include <hgraph/types/time_series/ts_delta.h>
 #include <hgraph/types/type_pattern.h>
 #include <hgraph/types/type_resolution.h>
+#include <hgraph/types/metadata/value_plan_factory.h>
+#include <hgraph/types/value/value_builder.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -1630,6 +1632,47 @@ TEST_CASE("operators: runtime concrete patterns require exact scalar auto-const 
         OperatorRegistry::instance().resolve(
             "runtime_concrete_auto_const", std::span<const WiringArg>{widened_args}),
         OperatorResolutionError);
+}
+
+TEST_CASE("operators: a count-window parameter promotes a dynamic list and refuses a fixed list",
+          "[operators][tsw][hgraph#2163]")
+{
+    // A window's value is the dynamic list of its live samples, so auto-const
+    // promotion onto a generic count-window parameter takes a dynamic list or
+    // variadic tuple of the element type, and refuses a fixed-extent list at
+    // dispatch instead of failing later when the const is wired.
+    OperatorImpl impl;
+    impl.name  = "runtime_count_window_auto_const";
+    impl.label = "runtime_count_window_auto_const";
+    impl.params.push_back(ParamPattern{
+        .kind = ParamPattern::Kind::Input,
+        .name = "window",
+        .ts   = to_pattern<TSW<ScalarVar<"T">, 3, 1>>(),
+    });
+    impl.rank = operator_dispatch_detail::operator_rank(impl.params);
+    OperatorRegistry::instance().register_overload(std::move(impl));
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *int_meta = scalar_type<Int>();
+    const auto  element  = ValuePlanFactory::instance().type_for(int_meta);
+    const auto  list_of  = [&](const ValueTypeMetaData &schema, std::size_t count) {
+        ListBuilder builder{element, schema};
+        for (std::size_t i = 0; i < count; ++i) { builder.push_back(Value{Int{static_cast<Int>(i + 1)}}.view()); }
+        return builder.build();
+    };
+    const auto resolve = [](Value value) {
+        WiringArg arg;
+        arg.kind         = WiringArg::Kind::Scalar;
+        arg.scalar_value = std::move(value);
+        arg.scalar_meta  = arg.scalar_value.schema();
+        std::array<WiringArg, 1> args{std::move(arg)};
+        return OperatorRegistry::instance().resolve("runtime_count_window_auto_const",
+                                                    std::span<const WiringArg>{args});
+    };
+
+    CHECK(resolve(list_of(*registry.list(int_meta), 2)).impl != nullptr);
+    CHECK(resolve(list_of(*registry.list(int_meta, 0, /*variadic_tuple=*/true), 2)).impl != nullptr);
+    REQUIRE_THROWS_AS(resolve(list_of(*registry.list(int_meta, 3), 3)), OperatorResolutionError);
 }
 
 TEST_CASE("operators: sink operators return void and do not expose a null output port")
