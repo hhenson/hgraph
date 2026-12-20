@@ -57,6 +57,7 @@ namespace hgraph
             Added,
             Removed,
             Modified,
+            ModifiedChildren,
         };
 
         [[nodiscard]] TSDProxy &proxy_storage(void *memory)
@@ -323,13 +324,13 @@ namespace hgraph
                 dict_ops.make_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::Live>;
                 dict_ops.make_valid_keys_range_impl = &set_range<TSDProxySetSurface::Live>;
                 dict_ops.make_valid_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::Live>;
-                dict_ops.make_modified_keys_range_impl = &map_key_range<TSDProxyMapSurface::Modified>;
-                dict_ops.make_modified_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::Modified>;
+                dict_ops.make_modified_keys_range_impl = &map_key_range<TSDProxyMapSurface::ModifiedChildren>;
+                dict_ops.make_modified_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::ModifiedChildren>;
                 dict_ops.make_added_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::Added>;
                 dict_ops.make_removed_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::Removed>;
                 dict_ops.make_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::Live>;
                 dict_ops.make_valid_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::Live>;
-                dict_ops.make_modified_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::Modified>;
+                dict_ops.make_modified_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::ModifiedChildren>;
                 dict_ops.make_added_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::Added>;
                 dict_ops.make_removed_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::Removed>;
             }
@@ -1130,7 +1131,14 @@ namespace hgraph
                 {
                     return source_dict(memory).slot_removed(slot);
                 }
-                else { return slot_modified(context, memory, slot); }
+                else
+                {
+                    if (!slot_modified(context, memory, slot)) { return false; }
+                    if constexpr (Surface == TSDProxyMapSurface::ModifiedChildren) { return true; }
+                    if (ctx(context)->layout.element_type.ops_ref().kind != TSTypeKind::TSW) { return true; }
+                    return detail::dictionary_child_has_public_delta(ts_value_projector(context, memory, slot),
+                                                                    proxy_storage(memory).tracking().last_modified_time);
+                }
             }
 
             template <TSDProxyMapSurface Surface>
@@ -1139,7 +1147,11 @@ namespace hgraph
                 const auto previous = first == 0 ? TS_DATA_NO_CHILD_ID : first - 1;
                 if constexpr (Surface == TSDProxyMapSurface::Added) { return next_added_slot(context, memory, previous); }
                 else if constexpr (Surface == TSDProxyMapSurface::Removed) { return next_removed_slot(context, memory, previous); }
-                else if constexpr (Surface == TSDProxyMapSurface::Modified) { return next_modified_slot(context, memory, previous, TS_DATA_NO_CHILD_ID); }
+                else if constexpr (Surface == TSDProxyMapSurface::Modified ||
+                                   Surface == TSDProxyMapSurface::ModifiedChildren)
+                {
+                    return next_modified_slot(context, memory, previous, TS_DATA_NO_CHILD_ID);
+                }
                 else { return first; }
             }
 
@@ -1152,7 +1164,10 @@ namespace hgraph
                     {
                         std::size_t count = 0;
                         for (auto slot = map_seek<Surface>(context, memory, 0); slot < slot_capacity(context, memory);
-                             slot = map_seek<Surface>(context, memory, slot + 1)) { ++count; }
+                             slot = map_seek<Surface>(context, memory, slot + 1))
+                        {
+                            if (map_slot_in_surface<Surface>(context, memory, slot)) { ++count; }
+                        }
                         return count;
                     }
                 });
@@ -3006,11 +3021,6 @@ namespace hgraph
         bool proxy_slot_live(const void *memory, std::size_t slot)
         {
             return TSDProxyContext::slot_live(nullptr, memory, slot);
-        }
-
-        bool proxy_slot_modified(const void *context, const void *memory, std::size_t slot)
-        {
-            return TSDProxyContext::slot_modified(context, memory, slot);
         }
 
         bool proxy_has_child(const void *memory, std::size_t slot) noexcept { return proxy_storage(memory).has_child(slot); }

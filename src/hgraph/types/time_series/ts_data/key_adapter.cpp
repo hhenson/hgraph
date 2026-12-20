@@ -1788,10 +1788,16 @@ namespace hgraph
             }
 
             template <AdapterMapSurface Surface>
-            [[nodiscard]] static bool map_slot_in_surface(const void *, const void *memory, std::size_t slot)
+            [[nodiscard]] static bool map_slot_in_surface(const void *context, const void *memory, std::size_t slot)
             {
                 if constexpr (Surface == AdapterMapSurface::Live) { return dict_slot_matches<0>(nullptr, memory, slot); }
-                else { return dict_slot_matches<2>(nullptr, memory, slot); }
+                else
+                {
+                    if (!dict_slot_matches<2>(nullptr, memory, slot)) { return false; }
+                    if (ctx(context)->layout.element_type.ops_ref().kind != TSTypeKind::TSW) { return true; }
+                    const auto dict = tsd_adapter_storage(memory).source_dict();
+                    return detail::dictionary_child_has_public_delta(dict.at_slot(slot), dict.last_modified_time());
+                }
             }
 
             template <AdapterMapSurface Surface>
@@ -1812,7 +1818,7 @@ namespace hgraph
                         for (auto slot = map_seek<Surface>(context, memory, 0); slot < slot_capacity(context, memory);
                              slot      = map_seek<Surface>(context, memory, slot + 1))
                         {
-                            ++count;
+                            if (map_slot_in_surface<Surface>(context, memory, slot)) { ++count; }
                         }
                         return count;
                     }
@@ -2928,9 +2934,9 @@ namespace hgraph
             return TSDKeyAdapterContext::slot_live(nullptr, memory, slot);
         }
 
-        bool key_adapter_dict_slot_modified(const void *memory, std::size_t slot)
+        bool key_adapter_dict_slot_in_modified_map(const void *context, const void *memory, std::size_t slot)
         {
-            return TSDKeyAdapterContext::slot_modified(nullptr, memory, slot);
+            return TSDKeyAdapterContext::map_slot_in_surface<AdapterMapSurface::Modified>(context, memory, slot);
         }
 
         ValueView key_adapter_dict_key_at_slot(const void *context, const void *memory, std::size_t slot)

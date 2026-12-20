@@ -3515,11 +3515,8 @@ namespace hgraph::ts_data_plan_factory_detail
                 if constexpr (Surface == SlotMapSurface::Live) { return store.slot_live(slot); }
                 if (!store.slot_live(slot) || !store.slot_modified(slot)) { return false; }
                 if (store.element_type().ops_ref().kind != TSTypeKind::TSW) { return true; }
-
-                // Quiet expiry and sampled history still participate in canonical capture.
-                const TSWDataView window{TSDataView{store.element_type(), store.child_at_slot(slot)}};
-                const DateTime now = store.tracking().last_modified_time;
-                return window.delta_value(now).has_value() || window.cleared(now);
+                return detail::dictionary_child_has_public_delta(
+                    TSDataView{store.element_type(), store.child_at_slot(slot)}, store.tracking().last_modified_time);
             }
 
             template <SlotMapSurface Surface>

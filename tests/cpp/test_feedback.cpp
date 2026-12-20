@@ -597,6 +597,176 @@ namespace
         }
     };
 
+    struct ProjectedWindowDeltaGraph
+    {
+        using Window = TSWDuration<Int, 3, 0>;
+        using AdaptedSource = TSD<Owned<Int>, Window>;
+
+        static void write(TSWDataMutationView window, Int sample)
+        {
+            if (sample < 0) { window.clear(); }
+            else { window.push(Value{sample}.view()); }
+        }
+
+        struct WriteReferenced
+        {
+            static void eval(In<"sample", TS<Int>> sample, Out<Window> out)
+            {
+                write(out.begin_mutation(out.evaluation_time()), sample.value());
+            }
+        };
+
+        struct WriteAdapted
+        {
+            static void eval(In<"sample", TS<Int>> sample, Out<AdaptedSource> out)
+            {
+                const Value key{window_key};
+                auto edit = out.begin_mutation(out.evaluation_time());
+                const Value owned_key{edit.layout().key_binding, key.view()};
+                auto child = edit.at(owned_key.view());
+                write(child.as_window().begin_mutation(out.evaluation_time()), sample.value());
+            }
+        };
+
+        struct Read
+        {
+            static void eval(In<"dict", WindowDict<Window>> dict,
+                             In<"probe", SIGNAL, InputValidity::Unchecked> probe, Out<TS<Str>> out)
+            {
+                const Value key{window_key};
+                const auto window = dict[window_key];
+                const auto now = dict.evaluation_time();
+                REQUIRE(dict.contains(window_key));
+                if (probe.modified())
+                {
+                    // The previous tick's expiry payload has been retired.
+                    const auto &data = dict.base().data_view();
+                    const auto delta = data.delta_value(now - MIN_TD).as_bundle();
+                    const auto modified = delta.at("modified").as_map();
+                    CHECK(modified.empty());
+                    CHECK_FALSE(modified.contains(key.view()));
+                    CHECK(modified.begin() == modified.end());
+                    CHECK(modified.key_set().size() == 0);
+                    return;
+                }
+
+                REQUIRE(dict.modified());
+                REQUIRE(window.modified());
+                const auto delta = dict.base().delta_value().as_bundle();
+                const auto modified = delta.at("modified").as_map();
+                const bool cleared = window.data_view().cleared(now);
+                const bool published = window.base().delta_value().has_value() || cleared;
+                CAPTURE(now, published);
+                CHECK(delta.at("removed").as_set().size() == 0);
+                CHECK(modified.size() == static_cast<std::size_t>(published));
+                CHECK(modified.contains(key.view()) == published);
+                CHECK(modified.key_set().size() == modified.size());
+                CHECK(modified.key_set().contains(key.view()) == published);
+                CHECK((modified.keys().begin() != modified.keys().end()) == published);
+                CHECK((modified.begin() != modified.end()) == published);
+                if (published) { CHECK(modified.at(key.view()).has_value()); }
+                else { CHECK_THROWS_AS(modified.at(key.view()), std::out_of_range); }
+                if (window.has_removed_value() || cleared)
+                {
+                    const Value captured = capture_delta(dict.base());
+                    const auto changed = captured.as_bundle().at("modified").as_map();
+                    REQUIRE(changed.contains(key.view()));
+                    CHECK(changed.at(key.view()).as_bundle().at("cleared").checked_as<bool>() == cleared);
+                }
+                out.set(window_contents(window) + " keys " + std::to_string(modified.size()));
+            }
+        };
+
+        template <bool AdaptKey>
+        struct Graph
+        {
+            static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> samples, Port<SIGNAL> join, Port<SIGNAL> probe)
+            {
+                if constexpr (AdaptKey)
+                {
+                    return wire<Read>(w, wire<WriteAdapted>(w, samples), probe);
+                }
+                else
+                {
+                    auto held = wire<WriteReferenced>(w, samples);
+                    auto refs = wire<JoinHeldWindow<Window>>(w, join, held);
+                    return wire<Read>(w, Port<WindowDict<Window>>{w, refs.erased()}, probe);
+                }
+            }
+        };
+
+        struct Retarget
+        {
+            static void eval(In<"select", TS<Bool>> select,
+                             In<"left", REF<Window>, InputActivity::Passive> left,
+                             In<"right", REF<Window>, InputActivity::Passive> right,
+                             Out<WindowDict<REF<Window>>> out)
+            {
+                out[window_key].set(select.value() ? left.value() : right.value());
+            }
+        };
+
+        struct DesignateProjected
+        {
+            static void eval(In<"dict", WindowDict<Window>> dict, Out<REF<WindowDict<Window>>> out)
+            {
+                out.set(dict.base().reference());
+            }
+        };
+
+        template <typename Dictionary>
+        struct ReadBoundWindow
+        {
+            static void eval(In<"dict", Dictionary> dict, Out<TS<Int>> out)
+            {
+                const TSInputView &input = dict.base();
+                const auto &data = input.data_view();
+                const auto book = data.as_dict();
+                const Value plain_key{window_key};
+                const Value key{book.layout().key_binding, plain_key.view()};
+                const auto child = book.at(key.view());
+                const auto window = child.as_window();
+                const auto now = input.evaluation_time();
+                const auto modified = book.delta_value(now).as_bundle().at("modified").as_map();
+                REQUIRE(modified.contains(key.view()));
+                const auto change = modified.at(key.view()).as_bundle();
+                const auto added = change.at("added").as_indexed_view();
+                const auto arrival = window.delta_value(now);
+                CHECK(change.at("cleared").checked_as<bool>() == window.cleared(now));
+                if (window.cleared(now))
+                {
+                    CHECK_FALSE(arrival.has_value());
+                    CHECK(added.size() == 0);
+                    out.set(Int{-1});
+                }
+                else
+                {
+                    REQUIRE(added.size() == 1);
+                    REQUIRE(arrival.has_value());
+                    CHECK(added.at(0).equals(arrival));
+                    out.set(arrival.checked_as<Int>());
+                }
+            }
+        };
+
+        template <bool AdaptKey>
+        struct RetargetGraph
+        {
+            static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> select, Port<TS<Int>> left, Port<TS<Int>> right)
+            {
+                auto links = wire<Retarget>(w, select, wire<WriteReferenced>(w, left), wire<WriteReferenced>(w, right));
+                if constexpr (AdaptKey)
+                {
+                    return wire<ReadBoundWindow<AdaptedSource>>(w, wire<DesignateProjected>(w, links));
+                }
+                else
+                {
+                    return wire<ReadBoundWindow<WindowDict<Window>>>(w, links);
+                }
+            }
+        };
+    };
+
     using WindowList = TSL<DurationWindow, 1>;
     using WindowBundle = UnNamedTSB<Field<"window", DurationWindow>, Field<"scalar", TS<Int>>>;
     using WindowDictOfDict = WindowDict<WindowDict<DurationWindow>>;
@@ -753,6 +923,41 @@ TEST_CASE("sampled duration windows expire on the far clock", "[window-feedback]
     CHECK_OUTPUT(eval_node<LateKeyFeedbackGraph<Window>>(values<Int>(4, 7), values<Bool>(none, none, true)),
                  values<Str>(none, none, none, "[4, 7] keys 0", none, "[7] removed 4 keys 0",
                              "[] removed 7 keys 0"));
+}
+
+TEST_CASE("Projected dictionaries publish window arrivals and clears but omit quiet updates", "[dict_delta][window]")
+{
+    const auto samples = values<Int>(4, none, 7, none, none, none, none, 9, -1);
+    const auto join = values<Bool>(none, true);
+    const auto probe = values<Bool>(none, none, none, none, none, true);
+    SECTION("referenced windows")
+    {
+        CHECK_OUTPUT(eval_node<ProjectedWindowDeltaGraph::Graph<false>>(samples, join, probe),
+                     values<Str>(none, "[4] keys 0", "[4, 7] keys 1", none, "[7] removed 4 keys 0",
+                                 none, "[] removed 7 keys 0", "[9] keys 1", "[] keys 1"));
+    }
+    SECTION("adapted keys")
+    {
+        CHECK_OUTPUT(eval_node<ProjectedWindowDeltaGraph::Graph<true>>(samples, join, probe),
+                     values<Str>("[4] keys 1", none, "[4, 7] keys 1", none, "[7] removed 4 keys 0",
+                                 none, "[] removed 7 keys 0", "[9] keys 1", "[] keys 1"));
+    }
+}
+
+TEST_CASE("Projected dictionary windows publish the change on same-cycle binding", "[dict_delta][window]")
+{
+    const auto check = []<bool AdaptKey> {
+        using Graph = ProjectedWindowDeltaGraph::RetargetGraph<AdaptKey>;
+        const EvalNodeRunOptions join{.end_time = MIN_ST + 2 * MIN_TD};
+        CHECK_OUTPUT(eval_node_with_options<Graph>(join, values<Bool>(none, true), values<Int>(4, 7), values<Int>(6)),
+                     values<Int>(none, 7));
+        CHECK_OUTPUT(eval_node_with_options<Graph>(join, values<Bool>(none, true), values<Int>(4, -1), values<Int>(6)),
+                     values<Int>(none, -1));
+        CHECK_OUTPUT(eval_node<Graph>(values<Bool>(true, false, true), values<Int>(4, none, -1), values<Int>(6, 7)),
+                     values<Int>(4, 7, -1));
+    };
+    SECTION("referenced windows") { check.operator()<false>(); }
+    SECTION("adapted keys over referenced windows") { check.operator()<true>(); }
 }
 
 TEST_CASE("sampled duration windows preserve the source's readiness span", "[window-feedback]")
