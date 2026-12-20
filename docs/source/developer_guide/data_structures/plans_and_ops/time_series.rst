@@ -123,7 +123,19 @@ TSW intentionally uses ``all_valid`` for minimum-window readiness instead.
     a callback may destroy or move the set it is being notified from
     (hgraph#2064). ``clear`` (and so destruction) during a pass detaches the
     vector, which the outermost pass then frees; a move hands it, and its
-    deferred compaction, to the new owner. Producer invalidation
+    deferred compaction, to the new owner. A value cleared in place
+    (``TSDataMutationView::invalidate``) wakes its observers synchronously,
+    and one may erase the dictionary slot holding the value, directly or
+    through an enclosing slot, or destroy its root output. Destruction
+    invalidates the set before the storage goes
+    (``invalidate_owned_ts_data_tree``, ``~TSOutput``), so each level of the
+    clear holds a stack probe in its own set (``ClearLivenessProbe``); once it
+    receives ``source_invalidated`` the clear reads nothing more of that
+    level, neither its remaining children nor its parent link (hgraph#2220).
+    A container publishing a child's edit finishes its bookkeeping before it
+    notifies, then passes the edit on through a copy of its parent link, so
+    a dictionary whose slot its observer erased refuses it through
+    ``child_alive_at``. Producer invalidation
     is a distinct detached traversal: the set reports only registrations made
     during the pass (it is ``empty()`` when callbacks start), callbacks receive
     ``source_invalidated``, and the detached storage is reclaimed after the
@@ -1705,6 +1717,14 @@ live values, and over the per-slot delta masks for the current tick:
 ``added`` / ``removed`` for TSS-shaped key storage and ``modified`` for
 TSD value changes. This matters for adaptors and analytics paths that
 consume large keyed time-series in bulk.
+
+Clearing a dictionary slot in place marks the slot ``modified`` and keeps its
+key. A slot holding a value records the clear against that value before its
+children clear, so a fixed list whose elements are about to be withdrawn still
+reads as changed rather than as a withdrawal. A vacant list slot only drops its
+extent; the dictionary records that after the clear and reads it from the
+list's ``cleared_at``, leaving the slot's ``added`` / ``removed`` publication
+bits untouched (hgraph#2220).
 
 Delta Visibility and Lazy Cleanup
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -666,38 +666,36 @@ namespace
         }
     }
 
-    /** Forward position 1 of a growing list to ``"v"`` of an owned bundle,
-        clear that field at the first edit of a later evaluation, and read the
-        list's ``modified`` map from a synchronous observer. Every reading of
-        the delta must agree that position 1 is removed. */
-    template <typename Child, typename Seed>
-    void check_synchronous_bundle_field_clear(Seed seed)
+    struct ClearReader final : Notifiable
     {
-        using Holder = UnNamedTSB<Field<"v", Child>, Field<"w", N>>;
-        using List   = TSL<Child>;
-        TSOutput first{ts_type<Child>()}, holder{ts_type<Holder>()};
+        explicit ClearReader(const TSOutputView &view) : source(view) { source.subscribe(this); }
+        ~ClearReader() override { source.unsubscribe(this); }
+        void notify(DateTime time) override { clears.push_back(source.data_view().tracking().cleared_at(time)); }
+
+        const TSOutputView &source;
+        std::vector<bool> clears;
+    };
+
+    /** Read the growing list during its first wake of a later evaluation.
+        A synchronous read populates the same delta cache used after dispatch. */
+    template <typename Child>
+    void check_synchronous_clear(const TSOutputView &producer, const TSOutputView &to_clear, const Value &seed)
+    {
+        using List = TSL<Child>;
+        TSOutput first{ts_type<Child>()};
         TSOutput list{TSEndpointSchema::non_peered_list(ts_type<List>(), TSEndpointSchema::peered(ts_type<Child>()))};
         auto start = list.view(MIN_ST);
         auto initial = start.as_list();
         initial.resize(2);
         initial.at(0).bind_forwarding_target(first.view(MIN_ST));
-        auto holder_start = holder.view(MIN_ST);
-        auto start_fields = holder_start.as_bundle();
-        initial.at(1).bind_forwarding_target(start_fields.at("v"));
-        seed(first.view(MIN_ST));
-        seed(start_fields.at("v"));
+        initial.at(1).bind_forwarding_target(producer);
+        apply_delta(first.view(MIN_ST), seed.view());
+        apply_delta(producer, seed.view());
+        REQUIRE(initial.at(1).valid());
 
         const auto now = MIN_ST + MIN_TD;
         auto output = list.view(now);
-        auto holder_now = holder.view(now);
-        auto fields = holder_now.as_bundle();
-        auto field = fields.at("v");
-
-        struct Counter final : Notifiable
-        {
-            void notify(DateTime) override { ++calls; }
-            int calls{0};
-        } field_wakes;
+        ClearReader wakes{producer};
         struct Reader final : Notifiable
         {
             TSOutput *list{};
@@ -711,14 +709,11 @@ namespace
             }
         } reader;
         reader.list = &list;
-        field.subscribe(&field_wakes);
         output.subscribe(&reader);
-        const bool cleared = field.begin_mutation(now).invalidate();
+        const bool cleared = to_clear.begin_mutation(now).invalidate();
         output.unsubscribe(&reader);
-        field.unsubscribe(&field_wakes);
         REQUIRE(cleared);
-        CHECK(field_wakes.calls == 1);
-        CHECK(holder_now.modified());
+        CHECK(wakes.clears == std::vector<bool>{true});
         CHECK(reader.sizes == std::vector<std::size_t>{0});
         CHECK(reader.removed);
         auto items = output.as_list();
@@ -733,50 +728,72 @@ namespace
         CHECK(copy.view().equals(dynamic_list_delta<Child>({}, {1}).view()));
     }
 
-    TEST_CASE("Growing list forwarding drops a position whose forwarded bundle field is cleared synchronously",
+    template <typename Child>
+    void check_synchronous_producer_clear(const Value &seed)
+    {
+        const auto now = MIN_ST + MIN_TD;
+        SECTION("root output")
+        {
+            TSOutput root{ts_type<Child>()};
+            auto producer = root.view(MIN_ST);
+            check_synchronous_clear<Child>(producer, producer, seed);
+        }
+        SECTION("bundle field")
+        {
+            using Holder = UnNamedTSB<Field<"v", Child>, Field<"w", N>>;
+            TSOutput holder{ts_type<Holder>()};
+            auto start = holder.view(MIN_ST);
+            auto fields = start.as_bundle();
+            auto field = fields.at("v");
+            check_synchronous_clear<Child>(field, field, seed);
+            CHECK(holder.view(now).modified());
+        }
+        SECTION("dictionary slot")
+        {
+            TSOutput holder{ts_type<TSD<Int, Child>>()};
+            auto start = holder.view(MIN_ST);
+            auto dict = start.as_dict();
+            const Value key{Int{7}};
+            static_cast<void>(dict.begin_mutation(MIN_ST).at(key.view()));
+            auto slot = dict.at(key.view());
+            SECTION("clear the slot")
+            {
+                check_synchronous_clear<Child>(slot, slot, seed);
+                auto current = holder.view(now);
+                auto retained = current.as_dict();
+                CHECK(current.modified());
+                REQUIRE(retained.contains(key.view()));
+                CHECK_FALSE(retained.key_set().modified());
+                CHECK_FALSE(retained.at(key.view()).valid());
+                // A relay needs the changed slot to withdraw the value at a retained key.
+                CHECK(retained.slot_modified(retained.find_slot(key.view())));
+            }
+            SECTION("clear the dictionary")
+            {
+                check_synchronous_clear<Child>(slot, start, seed);
+                CHECK_FALSE(holder.view(now).valid());
+                CHECK(dict.empty());
+            }
+        }
+    }
+
+    TEST_CASE("Growing list forwarding drops a position whose producer is cleared synchronously",
               "[non-keyed-forwarding]")
     {
-        SECTION("scalar field")
+        using Bundle = UnNamedTSB<Field<"x", N>>;
+        SECTION("scalar") { check_synchronous_producer_clear<N>(Value{Int{9}}); }
+        SECTION("set") { check_synchronous_producer_clear<TSS<Int>>(set_delta<Int>({1, 2}, {})); }
+        SECTION("window") { check_synchronous_producer_clear<TSW<Int, 3, 1>>(Value{Int{9}}); }
+        SECTION("bundle") { check_synchronous_producer_clear<Bundle>(tsb_delta<Bundle>(Int{9})); }
+        SECTION("fixed list") { check_synchronous_producer_clear<TSL<N, 2>>(list_delta<N>({{0, 4}, {1, 9}})); }
+        SECTION("growing list")
         {
-            check_synchronous_bundle_field_clear<N>([](auto view) { apply_delta(view, Value{Int{9}}.view()); });
+            check_synchronous_producer_clear<DynList>(dynamic_list_delta<N>({{0, 4}, {1, 9}}, {}, 2));
         }
-        SECTION("set field")
+        SECTION("dictionary") { check_synchronous_producer_clear<TSD<Int, N>>(dict_delta<Int, N>({{1, 9}})); }
+        SECTION("dictionary with a nested bundle in a slot")
         {
-            check_synchronous_bundle_field_clear<TSS<Int>>(
-                [](auto view) { apply_delta(view, set_delta<Int>({1, 2}, {}).view()); });
-        }
-        SECTION("window field")
-        {
-            check_synchronous_bundle_field_clear<TSW<Int, 3, 1>>(
-                [](auto view) { apply_delta(view, Value{Int{9}}.view()); });
-        }
-        SECTION("nested bundle field")
-        {
-            using Bundle = UnNamedTSB<Field<"x", N>>;
-            check_synchronous_bundle_field_clear<Bundle>(
-                [](auto view) { apply_delta(view, tsb_delta<Bundle>(Int{9}).view()); });
-        }
-        SECTION("fixed list field")
-        {
-            check_synchronous_bundle_field_clear<TSL<N, 2>>(
-                [](auto view) { apply_delta(view, list_delta<N>({{0, 4}, {1, 9}}).view()); });
-        }
-        SECTION("growing list field")
-        {
-            check_synchronous_bundle_field_clear<DynList>(
-                [](auto view) { apply_delta(view, dynamic_list_delta<N>({{0, 4}, {1, 9}}, {}, 2).view()); });
-        }
-        SECTION("dictionary field")
-        {
-            check_synchronous_bundle_field_clear<TSD<Int, N>>(
-                [](auto view) { apply_delta(view, dict_delta<Int, N>({{1, 9}}).view()); });
-        }
-        SECTION("dictionary field with a nested bundle in a slot")
-        {
-            using Bundle = UnNamedTSB<Field<"x", N>>;
-            check_synchronous_bundle_field_clear<TSD<Int, Bundle>>([](auto view) {
-                apply_delta(view, dict_delta<Int, Bundle>({{1, tsb_delta<Bundle>(Int{9})}}).view());
-            });
+            check_synchronous_producer_clear<TSD<Int, Bundle>>(dict_delta<Int, Bundle>({{1, tsb_delta<Bundle>(Int{9})}}));
         }
     }
 
@@ -801,15 +818,7 @@ namespace
         REQUIRE_FALSE(vacant.valid());
         REQUIRE_FALSE(untouched.valid());
 
-        struct Reader final : Notifiable
-        {
-            explicit Reader(const TSOutputView &view) : source(view) { source.subscribe(this); }
-            ~Reader() override { source.unsubscribe(this); }
-            void notify(DateTime time) override { clears.push_back(source.data_view().tracking().cleared_at(time)); }
-
-            const TSOutputView &source;
-            std::vector<bool> clears;
-        } row_reader{vacant}, untouched_reader{untouched}, field_reader{field};
+        ClearReader row_reader{vacant}, untouched_reader{untouched}, field_reader{field};
         const auto now = MIN_ST + MIN_TD;
         REQUIRE(field.begin_mutation(now).invalidate());
 

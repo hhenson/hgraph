@@ -628,6 +628,33 @@ bool TSDataMutationView::move_value_from(ValueView source) {
 namespace {
 enum class RetainedHistory { Preserve, Discard, PublishReplacement };
 
+/** Learns whether a clear's observers destroyed the value being cleared.
+
+    A synchronous observer woken by a clear may erase the dictionary slot that
+    holds the value (directly or through an enclosing slot) or destroy its
+    root output. Destruction first invalidates the value's observer set
+    (`invalidate_owned_ts_data_tree`, `TSOutput::~TSOutput`), which reaches
+    this probe without reading the destroyed record. */
+class ClearLivenessProbe final : public Notifiable {
+public:
+  explicit ClearLivenessProbe(TSDataObserverSet &observers) : observers_{&observers} {
+    observers.subscribe(this);
+  }
+  ClearLivenessProbe(const ClearLivenessProbe &) = delete;
+  ClearLivenessProbe &operator=(const ClearLivenessProbe &) = delete;
+  ~ClearLivenessProbe() override {
+    if (observers_ != nullptr && observers_->contains(this)) { observers_->unsubscribe(this); }
+  }
+
+  void notify(DateTime) override {}
+  void source_invalidated(const TSDataTracking *) noexcept override { observers_ = nullptr; }
+
+  [[nodiscard]] bool destroyed() const noexcept { return observers_ == nullptr; }
+
+private:
+  TSDataObserverSet *observers_;
+};
+
 bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
                       void *clearing_parent = nullptr) {
   void *memory = mutation.mutable_data();
@@ -642,14 +669,24 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
   }
 
   auto &state = *table.mutable_tracking_impl(table.context, memory);
+  // Child clears and this value's own dispatch run synchronous observers.
+  // Nothing below reads this value once one of them has destroyed it.
+  ClearLivenessProbe probe{state.observers};
+
+  // A dictionary records an in-place clear against the slot's prior
+  // publication, before the children below withdraw it: a fixed list has no
+  // value once its elements clear. REF slots report the cleared designation.
   const auto parent_type = state.parent.parent_storage_type();
-  const bool indexed_child = parent_type && (parent_type.ops_ref().kind == TSTypeKind::TSL ||
-                                             parent_type.ops_ref().kind == TSTypeKind::TSB);
+  const bool dictionary_slot = parent_type && parent_type.ops_ref().kind == TSTypeKind::TSD &&
+                               table.kind != TSTypeKind::REF;
+  auto *const parent = const_cast<void *>(state.parent.parent_data());
+  bool recorded = dictionary_slot && was_valid &&
+                  detail::record_live_child_modified(parent_type.ops_ref(), parent, state.parent.child_id, now);
+
   bool child_clear_pending = false;
   if (const auto *ownership = table.ownership_ops; ownership != nullptr) {
-    // A field or list element publishes its own clear below. Keep descendant
-    // edits local throughout that subtree, even across a dictionary slot.
-    void *const clearing_owner = indexed_child || clearing_parent != nullptr ? memory : nullptr;
+    // Every owner publishes its own clear below. Descendant edits must
+    // update its bookkeeping without waking observers partway through.
     const auto child_history = history == RetainedHistory::Preserve && ownership->discard_contents != nullptr
         ? RetainedHistory::Discard : history;
     const std::size_t children =
@@ -669,8 +706,9 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
       }
       TSDataMutationView child{TSDataView{child_ref.type, child_ref.data},
                                now};
-      const bool child_cleared = invalidate_value(child, child_history, clearing_owner);
-      if (child_cleared && clearing_owner != nullptr && child_ref.attach_parent) {
+      const bool child_cleared = invalidate_value(child, child_history, memory);
+      if (probe.destroyed()) { return true; }
+      if (child_cleared && child_ref.attach_parent) {
         child_clear_pending = true;
       }
     }
@@ -686,29 +724,27 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
   // once for any child clears kept local above, even without a current value.
   if (!was_valid && !drop_extent && !child_clear_pending) { return false; }
 
-  // A root scalar's follower can cache a containing list's delta during
-  // dispatch. Dictionary slots still need the old publication state when
-  // their parent records an in-place invalidation.
-  // A bundle's field is published through its own observer dispatch too: a
-  // forwarding link subscribed to the field wakes a containing list, and the
-  // owner's presence-bit update afterwards does not reach that link. A
-  // concrete bundle's ordinary boxed value has a presence bit per field, which
-  // its parent records from this child's final validity.
-  if ((!parent_type && table.kind == TSTypeKind::TS) || table.kind == TSTypeKind::REF || indexed_child) {
-    state.last_modified_time = MIN_DT;
-    state.last_empty_delta_time = !table.is_target_link ? now : MIN_DT;
+  // A synchronous follower can cache a containing list's delta on the
+  // first wake. Both the producer and its owner must publish the final state.
+  state.last_modified_time = MIN_DT;
+  state.last_empty_delta_time = !table.is_target_link ? now : MIN_DT;
+  // A vacant list slot only drops its extent, which the dictionary reads
+  // from the clear itself.
+  if (dictionary_slot && !was_valid) {
+    recorded = detail::record_live_child_modified(parent_type.ops_ref(), parent, state.parent.child_id, now);
   }
   state.observers.notify(now);
-  if (clearing_parent != nullptr && state.parent.parent_data() == clearing_parent) {
-    // Maintain presence bits and slot deltas, but don't wake a forwarding
-    // link with an update while its producer is still being cleared.
+  if (probe.destroyed()) { return true; }
+  if (dictionary_slot) {
+    if (recorded && parent != clearing_parent && state.parent.parent_data() == parent) {
+      detail::publish_recorded_child_modified(parent_type.ops_ref(), parent, now);
+    }
+  } else if (clearing_parent != nullptr && state.parent.parent_data() == clearing_parent) {
     static_cast<void>(detail::record_live_child_modified(
         parent_type.ops_ref(), clearing_parent, state.parent.child_id, now));
   } else {
     state.parent.notify_child_modified(now);
   }
-  state.last_modified_time = MIN_DT;
-  state.last_empty_delta_time = !table.is_target_link ? now : MIN_DT;
   return true;
 }
 } // namespace

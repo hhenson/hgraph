@@ -917,9 +917,12 @@ namespace hgraph::ts_data_plan_factory_detail
                 {
                     const auto &ops = element_type_.ops_ref();
                     // A list can retain an addressable extent after losing its last
-                    // value. Its key carries the structural edit through replay.
-                    modified_.set(slot, ops.kind == TSTypeKind::TSL &&
-                        ops.tracking_impl(ops.context, values_.value_memory(slot))->last_modified_time == modified_time);
+                    // value, or drop that extent when cleared. Its key carries the
+                    // structural edit through replay.
+                    const auto *list = ops.kind == TSTypeKind::TSL
+                        ? ops.tracking_impl(ops.context, values_.value_memory(slot)) : nullptr;
+                    modified_.set(slot, list != nullptr && (list->last_modified_time == modified_time ||
+                                                            list->cleared_at(modified_time)));
                     if (!slot_value_published(slot)) { return; }
 
                     value_published_.reset(slot);
