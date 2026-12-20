@@ -1575,8 +1575,9 @@ namespace hgraph
             {
                 if (index > 0) { fmt::format_to(std::back_inserter(out), ", "); }
                 const auto *name = state->schema->fields()[index].name;
+                // A TSB delta is a dictionary too: its keys are quoted (hgraph#2217).
                 fmt::format_to(std::back_inserter(out), "{}: {}",
-                               name != nullptr ? name : "",
+                               value_ops_detail::quote_string(name != nullptr ? name : ""),
                                input_child_delta_view(context, memory, index).to_string());
             }
             fmt::format_to(std::back_inserter(out), "}}");
