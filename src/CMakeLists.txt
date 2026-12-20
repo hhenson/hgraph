@@ -72,6 +72,7 @@ set(HGRAPH_RUNTIME_SOURCES
     hgraph/types/time_series/ts_data/dict_view.cpp
     hgraph/types/time_series/ts_data/indexed_view.cpp
     hgraph/types/time_series/ts_data/key_adapter.cpp
+    hgraph/types/time_series/ts_data/map_key_set_projection.cpp
     hgraph/types/time_series/ts_data/ops.cpp
     hgraph/types/time_series/ts_data/proxy.cpp
     hgraph/types/time_series/ts_data/set_view.cpp

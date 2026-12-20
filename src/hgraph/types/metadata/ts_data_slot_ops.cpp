@@ -8,6 +8,7 @@
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/time_series/endpoint_schema.h>
 #include <hgraph/types/time_series/ts_data/key_adapter.h>
+#include <hgraph/types/time_series/ts_data/map_key_set_projection.h>
 #include <hgraph/types/time_series/ts_data/impl/current_state_ops.h>
 #include <hgraph/types/time_series/ts_data/impl/checkpoint.h>
 #include <hgraph/types/time_series/ts_data/storage.h>
@@ -2462,12 +2463,15 @@ namespace hgraph::ts_data_plan_factory_detail
             MapValueOps             value_map_ops{};
             MapValueOps             modified_map_ops{};
             SetValueOps             key_set_value_ops{};
+            /** The key set of the modified map: the modified keys ``keys()`` yields. */
+            MapKeySetProjection     modified_key_set{modified_map_ops};
             IndexedValueOps          dict_delta_bundle_ops{};
             ValueTypeRef modified_map_binding{nullptr};
             ValueTypeRef live_map_owning_binding{nullptr};
             ValueTypeRef live_key_owning_binding{nullptr};
             ValueTypeRef live_element_owning_binding{nullptr};
             ValueTypeRef key_set_value_binding{nullptr};
+            ValueTypeRef modified_key_set_binding{nullptr};
             TSRoleTypeRef          key_set_ts_type{};
 
             TSDContext(const TSValueTypeMetaData &schema,
@@ -2967,6 +2971,8 @@ namespace hgraph::ts_data_plan_factory_detail
                 key_set_value_binding = intern_value_type(*TypeRegistry::instance().set(schema_.key_type()),
                                                                   plan_, key_set_value_ops);
                 set_layout.value_binding = key_set_value_binding;
+                modified_key_set_binding = intern_value_type(*TypeRegistry::instance().set(schema_.key_type()),
+                                                             plan_, modified_key_set.set_ops());
 
                 // The key-set projection carries DEDICATED tracking: its
                 // ``modified`` reports actual membership changes only, not the
@@ -3026,7 +3032,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     &map_keys_range<Surface>,
                     &map_values_range<Surface>,
                     &map_kv_range<Surface>,
-                    &map_key_set,
+                    &map_key_set<Surface>,
                 };
             }
 
@@ -3633,9 +3639,14 @@ namespace hgraph::ts_data_plan_factory_detail
                 };
             }
 
+            /** The set of the surface's own keys: ``key_set()`` holds what ``keys()`` yields. */
+            template <SlotMapSurface Surface>
             [[nodiscard]] static SetView map_key_set(const void *context, ValueTypeRef, const void *memory)
             {
-                return ValueView{ctxd(context)->key_set_value_binding, memory}.as_set();
+                const auto *state = ctxd(context);
+                return ValueView{Surface == SlotMapSurface::Live ? state->key_set_value_binding
+                                                                 : state->modified_key_set_binding,
+                                 memory}.as_set();
             }
 
             template <SlotMapSurface Surface>

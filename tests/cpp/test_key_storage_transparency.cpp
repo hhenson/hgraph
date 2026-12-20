@@ -18,12 +18,15 @@
 #include <hgraph/types/value/value_builder.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <fmt/format.h>
 
 #include <algorithm>
 #include <array>
+#include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -2400,6 +2403,74 @@ TEST_CASE("Polymorphic key projections and builders respect graph and external p
     CHECK(removed.as_bundle().at(0).as_set().size() == 1);
     const Value set_removed{sd.delta_value(later)};
     CHECK(set_removed.as_bundle().at(1).as_set().size() == 1);
+}
+
+// hgraph#2168: the modified map's key_set() holds the modified keys, and detaches to an owning
+// Set (never a graph-local binding) for a polymorphic key held in pooled graph storage.
+TEST_CASE("A polymorphic key's modified key set detaches to an owning set under graph storage",
+          "[key_storage_transparency][dict_delta]")
+{
+    enum class Reader { Slot, KeyProjection, Proxy };
+    const auto reader = GENERATE(Reader::Slot, Reader::KeyProjection, Reader::Proxy);
+    CAPTURE(static_cast<int>(reader));
+
+    const auto *base = scalar_descriptor<BaseKey>::value_meta();
+    const auto *source_schema = schema_descriptor<TSD<Owned<BaseKey>, TS<Int>>>::ts_meta();
+    const auto *target_schema = schema_descriptor<TSD<BaseKey, TS<Int>>>::ts_meta();
+    const auto *proxy_schema = schema_descriptor<TSD<BaseKey, REF<TS<Int>>>>::ts_meta();
+    // The concrete alternatives must be registered before the snapshot is captured.
+    const auto one = leaf_key(1);
+    const auto two = leaf_key(2);
+    static_cast<void>(scalar_descriptor<Owned<LeafKey>>::value_meta());
+    const auto snapshot = TypeRealizationSnapshot::capture(TypeRegistry::instance(),
+        {.polymorphic_compound_storage = PolymorphicCompoundStoragePolicy::Pooled});
+    TypeRealizationScope realization{snapshot.get()};
+    REQUIRE(snapshot->type_for(base) != snapshot->graph_type_for(base));
+    const GraphValueRealizationScope graph_storage;
+
+    const Value initial{Int{10}}, updated{Int{20}};
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + MIN_TD;
+
+    TSOutput dict{source_schema};
+    auto output = dict.view(t1);
+    std::optional<std::remove_cvref_t<decltype(output.binding_for(*target_schema))>> projected;
+    if (reader == Reader::KeyProjection) { projected.emplace(output.binding_for(*target_schema)); }
+    else if (reader == Reader::Proxy) { projected.emplace(output.binding_for(*proxy_schema)); }
+    {
+        auto edit = output.as_dict().begin_mutation(t1);
+        edit.set(one.view(), initial.view());
+        edit.set(two.view(), initial.view());
+    }
+    output.as_dict().begin_mutation(t2).set(one.view(), updated.view());
+
+    const auto check = [&](const TSDataView &data) {
+        const auto modified = data.as_dict().delta_value(t2).as_bundle().at("modified").as_map();
+        const auto key_set  = modified.key_set();
+        // A polymorphic key is probed by content: a lookup by a differently-bound view is not the contract here.
+        const auto id_of = [](const ValueView &key) { return key.concrete().as_bundle().at("id").checked_as<Int>(); };
+        std::set<Int> modified_ids, key_set_ids;
+        for (const auto key : modified.keys()) { modified_ids.insert(id_of(key)); }
+        for (const auto key : key_set) { key_set_ids.insert(id_of(key)); }
+        CHECK(key_set.size() == modified_ids.size());
+        CHECK(key_set_ids == modified_ids);
+        if (reader != Reader::Proxy) { REQUIRE(modified_ids == std::set<Int>{1}); }
+
+        // Detach: an owning Value, never a graph-local binding, equal to a set built outside the graph.
+        const Value copied{key_set};
+        CHECK(copied.binding() == value_owning_type(copied.binding()));
+        CHECK(copied.as_set().size() == modified_ids.size());
+        if (reader != Reader::Proxy)
+        {
+            SetBuilder builder{compact_element_binding(copied.binding())};
+            REQUIRE(builder.insert(one.view()));
+            const Value external = builder.build();
+            CHECK(copied.view().equals(external.view()));
+            CHECK(copied.view().hash() == external.view().hash());
+        }
+    };
+    if (projected) { check(projected->data_view()); }
+    else { check(output.data_view()); }
 }
 
 TEST_CASE("Derived key notifications wake the declared key and nominal value upcasts rekey the dictionary",
