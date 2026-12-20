@@ -20,6 +20,7 @@
 #include <hgraph/types/value/specialized_views.h>
 #include <hgraph/types/value/value.h>
 #include <hgraph/types/value/value_builder.h>
+#include <hgraph/types/value/value_ops.h>
 #include <hgraph/util/scope.h>
 
 #include "detail/ts_input_seams.h"
@@ -1302,7 +1303,8 @@ namespace hgraph
                 {
                     const auto key = endpoint_ops.key_at != nullptr ? endpoint_ops.key_at(state->schema, index)
                                                                      : std::string_view{};
-                    fmt::format_to(std::back_inserter(out), "{}: ", key);
+                    // A TSB renders AS a dictionary: its keys are strings and are quoted (hgraph#2217).
+                    fmt::format_to(std::back_inserter(out), "{}: ", value_ops_detail::quote_string(key));
                 }
                 const auto binding = input_value_element_binding(context, memory, index);
                 const auto *child   = input_value_element_at(context, memory, index);
