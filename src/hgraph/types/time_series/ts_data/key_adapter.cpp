@@ -1,4 +1,5 @@
 #include <hgraph/types/time_series/ts_data/key_adapter.h>
+#include <hgraph/types/time_series/ts_data/map_key_set_projection.h>
 #include <hgraph/types/time_series/ts_data/ts_labels.h>
 
 #include <hgraph/types/python_ops.h>
@@ -959,11 +960,14 @@ namespace hgraph
             IndexedValueOps                 key_set_delta_bundle_ops{};
             MapValueOps                     value_map_ops{};
             MapValueOps                     modified_map_ops{};
+            /** The key set of the modified map: the modified keys ``keys()`` yields. */
+            MapKeySetProjection             modified_key_set{modified_map_ops};
             IndexedValueOps                 delta_bundle_ops{};
             TSRoleTypeRef                   element_type{};
             TSRoleTypeRef                   key_set_type{};
             TypeRole                        role{TypeRole::Invalid};
             ValueTypeRef                    key_set_value_binding{};
+            ValueTypeRef                    modified_key_set_binding{};
             ValueTypeRef                    added_set_binding{};
             ValueTypeRef                    removed_set_binding{};
             ValueTypeRef                    key_set_removed_set_binding{};
@@ -1080,6 +1084,7 @@ namespace hgraph
                 layout.canonical_delta_binding = ts_data_detail::canonical_delta_binding_for(*schema);
 
                 key_set_value_binding              = intern_value_type(*set_schema, *plan, key_set_value_ops);
+                modified_key_set_binding           = intern_value_type(*set_schema, *plan, modified_key_set.set_ops());
                 key_set_layout.key_binding         = layout.key_binding;
                 key_set_layout.value_binding       = key_set_value_binding;
                 key_set_layout.delta_binding       =
@@ -1963,9 +1968,14 @@ namespace hgraph
                 };
             }
 
+            /** The set of the surface's own keys: ``key_set()`` holds what ``keys()`` yields. */
+            template <AdapterMapSurface Surface>
             [[nodiscard]] static SetView map_key_set(const void *context, ValueTypeRef, const void *memory)
             {
-                return ValueView{ctx(context)->key_set_value_binding, memory}.as_set();
+                const auto *state = ctx(context);
+                return ValueView{Surface == AdapterMapSurface::Live ? state->key_set_value_binding
+                                                                    : state->modified_key_set_binding,
+                                 memory}.as_set();
             }
 
             template <AdapterMapSurface Surface>
@@ -2094,7 +2104,7 @@ namespace hgraph
                     &map_keys_range<Surface>,
                     &map_values_range<Surface>,
                     &map_kv_range<Surface>,
-                    &map_key_set,
+                    &map_key_set<Surface>,
                     &map_value_view_at<Surface>,
                 };
                 if constexpr (Surface == AdapterMapSurface::Live)

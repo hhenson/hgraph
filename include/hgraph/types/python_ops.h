@@ -197,6 +197,9 @@ namespace hgraph
             ToPythonFn      tsd_dict_delta_to_python{nullptr};
             ToPythonFn      tsd_map_live_to_python{nullptr};
             ToPythonFn      tsd_map_modified_to_python{nullptr};
+            /** The key set of a map surface (``MapKeySetProjection``): a
+                Python ``set`` of the keys the surface's ``keys()`` yields. */
+            ToPythonFn      map_key_set_projection_to_python{nullptr};
             // the TSD proxy (input-side projection) and its surfaces
             ToPythonFn      proxy_dict_to_python{nullptr};
             DeltaToPythonFn proxy_dict_delta_to_python{nullptr};
