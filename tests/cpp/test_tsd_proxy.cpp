@@ -3698,7 +3698,8 @@ TEST_CASE("TSS key adapter over a TSDProxy key set relays a committed replay pas
     auto view = proxy.view();
     bind_tsd_proxy(view, dict, &failing_value_ops, &builds, t1);
     bind_tss_key_adapter(adapter.view(), view.as_dict().key_set());
-    auto adapted = adapter.view().as_set();
+    auto adapter_view = adapter.view();
+    auto adapted = adapter_view.as_set();
     ThrowingInsertObserver thrower;
     RecordingSlotObserver recorder;
     adapted.subscribe_slot_observer(&thrower);
@@ -3706,7 +3707,7 @@ TEST_CASE("TSS key adapter over a TSDProxy key set relays a committed replay pas
     auto unsubscribe = make_scope_exit([&]() noexcept {
         adapted.unsubscribe_slot_observer(&thrower);
         adapted.unsubscribe_slot_observer(&recorder);
-        static_cast<KeyAdaptingTSS *>(const_cast<void *>(adapter.view().data()))->stop();
+        static_cast<KeyAdaptingTSS *>(const_cast<void *>(adapter_view.data()))->stop();
     });
 
     // A key written while the proxy is suspended is replayed on resume.
@@ -3722,8 +3723,15 @@ TEST_CASE("TSS key adapter over a TSDProxy key set relays a committed replay pas
 
     // The retry commits the replay. The first observer's failure is the one
     // that propagates, after the recorder has had its turn.
-    REQUIRE_THROWS_WITH(bind_tsd_proxy(view, dict, &failing_value_ops, &builds, t2),
-                        "injected slot observer failure");
+    try
+    {
+        bind_tsd_proxy(view, dict, &failing_value_ops, &builds, t2);
+        FAIL("the committed replay must propagate the first observer failure");
+    }
+    catch (const std::runtime_error &error)
+    {
+        REQUIRE(std::string{error.what()}.find("injected slot observer failure") != std::string::npos);
+    }
     REQUIRE(recorder.events == std::vector<std::string>{"insert:" + std::to_string(replayed_slot)});
     REQUIRE(thrower.events == std::vector<std::string>{"insert:" + std::to_string(replayed_slot)});
     REQUIRE(view.as_dict().at(second.view()).value().checked_as<std::int32_t>() == 2);
