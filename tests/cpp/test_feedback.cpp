@@ -694,6 +694,77 @@ namespace
                 }
             }
         };
+
+        struct Retarget
+        {
+            static void eval(In<"select", TS<Bool>> select,
+                             In<"left", REF<Window>, InputActivity::Passive> left,
+                             In<"right", REF<Window>, InputActivity::Passive> right,
+                             Out<WindowDict<REF<Window>>> out)
+            {
+                out[window_key].set(select.value() ? left.value() : right.value());
+            }
+        };
+
+        struct DesignateProjected
+        {
+            static void eval(In<"dict", WindowDict<Window>> dict, Out<REF<WindowDict<Window>>> out)
+            {
+                out.set(dict.base().reference());
+            }
+        };
+
+        template <typename Dictionary>
+        struct ReadBoundWindow
+        {
+            static void eval(In<"dict", Dictionary> dict, Out<TS<Int>> out)
+            {
+                const TSInputView &input = dict.base();
+                const auto &data = input.data_view();
+                const auto book = data.as_dict();
+                const Value plain_key{window_key};
+                const Value key{book.layout().key_binding, plain_key.view()};
+                const auto child = book.at(key.view());
+                const auto window = child.as_window();
+                const auto now = input.evaluation_time();
+                const auto modified = book.delta_value(now).as_bundle().at("modified").as_map();
+                REQUIRE(modified.contains(key.view()));
+                const auto change = modified.at(key.view()).as_bundle();
+                const auto added = change.at("added").as_indexed_view();
+                const auto arrival = window.delta_value(now);
+                CHECK(change.at("cleared").checked_as<bool>() == window.cleared(now));
+                if (window.cleared(now))
+                {
+                    CHECK_FALSE(arrival.has_value());
+                    CHECK(added.size() == 0);
+                    out.set(Int{-1});
+                }
+                else
+                {
+                    REQUIRE(added.size() == 1);
+                    REQUIRE(arrival.has_value());
+                    CHECK(added.at(0).equals(arrival));
+                    out.set(arrival.checked_as<Int>());
+                }
+            }
+        };
+
+        template <bool AdaptKey>
+        struct RetargetGraph
+        {
+            static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> select, Port<TS<Int>> left, Port<TS<Int>> right)
+            {
+                auto links = wire<Retarget>(w, select, wire<WriteReferenced>(w, left), wire<WriteReferenced>(w, right));
+                if constexpr (AdaptKey)
+                {
+                    return wire<ReadBoundWindow<AdaptedSource>>(w, wire<DesignateProjected>(w, links));
+                }
+                else
+                {
+                    return wire<ReadBoundWindow<WindowDict<Window>>>(w, links);
+                }
+            }
+        };
     };
 
     using WindowList = TSL<DurationWindow, 1>;
@@ -871,6 +942,22 @@ TEST_CASE("Projected dictionaries publish window arrivals and clears but omit qu
                      values<Str>("[4] keys 1", none, "[4, 7] keys 1", none, "[7] removed 4 keys 0",
                                  none, "[] removed 7 keys 0", "[9] keys 1", "[] keys 1"));
     }
+}
+
+TEST_CASE("Projected dictionary windows publish the change on same-cycle binding", "[dict_delta][window]")
+{
+    const auto check = []<bool AdaptKey> {
+        using Graph = ProjectedWindowDeltaGraph::RetargetGraph<AdaptKey>;
+        const EvalNodeRunOptions join{.end_time = MIN_ST + 2 * MIN_TD};
+        CHECK_OUTPUT(eval_node_with_options<Graph>(join, values<Bool>(none, true), values<Int>(4, 7), values<Int>(6)),
+                     values<Int>(none, 7));
+        CHECK_OUTPUT(eval_node_with_options<Graph>(join, values<Bool>(none, true), values<Int>(4, -1), values<Int>(6)),
+                     values<Int>(none, -1));
+        CHECK_OUTPUT(eval_node<Graph>(values<Bool>(true, false, true), values<Int>(4, none, -1), values<Int>(6, 7)),
+                     values<Int>(4, 7, -1));
+    };
+    SECTION("referenced windows") { check.operator()<false>(); }
+    SECTION("adapted keys over referenced windows") { check.operator()<true>(); }
 }
 
 TEST_CASE("sampled duration windows preserve the source's readiness span", "[window-feedback]")

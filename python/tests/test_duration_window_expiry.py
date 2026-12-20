@@ -129,6 +129,61 @@ def test_projected_dictionary_omits_quiet_window_keys_from_public_delta(projecti
     ] + final_changes
 
 
+@pytest.mark.parametrize("adapt_key", [False, True], ids=["reference", "key_adapter"])
+@pytest.mark.parametrize(
+    "select,left,right,reset,expected",
+    [
+        ([None, True], [4, 7], [6], [True], [((4, 7), {1: 7})]),
+        ([None, True], [4], [6], [None, True], [((), {1: None})]),
+        ([None, True, False, True], [None, 4], [6, None, 7], [None, None, None, True],
+         [((4,), {1: 4}), ((6, 7), {1: 7}), ((), {1: None})]),
+    ],
+    ids=["join-on-arrival", "join-on-clear", "retarget"],
+)
+def test_projected_dictionary_window_delta_on_same_cycle_binding(adapt_key, select, left, right, reset, expected):
+    import _hgraph
+    from hgraph._types import _TsExpr
+
+    period = 10 * hg.MIN_TD
+    window = hg.TSW[int, hg.WindowSize[period], hg.WindowSize[timedelta(0)]]
+    windows = hg.TSD[int, window]
+    refs = hg.TSD[int, hg.REF[window]]
+    observed = []
+
+    @hg.compute_node(active=("select",), valid=("select",))
+    def choose(select: hg.TS[bool], left: hg.REF[window], right: hg.REF[window]) -> refs:
+        return {1: (left if select.value else right).value}
+
+    @hg.compute_node
+    def designate(book: hg.REF[windows]) -> hg.REF[windows]:
+        return book.value
+
+    read_type = windows
+    if adapt_key:
+        owned_key = _hgraph.owned_vt(_hgraph.value_type("int"))
+        read_type = _TsExpr(_hgraph.tsd(owned_key, window.handle), "TSD[Owned[int], window]")
+
+    @hg.compute_node
+    def read(book: read_type) -> hg.TS[int]:
+        observed.append((tuple(book.value[1]), dict(book.delta_value)))
+        return len(book[1])
+
+    @hg.graph
+    def app(select: hg.TS[bool], left: hg.TS[int], right: hg.TS[int], reset: hg.SIGNAL) -> hg.TS[int]:
+        left_window = hg.to_window(left, period, timedelta(0), reset=reset)
+        right_window = hg.to_window(right, period, timedelta(0))
+        links = choose(select, left_window, right_window)
+        # Establish the whole-dictionary reference before the key joins.
+        # The key's own binding changes on the cycles observed by read().
+        return read(designate(links) if adapt_key else links)
+
+    hg.eval_node(app, select, left, right, reset, __end_time__=hg.MIN_ST + len(select) * hg.MIN_TD)
+    for (value, delta), (expected_value, expected_delta) in zip(observed, expected, strict=True):
+        assert value == expected_value
+        assert type(delta[1]) is type(expected_delta[1])
+        assert delta == expected_delta
+
+
 def test_direct_owner_expires_equal_timestamp_samples_after_the_inclusive_boundary():
     start = hg.MIN_ST + 10 * hg.MIN_TD
     period = 2 * hg.MIN_TD
