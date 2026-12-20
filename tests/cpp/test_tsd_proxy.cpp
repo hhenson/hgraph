@@ -3667,6 +3667,74 @@ TEST_CASE("TSDProxy recovers a retained live insert missed after an earlier obse
     REQUIRE(builds.calls == 2);
 }
 
+TEST_CASE("TSDProxy restores the child observer when a read recovers a missed retained insert", "[proxy][keyed]")
+{
+    // hgraph#2181: removal drops the per-child subscription and the insert
+    // callback restores it. A throwing earlier observer skips that callback;
+    // the read that recovers the insert must restore it too, or a later child
+    // write is heard only through the root wake a sibling may already have
+    // consumed for the same logical time.
+    using namespace hgraph;
+    struct Counter : Notifiable
+    {
+        std::size_t calls{0};
+        void notify(DateTime) override { ++calls; }
+    };
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    TSData source{TSDataPlanFactory::instance().data_type_for(tsd)};
+    TSData proxy{proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()})};
+    auto source_view = source.view();
+    auto dict = source_view.as_dict();
+    auto view = proxy.view();
+    Value key{1}, sibling{2}, first_value{11}, replacement{12}, later{13}, sibling_value{21};
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + TimeDelta{1};
+    const auto t3 = t2 + TimeDelta{1};
+    {
+        auto mutation = dict.begin_mutation(t1);
+        REQUIRE(mutation.at(key.view()).begin_mutation(t1).copy_value_from(first_value.view()));
+        REQUIRE(mutation.at(sibling.view()).begin_mutation(t1).copy_value_from(sibling_value.view()));
+    }
+    ThrowingInsertObserver first;
+    dict.key_set().subscribe_slot_observer(&first);
+    auto detach = make_scope_exit([&] { dict.key_set().unsubscribe_slot_observer(&first); });
+    FailingValueBuilderContext builds{};
+    bind_tsd_proxy(view, dict, &failing_value_refresh_ops, &builds, t1, TSDProxyChildRefresh::OnChildTick);
+    const auto slot = dict.find_slot(key.view());
+    Counter keyed;
+    auto keys = view.as_dict().key_set().base();
+    keys.subscribe_key(key.view(), &keyed);
+    auto unsubscribe = make_scope_exit([&] { keys.unsubscribe_key(key.view(), &keyed); });
+
+    first.throw_on_insert = slot;
+    {
+        auto mutation = dict.begin_mutation(t2);
+        REQUIRE(mutation.erase(key.view()));
+        REQUIRE_THROWS_AS(mutation.at(key.view()), std::runtime_error);
+        REQUIRE(mutation.at(key.view()).begin_mutation(t2).copy_value_from(replacement.view()));
+    }
+
+    // The read recovers the insert the throwing observer skipped.
+    REQUIRE(view.as_dict().at(key.view()).value().checked_as<std::int32_t>() == 12);
+
+    // A sibling consumes the source's once-per-time root wake first; the
+    // recovered child's own subscription must still reach its keyed observer.
+    const auto before = keyed.calls;
+    {
+        auto mutation = dict.begin_mutation(t3);
+        REQUIRE(mutation.at(sibling.view()).begin_mutation(t3).copy_value_from(sibling_value.view()));
+        REQUIRE(mutation.at(key.view()).begin_mutation(t3).copy_value_from(later.view()));
+    }
+    // Exactly one wake: restored once, not once per recovery path.
+    CHECK(keyed.calls == before + 1);
+    REQUIRE(view.as_dict().at(key.view()).value().checked_as<std::int32_t>() == 13);
+}
+
 TEST_CASE("TSS key adapter over a TSDProxy key set relays a committed replay past a throwing observer", "[proxy][key-adapter]")
 {
     // hgraph#2182: the adapter relayed through ``notify_insert``, so the

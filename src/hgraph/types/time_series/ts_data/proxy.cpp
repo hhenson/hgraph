@@ -2433,6 +2433,10 @@ namespace hgraph
         auto source_child = annotate_on_exception([&] { return source_child_at_slot(slot); },
                                                   [&] { clear_pending(slot, BuildingInsert); });
         if (owes_insert && !pending_owed(built_times_[slot])) { return false; }
+        // Removal drops the per-child subscription and the insert callback
+        // restores it. A recovered insert never saw that callback, so restore
+        // it here; it is a no-op where the callback already did (hgraph#2181).
+        subscribe_source_child(slot);
         refresh_child_at_slot(slot, modified_time, source_child);
         if (owes_insert)
         {
