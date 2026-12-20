@@ -10,6 +10,7 @@
 #include <hgraph/types/value/compact_container_ops.h>
 #include <hgraph/types/value/mutable_container_ops.h>
 #include <hgraph/types/value/shared_value_pool.h>
+#include <hgraph/types/value/value_ops.h>
 #include <hgraph/types/value/value.h>
 #include <hgraph/util/scope.h>
 
@@ -613,7 +614,11 @@ composite_value_compare(const void *context, const void *lhs,
       if (named) {
         fmt::format_to(std::back_inserter(out), "{}=", field);
       } else {
-        fmt::format_to(std::back_inserter(out), "{}: ", field);
+        // An un-named bundle renders AS a dictionary, so its keys are
+        // strings and are quoted -- the spelling the borrowed TSB value
+        // already uses (hgraph#2217).
+        fmt::format_to(std::back_inserter(out), "{}: ",
+                       value_ops_detail::quote_string(field));
       }
     }
     if (!composite_field_set(state, memory, index)) {

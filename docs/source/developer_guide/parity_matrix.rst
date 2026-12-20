@@ -238,6 +238,12 @@ fingerprinted.
   Reproducing ``datetime.date(...)`` would mean emitting Python source from a
   value layer that has no Python objects in it.
 
+A TSB's text is one spelling wherever it is read (issue #2217): an un-named
+bundle renders as the dictionary it stands for, ``{'a': 1, 'b': 'x'}``, with
+its field names quoted. The borrowed time-series value and the value-layer
+bundle (``composite_value_to_string``) agree, so a detached copy reads as its
+source does. A *named* bundle scalar keeps its type name, ``Pair(a=1, b='x')``.
+
   The TOP-LEVEL spelling of all four agrees, and is not part of this
   acceptance. Two of them did not agree until 2026-09-15: libc++ streams a
   ``sys_time<microseconds>`` with six fractional digits always and a

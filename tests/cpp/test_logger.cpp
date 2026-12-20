@@ -477,7 +477,7 @@ TEST_CASE("logger: packed value consumers dereference reference arguments")
 
     const std::string all = captured.joined();
     CHECK_THAT(all, Catch::Matchers::ContainsSubstring("selected -6"));
-    CHECK_THAT(all, Catch::Matchers::ContainsSubstring("bundled {selected: -6}"));
+    CHECK_THAT(all, Catch::Matchers::ContainsSubstring("bundled {'selected': -6}"));
     CHECK_THAT(all, !Catch::Matchers::ContainsSubstring("TimeSeriesReference"));
 
     CHECK_OUTPUT(eval_node<ApplyReferenceArgumentGraph>(
