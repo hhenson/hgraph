@@ -899,6 +899,12 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 if (modified_time == MIN_DT || delta_time_ != modified_time || !slot_live(slot)) { return false; }
                 modified_.reset(slot);
+                if (slot_value_published(slot) && !child_has_current_value(slot))
+                {
+                    value_published_.reset(slot);
+                    if (slot_added(slot)) { added_.reset(slot); }
+                    else { removed_.set(slot); }
+                }
                 if (dict_cancelled_at(modified_time))
                 {
                     tracking_.last_modified_time = prior_last_modified_time_;

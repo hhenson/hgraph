@@ -870,7 +870,7 @@ namespace
                 auto inner = out.base().as_dict().begin_mutation(now).at(Value{Int{5}}.view());
                 static_cast<void>(inner.begin_mutation(now).invalidate());
                 CHECK_FALSE(inner.has_current_value());
-                const auto outer = out.base().as_dict();
+                const auto outer = out.base().as_dict().data_view();
                 const auto slot5 = outer.find_slot(Value{Int{5}}.view());
                 CHECK_FALSE(outer.slot_added(slot5));
                 CHECK_FALSE(outer.slot_modified(slot5));
@@ -886,7 +886,7 @@ namespace
                 auto inner = out.base().as_dict().begin_mutation(now).at(Value{Int{5}}.view());
                 static_cast<void>(inner.begin_mutation(now).invalidate());
                 CHECK_FALSE(inner.has_current_value());
-                const auto outer = out.base().as_dict();
+                const auto outer = out.base().as_dict().data_view();
                 const auto slot5 = outer.find_slot(Value{Int{5}}.view());
                 CHECK_FALSE(outer.slot_added(slot5));
                 CHECK_FALSE(outer.slot_modified(slot5));
@@ -941,7 +941,8 @@ namespace
 
     using DictInBundle = TSB<"tests.eval_node::DictInBundle",
                              Field<"d", TSD<Int, TS<Int>>>,
-                             Field<"x", TS<Int>>>;
+                             Field<"x", TS<Int>>,
+                             Field<"keep", TS<Int>>>;
 
     struct CancelDictChildInBundleSeq
     {
@@ -953,6 +954,7 @@ namespace
             {
             case 1:
                 out.field<"x">().set(Int{1});
+                out.field<"keep">().set(Int{10});
                 return;
             case 2:
                 out.field<"d">().set(Int{8}, Int{80});
@@ -968,12 +970,13 @@ namespace
                 CHECK(out.modified());
                 return;
             case 4:
-                // Genuine sibling clear alongside a cancelled dict child must still wake.
+                // Genuine sibling clear alongside a cancelled dict child, with "keep" still valid.
                 out.field<"d">().set(Int{8}, Int{82});
                 static_cast<void>(out.field<"x">().begin_mutation(now).invalidate());
                 static_cast<void>(out.field<"d">().base().begin_mutation(now).invalidate());
                 CHECK_FALSE(out.field<"d">().valid());
                 CHECK_FALSE(out.field<"x">().valid());
+                CHECK(out.field<"keep">().valid());
                 CHECK(out.modified());
                 return;
             default:
@@ -1002,6 +1005,88 @@ namespace
         static Port<TS<Str>>  compose(Wiring &w, Port<TS<Int>> step)
         {
             return wire<DictInBundleWakeProbe>(w, wire<CancelDictChildInBundleSeq>(w, step));
+        }
+    };
+
+    using DictOfBundles = TSD<Int, DictInBundle>;
+
+    struct CancelBundleInDictSeq
+    {
+        static constexpr auto name = "eval_cancel_bundle_in_dict_seq";
+        static void           eval(In<"step", TS<Int>> step, Out<DictOfBundles> out)
+        {
+            const auto now = out.evaluation_time();
+            switch (step.value())
+            {
+            case 1:
+                static_cast<void>(out.base().as_dict().begin_mutation(now).at(Value{Int{5}}.view()));
+                return;
+            case 2:
+            {
+                auto slot_view = out.base().as_dict().begin_mutation(now).at(Value{Int{5}}.view());
+                auto fields    = slot_view.as_bundle();
+                auto d_field   = fields.at(0);
+                auto dict_mut  = d_field.as_dict().begin_mutation(now);
+                dict_mut.set(Value{Int{8}}.view(), Value{Int{80}}.view());
+                static_cast<void>(d_field.begin_mutation(now).invalidate());
+                CHECK_FALSE(slot_view.has_current_value());
+                const auto outer = out.base().as_dict().data_view();
+                const auto slot5 = outer.find_slot(Value{Int{5}}.view());
+                CHECK_FALSE(outer.slot_added(slot5));
+                CHECK_FALSE(outer.slot_modified(slot5));
+                CHECK_FALSE(outer.slot_removed(slot5));
+                CHECK_FALSE(out.modified());
+                return;
+            }
+            case 3:
+            {
+                auto slot_view = out.base().as_dict().begin_mutation(now).at(Value{Int{5}}.view());
+                auto fields    = slot_view.as_bundle();
+                static_cast<void>(fields.at(1).begin_mutation(now).copy_value_from(Value{Int{7}}.view()));
+                const auto outer = out.base().as_dict().data_view();
+                const auto slot5 = outer.find_slot(Value{Int{5}}.view());
+                CHECK(outer.slot_added(slot5));
+                CHECK(outer.slot_modified(slot5));
+                CHECK(out.modified());
+                return;
+            }
+            default:
+                return;
+            }
+        }
+    };
+
+    struct BundleInDictWakeProbe
+    {
+        static constexpr auto name = "eval_bundle_in_dict_wake_probe";
+        static void           eval(In<"input", DictOfBundles, InputValidity::Unchecked> input,
+                                   State<Int> wakes, Out<TS<Str>> out)
+        {
+            wakes.set(wakes.get() + 1);
+            CHECK(input.valid());
+            CHECK(input.modified());
+            const auto dict  = input.data_view();
+            const auto slot5 = dict.find_slot(Value{Int{5}}.view());
+            if (wakes.get() == 1)
+            {
+                CHECK_FALSE(dict.at_slot(slot5).has_current_value());
+            }
+            else if (wakes.get() == 2)
+            {
+                CHECK(dict.slot_added(slot5));
+                CHECK(dict.slot_modified(slot5));
+                CHECK(dict.at_slot(slot5).has_current_value());
+            }
+            out.set(Str{"v" + std::to_string(wakes.get())});
+        }
+    };
+
+    struct ObserveCancelBundleInDictGraph
+    {
+        static constexpr auto name = "eval_observe_cancel_bundle_in_dict_graph";
+        static Port<TS<Str>>  compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<BundleInDictWakeProbe>(w, wire<CancelBundleInDictSeq>(w, step));
         }
     };
 
@@ -1518,9 +1603,11 @@ TEST_CASE("eval_node: TSD invalidation defers dictionary and key-set notificatio
                  values<Str>(Str{"v1"}, none, Str{"v2"}, Str{"v3"}));
     CHECK_OUTPUT(testing::eval_node<ObserveCancelDictChildInBundleGraph>(values<Int>(1, 2, 3, 4)),
                  values<Str>(Str{"v1"}, none, Str{"v2"}, Str{"v3"}));
-    // Initially unset bundle (omitting step 1 so x was never set).
+    // Initially unset bundle (omitting step 1 so x and keep were never set).
     CHECK_OUTPUT(testing::eval_node<ObserveCancelDictChildInBundleGraph>(values<Int>(2, 3)),
                  values<Str>(none, Str{"v1"}));
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelBundleInDictGraph>(values<Int>(1, 2, 3)),
+                 values<Str>(Str{"v1"}, none, Str{"v2"}));
 }
 
 TEST_CASE("eval_node: nested TSD and TSB-of-TSD cancellation does not tick or wake consumers")
