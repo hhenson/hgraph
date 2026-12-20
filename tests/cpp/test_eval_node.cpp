@@ -1090,6 +1090,128 @@ namespace
         }
     };
 
+    using DynamicListOfDicts = TSL<TSD<Int, TS<Int>>>;
+    using DictOfDynamicLists = TSD<Int, DynamicListOfDicts>;
+
+    struct CancelDynamicListInDictSeq
+    {
+        static constexpr auto name = "eval_cancel_dynamic_list_in_dict_seq";
+        static void           eval(In<"step", TS<Int>> step, Out<DictOfDynamicLists> out)
+        {
+            const auto now = out.evaluation_time();
+            switch (step.value())
+            {
+            case 1:
+            {
+                auto slot_view = out.base().as_dict().begin_mutation(now).at(Value{Int{5}}.view());
+                auto list_view = slot_view.as_list();
+                list_view.resize(2, now);
+                return;
+            }
+            case 2:
+            {
+                auto slot_view = out.base().as_dict().begin_mutation(now).at(Value{Int{5}}.view());
+                auto list_view = slot_view.as_list();
+                auto elem0     = list_view.at(0);
+                elem0.as_dict().begin_mutation(now).set(Value{Int{8}}.view(), Value{Int{80}}.view());
+                static_cast<void>(elem0.begin_mutation(now).invalidate());
+                CHECK_FALSE(elem0.has_current_value());
+                CHECK_FALSE(slot_view.has_current_value());
+                const auto outer = out.base().as_dict().data_view();
+                const auto slot5 = outer.find_slot(Value{Int{5}}.view());
+                CHECK_FALSE(outer.slot_added(slot5));
+                CHECK_FALSE(outer.slot_modified(slot5));
+                CHECK_FALSE(outer.slot_removed(slot5));
+                CHECK_FALSE(out.modified());
+                return;
+            }
+            case 3:
+            {
+                auto slot_view = out.base().as_dict().begin_mutation(now).at(Value{Int{5}}.view());
+                auto list_view = slot_view.as_list();
+                auto elem1     = list_view.at(1);
+                elem1.as_dict().begin_mutation(now).set(Value{Int{9}}.view(), Value{Int{90}}.view());
+                const auto outer = out.base().as_dict().data_view();
+                const auto slot5 = outer.find_slot(Value{Int{5}}.view());
+                CHECK(outer.slot_added(slot5));
+                CHECK(outer.slot_modified(slot5));
+                CHECK(out.modified());
+                return;
+            }
+            case 4:
+            {
+                // Cancelling position 0 alongside a surviving sibling edit in position 1 must wake.
+                auto slot_view = out.base().as_dict().begin_mutation(now).at(Value{Int{5}}.view());
+                auto list_view = slot_view.as_list();
+                auto elem0     = list_view.at(0);
+                auto elem1     = list_view.at(1);
+                elem0.as_dict().begin_mutation(now).set(Value{Int{8}}.view(), Value{Int{81}}.view());
+                elem1.as_dict().begin_mutation(now).set(Value{Int{9}}.view(), Value{Int{91}}.view());
+                static_cast<void>(elem0.begin_mutation(now).invalidate());
+                CHECK_FALSE(elem0.has_current_value());
+                CHECK(elem1.has_current_value());
+                CHECK(out.modified());
+                return;
+            }
+            case 5:
+            {
+                // Cancelling position 0 alongside a list resize must preserve the size change.
+                auto slot_view = out.base().as_dict().begin_mutation(now).at(Value{Int{5}}.view());
+                auto list_view = slot_view.as_list();
+                list_view.resize(3, now);
+                auto elem0 = list_view.at(0);
+                elem0.as_dict().begin_mutation(now).set(Value{Int{8}}.view(), Value{Int{82}}.view());
+                static_cast<void>(elem0.begin_mutation(now).invalidate());
+                CHECK_FALSE(elem0.has_current_value());
+                CHECK(list_view.size() == 3);
+                CHECK(out.modified());
+                return;
+            }
+            default:
+                return;
+            }
+        }
+    };
+
+    struct DynamicListInDictWakeProbe
+    {
+        static constexpr auto name = "eval_dynamic_list_in_dict_wake_probe";
+        static void           eval(In<"input", DictOfDynamicLists, InputValidity::Unchecked> input,
+                                   State<Int> wakes, Out<TS<Str>> out)
+        {
+            wakes.set(wakes.get() + 1);
+            CHECK(input.valid());
+            CHECK(input.modified());
+            const auto dict  = input.data_view();
+            const auto slot5 = dict.find_slot(Value{Int{5}}.view());
+            if (wakes.get() == 1)
+            {
+                CHECK_FALSE(dict.at_slot(slot5).has_current_value());
+            }
+            else if (wakes.get() == 2)
+            {
+                CHECK(dict.slot_added(slot5));
+                CHECK(dict.slot_modified(slot5));
+                CHECK(dict.at_slot(slot5).has_current_value());
+            }
+            else if (wakes.get() == 4)
+            {
+                auto slot_view = dict.at_slot(slot5);
+                CHECK(slot_view.as_list().size() == 3);
+            }
+            out.set(Str{"v" + std::to_string(wakes.get())});
+        }
+    };
+
+    struct ObserveCancelDynamicListInDictGraph
+    {
+        static constexpr auto name = "eval_observe_cancel_dynamic_list_in_dict_graph";
+        static Port<TS<Str>>  compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<DynamicListInDictWakeProbe>(w, wire<CancelDynamicListInDictSeq>(w, step));
+        }
+    };
+
     struct CancelNestedDictWrites
     {
         static constexpr auto name = "eval_cancel_nested_dict_writes";
@@ -1608,6 +1730,8 @@ TEST_CASE("eval_node: TSD invalidation defers dictionary and key-set notificatio
                  values<Str>(none, Str{"v1"}));
     CHECK_OUTPUT(testing::eval_node<ObserveCancelBundleInDictGraph>(values<Int>(1, 2, 3)),
                  values<Str>(Str{"v1"}, none, Str{"v2"}));
+    CHECK_OUTPUT(testing::eval_node<ObserveCancelDynamicListInDictGraph>(values<Int>(1, 2, 3, 4, 5)),
+                 values<Str>(Str{"v1"}, none, Str{"v2"}, Str{"v3"}, Str{"v4"}));
 }
 
 TEST_CASE("eval_node: nested TSD and TSB-of-TSD cancellation does not tick or wake consumers")

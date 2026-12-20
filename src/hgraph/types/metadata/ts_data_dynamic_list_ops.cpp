@@ -243,6 +243,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 }
                 if (index < elements_.size() && elements_[index].next_modified != no_modified_index)
                 {
+                    validity_.changed(index);
                     invalidate_modified_snapshot();
                     if (elements_[index].next_modified == index)
                     {
@@ -277,7 +278,6 @@ namespace hgraph::ts_data_plan_factory_detail
                         max_child_time = child_tracking->last_modified_time;
                     }
                 }
-                if (max_child_time == MIN_DT) { return false; }
                 tracking_.last_modified_time = max_child_time;
                 return true;
             }
