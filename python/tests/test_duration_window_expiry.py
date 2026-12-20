@@ -7,6 +7,35 @@ import pytest
 import hgraph as hg
 
 
+def test_feedback_dictionary_ticks_with_an_empty_delta_on_quiet_window_expiry():
+    window = hg.TSW[int, hg.WindowSize[2 * hg.MIN_TD], hg.WindowSize[timedelta(0)]]
+    windows = hg.TSD[str, window]
+    observed = []
+
+    @hg.compute_node
+    def append(sample: hg.TS[int]) -> windows:
+        return {"live": sample.value}
+
+    @hg.compute_node
+    def read(book: windows) -> hg.TS[int]:
+        child = book["live"]
+        observed.append((book.modified, {key: tuple(value) for key, value in book.value.items()},
+                         set(book.delta_value), child.window_delta["removed"]))
+        return len(child)
+
+    @hg.graph
+    def app(sample: hg.TS[int]) -> hg.TS[int]:
+        delayed = hg.feedback(windows)
+        delayed(append(sample))
+        return read(delayed())
+
+    assert hg.eval_node(app, [7]) == [None, 1, None, None, 0]
+    assert observed == [
+        (True, {"live": (7,)}, {"live"}, []),
+        (True, {"live": ()}, set(), [{"time": hg.MIN_ST + hg.MIN_TD, "value": 7}]),
+    ]
+
+
 def test_direct_owner_expires_equal_timestamp_samples_after_the_inclusive_boundary():
     start = hg.MIN_ST + 10 * hg.MIN_TD
     period = 2 * hg.MIN_TD

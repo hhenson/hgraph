@@ -7,6 +7,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <sstream>
+
 namespace polymorphic_feedback_repro
 {
     struct Event
@@ -424,4 +426,206 @@ TEST_CASE("feedback: passive consumption lets the loop quiesce naturally")
     CHECK_OUTPUT(hgraph::testing::eval_node<PassiveFeedbackAccumulator>(
                      hgraph::testing::values<Int>(1, 2, 3)),
                  hgraph::testing::values<Int>(1, 3, 6));
+}
+
+namespace
+{
+    using CountWindow = TSW<Int, 2, 1>;
+    using DurationWindow = TSWDuration<Int, 2, 0>;
+    template <typename Window> using WindowDict = TSD<Int, Window>;
+    constexpr Int window_key = 1;
+
+    template <typename Window>
+    struct AppendWindowSample
+    {
+        static void eval(In<"sample", TS<Int>> sample, Out<Window> out)
+        {
+            out.push(sample.value());
+        }
+    };
+
+    template <typename Window>
+    struct AppendKeyedWindowSample
+    {
+        static void eval(In<"sample", TS<Int>> sample, Out<WindowDict<Window>> out)
+        {
+            out[window_key].push(sample.value());
+        }
+    };
+
+    Str window_contents(const TSWInputView &window)
+    {
+        std::ostringstream text;
+        text << '[';
+        for (std::size_t i = 0; i < window.size(); ++i)
+        {
+            if (i != 0) { text << ", "; }
+            text << window.at(i).checked_as<Int>();
+        }
+        text << ']';
+        if (window.has_removed_value()) { text << " removed " << window.removed_value().checked_as<Int>(); }
+        return text.str();
+    }
+
+    template <typename Window>
+    struct ReadWindow
+    {
+        static void eval(In<"window", Window, InputValidity::Unchecked> window, Out<TS<Str>> out)
+        {
+            REQUIRE(window.modified());
+            out.set(window_contents(window));
+        }
+    };
+
+    template <typename Window>
+    struct ReadKeyedWindow
+    {
+        static void eval(In<"dict", WindowDict<Window>> dict, Out<TS<Str>> out)
+        {
+            REQUIRE(dict.modified());
+            REQUIRE(dict.contains(window_key));
+            auto window = dict[window_key];
+            const auto delta = dict.base().delta_value().as_bundle();
+            CHECK(delta.at("removed").as_set().size() == 0);
+            const auto modified = delta.at("modified").as_map();
+            out.set(window_contents(window) + " keys " + std::to_string(modified.size()));
+        }
+    };
+
+    template <typename Window, bool Keyed = false>
+    struct WindowFeedbackGraph
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> samples)
+        {
+            if constexpr (Keyed)
+            {
+                auto near = wire<AppendKeyedWindowSample<Window>>(w, samples);
+                return wire<ReadKeyedWindow<Window>>(w, stdlib::feedback(near)());
+            }
+            else
+            {
+                auto near = wire<AppendWindowSample<Window>>(w, samples);
+                return wire<ReadWindow<Window>>(w, stdlib::feedback(near)());
+            }
+        }
+    };
+
+    bool named_node(const NodeView &node, std::string_view expected)
+    {
+        const auto *schema = node.schema();
+        return schema != nullptr && schema->display_name != nullptr && schema->display_name == expected;
+    }
+
+    struct ObserveFeedbackCycles : LifecycleObserver
+    {
+        std::vector<DateTime> cycles;
+        std::vector<DateTime> deliveries;
+
+        void on_before_graph_evaluation(const GraphView &graph) override
+        {
+            cycles.push_back(graph.evaluation_time());
+        }
+
+        void on_before_node_evaluation(const NodeView &node) override
+        {
+            if (named_node(node, "feedback_source"))
+            {
+                deliveries.push_back(node.evaluation_clock().evaluation_time());
+            }
+        }
+    };
+
+    struct JoinHeldWindow
+    {
+        static void eval(In<"join", SIGNAL>,
+                         In<"window", CountWindow, InputActivity::Passive> window,
+                         Out<WindowDict<REF<CountWindow>>> out)
+        {
+            REQUIRE_FALSE(window.modified());
+            REQUIRE(window.size() == 2);
+            out[window_key].set(window.base().reference());
+        }
+    };
+
+    struct LateKeyFeedbackGraph
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> samples, Port<SIGNAL> join)
+        {
+            auto held = wire<AppendWindowSample<CountWindow>>(w, samples);
+            auto refs = wire<JoinHeldWindow>(w, join, held);
+            auto near = Port<WindowDict<CountWindow>>{w, refs.erased()};
+            return wire<ReadKeyedWindow<CountWindow>>(w, stdlib::feedback(near)());
+        }
+    };
+
+    struct ObserveLateWindowJoin : LifecycleObserver
+    {
+        std::optional<bool> sampled_rebind;
+
+        void on_before_node_evaluation(const NodeView &node) override
+        {
+            const auto now = node.evaluation_clock().evaluation_time();
+            if (now != MIN_ST + 2 * MIN_TD || !named_node(node, "feedback_sink"))
+            {
+                return;
+            }
+            auto input = node.input(now);
+            auto bundle = input.as_bundle();
+            auto source = bundle[0];
+            auto dict = source.as_dict();
+            sampled_rebind = dict.at(Value{window_key}.view()).delta_is_sampled_rebind();
+        }
+    };
+}
+
+TEST_CASE("tick-count window feedback shifts values and overflow by one cycle", "[window-feedback]")
+{
+    CHECK_OUTPUT(eval_node<WindowFeedbackGraph<CountWindow>>(values<Int>(4, 7, 9)),
+                 values<Str>(none, "[4]", "[4, 7]", "[7, 9] removed 4"));
+    CHECK_OUTPUT((eval_node<WindowFeedbackGraph<CountWindow, true>>(values<Int>(4, 7, 9))),
+                 values<Str>(none, "[4] keys 1", "[4, 7] keys 1", "[7, 9] removed 4 keys 1"));
+}
+
+TEST_CASE("duration window feedback delivers the arrival and expires on the far clock", "[window-feedback]")
+{
+    const auto arrival = MIN_ST + MIN_TD;
+    const auto near_exit = MIN_ST + 3 * MIN_TD;
+    const auto far_exit = MIN_ST + 4 * MIN_TD;
+    const std::vector<DateTime> cycles{MIN_ST, arrival, near_exit, far_exit};
+    const std::vector<DateTime> deliveries{arrival};
+    ObserveFeedbackCycles observer;
+    const EvalNodeRunOptions options{.observer = &observer};
+
+    SECTION("standalone")
+    {
+        CHECK_OUTPUT(eval_node_with_options<WindowFeedbackGraph<DurationWindow>>(options, values<Int>(7)),
+                     values<Str>(none, "[7]", none, none, "[] removed 7"));
+    }
+    SECTION("dictionary entry")
+    {
+        CHECK_OUTPUT((eval_node_with_options<WindowFeedbackGraph<DurationWindow, true>>(options, values<Int>(7))),
+                     values<Str>(none, "[7] keys 1", none, none, "[] removed 7 keys 0"));
+    }
+
+    CHECK(observer.cycles == cycles);
+    CHECK(observer.deliveries == deliveries);
+}
+
+TEST_CASE("a run ending before the far window expires does not evaluate the expiry cycle", "[window-feedback]")
+{
+    ObserveFeedbackCycles observer;
+    const EvalNodeRunOptions options{.end_time = MIN_ST + 4 * MIN_TD, .observer = &observer};
+    CHECK_OUTPUT(eval_node_with_options<WindowFeedbackGraph<DurationWindow>>(options, values<Int>(7)),
+                 values<Str>(none, "[7]"));
+    CHECK(observer.cycles == std::vector<DateTime>{MIN_ST, MIN_ST + MIN_TD, MIN_ST + 3 * MIN_TD});
+    CHECK(observer.deliveries == std::vector<DateTime>{MIN_ST + MIN_TD});
+}
+
+TEST_CASE("window feedback observes a dictionary key that joins between arrivals", "[window-feedback]")
+{
+    ObserveLateWindowJoin observer;
+    CHECK_OUTPUT(eval_node_with_options<LateKeyFeedbackGraph>(
+                     {.observer = &observer}, values<Int>(4, 7, none, none, 9), values<Bool>(none, none, true)),
+                 values<Str>(none, none, none, "[4, 7] keys 1", none, "[7, 9] removed 4 keys 1"));
+    CHECK(observer.sampled_rebind == true);
 }

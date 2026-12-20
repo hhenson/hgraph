@@ -1777,6 +1777,23 @@ namespace hgraph
             return ops != nullptr && ops->captures_while_invalid;
         }
 
+        [[nodiscard]] Value window_feedback_change(Value change)
+        {
+            if (!change.has_value()) { return change; }
+            const auto fields = change.view().as_bundle();
+            if (fields.at(tsw_delta_replacement).has_value() || fields.at(tsw_delta_cleared).checked_as<bool>())
+            {
+                return change;
+            }
+
+            const auto added = fields.at(tsw_delta_added).as_indexed_view();
+            if (added.size() == 0) { return {}; }
+            if (fields.at(tsw_delta_removed).as_indexed_view().size() == 0) { return change; }
+
+            // The destination window evicts from its own history and clock.
+            return build_window_change(change.binding(), false, added.at(0), false, {}, {});
+        }
+
         /**
          * The TSD capture, optionally restricted to the keys ``selects``
          * accepts.
@@ -1791,6 +1808,7 @@ namespace hgraph
          * std::function: this runs once per key per cycle, and the per-tick
          * path does not allocate (CLAUDE.md, single-threaded evaluation).
          */
+        template <bool ReplicateWindows = false>
         Value capture_delta_tsd_where(const TSInputView &in, DeltaKeySelector selects,
                                       const void *context)
         {
@@ -1832,6 +1850,7 @@ namespace hgraph
             }
 
             MapBuilder modified{key_binding, delta_binding};
+            bool omitted_window_change = false;
             for (const auto &[key, child] : dict.modified_items())
             {
                 if (selects != nullptr && !selects(context, key)) { continue; }
@@ -1840,8 +1859,25 @@ namespace hgraph
                 {
                     throw std::logic_error("capture_delta_tsd resolved the wrong child TS schema");
                 }
+                Value change = capture_mapped_delta(child, false);
+                if constexpr (ReplicateWindows)
+                {
+                    change = window_feedback_change(std::move(change));
+                    if (!change.has_value())
+                    {
+                        omitted_window_change = true;
+                        continue;
+                    }
+                }
                 detail::set_projected_item(modified, key_binding, delta_binding, key,
-                                           capture_mapped_delta(child, false).view(), in.schema()->element_ts());
+                                           change.view(), in.schema()->element_ts());
+            }
+
+            // A dictionary modified solely by departures has no feedback
+            // delivery. An explicit empty dictionary delta keeps its meaning.
+            if constexpr (ReplicateWindows)
+            {
+                if (omitted_window_change && modified.size() == 0 && removed.size() == 0) { return {}; }
             }
 
             // No strict removals: a capture reports what happened, and
@@ -1856,6 +1892,15 @@ namespace hgraph
         Value capture_delta_tsd(const TSInputView &in)
         {
             return capture_delta_tsd_where(in, nullptr, nullptr);
+        }
+
+        Value capture_window_feedback_delta(const TSInputView &input)
+        {
+            if (input.schema()->kind == TSTypeKind::TSW)
+            {
+                return window_feedback_change(capture_delta_tsw(input));
+            }
+            return capture_delta_tsd_where<true>(input, nullptr, nullptr);
         }
 
         Value capture_delta_tsl(const TSInputView &in)
@@ -2082,7 +2127,8 @@ namespace hgraph
             static_cast<void>(mutation.copy_value_from(delta));
         }
 
-        void apply_delta_tsw(const TSOutputView &out, const ValueView &delta)
+        template <bool Replicate>
+        void apply_tsw_delta(const TSOutputView &out, const ValueView &delta)
         {
             auto window = out.as_window();
             auto mutation = window.begin_mutation(out.evaluation_time());
@@ -2113,9 +2159,19 @@ namespace hgraph
             const auto added = fields.at(tsw_delta_added).as_indexed_view();
             const auto removed = fields.at(tsw_delta_removed).as_indexed_view();
             const bool cleared = fields.at(tsw_delta_cleared).checked_as<bool>();
+            if constexpr (Replicate)
+            {
+                if (!cleared && added.size() == 1 && removed.size() == 0)
+                {
+                    mutation.push(added.at(0));
+                    return;
+                }
+            }
             if (cleared || added.size() || removed.size())
                 mutation.apply_delta(cleared, added.size() ? added.at(0) : ValueView{}, removed);
         }
+
+        void apply_delta_tsw(const TSOutputView &out, const ValueView &delta) { apply_tsw_delta<false>(out, delta); }
 
         void apply_delta_tss(const TSOutputView &out, const ValueView &delta)
         {
@@ -2252,6 +2308,12 @@ namespace hgraph
         void apply_delta_tsd(const TSOutputView &out, const ValueView &delta) { apply_tsd_children<&apply_delta>(out, delta); }
         void apply_delta_tsl(const TSOutputView &out, const ValueView &delta) { apply_tsl_children<&apply_delta>(out, delta); }
         void apply_delta_tsb(const TSOutputView &out, const ValueView &delta) { apply_tsb_children<&apply_delta>(out, delta); }
+
+        void apply_window_feedback_delta(const TSOutputView &out, const ValueView &delta)
+        {
+            if (out.schema()->kind == TSTypeKind::TSW) { apply_tsw_delta<true>(out, delta); }
+            else { apply_tsd_children<&apply_tsw_delta<true>>(out, delta); }
+        }
     }  // namespace ts_data_detail
 
     Value capture_delta(const TSInputView &in)

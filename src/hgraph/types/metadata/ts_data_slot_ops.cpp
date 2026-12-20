@@ -12,6 +12,7 @@
 #include <hgraph/types/time_series/ts_data/impl/current_state_ops.h>
 #include <hgraph/types/time_series/ts_data/impl/checkpoint.h>
 #include <hgraph/types/time_series/ts_data/storage.h>
+#include <hgraph/types/time_series/ts_data/window_view.h>
 #include "../time_series/ts_data/collection_materialization.h"
 #include "../time_series/ts_data/deferred_publish.h"
 #include "../time_series/ts_data/ownership.h"
@@ -3461,7 +3462,16 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] static bool map_slot_in_surface(const TSDSlotStorage &store, std::size_t slot) noexcept
             {
                 if constexpr (Surface == SlotMapSurface::Live) { return store.slot_live(slot); }
-                return store.slot_live(slot) && store.slot_modified(slot);
+                if (!store.slot_live(slot) || !store.slot_modified(slot)) { return false; }
+                if (store.element_type().ops_ref().kind != TSTypeKind::TSW) { return true; }
+
+                // Quiet expiry modifies the dictionary and the window, but
+                // publishes no entry in the dictionary's value delta.
+                // The modified slot still participates in canonical capture.
+                const TSWDataView window{TSDataView{store.element_type(), store.child_at_slot(slot)}};
+                const DateTime now = store.tracking().last_modified_time;
+                return window.delta_value(now).has_value() || !window.has_removed_value(now) ||
+                       window.cleared(now) || window.replaced(now);
             }
 
             template <SlotMapSurface Surface>
