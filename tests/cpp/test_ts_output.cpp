@@ -2546,27 +2546,31 @@ TEST_CASE("An adapted dictionary projects copy-only window samples partly filled
         bool         operator==(const CopyOnlyInt &) const = default;
     };
 
-    // Owned<CopyOnlyInt> samples read through a plain CopyOnlyInt window: the
-    // schemas differ, so the detached live map projects each window through
-    // the collection materializer rather than the window copy hook.
+    // An Owned<int32> keyed producer of Owned<CopyOnlyInt> samples read as a
+    // plain int32 keyed dictionary of plain CopyOnlyInt samples. The key
+    // layouts differ, so binding_for builds the key adapter rather than
+    // handing back the producer, and the detached live map projects each
+    // window through the collection materializer, not the window copy hook.
     auto       &registry   = TypeRegistry::instance();
     const auto *int_meta   = registry.register_scalar<std::int32_t>("int32");
     const auto *plain_meta = registry.register_scalar<CopyOnlyInt>("CopyOnlyInt2163");
     const auto *owned_meta = registry.owned(plain_meta);
     const auto  plain_type = ValuePlanFactory::instance().type_for(plain_meta);
     const auto  owned_type = ValuePlanFactory::instance().type_for(owned_meta);
-    const auto *producer   = registry.tsd(int_meta, registry.tsw(owned_meta, 3, 1));
+    const auto  owned_key_type = ValuePlanFactory::instance().type_for(registry.owned(int_meta));
+    const auto *producer   = registry.tsd(registry.owned(int_meta), registry.tsw(owned_meta, 3, 1));
     const auto *requested  = registry.tsd(int_meta, registry.tsw(plain_meta, 3, 1));
 
     TSOutput    source{*producer};
     const Value key{std::int32_t{1}};
+    const Value source_key{owned_key_type, key.view()};
     const auto  push = [&](DateTime time, std::int64_t sample) {
         const CopyOnlyInt raw{sample};
         Value             plain{plain_type};
         plain.begin_mutation().as<CopyOnlyInt>() = raw;
         const Value owned{owned_type, plain.view()};
         auto        from  = source.data_view();
-        auto        child = from.as_dict().begin_mutation(time).at(key.view());
+        auto        child = from.as_dict().begin_mutation(time).at(source_key.view());
         child.as_window().begin_mutation(time).push(owned.view());
     };
 
@@ -2583,7 +2587,9 @@ TEST_CASE("An adapted dictionary projects copy-only window samples partly filled
         REQUIRE(samples.size() == count);
         for (std::size_t i = 0; i < count; ++i)
         {
-            CHECK(samples.at(i).concrete().checked_as<CopyOnlyInt>() == CopyOnlyInt{pushed[i]});
+            // The projection materialized plain samples, not Owned ones.
+            REQUIRE(samples.at(i).schema() == plain_meta);
+            CHECK(samples.at(i).checked_as<CopyOnlyInt>() == CopyOnlyInt{pushed[i]});
         }
         CHECK(borrowed.equals(detached.view()));
         CHECK(detached.view().equals(borrowed));
