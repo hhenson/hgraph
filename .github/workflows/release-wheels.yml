@@ -851,10 +851,18 @@ jobs:
           merge-multiple: true
           github-token: ${{ github.token }}
           run-id: ${{ needs.reuse-build.outputs.run-id || github.run_id }}
+      - name: Verify downloaded Kafka distributions
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python -m tools.verify_extension_distribution dist hgraph-kafka "$RELEASE_TAG" --candidate
       - name: Restamp Kafka distributions to the tag version
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: python tools/restamp_distribution.py dist "$RELEASE_TAG"
+      - name: Verify tagged Kafka distributions
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python -m tools.verify_extension_distribution dist hgraph-kafka "$RELEASE_TAG"
       - name: Publish Kafka package distributions to PyPI
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
         with:
@@ -906,10 +914,18 @@ jobs:
           merge-multiple: true
           github-token: ${{ github.token }}
           run-id: ${{ needs.reuse-build.outputs.run-id || github.run_id }}
+      - name: Verify downloaded analytics distributions
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python -m tools.verify_extension_distribution dist hgraph-analytics "$RELEASE_TAG" --candidate
       - name: Restamp analytics distributions to the tag version
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: python tools/restamp_distribution.py dist "$RELEASE_TAG"
+      - name: Verify tagged analytics distributions
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python -m tools.verify_extension_distribution dist hgraph-analytics "$RELEASE_TAG"
       - name: Publish analytics package distributions to PyPI
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
         with:
@@ -961,10 +977,18 @@ jobs:
           merge-multiple: true
           github-token: ${{ github.token }}
           run-id: ${{ needs.reuse-build.outputs.run-id || github.run_id }}
+      - name: Verify downloaded web distributions
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python -m tools.verify_extension_distribution dist hgraph-web "$RELEASE_TAG" --candidate
       - name: Restamp web distributions to the tag version
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: python tools/restamp_distribution.py dist "$RELEASE_TAG"
+      - name: Verify tagged web distributions
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python -m tools.verify_extension_distribution dist hgraph-web "$RELEASE_TAG"
       - name: Publish web package distributions to PyPI
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
         with:
@@ -1016,10 +1040,18 @@ jobs:
           merge-multiple: true
           github-token: ${{ github.token }}
           run-id: ${{ needs.reuse-build.outputs.run-id || github.run_id }}
+      - name: Verify downloaded persistence distributions
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python -m tools.verify_extension_distribution dist hgraph-persistence "$RELEASE_TAG" --candidate
       - name: Restamp persistence distributions to the tag version
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: python tools/restamp_distribution.py dist "$RELEASE_TAG"
+      - name: Verify tagged persistence distributions
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python -m tools.verify_extension_distribution dist hgraph-persistence "$RELEASE_TAG"
       - name: Publish persistence package distributions to PyPI
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
         with:
