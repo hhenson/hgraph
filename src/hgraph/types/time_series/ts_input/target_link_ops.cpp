@@ -1323,9 +1323,12 @@ namespace hgraph::detail
             {
                 auto mutation = target.begin_mutation(modified_time);
                 mutation.mark_modified();
-                const auto &state = *static_cast<const TSInputTargetLinkContext *>(context);
-                state.slot_access->sync_after_write(*target_link_storage_at(state, memory), target, modified_time);
             }
+            // A stale touch can join a newer window already open on the
+            // target without reporting a touch at its own time. Sync the
+            // link either way, as insert and remove do.
+            const auto &state = *static_cast<const TSInputTargetLinkContext *>(context);
+            state.slot_access->sync_after_write(*target_link_storage_at(state, memory), target, modified_time);
             return touched;
         }
 
