@@ -1122,6 +1122,24 @@ namespace hgraph
             {
                 const auto &state = *table.tracking_impl(table.context, memory);
                 state.parent.notify_child_cancelled(mutation_time);
+                return;
+            }
+            if (table.kind == TSTypeKind::TSL)
+            {
+                // A list that keeps its edit (e.g. a surviving resize) may still
+                // have become vacant again; update its enclosing slot's value
+                // flags while preserving the list's own wake.
+                auto &state = *table.mutable_tracking_impl(table.context, memory);
+                if (state.parent.has_ts_data_parent())
+                {
+                    const bool was_vacant = state.last_empty_delta_time == mutation_time;
+                    const bool vacant     = !table.has_current_value_impl(table.context, memory);
+                    if (vacant != was_vacant)
+                    {
+                        state.last_empty_delta_time = vacant ? mutation_time : MIN_DT;
+                        state.parent.notify_child_modified(mutation_time);
+                    }
+                }
             }
         }
     }
