@@ -628,33 +628,6 @@ bool TSDataMutationView::move_value_from(ValueView source) {
 namespace {
 enum class RetainedHistory { Preserve, Discard, PublishReplacement };
 
-/** Learns whether a clear's observers destroyed the value being cleared.
-
-    A synchronous observer woken by a clear may erase the dictionary slot that
-    holds the value (directly or through an enclosing slot) or destroy its
-    root output. Destruction first invalidates the value's observer set
-    (`invalidate_owned_ts_data_tree`, `TSOutput::~TSOutput`), which reaches
-    this probe without reading the destroyed record. */
-class ClearLivenessProbe final : public Notifiable {
-public:
-  explicit ClearLivenessProbe(TSDataObserverSet &observers) : observers_{&observers} {
-    observers.subscribe(this);
-  }
-  ClearLivenessProbe(const ClearLivenessProbe &) = delete;
-  ClearLivenessProbe &operator=(const ClearLivenessProbe &) = delete;
-  ~ClearLivenessProbe() override {
-    if (observers_ != nullptr && observers_->contains(this)) { observers_->unsubscribe(this); }
-  }
-
-  void notify(DateTime) override {}
-  void source_invalidated(const TSDataTracking *) noexcept override { observers_ = nullptr; }
-
-  [[nodiscard]] bool destroyed() const noexcept { return observers_ == nullptr; }
-
-private:
-  TSDataObserverSet *observers_;
-};
-
 bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
                       void *clearing_parent = nullptr) {
   void *memory = mutation.mutable_data();
@@ -669,9 +642,6 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
   }
 
   auto &state = *table.mutable_tracking_impl(table.context, memory);
-  // Child clears and this value's own dispatch run synchronous observers.
-  // Nothing below reads this value once one of them has destroyed it.
-  ClearLivenessProbe probe{state.observers};
 
   // A dictionary records an in-place clear against the slot's prior
   // publication, before the children below withdraw it: a fixed list has no
@@ -707,7 +677,6 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
       TSDataMutationView child{TSDataView{child_ref.type, child_ref.data},
                                now};
       const bool child_cleared = invalidate_value(child, child_history, memory);
-      if (probe.destroyed()) { return true; }
       if (child_cleared && child_ref.attach_parent) {
         child_clear_pending = true;
       }
@@ -734,7 +703,6 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
     recorded = detail::record_live_child_modified(parent_type.ops_ref(), parent, state.parent.child_id, now);
   }
   state.observers.notify(now);
-  if (probe.destroyed()) { return true; }
   if (dictionary_slot) {
     if (recorded && parent != clearing_parent && state.parent.parent_data() == parent) {
       detail::publish_recorded_child_modified(parent_type.ops_ref(), parent, now);
