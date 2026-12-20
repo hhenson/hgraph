@@ -276,6 +276,17 @@ declared bundle inheritance, is also preserved. Scalar (configuration)
 parameters are unaffected and keep the standard numeric conversions of the
 ordinary ``wire<>`` scalar path.
 
+Pattern matching refuses, as an ordinary candidate mismatch, every scalar shape
+the selected candidate could not wire as a const (hgraph#2224): a ``TSWAny``
+wildcard window accepts no scalar, because a value fixes no window shape and
+the wildcard cannot resolve a const target from it; and a structurally mutable
+``MutableList<T>`` or ``MutableSet<T>`` does not match a ``TSL``, ``TSW`` or
+``TSS`` parameter, because current-value compatibility has no conversion from
+mutable list or set storage (only ``MutableMap`` keeps its snapshot
+compatibility with ``TSD``). Such a call falls through to a wider overload or
+fails with ``OperatorResolutionError``, never with a wiring-time
+``std::logic_error``.
+
 **Nominal ancestry.** There is one ancestry walk, ``TypeRegistry::value_is_a``,
 with ``value_inheritance_distance`` computed over the same descent, so
 acceptance and ranking can never disagree: both first descend the covariant

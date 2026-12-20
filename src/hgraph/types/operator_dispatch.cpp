@@ -250,10 +250,16 @@ namespace hgraph
                 case TypePattern::Kind::TS:
                     return scalar_pattern_match(pattern.scalar, value_schema, map);
                 case TypePattern::Kind::TSS:
+                    // A structurally mutable set (``MutableSet<T>``) has no
+                    // auto-const conversion into a set time-series value
+                    // (hgraph#2224), so refuse it here rather than at wiring.
                     return value_schema->value_kind() == ValueTypeKind::Set &&
+                           !value_schema->is_mutable() &&
                            scalar_pattern_match(pattern.scalar, value_schema->element_type, map);
                 case TypePattern::Kind::TSL:
+                    // ``MutableList<T>`` is refused as for TSS (hgraph#2224).
                     return value_schema->value_kind() == ValueTypeKind::List &&
+                           !value_schema->is_mutable() &&
                            size_pattern_match(pattern,
                                               value_schema->is_fixed_size()
                                                   ? value_schema->fixed_size
@@ -269,8 +275,13 @@ namespace hgraph
                     // samples (hgraph#2163), so a window parameter accepts a
                     // dynamic list or variadic tuple of its element type and
                     // refuses a fixed-extent list here rather than at wiring.
-                    return value_schema->value_kind() == ValueTypeKind::List &&
-                           !value_schema->is_fixed_size() &&
+                    // A scalar fixes no window shape, so a ``TSWAny`` wildcard
+                    // cannot resolve a const target from one, and a
+                    // ``MutableList<T>`` has no auto-const conversion; both
+                    // are refused here as well (hgraph#2224).
+                    return !pattern.any_window &&
+                           value_schema->value_kind() == ValueTypeKind::List &&
+                           !value_schema->is_fixed_size() && !value_schema->is_mutable() &&
                            scalar_pattern_match(pattern.scalar, value_schema->element_type, map);
                 case TypePattern::Kind::TSB:
                     if (value_schema->value_kind() != ValueTypeKind::Bundle ||
