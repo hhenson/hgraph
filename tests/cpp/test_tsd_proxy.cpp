@@ -3735,6 +3735,101 @@ TEST_CASE("TSDProxy restores the child observer when a read recovers a missed re
     REQUIRE(view.as_dict().at(key.view()).value().checked_as<std::int32_t>() == 13);
 }
 
+TEST_CASE("TSDProxy chained recovery does not subscribe a child after its proxy left the source", "[proxy][keyed]")
+{
+    // hgraph#2181: reading the upstream child during recovery can synchronously
+    // deliver this proxy's insert to an observer that suspends, stops or
+    // rebinds it. The recovery must then not subscribe the old source's child.
+    using namespace hgraph;
+
+    enum class Leave { Suspend, Stop, Rebind };
+    struct Leaver final : SlotObserver
+    {
+        std::function<void()> action;
+        void on_capacity(std::size_t, std::size_t) override {}
+        void on_insert(std::size_t) override
+        {
+            if (auto leave = std::exchange(action, nullptr)) { leave(); }
+        }
+        void on_remove(std::size_t) override {}
+        void on_erase(std::size_t) override {}
+        void on_clear() override {}
+    };
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *tsd = registry.tsd(integer, ts);
+    const auto element_type = TSDataPlanFactory::instance().data_type_for(ts);
+    const auto source_type = TSDataPlanFactory::instance().data_type_for(tsd);
+    const auto proxy_type = proxy_data_type_for(*tsd, TSRoleTypeRef{element_type.as_role()});
+    TSData source{source_type}, other{source_type};
+    TSData upstream{proxy_type}, downstream{proxy_type};
+    auto source_view = source.view();
+    auto dict = source_view.as_dict();
+    auto upstream_view = upstream.view();
+    auto downstream_view = downstream.view();
+    Value key{1}, sibling{2}, first_value{11}, replacement{12}, sibling_value{21};
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + TimeDelta{1};
+    {
+        auto mutation = dict.begin_mutation(t1);
+        REQUIRE(mutation.at(key.view()).begin_mutation(t1).copy_value_from(first_value.view()));
+        REQUIRE(mutation.at(sibling.view()).begin_mutation(t1).copy_value_from(sibling_value.view()));
+    }
+    auto other_view = other.view();
+    {
+        auto other_dict = other_view.as_dict();
+        auto mutation = other_dict.begin_mutation(t1);
+        REQUIRE(mutation.at(key.view()).begin_mutation(t1).copy_value_from(first_value.view()));
+    }
+    ThrowingInsertObserver first;
+    dict.key_set().subscribe_slot_observer(&first);
+    auto detach = make_scope_exit([&] { dict.key_set().unsubscribe_slot_observer(&first); });
+    FailingValueBuilderContext up_builds{}, down_builds{};
+    bind_tsd_proxy(upstream_view, dict, &failing_value_refresh_ops, &up_builds, t1, TSDProxyChildRefresh::OnChildTick);
+    // Registered before the downstream proxy, so it runs before that proxy
+    // hears the recovered insert and leaves the source first.
+    Leaver leaver;
+    upstream_view.as_dict().key_set().subscribe_slot_observer(&leaver);
+    auto unsubscribe = make_scope_exit([&] { upstream_view.as_dict().key_set().unsubscribe_slot_observer(&leaver); });
+    bind_tsd_proxy(downstream_view, upstream_view.as_dict(), &failing_value_refresh_ops, &down_builds, t1,
+                   TSDProxyChildRefresh::OnChildTick);
+    auto &down = *static_cast<TSDProxy *>(const_cast<void *>(downstream_view.data()));
+    const auto slot = dict.find_slot(key.view());
+
+    const auto leave = GENERATE(Leave::Suspend, Leave::Stop, Leave::Rebind);
+    CAPTURE(static_cast<int>(leave));
+    leaver.action = [&] {
+        switch (leave)
+        {
+            case Leave::Suspend: down.suspend_source(); break;
+            case Leave::Stop: down.stop(); break;
+            case Leave::Rebind:
+                bind_tsd_proxy(downstream_view, other_view.as_dict(), &failing_value_refresh_ops, &down_builds, t2,
+                               TSDProxyChildRefresh::OnChildTick);
+                break;
+        }
+    };
+
+    first.throw_on_insert = slot;
+    {
+        auto mutation = dict.begin_mutation(t2);
+        REQUIRE(mutation.erase(key.view()));
+        REQUIRE_THROWS_AS(mutation.at(key.view()), std::runtime_error);
+        REQUIRE(mutation.at(key.view()).begin_mutation(t2).copy_value_from(replacement.view()));
+    }
+    // Recover the upstream insert through the downstream read.
+    try { static_cast<void>(downstream_view.as_dict().at(key.view())); }
+    catch (const std::exception &) {}
+    REQUIRE(leaver.action == nullptr);
+
+    // A left proxy holds no subscription on the old source's children: the
+    // recovered child is observed no more than an untouched sibling.
+    auto upstream_dict = upstream_view.as_dict();
+    CHECK(upstream_dict.at(key.view()).observer_count() == upstream_dict.at(sibling.view()).observer_count());
+}
+
 TEST_CASE("TSS key adapter over a TSDProxy key set relays a committed replay past a throwing observer", "[proxy][key-adapter]")
 {
     // hgraph#2182: the adapter relayed through ``notify_insert``, so the

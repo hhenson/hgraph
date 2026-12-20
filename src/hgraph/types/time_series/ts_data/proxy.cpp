@@ -1618,14 +1618,21 @@ namespace hgraph
 
     void TSDProxy::subscribe_source_child(std::size_t slot)
     {
-        if (child_refresh_ != TSDProxyChildRefresh::OnChildTick) { return; }
-        if (source_children_.size() <= slot) { source_children_.resize(slot + 1); }
-        if (!source_children_[slot]) { subscribe_source_child(slot, source_child_at_slot(slot)); }
+        if (child_refresh_ != TSDProxyChildRefresh::OnChildTick || source_suspended_ || !source_storage_.valid())
+            return;
+        if (source_children_.size() > slot && source_children_[slot]) { return; }
+        // Reading the child can run observers that suspend, stop or rebind this
+        // proxy; subscribe only to the source it was read from.
+        const auto *expected_source = source_storage_.data();
+        const auto source_child = source_child_at_slot(slot);
+        if (source_suspended_ || !source_storage_.valid() || source_storage_.data() != expected_source) { return; }
+        subscribe_source_child(slot, source_child);
     }
 
     void TSDProxy::subscribe_source_child(std::size_t slot, const TSDataView &source_child)
     {
-        if (child_refresh_ != TSDProxyChildRefresh::OnChildTick) { return; }
+        if (child_refresh_ != TSDProxyChildRefresh::OnChildTick || source_suspended_ || !source_storage_.valid())
+            return;
         if (source_children_.size() <= slot) { source_children_.resize(slot + 1); }
         if (!source_children_[slot])
             source_children_[slot] = std::make_unique<SourceChildNotifier>(*this, slot, source_child);
@@ -2450,17 +2457,24 @@ namespace hgraph
         if (owes_insert) { flags |= BuildingInsert; }
         // Reading the source can retry its failed build and synchronously
         // deliver our insert. That callback commits our stamp and delivery.
+        const auto *expected_source = source_storage_.data();
+        auto source_child = annotate_on_exception([&] { return source_child_at_slot(slot); },
+                                                  [&] { clear_pending(slot, BuildingInsert); });
+        if (owes_insert && !pending_owed(built_times_[slot])) { return false; }
+        // The read can run observers that suspend, stop or rebind this proxy.
+        if (source_suspended_ || !source_storage_.valid() || source_storage_.data() != expected_source ||
+            !has_child(slot) || !source_dict().slot_live(slot))
+        {
+            clear_pending(slot, BuildingInsert);
+            return false;
+        }
         // Removal drops the per-child subscription and the insert callback
         // restores it. A recovered insert never saw that callback, so restore
         // it here from the child just read; it is a no-op where the callback
         // already did (hgraph#2181). A throw clears the insert window like
         // the read does.
-        auto source_child = annotate_on_exception([&] {
-            auto child = source_child_at_slot(slot);
-            subscribe_source_child(slot, child);
-            return child;
-        }, [&] { clear_pending(slot, BuildingInsert); });
-        if (owes_insert && !pending_owed(built_times_[slot])) { return false; }
+        annotate_on_exception([&] { subscribe_source_child(slot, source_child); },
+                              [&] { clear_pending(slot, BuildingInsert); });
         refresh_child_at_slot(slot, modified_time, source_child);
         if (owes_insert)
         {
