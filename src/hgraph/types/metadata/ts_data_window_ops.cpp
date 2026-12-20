@@ -438,7 +438,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 invalidate_delta_projection();
                 if (tick_.time == modified_time && tick_.retired()) { return; }
                 tick_ = WindowTick{.time = modified_time, .state = WindowTickState{WindowTickState::Replaced}};
-                if (!empty()) { tick_.state.mark(WindowTickState::Added); }
+                if (!empty() && time_at(size_ - 1) == modified_time) { tick_.state.mark(WindowTickState::Added); }
             }
 
             void clear_values(DateTime modified_time)

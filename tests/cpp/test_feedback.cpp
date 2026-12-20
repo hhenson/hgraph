@@ -477,7 +477,7 @@ namespace
         }
     };
 
-    template <typename Window>
+    template <typename Window, bool CheckReadiness = false>
     struct ReadKeyedWindow
     {
         static void eval(In<"dict", WindowDict<Window>> dict, Out<TS<Str>> out)
@@ -488,7 +488,14 @@ namespace
             const auto delta = dict.base().delta_value().as_bundle();
             CHECK(delta.at("removed").as_set().size() == 0);
             const auto modified = delta.at("modified").as_map();
-            out.set(window_contents(window) + " keys " + std::to_string(modified.size()));
+            CHECK(window.modified());
+            CHECK(window.base().delta_value().has_value() == (modified.size() == 1));
+            auto contents = window_contents(window) + " keys " + std::to_string(modified.size());
+            if constexpr (CheckReadiness)
+            {
+                contents += window.all_valid() ? " ready" : " warming";
+            }
+            out.set(std::move(contents));
         }
     };
 
@@ -520,6 +527,7 @@ namespace
     {
         std::vector<DateTime> cycles;
         std::vector<DateTime> deliveries;
+        std::optional<DateTime> inspect_retired_expiry;
 
         void on_before_graph_evaluation(const GraphView &graph) override
         {
@@ -533,28 +541,40 @@ namespace
                 deliveries.push_back(node.evaluation_clock().evaluation_time());
             }
         }
+
+        void on_before_stop_graph(const GraphView &graph) override
+        {
+            if (!inspect_retired_expiry) { return; }
+            for (std::size_t i = 0; i < graph.node_count(); ++i)
+            {
+                const auto node = graph.node_at(i);
+                if (!named_node(node, "feedback_source")) { continue; }
+                const auto output = node.output(*inspect_retired_expiry);
+                CHECK(output.delta_value().as_bundle().at("modified").as_map().size() == 0);
+            }
+        }
     };
 
+    template <typename Window>
     struct JoinHeldWindow
     {
         static void eval(In<"join", SIGNAL>,
-                         In<"window", CountWindow, InputActivity::Passive> window,
-                         Out<WindowDict<REF<CountWindow>>> out)
+                         In<"window", Window, InputActivity::Passive> window,
+                         Out<WindowDict<REF<Window>>> out)
         {
-            REQUIRE_FALSE(window.modified());
-            REQUIRE(window.size() == 2);
             out[window_key].set(window.base().reference());
         }
     };
 
+    template <typename Window, bool CheckReadiness = false>
     struct LateKeyFeedbackGraph
     {
         static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> samples, Port<SIGNAL> join)
         {
-            auto held = wire<AppendWindowSample<CountWindow>>(w, samples);
-            auto refs = wire<JoinHeldWindow>(w, join, held);
-            auto near = Port<WindowDict<CountWindow>>{w, refs.erased()};
-            return wire<ReadKeyedWindow<CountWindow>>(w, stdlib::feedback(near)());
+            auto held = wire<AppendWindowSample<Window>>(w, samples);
+            auto refs = wire<JoinHeldWindow<Window>>(w, join, held);
+            auto near = Port<WindowDict<Window>>{w, refs.erased()};
+            return wire<ReadKeyedWindow<Window, CheckReadiness>>(w, stdlib::feedback(near)());
         }
     };
 
@@ -574,6 +594,95 @@ namespace
             auto source = bundle[0];
             auto dict = source.as_dict();
             sampled_rebind = dict.at(Value{window_key}.view()).delta_is_sampled_rebind();
+        }
+    };
+
+    using WindowList = TSL<DurationWindow, 1>;
+    using WindowBundle = UnNamedTSB<Field<"window", DurationWindow>, Field<"scalar", TS<Int>>>;
+    using WindowDictOfDict = WindowDict<WindowDict<DurationWindow>>;
+    using WindowDictOfBundle = WindowDict<WindowBundle>;
+
+    template <typename Cursor>
+    auto nested_window(Cursor &cursor)
+    {
+        using Schema = typename Cursor::schema;
+        if constexpr (std::same_as<Schema, WindowBundle>) { return cursor.template field<"window">(); }
+        else if constexpr (std::same_as<Schema, WindowList>) { return cursor[0]; }
+        else if constexpr (std::same_as<Schema, WindowDictOfBundle>)
+        {
+            return cursor[window_key].template field<"window">();
+        }
+        else { return cursor[window_key][window_key]; }
+    }
+
+    template <typename Shape>
+    struct NestedWindowFeedbackGraph
+    {
+        struct Append
+        {
+            static void eval(In<"sample", TS<Int>> sample, Out<Shape> out)
+            {
+                nested_window(out).push(sample.value());
+                if constexpr (std::same_as<Shape, WindowBundle>)
+                {
+                    out.template field<"scalar">().set(sample.value() + 1);
+                }
+            }
+        };
+
+        struct Read
+        {
+            static void eval(In<"container", Shape> in, Out<TS<Str>> out)
+            {
+                const auto window = nested_window(in);
+                REQUIRE(window.modified());
+                if constexpr (std::same_as<Shape, WindowBundle>)
+                {
+                    CHECK(in.template field<"scalar">().value() == 8);
+                }
+                out.set(window_contents(window));
+            }
+        };
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> samples)
+        {
+            auto near = wire<Append>(w, samples);
+            return wire<Read>(w, stdlib::feedback(near)());
+        }
+    };
+
+    struct ClearWindowFeedbackGraph
+    {
+        struct Write
+        {
+            static void eval(In<"sample", TS<Int>> sample, Out<CountWindow> out)
+            {
+                auto mutation = out.begin_mutation(out.evaluation_time());
+                if (sample.value() < 0) { mutation.clear(); }
+                if (sample.value() != -1)
+                {
+                    mutation.push(Value{sample.value() == -2 ? Int{9} : sample.value()}.view());
+                }
+            }
+        };
+
+        struct Read
+        {
+            static void eval(In<"window", CountWindow, InputValidity::Unchecked> window, Out<TS<Str>> out)
+            {
+                auto contents = window_contents(window);
+                for (const auto time : window.removed_value_times())
+                {
+                    contents += " departure from " + std::to_string((time - MIN_ST) / MIN_TD);
+                }
+                out.set(std::move(contents));
+            }
+        };
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> samples)
+        {
+            auto near = wire<Write>(w, samples);
+            return wire<Read>(w, stdlib::feedback(near)());
         }
     };
 }
@@ -603,6 +712,7 @@ TEST_CASE("duration window feedback delivers the arrival and expires on the far 
     }
     SECTION("dictionary entry")
     {
+        observer.inspect_retired_expiry = far_exit;
         CHECK_OUTPUT((eval_node_with_options<WindowFeedbackGraph<DurationWindow, true>>(options, values<Int>(7))),
                      values<Str>(none, "[7] keys 1", none, none, "[] removed 7 keys 0"));
     }
@@ -624,8 +734,66 @@ TEST_CASE("a run ending before the far window expires does not evaluate the expi
 TEST_CASE("window feedback observes a dictionary key that joins between arrivals", "[window-feedback]")
 {
     ObserveLateWindowJoin observer;
-    CHECK_OUTPUT(eval_node_with_options<LateKeyFeedbackGraph>(
+    CHECK_OUTPUT(eval_node_with_options<LateKeyFeedbackGraph<CountWindow>>(
                      {.observer = &observer}, values<Int>(4, 7, none, none, 9), values<Bool>(none, none, true)),
-                 values<Str>(none, none, none, "[4, 7] keys 1", none, "[7, 9] removed 4 keys 1"));
+                 values<Str>(none, none, none, "[4, 7] keys 0", none, "[7, 9] removed 4 keys 1"));
     CHECK(observer.sampled_rebind == true);
+}
+
+TEST_CASE("a window arriving on its join cycle publishes its arrival through feedback", "[window-feedback]")
+{
+    CHECK_OUTPUT(eval_node<LateKeyFeedbackGraph<CountWindow>>(values<Int>(4, 7, 9),
+                                                            values<Bool>(none, none, true)),
+                 values<Str>(none, none, none, "[7, 9] keys 1"));
+}
+
+TEST_CASE("sampled duration windows expire on the far clock", "[window-feedback]")
+{
+    using Window = TSWDuration<Int, 3, 0>;
+    CHECK_OUTPUT(eval_node<LateKeyFeedbackGraph<Window>>(values<Int>(4, 7), values<Bool>(none, none, true)),
+                 values<Str>(none, none, none, "[4, 7] keys 0", none, "[7] removed 4 keys 0",
+                             "[] removed 7 keys 0"));
+}
+
+TEST_CASE("sampled duration windows preserve the source's readiness span", "[window-feedback]")
+{
+    using Window = TSWDuration<Int, 10, 10>;
+    CHECK_OUTPUT((eval_node<LateKeyFeedbackGraph<Window, true>>(
+                     values<Int>(4, none, none, none, none, none, none, none, none, 7),
+                     values<Bool>(none, none, none, none, none, true))),
+                 values<Str>(none, none, none, none, none, none, "[4] keys 0 warming", none, none, none,
+                             "[4, 7] keys 1 warming", none, "[7] removed 4 keys 0 warming",
+                             none, none, none, none, none, none, none, none, "[] removed 7 keys 0 warming"));
+}
+
+TEST_CASE("nested window feedback delivers arrivals and lets its windows expire", "[window-feedback]")
+{
+    ObserveFeedbackCycles observer;
+    const EvalNodeRunOptions options{.observer = &observer};
+    const auto expected = values<Str>(none, "[7]", none, none, "[] removed 7");
+    SECTION("list")
+    {
+        CHECK_OUTPUT(eval_node_with_options<NestedWindowFeedbackGraph<WindowList>>(options, values<Int>(7)), expected);
+    }
+    SECTION("bundle with a scalar sibling")
+    {
+        CHECK_OUTPUT(eval_node_with_options<NestedWindowFeedbackGraph<WindowBundle>>(options, values<Int>(7)), expected);
+    }
+    SECTION("nested dictionary")
+    {
+        CHECK_OUTPUT(eval_node_with_options<NestedWindowFeedbackGraph<WindowDictOfDict>>(options, values<Int>(7)), expected);
+    }
+    SECTION("dictionary of bundles")
+    {
+        CHECK_OUTPUT(eval_node_with_options<NestedWindowFeedbackGraph<WindowDictOfBundle>>(options, values<Int>(7)), expected);
+    }
+    CHECK(observer.deliveries == std::vector<DateTime>{MIN_ST + MIN_TD});
+}
+
+TEST_CASE("clearing feedback windows records departures with far sample times", "[window-feedback]")
+{
+    CHECK_OUTPUT(eval_node<ClearWindowFeedbackGraph>(values<Int>(7, none, -1)),
+                 values<Str>(none, "[7]", none, "[] departure from 1"));
+    CHECK_OUTPUT(eval_node<ClearWindowFeedbackGraph>(values<Int>(7, none, -2)),
+                 values<Str>(none, "[7]", none, "[9] departure from 1"));
 }

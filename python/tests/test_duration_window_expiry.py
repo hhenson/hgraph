@@ -36,6 +36,40 @@ def test_feedback_dictionary_ticks_with_an_empty_delta_on_quiet_window_expiry():
     ]
 
 
+def test_feedback_dictionary_samples_held_history_and_shifts_its_times():
+    window = hg.TSW[int, hg.WindowSize[3 * hg.MIN_TD], hg.WindowSize[timedelta(0)]]
+    windows = hg.TSD[str, window]
+    refs = hg.TSD[str, hg.REF[window]]
+    observed = []
+
+    @hg.compute_node(active=("signal",))
+    def join(signal: hg.SIGNAL, held: hg.REF[window]) -> refs:
+        return {"live": held.value}
+
+    @hg.compute_node
+    def read(book: windows) -> hg.TS[int]:
+        child = book["live"]
+        observed.append((book.modified, child.modified, tuple(book.value["live"]), dict(book.delta_value),
+                         child.delta_value, tuple(child.value_times)))
+        return len(child)
+
+    @hg.graph
+    def app(sample: hg.TS[int], signal: hg.SIGNAL) -> hg.TS[int]:
+        held = hg.to_window(sample, 3 * hg.MIN_TD, timedelta(0))
+        delayed = hg.feedback(windows)
+        delayed(join(signal, held))
+        return read(delayed())
+
+    t1 = hg.MIN_ST + hg.MIN_TD
+    t2 = t1 + hg.MIN_TD
+    assert hg.eval_node(app, [4, 7], [None, None, True]) == [None, None, None, 2, None, 1, 0]
+    assert observed == [
+        (True, True, (4, 7), {}, None, (t1, t2)),
+        (True, True, (7,), {}, None, (t2,)),
+        (True, True, (), {}, None, ()),
+    ]
+
+
 def test_direct_owner_expires_equal_timestamp_samples_after_the_inclusive_boundary():
     start = hg.MIN_ST + 10 * hg.MIN_TD
     period = 2 * hg.MIN_TD

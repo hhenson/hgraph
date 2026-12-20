@@ -33,12 +33,6 @@ namespace hgraph
             }
         }
 
-        [[nodiscard]] bool replicates_windows(const TSValueTypeMetaData &schema)
-        {
-            return schema.kind == TSTypeKind::TSW ||
-                   (schema.kind == TSTypeKind::TSD && schema.element_ts()->kind == TSTypeKind::TSW);
-        }
-
         [[nodiscard]] bool try_copy_feedback_state(
             const ValueView &state, const ValueView &source)
         {
@@ -415,7 +409,7 @@ namespace hgraph
         NodeCallbacks callbacks;
         callbacks.start    = has_initial_delta ? &start_feedback_source_with_initial_delta_cached
                                                : &start_feedback_source;
-        callbacks.evaluate = replicates_windows(output_schema) ? &evaluate_window_feedback_source
+        callbacks.evaluate = output_schema.contains_window() ? &evaluate_window_feedback_source
                                                                : &evaluate_feedback_source;
         callbacks.stop     = &stop_feedback_source;
 
@@ -445,7 +439,7 @@ namespace hgraph
 
         NodeCallbacks callbacks;
         callbacks.start    = &start_feedback_sink;
-        callbacks.evaluate = replicates_windows(schema) ? &evaluate_feedback_sink<true> : &evaluate_feedback_sink<false>;
+        callbacks.evaluate = schema.contains_window() ? &evaluate_feedback_sink<true> : &evaluate_feedback_sink<false>;
         callbacks.stop     = &stop_feedback_sink;
 
         const std::array cache_field{NodeStorageField{

@@ -1781,17 +1781,39 @@ namespace hgraph
         {
             if (!change.has_value()) { return change; }
             const auto fields = change.view().as_bundle();
-            if (fields.at(tsw_delta_replacement).has_value() || fields.at(tsw_delta_cleared).checked_as<bool>())
+            const auto replacement = fields.at(tsw_delta_replacement);
+            if (replacement.has_value())
             {
-                return change;
+                // The captured history crosses with the same delay as live arrivals.
+                BundleBuilder shifted{change.binding()};
+                const auto list_type = shifted.field_binding(tsw_delta_replacement);
+                const auto sample_type = compact_element_binding(list_type);
+                ListBuilder samples{sample_type};
+                for (const auto entry : replacement.as_indexed_view())
+                {
+                    const auto source = entry.as_bundle();
+                    const auto time = source.at(tsw_sample_time).checked_as<DateTime>();
+                    BundleBuilder sample{sample_type};
+                    sample.set(tsw_sample_value, source.at(tsw_sample_value));
+                    sample.set(tsw_sample_time, Value{time < MAX_DT ? time + MIN_TD : MAX_DT});
+                    samples.push_back(sample.build());
+                }
+                auto storage = samples.build_storage();
+                shifted.set(tsw_delta_cleared, fields.at(tsw_delta_cleared));
+                shifted.set(tsw_delta_added, fields.at(tsw_delta_added));
+                shifted.set(tsw_delta_removed, fields.at(tsw_delta_removed));
+                shifted.set(tsw_delta_replacement, ValueView{list_type, &storage});
+                return shifted.build();
             }
 
             const auto added = fields.at(tsw_delta_added).as_indexed_view();
-            if (added.size() == 0) { return {}; }
+            const bool cleared = fields.at(tsw_delta_cleared).checked_as<bool>();
+            if (added.size() == 0 && !cleared) { return {}; }
             if (fields.at(tsw_delta_removed).as_indexed_view().size() == 0) { return change; }
 
             // The destination window evicts from its own history and clock.
-            return build_window_change(change.binding(), false, added.at(0), false, {}, {});
+            return build_window_change(change.binding(), cleared, added.size() ? added.at(0) : ValueView{},
+                                       false, {}, {});
         }
 
         /**
@@ -1859,15 +1881,12 @@ namespace hgraph
                 {
                     throw std::logic_error("capture_delta_tsd resolved the wrong child TS schema");
                 }
-                Value change = capture_mapped_delta(child, false);
-                if constexpr (ReplicateWindows)
+                const bool window_change = ReplicateWindows && child.schema()->contains_window();
+                const Value change = window_change ? capture_window_feedback_delta(child) : capture_mapped_delta(child, false);
+                if (window_change && !change.has_value())
                 {
-                    change = window_feedback_change(std::move(change));
-                    if (!change.has_value())
-                    {
-                        omitted_window_change = true;
-                        continue;
-                    }
+                    omitted_window_change = true;
+                    continue;
                 }
                 detail::set_projected_item(modified, key_binding, delta_binding, key,
                                            change.view(), in.schema()->element_ts());
@@ -1894,16 +1913,8 @@ namespace hgraph
             return capture_delta_tsd_where(in, nullptr, nullptr);
         }
 
-        Value capture_window_feedback_delta(const TSInputView &input)
-        {
-            if (input.schema()->kind == TSTypeKind::TSW)
-            {
-                return window_feedback_change(capture_delta_tsw(input));
-            }
-            return capture_delta_tsd_where<true>(input, nullptr, nullptr);
-        }
-
-        Value capture_delta_tsl(const TSInputView &in)
+        template <bool ReplicateWindows>
+        Value capture_list_delta(const TSInputView &in)
         {
             const auto canonical = canonical_delta_binding(in, "capture_delta");
             const auto list      = in.as_list();
@@ -1919,12 +1930,19 @@ namespace hgraph
             }
 
             MapBuilder builder{key_binding, val_binding};
+            bool omitted_window_change = false;
             const auto capture_child = [&](std::size_t index, const TSInputView &child) {
                 const auto key = static_cast<Int>(index);
                 // A forwarded dictionary can lose its reference and still owe a child delta.
                 // An explicit clear of the list position is already in the removed set.
                 if (!child.valid() && (removed.contains(&key) || !child_delta_worth_capturing(child))) return;
-                const Value captured = capture_delta(child);
+                const bool window_change = ReplicateWindows && child.schema()->contains_window();
+                const Value captured = window_change ? capture_window_feedback_delta(child) : capture_delta(child);
+                if (window_change && !captured.has_value())
+                {
+                    omitted_window_change = true;
+                    return;
+                }
                 builder.set_item(ValueView{key_binding, &key}, captured.view());
             };
             if (in.schema()->element_ts()->kind == TSTypeKind::TSL) {
@@ -1934,15 +1952,20 @@ namespace hgraph
             } else {
                 for (const auto &[index, child] : list.modified_items()) { capture_child(index, child); }
             }
+            const auto size = list.size_modified();
+            if (omitted_window_change && builder.size() == 0 && removed.size() == 0 && !size) { return {}; }
             SetStorage removed_storage  = removed.build_storage();
             MapStorage modified_storage = builder.build_storage();
             bundle.set(tsl_delta_removed, ValueView{removed_type, &removed_storage});
             bundle.set(tsl_delta_modified, ValueView{modified_type, &modified_storage});
-            if (const auto size = list.size_modified()) { bundle.set(tsl_delta_size, Value{static_cast<Int>(*size)}); }
+            if (size) { bundle.set(tsl_delta_size, Value{static_cast<Int>(*size)}); }
             return bundle.build();
         }
 
-        Value capture_delta_tsb(const TSInputView &in)
+        Value capture_delta_tsl(const TSInputView &in) { return capture_list_delta<false>(in); }
+
+        template <bool ReplicateWindows>
+        Value capture_bundle_delta(const TSInputView &in)
         {
             const auto &schema = require_schema(in.schema(), "capture_delta");
             const auto canonical = canonical_delta_binding(in, "capture_delta");
@@ -1952,12 +1975,22 @@ namespace hgraph
             std::vector<ValueTypeRef> field_bindings;
             field_bindings.reserve(bundle.size());
             bool requires_realized_owner = false;
+            bool omitted_window_change = false;
+            bool has_entry = false;
             for (std::size_t index = 0; index < bundle.size(); ++index)
             {
                 field_bindings.push_back(builder.field_binding(index));
                 auto child = bundle.at(index);
                 if ((!child.modified() && !has_list_edit(child)) || !child_delta_worth_capturing(child)) { continue; }
-                captured[index].emplace(capture_delta(child));
+                const bool window_change = ReplicateWindows && child.schema()->contains_window();
+                Value change = window_change ? capture_window_feedback_delta(child) : capture_delta(child);
+                if (window_change && !change.has_value())
+                {
+                    omitted_window_change = true;
+                    continue;
+                }
+                has_entry = true;
+                captured[index].emplace(std::move(change));
                 const auto child_binding = captured[index]->binding();
                 if (field_bindings[index] != child_binding)
                 {
@@ -1966,6 +1999,7 @@ namespace hgraph
                 }
             }
 
+            if (omitted_window_change && !has_entry) { return {}; }
             if (requires_realized_owner)
             {
                 builder = BundleBuilder{
@@ -1980,6 +2014,20 @@ namespace hgraph
                 }
             }
             return builder.build();
+        }
+
+        Value capture_delta_tsb(const TSInputView &in) { return capture_bundle_delta<false>(in); }
+
+        Value capture_window_feedback_delta(const TSInputView &input)
+        {
+            switch (input.schema()->kind)
+            {
+                case TSTypeKind::TSW: return window_feedback_change(capture_delta_tsw(input));
+                case TSTypeKind::TSD: return capture_delta_tsd_where<true>(input, nullptr, nullptr);
+                case TSTypeKind::TSL: return capture_list_delta<true>(input);
+                case TSTypeKind::TSB: return capture_bundle_delta<true>(input);
+                default: return capture_delta(input);
+            }
         }
 
         bool delta_has_effect_atomic(const TSOutputView &, const ValueView &delta)
@@ -2161,9 +2209,10 @@ namespace hgraph
             const bool cleared = fields.at(tsw_delta_cleared).checked_as<bool>();
             if constexpr (Replicate)
             {
-                if (!cleared && added.size() == 1 && removed.size() == 0)
+                if (removed.size() == 0)
                 {
-                    mutation.push(added.at(0));
+                    if (cleared) { mutation.clear(); }
+                    if (added.size() == 1) { mutation.push(added.at(0)); }
                     return;
                 }
             }
@@ -2311,8 +2360,16 @@ namespace hgraph
 
         void apply_window_feedback_delta(const TSOutputView &out, const ValueView &delta)
         {
-            if (out.schema()->kind == TSTypeKind::TSW) { apply_tsw_delta<true>(out, delta); }
-            else { apply_tsd_children<&apply_tsw_delta<true>>(out, delta); }
+            if (!delta.has_value()) { return; }
+            if (!out.schema()->contains_window()) { return apply_delta(out, delta); }
+            switch (out.schema()->kind)
+            {
+                case TSTypeKind::TSW: return apply_tsw_delta<true>(out, delta);
+                case TSTypeKind::TSD: return apply_tsd_children<&apply_window_feedback_delta>(out, delta);
+                case TSTypeKind::TSL: return apply_tsl_children<&apply_window_feedback_delta>(out, delta);
+                case TSTypeKind::TSB: return apply_tsb_children<&apply_window_feedback_delta>(out, delta);
+                default: return apply_delta(out, delta);
+            }
         }
     }  // namespace ts_data_detail
 

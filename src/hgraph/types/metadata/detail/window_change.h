@@ -15,7 +15,7 @@ namespace hgraph
         [[nodiscard]] Value build_window_change(ValueTypeRef binding, bool cleared, ValueView arrival,
                                                 bool replacement, Range<ValueView> samples, Range<DateTime> times);
 
-        /** Capture a window or dictionary of windows for feedback. An empty result needs no delivery. */
+        /** Capture feedback changes for a window or a container of windows. An empty result needs no delivery. */
         [[nodiscard]] Value capture_window_feedback_delta(const TSInputView &input);
 
         /** Apply feedback arrivals using the receiving window's eviction rules. */

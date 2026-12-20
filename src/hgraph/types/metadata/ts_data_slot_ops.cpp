@@ -3465,13 +3465,10 @@ namespace hgraph::ts_data_plan_factory_detail
                 if (!store.slot_live(slot) || !store.slot_modified(slot)) { return false; }
                 if (store.element_type().ops_ref().kind != TSTypeKind::TSW) { return true; }
 
-                // Quiet expiry modifies the dictionary and the window, but
-                // publishes no entry in the dictionary's value delta.
-                // The modified slot still participates in canonical capture.
+                // Quiet expiry and sampled history still participate in canonical capture.
                 const TSWDataView window{TSDataView{store.element_type(), store.child_at_slot(slot)}};
                 const DateTime now = store.tracking().last_modified_time;
-                return window.delta_value(now).has_value() || !window.has_removed_value(now) ||
-                       window.cleared(now) || window.replaced(now);
+                return window.delta_value(now).has_value() || window.cleared(now);
             }
 
             template <SlotMapSurface Surface>
