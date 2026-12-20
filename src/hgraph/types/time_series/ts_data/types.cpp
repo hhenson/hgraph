@@ -770,7 +770,9 @@ namespace hgraph
             for (std::size_t i = 0; i < inline_tracking_count_; ++i)
             {
                 auto *tracking = std::exchange(inline_trackings_[i], nullptr);
-                if (tracking != nullptr && tracking->last_modified_time == evaluation_time_)
+                if (tracking != nullptr &&
+                    (tracking->last_modified_time == evaluation_time_ ||
+                     tracking->cleared_at(evaluation_time_)))
                 {
                     tracking->observers.notify(evaluation_time_);
                 }
@@ -778,11 +780,21 @@ namespace hgraph
             for (std::size_t i = 0; i < overflow_trackings_.size(); ++i)
             {
                 auto *tracking = std::exchange(overflow_trackings_[i], nullptr);
-                if (tracking != nullptr && tracking->last_modified_time == evaluation_time_)
+                if (tracking != nullptr &&
+                    (tracking->last_modified_time == evaluation_time_ ||
+                     tracking->cleared_at(evaluation_time_)))
                 {
                     tracking->observers.notify(evaluation_time_);
                 }
             }
+        }
+
+        bool DeferredTSDNotificationScope::is_deferring(const TSDataTracking &owner_tracking,
+                                                        DateTime evaluation_time) noexcept
+        {
+            const auto *scope = active_deferred_tsd_scope;
+            return scope != nullptr && scope->evaluation_time_ == evaluation_time &&
+                   scope->owns_tracking(owner_tracking);
         }
 
         bool DeferredTSDNotificationScope::try_defer_tracking(TSDataTracking &tracking, DateTime modified_time)
@@ -1110,6 +1122,24 @@ namespace hgraph
             {
                 const auto &state = *table.tracking_impl(table.context, memory);
                 state.parent.notify_child_cancelled(mutation_time);
+                return;
+            }
+            if (table.kind == TSTypeKind::TSL)
+            {
+                // A list that keeps its edit (e.g. a surviving resize) may still
+                // have become vacant again; update its enclosing slot's value
+                // flags while preserving the list's own wake.
+                auto &state = *table.mutable_tracking_impl(table.context, memory);
+                if (state.last_modified_time == mutation_time && state.parent.has_ts_data_parent())
+                {
+                    const bool was_vacant = state.last_empty_delta_time == mutation_time;
+                    const bool vacant     = !table.has_current_value_impl(table.context, memory);
+                    if (vacant != was_vacant)
+                    {
+                        state.last_empty_delta_time = vacant ? mutation_time : MIN_DT;
+                        state.parent.notify_child_modified(mutation_time);
+                    }
+                }
             }
         }
     }

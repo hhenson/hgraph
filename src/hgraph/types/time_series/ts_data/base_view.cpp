@@ -8,6 +8,7 @@
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/types/value/value.h>
 
+#include "deferred_publish.h"
 #include "ownership.h"
 
 #include <stdexcept>
@@ -535,7 +536,31 @@ bool TSDataMutationView::modified(DateTime evaluation_time) const {
   return modified(ops(), evaluation_time);
 }
 
-void TSDataMutationView::mark_modified() { mark_modified(ops()); }
+namespace {
+void prepare_dict_generic_publication(TSDataMutationView &mutation,
+                                      const TSDataOps &table,
+                                      DateTime mutation_time) {
+  // Capture opening validity and reconcile the key-set projection before
+  // generic stamping advances tracking_.last_modified_time, even when a delta
+  // window is already open (e.g. after invalidate() or an absent-key erase()).
+  if (table.kind != TSTypeKind::TSD || table.is_target_link) {
+    return;
+  }
+  const auto &dict_ops = static_cast<const TSDDataOps &>(table);
+  if (dict_ops.touch_impl == nullptr) {
+    return;
+  }
+  static_cast<void>(
+      dict_ops.touch_impl(dict_ops.context, mutation.mutable_data(), mutation_time));
+}
+} // namespace
+
+void TSDataMutationView::mark_modified() {
+  require_active_mutation();
+  const auto &table = ops();
+  prepare_dict_generic_publication(*this, table, mutation_time_);
+  mark_modified(table);
+}
 
 void TSDataMutationView::mark_empty_delta() {
   require_active_mutation();
@@ -550,6 +575,7 @@ void TSDataMutationView::mark_empty_delta() {
     return;
   }
   const auto &table = ops();
+  prepare_dict_generic_publication(*this, table, mutation_time_);
   auto &state = *table.mutable_tracking_impl(table.context, storage_.data());
   state.last_empty_delta_time = mutation_time_;
   if (state.record_modified(mutation_time_)) {
@@ -654,6 +680,7 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
                   detail::record_live_child_modified(parent_type.ops_ref(), parent, state.parent.child_id, now);
 
   bool child_clear_pending = false;
+  bool publish_clear = true;
   if (const auto *ownership = table.ownership_ops; ownership != nullptr) {
     // Every owner publishes its own clear below. Descendant edits must
     // update its bookkeeping without waking observers partway through.
@@ -665,6 +692,12 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
       const auto child_ref =
           ownership->child_at(table.context, memory, index);
       if (!child_ref.type || child_ref.data == nullptr || child_ref.retained_after_removal) {
+        continue;
+      }
+      // Unattached projection children (a dictionary's key set) share the
+      // owner's storage and are cleared and notified by discard_contents.
+      if (!child_ref.attach_parent && ownership->discard_contents != nullptr &&
+          (was_valid || drop_extent)) {
         continue;
       }
       // A structural alternative can expose borrowed input-role
@@ -685,7 +718,7 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
       ownership->discard_child_history(table.context, memory, now, history == RetainedHistory::PublishReplacement);
     }
     if ((was_valid || drop_extent) && ownership->discard_contents != nullptr) {
-      ownership->discard_contents(table.context, memory, now, history == RetainedHistory::PublishReplacement);
+      publish_clear = ownership->discard_contents(table.context, memory, now, history == RetainedHistory::PublishReplacement);
     }
   }
 
@@ -696,13 +729,28 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
   // A synchronous follower can cache a containing list's delta on the
   // first wake. Both the producer and its owner must publish the final state.
   state.last_modified_time = MIN_DT;
-  state.last_empty_delta_time = !table.is_target_link ? now : MIN_DT;
+  state.last_empty_delta_time = (!table.is_target_link && publish_clear) ? now : MIN_DT;
   // A vacant list slot only drops its extent, which the dictionary reads
   // from the clear itself.
   if (dictionary_slot && !was_valid) {
     recorded = detail::record_live_child_modified(parent_type.ops_ref(), parent, state.parent.child_id, now);
   }
-  state.observers.notify(now);
+  if (!publish_clear) {
+    detail::DeferredTSDNotificationScope::sync_cancelled_writer(state, now);
+    if (parent != nullptr && state.parent.parent_data() == parent) {
+      // Reconcile parent publication/validity bits after clearing the child
+      // back to invalid, then propagate cancellation without waking observers.
+      static_cast<void>(detail::record_live_child_modified(
+          parent_type.ops_ref(), parent, state.parent.child_id, now));
+      if (parent != clearing_parent && state.parent.parent_data() == parent) {
+        state.parent.notify_child_cancelled(now);
+      }
+    }
+    return true;
+  }
+  if (!detail::DeferredTSDNotificationScope::try_defer_tracking(state, now)) {
+    state.observers.notify(now);
+  }
   if (dictionary_slot) {
     if (recorded && parent != clearing_parent && state.parent.parent_data() == parent) {
       detail::publish_recorded_child_modified(parent_type.ops_ref(), parent, now);
@@ -805,6 +853,8 @@ void apply_slot_mutation_result(TSDataMutationView &mutation,
   if (!result.changed || result.cancelled) {
     return;
   }
-  mutation.mark_modified();
+  // Slot mutations already opened the delta window and reconciled key-set
+  // tracking; avoid routing them through generic publication (touch_impl).
+  mutation.mark_modified(mutation.ops());
 }
 } // namespace hgraph
