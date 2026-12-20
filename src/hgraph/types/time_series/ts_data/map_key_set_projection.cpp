@@ -4,6 +4,7 @@
 
 #include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/python_ops.h>
+#include <hgraph/types/value/compact_container_ops.h>
 #include <hgraph/types/value/specialized_views.h>
 #include <hgraph/types/value/value_builder.h>
 #include <hgraph/util/scope.h>
@@ -112,7 +113,9 @@ namespace hgraph
                 {
                     throw std::logic_error("map key-set copy requires a canonical set binding");
                 }
-                const auto key_binding = value_type_for_active_realization(binding.schema()->element_type);
+                // The element plan the target set was interned with, not the ambient realization:
+                // the copy must match the SetStorage layout its owning binding reads.
+                const auto key_binding = compact_element_binding(binding);
                 if (!key_binding) { throw std::logic_error("map key-set copy key binding is not resolved"); }
                 SetBuilder builder{key_binding};
                 for (const auto key : range(context, memory)) { detail::insert_projected_key(builder, key_binding, key); }
@@ -132,9 +135,15 @@ namespace hgraph
                 *static_cast<SetStorage *>(dst) = build_storage(context, binding, memory);
             }
 
-            [[nodiscard]] static ValueTypeRef owning_type(const void *, ValueTypeRef view_binding)
+            [[nodiscard]] static ValueTypeRef owning_type(const void *context, ValueTypeRef view_binding)
             {
-                const auto binding = value_type_for_active_realization(view_binding.schema());
+                // Like the live key set's owning binding: a compact set over the map's own key
+                // binding's owning type, so a detached Value never holds a graph-local binding.
+                // A map whose key binding needs live memory falls back to the realization of the schema.
+                const auto &m   = map(context);
+                const auto  key = m.element_binding(m.context, nullptr, 0);
+                if (key) { return compact_set_type(value_owning_type(key)); }
+                const auto binding = value_owning_type(value_type_for_active_realization(view_binding.schema()));
                 if (binding == nullptr) { throw std::logic_error("map key set has no canonical owning binding"); }
                 return binding;
             }
