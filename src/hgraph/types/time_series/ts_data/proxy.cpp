@@ -1607,8 +1607,15 @@ namespace hgraph
     {
         if (child_refresh_ != TSDProxyChildRefresh::OnChildTick) { return; }
         if (source_children_.size() <= slot) { source_children_.resize(slot + 1); }
+        if (!source_children_[slot]) { subscribe_source_child(slot, source_child_at_slot(slot)); }
+    }
+
+    void TSDProxy::subscribe_source_child(std::size_t slot, const TSDataView &source_child)
+    {
+        if (child_refresh_ != TSDProxyChildRefresh::OnChildTick) { return; }
+        if (source_children_.size() <= slot) { source_children_.resize(slot + 1); }
         if (!source_children_[slot])
-            source_children_[slot] = std::make_unique<SourceChildNotifier>(*this, slot, source_child_at_slot(slot));
+            source_children_[slot] = std::make_unique<SourceChildNotifier>(*this, slot, source_child);
     }
 
     TSDProxy::TSDProxy() noexcept
@@ -2430,13 +2437,17 @@ namespace hgraph
         if (owes_insert) { flags |= BuildingInsert; }
         // Reading the source can retry its failed build and synchronously
         // deliver our insert. That callback commits our stamp and delivery.
-        auto source_child = annotate_on_exception([&] { return source_child_at_slot(slot); },
-                                                  [&] { clear_pending(slot, BuildingInsert); });
-        if (owes_insert && !pending_owed(built_times_[slot])) { return false; }
         // Removal drops the per-child subscription and the insert callback
         // restores it. A recovered insert never saw that callback, so restore
-        // it here; it is a no-op where the callback already did (hgraph#2181).
-        subscribe_source_child(slot);
+        // it here from the child just read; it is a no-op where the callback
+        // already did (hgraph#2181). A throw clears the insert window like
+        // the read does.
+        auto source_child = annotate_on_exception([&] {
+            auto child = source_child_at_slot(slot);
+            subscribe_source_child(slot, child);
+            return child;
+        }, [&] { clear_pending(slot, BuildingInsert); });
+        if (owes_insert && !pending_owed(built_times_[slot])) { return false; }
         refresh_child_at_slot(slot, modified_time, source_child);
         if (owes_insert)
         {
