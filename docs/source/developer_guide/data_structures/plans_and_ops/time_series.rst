@@ -1625,6 +1625,11 @@ evaluation, both delta bitsets become empty. The set restores its previous
 modification time and withdraws its change from its parent. Deferred
 notifications then skip the set. An initially unset set still publishes
 its first valid empty value, and an explicit empty tick is preserved.
+A write stamped before an evaluation window already open on the set joins
+that window. A forwarding target link re-reads its target's clock after
+each membership edit and each explicit touch, including a stale touch that
+joins the window, so the writer sees the joined tick before deferred
+delivery.
 
 A TSS instance can be **owning** — a TSS output written by a node — or
 **read-only** — a TSS view exposed by another container (see TSD).
