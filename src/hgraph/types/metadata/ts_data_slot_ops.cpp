@@ -806,7 +806,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 restore_resurrected_publication(result.slot, result.constructed);
                 if (resurrected_membership && key_set_cancelled_at(modified_time))
                 {
-                    key_set_tracking_.last_modified_time = prior_key_set_last_modified_time_;
+                    rewind_key_set_clock(modified_time);
                 }
                 else
                 {
@@ -848,7 +848,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 restore_resurrected_publication(result.slot, result.constructed);
                 if (resurrected_membership && key_set_cancelled_at(modified_time))
                 {
-                    key_set_tracking_.last_modified_time = prior_key_set_last_modified_time_;
+                    rewind_key_set_clock(modified_time);
                 }
                 else
                 {
@@ -941,7 +941,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 modified_.set(slot);
             }
 
-            void discard_contents(DateTime now, bool publish_replacement = false)
+            [[nodiscard]] bool discard_contents(DateTime now, bool publish_replacement = false)
             {
                 // Keep removal-cycle cursors alive. If the output is written
                 // again in this cycle, its published delta must also withdraw
@@ -954,10 +954,22 @@ namespace hgraph::ts_data_plan_factory_detail
                 for (std::size_t slot = 0; slot < slot_capacity(); ++slot)
                     if (slot_live(slot)) { static_cast<void>(remove_slot(slot, now)); }
                 if (publish_replacement && removed_.any()) { set_replacement_pending(true); }
+                const bool deferred = detail::DeferredTSDNotificationScope::try_defer_tsd_key_set(
+                    tracking_, this, &flush_key_set_notifications, now);
                 key_set_tracking_.last_modified_time = MIN_DT;
+                if (deferred)
+                {
+                    // Suppress the clear timestamp when this evaluation never
+                    // transitioned from a previously published state.
+                    const bool transitioned_from_valid = prior_last_modified_time_ != MIN_DT;
+                    const bool keys_transitioned_from_valid = prior_key_set_last_modified_time_ != MIN_DT;
+                    key_set_tracking_.last_empty_delta_time = keys_transitioned_from_valid ? now : MIN_DT;
+                    return transitioned_from_valid;
+                }
                 key_set_tracking_.last_empty_delta_time = now;
                 key_set_tracking_.observers.notify_keys(now);
                 key_set_tracking_.observers.notify(now);
+                return true;
             }
 
             void reset_delta() noexcept
@@ -1016,8 +1028,18 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 return !membership_added_.any() && !membership_removed_.any() &&
                        !explicit_empty_tick_ &&
-                       tracking_.last_empty_delta_time != modified_time &&
+                       (tracking_.last_empty_delta_time != modified_time ||
+                        detail::DeferredTSDNotificationScope::is_deferring(tracking_, modified_time)) &&
                        prior_key_set_last_modified_time_ != MIN_DT;
+            }
+
+            void rewind_key_set_clock(DateTime modified_time) noexcept
+            {
+                key_set_tracking_.last_modified_time = prior_key_set_last_modified_time_;
+                if (key_set_tracking_.last_empty_delta_time == modified_time)
+                {
+                    key_set_tracking_.last_empty_delta_time = MIN_DT;
+                }
             }
 
             [[nodiscard]] bool dict_cancelled_at(DateTime modified_time) const noexcept
@@ -1032,8 +1054,17 @@ namespace hgraph::ts_data_plan_factory_detail
             static void flush_key_set_notifications(void *raw_storage, DateTime evaluation_time)
             {
                 auto &self = *static_cast<TSDSlotStorage *>(raw_storage);
-                if (self.key_set_tracking_.last_modified_time != evaluation_time) { return; }
                 if (self.key_set_tracking_.observers.empty()) { return; }
+                if (self.key_set_tracking_.cleared_at(evaluation_time))
+                {
+                    if (self.prior_key_set_last_modified_time_ != MIN_DT)
+                    {
+                        self.key_set_tracking_.observers.notify_keys(evaluation_time);
+                        self.key_set_tracking_.observers.notify(evaluation_time);
+                    }
+                    return;
+                }
+                if (self.key_set_tracking_.last_modified_time != evaluation_time) { return; }
                 for (std::size_t slot = self.membership_added_.find_first();
                      slot != sul::dynamic_bitset<>::npos;
                      slot = self.membership_added_.find_next(slot))
@@ -1109,7 +1140,7 @@ namespace hgraph::ts_data_plan_factory_detail
 
                 if (key_set_cancelled_at(modified_time))
                 {
-                    key_set_tracking_.last_modified_time = prior_key_set_last_modified_time_;
+                    rewind_key_set_clock(modified_time);
                 }
                 else if (!added_this_cycle)
                 {
@@ -2437,6 +2468,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 static const detail::TSDataOwnershipOps ownership{
                     .discard_contents = [](const void *, void *memory, DateTime now, bool publish_replacement) {
                         storage<TSSSlotStorage>(memory).discard_contents(now, publish_replacement);
+                        return true;
                     },
                     .prepare_retired_clone = [](const void *, const void *src, void *dst, DateTime cycle_time) {
                         storage<TSSSlotStorage>(dst).reset_for_retired_clone(
@@ -2534,7 +2566,7 @@ namespace hgraph::ts_data_plan_factory_detail
                                 !(store.slot_removed(slot) && !store.membership_slot_removed(slot)));
                     },
                     .discard_contents = [](const void *, void *memory, DateTime now, bool publish_replacement) {
-                        storage<TSDSlotStorage>(memory).discard_contents(now, publish_replacement);
+                        return storage<TSDSlotStorage>(memory).discard_contents(now, publish_replacement);
                     },
                     .prepare_retired_clone = &prepare_retired_clone,
                     .cancel_child_modified = &tsd_cancel_child_modified,

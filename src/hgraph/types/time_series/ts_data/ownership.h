@@ -57,8 +57,10 @@ namespace hgraph::detail
             tracking parent. */
         TSParentLink (*lifetime_parent)(const void *context, const void *memory) noexcept = nullptr;
         /** Discard this owner's dynamic membership after invalidating its children.
-            Fixed shapes and borrowed projections keep their storage topology. */
-        void (*discard_contents)(const void *, void *, DateTime, bool publish_replacement) = nullptr;
+            Fixed shapes and borrowed projections keep their storage topology.
+            Returns false when a deferred clear cancels a same-evaluation write
+            on an owner that was not valid before this evaluation. */
+        bool (*discard_contents)(const void *, void *, DateTime, bool publish_replacement) = nullptr;
         /** Some leaves retain private history across standalone invalidation.
             A replacement may require their next delta to start a new history. */
         void (*discard_child_history)(const void *, void *, DateTime now, bool publish_replacement) noexcept = nullptr;

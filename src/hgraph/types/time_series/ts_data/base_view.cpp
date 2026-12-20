@@ -8,6 +8,7 @@
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/types/value/value.h>
 
+#include "deferred_publish.h"
 #include "ownership.h"
 
 #include <stdexcept>
@@ -654,6 +655,7 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
                   detail::record_live_child_modified(parent_type.ops_ref(), parent, state.parent.child_id, now);
 
   bool child_clear_pending = false;
+  bool publish_clear = true;
   if (const auto *ownership = table.ownership_ops; ownership != nullptr) {
     // Every owner publishes its own clear below. Descendant edits must
     // update its bookkeeping without waking observers partway through.
@@ -665,6 +667,12 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
       const auto child_ref =
           ownership->child_at(table.context, memory, index);
       if (!child_ref.type || child_ref.data == nullptr || child_ref.retained_after_removal) {
+        continue;
+      }
+      // Unattached projection children (a dictionary's key set) share the
+      // owner's storage and are cleared and notified by discard_contents.
+      if (!child_ref.attach_parent && ownership->discard_contents != nullptr &&
+          (was_valid || drop_extent)) {
         continue;
       }
       // A structural alternative can expose borrowed input-role
@@ -685,7 +693,7 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
       ownership->discard_child_history(table.context, memory, now, history == RetainedHistory::PublishReplacement);
     }
     if ((was_valid || drop_extent) && ownership->discard_contents != nullptr) {
-      ownership->discard_contents(table.context, memory, now, history == RetainedHistory::PublishReplacement);
+      publish_clear = ownership->discard_contents(table.context, memory, now, history == RetainedHistory::PublishReplacement);
     }
   }
 
@@ -696,13 +704,17 @@ bool invalidate_value(TSDataMutationView &mutation, RetainedHistory history,
   // A synchronous follower can cache a containing list's delta on the
   // first wake. Both the producer and its owner must publish the final state.
   state.last_modified_time = MIN_DT;
-  state.last_empty_delta_time = !table.is_target_link ? now : MIN_DT;
+  state.last_empty_delta_time = (!table.is_target_link && publish_clear) ? now : MIN_DT;
   // A vacant list slot only drops its extent, which the dictionary reads
   // from the clear itself.
   if (dictionary_slot && !was_valid) {
     recorded = detail::record_live_child_modified(parent_type.ops_ref(), parent, state.parent.child_id, now);
   }
-  state.observers.notify(now);
+  if (!publish_clear) {
+    detail::DeferredTSDNotificationScope::sync_cancelled_writer(state, now);
+  } else if (!detail::DeferredTSDNotificationScope::try_defer_tracking(state, now)) {
+    state.observers.notify(now);
+  }
   if (dictionary_slot) {
     if (recorded && parent != clearing_parent && state.parent.parent_data() == parent) {
       detail::publish_recorded_child_modified(parent_type.ops_ref(), parent, now);

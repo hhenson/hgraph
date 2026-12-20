@@ -506,6 +506,166 @@ namespace
         }
     };
 
+    template <typename ValueSchema> Value make_entry_value(Int v)
+    {
+        if constexpr (std::same_as<ValueSchema, TS<Int>>) { return Value{v}; }
+        else
+        {
+            BundleBuilder fill{delta_value_binding<ValueSchema>()};
+            fill.set("quantity", Value{v});
+            return fill.build();
+        }
+    }
+
+    template <typename ValueSchema> void set_entry(Out<TSD<Int, ValueSchema>> &out, Int key, Int value)
+    {
+        if constexpr (std::same_as<ValueSchema, TS<Int>>) { out.set(key, value); }
+        else
+        {
+            const auto now = out.evaluation_time();
+            out.base().as_dict().begin_mutation(now).set(Value{key}.view(), make_entry_value<ValueSchema>(value).view());
+        }
+    }
+
+    template <typename ValueSchema> struct InvalidateDictSeq
+    {
+        using Dict = TSD<Int, ValueSchema>;
+        static constexpr auto name = "eval_invalidate_dict_seq";
+        static void           eval(In<"step", TS<Int>> step, Out<Dict> out)
+        {
+            const auto now        = out.evaluation_time();
+            const auto prior_keys = out.key_set().last_modified_time();
+            switch (step.value())
+            {
+            case 1:
+                // Starting unset, add key 8 then invalidate in the same evaluation.
+                set_entry(out, Int{8}, Int{80});
+                CHECK(out.valid());
+                static_cast<void>(out.base().begin_mutation(now).invalidate());
+                CHECK_FALSE(out.valid());
+                CHECK_FALSE(out.modified());
+                CHECK_FALSE(out.base().delta_value().has_value());
+                CHECK_FALSE(out.key_set().valid());
+                CHECK_FALSE(out.key_set().modified());
+                CHECK_FALSE(out.base().data_view().tracking().cleared_at(now));
+                CHECK_FALSE(out.key_set().data_view().tracking().cleared_at(now));
+                return;
+            case 2:
+                set_entry(out, Int{1}, Int{10});
+                return;
+            case 3:
+                // Invalidate and republish key 1 with a different value.
+                static_cast<void>(out.base().begin_mutation(now).invalidate());
+                set_entry(out, Int{1}, Int{20});
+                CHECK(out.valid());
+                CHECK(out.modified());
+                CHECK(out.key_set().valid());
+                CHECK_FALSE(out.key_set().modified());
+                CHECK(out.key_set().last_modified_time() == prior_keys);
+                return;
+            case 4:
+                // Genuine transition from valid to invalid.
+                static_cast<void>(out.base().begin_mutation(now).invalidate());
+                CHECK_FALSE(out.valid());
+                CHECK(out.base().data_view().tracking().cleared_at(now));
+                CHECK(out.key_set().data_view().tracking().cleared_at(now));
+                return;
+            case 5:
+                // Starting invalid again, add key 8 then invalidate in the same evaluation.
+                set_entry(out, Int{8}, Int{81});
+                static_cast<void>(out.base().begin_mutation(now).invalidate());
+                CHECK_FALSE(out.valid());
+                CHECK_FALSE(out.modified());
+                CHECK_FALSE(out.base().delta_value().has_value());
+                CHECK_FALSE(out.key_set().valid());
+                CHECK_FALSE(out.key_set().modified());
+                CHECK_FALSE(out.base().data_view().tracking().cleared_at(now));
+                CHECK_FALSE(out.key_set().data_view().tracking().cleared_at(now));
+                return;
+            case 6:
+                set_entry(out, Int{2}, Int{30});
+                return;
+            case 7:
+                // Invalidate and republish a different key: key set must wake.
+                static_cast<void>(out.base().begin_mutation(now).invalidate());
+                set_entry(out, Int{3}, Int{40});
+                CHECK(out.valid());
+                CHECK(out.modified());
+                CHECK(out.key_set().modified());
+                return;
+            case 8:
+                REQUIRE(out.erase(Int{3}));
+                return;
+            case 9:
+                // Genuine transition from valid empty dict to invalid.
+                static_cast<void>(out.base().begin_mutation(now).invalidate());
+                CHECK_FALSE(out.valid());
+                CHECK(out.base().data_view().tracking().cleared_at(now));
+                CHECK(out.key_set().data_view().tracking().cleared_at(now));
+                return;
+            case 10:
+                // Starting invalid, touch then invalidate in the same evaluation.
+                out.base().as_dict().begin_mutation(now).touch();
+                static_cast<void>(out.base().begin_mutation(now).invalidate());
+                CHECK_FALSE(out.valid());
+                CHECK_FALSE(out.modified());
+                CHECK_FALSE(out.key_set().valid());
+                CHECK_FALSE(out.key_set().modified());
+                CHECK_FALSE(out.base().data_view().tracking().cleared_at(now));
+                CHECK_FALSE(out.key_set().data_view().tracking().cleared_at(now));
+                return;
+            case 11:
+                set_entry(out, Int{4}, Int{50});
+                return;
+            case 12:
+                // Invalidate, republish key 4, plus add+erase transient key 9.
+                static_cast<void>(out.base().begin_mutation(now).invalidate());
+                set_entry(out, Int{4}, Int{60});
+                set_entry(out, Int{9}, Int{90});
+                REQUIRE(out.erase(Int{9}));
+                CHECK(out.valid());
+                CHECK(out.modified());
+                CHECK_FALSE(out.key_set().modified());
+                CHECK(out.key_set().last_modified_time() == prior_keys);
+                return;
+            default:
+                return;
+            }
+        }
+    };
+
+    template <typename S> struct InvalidateWakeProbe
+    {
+        static constexpr auto name = "eval_invalidate_wake_probe";
+        static void           eval(In<"input", S, InputValidity::Unchecked> input, State<Int> wakes, Out<TS<Str>> out)
+        {
+            wakes.set(wakes.get() + 1);
+            if (input.valid())
+            {
+                CHECK(input.modified());
+                out.set(Str{"v" + std::to_string(wakes.get())});
+            }
+            else
+            {
+                CHECK_FALSE(input.modified());
+                CHECK(input.data_view().base().tracking().cleared_at(input.evaluation_time()));
+                out.set(Str{"i" + std::to_string(wakes.get())});
+            }
+        }
+    };
+
+    template <typename ValueSchema, typename Observed> struct ObserveInvalidateDictGraph
+    {
+        using Dict = TSD<Int, ValueSchema>;
+        static constexpr auto name = "eval_observe_invalidate_dict_graph";
+        static Port<TS<Str>>  compose(Wiring &w, Port<TS<Int>> step)
+        {
+            const auto dict = wire<InvalidateDictSeq<ValueSchema>>(w, step);
+            if constexpr (std::same_as<Observed, Dict>) { return wire<InvalidateWakeProbe<Observed>>(w, dict); }
+            else { return wire<InvalidateWakeProbe<Observed>>(w, wire<stdlib::keys_>(w, dict).template as<TSS<Int>>()); }
+        }
+    };
+
     using NestedIntDict = TSD<Int, TSD<Int, TS<Int>>>;
 
     struct CancelNestedDictWrites
@@ -956,6 +1116,50 @@ TEST_CASE("eval_node: a whole TSD write followed by a delta publishes only survi
                                fill_delta({{1, 12}}), fill_delta({{2, 21}}, {1})));
     CHECK_OUTPUT(testing::eval_node<ObserveWholeThenDelta<Fills>>(steps), values<Int>(1, none, 2, 3, 4, 5));
     CHECK_OUTPUT(testing::eval_node<ObserveWholeThenDelta<TSS<Int>>>(steps), values<Int>(1, none, 2, none, none, 3));
+}
+
+TEST_CASE("eval_node: TSD invalidation defers dictionary and key-set notifications until writes settle")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    const auto steps    = values<Int>(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+    const auto exp_dict = values<Str>(none,
+                                      Str{"v1"},
+                                      Str{"v2"},
+                                      Str{"i3"},
+                                      none,
+                                      Str{"v4"},
+                                      Str{"v5"},
+                                      Str{"v6"},
+                                      Str{"i7"},
+                                      none,
+                                      Str{"v8"},
+                                      Str{"v9"});
+    const auto exp_keys = values<Str>(none,
+                                      Str{"v1"},
+                                      none,
+                                      Str{"i2"},
+                                      none,
+                                      Str{"v3"},
+                                      Str{"v4"},
+                                      Str{"v5"},
+                                      Str{"i6"},
+                                      none,
+                                      Str{"v7"},
+                                      none);
+
+    using ScalarDict      = TSD<Int, TS<Int>>;
+    using ScalarDictProbe = ObserveInvalidateDictGraph<TS<Int>, ScalarDict>;
+    using ScalarKeysProbe = ObserveInvalidateDictGraph<TS<Int>, TSS<Int>>;
+    using FillDictProbe   = ObserveInvalidateDictGraph<TS<Fill>, Fills>;
+    using FillKeysProbe   = ObserveInvalidateDictGraph<TS<Fill>, TSS<Int>>;
+
+    CHECK_OUTPUT(testing::eval_node<ScalarDictProbe>(steps), exp_dict);
+    CHECK_OUTPUT(testing::eval_node<ScalarKeysProbe>(steps), exp_keys);
+
+    CHECK_OUTPUT(testing::eval_node<FillDictProbe>(steps), exp_dict);
+    CHECK_OUTPUT(testing::eval_node<FillKeysProbe>(steps), exp_keys);
 }
 
 TEST_CASE("eval_node: nested TSD and TSB-of-TSD cancellation does not tick or wake consumers")

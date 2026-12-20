@@ -795,6 +795,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     },
                     .discard_contents = [](const void *, void *memory, DateTime now, bool) {
                         storage(memory).discard_contents(now);
+                        return true;
                     },
                     .cancel_child_modified = &dynamic_cancel_child_modified,
                 };

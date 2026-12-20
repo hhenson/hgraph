@@ -770,7 +770,9 @@ namespace hgraph
             for (std::size_t i = 0; i < inline_tracking_count_; ++i)
             {
                 auto *tracking = std::exchange(inline_trackings_[i], nullptr);
-                if (tracking != nullptr && tracking->last_modified_time == evaluation_time_)
+                if (tracking != nullptr &&
+                    (tracking->last_modified_time == evaluation_time_ ||
+                     tracking->cleared_at(evaluation_time_)))
                 {
                     tracking->observers.notify(evaluation_time_);
                 }
@@ -778,11 +780,21 @@ namespace hgraph
             for (std::size_t i = 0; i < overflow_trackings_.size(); ++i)
             {
                 auto *tracking = std::exchange(overflow_trackings_[i], nullptr);
-                if (tracking != nullptr && tracking->last_modified_time == evaluation_time_)
+                if (tracking != nullptr &&
+                    (tracking->last_modified_time == evaluation_time_ ||
+                     tracking->cleared_at(evaluation_time_)))
                 {
                     tracking->observers.notify(evaluation_time_);
                 }
             }
+        }
+
+        bool DeferredTSDNotificationScope::is_deferring(const TSDataTracking &owner_tracking,
+                                                        DateTime evaluation_time) noexcept
+        {
+            const auto *scope = active_deferred_tsd_scope;
+            return scope != nullptr && scope->evaluation_time_ == evaluation_time &&
+                   scope->owns_tracking(owner_tracking);
         }
 
         bool DeferredTSDNotificationScope::try_defer_tracking(TSDataTracking &tracking, DateTime modified_time)

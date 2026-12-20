@@ -20,6 +20,7 @@ from frozendict import frozendict
 import numpy as np
 
 from hgraph import (
+    CompoundScalar,
     MIN_ST,
     MIN_TD,
     REF,
@@ -1169,6 +1170,94 @@ def test_tsd_forwarded_switch_and_map_cancellation_does_not_tick():
         {"m1": {"held": 10}, "m2": {"held": 10}},
         {"m1": {"held": 20}},
     ]
+
+
+@dataclass(frozen=True)
+class _InvalidationTestEntry(CompoundScalar):
+    quantity: int
+
+
+def test_tsd_invalidation_defers_dict_and_key_set_notifications():
+    """Issue #2198: defer TSD dictionary and key-set invalidation wakes until
+    writes settle, while retaining the wake for a genuine transition to invalid."""
+    def check_sequence(writer_node, make_value, value_ts):
+        dict_events = []
+        key_events = []
+
+        @compute_node(valid=())
+        def watch_dict(value: TSD[int, TS[int]]) -> TS[str]:
+            tag = "v" if value.valid else "i"
+            dict_events.append((tag, value.modified, value.valid, dict(value.delta_value) if value.valid else None))
+            return f"{tag}{len(dict_events)}"
+
+        @compute_node(valid=())
+        def watch_dict_entry(value: TSD[int, TS[_InvalidationTestEntry]]) -> TS[str]:
+            tag = "v" if value.valid else "i"
+            dict_events.append((tag, value.modified, value.valid, dict(value.delta_value) if value.valid else None))
+            return f"{tag}{len(dict_events)}"
+
+        @compute_node(valid=())
+        def watch_keys(ks: TSS[int]) -> TS[str]:
+            tag = "v" if ks.valid else "i"
+            key_events.append((tag, ks.modified, ks.valid))
+            return f"{tag}{len(key_events)}"
+
+        dict_watcher = watch_dict if value_ts is int else watch_dict_entry
+
+        @graph
+        def probe_dict(step: TS[int]) -> TS[str]:
+            return dict_watcher(writer_node(step))
+
+        @graph
+        def probe_keys(step: TS[int]) -> TS[str]:
+            return watch_keys(writer_node(step).key_set)
+
+        steps = [1, 2, 3, 4]
+        assert eval_node(probe_dict, steps) == [None, "v1", "v2", "i3"]
+        assert eval_node(probe_keys, steps) == [None, "v1", None, "i2"]
+        assert dict_events == [
+            ("v", True, True, {1: make_value(10)}),
+            ("v", True, True, {1: make_value(20)}),
+            ("i", False, False, None),
+        ]
+        assert key_events == [
+            ("v", True, True),
+            ("i", False, False),
+        ]
+
+    def run_step(step, output, make_value):
+        if step.value == 1:
+            output[8] = make_value(80)
+            output.invalidate()
+            assert not output.valid
+            assert not output.modified
+            assert output.delta_value is None
+            assert not output.key_set.valid
+            assert not output.key_set.modified
+        elif step.value == 2:
+            output[1] = make_value(10)
+        elif step.value == 3:
+            output.invalidate()
+            output[1] = make_value(20)
+            assert output.valid
+            assert output.modified
+            assert not output.key_set.modified
+        elif step.value == 4:
+            output.invalidate()
+            assert not output.valid
+
+    @compute_node
+    def int_writer(step: TS[int], _output: TSD_OUT[int, TS[int]] = None) -> TSD[int, TS[int]]:
+        run_step(step, _output, lambda v: v)
+
+    @compute_node
+    def entry_writer(
+        step: TS[int], _output: TSD_OUT[int, TS[_InvalidationTestEntry]] = None
+    ) -> TSD[int, TS[_InvalidationTestEntry]]:
+        run_step(step, _output, lambda v: _InvalidationTestEntry(quantity=v))
+
+    check_sequence(int_writer, lambda v: v, int)
+    check_sequence(entry_writer, lambda v: _InvalidationTestEntry(quantity=v), _InvalidationTestEntry)
 
 
 def test_tsl_input_views_expose_ordered_complete_modified_and_valid_ranges():
