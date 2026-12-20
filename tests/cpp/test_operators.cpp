@@ -1729,11 +1729,14 @@ TEST_CASE("operators: auto-const refuses scalars a window wildcard cannot wire")
     REQUIRE_THROWS_AS(wire<any_window_mean_>(wiring, std::vector<Float>{1.0}), OperatorResolutionError);
 }
 
-TEST_CASE("operators: auto-const refuses structurally mutable list and set scalars")
+TEST_CASE("operators: auto-const matches mutable list and set scalars as their current values do")
 {
-    // hgraph#2224: current-value compatibility has no conversion from
-    // MutableList / MutableSet storage, so a generic TSL, TSW or TSS parameter
-    // must refuse such a scalar at dispatch rather than at const wiring.
+    // hgraph#2224: a window's current value is checked atomically against its
+    // immutable sample list, which has no conversion from MutableList storage,
+    // so a generic TSW parameter must refuse such a scalar at dispatch rather
+    // than at const wiring. TSL and TSS current values accept mutable list and
+    // set storage structurally, so generic TSL / TSS parameters must keep
+    // matching them (as their concrete and pre-bound targets already do).
     const auto register_input = [](std::string_view name, TypePattern pattern) {
         OperatorImpl impl;
         impl.name  = std::string{name};
@@ -1773,18 +1776,21 @@ TEST_CASE("operators: auto-const refuses structurally mutable list and set scala
     register_input("runtime_tsw_mutable_auto_const", to_pattern<TSW<ScalarVar<"T">, 3, 1>>());
     register_input("runtime_tss_mutable_auto_const", to_pattern<TSS<ScalarVar<"K">>>());
 
-    // The immutable schemas still promote, so the refusals below are about
-    // mutability alone.
+    // The immutable schemas promote everywhere, so the window refusal below is
+    // about mutability alone.
     CHECK(resolve("runtime_tsl_mutable_auto_const", empty_value(list)).impl != nullptr);
     CHECK(resolve("runtime_tsw_mutable_auto_const", empty_value(list)).impl != nullptr);
     CHECK(resolve("runtime_tss_mutable_auto_const", empty_value(set)).impl != nullptr);
 
-    REQUIRE_THROWS_AS(resolve("runtime_tsl_mutable_auto_const", empty_value(mutable_list)),
-                      OperatorResolutionError);
     REQUIRE_THROWS_AS(resolve("runtime_tsw_mutable_auto_const", empty_value(mutable_list)),
                       OperatorResolutionError);
-    REQUIRE_THROWS_AS(resolve("runtime_tss_mutable_auto_const", empty_value(mutable_set)),
-                      OperatorResolutionError);
+
+    // Structural TSL / TSS patterns agree with current-value compatibility.
+    CHECK(resolve("runtime_tsl_mutable_auto_const", empty_value(mutable_list)).impl != nullptr);
+    CHECK(resolve("runtime_tss_mutable_auto_const", empty_value(mutable_set)).impl != nullptr);
+    CHECK(current_value_schema_compatible(*ts_type<TSL<TS<Int>>>(), *mutable_list));
+    CHECK(current_value_schema_compatible(*ts_type<TSS<Int>>(), *mutable_set));
+    CHECK_FALSE(current_value_schema_compatible(*ts_type<TSW<Int, 3, 1>>(), *mutable_list));
 }
 
 TEST_CASE("operators: sink operators return void and do not expose a null output port")
