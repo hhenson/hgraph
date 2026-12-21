@@ -289,19 +289,42 @@ their current-value compatibility, which accepts ``MutableList<T>``,
 ``MutableSet<T>`` and ``MutableMap<K, V>`` storage, so those mutable scalars
 keep promoting into generic as well as concrete targets.
 
-The same holds for every other structural pattern on a fixed input of a native
-candidate (hgraph#2242). After the structural match, the matcher resolves the
-parameter's pattern under the candidate's bindings, exactly as the generated
-wiring does, and puts the question ``wire_scalar_const`` will ask of that target
-(``auto_const_value_matches``) to the scalar. So a ``MutableList<T>`` or
-``MutableSet<T>`` does not match an atomic ``TS<List<T>>`` / ``TS<Set<T>>``
-(nor a ``TSB`` field of that shape), whose current value has no conversion from
-mutable storage; and an ``UnknownTuple``, plain ``Bundle`` or
-``TSB<TsSchemaVar>`` wildcard, which resolves no target from a scalar, accepts
-none. Python candidates are exempt from this resolved-target check: they receive
-the scalar itself and lift it in their own body. Variadic tail arguments keep
-the structural match, because each tail wiring path picks its own const target
-(some use the scalar's own schema).
+The same holds for every other structural pattern a native candidate lifts a
+scalar into (hgraph#2242). The structural match runs per argument as before; each
+scalar the candidate's generated wiring will lift through ``wire_scalar_const`` at
+a declared target is then checked once the candidate's bindings are complete,
+after every argument, the default resolvers and the deferred type arguments,
+and before its ``requires`` predicate. A later port or resolver can therefore
+bind the target a scalar lifts into: with two ``UnNamedTSB<TsVar<"P">>``
+inputs, an empty scalar bundle followed by an empty ``TSB`` port matches in
+either order, and is refused only when nothing binds ``P``.
+
+The check (``scalar_lifts_into_pattern``) asks ``auto_const_value_matches`` of
+the target the pattern resolves to, without synthesising it. A ``TSB`` is
+checked field by field, which is how its current value is compared, so a
+candidate interns no named schema while it is only being matched, and a
+generic nominal ``TSB`` needs no erased nominal origin. A plainly named
+``TSB`` whose name is already registered must match that registered schema, or
+the candidate steps aside instead of failing when it would intern the name.
+Leaves (``TS``, ``TSS``, ``TSW``, ``SIGNAL``) resolve to their structural
+schemas. Consequently a ``MutableList<T>`` or ``MutableSet<T>`` does not match an
+atomic ``TS<List<T>>`` / ``TS<Set<T>>`` (nor a ``TSB`` field of that shape),
+whose current value has no conversion from mutable storage; and an
+``UnknownTuple`` or plain ``Bundle`` wildcard, or a ``TSB<TsSchemaVar>`` that no
+argument or resolver binds, has no target and accepts no scalar.
+
+Which scalars are held to a declared target follows the wiring path:
+
+- every fixed input of a native candidate;
+- the variadic tail when ``OperatorImpl::variadic_scalars_lift_at_declared_schema``
+  is set: by a static node's ``Args<>`` pack (each element wires at the resolved
+  element schema), and by a graph ``VarIn`` with a concrete schema (for example
+  ``VarIn<"xs", TS<Set<Int>>>``);
+- not a graph ``VarIn`` with a generic schema, nor a ``Kwargs<>`` pack: both lift
+  a tail scalar at the scalar's own schema, so ``VarIn<"xs", TS<Set<T>>>`` keeps
+  accepting a ``MutableSet<Int>``;
+- not a Python candidate, which receives the scalar itself and lifts it in its
+  own body.
 
 **Nominal ancestry.** There is one ancestry walk, ``TypeRegistry::value_is_a``,
 with ``value_inheritance_distance`` computed over the same descent, so

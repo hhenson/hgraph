@@ -1793,6 +1793,107 @@ TEST_CASE("operators: auto-const matches mutable list and set scalars as their c
     CHECK_FALSE(current_value_schema_compatible(*ts_type<TSW<Int, 3, 1>>(), *mutable_list));
 }
 
+namespace
+{
+    // hgraph#2242 fixtures: native candidates whose generated wiring lifts a
+    // scalar at a declared target.
+    using Box2242 = NominalBundle<"tests.hgraph2242", "Box", false, BundleParents<>, BundleArguments<ScalarVar<"T">>,
+                                  Field<"value", ScalarVar<"T">>>;
+    using IntBox2242 =
+        NominalBundle<"tests.hgraph2242", "Box", false, BundleParents<>, BundleArguments<Int>, Field<"value", Int>>;
+    using Box2242TS = NominalTSB<Box2242, Field<"value", TS<ScalarVar<"T">>>>;
+
+    struct box_input_2242_ : Operator<"hgraph2242_box_input", In<"box", TsVar<"S">>, Out<TS<Int>>>
+    {
+    };
+    struct box_input_2242_node
+    {
+        static constexpr auto name = "box_input_2242_node";
+        static void eval(In<"box", Box2242TS> box, Out<TS<Int>> out)
+        {
+            static_cast<void>(box);
+            out.set(Int{1});
+        }
+    };
+
+    struct set_pack_2242_ : Operator<"hgraph2242_set_pack", VarIn<"values", TS<Set<ScalarVar<"T">>>>, Out<TS<Int>>>
+    {
+    };
+    struct set_pack_2242_node
+    {
+        static constexpr auto name = "set_pack_2242_node";
+        static void eval(In<"values", Args<TS<Set<ScalarVar<"T">>>>, InputValidity::Unchecked> values,
+                         Out<TS<Int>> out)
+        {
+            out.set(static_cast<Int>(values.size()));
+        }
+    };
+
+    struct set_varin_2242_ : Operator<"hgraph2242_set_varin", VarIn<"values", TsVar<"S">>>
+    {
+    };
+    struct set_varin_2242_concrete
+    {
+        static constexpr auto name = "set_varin_2242_concrete";
+        static void compose(Wiring &, VarIn<"values", TS<Set<Int>>>) {}
+    };
+    struct set_varin_2242_generic
+    {
+        static constexpr auto name = "set_varin_2242_generic";
+        static void compose(Wiring &, VarIn<"values", TS<Set<ScalarVar<"T">>>>) {}
+    };
+
+    [[nodiscard]] WiringArg auto_const_arg(Value value)
+    {
+        WiringArg arg;
+        arg.kind         = WiringArg::Kind::Scalar;
+        arg.scalar_value = std::move(value);
+        arg.scalar_meta  = arg.scalar_value.schema();
+        return arg;
+    }
+    [[nodiscard]] Value auto_const_empty_value(const ValueTypeMetaData *schema)
+    {
+        const auto binding = ValuePlanFactory::instance().type_for(schema);
+        REQUIRE(binding != nullptr);
+        return Value{binding};
+    }
+    [[nodiscard]] Value auto_const_bundle_of(const ValueTypeMetaData *schema, std::string_view field, const Value &value)
+    {
+        BundleBuilder builder{ValuePlanFactory::instance().type_for(schema)};
+        builder.set(field, value.view());
+        return builder.build();
+    }
+    void register_auto_const_inputs(std::string_view name, std::vector<TypePattern> patterns)
+    {
+        OperatorImpl impl;
+        impl.name  = std::string{name};
+        impl.label = std::string{name};
+        for (std::size_t i = 0; i < patterns.size(); ++i)
+        {
+            impl.params.push_back(ParamPattern{
+                .kind = ParamPattern::Kind::Input,
+                .name = "ts" + std::to_string(i),
+                .ts   = std::move(patterns[i]),
+            });
+        }
+        impl.rank = operator_dispatch_detail::operator_rank(impl.params);
+        OperatorRegistry::instance().register_overload(std::move(impl));
+    }
+    [[nodiscard]] ResolvedOperatorCall resolve_auto_const(std::string_view name, std::vector<WiringArg> args)
+    {
+        return OperatorRegistry::instance().resolve(name, std::span<const WiringArg>{args});
+    }
+    // The selected candidate's const must wire at the target its first
+    // pattern resolves to, exactly as the generated wiring does.
+    void check_wires_as_const(const ResolvedOperatorCall &call, const Value &value)
+    {
+        REQUIRE(call.impl != nullptr);
+        const auto *target = ts_pattern_resolve(call.impl->params.front().ts, call.map);
+        Wiring      wiring;
+        CHECK_NOTHROW(operator_dispatch_detail::wire_scalar_const(wiring, auto_const_arg(value), target));
+    }
+}  // namespace
+
 TEST_CASE("operators: auto-const refuses scalars a structured or wildcard target cannot wire",
           "[operators][hgraph#2242]")
 {
@@ -1919,6 +2020,110 @@ TEST_CASE("operators: auto-const refuses scalars a structured or wildcard target
         REQUIRE(call.impl != nullptr);
         CHECK(call.impl->params.front().ts.kind == TypePattern::Kind::Var);
         wires_as_const(call, fallbacks[i].second);
+    }
+}
+
+TEST_CASE("operators: a losing auto-const candidate publishes no named TSB", "[operators][hgraph#2242]")
+{
+    // Matching asks whether the const would wire without interning the
+    // candidate's named target, so a candidate that loses on a later input
+    // leaves the name free; and a name already registered with other fields
+    // refuses the candidate (falling back) rather than throwing at wiring.
+    auto                      &registry = TypeRegistry::instance();
+    constexpr std::string_view name     = "runtime_named_tsb_auto_const";
+    const std::string          tsb_name{"Hgraph2242Foo"};
+    register_auto_const_inputs(name, {TypePattern::tsb({"a"}, {TypePattern::ts(ScalarPattern::var("T"))}, tsb_name, true),
+                                      TypePattern::concrete(ts_type<TS<Bool>>())});
+    register_auto_const_inputs(name, {TypePattern::var("A"), TypePattern::var("B")});
+    const Value int_foo =
+        auto_const_bundle_of(registry.un_named_bundle({{"a", scalar_type<Int>()}}), "a", Value{Int{1}});
+    const Value float_foo =
+        auto_const_bundle_of(registry.un_named_bundle({{"a", scalar_type<Float>()}}), "a", Value{Float{1.0}});
+
+    const auto first = resolve_auto_const(name, {auto_const_arg(int_foo), auto_const_arg(Value{Int{1}})});
+    REQUIRE(first.impl != nullptr);
+    CHECK(first.impl->params.front().ts.kind == TypePattern::Kind::Var);
+    CHECK(registry.named_tsb(tsb_name) == nullptr);
+
+    const auto second = resolve_auto_const(name, {auto_const_arg(float_foo), auto_const_arg(Value{Bool{true}})});
+    REQUIRE(second.impl != nullptr);
+    CHECK(second.impl->params.front().ts.kind == TypePattern::Kind::TSB);
+    check_wires_as_const(second, float_foo);
+    REQUIRE(registry.named_tsb(tsb_name) != nullptr);
+
+    const auto third = resolve_auto_const(name, {auto_const_arg(int_foo), auto_const_arg(Value{Bool{true}})});
+    REQUIRE(third.impl != nullptr);
+    CHECK(third.impl->params.front().ts.kind == TypePattern::Kind::Var);
+    check_wires_as_const(third, int_foo);
+}
+
+TEST_CASE("operators: a later port can bind the target an auto-const scalar lifts into",
+          "[operators][hgraph#2242]")
+{
+    // The lift is checked against the completed bindings: the TSB port
+    // supplies P for the scalar before it, in either order. With no argument
+    // supplying P, the scalar has no target.
+    auto                      &registry = TypeRegistry::instance();
+    constexpr std::string_view name     = "runtime_tsb_var_bound_later";
+    register_auto_const_inputs(name, {TypePattern::tsb_var("P"), TypePattern::tsb_var("P")});
+    const auto *empty_tsb    = registry.un_named_tsb({});
+    const Value empty_bundle = auto_const_empty_value(registry.un_named_bundle({}));
+
+    const auto scalar_first = resolve_auto_const(name, {auto_const_arg(empty_bundle), ts_arg(empty_tsb)});
+    REQUIRE(scalar_first.impl != nullptr);
+    CHECK(scalar_first.map.find_ts("P") == empty_tsb);
+    check_wires_as_const(scalar_first, empty_bundle);
+    CHECK(resolve_auto_const(name, {ts_arg(empty_tsb), auto_const_arg(empty_bundle)}).impl != nullptr);
+    CHECK_THROWS_AS(resolve_auto_const(name, {auto_const_arg(empty_bundle), auto_const_arg(empty_bundle)}),
+                    OperatorResolutionError);
+}
+
+TEST_CASE("operators: a generic nominal TSB input lifts a matching nominal scalar", "[operators][hgraph#2242]")
+{
+    // The field-wise check needs no erased nominal origin: the generated
+    // node resolves TSB[Box[Int]] from T and wires the const.
+    register_overload<box_input_2242_, box_input_2242_node>();
+    const auto *box_meta = value_schema_descriptor<IntBox2242>::value_meta();
+    REQUIRE(box_meta != nullptr);
+    const Value box = auto_const_bundle_of(box_meta, "value", Value{Int{3}});
+    CHECK_OUTPUT(eval_node<box_input_2242_>(box), values<Int>(1));
+}
+
+TEST_CASE("operators: typed native packs refuse auto-const scalars their declared target cannot wire",
+          "[operators][hgraph#2242]")
+{
+    // An Args<> node pack and a concrete graph VarIn lift each tail scalar at
+    // the declared schema, so a mutable set is refused there; a generic
+    // graph VarIn lifts at the scalar's own schema and keeps accepting it.
+    auto       &registry    = TypeRegistry::instance();
+    const auto  element     = ValuePlanFactory::instance().type_for(scalar_type<Int>());
+    const Value set         = [&] {
+        SetBuilder builder{element};
+        builder.insert(Value{Int{1}}.view());
+        return builder.build();
+    }();
+    const Value mutable_set = auto_const_empty_value(registry.mutable_set(scalar_type<Int>()));
+    register_overload<set_pack_2242_, set_pack_2242_node>();
+    register_graph_overload<set_varin_2242_, set_varin_2242_concrete>();
+    register_graph_overload<set_varin_2242_, set_varin_2242_generic>();
+    const auto pack_args = [](const Value &value) {
+        return std::vector<WiringArg>{auto_const_arg(value), auto_const_arg(value)};
+    };
+
+    CHECK_OUTPUT(eval_node<set_pack_2242_>(set, set), values<Int>(2));
+    CHECK_THROWS_AS(resolve_auto_const("hgraph2242_set_pack", pack_args(mutable_set)), OperatorResolutionError);
+
+    const auto immutable = resolve_auto_const("hgraph2242_set_varin", pack_args(set));
+    REQUIRE(immutable.impl != nullptr);
+    CHECK(immutable.impl->label.find("set_varin_2242_concrete") != std::string::npos);
+    const auto mutable_call = resolve_auto_const("hgraph2242_set_varin", pack_args(mutable_set));
+    REQUIRE(mutable_call.impl != nullptr);
+    CHECK(mutable_call.impl->label.find("set_varin_2242_generic") != std::string::npos);
+    for (const Value *value : {&set, &mutable_set})
+    {
+        Wiring                 wiring;
+        std::vector<WiringArg> args = pack_args(*value);
+        CHECK_NOTHROW(wire_operator(wiring, "hgraph2242_set_varin", std::span<const WiringArg>{args}, false));
     }
 }
 

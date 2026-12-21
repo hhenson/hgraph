@@ -386,6 +386,15 @@ namespace hgraph
         /** Inclusive bounds for the positional variadic tail. */
         OperatorPackCardinality positional_pack_cardinality{};
         /**
+         * A plain value in the variadic tail lifts to a const at the tail's
+         * DECLARED schema (the tail pattern resolved under the candidate's
+         * bindings) rather than at the value's own schema: a static node's
+         * ``Args<>`` pack, and a graph ``VarIn`` with a concrete schema. The
+         * matcher then holds each tail scalar to that target, as it does a
+         * fixed input's (hgraph#2242). Set by the native reflectors.
+         */
+        bool                       variadic_scalars_lift_at_declared_schema{false};
+        /**
          * Number of leading params fillable POSITIONALLY. Params beyond this
          * (other than the variadic tail) are **keyword-only** — Python's
          * params after ``*args``; they fill by name or default only.
@@ -2201,6 +2210,9 @@ namespace hgraph
         impl.variadic = layout::has_pack;
         impl.homogeneous_variadic =
             layout::pack_kind == graph_wiring_detail::node_collection_pack_kind::tsl;
+        // An Args<> pack wires each scalar through wiring_input_ref at the
+        // resolved element schema; a Kwargs<> pack lifts it at its own.
+        impl.variadic_scalars_lift_at_declared_schema = impl.homogeneous_variadic;
         impl.has_kwargs = layout::pack_kind == graph_wiring_detail::node_collection_pack_kind::tsb;
         impl.positional_params = layout::has_pack ? layout::prefix_count : impl.params.size();
         if constexpr (layout::pack_kind == graph_wiring_detail::node_collection_pack_kind::tsb) {
@@ -2299,6 +2311,14 @@ namespace hgraph
             }
         }
         impl.variadic                    = layout::variadic;
+        if constexpr (layout::variadic)
+        {
+            // The compose wiring lifts a tail scalar at a concrete VarIn
+            // schema, and at the scalar's own schema otherwise.
+            using tail_param = std::tuple_element_t<layout::variadic_index, typename sig::param_types>;
+            impl.variadic_scalars_lift_at_declared_schema =
+                schema_descriptor<typename tail_param::schema_type>::is_concrete();
+        }
         impl.positional_pack_cardinality = PositionalCardinality;
         impl.keyword_pack_cardinality    = KeywordCardinality;
         impl.positional_params = layout::prefix_count + (layout::variadic ? 0 : layout::kwonly_count);
