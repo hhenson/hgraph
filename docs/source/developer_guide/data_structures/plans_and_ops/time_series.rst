@@ -1631,6 +1631,25 @@ each membership edit and each explicit touch, including a stale touch that
 joins the window, so the writer sees the joined tick before deferred
 delivery.
 
+A nested writer's link (a ``switch_`` or ``map_`` child terminal that
+writes its parent's storage) publishes a generic mark the same way. On a
+``TSS`` or ``TSD`` link, ``mark_modified``, ``mark_empty_delta`` and
+``invalidate`` land on the target, then the link takes the target's clock
+at once. It does not wait for the target's deferred notification. A
+generic mark first reconciles the collection's delta window, as a touch
+does. A mark at a new time opens a fresh window. A stale mark joins a newer
+open window at that window's time and never publishes the historical
+time. A stale ``mark_empty_delta`` records its explicit publication at that
+window too, so a later inverse pair cannot cancel it. After an
+``invalidate`` that publishes a withdrawal, the link records it at the
+cycle's time. The link and its mutation scope then read invalid,
+unmodified and never-modified (TS-7). On a ``TSD``, a cancelled first write
+publishes nothing, so its ``invalidate`` in the same deferred evaluation
+leaves the link rewound and wakes no one (TIME-7). A ``TSS`` clear always
+publishes, so the same sequence on a set wakes the target and the link
+once each. These rules implement hgraph#2241 and hgraph#2245. Forwarded
+``TSB`` and ``TSL`` links remain hgraph#2196.
+
 A TSS instance can be **owning** — a TSS output written by a node — or
 **read-only** — a TSS view exposed by another container (see TSD).
 Both modes share the same TSS surface: ``value``, ``delta_value``,
@@ -1689,6 +1708,16 @@ Per-key modification time is read from the child value stored in the
 matching value slot. The TSD-level ``modified`` bitset is the current
 delta membership surface; it is not the source of the child's
 ``last_modified_time``.
+
+An explicit touch publishes the open delta window, as on a TSS. The
+publication survives later inverse edits in the same window, even when
+the window is already stamped. A touch stamped before a window already
+open on the dictionary joins that window. That includes a window that an
+inverse edit pair opened and cancelled. The dictionary takes the window's
+time, never the stale time. Its key set keeps its own clock: an unchanged,
+already-valid membership stays quiet, and a key set that still needs its
+first stamp takes the window's time. A forwarding link syncs at the
+window's time too (hgraph#2241).
 
 Key-Set Exposure
 ~~~~~~~~~~~~~~~~
