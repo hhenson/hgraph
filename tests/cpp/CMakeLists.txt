@@ -271,6 +271,7 @@ hgraph_add_test_objects(hgraph_wiring_test_objects
     test_graph_manifest.cpp
     test_graph_wiring.cpp
     test_key_storage_transparency.cpp
+    test_ts_window_detached_value.cpp
     test_wiring_inspection.cpp
     test_graph_pruning.cpp
     test_nested_wiring.cpp
@@ -358,6 +359,7 @@ hgraph_add_test_objects(hgraph_value_test_objects
     test_mutable_map.cpp
     test_mutable_set.cpp
     test_observer_sets.cpp
+    test_ts_data_clear_lifetime.cpp
     test_optional_value.cpp
     test_plan_factories.cpp
     test_runtime_value_view.cpp
@@ -387,6 +389,7 @@ hgraph_add_test_objects(hgraph_value_test_objects
     test_type_erasure_layout.cpp
     test_type_record.cpp
     test_type_pointer.cpp
+    test_dict_delta_key_set.cpp
     test_tsd_proxy.cpp
     test_tsd_proxy_sparse.cpp
     test_python_ops.cpp
@@ -496,6 +499,18 @@ foreach(_hgraph_test_domain IN LISTS HGRAPH_TEST_OBJECT_LIBS)
         $<TARGET_OBJECTS:${_hgraph_test_domain}>
     )
 endforeach()
+
+if(APPLE)
+    # Check the Mach-O image that actually links the dynamic JSON operators.
+    if(HGRAPH_BUILD_SHARED)
+        set(_json_image hgraph_stdlib)
+    else()
+        set(_json_image hgraph_unit_tests_record)
+    endif()
+    add_test(NAME hgraph.simdjson_linkage COMMAND "${CMAKE_COMMAND}"
+        "-DNM=${CMAKE_NM}" "-DIMAGE=$<TARGET_FILE:${_json_image}>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_simdjson_linkage.cmake")
+endif()
 
 # Integration tier: real worker processes under wall-clock deadlines. Kept out of
 # HGRAPH_TEST_OBJECT_LIBS, so no unit-test executable runs these cases. CTest

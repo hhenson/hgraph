@@ -19,6 +19,18 @@ LINUX = "manylinux_2_28_x86_64"
 PLATFORMS = {LINUX, "macosx_26_0_arm64", "win_amd64"}
 
 
+def classify_platform(platforms: set[str]) -> str | None:
+    """Return the release platform a wheel's tag set stands for, or None."""
+    # auditwheel can advertise several compatible glibc baselines for x86_64.
+    if LINUX in platforms and all(
+        re.fullmatch(r"manylinux(?:1|2010|2014|_[0-9]+_[0-9]+)_x86_64", p) for p in platforms
+    ):
+        return LINUX
+    if len(platforms) == 1 and platforms <= PLATFORMS:
+        return next(iter(platforms))
+    return None
+
+
 def wheel_platform(wheel: Path, archive: ZipFile, expected_version: str) -> str:
     name, version, python, abi, platform_list = wheel.stem.split("-")
     if (name, python, abi) != ("hgraph", "cp312", "abi3"):
@@ -27,14 +39,8 @@ def wheel_platform(wheel: Path, archive: ZipFile, expected_version: str) -> str:
         raise ValueError(f"expected hgraph {expected_version}, found {name} {version}")
 
     platforms = set(platform_list.split("."))
-    # auditwheel can advertise several compatible glibc baselines for x86_64.
-    if LINUX in platforms and all(
-        re.fullmatch(r"manylinux(?:1|2010|2014|_[0-9]+_[0-9]+)_x86_64", p) for p in platforms
-    ):
-        platform = LINUX
-    elif len(platforms) == 1 and platforms <= PLATFORMS:
-        (platform,) = platforms
-    else:
+    platform = classify_platform(platforms)
+    if platform is None:
         raise ValueError(f"unexpected core wheel platforms: {wheel.name}")
 
     dist_info = f"{name}-{version}.dist-info"

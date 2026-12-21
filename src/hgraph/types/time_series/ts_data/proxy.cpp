@@ -1,4 +1,5 @@
 #include <hgraph/types/time_series/ts_data/proxy.h>
+#include <hgraph/types/time_series/ts_data/map_key_set_projection.h>
 #include <hgraph/types/time_series/ts_data/ts_labels.h>
 
 #include "collection_materialization.h"
@@ -56,6 +57,7 @@ namespace hgraph
             Added,
             Removed,
             Modified,
+            ModifiedChildren,
         };
 
         [[nodiscard]] TSDProxy &proxy_storage(void *memory)
@@ -146,11 +148,14 @@ namespace hgraph
             SetValueOps                     removed_set_value_ops{};
             MapValueOps                     value_map_ops{};
             MapValueOps                     modified_map_ops{};
+            /** The key set of the modified map: the modified keys ``keys()`` yields. */
+            MapKeySetProjection             modified_key_set{modified_map_ops};
             IndexedValueOps                 delta_bundle_ops{};
             TSRoleTypeRef                 element_type{};
             TSRoleTypeRef                 key_set_type{};
             TypeRole                         role{TypeRole::Invalid};
             ValueTypeRef key_set_value_binding{nullptr};
+            ValueTypeRef modified_key_set_binding{nullptr};
             ValueTypeRef added_set_binding{nullptr};
             ValueTypeRef removed_set_binding{nullptr};
             ValueTypeRef modified_map_binding{nullptr};
@@ -319,13 +324,13 @@ namespace hgraph
                 dict_ops.make_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::Live>;
                 dict_ops.make_valid_keys_range_impl = &set_range<TSDProxySetSurface::Live>;
                 dict_ops.make_valid_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::Live>;
-                dict_ops.make_modified_keys_range_impl = &map_key_range<TSDProxyMapSurface::Modified>;
-                dict_ops.make_modified_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::Modified>;
+                dict_ops.make_modified_keys_range_impl = &map_key_range<TSDProxyMapSurface::ModifiedChildren>;
+                dict_ops.make_modified_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::ModifiedChildren>;
                 dict_ops.make_added_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::Added>;
                 dict_ops.make_removed_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::Removed>;
                 dict_ops.make_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::Live>;
                 dict_ops.make_valid_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::Live>;
-                dict_ops.make_modified_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::Modified>;
+                dict_ops.make_modified_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::ModifiedChildren>;
                 dict_ops.make_added_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::Added>;
                 dict_ops.make_removed_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::Removed>;
             }
@@ -358,6 +363,7 @@ namespace hgraph
                 layout.canonical_delta_binding = ts_data_detail::canonical_delta_binding_for(*schema);
 
                 key_set_value_binding = intern_value_type(*set_schema, *plan, key_set_value_ops);
+                modified_key_set_binding = intern_value_type(*set_schema, *plan, modified_key_set.set_ops());
                 key_set_layout.key_binding             = layout.key_binding;
                 key_set_layout.value_binding           = key_set_value_binding;
                 key_set_layout.value_offset            = layout.value_offset;
@@ -422,7 +428,7 @@ namespace hgraph
                     &map_key_range<Surface>,
                     &map_value_range<Surface>,
                     &map_kv_range<Surface>,
-                    &map_key_set,
+                    &map_key_set<Surface>,
                     &map_value_view_at<Surface>,
                 };
                 ops.owning_type_impl      = &canonical_value_binding;
@@ -1125,7 +1131,14 @@ namespace hgraph
                 {
                     return source_dict(memory).slot_removed(slot);
                 }
-                else { return slot_modified(context, memory, slot); }
+                else
+                {
+                    if (!slot_modified(context, memory, slot)) { return false; }
+                    if constexpr (Surface == TSDProxyMapSurface::ModifiedChildren) { return true; }
+                    if (ctx(context)->layout.element_type.ops_ref().kind != TSTypeKind::TSW) { return true; }
+                    return detail::dictionary_child_has_public_delta(ts_value_projector(context, memory, slot),
+                                                                    proxy_storage(memory).tracking().last_modified_time);
+                }
             }
 
             template <TSDProxyMapSurface Surface>
@@ -1134,7 +1147,11 @@ namespace hgraph
                 const auto previous = first == 0 ? TS_DATA_NO_CHILD_ID : first - 1;
                 if constexpr (Surface == TSDProxyMapSurface::Added) { return next_added_slot(context, memory, previous); }
                 else if constexpr (Surface == TSDProxyMapSurface::Removed) { return next_removed_slot(context, memory, previous); }
-                else if constexpr (Surface == TSDProxyMapSurface::Modified) { return next_modified_slot(context, memory, previous, TS_DATA_NO_CHILD_ID); }
+                else if constexpr (Surface == TSDProxyMapSurface::Modified ||
+                                   Surface == TSDProxyMapSurface::ModifiedChildren)
+                {
+                    return next_modified_slot(context, memory, previous, TS_DATA_NO_CHILD_ID);
+                }
                 else { return first; }
             }
 
@@ -1147,7 +1164,10 @@ namespace hgraph
                     {
                         std::size_t count = 0;
                         for (auto slot = map_seek<Surface>(context, memory, 0); slot < slot_capacity(context, memory);
-                             slot = map_seek<Surface>(context, memory, slot + 1)) { ++count; }
+                             slot = map_seek<Surface>(context, memory, slot + 1))
+                        {
+                            if (map_slot_in_surface<Surface>(context, memory, slot)) { ++count; }
+                        }
                         return count;
                     }
                 });
@@ -1397,9 +1417,17 @@ namespace hgraph
                 };
             }
 
+            /** The set of the surface's own keys: ``key_set()`` holds what ``keys()`` yields.
+                Only the live and modified maps are bound as value types. */
+            template <TSDProxyMapSurface Surface>
             [[nodiscard]] static SetView map_key_set(const void *context, ValueTypeRef, const void *memory)
             {
-                return ValueView{ctx(context)->key_set_value_binding, memory}.as_set();
+                static_assert(Surface == TSDProxyMapSurface::Live || Surface == TSDProxyMapSurface::Modified,
+                              "TSDProxy binds only the live and modified maps as value types");
+                const auto *state = ctx(context);
+                return ValueView{Surface == TSDProxyMapSurface::Live ? state->key_set_value_binding
+                                                                     : state->modified_key_set_binding,
+                                 memory}.as_set();
             }
 
             [[nodiscard]] static std::size_t delta_size(const void *, const void *) noexcept
@@ -1605,10 +1633,24 @@ namespace hgraph
 
     void TSDProxy::subscribe_source_child(std::size_t slot)
     {
-        if (child_refresh_ != TSDProxyChildRefresh::OnChildTick) { return; }
+        if (child_refresh_ != TSDProxyChildRefresh::OnChildTick || source_suspended_ || !source_storage_.valid())
+            return;
+        if (source_children_.size() > slot && source_children_[slot]) { return; }
+        // Reading the child can run observers that suspend, stop or rebind this
+        // proxy; subscribe only to the source it was read from.
+        const auto *expected_source = source_storage_.data();
+        const auto source_child = source_child_at_slot(slot);
+        if (source_suspended_ || !source_storage_.valid() || source_storage_.data() != expected_source) { return; }
+        subscribe_source_child(slot, source_child);
+    }
+
+    void TSDProxy::subscribe_source_child(std::size_t slot, const TSDataView &source_child)
+    {
+        if (child_refresh_ != TSDProxyChildRefresh::OnChildTick || source_suspended_ || !source_storage_.valid())
+            return;
         if (source_children_.size() <= slot) { source_children_.resize(slot + 1); }
         if (!source_children_[slot])
-            source_children_[slot] = std::make_unique<SourceChildNotifier>(*this, slot, source_child_at_slot(slot));
+            source_children_[slot] = std::make_unique<SourceChildNotifier>(*this, slot, source_child);
     }
 
     TSDProxy::TSDProxy() noexcept
@@ -2430,9 +2472,24 @@ namespace hgraph
         if (owes_insert) { flags |= BuildingInsert; }
         // Reading the source can retry its failed build and synchronously
         // deliver our insert. That callback commits our stamp and delivery.
+        const auto *expected_source = source_storage_.data();
         auto source_child = annotate_on_exception([&] { return source_child_at_slot(slot); },
                                                   [&] { clear_pending(slot, BuildingInsert); });
         if (owes_insert && !pending_owed(built_times_[slot])) { return false; }
+        // The read can run observers that suspend, stop or rebind this proxy.
+        if (source_suspended_ || !source_storage_.valid() || source_storage_.data() != expected_source ||
+            !has_child(slot) || !source_dict().slot_live(slot))
+        {
+            clear_pending(slot, BuildingInsert);
+            return false;
+        }
+        // Removal drops the per-child subscription and the insert callback
+        // restores it. A recovered insert never saw that callback, so restore
+        // it here from the child just read; it is a no-op where the callback
+        // already did (hgraph#2181). A throw clears the insert window like
+        // the read does.
+        annotate_on_exception([&] { subscribe_source_child(slot, source_child); },
+                              [&] { clear_pending(slot, BuildingInsert); });
         refresh_child_at_slot(slot, modified_time, source_child);
         if (owes_insert)
         {
@@ -2964,11 +3021,6 @@ namespace hgraph
         bool proxy_slot_live(const void *memory, std::size_t slot)
         {
             return TSDProxyContext::slot_live(nullptr, memory, slot);
-        }
-
-        bool proxy_slot_modified(const void *context, const void *memory, std::size_t slot)
-        {
-            return TSDProxyContext::slot_modified(context, memory, slot);
         }
 
         bool proxy_has_child(const void *memory, std::size_t slot) noexcept { return proxy_storage(memory).has_child(slot); }

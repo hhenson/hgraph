@@ -1983,6 +1983,24 @@ struct ReplaySetWrites {
       CHECK(out.last_modified_time() == out.evaluation_time());
       break;
     }
+    case 21: {
+      // A stale touch joins the window an inverse pair opened and cancelled.
+      // The writer reads the joined tick before deferred delivery.
+      const auto prior = out.last_modified_time();
+      const auto now = out.evaluation_time();
+      const auto stale_time = now - TimeDelta{1};
+      REQUIRE(prior < stale_time);
+      REQUIRE(out.add(8));
+      REQUIRE(out.remove(8));
+      CHECK_FALSE(out.modified());
+      CHECK(out.last_modified_time() == prior);
+      out.begin_mutation(stale_time).touch();
+      CHECK(out.modified());
+      CHECK(out.last_modified_time() == now);
+      CHECK(std::ranges::empty(out.added()));
+      CHECK(std::ranges::empty(out.removed()));
+      break;
+    }
     }
   }
 };
@@ -2122,6 +2140,14 @@ TEST_CASE("collection publication: cancelling TSS writes do not wake a direct su
   CHECK_OUTPUT(eval_node<ForwardedSetWrites>(values<Str>(Str{"a"}, none, none), replay), expected);
   CHECK_OUTPUT(eval_node<ForwardedSetWrites>(values<Str>(Str{"a"}, none), values<Int>(16, 16)),
                values<Value>(set_delta<Int>({}, {}), none));
+
+  // A stale touch joining an open, cancelled window publishes one empty
+  // tick at the window's time, directly and through a forwarded set.
+  const auto stale_touch = values<Int>(1, none, 21);
+  const auto stale_touch_expected = values<Value>(set_delta<Int>({5}, {}), none, set_delta<Int>({}, {}));
+  CHECK_OUTPUT(eval_node<ReplaySetWrites>(stale_touch), stale_touch_expected);
+  CHECK_OUTPUT(eval_node<WatchSetWrites>(stale_touch), values<Int>(1, none, 0));
+  CHECK_OUTPUT(eval_node<ForwardedSetWrites>(values<Str>(Str{"a"}, none, none), stale_touch), stale_touch_expected);
 }
 
 TEST_CASE("collection publication: an empty clear preserves a sampled TSS removal") {

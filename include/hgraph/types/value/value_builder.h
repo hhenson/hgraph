@@ -99,6 +99,17 @@ namespace hgraph
 
             ~ElementAccumulator() { clear(); }
 
+            /** Allocate room for ``count`` elements in total. Growing
+                relocates the elements already held, by move. Reserved on an
+                empty accumulator, appending at most ``count`` elements then
+                never relocates, and ``release`` of exactly ``count`` finds no
+                headroom to shrink away, so element types without a move
+                constructor can be accumulated. */
+            void reserve(std::size_t count)
+            {
+                if (count > capacity_) { grow(count); }
+            }
+
             void push_back_copy(const void *src)
             {
                 if (size_ == capacity_) { grow(std::max<std::size_t>(capacity_ * 2, 8)); }
@@ -362,6 +373,23 @@ namespace hgraph
             }
         }
 
+        /** Allocate room for ``count`` elements in total. A reserve that
+            grows the allocation relocates the elements already appended,
+            by move, and invalidates every ``element_memory`` address; one
+            that does not grow it changes nothing.
+
+            No-relocation guarantee: reserve the final length on a fresh
+            builder, before any append, then append at most that many. Each
+            element is then copied once, never moved, ``build`` finds no
+            headroom to shrink away, and element types without a move
+            constructor can be built (hgraph#2163: copy-only window
+            samples). */
+        void reserve(std::size_t count)
+        {
+            ensure_not_built();
+            accumulator_.reserve(count);
+        }
+
         void push_back_copy(const void *src)
         {
             ensure_not_built();
@@ -399,7 +427,7 @@ namespace hgraph
 
         /** Append ``count`` default-constructed, set elements to be filled in
             place through ``element_memory``. Addresses hold until the next
-            append. */
+            append or a ``reserve`` that grows the allocation. */
         void append_default(std::size_t count)
         {
             ensure_not_built();

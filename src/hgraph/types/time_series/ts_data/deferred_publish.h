@@ -44,6 +44,11 @@ namespace hgraph::detail
         /** Flush all surviving notifications explicitly (idempotent; also called on destruction). */
         void flush();
 
+        /** True when ``owner_tracking`` belongs to the currently deferred output
+            tree and ``evaluation_time`` matches this scope's evaluation time. */
+        [[nodiscard]] static bool is_deferring(const TSDataTracking &owner_tracking,
+                                               DateTime evaluation_time) noexcept;
+
         /** True when ``tracking`` belongs to the currently deferred output tree
             and ``modified_time`` matches this scope's evaluation time; records
             ``tracking`` for end-of-evaluation flush when true. */

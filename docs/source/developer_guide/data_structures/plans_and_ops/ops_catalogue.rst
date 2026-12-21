@@ -244,6 +244,20 @@ argument** to every slot. Groups of slots:
    an error, a missing ``equals`` is a semantic default). When adding a
    slot, record its default in the table above.
 
+.. note::
+
+   **A bundle's ``to_string`` quotes its field names** (issue #2217). An
+   un-named bundle renders as the dictionary it stands for,
+   ``{'a': 1, 'b': 'x'}``, wherever its text is produced: the value-layer
+   bundle (``composite_value_to_string``), the borrowed time-series value and
+   delta (``indexed_to_string``) and the TSB input's value and delta
+   projections (``ts_input.cpp``). A detached copy therefore quotes its names
+   as its source does. The rule pins the field-name quoting only, not full text
+   parity: a field that holds no value is written ``<null>`` by the borrowed
+   formatter and ``<unset>`` by the value-layer one, so a partly populated
+   bundle can read differently after detachment. A *named* bundle scalar keeps
+   its type name, ``Pair(a=1, b='x')``.
+
 .. admonition:: Recorded exceptions (audit 2026-08-16, accepted)
 
    - ``CyclicBufferValueOps::head`` and ``QueueValueOps::front`` take

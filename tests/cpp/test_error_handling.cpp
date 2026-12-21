@@ -1270,7 +1270,7 @@ TEST_CASE("error handling: activation traces traverse structurally wired endpoin
         values<Int>(9), values<Int>(0));
     REQUIRE(bundle[0].has_value());
     CHECK(bundle[0]->find("throw_on_zero_bundle") != std::string::npos);
-    CHECK(bundle[0]->find("*values*: value={lhs: 9, rhs: 0}") != std::string::npos);
+    CHECK(bundle[0]->find("*values*: value={'lhs': 9, 'rhs': 0}") != std::string::npos);
     CHECK(bundle[0]->find("replay") != std::string::npos);
 
     const auto list = eval_node<StructuredListCaptureTraceGraph>(

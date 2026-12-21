@@ -2485,6 +2485,22 @@ TEST_CASE("TSW window_replace stages copy-only and throwing lifecycles without c
                                           state.values.size(), fill_callback, &state);
         };
 
+        // Detaching copies each live sample once and never moves one
+        // (hgraph#2163), so copy-only samples detach whether the count
+        // window is partly filled or full.
+        const auto require_detached = [](const auto &window, const std::vector<std::int64_t> &expected) {
+            const auto  borrowed = window.value();
+            const Value detached{borrowed};
+            const auto  samples = detached.view().as_list();
+            REQUIRE(samples.size() == expected.size());
+            for (std::size_t i = 0; i < expected.size(); ++i)
+            {
+                CHECK(samples.at(i).checked_as<CopyOnlyInt>() == CopyOnlyInt{expected[i]});
+            }
+            CHECK(borrowed.equals(detached.view()));
+            CHECK(detached.view().equals(borrowed));
+        };
+
         FillState seed{{10, 20}};
         invoke_window_replace(t1, seed);
 
@@ -2498,6 +2514,7 @@ TEST_CASE("TSW window_replace stages copy-only and throwing lifecycles without c
         REQUIRE(w_after_fail.size() == 2);
         CHECK(w_after_fail.at(0).checked_as<CopyOnlyInt>() == CopyOnlyInt{10});
         CHECK(w_after_fail.at(1).checked_as<CopyOnlyInt>() == CopyOnlyInt{20});
+        require_detached(w_after_fail, {10, 20});
 
         // A subsequent valid replacement for the copy-only element still succeeds.
         FillState valid{{30, 40, 50}};
@@ -2508,6 +2525,74 @@ TEST_CASE("TSW window_replace stages copy-only and throwing lifecycles without c
         CHECK(w_updated.at(0).checked_as<CopyOnlyInt>() == CopyOnlyInt{30});
         CHECK(w_updated.at(1).checked_as<CopyOnlyInt>() == CopyOnlyInt{40});
         CHECK(w_updated.at(2).checked_as<CopyOnlyInt>() == CopyOnlyInt{50});
+        require_detached(w_updated, {30, 40, 50});
+    }
+}
+
+TEST_CASE("An adapted dictionary projects copy-only window samples partly filled and full",
+          "[ts_output][window][hgraph#2163]")
+{
+    using namespace hgraph;
+
+    struct CopyOnlyInt
+    {
+        std::int64_t value{0};
+        CopyOnlyInt() = default;
+        explicit CopyOnlyInt(std::int64_t v) : value(v) {}
+        CopyOnlyInt(const CopyOnlyInt &)            = default;
+        CopyOnlyInt(CopyOnlyInt &&)                 = delete;
+        CopyOnlyInt &operator=(const CopyOnlyInt &) = default;
+        CopyOnlyInt &operator=(CopyOnlyInt &&)      = delete;
+        bool         operator==(const CopyOnlyInt &) const = default;
+    };
+
+    // An Owned<int32> keyed producer of Owned<CopyOnlyInt> samples read as a
+    // plain int32 keyed dictionary of plain CopyOnlyInt samples. The key
+    // layouts differ, so binding_for builds the key adapter rather than
+    // handing back the producer, and the detached live map projects each
+    // window through the collection materializer, not the window copy hook.
+    auto       &registry   = TypeRegistry::instance();
+    const auto *int_meta   = registry.register_scalar<std::int32_t>("int32");
+    const auto *plain_meta = registry.register_scalar<CopyOnlyInt>("CopyOnlyInt2163");
+    const auto *owned_meta = registry.owned(plain_meta);
+    const auto  plain_type = ValuePlanFactory::instance().type_for(plain_meta);
+    const auto  owned_type = ValuePlanFactory::instance().type_for(owned_meta);
+    const auto  owned_key_type = ValuePlanFactory::instance().type_for(registry.owned(int_meta));
+    const auto *producer   = registry.tsd(registry.owned(int_meta), registry.tsw(owned_meta, 3, 1));
+    const auto *requested  = registry.tsd(int_meta, registry.tsw(plain_meta, 3, 1));
+
+    TSOutput    source{*producer};
+    const Value key{std::int32_t{1}};
+    const Value source_key{owned_key_type, key.view()};
+    const auto  push = [&](DateTime time, std::int64_t sample) {
+        const CopyOnlyInt raw{sample};
+        Value             plain{plain_type};
+        plain.begin_mutation().as<CopyOnlyInt>() = raw;
+        const Value owned{owned_type, plain.view()};
+        auto        from  = source.data_view();
+        auto        child = from.as_dict().begin_mutation(time).at(source_key.view());
+        child.as_window().begin_mutation(time).push(owned.view());
+    };
+
+    const std::vector<std::int64_t> pushed{10, 20, 30};
+    for (std::size_t count = 1; count <= pushed.size(); ++count)
+    {
+        CAPTURE(count);
+        const DateTime time = MIN_ST + static_cast<std::int64_t>(count - 1) * MIN_TD;
+        push(time, pushed[count - 1]);
+        const auto  data     = source.view(time).binding_for(*requested).data_view();
+        const auto  borrowed = data.value();
+        const Value detached{borrowed};
+        const auto  samples = detached.view().as_map().at(key.view()).as_list();
+        REQUIRE(samples.size() == count);
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            // The projection materialized plain samples, not Owned ones.
+            REQUIRE(samples.at(i).schema() == plain_meta);
+            CHECK(samples.at(i).checked_as<CopyOnlyInt>() == CopyOnlyInt{pushed[i]});
+        }
+        CHECK(borrowed.equals(detached.view()));
+        CHECK(detached.view().equals(borrowed));
     }
 }
 

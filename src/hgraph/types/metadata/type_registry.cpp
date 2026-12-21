@@ -2488,8 +2488,14 @@ namespace hgraph
 
             case TSTypeKind::TSW:
             {
-                const size_t length = meta.is_duration_based() ? 0 : meta.period();
-                meta.value_schema = list(meta.value_type, length);
+                // A window's value is its live samples, oldest to newest:
+                // a count window holds between zero and ``period`` of them
+                // and a duration window as many as its range covers. Both
+                // therefore take the dynamic list as value schema, so the
+                // borrowed window value and its detached copy have the same
+                // extent, equality and hash (hgraph#2163). The period stays
+                // on the time-series schema.
+                meta.value_schema = list(meta.value_type);
                 const auto *removed_sample = un_named_bundle({
                     {"value", meta.value_type}, {"time", register_scalar<DateTime>("datetime")}});
                 meta.delta_value_schema = un_named_bundle({

@@ -220,6 +220,32 @@ def require_sdist(archives: list[Path], expected: Path) -> None:
                         )
 
 
+def tagged_name(path: Path, version: str) -> str:
+    """Return the filename a distribution has once restamped to ``version``."""
+    if path.suffix == ".whl":
+        _, old_version, _ = path.name.split("-", 2)
+        return path.name.replace(f"-{old_version}-", f"-{version}-", 1)
+    name, _ = path.name.removesuffix(".tar.gz").rsplit("-", 1)
+    return f"{name}-{version}.tar.gz"
+
+
+def require_distinct_tagged_names(distributions: list[Path], version: str) -> None:
+    """Refuse a set in which two inputs would become the same tagged file.
+
+    A stale ``0.0.0`` and a ``0.9.35`` build of one wheel restamp to a single
+    name, and the second restamp would silently replace the first. Check
+    before any file in the set is rewritten.
+    """
+    sources: dict[str, str] = {}
+    for distribution in distributions:
+        target = tagged_name(distribution, version)
+        if target in sources:
+            raise ValueError(
+                f"{sources[target]} and {distribution.name} would both restamp to {target}"
+            )
+        sources[target] = distribution.name
+
+
 def restamp_directory(directory: Path, version: str, *, expected_sdist: str | None = None) -> None:
     archives = sorted(directory.glob("*.tar.gz"))
     if expected_sdist is not None:
@@ -229,6 +255,7 @@ def restamp_directory(directory: Path, version: str, *, expected_sdist: str | No
     distributions = sorted(directory.glob("*.whl")) + archives
     if not distributions:
         raise FileNotFoundError(f"no wheel or sdist found in {directory}")
+    require_distinct_tagged_names(distributions, version)
     for distribution in distributions:
         if distribution.suffix == ".whl":
             restamp_wheel(distribution, version)

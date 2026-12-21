@@ -680,7 +680,7 @@ namespace hgraph::ts_data_plan_factory_detail
             record_tsb_value_field_validity(state, memory, child_id);
         }
 
-        [[nodiscard]] static bool fixed_cancel_child_modified(const void *context, void *memory, std::size_t,
+        [[nodiscard]] static bool fixed_cancel_child_modified(const void *context, void *memory, std::size_t child_id,
                                                               DateTime modified_time)
         {
             const auto *state    = ctx(context);
@@ -689,6 +689,13 @@ namespace hgraph::ts_data_plan_factory_detail
                 tracking->last_empty_delta_time == modified_time)
             {
                 return false;
+            }
+            if (child_id < state->element_count())
+            {
+                if (state->validity_offset != ListValidity::unknown) {
+                    static_cast<ListValidity *>(advance(memory, state->validity_offset))->changed(child_id);
+                }
+                record_tsb_value_field_validity(state, memory, child_id);
             }
             DateTime max_child_time = MIN_DT;
             for (std::size_t index = 0; index < state->element_count(); ++index)
@@ -705,7 +712,6 @@ namespace hgraph::ts_data_plan_factory_detail
                     max_child_time = child_tracking->last_modified_time;
                 }
             }
-            if (max_child_time == MIN_DT) { return false; }
             tracking->last_modified_time = max_child_time;
             return true;
         }

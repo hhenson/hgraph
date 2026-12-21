@@ -215,7 +215,7 @@ Per-kind mapping:
      - ``List<T.value_schema, fixed_size>``
      - ``Bundle{removed: Set<int>, modified: Map<int, T.delta_value_schema>, size_modified: int?}``
    * - ``TSW<T>`` (tick)
-     - ``List<T, period>``
+     - ``List<T, 0>`` (dynamic; at most ``period`` samples)
      - ``T``
    * - ``TSW<T>`` (duration)
      - ``List<T, 0>`` (dynamic)
@@ -274,13 +274,24 @@ A few notes on the cells that aren't immediate:
   ``updated`` are view-level classifications derived from the current
   slot state and the collapsed ``modified`` map; they are not separate
   fields in the stored delta value.
-- ``TSW`` (tick) has a fixed-size list as ``value_schema`` because the
-  rolling window length is known up front; duration-based windows fall
-  back to a dynamic list since the count of elements per window varies
-  with tick rate. In TSData, that list schema is exposed by custom
-  window-backed list ops: tick windows read from fixed cyclic storage
-  and duration windows read from timestamped queue storage. The delta
-  remains the scalar element added at the current evaluation time.
+- A ``TSW`` value is its live samples, oldest to newest. A tick window
+  holds between zero and ``period`` of them, so before it fills its value
+  is shorter than the period; a duration window holds as many as its
+  range covers. Both kinds therefore take the dynamic list as
+  ``value_schema``. The period and range stay on the time-series schema,
+  which bounds the tick window's length. In TSData, that list schema is
+  exposed by custom window-backed list ops: tick windows read from fixed
+  cyclic storage and duration windows read from timestamped queue
+  storage. The delta remains the scalar element added at the current
+  evaluation time.
+- The detached copy of a window value (``Value{window.value()}``, a
+  parent bundle, list or dictionary value that contains the window) is
+  the canonical dynamic list of the same live samples. It is never
+  padded to the period, so the borrowed value and the copy have the same
+  length, compare equal and hash equal before and after the window fills
+  (hgraph#2163). A tick window used to declare ``List<T, period>``, whose
+  exact extent could not hold a partly filled window; its detached copy
+  padded the unused positions with default elements.
 
 Reference Behaviour
 -------------------

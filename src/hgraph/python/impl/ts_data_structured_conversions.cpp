@@ -8,6 +8,7 @@
 #include <hgraph/python/bridge_state.h>
 #include <hgraph/python/conversion.h>
 #include <hgraph/types/metadata/ts_value_type_meta_data.h>
+#include <hgraph/types/time_series/ts_data/map_key_set_projection.h>
 #include <hgraph/types/time_series/ts_data/ops.h>
 #include <hgraph/types/value/value.h>
 #include <hgraph/types/value/value_hash.h>
@@ -40,6 +41,17 @@ namespace hgraph::python_bridge
         namespace seams = ts_data_seams;
 
         constexpr std::size_t no_child = std::numeric_limits<std::size_t>::max();
+
+        [[nodiscard]] nb::object projected_dict_child_delta(const TSDataView &child, DateTime evaluation_time)
+        {
+            const auto &ops = child.ops();
+            if (ops.kind != TSTypeKind::TSW) { return published_child_delta(ops, child.data(), evaluation_time); }
+
+            // The modified map already selected arrivals and explicit clears.
+            // A sampled link can export held history through its Python delta.
+            const auto arrival = child.delta_value(evaluation_time);
+            return arrival.has_value() ? to_python(arrival) : nb::none();
+        }
 
         // -- shared Python-shape helpers ----------------------------------------------
         [[nodiscard]] bool is_python_sequence(nb::handle source)
@@ -713,6 +725,14 @@ namespace hgraph::python_bridge
             return result;
         }
 
+        [[nodiscard]] nb::object map_key_set_projection_to_python(const void *context, const void *memory)
+        {
+            const auto &map = static_cast<const MapKeySetProjection *>(context)->map_ops();
+            nb::set     result;
+            for (const auto key : map.make_keys_range(map.context, memory)) { result.add(to_python(key.binding(), key.data())); }
+            return result;
+        }
+
         [[nodiscard]] nb::object tsd_dict_delta_to_python(const void *context, const void *memory)
         {
             nb::dict result;
@@ -790,16 +810,16 @@ namespace hgraph::python_bridge
         [[nodiscard]] nb::object proxy_dict_delta_to_python(const void *context, const void *memory, DateTime evaluation_time)
         {
             if (seams::proxy_tracking(memory).last_modified_time != evaluation_time) { return nb::none(); }
-            const auto &child_ops = seams::proxy_layout(context).element_type.ops_ref();
+            const auto child_type = seams::proxy_layout(context).element_type;
             nb::dict    modified;
             for (auto slot = seams::proxy_next_map_slot<seams::ProxyMapSurface::modified>(context, memory, 0);
                  slot < seams::proxy_slot_capacity(memory);
                  slot = seams::proxy_next_map_slot<seams::ProxyMapSurface::modified>(context, memory, slot + 1))
             {
-                if (!seams::proxy_slot_modified(context, memory, slot) || !seams::proxy_has_child(memory, slot)) { continue; }
-                const auto  key   = seams::proxy_key_at_slot(memory, slot);
-                const auto *child = seams::proxy_child_at_slot(memory, slot);
-                nb::object  delta = published_child_delta(child_ops, child, evaluation_time);
+                if (!seams::proxy_slot_in_map_surface<seams::ProxyMapSurface::modified>(context, memory, slot)) { continue; }
+                const auto key = seams::proxy_key_at_slot(memory, slot);
+                const TSDataView child{child_type, seams::proxy_child_at_slot(memory, slot)};
+                nb::object delta = projected_dict_child_delta(child, evaluation_time);
                 if (delta.is_valid()) { modified[to_python(key.binding(), key.data())] = std::move(delta); }
             }
             nb::dict result;
@@ -943,9 +963,9 @@ namespace hgraph::python_bridge
             nb::dict modified;
             for (std::size_t slot = 0; slot < seams::key_adapter_dict_slot_capacity(memory); ++slot)
             {
-                if (!seams::key_adapter_dict_slot_modified(memory, slot)) { continue; }
+                if (!seams::key_adapter_dict_slot_in_modified_map(context, memory, slot)) { continue; }
                 const auto child = seams::key_adapter_dict_child_at_slot(memory, slot);
-                nb::object delta = published_child_delta(child.ops(), child.data(), evaluation_time);
+                nb::object delta = projected_dict_child_delta(child, evaluation_time);
                 if (delta.is_valid())
                 {
                     const auto key = seams::key_adapter_dict_key_at_slot(context, memory, slot);
@@ -1031,7 +1051,8 @@ namespace hgraph::python_bridge
         section.tsd_to_python                              = &to_python_slot<&tsd_to_python<ValueForm::Value>>;
         section.tsd_delta_to_python                        = &ts_delta_to_python_slot<&tsd_delta_to_python>;
         section.tsd_map_key_set_to_python                  = &to_python_slot<&tsd_map_key_set_to_python>;
-        section.tsd_dict_delta_to_python                   = &to_python_slot<&tsd_dict_delta_to_python>;
+        section.map_key_set_projection_to_python           = &to_python_slot<&map_key_set_projection_to_python>;
+        section.tsd_dict_delta_to_python                 = &to_python_slot<&tsd_dict_delta_to_python>;
         section.tsd_map_live_to_python                     = &to_python_slot<&tsd_map_to_python<seams::MapSurface::live>>;
         section.tsd_map_modified_to_python                 = &to_python_slot<&tsd_map_to_python<seams::MapSurface::modified>>;
         section.proxy_dict_to_python                       = &to_python_slot<&proxy_dict_to_python<ValueForm::Value>>;

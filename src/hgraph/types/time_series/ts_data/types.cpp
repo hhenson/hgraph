@@ -770,7 +770,9 @@ namespace hgraph
             for (std::size_t i = 0; i < inline_tracking_count_; ++i)
             {
                 auto *tracking = std::exchange(inline_trackings_[i], nullptr);
-                if (tracking != nullptr && tracking->last_modified_time == evaluation_time_)
+                if (tracking != nullptr &&
+                    (tracking->last_modified_time == evaluation_time_ ||
+                     tracking->cleared_at(evaluation_time_)))
                 {
                     tracking->observers.notify(evaluation_time_);
                 }
@@ -778,11 +780,21 @@ namespace hgraph
             for (std::size_t i = 0; i < overflow_trackings_.size(); ++i)
             {
                 auto *tracking = std::exchange(overflow_trackings_[i], nullptr);
-                if (tracking != nullptr && tracking->last_modified_time == evaluation_time_)
+                if (tracking != nullptr &&
+                    (tracking->last_modified_time == evaluation_time_ ||
+                     tracking->cleared_at(evaluation_time_)))
                 {
                     tracking->observers.notify(evaluation_time_);
                 }
             }
+        }
+
+        bool DeferredTSDNotificationScope::is_deferring(const TSDataTracking &owner_tracking,
+                                                        DateTime evaluation_time) noexcept
+        {
+            const auto *scope = active_deferred_tsd_scope;
+            return scope != nullptr && scope->evaluation_time_ == evaluation_time &&
+                   scope->owns_tracking(owner_tracking);
         }
 
         bool DeferredTSDNotificationScope::try_defer_tracking(TSDataTracking &tracking, DateTime modified_time)
@@ -858,24 +870,43 @@ namespace hgraph
         }
     }  // namespace detail
 
+    namespace
+    {
+        /** Advance ``tracking``'s clock as ``record_modified`` does, without
+            waking its observers. */
+        [[nodiscard]] bool stamp_modified(TSDataTracking &tracking, DateTime modified_time)
+        {
+            if (modified_time == MIN_DT) { throw std::invalid_argument("TSDataTracking requires a concrete evaluation time"); }
+            // Delta clocks are monotonic. A record carrying an older time (e.g. a
+            // freshly bound link replaying its source's historical timestamp)
+            // must not rewind state already recorded this cycle, nor re-notify
+            // observers with a stale time. A quiet plain-bind sync at the same
+            // timestamp still owes one real notification when a tick arrives.
+            const bool pending_quiet = modified_time == tracking.last_modified_time &&
+                                       tracking.last_empty_delta_time == TSDataTracking::quiet_modified_sentinel;
+            if (modified_time <= tracking.last_modified_time && !pending_quiet) { return false; }
+
+            tracking.last_modified_time = modified_time;
+            if (tracking.last_empty_delta_time == TSDataTracking::quiet_modified_sentinel)
+            {
+                tracking.last_empty_delta_time = MIN_DT;
+            }
+            return true;
+        }
+
+        void dispatch_modified(TSDataTracking &tracking, DateTime modified_time)
+        {
+            if (!detail::DeferredTSDNotificationScope::try_defer_tracking(tracking, modified_time))
+            {
+                tracking.observers.notify(modified_time);
+            }
+        }
+    }  // namespace
+
     bool TSDataTracking::record_modified(DateTime modified_time)
     {
-        if (modified_time == MIN_DT) { throw std::invalid_argument("TSDataTracking requires a concrete evaluation time"); }
-        // Delta clocks are monotonic. A record carrying an older time (e.g. a
-        // freshly bound link replaying its source's historical timestamp)
-        // must not rewind state already recorded this cycle, nor re-notify
-        // observers with a stale time. A quiet plain-bind sync at the same
-        // timestamp still owes one real notification when a tick arrives.
-        const bool pending_quiet =
-            modified_time == last_modified_time && last_empty_delta_time == quiet_modified_sentinel;
-        if (modified_time <= last_modified_time && !pending_quiet) { return false; }
-
-        last_modified_time = modified_time;
-        if (last_empty_delta_time == quiet_modified_sentinel) { last_empty_delta_time = MIN_DT; }
-        if (!detail::DeferredTSDNotificationScope::try_defer_tracking(*this, modified_time))
-        {
-            observers.notify(modified_time);
-        }
+        if (!stamp_modified(*this, modified_time)) { return false; }
+        dispatch_modified(*this, modified_time);
         return true;
     }
 
@@ -995,6 +1026,44 @@ namespace hgraph
         return *table.mutable_tracking_impl(table.context, memory);
     }
 
+    bool detail::record_live_child_modified(const TSDataOps &table, void *memory, std::size_t child_id, DateTime time)
+    {
+        if (child_id != TS_DATA_NO_CHILD_ID && table.ownership_ops != nullptr &&
+            table.ownership_ops->child_alive_at != nullptr &&
+            !table.ownership_ops->child_alive_at(table.context, memory, child_id, time))
+        {
+            return false;
+        }
+        table.record_child_modified_impl(table.context, memory, child_id, time);
+        return true;
+    }
+
+    void detail::publish_recorded_child_modified(const TSDataOps &table, void *memory, DateTime mutation_time)
+    {
+        auto &state = *table.mutable_tracking_impl(table.context, memory);
+        const bool stamped = stamp_modified(state, mutation_time);
+        bool notify_parent = stamped;
+        if (stamped && table.kind == TSTypeKind::TSD)
+        {
+            detail::DeferredTSDNotificationScope::sync_modified_writer(state, mutation_time);
+        }
+        if (table.kind == TSTypeKind::TSL && state.parent.has_ts_data_parent()) {
+            // A second child edit in this cycle can change whether the
+            // containing slot holds a value, even though notifications coalesce.
+            const bool was_vacant = state.last_empty_delta_time == mutation_time;
+            const bool vacant = !table.has_current_value_impl(table.context, memory);
+            if (vacant != was_vacant) {
+                state.last_empty_delta_time = vacant ? mutation_time : MIN_DT;
+                notify_parent = true;
+            }
+        }
+        // Finish the bookkeeping before waking observers, so they see the
+        // finished state. They may not restructure this tree (hgraph#2222).
+        const TSParentLink parent = state.parent;
+        if (stamped) { dispatch_modified(state, mutation_time); }
+        if (notify_parent) { parent.notify_child_modified(mutation_time); }
+    }
+
     void TSParentLink::notify_child_modified_slow(DateTime mutation_time) const
     {
         // The inline front door has already returned for the None and
@@ -1009,30 +1078,8 @@ namespace hgraph
             const auto  type   = TSRoleTypeRef{static_cast<const TypeRecord *>(parent_.ptr())};
             const auto &table  = *type.ops();
             auto       *memory = const_cast<void *>(payload_.ts_data);
-            if (child_id != TS_DATA_NO_CHILD_ID && table.ownership_ops != nullptr &&
-                table.ownership_ops->child_alive_at != nullptr &&
-                !table.ownership_ops->child_alive_at(table.context, memory, child_id, mutation_time))
-            {
-                return;
-            }
-            table.record_child_modified_impl(table.context, memory, child_id, mutation_time);
-            auto &state = *table.mutable_tracking_impl(table.context, memory);
-            bool notify_parent = state.record_modified(mutation_time);
-            if (notify_parent && table.kind == TSTypeKind::TSD)
-            {
-                detail::DeferredTSDNotificationScope::sync_modified_writer(state, mutation_time);
-            }
-            if (table.kind == TSTypeKind::TSL && state.parent.has_ts_data_parent()) {
-                // A second child edit in this cycle can change whether the
-                // containing slot holds a value, even though notifications coalesce.
-                const bool was_vacant = state.last_empty_delta_time == mutation_time;
-                const bool vacant = !table.has_current_value_impl(table.context, memory);
-                if (vacant != was_vacant) {
-                    state.last_empty_delta_time = vacant ? mutation_time : MIN_DT;
-                    notify_parent = true;
-                }
-            }
-            if (notify_parent) { state.parent.notify_child_modified(mutation_time); }
+            if (!detail::record_live_child_modified(table, memory, child_id, mutation_time)) { return; }
+            detail::publish_recorded_child_modified(table, memory, mutation_time);
             return;
         }
         if (auto *endpoint = parent_endpoint(); endpoint != nullptr)
@@ -1075,6 +1122,24 @@ namespace hgraph
             {
                 const auto &state = *table.tracking_impl(table.context, memory);
                 state.parent.notify_child_cancelled(mutation_time);
+                return;
+            }
+            if (table.kind == TSTypeKind::TSL)
+            {
+                // A list that keeps its edit (e.g. a surviving resize) may still
+                // have become vacant again; update its enclosing slot's value
+                // flags while preserving the list's own wake.
+                auto &state = *table.mutable_tracking_impl(table.context, memory);
+                if (state.last_modified_time == mutation_time && state.parent.has_ts_data_parent())
+                {
+                    const bool was_vacant = state.last_empty_delta_time == mutation_time;
+                    const bool vacant     = !table.has_current_value_impl(table.context, memory);
+                    if (vacant != was_vacant)
+                    {
+                        state.last_empty_delta_time = vacant ? mutation_time : MIN_DT;
+                        state.parent.notify_child_modified(mutation_time);
+                    }
+                }
             }
         }
     }

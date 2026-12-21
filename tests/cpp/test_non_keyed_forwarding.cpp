@@ -501,6 +501,58 @@ namespace
         CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<Dict>({}).view()));
     }
 
+    /** A growing list whose position 1 follows an owned scalar producer,
+        directly or through one or two live relays. The producer is destroyed
+        after the list's modified-position snapshot was primed (#2208). */
+    TEST_CASE("Growing list forwarding forgets a scalar position when its producer is destroyed",
+              "[non-keyed-forwarding][hgraph#2208]")
+    {
+        const int hops = GENERATE(0, 1, 2);
+        CAPTURE(hops);
+        struct Counter final : Notifiable
+        {
+            void notify(DateTime) override { ++calls; }
+            int calls{0};
+        } wakes;
+        TSOutput sibling{ts_type<N>()};
+        TSOutput near_relay{TSEndpointSchema::peered(ts_type<N>())};
+        TSOutput far_relay{TSEndpointSchema::peered(ts_type<N>())};
+        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), TSEndpointSchema::peered(ts_type<N>()))};
+        auto start   = list.view(MIN_ST);
+        auto initial = start.as_list();
+        initial.resize(2);
+        initial.at(0).bind_forwarding_target(sibling.view(MIN_ST));
+        apply_delta(sibling.view(MIN_ST), Value{Int{4}}.view());
+
+        const auto now    = MIN_ST + MIN_TD;
+        auto       output = list.view(now);
+        auto       items  = output.as_list();
+        {
+            TSOutput producer{ts_type<N>()};
+            if (hops >= 1) { near_relay.view(MIN_ST).bind_forwarding_target(producer.view(MIN_ST)); }
+            if (hops >= 2) { far_relay.view(MIN_ST).bind_forwarding_target(near_relay.view(MIN_ST)); }
+            initial.at(1).bind_forwarding_target((hops == 0 ? producer : hops == 1 ? near_relay : far_relay).view(MIN_ST));
+            output.subscribe(&wakes);
+            apply_delta(producer.view(now), Value{Int{9}}.view());
+            REQUIRE(wakes.calls == 1);
+            REQUIRE(items.at(1).valid());
+            REQUIRE(modified_positions(output) == std::vector<Int>{1});
+            REQUIRE(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({{1, 9}}).view()));
+            items.at(1).subscribe(&wakes);
+        }
+        items.at(1).unsubscribe(&wakes);
+        output.unsubscribe(&wakes);
+        CHECK(wakes.calls == 1);
+        // Keyed lookup, count, iteration and the materialized delta agree.
+        CHECK_FALSE(items.at(1).valid());
+        CHECK(items.at(0).valid());
+        CHECK(items.at(0).value().checked_as<Int>() == 4);
+        CHECK(items.size() == 2);
+        CHECK(modified_positions(output).empty());
+        CHECK(output.delta_value().as_bundle().at("removed").as_set().empty());
+        CHECK(Value{output.delta_value()}.view().equals(dynamic_list_delta<N>({}).view()));
+    }
+
     TEST_CASE("Growing list forwarding refreshes a previously read delta within one evaluation", "[non-keyed-forwarding]")
     {
         TSOutput first{ts_type<N>()}, second{ts_type<N>()}, third{ts_type<N>()};
@@ -614,48 +666,56 @@ namespace
         }
     }
 
-    /** Forward position 1 of a growing list to ``"v"`` of an owned bundle,
-        clear that field at the first edit of a later evaluation, and read the
-        list's ``modified`` map from a synchronous observer. Every reading of
-        the delta must agree that position 1 is removed. */
-    template <typename Child, typename Seed>
-    void check_synchronous_bundle_field_clear(Seed seed)
+    struct ClearReader final : Notifiable
     {
-        using Holder = UnNamedTSB<Field<"v", Child>, Field<"w", N>>;
-        using List   = TSL<Child>;
-        TSOutput first{ts_type<Child>()}, holder{ts_type<Holder>()};
+        explicit ClearReader(const TSOutputView &view) : source(view) { source.subscribe(this); }
+        ~ClearReader() override { source.unsubscribe(this); }
+        void notify(DateTime time) override { clears.push_back(source.data_view().tracking().cleared_at(time)); }
+
+        const TSOutputView &source;
+        std::vector<bool> clears;
+    };
+
+    /** Read the growing list during its first wake of a later evaluation.
+        A synchronous read populates the same delta cache used after dispatch. */
+    template <typename Child>
+    void check_synchronous_clear(const TSOutputView &producer, const TSOutputView &to_clear, const Value &seed)
+    {
+        using List = TSL<Child>;
+        TSOutput first{ts_type<Child>()};
         TSOutput list{TSEndpointSchema::non_peered_list(ts_type<List>(), TSEndpointSchema::peered(ts_type<Child>()))};
         auto start = list.view(MIN_ST);
         auto initial = start.as_list();
         initial.resize(2);
         initial.at(0).bind_forwarding_target(first.view(MIN_ST));
-        auto holder_start = holder.view(MIN_ST);
-        auto start_fields = holder_start.as_bundle();
-        initial.at(1).bind_forwarding_target(start_fields.at("v"));
-        seed(first.view(MIN_ST));
-        seed(start_fields.at("v"));
+        initial.at(1).bind_forwarding_target(producer);
+        apply_delta(first.view(MIN_ST), seed.view());
+        apply_delta(producer, seed.view());
+        REQUIRE(initial.at(1).valid());
 
         const auto now = MIN_ST + MIN_TD;
         auto output = list.view(now);
-        auto holder_now = holder.view(now);
-        auto fields = holder_now.as_bundle();
-        auto field = fields.at("v");
-
+        ClearReader wakes{producer};
         struct Reader final : Notifiable
         {
             TSOutput *list{};
             std::vector<std::size_t> sizes;
+            bool removed{};
             void notify(DateTime time) override
             {
-                sizes.push_back(list->view(time).delta_value().as_bundle().at("modified").as_map().size());
+                const auto delta = list->view(time).delta_value().as_bundle();
+                sizes.push_back(delta.at("modified").as_map().size());
+                removed = delta.at("removed").as_set().contains(Value{Int{1}}.view());
             }
         } reader;
         reader.list = &list;
         output.subscribe(&reader);
-        const bool cleared = field.begin_mutation(now).invalidate();
+        const bool cleared = to_clear.begin_mutation(now).invalidate();
         output.unsubscribe(&reader);
         REQUIRE(cleared);
+        CHECK(wakes.clears == std::vector<bool>{true});
         CHECK(reader.sizes == std::vector<std::size_t>{0});
+        CHECK(reader.removed);
         auto items = output.as_list();
         CHECK(items.size() == 2);
         CHECK(items.at(0).valid());
@@ -668,23 +728,106 @@ namespace
         CHECK(copy.view().equals(dynamic_list_delta<Child>({}, {1}).view()));
     }
 
-    TEST_CASE("Growing list forwarding drops a position whose forwarded bundle field is cleared synchronously",
+    template <typename Child>
+    void check_synchronous_producer_clear(const Value &seed)
+    {
+        const auto now = MIN_ST + MIN_TD;
+        SECTION("root output")
+        {
+            TSOutput root{ts_type<Child>()};
+            auto producer = root.view(MIN_ST);
+            check_synchronous_clear<Child>(producer, producer, seed);
+        }
+        SECTION("bundle field")
+        {
+            using Holder = UnNamedTSB<Field<"v", Child>, Field<"w", N>>;
+            TSOutput holder{ts_type<Holder>()};
+            auto start = holder.view(MIN_ST);
+            auto fields = start.as_bundle();
+            auto field = fields.at("v");
+            check_synchronous_clear<Child>(field, field, seed);
+            CHECK(holder.view(now).modified());
+        }
+        SECTION("dictionary slot")
+        {
+            TSOutput holder{ts_type<TSD<Int, Child>>()};
+            auto start = holder.view(MIN_ST);
+            auto dict = start.as_dict();
+            const Value key{Int{7}};
+            static_cast<void>(dict.begin_mutation(MIN_ST).at(key.view()));
+            auto slot = dict.at(key.view());
+            SECTION("clear the slot")
+            {
+                check_synchronous_clear<Child>(slot, slot, seed);
+                auto current = holder.view(now);
+                auto retained = current.as_dict();
+                CHECK(current.modified());
+                REQUIRE(retained.contains(key.view()));
+                CHECK_FALSE(retained.key_set().modified());
+                CHECK_FALSE(retained.at(key.view()).valid());
+                // A relay needs the changed slot to withdraw the value at a retained key.
+                CHECK(retained.slot_modified(retained.find_slot(key.view())));
+            }
+            SECTION("clear the dictionary")
+            {
+                check_synchronous_clear<Child>(slot, start, seed);
+                CHECK_FALSE(holder.view(now).valid());
+                CHECK(dict.empty());
+            }
+        }
+    }
+
+    TEST_CASE("Growing list forwarding drops a position whose producer is cleared synchronously",
               "[non-keyed-forwarding]")
     {
-        SECTION("scalar field")
+        using Bundle = UnNamedTSB<Field<"x", N>>;
+        SECTION("scalar") { check_synchronous_producer_clear<N>(Value{Int{9}}); }
+        SECTION("set") { check_synchronous_producer_clear<TSS<Int>>(set_delta<Int>({1, 2}, {})); }
+        SECTION("window") { check_synchronous_producer_clear<TSW<Int, 3, 1>>(Value{Int{9}}); }
+        SECTION("bundle") { check_synchronous_producer_clear<Bundle>(tsb_delta<Bundle>(Int{9})); }
+        SECTION("fixed list") { check_synchronous_producer_clear<TSL<N, 2>>(list_delta<N>({{0, 4}, {1, 9}})); }
+        SECTION("growing list")
         {
-            check_synchronous_bundle_field_clear<N>([](auto view) { apply_delta(view, Value{Int{9}}.view()); });
+            check_synchronous_producer_clear<DynList>(dynamic_list_delta<N>({{0, 4}, {1, 9}}, {}, 2));
         }
-        SECTION("set field")
+        SECTION("dictionary") { check_synchronous_producer_clear<TSD<Int, N>>(dict_delta<Int, N>({{1, 9}})); }
+        SECTION("dictionary with a nested bundle in a slot")
         {
-            check_synchronous_bundle_field_clear<TSS<Int>>(
-                [](auto view) { apply_delta(view, set_delta<Int>({1, 2}, {}).view()); });
+            check_synchronous_producer_clear<TSD<Int, Bundle>>(dict_delta<Int, Bundle>({{1, tsb_delta<Bundle>(Int{9})}}));
         }
-        SECTION("window field")
-        {
-            check_synchronous_bundle_field_clear<TSW<Int, 3, 1>>(
-                [](auto view) { apply_delta(view, Value{Int{9}}.view()); });
-        }
+    }
+
+    TEST_CASE("Clearing a growing list field wakes a vacant fixed list only when it loses child extents",
+              "[non-keyed-forwarding]")
+    {
+        using Fixed = TSL<DynList, 2>;
+        using Holder = UnNamedTSB<Field<"v", TSL<Fixed>>>;
+        TSOutput holder{ts_type<Holder>()};
+        auto start = holder.view(MIN_ST);
+        auto fields = start.as_bundle();
+        auto field = fields.at("v");
+        auto rows = field.as_list();
+        rows.resize(2);
+        auto vacant = rows.at(0);
+        auto untouched = rows.at(1);
+        auto children = vacant.as_list();
+        auto first = children.at(0);
+        auto second = children.at(1);
+        first.as_list().resize(1);
+        second.as_list().resize(2);
+        REQUIRE_FALSE(vacant.valid());
+        REQUIRE_FALSE(untouched.valid());
+
+        ClearReader row_reader{vacant}, untouched_reader{untouched}, field_reader{field};
+        const auto now = MIN_ST + MIN_TD;
+        REQUIRE(field.begin_mutation(now).invalidate());
+
+        CHECK(row_reader.clears == std::vector<bool>{true});
+        CHECK(untouched_reader.clears.empty());
+        CHECK(field_reader.clears == std::vector<bool>{true});
+        CHECK(first.as_list().empty());
+        CHECK(second.as_list().empty());
+        CHECK(rows.empty());
     }
 
     TEST_CASE("Growing list forwarding retains a nested shrink to a vacant extent", "[non-keyed-forwarding]")
@@ -734,6 +877,14 @@ namespace
         bool clear_prior = false;
         bool retarget_hole = false;
         bool clear_published = false;
+        bool update_before_bind = false;
+        bool shrink_before_bind = false;
+        SECTION("the next producer already woke before the sampled move (#2202)")
+        {
+            update_before_bind = true;
+            SECTION("a shrink before binding does not belong to the new route") { shrink_before_bind = true; }
+            SECTION("a shrink after binding reaches the first read and replay") {}
+        }
         SECTION("two vacant shrinks at the same timestamp") { next_size = 3; }
         SECTION("the previous producer is invalidated between reads")
         {
@@ -781,6 +932,17 @@ namespace
         auto output = list.view(now);
         auto items = output.as_list();
         auto next = second.view(now);
+        if (update_before_bind) { apply_delta(next, dynamic_list_delta<N>({{1, 10}}).view()); }
+        if (shrink_before_bind) {
+            next.as_list().resize(1);
+            items.at(1).bind_forwarding_target_sampled(next);
+            CHECK(modified_positions(output).empty());
+            CHECK(output.delta_value().as_bundle().at("removed").as_set().empty());
+            REQUIRE(items.at(1).resample_forwarding_target());
+            CHECK(modified_positions(output).empty());
+            CHECK(output.delta_value().as_bundle().at("removed").as_set().empty());
+            return;
+        }
         if (prior_shrank) {
             auto old = first.view(now);
             old.as_list().resize(1);
@@ -836,16 +998,11 @@ namespace
         } else {
             next.as_list().resize(1);
         }
-        REQUIRE_FALSE(items.at(1).valid());
-        REQUIRE(modified_positions(output) == std::vector<Int>{1});
         const auto borrowed = output.delta_value();
         const Value copy{borrowed};
+        REQUIRE_FALSE(items.at(1).valid());
+        REQUIRE(next.as_list().size() == 1);
         const auto check_replay = [&](const ValueView &delta) {
-            const auto edit = inner_edit(delta);
-            CHECK(edit.at("size_modified").checked_as<Int>() == 1);
-            CHECK(edit.at("removed").as_set().contains(Value{Int{0}}.view()));
-            CHECK(edit.at("removed").as_set().contains(Value{Int{1}}.view()) == (prior_size == 2));
-            CHECK(edit.at("removed").as_set().size() == prior_size);
             TSOutput replay{ts_type<Nested>()};
             apply_delta(replay.view(MIN_ST), seed.view());
             apply_delta(replay.view(now), delta);
@@ -855,9 +1012,16 @@ namespace
             auto inner = restored.at(1);
             CHECK(inner.as_list().size() == 1);
             CHECK_FALSE(inner.valid());
+            REQUIRE(delta.as_bundle().at("modified").as_map().contains(Value{Int{1}}.view()));
+            const auto edit = inner_edit(delta);
+            CHECK(edit.at("size_modified").checked_as<Int>() == 1);
+            CHECK(edit.at("removed").as_set().contains(Value{Int{0}}.view()));
+            CHECK(edit.at("removed").as_set().contains(Value{Int{1}}.view()) == (prior_size == 2));
+            CHECK(edit.at("removed").as_set().size() == prior_size);
         };
-        check_replay(borrowed);
         check_replay(copy.view());
+        check_replay(borrowed);
+        REQUIRE(modified_positions(output) == std::vector<Int>{1});
     }
 
     TEST_CASE("Assembled fixed-list delta omits a withdrawn non-keyed child", "[non-keyed-forwarding]")

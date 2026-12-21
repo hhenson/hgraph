@@ -20,6 +20,8 @@
 #include <hgraph/types/time_series/ts_delta.h>
 #include <hgraph/types/type_pattern.h>
 #include <hgraph/types/type_resolution.h>
+#include <hgraph/types/metadata/value_plan_factory.h>
+#include <hgraph/types/value/value_builder.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -1630,6 +1632,165 @@ TEST_CASE("operators: runtime concrete patterns require exact scalar auto-const 
         OperatorRegistry::instance().resolve(
             "runtime_concrete_auto_const", std::span<const WiringArg>{widened_args}),
         OperatorResolutionError);
+}
+
+TEST_CASE("operators: a count-window parameter promotes a dynamic list and refuses a fixed list",
+          "[operators][tsw][hgraph#2163]")
+{
+    // A window's value is the dynamic list of its live samples, so auto-const
+    // promotion onto a generic count-window parameter takes a dynamic list or
+    // variadic tuple of the element type, and refuses a fixed-extent list at
+    // dispatch instead of failing later when the const is wired.
+    OperatorImpl impl;
+    impl.name  = "runtime_count_window_auto_const";
+    impl.label = "runtime_count_window_auto_const";
+    impl.params.push_back(ParamPattern{
+        .kind = ParamPattern::Kind::Input,
+        .name = "window",
+        .ts   = to_pattern<TSW<ScalarVar<"T">, 3, 1>>(),
+    });
+    impl.rank = operator_dispatch_detail::operator_rank(impl.params);
+    OperatorRegistry::instance().register_overload(std::move(impl));
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *int_meta = scalar_type<Int>();
+    const auto  element  = ValuePlanFactory::instance().type_for(int_meta);
+    const auto  list_of  = [&](const ValueTypeMetaData &schema, std::size_t count) {
+        ListBuilder builder{element, schema};
+        for (std::size_t i = 0; i < count; ++i) { builder.push_back(Value{Int{static_cast<Int>(i + 1)}}.view()); }
+        return builder.build();
+    };
+    const auto resolve = [](Value value) {
+        WiringArg arg;
+        arg.kind         = WiringArg::Kind::Scalar;
+        arg.scalar_value = std::move(value);
+        arg.scalar_meta  = arg.scalar_value.schema();
+        std::array<WiringArg, 1> args{std::move(arg)};
+        return OperatorRegistry::instance().resolve("runtime_count_window_auto_const",
+                                                    std::span<const WiringArg>{args});
+    };
+
+    CHECK(resolve(list_of(*registry.list(int_meta), 2)).impl != nullptr);
+    CHECK(resolve(list_of(*registry.list(int_meta, 0, /*variadic_tuple=*/true), 2)).impl != nullptr);
+    REQUIRE_THROWS_AS(resolve(list_of(*registry.list(int_meta, 3), 3)), OperatorResolutionError);
+}
+
+TEST_CASE("operators: auto-const refuses scalars a window wildcard cannot wire")
+{
+    // hgraph#2224: a TSWAny wildcard fixes no window shape, so a scalar can
+    // never resolve its const target. The matcher must refuse the candidate
+    // (falling through to a wider overload, or failing resolution) instead of
+    // selecting it and throwing std::logic_error while wiring the const.
+    const auto register_input = [](std::string_view name, TypePattern pattern) {
+        OperatorImpl impl;
+        impl.name  = std::string{name};
+        impl.label = std::string{name} + ":" + ts_pattern_to_string(pattern);
+        impl.params.push_back(ParamPattern{
+            .kind = ParamPattern::Kind::Input,
+            .name = "window",
+            .ts   = std::move(pattern),
+        });
+        impl.rank = operator_dispatch_detail::operator_rank(impl.params);
+        OperatorRegistry::instance().register_overload(std::move(impl));
+    };
+    const auto resolve = [](std::string_view name, Value value) {
+        WiringArg arg;
+        arg.kind         = WiringArg::Kind::Scalar;
+        arg.scalar_value = std::move(value);
+        arg.scalar_meta  = arg.scalar_value.schema();
+        std::array<WiringArg, 1> args{std::move(arg)};
+        return OperatorRegistry::instance().resolve(name, std::span<const WiringArg>{args});
+    };
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *int_meta = scalar_type<Int>();
+    const auto  element  = ValuePlanFactory::instance().type_for(int_meta);
+    const auto  list_of  = [&](std::size_t count) {
+        ListBuilder builder{element, *registry.list(int_meta)};
+        for (std::size_t i = 0; i < count; ++i) { builder.push_back(Value{Int{static_cast<Int>(i + 1)}}.view()); }
+        return builder.build();
+    };
+
+    register_input("runtime_any_window_auto_const", to_pattern<TSWAny<ScalarVar<"T">>>());
+    REQUIRE_THROWS_AS(resolve("runtime_any_window_auto_const", list_of(2)), OperatorResolutionError);
+
+    // With a wider overload beside it, the wildcard steps aside for that one.
+    register_input("runtime_any_window_fallback", to_pattern<TSWAny<ScalarVar<"T">>>());
+    register_input("runtime_any_window_fallback", to_pattern<TS<ScalarVar<"T">>>());
+    const auto fallback = resolve("runtime_any_window_fallback", list_of(2));
+    REQUIRE(fallback.impl != nullptr);
+    CHECK(fallback.impl->params.front().ts.kind == TypePattern::Kind::TS);
+
+    // The graph-overload scenario from the issue: wiring a scalar into a
+    // TSWAny parameter reports a resolution failure, not a logic_error.
+    stdlib::register_standard_operators();
+    register_graph_overload<any_window_mean_, any_window_mean_graph>();
+    Wiring wiring;
+    REQUIRE_THROWS_AS(wire<any_window_mean_>(wiring, std::vector<Float>{1.0}), OperatorResolutionError);
+}
+
+TEST_CASE("operators: auto-const matches mutable list and set scalars as their current values do")
+{
+    // hgraph#2224: a window's current value is checked atomically against its
+    // immutable sample list, which has no conversion from MutableList storage,
+    // so a generic TSW parameter must refuse such a scalar at dispatch rather
+    // than at const wiring. TSL and TSS current values accept mutable list and
+    // set storage structurally, so generic TSL / TSS parameters must keep
+    // matching them (as their concrete and pre-bound targets already do).
+    const auto register_input = [](std::string_view name, TypePattern pattern) {
+        OperatorImpl impl;
+        impl.name  = std::string{name};
+        impl.label = std::string{name};
+        impl.params.push_back(ParamPattern{
+            .kind = ParamPattern::Kind::Input,
+            .name = "ts",
+            .ts   = std::move(pattern),
+        });
+        impl.rank = operator_dispatch_detail::operator_rank(impl.params);
+        OperatorRegistry::instance().register_overload(std::move(impl));
+    };
+    const auto resolve = [](std::string_view name, Value value) {
+        WiringArg arg;
+        arg.kind         = WiringArg::Kind::Scalar;
+        arg.scalar_value = std::move(value);
+        arg.scalar_meta  = arg.scalar_value.schema();
+        std::array<WiringArg, 1> args{std::move(arg)};
+        return OperatorRegistry::instance().resolve(name, std::span<const WiringArg>{args});
+    };
+    const auto empty_value = [](const ValueTypeMetaData *schema) {
+        const auto binding = ValuePlanFactory::instance().type_for(schema);
+        REQUIRE(binding != nullptr);
+        return Value{binding};
+    };
+
+    auto       &registry     = TypeRegistry::instance();
+    const auto *int_meta     = scalar_type<Int>();
+    const auto *list         = registry.list(int_meta);
+    const auto *mutable_list = registry.mutable_list(int_meta);
+    const auto *set          = registry.set(int_meta);
+    const auto *mutable_set  = registry.mutable_set(int_meta);
+    REQUIRE(mutable_list->is_mutable());
+    REQUIRE(mutable_set->is_mutable());
+
+    register_input("runtime_tsl_mutable_auto_const", to_pattern<TSL<TS<ScalarVar<"T">>>>());
+    register_input("runtime_tsw_mutable_auto_const", to_pattern<TSW<ScalarVar<"T">, 3, 1>>());
+    register_input("runtime_tss_mutable_auto_const", to_pattern<TSS<ScalarVar<"K">>>());
+
+    // The immutable schemas promote everywhere, so the window refusal below is
+    // about mutability alone.
+    CHECK(resolve("runtime_tsl_mutable_auto_const", empty_value(list)).impl != nullptr);
+    CHECK(resolve("runtime_tsw_mutable_auto_const", empty_value(list)).impl != nullptr);
+    CHECK(resolve("runtime_tss_mutable_auto_const", empty_value(set)).impl != nullptr);
+
+    REQUIRE_THROWS_AS(resolve("runtime_tsw_mutable_auto_const", empty_value(mutable_list)),
+                      OperatorResolutionError);
+
+    // Structural TSL / TSS patterns agree with current-value compatibility.
+    CHECK(resolve("runtime_tsl_mutable_auto_const", empty_value(mutable_list)).impl != nullptr);
+    CHECK(resolve("runtime_tss_mutable_auto_const", empty_value(mutable_set)).impl != nullptr);
+    CHECK(current_value_schema_compatible(*ts_type<TSL<TS<Int>>>(), *mutable_list));
+    CHECK(current_value_schema_compatible(*ts_type<TSS<Int>>(), *mutable_set));
+    CHECK_FALSE(current_value_schema_compatible(*ts_type<TSW<Int, 3, 1>>(), *mutable_list));
 }
 
 TEST_CASE("operators: sink operators return void and do not expose a null output port")

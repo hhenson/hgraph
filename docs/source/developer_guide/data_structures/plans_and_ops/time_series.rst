@@ -123,7 +123,24 @@ TSW intentionally uses ``all_valid`` for minimum-window readiness instead.
     a callback may destroy or move the set it is being notified from
     (hgraph#2064). ``clear`` (and so destruction) during a pass detaches the
     vector, which the outermost pass then frees; a move hands it, and its
-    deferred compaction, to the new owner. Producer invalidation
+    deferred compaction, to the new owner. That guarantee is about the set,
+    not the record it belongs to. While a write or an in-place clear
+    (``TSDataMutationView::invalidate``) wakes a record's observers, the
+    TSData tree holding the record belongs to the writer, which keeps using
+    it after the dispatch returns. A ``notify`` callback must not destroy
+    that tree or the endpoint that owns it, and must not change its
+    structure: no key inserted or erased, no list resized, no child
+    replaced, anywhere in that tree. The same holds for every tree whose
+    dispatch is still on the stack when a callback writes another tree and
+    so wakes further observers. A callback may subscribe and unsubscribe on
+    any set (its own included), destroy itself, schedule a node, read the
+    tree that woke it, and write or rebuild other trees. Keys are erased and
+    outputs destroyed by the owning node during its evaluation, or at
+    teardown through ``source_invalidated``; neither runs inside a write's
+    dispatch. The write path therefore re-checks no liveness after a
+    dispatch (hgraph#2222). A container publishing a child's edit finishes
+    its bookkeeping before it notifies, so its observers see the finished
+    state. Producer invalidation
     is a distinct detached traversal: the set reports only registrations made
     during the pass (it is ``empty()`` when callbacks start), callbacks receive
     ``source_invalidated``, and the detached storage is reclaimed after the
@@ -1023,11 +1040,14 @@ Window TSData
 
 ``TSW<T>`` stores the current rolling window and exposes a scalar delta:
 the element pushed at the current evaluation time. The value schema is
-still list-shaped:
+the dynamic list of the live samples, ``List<T, 0>``, for both kinds:
 
-- tick-count windows expose ``List<T, period>``;
-- duration windows expose ``List<T, 0>`` because the number of elements
-  in the time range depends on tick rate.
+- a tick-count window holds between zero and ``period`` samples, so it is
+  shorter than its period until it fills;
+- a duration window holds as many as its time range covers, which depends
+  on tick rate.
+
+The period and range stay on the time-series schema (hgraph#2163).
 
 The TSData plan has a window storage component plus the common tracking
 stamp. On an ordinary edit, ``delta_value(t)`` exposes the current arrival.
@@ -1096,8 +1116,11 @@ The exposed order remains oldest-to-newest:
 
 ``all_valid()`` for this model is ``size() >= min_period``. The
 ``value()`` view is bound to custom list ops over the window component,
-so ``value().as_list()`` has the documented list schema while reading
-directly from the cyclic storage.
+so ``value().as_list()`` has the documented dynamic list schema while
+reading directly from the cyclic storage. Its length is the live window
+size, and copying it into a ``Value`` gives the canonical dynamic list of
+the same samples, never padded to the period: the borrowed view and the
+copy agree on length, equality and hash (hgraph#2163).
 
 For a duration ``TSW<T, time_range, min_time_range>``, the window is a
 queue paired with per-element timestamps. Before each push, elements
@@ -1602,6 +1625,11 @@ evaluation, both delta bitsets become empty. The set restores its previous
 modification time and withdraws its change from its parent. Deferred
 notifications then skip the set. An initially unset set still publishes
 its first valid empty value, and an explicit empty tick is preserved.
+A write stamped before an evaluation window already open on the set joins
+that window. A forwarding target link re-reads its target's clock after
+each membership edit and each explicit touch, including a stale touch that
+joins the window, so the writer sees the joined tick before deferred
+delivery.
 
 A TSS instance can be **owning** — a TSS output written by a node — or
 **read-only** — a TSS view exposed by another container (see TSD).
@@ -1705,6 +1733,14 @@ live values, and over the per-slot delta masks for the current tick:
 ``added`` / ``removed`` for TSS-shaped key storage and ``modified`` for
 TSD value changes. This matters for adaptors and analytics paths that
 consume large keyed time-series in bulk.
+
+Clearing a dictionary slot in place marks the slot ``modified`` and keeps its
+key. A slot holding a value records the clear against that value before its
+children clear, so a fixed list whose elements are about to be withdrawn still
+reads as changed rather than as a withdrawal. A vacant list slot only drops its
+extent; the dictionary records that after the clear and reads it from the
+list's ``cleared_at``, leaving the slot's ``added`` / ``removed`` publication
+bits untouched (hgraph#2220).
 
 Delta Visibility and Lazy Cleanup
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

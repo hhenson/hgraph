@@ -8,9 +8,11 @@
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/time_series/endpoint_schema.h>
 #include <hgraph/types/time_series/ts_data/key_adapter.h>
+#include <hgraph/types/time_series/ts_data/map_key_set_projection.h>
 #include <hgraph/types/time_series/ts_data/impl/current_state_ops.h>
 #include <hgraph/types/time_series/ts_data/impl/checkpoint.h>
 #include <hgraph/types/time_series/ts_data/storage.h>
+#include <hgraph/types/time_series/ts_data/window_view.h>
 #include "../time_series/ts_data/collection_materialization.h"
 #include "../time_series/ts_data/deferred_publish.h"
 #include "../time_series/ts_data/ownership.h"
@@ -770,7 +772,14 @@ namespace hgraph::ts_data_plan_factory_detail
                 prepare_delta(modified_time);
                 if (key_set_tracking_.last_modified_time == MIN_DT)
                 {
-                    record_key_set_modified(modified_time);
+                    if (key_set_cancelled_at(modified_time))
+                    {
+                        rewind_key_set_clock(modified_time);
+                    }
+                    else
+                    {
+                        record_key_set_modified(modified_time);
+                    }
                 }
                 if (tracking_.last_modified_time != modified_time)
                 {
@@ -805,7 +814,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 restore_resurrected_publication(result.slot, result.constructed);
                 if (resurrected_membership && key_set_cancelled_at(modified_time))
                 {
-                    key_set_tracking_.last_modified_time = prior_key_set_last_modified_time_;
+                    rewind_key_set_clock(modified_time);
                 }
                 else
                 {
@@ -847,7 +856,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 restore_resurrected_publication(result.slot, result.constructed);
                 if (resurrected_membership && key_set_cancelled_at(modified_time))
                 {
-                    key_set_tracking_.last_modified_time = prior_key_set_last_modified_time_;
+                    rewind_key_set_clock(modified_time);
                 }
                 else
                 {
@@ -891,6 +900,12 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 if (modified_time == MIN_DT || delta_time_ != modified_time || !slot_live(slot)) { return false; }
                 modified_.reset(slot);
+                if (slot_value_published(slot) && !child_has_current_value(slot))
+                {
+                    value_published_.reset(slot);
+                    if (slot_added(slot)) { added_.reset(slot); }
+                    else { removed_.set(slot); }
+                }
                 if (dict_cancelled_at(modified_time))
                 {
                     tracking_.last_modified_time = prior_last_modified_time_;
@@ -917,9 +932,12 @@ namespace hgraph::ts_data_plan_factory_detail
                 {
                     const auto &ops = element_type_.ops_ref();
                     // A list can retain an addressable extent after losing its last
-                    // value. Its key carries the structural edit through replay.
-                    modified_.set(slot, ops.kind == TSTypeKind::TSL &&
-                        ops.tracking_impl(ops.context, values_.value_memory(slot))->last_modified_time == modified_time);
+                    // value, or drop that extent when cleared. Its key carries the
+                    // structural edit through replay.
+                    const auto *list = ops.kind == TSTypeKind::TSL
+                        ? ops.tracking_impl(ops.context, values_.value_memory(slot)) : nullptr;
+                    modified_.set(slot, list != nullptr && (list->last_modified_time == modified_time ||
+                                                            list->cleared_at(modified_time)));
                     if (!slot_value_published(slot)) { return; }
 
                     value_published_.reset(slot);
@@ -937,7 +955,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 modified_.set(slot);
             }
 
-            void discard_contents(DateTime now, bool publish_replacement = false)
+            [[nodiscard]] bool discard_contents(DateTime now, bool publish_replacement = false)
             {
                 // Keep removal-cycle cursors alive. If the output is written
                 // again in this cycle, its published delta must also withdraw
@@ -950,10 +968,22 @@ namespace hgraph::ts_data_plan_factory_detail
                 for (std::size_t slot = 0; slot < slot_capacity(); ++slot)
                     if (slot_live(slot)) { static_cast<void>(remove_slot(slot, now)); }
                 if (publish_replacement && removed_.any()) { set_replacement_pending(true); }
+                const bool deferred = detail::DeferredTSDNotificationScope::try_defer_tsd_key_set(
+                    tracking_, this, &flush_key_set_notifications, now);
                 key_set_tracking_.last_modified_time = MIN_DT;
+                if (deferred)
+                {
+                    // Suppress the clear timestamp when this evaluation never
+                    // transitioned from a previously published state.
+                    const bool transitioned_from_valid = prior_last_modified_time_ != MIN_DT;
+                    const bool keys_transitioned_from_valid = prior_key_set_last_modified_time_ != MIN_DT;
+                    key_set_tracking_.last_empty_delta_time = keys_transitioned_from_valid ? now : MIN_DT;
+                    return transitioned_from_valid;
+                }
                 key_set_tracking_.last_empty_delta_time = now;
                 key_set_tracking_.observers.notify_keys(now);
                 key_set_tracking_.observers.notify(now);
+                return true;
             }
 
             void reset_delta() noexcept
@@ -1011,9 +1041,18 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] bool key_set_cancelled_at(DateTime modified_time) const noexcept
             {
                 return !membership_added_.any() && !membership_removed_.any() &&
-                       !explicit_empty_tick_ &&
-                       tracking_.last_empty_delta_time != modified_time &&
+                       (tracking_.last_empty_delta_time != modified_time ||
+                        detail::DeferredTSDNotificationScope::is_deferring(tracking_, modified_time)) &&
                        prior_key_set_last_modified_time_ != MIN_DT;
+            }
+
+            void rewind_key_set_clock(DateTime modified_time) noexcept
+            {
+                key_set_tracking_.last_modified_time = prior_key_set_last_modified_time_;
+                if (key_set_tracking_.last_empty_delta_time == modified_time)
+                {
+                    key_set_tracking_.last_empty_delta_time = MIN_DT;
+                }
             }
 
             [[nodiscard]] bool dict_cancelled_at(DateTime modified_time) const noexcept
@@ -1028,7 +1067,23 @@ namespace hgraph::ts_data_plan_factory_detail
             static void flush_key_set_notifications(void *raw_storage, DateTime evaluation_time)
             {
                 auto &self = *static_cast<TSDSlotStorage *>(raw_storage);
+                if (self.key_set_tracking_.cleared_at(evaluation_time))
+                {
+                    if (self.prior_key_set_last_modified_time_ != MIN_DT &&
+                        !self.key_set_tracking_.observers.empty())
+                    {
+                        self.key_set_tracking_.observers.notify_keys(evaluation_time);
+                        self.key_set_tracking_.observers.notify(evaluation_time);
+                    }
+                    return;
+                }
                 if (self.key_set_tracking_.last_modified_time != evaluation_time) { return; }
+                if (!self.membership_added_.any() && !self.membership_removed_.any() &&
+                    self.prior_key_set_last_modified_time_ != MIN_DT)
+                {
+                    self.rewind_key_set_clock(evaluation_time);
+                    return;
+                }
                 if (self.key_set_tracking_.observers.empty()) { return; }
                 for (std::size_t slot = self.membership_added_.find_first();
                      slot != sul::dynamic_bitset<>::npos;
@@ -1105,7 +1160,7 @@ namespace hgraph::ts_data_plan_factory_detail
 
                 if (key_set_cancelled_at(modified_time))
                 {
-                    key_set_tracking_.last_modified_time = prior_key_set_last_modified_time_;
+                    rewind_key_set_clock(modified_time);
                 }
                 else if (!added_this_cycle)
                 {
@@ -2433,6 +2488,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 static const detail::TSDataOwnershipOps ownership{
                     .discard_contents = [](const void *, void *memory, DateTime now, bool publish_replacement) {
                         storage<TSSSlotStorage>(memory).discard_contents(now, publish_replacement);
+                        return true;
                     },
                     .prepare_retired_clone = [](const void *, const void *src, void *dst, DateTime cycle_time) {
                         storage<TSSSlotStorage>(dst).reset_for_retired_clone(
@@ -2459,12 +2515,15 @@ namespace hgraph::ts_data_plan_factory_detail
             MapValueOps             value_map_ops{};
             MapValueOps             modified_map_ops{};
             SetValueOps             key_set_value_ops{};
+            /** The key set of the modified map: the modified keys ``keys()`` yields. */
+            MapKeySetProjection     modified_key_set{modified_map_ops};
             IndexedValueOps          dict_delta_bundle_ops{};
             ValueTypeRef modified_map_binding{nullptr};
             ValueTypeRef live_map_owning_binding{nullptr};
             ValueTypeRef live_key_owning_binding{nullptr};
             ValueTypeRef live_element_owning_binding{nullptr};
             ValueTypeRef key_set_value_binding{nullptr};
+            ValueTypeRef modified_key_set_binding{nullptr};
             TSRoleTypeRef          key_set_ts_type{};
 
             TSDContext(const TSValueTypeMetaData &schema,
@@ -2527,7 +2586,7 @@ namespace hgraph::ts_data_plan_factory_detail
                                 !(store.slot_removed(slot) && !store.membership_slot_removed(slot)));
                     },
                     .discard_contents = [](const void *, void *memory, DateTime now, bool publish_replacement) {
-                        storage<TSDSlotStorage>(memory).discard_contents(now, publish_replacement);
+                        return storage<TSDSlotStorage>(memory).discard_contents(now, publish_replacement);
                     },
                     .prepare_retired_clone = &prepare_retired_clone,
                     .cancel_child_modified = &tsd_cancel_child_modified,
@@ -2964,6 +3023,8 @@ namespace hgraph::ts_data_plan_factory_detail
                 key_set_value_binding = intern_value_type(*TypeRegistry::instance().set(schema_.key_type()),
                                                                   plan_, key_set_value_ops);
                 set_layout.value_binding = key_set_value_binding;
+                modified_key_set_binding = intern_value_type(*TypeRegistry::instance().set(schema_.key_type()),
+                                                             plan_, modified_key_set.set_ops());
 
                 // The key-set projection carries DEDICATED tracking: its
                 // ``modified`` reports actual membership changes only, not the
@@ -3023,7 +3084,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     &map_keys_range<Surface>,
                     &map_values_range<Surface>,
                     &map_kv_range<Surface>,
-                    &map_key_set,
+                    &map_key_set<Surface>,
                 };
             }
 
@@ -3452,7 +3513,10 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] static bool map_slot_in_surface(const TSDSlotStorage &store, std::size_t slot) noexcept
             {
                 if constexpr (Surface == SlotMapSurface::Live) { return store.slot_live(slot); }
-                return store.slot_live(slot) && store.slot_modified(slot);
+                if (!store.slot_live(slot) || !store.slot_modified(slot)) { return false; }
+                if (store.element_type().ops_ref().kind != TSTypeKind::TSW) { return true; }
+                return detail::dictionary_child_has_public_delta(
+                    TSDataView{store.element_type(), store.child_at_slot(slot)}, store.tracking().last_modified_time);
             }
 
             template <SlotMapSurface Surface>
@@ -3630,9 +3694,14 @@ namespace hgraph::ts_data_plan_factory_detail
                 };
             }
 
+            /** The set of the surface's own keys: ``key_set()`` holds what ``keys()`` yields. */
+            template <SlotMapSurface Surface>
             [[nodiscard]] static SetView map_key_set(const void *context, ValueTypeRef, const void *memory)
             {
-                return ValueView{ctxd(context)->key_set_value_binding, memory}.as_set();
+                const auto *state = ctxd(context);
+                return ValueView{Surface == SlotMapSurface::Live ? state->key_set_value_binding
+                                                                 : state->modified_key_set_binding,
+                                 memory}.as_set();
             }
 
             template <SlotMapSurface Surface>

@@ -72,6 +72,7 @@ set(HGRAPH_RUNTIME_SOURCES
     hgraph/types/time_series/ts_data/dict_view.cpp
     hgraph/types/time_series/ts_data/indexed_view.cpp
     hgraph/types/time_series/ts_data/key_adapter.cpp
+    hgraph/types/time_series/ts_data/map_key_set_projection.cpp
     hgraph/types/time_series/ts_data/ops.cpp
     hgraph/types/time_series/ts_data/proxy.cpp
     hgraph/types/time_series/ts_data/set_view.cpp
@@ -244,6 +245,14 @@ if(HGRAPH_WITH_ARROW)
     add_library(hgraph::stdlib ALIAS hgraph_stdlib)
     set_target_properties(hgraph_stdlib PROPERTIES EXPORT_NAME stdlib)
     target_link_libraries(hgraph_core INTERFACE hgraph_stdlib)
+    # PyArrow's libarrow can export its own ABI-incompatible simdjson (#2190).
+    # Link the parser used by json_impl.cpp before Arrow. For static hgraph,
+    # consumers can also link Arrow directly, ahead of transitive dependencies.
+    target_link_libraries(hgraph_stdlib PRIVATE "$<BUILD_INTERFACE:simdjson::simdjson>")
+    if(APPLE AND NOT HGRAPH_BUILD_SHARED)
+        set_property(TARGET hgraph_stdlib APPEND PROPERTY INTERFACE_LINK_LIBRARIES_DIRECT
+            "$<BUILD_INTERFACE:simdjson::simdjson>")
+    endif()
     # stdlib's public frame operators include Arrow headers. Runtime consumers
     # using just the wiring and value interfaces need no Arrow headers or flags.
     foreach(_arrow_target IN LISTS _hgraph_arrow_targets)

@@ -385,13 +385,6 @@ if(HGRAPH_BUILD_PYTHON_BINDINGS OR HGRAPH_FETCH_SIMDJSON OR NOT simdjson_FOUND)
     # simdjson's PCH includes <bit> when the header exists. Build the fetched
     # library in a mode where that header's contents are available on MSVC.
     target_compile_features(simdjson PRIVATE cxx_std_20)
-    if(HGRAPH_BUILD_SHARED AND HGRAPH_BUILD_PYTHON_BINDINGS)
-        target_link_libraries(hgraph_private_dependencies INTERFACE simdjson::simdjson)
-    else()
-        target_link_libraries(hgraph_options INTERFACE
-            $<BUILD_INTERFACE:simdjson::simdjson>
-        )
-    endif()
 else()
     # json_impl.cpp uses simdjson::dom::element_type::BIGINT, introduced in
     # simdjson 4.5 (the FetchContent path above pins v4.6.4). Distro packages
@@ -402,11 +395,6 @@ else()
     if(simdjson_VERSION VERSION_LESS 4.5)
         message(FATAL_ERROR "hgraph requires simdjson >= 4.5 for "
             "dom::element_type::BIGINT; found ${simdjson_VERSION}")
-    endif()
-    if(HGRAPH_BUILD_SHARED AND HGRAPH_BUILD_PYTHON_BINDINGS)
-        target_link_libraries(hgraph_private_dependencies INTERFACE simdjson::simdjson)
-    else()
-        target_link_libraries(hgraph_options INTERFACE simdjson::simdjson)
     endif()
 endif()
 
@@ -819,6 +807,16 @@ string(APPEND _hgraph_config_targets
     "endif()\n"
 )
 if(HGRAPH_WITH_ARROW AND (NOT HGRAPH_BUILD_SHARED OR NOT HGRAPH_BUILD_PYTHON_BINDINGS))
+    if(NOT HGRAPH_BUILD_SHARED)
+        # Reattach the static stdlib's parser ahead of Arrow, as in src/.
+        if(APPLE)
+            string(APPEND _hgraph_config_targets
+                "set_property(TARGET hgraph::stdlib APPEND PROPERTY INTERFACE_LINK_LIBRARIES_DIRECT simdjson::simdjson)\n")
+        else()
+            string(APPEND _hgraph_config_targets
+                "target_link_libraries(hgraph::stdlib INTERFACE $<LINK_ONLY:simdjson::simdjson>)\n")
+        endif()
+    endif()
     string(APPEND _hgraph_config_targets
         "target_link_libraries(hgraph::stdlib INTERFACE Arrow::arrow_shared ArrowCompute::arrow_compute_shared ArrowAcero::arrow_acero_shared)\n"
         "target_include_directories(hgraph::stdlib SYSTEM BEFORE INTERFACE \"$<TARGET_PROPERTY:Arrow::arrow_shared,INTERFACE_INCLUDE_DIRECTORIES>\")\n"
@@ -830,7 +828,7 @@ if(NOT HGRAPH_BUILD_SHARED)
         # targets cannot join hgraph's export set. Reattach the packages
         # resolved above for installed static configurations.
         "if(TARGET hgraph::options)\n"
-        "  target_link_libraries(hgraph::options INTERFACE simdjson::simdjson fmt::fmt spdlog::spdlog)\n"
+        "  target_link_libraries(hgraph::options INTERFACE fmt::fmt spdlog::spdlog)\n"
         "  if(TARGET date::date-tz)\n"
         "    target_link_libraries(hgraph::options INTERFACE date::date-tz)\n"
         "  endif()\n"
@@ -842,7 +840,7 @@ elseif(NOT HGRAPH_BUILD_PYTHON_BINDINGS)
         # include/link surface. Python wheels instead ship the required
         # headers and keep implementation dependencies private.
         "if(TARGET hgraph::options)\n"
-        "  target_link_libraries(hgraph::options INTERFACE simdjson::simdjson fmt::fmt spdlog::spdlog)\n"
+        "  target_link_libraries(hgraph::options INTERFACE fmt::fmt spdlog::spdlog)\n"
         "endif()\n"
     )
 endif()

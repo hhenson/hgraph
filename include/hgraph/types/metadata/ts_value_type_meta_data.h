@@ -207,7 +207,8 @@ namespace hgraph
          * - ``TSS<T>``    — ``Set<T>``
          * - ``TSD<K, V>`` — ``Map<K, V.value_schema>``
          * - ``TSL<T>``    — ``List<T.value_schema, fixed_size>``
-         * - ``TSW<T>``    — ``List<T, period>`` (tick) / ``List<T, 0>`` (duration)
+         * - ``TSW<T>``    — ``List<T, 0>``: the live samples, at most
+         *                    ``period`` of them for a tick window
          * - ``TSB{f...}`` — ``Bundle{f: f.value_schema...}``
          * - ``REF<T>``    — ``TimeSeriesReference`` (the runtime value of
          *                    a reference is the reference token itself;

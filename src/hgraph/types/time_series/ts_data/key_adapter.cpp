@@ -1,4 +1,5 @@
 #include <hgraph/types/time_series/ts_data/key_adapter.h>
+#include <hgraph/types/time_series/ts_data/map_key_set_projection.h>
 #include <hgraph/types/time_series/ts_data/ts_labels.h>
 
 #include <hgraph/types/python_ops.h>
@@ -959,11 +960,14 @@ namespace hgraph
             IndexedValueOps                 key_set_delta_bundle_ops{};
             MapValueOps                     value_map_ops{};
             MapValueOps                     modified_map_ops{};
+            /** The key set of the modified map: the modified keys ``keys()`` yields. */
+            MapKeySetProjection             modified_key_set{modified_map_ops};
             IndexedValueOps                 delta_bundle_ops{};
             TSRoleTypeRef                   element_type{};
             TSRoleTypeRef                   key_set_type{};
             TypeRole                        role{TypeRole::Invalid};
             ValueTypeRef                    key_set_value_binding{};
+            ValueTypeRef                    modified_key_set_binding{};
             ValueTypeRef                    added_set_binding{};
             ValueTypeRef                    removed_set_binding{};
             ValueTypeRef                    key_set_removed_set_binding{};
@@ -1080,6 +1084,7 @@ namespace hgraph
                 layout.canonical_delta_binding = ts_data_detail::canonical_delta_binding_for(*schema);
 
                 key_set_value_binding              = intern_value_type(*set_schema, *plan, key_set_value_ops);
+                modified_key_set_binding           = intern_value_type(*set_schema, *plan, modified_key_set.set_ops());
                 key_set_layout.key_binding         = layout.key_binding;
                 key_set_layout.value_binding       = key_set_value_binding;
                 key_set_layout.delta_binding       =
@@ -1783,10 +1788,16 @@ namespace hgraph
             }
 
             template <AdapterMapSurface Surface>
-            [[nodiscard]] static bool map_slot_in_surface(const void *, const void *memory, std::size_t slot)
+            [[nodiscard]] static bool map_slot_in_surface(const void *context, const void *memory, std::size_t slot)
             {
                 if constexpr (Surface == AdapterMapSurface::Live) { return dict_slot_matches<0>(nullptr, memory, slot); }
-                else { return dict_slot_matches<2>(nullptr, memory, slot); }
+                else
+                {
+                    if (!dict_slot_matches<2>(nullptr, memory, slot)) { return false; }
+                    if (ctx(context)->layout.element_type.ops_ref().kind != TSTypeKind::TSW) { return true; }
+                    const auto dict = tsd_adapter_storage(memory).source_dict();
+                    return detail::dictionary_child_has_public_delta(dict.at_slot(slot), dict.last_modified_time());
+                }
             }
 
             template <AdapterMapSurface Surface>
@@ -1807,7 +1818,7 @@ namespace hgraph
                         for (auto slot = map_seek<Surface>(context, memory, 0); slot < slot_capacity(context, memory);
                              slot      = map_seek<Surface>(context, memory, slot + 1))
                         {
-                            ++count;
+                            if (map_slot_in_surface<Surface>(context, memory, slot)) { ++count; }
                         }
                         return count;
                     }
@@ -1963,9 +1974,14 @@ namespace hgraph
                 };
             }
 
+            /** The set of the surface's own keys: ``key_set()`` holds what ``keys()`` yields. */
+            template <AdapterMapSurface Surface>
             [[nodiscard]] static SetView map_key_set(const void *context, ValueTypeRef, const void *memory)
             {
-                return ValueView{ctx(context)->key_set_value_binding, memory}.as_set();
+                const auto *state = ctx(context);
+                return ValueView{Surface == AdapterMapSurface::Live ? state->key_set_value_binding
+                                                                    : state->modified_key_set_binding,
+                                 memory}.as_set();
             }
 
             template <AdapterMapSurface Surface>
@@ -2094,7 +2110,7 @@ namespace hgraph
                     &map_keys_range<Surface>,
                     &map_values_range<Surface>,
                     &map_kv_range<Surface>,
-                    &map_key_set,
+                    &map_key_set<Surface>,
                     &map_value_view_at<Surface>,
                 };
                 if constexpr (Surface == AdapterMapSurface::Live)
@@ -2369,7 +2385,7 @@ namespace hgraph
     void KeyAdaptingTSS::SyncObserver::on_insert(std::size_t slot)
     {
         owner_->key_adapter_.invalidate_slot(slot);
-        owner_->slot_observers_.notify_insert(slot);
+        detail::SlotInsertDispatch::forward(owner_->slot_observers_, this, slot);
     }
 
     void KeyAdaptingTSS::SyncObserver::on_remove(std::size_t slot)
@@ -2918,9 +2934,9 @@ namespace hgraph
             return TSDKeyAdapterContext::slot_live(nullptr, memory, slot);
         }
 
-        bool key_adapter_dict_slot_modified(const void *memory, std::size_t slot)
+        bool key_adapter_dict_slot_in_modified_map(const void *context, const void *memory, std::size_t slot)
         {
-            return TSDKeyAdapterContext::slot_modified(nullptr, memory, slot);
+            return TSDKeyAdapterContext::map_slot_in_surface<AdapterMapSurface::Modified>(context, memory, slot);
         }
 
         ValueView key_adapter_dict_key_at_slot(const void *context, const void *memory, std::size_t slot)
