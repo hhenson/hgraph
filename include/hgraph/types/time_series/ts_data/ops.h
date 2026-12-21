@@ -357,6 +357,12 @@ namespace hgraph
             void *memory,
             std::size_t index) = &ts_data_detail::missing_mutable_indexed_element_memory;
         bool indexed_child_growth{false};
+        /** Whether a reader that newly samples this strategy's current value
+            reads a delta from it. A window answers false: its sample has no
+            delta, even for a value arriving in that cycle (TYPE-11,
+            hgraph#2240). Lets a caller choose a window's sampled read without
+            exporting the value first. */
+        bool sample_has_delta{true};
         /** The bridge's Python-authoring table for this strategy (RFC 0035);
             ``none`` answers the throwing default. */
         PythonTSDataFamily python_family{PythonTSDataFamily::none};

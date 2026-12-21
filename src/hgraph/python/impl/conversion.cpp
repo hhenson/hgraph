@@ -235,10 +235,15 @@ namespace hgraph::python_bridge
         // window there has no update (TYPE-11, hgraph#2240). A followed link
         // keeps its own delta, removals included, unless the sample gives no
         // update for a valid endpoint.
+        // The endpoint's ``sample_has_delta`` selects a window's read without
+        // exporting the value first, so one read exports it once.
+        const auto &endpoint = view.data_view();
+        const bool sampled_without_delta =
+            endpoint.valid() && !endpoint.ops().sample_has_delta && endpoint.has_current_value();
         if (view.sampled_through_ancestor())
         {
-            nb::object sampled = value_as_delta_to_python(data);
-            if (!data.ops().is_target_link || (sampled.is_none() && data.has_current_value())) { return sampled; }
+            if (!data.ops().is_target_link) { return value_as_delta_to_python(data); }
+            if (sampled_without_delta) { return nb::none(); }
         }
         else if (view.delta_is_sampled_rebind())
         {
@@ -246,8 +251,7 @@ namespace hgraph::python_bridge
             // a delta has. Bound directly, it keeps its value; a collection
             // member reads its arrival, as its collection's delta and the
             // native read do (hgraph#2248).
-            const auto &endpoint = view.data_view();
-            if (endpoint.valid() && endpoint.has_current_value() && value_as_delta_to_python(endpoint).is_none())
+            if (sampled_without_delta)
             {
                 return view.is_collection_position() ? delta_value_to_python(endpoint, view.evaluation_time())
                                                      : value_to_python(endpoint);

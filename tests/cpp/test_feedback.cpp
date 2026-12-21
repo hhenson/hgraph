@@ -1006,6 +1006,90 @@ namespace
         }
     };
 
+    // The same sample through a list or bundle inside the dictionary
+    // (hgraph#2240): each position's own delta agrees with the root's, which
+    // omits the window at any depth.
+    enum class MixedPath { List, Bundle, ListOfDict };
+
+    template <MixedPath P>
+    struct SampledMixedWindowPathGraph
+    {
+        using Window = SampledWholeWindowDictGraph::Window;
+        using Bundle = UnNamedTSB<Field<"a", Window>, Field<"b", TS<Int>>>;
+        using Element = std::conditional_t<P == MixedPath::List, TSL<Window, 1>,
+                                           std::conditional_t<P == MixedPath::Bundle, Bundle,
+                                                              TSL<WindowDict<Window>, 1>>>;
+        using Outer = WindowDict<Element>;
+
+        template <typename Cursor>
+        static auto window_of(Cursor &&element)
+        {
+            if constexpr (P == MixedPath::List) { return element[0]; }
+            else if constexpr (P == MixedPath::Bundle) { return element.template field<"a">(); }
+            else { return element[0][3]; }
+        }
+
+        struct Write
+        {
+            static void eval(In<"sample", TS<Int>> sample, Out<Outer> out)
+            {
+                window_of(out[2]).push(sample.value());
+                if constexpr (P == MixedPath::Bundle) { out[2].template field<"b">().set(sample.value()); }
+            }
+        };
+
+        // The window's entry in an element's delta: "-" when absent.
+        static std::string describe(const ValueView &element)
+        {
+            if (!element.has_value()) { return "none"; }
+            if constexpr (P == MixedPath::Bundle)
+            {
+                const auto fields = element.as_bundle();
+                return std::string{fields.at("a").has_value() ? "a" : "-"} + (fields.at("b").has_value() ? "b" : "-");
+            }
+            else
+            {
+                const auto modified = element.as_bundle().at("modified").as_map();
+                if constexpr (P == MixedPath::List) { return std::to_string(modified.size()); }
+                else
+                {
+                    const Value index{Int{0}};
+                    if (!modified.contains(index.view())) { return "-"; }
+                    return std::to_string(
+                        modified.at(index.view()).as_bundle().at("modified").as_map().size());
+                }
+            }
+        }
+
+        struct Read
+        {
+            static void eval(In<"dict", Outer> dict, Out<TS<Str>> out)
+            {
+                const Value key{Int{2}};
+                const auto root = dict.base().delta_value().as_bundle().at("modified").as_map();
+                REQUIRE(root.contains(key.view()));
+                const auto element = dict[2];
+                std::ostringstream text;
+                text << "root " << describe(root.at(key.view())) << " position "
+                     << describe(element.base().delta_value());
+                if constexpr (P == MixedPath::ListOfDict)
+                {
+                    const auto inner = element[0].base().delta_value();
+                    text << " inner " << inner.as_bundle().at("modified").as_map().size();
+                }
+                const auto arrival = window_of(element).base().delta_value();
+                text << " window " << (arrival.has_value() ? std::to_string(arrival.template checked_as<Int>()) : std::string{"-"});
+                out.set(text.str());
+            }
+        };
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Bool>> select, Port<TS<Int>> samples)
+        {
+            return wire<Read>(
+                w, wire<SampledWholeWindowDictGraph::Choose<Outer>>(w, select, wire<Write>(w, samples)));
+        }
+    };
+
     using WindowList = TSL<DurationWindow, 1>;
     using WindowBundle = UnNamedTSB<Field<"window", DurationWindow>, Field<"scalar", TS<Int>>>;
     using WindowDictOfDict = WindowDict<WindowDict<DurationWindow>>;
@@ -1210,6 +1294,31 @@ TEST_CASE("Sampled nested window dictionaries publish no window delta at any dep
     const EvalNodeRunOptions run{.end_time = MIN_ST + 3 * MIN_TD};
     CHECK_OUTPUT(eval_node_with_options<SampledNestedWindowDictGraph>(run, values<Bool>(none, true), values<Int>(4, 7, 8)),
                  values<Str>(none, "[4, 7] outer 1 nested 0 inner 0", "[4, 7, 8] outer 1 nested 1 inner 1 arrival 8"));
+}
+
+TEST_CASE("Sampled whole dictionaries omit windows through lists and bundles", "[dict_delta][window]")
+{
+    // hgraph#2240, TYPE-11 at any depth, through list indices and bundle
+    // fields: each position's own delta agrees with the root's.
+    const EvalNodeRunOptions run{.end_time = MIN_ST + 3 * MIN_TD};
+    const auto select = values<Bool>(none, true);
+    const auto samples = values<Int>(4, 7, 8);
+    SECTION("list")
+    {
+        CHECK_OUTPUT(eval_node_with_options<SampledMixedWindowPathGraph<MixedPath::List>>(run, select, samples),
+                     values<Str>(none, "root 0 position 0 window -", "root 1 position 1 window 8"));
+    }
+    SECTION("bundle")
+    {
+        CHECK_OUTPUT(eval_node_with_options<SampledMixedWindowPathGraph<MixedPath::Bundle>>(run, select, samples),
+                     values<Str>(none, "root -b position -b window -", "root ab position ab window 8"));
+    }
+    SECTION("dictionary in a list")
+    {
+        CHECK_OUTPUT(
+            eval_node_with_options<SampledMixedWindowPathGraph<MixedPath::ListOfDict>>(run, select, samples),
+            values<Str>(none, "root 0 position 0 inner 0 window -", "root 1 position 1 inner 1 window 8"));
+    }
 }
 
 TEST_CASE("Sampled whole-dictionary window bindings publish no window delta", "[dict_delta][window]")

@@ -96,7 +96,8 @@ TEST_CASE("current type-erasure records retain their baseline layouts")
     // ABI 29 adds the list removal range, including invalidations in place.
     // ABI 30 adds duration-window expiry and canonical change projections.
     // ABI 31 adds the producer current-state delta view.
-    static_assert(TS_DATA_OPS_ABI_VERSION == 31);
+    // ABI 32 adds sample_has_delta (a window's sample has no delta).
+    static_assert(TS_DATA_OPS_ABI_VERSION == 32);
     static_assert(sizeof(TSWDataOps) == sizeof(TSDataOps) + 18 * sizeof(void *),
                   "TSWDataOps changed shape: update the TSData ABI ledger");
     static_assert(sizeof(TSDataOps) == 296,

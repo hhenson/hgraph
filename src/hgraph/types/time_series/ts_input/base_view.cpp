@@ -137,9 +137,10 @@ namespace hgraph
 
         /** A position's part of its sampled root dictionary's delta. The root
             link captures a sampled dictionary with no update for a window at
-            any depth (TYPE-11, hgraph#2240); a dictionary position inside it
-            reads its entry. Answers an absent view off that surface: a root
-            that is not a dictionary, a level that is not one, or a key the
+            any depth (TYPE-11, hgraph#2240); a position inside it reads its
+            entry, through dictionary keys, list indices and bundle fields.
+            Answers an absent view off that surface: a root that is not a
+            dictionary, a level that is not a collection, or an entry the
             delta does not carry. */
         [[nodiscard]] ValueView sampled_root_delta_at_path(
             const TSDataView &raw_data,
@@ -163,16 +164,32 @@ namespace hgraph
                 const auto *current_schema = root_schema;
                 for (auto it = slots.rbegin(); it != slots.rend(); ++it)
                 {
-                    if (!delta.has_value() || !current.valid() || current_schema == nullptr ||
-                        current_schema->kind != TSTypeKind::TSD)
+                    if (!delta.has_value() || !current.valid() || current_schema == nullptr) { return {}; }
+                    const auto step = [&](const ValueView &entry) { delta = ValueView{entry.binding(), entry.data()}; };
+                    switch (current_schema->kind)
                     {
-                        return {};
+                        case TSTypeKind::TSD:
+                        {
+                            const auto modified = delta.as_bundle().at("modified").as_map();
+                            const auto key = current.as_dict().key_at_slot(*it);
+                            if (!modified.contains(key)) { return {}; }
+                            step(modified.at(key));
+                            break;
+                        }
+                        case TSTypeKind::TSL:
+                        {
+                            const auto modified = delta.as_bundle().at("modified").as_map();
+                            const Value index{static_cast<Int>(*it)};
+                            if (!modified.contains(index.view())) { return {}; }
+                            step(modified.at(index.view()));
+                            break;
+                        }
+                        case TSTypeKind::TSB:
+                            step(delta.as_bundle().at(*it));
+                            break;
+                        default:
+                            return {};
                     }
-                    const auto modified = delta.as_bundle().at("modified").as_map();
-                    const auto key = current.as_dict().key_at_slot(*it);
-                    if (!modified.contains(key)) { return {}; }
-                    const auto entry = modified.at(key);
-                    delta = ValueView{entry.binding(), entry.data()};
                     const auto &ops = detail::input_endpoint_ops_for(current_schema);
                     if (ops.target_child == nullptr || ops.child_schema == nullptr) { return {}; }
                     current = ops.target_child(current, *it);
@@ -1059,11 +1076,14 @@ namespace hgraph
                 if (sampled_through_ancestor())
                 {
                     if (data.ops().kind == TSTypeKind::TSW) { return ValueView{data.layout().delta_binding, nullptr}; }
-                    // A dictionary holding windows reads its part of the
-                    // sampled root's delta, which omits them at any depth.
+                    // A dictionary, list or bundle holding windows reads its
+                    // part of the sampled root's delta, which omits them at
+                    // any depth.
                     const auto *declared = schema();
-                    if (data.ops().kind == TSTypeKind::TSD && declared != nullptr && declared->kind == TSTypeKind::TSD &&
-                        declared->element_ts() != nullptr && declared->element_ts()->contains_window())
+                    if (declared != nullptr && declared->kind == data.ops().kind &&
+                        (declared->kind == TSTypeKind::TSD || declared->kind == TSTypeKind::TSL ||
+                         declared->kind == TSTypeKind::TSB) &&
+                        declared->contains_window())
                     {
                         auto projected = sampled_root_delta_at_path(data_.raw_data, data_.link_storage(),
                                                                     data_.target_path_node(), evaluation_time_);

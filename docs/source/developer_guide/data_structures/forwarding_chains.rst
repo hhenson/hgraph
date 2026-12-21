@@ -287,8 +287,10 @@ returns that link delta for a dictionary whose elements hold windows. A
 position inside the collection answers ``sampled_through_ancestor()``
 when a link strictly above it sampled: the root link, or a forwarding
 link between the root and the position, never the position's own link.
-A window there reads no delta, and a dictionary there reads its entry of
-the root's delta (``sampled_root_delta_at_path``) (hgraph#2240). The
+A window there reads no delta, and a dictionary, list or bundle there
+reads its entry of the root's delta (``sampled_root_delta_at_path``, which
+follows dictionary keys, list indices and bundle fields), so each position
+agrees with the root (hgraph#2240). The
 modification-time operators over a
 ``REF`` read the designation's own stamp when the selector published this
 cycle (``timestamp_ref_compute``), so a publication coincident with the
