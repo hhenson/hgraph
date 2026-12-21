@@ -47,25 +47,25 @@ Time-Series Kinds
 
     The companion factory pair on ``TypeRegistry`` is therefore
     ``un_named_tsb({...})`` and ``tsb(name, {...})``, mirroring the
-    bundle pair. ``tsb_prototype(name, {...})`` answers what
-    ``tsb(name, {...})`` would return without publishing the name. It
+    bundle pair. Inside ``TypeRegistry::probe`` (see *Registration
+    probes* in the schema overview), ``tsb(name, {...})`` applies the
+    same rules and refuses the same conflicts, but publishes no name. It
     returns the registered schema when one exists with exactly those
-    fields. Otherwise it returns a named prototype kept in its own table,
+    fields. Otherwise it stages a named TSB in the probe's own table,
     which ``named_tsb`` lookup and later registration never see. The
-    prototype's value schema is chosen as ``tsb`` chooses it, on every
-    call: the named ``Bundle`` registered with those fields, or else
-    ``bundle_prototype(name, {...})``. That is the matching unpublished
-    named ``Bundle``, which ``named_bundle``, ``named_bundles`` and later
-    registration never see either. A TSB prototype is keyed by the
-    requested name with that value schema and the structural twin. A
-    ``Bundle`` registered after a probe is therefore seen, and a value
-    ``Bundle`` aliased under a second name answers each name with a TSB of
-    that name, as ``tsb`` does. Creating a prototype does not advance
-    ``bundle_hierarchy_generation``, so realization snapshots captured
-    around a probe stay the same snapshot. It is a
-    wiring-time probe for code that must ask about a named schema it may
-    not register: the operator dispatcher's auto-const check
-    (``operators.rst``, hgraph#2242).
+    staged TSB's value schema is chosen as ``tsb`` chooses it, on every
+    call: the named ``Bundle`` registered with those fields, or else the
+    Bundle ``bundle(name, {...})`` stages in the same probe, which
+    ``named_bundle``, ``named_bundles`` and later registration never see
+    either. A staged TSB is keyed by the requested name with that value
+    schema and the structural twin. A ``Bundle`` registered after a probe
+    is therefore seen, and a value ``Bundle`` aliased under a second name
+    answers each name with a TSB of that name, as ``tsb`` does. A name
+    registered with other fields, or a value ``Bundle`` of other fields,
+    is refused with the ``std::invalid_argument`` that ``tsb`` throws
+    outside the probe. The operator dispatcher asks this of a native
+    candidate's input targets and of a schema-projection source while it
+    is only matching (``operators.rst``, hgraph#2242, hgraph#2251).
 
     *Python correspondence.* Python ``TimeSeriesSchema``
     (``hgraph._types._tsb_type.TimeSeriesSchema``) maps onto the
