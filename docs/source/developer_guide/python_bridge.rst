@@ -617,14 +617,18 @@ Value and reference crossings
     table and looks at no kind or schema. A window installs one that gives
     ``None``, which in the delta form means no update: a sampled window has
     no delta, even for a value arriving in that cycle (TYPE-11). An
-    aggregate leaves a ``None`` child out of its delta form, so a sampled
-    dictionary of windows exports only its removals. A position whose
-    sample belongs to an enclosing link
-    (``TSInputView::sampled_through_ancestor``) reads that form. An
-    endpoint's own sampled read goes through
-    ``sampled_endpoint_delta_to_python``, which keeps the value where the
-    delta form gives no update, the direct rebind contract for a window
-    (hgraph#2240).
+    aggregate asks each child through ``sampled_child_update``: a child
+    that holds a value but gives ``None`` has no update and is left out,
+    so a sampled dictionary of windows exports only its removals. A child
+    with no value still exports ``None``, so a ``CompoundScalar`` bundle
+    keeps every field it constructs from. A position whose sample belongs
+    to a link above it (``TSInputView::sampled_through_ancestor``) reads
+    that form. A window that its own link re-points reads its arrival as a
+    collection member (``TSInputView::is_collection_position``), and a link
+    child of an aggregate does the same, so the aggregate's delta and the
+    child's read agree; bound directly, it keeps its value
+    (``sampled_endpoint_delta_to_python``), the direct rebind contract that
+    hgraph#2248 tracks (hgraph#2240).
   * A PEP 695 alias that names an ``Optional`` is looked through before the
     annotation is read, so ``TS[Maybe]`` of ``type Maybe = int | None`` is
     ``TS[Optional[int]]``.

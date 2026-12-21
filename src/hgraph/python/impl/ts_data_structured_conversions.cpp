@@ -205,10 +205,14 @@ namespace hgraph::python_bridge
             {
                 const char *name = schema.fields()[index].name;
                 if (name == nullptr || *name == '\0') { continue; }
-                auto child = fixed_child_value_to_python(context, memory, index, Form);
-                // In the delta form a None child, a sampled window, has no update (TYPE-11).
-                if (Form == ValueForm::Delta && child.is_none()) { continue; }
-                result[nb::str{name}] = std::move(child);
+                if constexpr (Form == ValueForm::Delta)
+                {
+                    auto child = sampled_child_update(seams::fixed_element_type(context, index).ops_ref(),
+                                                      seams::fixed_child_data(context, memory, index));
+                    if (!child.is_valid()) { continue; }
+                    result[nb::str{name}] = std::move(child);
+                }
+                else { result[nb::str{name}] = fixed_child_value_to_python(context, memory, index, Form); }
             }
             return materialize_tsb_python_value(&schema, std::move(result));
         }
@@ -599,9 +603,10 @@ namespace hgraph::python_bridge
             for (std::size_t slot = 0; slot < seams::tsd_slot_capacity(memory); ++slot)
             {
                 if (!seams::tsd_slot_in_surface(memory, slot, seams::MapSurface::live)) { continue; }
-                auto child = current_value_to_python(child_ops, seams::tsd_child_at_slot(memory, slot), Form);
-                // In the delta form a None child, a sampled window, has no update (TYPE-11).
-                if (Form == ValueForm::Delta && child.is_none()) { continue; }
+                const void *child_memory = seams::tsd_child_at_slot(memory, slot);
+                auto child = Form == ValueForm::Delta ? sampled_child_update(child_ops, child_memory)
+                                                      : current_value_to_python(child_ops, child_memory, Form);
+                if (!child.is_valid()) { continue; }
                 result[to_python(key_ops, seams::tsd_key_at_slot(memory, slot))] = std::move(child);
             }
             if constexpr (Form == ValueForm::Delta) {
@@ -799,9 +804,10 @@ namespace hgraph::python_bridge
             for (std::size_t slot = 0; slot < seams::proxy_slot_capacity(memory); ++slot)
             {
                 if (!seams::proxy_slot_live(memory, slot) || !seams::proxy_has_child(memory, slot)) { continue; }
-                auto child = current_value_to_python(child_ops, seams::proxy_child_at_slot(memory, slot), Form);
-                // In the delta form a None child, a sampled window, has no update (TYPE-11).
-                if (Form == ValueForm::Delta && child.is_none()) { continue; }
+                const void *child_memory = seams::proxy_child_at_slot(memory, slot);
+                auto child = Form == ValueForm::Delta ? sampled_child_update(child_ops, child_memory)
+                                                      : current_value_to_python(child_ops, child_memory, Form);
+                if (!child.is_valid()) { continue; }
                 const auto key = seams::proxy_key_at_slot(memory, slot);
                 result[to_python(key.binding(), key.data())] = std::move(child);
             }
@@ -949,9 +955,9 @@ namespace hgraph::python_bridge
                 if (!seams::key_adapter_dict_slot_live(memory, slot)) { continue; }
                 const auto child = seams::key_adapter_dict_child_at_slot(memory, slot);
                 if (!child.has_current_value()) { continue; }
-                auto exported = current_value_to_python(child.ops(), child.data(), Form);
-                // In the delta form a None child, a sampled window, has no update (TYPE-11).
-                if (Form == ValueForm::Delta && exported.is_none()) { continue; }
+                auto exported = Form == ValueForm::Delta ? sampled_child_update(child.ops(), child.data())
+                                                         : current_value_to_python(child.ops(), child.data(), Form);
+                if (!exported.is_valid()) { continue; }
                 const auto key = seams::key_adapter_dict_key_at_slot(context, memory, slot);
                 result[to_python(key.binding(), key.data())] = std::move(exported);
             }

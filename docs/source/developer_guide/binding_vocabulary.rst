@@ -87,13 +87,21 @@ Sampled
    target are sampled as modified.
 
    A window inside the sampled collection is sampled too (TIME-10, TYPE-11
-   in hgl_spec#521). It reads modified with its held values and has no
-   delta, even for a value arriving in that cycle. The collection's delta
-   has no update for it, so a sampled dictionary of windows publishes only
-   its removed keys (hgraph#2240). Readers already following the window get
-   the arrival. The canonical ``capture_delta`` still replicates every
-   window's history as a replacement. A directly bound window keeps its own
-   rebind read.
+   in hgl_spec#521), at any depth. It reads modified with its held values
+   and has no delta, even for a value arriving in that cycle. The
+   collection's delta has no update for it, so a sampled dictionary of
+   windows publishes only its removed keys, and a sampled dictionary of
+   dictionaries of windows publishes each outer key with an empty inner
+   change (hgraph#2240). Readers already following the window get the
+   arrival. The canonical ``capture_delta`` still replicates every window's
+   history as a replacement.
+
+   The rule belongs to a sample by a link above the window. A window that
+   its own link re-points, a directly bound one or a dictionary key whose
+   reference moved, keeps its own rebind read: the key reads its arrival,
+   as its dictionary's delta does. A whole ``TSB`` or fixed ``TSL`` selected
+   through a ``REF`` binds each child through its own link, so its windows
+   follow that read too. Moving those samples to TYPE-11 is hgraph#2248.
 
 The current method names apply those rules directly:
 

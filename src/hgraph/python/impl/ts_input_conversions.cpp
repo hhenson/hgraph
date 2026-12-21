@@ -53,10 +53,12 @@ namespace hgraph::python_bridge
             {
                 const auto &field = schema.fields()[index];
                 if (field.name == nullptr) { continue; }
-                auto child = child_value_to_python(seams::input_child_type(context, memory, index),
-                                                   seams::input_child_memory(context, memory, index), Form);
-                // In the delta form a None child, a sampled window, has no update (TYPE-11).
-                if (Form == ValueForm::Delta && child.is_none()) { continue; }
+                const auto type = seams::input_child_type(context, memory, index);
+                const void *child_memory = seams::input_child_memory(context, memory, index);
+                auto child = Form == ValueForm::Delta && type && child_memory != nullptr
+                                 ? sampled_child_update(*type.ops(), child_memory)
+                                 : child_value_to_python(type, child_memory, Form);
+                if (!child.is_valid()) { continue; }
                 result[nb::str{field.name}] = std::move(child);
             }
             return materialize_tsb_python_value(&schema, std::move(result));
@@ -216,8 +218,14 @@ namespace hgraph::python_bridge
                 }
             }
             // A sampled link's delta is its target's current value, in the
-            // form the target gives a delta (RFC 0050).
-            return sampled ? sampled_endpoint_delta_to_python(target) : delta_value_to_python(target, evaluation_time);
+            // form the target gives a delta (RFC 0050). A window has none:
+            // the link carries its arrival, as a collection member does
+            // (hgraph#2248). A directly bound input keeps its value; its
+            // view decides that, not the link.
+            if (!sampled) { return delta_value_to_python(target, evaluation_time); }
+            nb::object delta = value_as_delta_to_python(target);
+            if (delta.is_none() && target.has_current_value()) { return delta_value_to_python(target, evaluation_time); }
+            return delta;
         }
 
         [[nodiscard]] nb::object target_link_dict_delta_to_python(const void *context, const void *memory,

@@ -240,9 +240,19 @@ namespace hgraph::python_bridge
             nb::object sampled = value_as_delta_to_python(data);
             if (!data.ops().is_target_link || (sampled.is_none() && data.has_current_value())) { return sampled; }
         }
-        else if (!data.ops().is_target_link && view.delta_is_sampled_rebind())
+        else if (view.delta_is_sampled_rebind())
         {
-            return sampled_endpoint_delta_to_python(data);
+            // The view's own link sampled. A window has no value in the form
+            // a delta has. Bound directly, it keeps its value; a collection
+            // member reads its arrival, as its collection's delta and the
+            // native read do (hgraph#2248).
+            const auto &endpoint = view.data_view();
+            if (endpoint.valid() && endpoint.has_current_value() && value_as_delta_to_python(endpoint).is_none())
+            {
+                return view.is_collection_position() ? delta_value_to_python(endpoint, view.evaluation_time())
+                                                     : value_to_python(endpoint);
+            }
+            if (!data.ops().is_target_link) { return sampled_endpoint_delta_to_python(data); }
         }
 
         nb::object delta = delta_value_to_python(data, view.evaluation_time());

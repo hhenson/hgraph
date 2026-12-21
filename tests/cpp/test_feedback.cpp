@@ -714,10 +714,14 @@ namespace
             }
         };
 
+        // Reads the producer's book and the input's own child. The input
+        // child keeps a per-key rebind read (hgraph#2248) but has no delta
+        // on the cycle its whole dictionary is first designated (TYPE-11,
+        // hgraph#2240); "-" marks a child that has no delta.
         template <typename Dictionary>
         struct ReadBoundWindow
         {
-            static void eval(In<"dict", Dictionary> dict, Out<TS<Int>> out)
+            static void eval(In<"dict", Dictionary> dict, Out<TS<Str>> out)
             {
                 const TSInputView &input = dict.base();
                 const auto &data = input.data_view();
@@ -732,19 +736,23 @@ namespace
                 const auto change = modified.at(key.view()).as_bundle();
                 const auto added = change.at("added").as_indexed_view();
                 const auto arrival = window.delta_value(now);
+                const auto input_arrival = input.as_dict().at(key.view()).delta_value();
+                const std::string read =
+                    input_arrival.has_value() ? std::to_string(input_arrival.checked_as<Int>()) : std::string{"-"};
                 CHECK(change.at("cleared").checked_as<bool>() == window.cleared(now));
                 if (window.cleared(now))
                 {
                     CHECK_FALSE(arrival.has_value());
                     CHECK(added.size() == 0);
-                    out.set(Int{-1});
+                    out.set(Str{"cleared input " + read});
                 }
                 else
                 {
                     REQUIRE(added.size() == 1);
                     REQUIRE(arrival.has_value());
                     CHECK(added.at(0).equals(arrival));
-                    out.set(arrival.checked_as<Int>());
+                    if (input_arrival.has_value()) { CHECK(input_arrival.equals(arrival)); }
+                    out.set(Str{std::to_string(arrival.checked_as<Int>()) + " input " + read});
                 }
             }
         };
@@ -752,7 +760,7 @@ namespace
         template <bool AdaptKey>
         struct RetargetGraph
         {
-            static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> select, Port<TS<Int>> left, Port<TS<Int>> right)
+            static Port<TS<Str>> compose(Wiring &w, Port<TS<Bool>> select, Port<TS<Int>> left, Port<TS<Int>> right)
             {
                 auto links = wire<Retarget>(w, select, wire<WriteReferenced>(w, left), wire<WriteReferenced>(w, right));
                 if constexpr (AdaptKey)
@@ -768,8 +776,8 @@ namespace
     };
 
     // A selector designates a whole dictionary of windows after some keys
-    // already hold history (hgraph#2240). The sampled binding publishes only
-    // the windows that change on that cycle.
+    // already hold history (hgraph#2240). The sampled binding publishes the
+    // removed keys and no window update; later cycles publish arrivals.
     struct SampledWholeWindowDictGraph
     {
         using Window = TSWDuration<Int, 10, 0>;
@@ -944,6 +952,58 @@ namespace
                 }
             }
         };
+    };
+
+    // The same sample one level down (hgraph#2240): a whole dictionary of
+    // dictionaries of windows has no window update at any depth, on the
+    // outer link's delta and on each inner dictionary's own.
+    struct SampledNestedWindowDictGraph
+    {
+        using Window = SampledWholeWindowDictGraph::Window;
+        using Inner = WindowDict<Window>;
+        using Outer = WindowDict<Inner>;
+
+        struct Write
+        {
+            static void eval(In<"sample", TS<Int>> sample, Out<Outer> out) { out[1][1].push(sample.value()); }
+        };
+
+        struct Read
+        {
+            static void eval(In<"dict", Outer> dict, Out<TS<Str>> out)
+            {
+                const Value key{Int{1}};
+                const auto outer = dict.base().delta_value().as_bundle().at("modified").as_map();
+                const auto inner = dict[1];
+                const auto inner_delta = inner.base().delta_value();
+                const auto arrival = inner[1].base().delta_value();
+                std::ostringstream text;
+                text << window_contents(inner[1]) << " outer " << outer.size();
+                if (outer.contains(key.view()))
+                {
+                    text << " nested " << outer.at(key.view()).as_bundle().at("modified").as_map().size();
+                }
+                if (inner_delta.has_value())
+                {
+                    text << " inner " << inner_delta.as_bundle().at("modified").as_map().size();
+                }
+                if (arrival.has_value()) { text << " arrival " << arrival.checked_as<Int>(); }
+                // Canonical capture still replicates the held history.
+                if (dict.base().delta_is_sampled_rebind())
+                {
+                    const Value captured = capture_delta(dict.base());
+                    const auto nested = captured.as_bundle().at("modified").as_map().at(key.view());
+                    CHECK(nested.as_bundle().at("modified").as_map().size() == 1);
+                }
+                out.set(text.str());
+            }
+        };
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Bool>> select, Port<TS<Int>> samples)
+        {
+            return wire<Read>(
+                w, wire<SampledWholeWindowDictGraph::Choose<Outer>>(w, select, wire<Write>(w, samples)));
+        }
     };
 
     using WindowList = TSL<DurationWindow, 1>;
@@ -1125,18 +1185,31 @@ TEST_CASE("Projected dictionaries publish window arrivals and clears but omit qu
 
 TEST_CASE("Projected dictionary windows publish the change on same-cycle binding", "[dict_delta][window]")
 {
-    const auto check = []<bool AdaptKey> {
+    // A key that changes its own reference keeps the window's arrival on the
+    // input child (hgraph#2248). Through a designated, key-adapted
+    // dictionary, the first designation samples the whole dictionary, so
+    // the input child has no delta on that cycle (TYPE-11, hgraph#2240).
+    const auto check = []<bool AdaptKey>(Str first) {
         using Graph = ProjectedWindowDeltaGraph::RetargetGraph<AdaptKey>;
         const EvalNodeRunOptions join{.end_time = MIN_ST + 2 * MIN_TD};
         CHECK_OUTPUT(eval_node_with_options<Graph>(join, values<Bool>(none, true), values<Int>(4, 7), values<Int>(6)),
-                     values<Int>(none, 7));
+                     values<Str>(none, first));
         CHECK_OUTPUT(eval_node_with_options<Graph>(join, values<Bool>(none, true), values<Int>(4, -1), values<Int>(6)),
-                     values<Int>(none, -1));
+                     values<Str>(none, "cleared input -"));
         CHECK_OUTPUT(eval_node<Graph>(values<Bool>(true, false, true), values<Int>(4, none, -1), values<Int>(6, 7)),
-                     values<Int>(4, 7, -1));
+                     values<Str>(AdaptKey ? "4 input -" : "4 input 4", "7 input 7", "cleared input -"));
     };
-    SECTION("referenced windows") { check.operator()<false>(); }
-    SECTION("adapted keys over referenced windows") { check.operator()<true>(); }
+    SECTION("referenced windows") { check.operator()<false>("7 input 7"); }
+    SECTION("adapted keys over referenced windows") { check.operator()<true>("7 input -"); }
+}
+
+TEST_CASE("Sampled nested window dictionaries publish no window delta at any depth", "[dict_delta][window]")
+{
+    // hgraph#2240, TYPE-11: the rule applies at any depth. The outer key is
+    // modified with no update for its windows; a later arrival is published.
+    const EvalNodeRunOptions run{.end_time = MIN_ST + 3 * MIN_TD};
+    CHECK_OUTPUT(eval_node_with_options<SampledNestedWindowDictGraph>(run, values<Bool>(none, true), values<Int>(4, 7, 8)),
+                 values<Str>(none, "[4, 7] outer 1 nested 0 inner 0", "[4, 7, 8] outer 1 nested 1 inner 1 arrival 8"));
 }
 
 TEST_CASE("Sampled whole-dictionary window bindings publish no window delta", "[dict_delta][window]")

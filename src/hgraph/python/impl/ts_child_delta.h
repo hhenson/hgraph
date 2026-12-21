@@ -14,6 +14,20 @@ namespace hgraph::python_bridge
         so a sampled window inside it has no update (TYPE-11, hgraph#2240). */
     [[nodiscard]] nb::object sampled_endpoint_delta_to_python(const TSDataView &view);
 
+    /** A child's entry in a collection's value-as-delta form (RFC 0050).
+        A child that holds a value but whose delta form is None, as a
+        sampled window's is, has no update: the handle is absent and the
+        collection omits the child (TYPE-11, hgraph#2240). A child without a
+        value exports None, as in the value form, so a bundle keeps every
+        field its scalar needs. */
+    inline nb::object sampled_child_update(const TSDataOps &ops, const void *child)
+    {
+        if (!ops.has_current_value_impl(ops.context, child)) { return nb::none(); }
+        auto result = current_value_to_python(ops, child, ValueForm::Delta);
+        if (result.is_none()) { return {}; }
+        return result;
+    }
+
     /** An absent handle means the child has no public update. A valid child
         that changed this cycle can explicitly project Python None. The
         enclosing collection selects which children publish a delta. */
