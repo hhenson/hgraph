@@ -1316,7 +1316,8 @@ TEST_CASE("TSInput bundle value and delta text write <null> for an unset or unmo
     set_output(output, 1, t1);
 
     auto root_view = input.view(nullptr, t1);
-    root_view.as_bundle().field("a").bind_output(output.view(t1));
+    auto bundle = root_view.as_bundle();
+    bundle.field("a").bind_output(output.view(t1));
 
     // Field "b" is never bound: the borrowed value and delta text name it <null>, not nothing.
     REQUIRE(root_view.value().to_string() == "{'a': 1, 'b': <null>}");
