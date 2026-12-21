@@ -313,13 +313,16 @@ candidate is only being matched:
   is stripped. A fixed ``Tuple[Int, Int]`` key therefore does not lift into a
   ``TSD`` whose ``HomogeneousTuple<T>`` key resolves to ``tuple[Int, ...]``.
   The bindings must also be able to construct a nominal origin
-  (``scalar_pattern_constructible``). An origin is constructible when it
-  resolves, or when every argument of a generic or projected origin is
-  constructible in turn. That recursion follows the generated resolver into a
-  nested origin: ``Wrap<Param<T>>`` is constructible once ``T`` is bound by a
-  field or by another input. A variable must be bound, and a wildcard never
-  is. This is asked without running the origin's generated resolver, which
-  would register the instantiation.
+  (``scalar_pattern_constructible``). As the generated resolver does, a generic
+  origin is built from its own arguments, each constructible in turn. The
+  origin's shared whole-bundle variable is not consulted: another input's
+  ``Param[Float]`` binds ``Param``'s, yet leaves ``T`` unbound for a
+  ``TagParam<T>`` input whose origin argument is ``Param<T>``, so that
+  candidate steps aside. The recursion follows nested
+  origins: ``Wrap<Param<T>>`` is constructible once ``T`` is bound by a field
+  or by another input. A variable must be bound, and a wildcard never is. This
+  is asked without running the origin's generated resolver, which would
+  register the instantiation.
   Arguments are bound only by the candidate's patterns (fields, other inputs,
   resolvers), never read back from the scalar's nominal metadata. A
   ``NominalTSB<Tag<U>, ...>`` whose fields do not mention ``U`` steps aside

@@ -368,41 +368,45 @@ namespace hgraph
         }
 
         /** Whether the bindings can construct the scalar ``pattern``
-            describes, asked without running a (registering) generated
-            resolver. It holds when the pattern resolves, or when it is a
-            generic nominal origin or a composite whose children are all
-            constructible: the generated ``scalar_resolver`` recurses into
-            a nested origin (``Wrap<Param<T>>`` builds ``Param[T]`` from
-            ``T``), whereas the erased resolution only looks up the origin's
-            whole-bundle variable, which matching never binds. A variable
-            must be bound, and a wildcard is never constructible. */
+            describes, as the generated ``scalar_resolver`` constructs it,
+            without running that (registering) resolver. The question is
+            structural all the way down. A generic nominal origin is built
+            from its OWN argument patterns, never from the origin's
+            whole-bundle variable, which every instantiation of the origin
+            shares and any other input may bind (GEN-1.3), so
+            ``Wrap<Param<T>>`` needs ``T`` bound. A composite needs each
+            child, a variable must be bound, and a wildcard never is. */
         [[nodiscard]] bool scalar_pattern_constructible(const ScalarPattern &pattern, const ResolutionMap &map)
         {
-            if (scalar_pattern_resolve(pattern, map) != nullptr) { return true; }
-            const auto children_constructible = [&] {
-                return !pattern.children.empty() &&
-                       std::ranges::all_of(pattern.children, [&](const ScalarPattern &child) {
-                           return scalar_pattern_constructible(child, map);
-                       });
-            };
+            const auto constructible = [&](const ScalarPattern &child) { return scalar_pattern_constructible(child, map); };
+            const auto children_constructible = [&] { return std::ranges::all_of(pattern.children, constructible); };
             switch (pattern.kind)
             {
-                case ScalarPattern::Kind::Bundle: return !pattern.bundle_origin.empty() && children_constructible();
+                case ScalarPattern::Kind::Var: return map.find_scalar(pattern.name) != nullptr;
+                case ScalarPattern::Kind::Concrete: return pattern.meta != nullptr;
+                case ScalarPattern::Kind::Bundle:
+                    if (!pattern.bundle_origin.empty()) { return !pattern.children.empty() && children_constructible(); }
+                    return pattern.schema_var && map.find_scalar(pattern.name) != nullptr;
                 case ScalarPattern::Kind::HomogeneousTuple:
                 case ScalarPattern::Kind::List:
-                case ScalarPattern::Kind::FixedTuple:
                 case ScalarPattern::Kind::Set:
-                case ScalarPattern::Kind::Map:
                 case ScalarPattern::Kind::Series:
-                case ScalarPattern::Kind::Frame:
+                case ScalarPattern::Kind::Map:
+                case ScalarPattern::Kind::FixedTuple:
                     return children_constructible();
+                case ScalarPattern::Kind::Frame:
+                    return !pattern.children.empty() && constructible(pattern.children[0]) &&
+                           (pattern.children.size() == 1 || pattern.optional_metadata ||
+                            constructible(pattern.children[1]));
                 case ScalarPattern::Kind::Array:
                     return children_constructible() &&
                            std::ranges::all_of(pattern.dimensions, [&](const auto &dimension) {
                                return !dimension.variable || map.find_size(dimension.name).has_value();
                            });
-                default: return false;   // an unbound Var, a wildcard, an unresolved projection
+                case ScalarPattern::Kind::SchemaProjection: return scalar_pattern_resolve(pattern, map) != nullptr;
+                case ScalarPattern::Kind::UnknownTuple: return false;
             }
+            return false;
         }
 
         /** Whether resolving ``pattern`` interns a NAME: a named, nominal
@@ -487,8 +491,9 @@ namespace hgraph
                         }
                     }
                     // The generated wiring must be able to construct the
-                    // nominal origin: every argument of a generic origin is
-                    // bound, and a projected origin resolves.
+                    // nominal origin of a generic or projected TSB from the
+                    // candidate's bindings: each of the origin's own
+                    // arguments is constructible in turn.
                     if (generic_nominal_tsb(pattern) || pattern.nominal_projected)
                     {
                         return scalar_pattern_constructible(pattern.scalar, map);

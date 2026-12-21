@@ -1982,6 +1982,38 @@ namespace
         static constexpr auto name = "tag_param_bound_2242_node";
         static void eval(In<"tag", TagParam2242TS>, In<"t", TS<ScalarVar<"T">>>, Out<TS<Int>> out) { out.set(Int{1}); }
     };
+    // Another input of the same origin binds the origin's shared
+    // whole-bundle variable but not this input's own argument (r32).
+    struct masked_param_2242_
+        : Operator<"hgraph2242_masked_param", In<"tag", TsVar<"S">>, In<"p", TsVar<"R">>, Out<TS<Int>>>
+    {
+    };
+    struct masked_param_2242_node
+    {
+        static constexpr auto name = "masked_param_2242_node";
+        static void eval(In<"tag", TagParam2242TS>, In<"p", TS<Param2242<ScalarVar<"Q">>>>, Out<TS<Int>> out)
+        {
+            out.set(Int{1});
+        }
+    };
+    struct masked_tag_2242_
+        : Operator<"hgraph2242_masked_tag", In<"tag", TsVar<"S">>, In<"p", TsVar<"R">>, Out<TS<Int>>>
+    {
+    };
+    struct masked_tag_2242_node
+    {
+        static constexpr auto name = "masked_tag_2242_node";
+        static void eval(In<"tag", TagParam2242TS>, In<"p", TS<TagParam2242<ScalarVar<"X">>>>, Out<TS<Int>> out)
+        {
+            out.set(Int{1});
+        }
+    };
+    struct masked_2242_fallback
+    {
+        static constexpr auto name = "masked_2242_fallback";
+        static void eval(In<"tag", TsVar<"S">>, In<"p", TsVar<"R">>, Out<TS<Int>> out) { out.set(Int{2}); }
+    };
+
     struct single_2242_fallback
     {
         static constexpr auto name = "single_2242_fallback";
@@ -2341,6 +2373,43 @@ TEST_CASE("operators: a nested generic nominal origin argument is constructible 
     // Bound through another input; and unbound, stepping aside.
     CHECK_OUTPUT(eval_node<tag_param_bound_2242_>(tag_value, Int{1}), values<Int>(1));
     CHECK_OUTPUT(eval_node<tag_param_2242_>(tag_value), values<Int>(2));
+}
+
+TEST_CASE("operators: another instantiation of an origin does not make an unbound argument constructible",
+          "[operators][hgraph#2242]")
+{
+    // The generated resolver builds each generic origin from its own
+    // arguments. A Param[Float] on another input binds Param's shared
+    // whole-bundle variable and Q, but the tag input's own T stays unbound,
+    // so its candidate steps aside instead of throwing "unresolved scalar
+    // variable 'T'" at wiring.
+    auto &registry = TypeRegistry::instance();
+    register_overload<masked_param_2242_, masked_param_2242_node>();
+    register_overload<masked_param_2242_, masked_2242_fallback>();
+
+    const Value tag_value = auto_const_bundle_of(registry.un_named_bundle({{"value", scalar_type<Int>()}}), "value",
+                                                 Value{Int{1}});
+    const auto *param_meta = value_schema_descriptor<Param2242<Float>>::value_meta();
+    REQUIRE(param_meta != nullptr);
+    const Value param_float = auto_const_bundle_of(param_meta, "a", Value{Float{1.0}});
+
+    CHECK_OUTPUT(eval_node<masked_param_2242_>(tag_value, param_float), values<Int>(2));
+}
+
+TEST_CASE("operators: another instantiation of a top-level origin does not make it constructible",
+          "[operators][hgraph#2242]")
+{
+    // The same at the top level: a TagParam[Param[Float]] on another input
+    // binds TagParam's shared whole-bundle variable, not the tag input's T.
+    auto &registry = TypeRegistry::instance();
+    register_overload<masked_tag_2242_, masked_tag_2242_node>();
+    register_overload<masked_tag_2242_, masked_2242_fallback>();
+    const Value tag_value = auto_const_bundle_of(registry.un_named_bundle({{"value", scalar_type<Int>()}}), "value",
+                                                 Value{Int{1}});
+    const auto *tag_meta = value_schema_descriptor<TagParam2242<Float>>::value_meta();
+    REQUIRE(tag_meta != nullptr);
+    const Value tag_float = auto_const_bundle_of(tag_meta, "value", Value{Int{1}});
+    CHECK_OUTPUT(eval_node<masked_tag_2242_>(tag_value, tag_float), values<Int>(2));
 }
 
 TEST_CASE("operators: a later port can bind the target an auto-const scalar lifts into",
