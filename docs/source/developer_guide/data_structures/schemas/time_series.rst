@@ -51,7 +51,13 @@ Time-Series Kinds
     ``tsb(name, {...})`` would return without publishing the name. It
     returns the registered schema when one exists with exactly those
     fields. Otherwise it returns a named prototype kept in its own table,
-    which ``named_tsb`` lookup and later registration never see. It is a
+    which ``named_tsb`` lookup and later registration never see. The
+    prototype's value schema is chosen as ``tsb`` chooses it, on every
+    call: the named ``Bundle`` registered with those fields, or else
+    ``bundle_prototype(name, {...})``. That is the matching unpublished
+    named ``Bundle``, which ``named_bundle``, ``named_bundles`` and later
+    registration never see either. Prototypes are keyed by that value
+    schema, so a ``Bundle`` registered after a probe is seen. It is a
     wiring-time probe for code that must ask about a named schema it may
     not register: the operator dispatcher's auto-const check
     (``operators.rst``, hgraph#2242).

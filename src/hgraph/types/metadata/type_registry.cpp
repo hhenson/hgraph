@@ -749,6 +749,7 @@ namespace hgraph
         bundle_cache_.clear();
         projected_bundle_cache_.clear();
         projected_bundle_hierarchy_storage_.clear();
+        bundle_prototype_hierarchy_storage_.clear();
         projected_bundle_schemas_.clear();
         owned_cache_.clear();
         shared_cache_.clear();
@@ -778,6 +779,7 @@ namespace hgraph
         tsb_cache_.clear();
         named_tsb_cache_.clear();
         tsb_prototype_cache_.clear();
+        bundle_prototype_cache_.clear();
         exact_tsb_cache_.clear();
         ref_cache_.clear();
 
@@ -2405,15 +2407,69 @@ namespace hgraph
         {
             return existing;
         }
-        NamedTSBundleKey key{std::string{name}, un_named};
-        const TSValueTypeMetaData &meta = tsb_prototype_cache_.intern(std::move(key), [&]() {
-            const ValueTypeMetaData *value = named_bundle(name);
-            if (value == nullptr || value->wrapped_un_named != un_named->value_schema) { value = un_named->value_schema; }
+        // The value schema tsb() would use now: a matching registered named
+        // Bundle, else an unpublished named Bundle prototype. It is chosen
+        // before the lookup and is part of the key, so registering that
+        // Bundle after an earlier probe is seen here.
+        const ValueTypeMetaData *value = named_bundle(name);
+        if (value == nullptr || value->wrapped_un_named != un_named->value_schema)
+        {
+            std::vector<std::pair<std::string, const ValueTypeMetaData *>> value_fields;
+            value_fields.reserve(fields.size());
+            for (const auto &[field_name, ts_type] : fields)
+            {
+                value_fields.emplace_back(field_name, ts_type ? ts_type->value_schema : nullptr);
+            }
+            value = bundle_prototype(name, value_fields);
+        }
+        const TSValueTypeMetaData &meta = tsb_prototype_cache_.intern(ExactTSBundleKey{value, un_named}, [&]() {
             const char *interned_name = store_name_interned(name);
             TSValueTypeMetaData m(TSTypeKind::TSB, value, interned_name);
             // Field array is shared with the un-named twin, as for tsb().
             m.set_tsb(un_named->fields(), un_named->field_count(), interned_name, un_named);
             populate_ts_schemas(m);
+            return m;
+        });
+        return &meta;
+    }
+
+    const ValueTypeMetaData *
+    TypeRegistry::bundle_prototype(std::string_view name,
+                                   const std::vector<std::pair<std::string, const ValueTypeMetaData *>> &fields)
+    {
+        const std::lock_guard lock(mutex_);
+        std::string_view bundle_namespace{};
+        std::string_view local_name = name;
+        if (const auto separator = name.rfind("::"); separator != std::string_view::npos)
+        {
+            bundle_namespace = name.substr(0, separator);
+            local_name       = name.substr(separator + 2);
+        }
+        if (local_name.empty()) { throw std::invalid_argument("bundle_prototype requires a non-empty name"); }
+        const std::string qualified_name = qualified_bundle_name(bundle_namespace, local_name);
+        const ValueTypeMetaData *un_named = un_named_bundle(fields);
+        if (const ValueTypeMetaData *existing = named_bundle(qualified_name);
+            existing != nullptr && existing->wrapped_un_named == un_named)
+        {
+            return existing;
+        }
+        NamedBundleKey key{std::string{bundle_namespace}, std::string{local_name}, un_named};
+        const ValueTypeMetaData &meta = bundle_prototype_cache_.intern(std::move(key), [&]() {
+            // As bundle() builds it, minus publication: no value alias and
+            // no parent lists it.
+            ValueTypeMetaData m(ValueTypeKind::Bundle, un_named->flags, store_name_interned(qualified_name));
+            m.fields           = un_named->fields;
+            m.field_count      = un_named->field_count;
+            m.wrapped_un_named = un_named;
+            auto hierarchy                 = std::make_unique<BundleHierarchyMetaData>();
+            hierarchy->namespace_name      = store_name_interned(bundle_namespace);
+            hierarchy->local_name          = store_name_interned(local_name);
+            fix_nominal_ancestry(*hierarchy);
+            hierarchy->discriminator       = store_name_interned("__type__");
+            hierarchy->discriminator_value = store_name_interned(qualified_name);
+            hierarchy->generation          = ++bundle_hierarchy_generation_;
+            m.bundle_hierarchy             = hierarchy.get();
+            bundle_prototype_hierarchy_storage_.push_back(std::move(hierarchy));
             return m;
         });
         return &meta;

@@ -350,9 +350,14 @@ candidate is only being matched:
   projects ``TS`` sources leaves the origin without an argument for a
   ``TSS<Int>`` port, so that candidate steps aside, whether its source is a
   variable or a named ``TSB<"Source", Field<"a", U>>``, fresh or registered.
-  A fresh prototype's value schema is the structural ``Bundle`` of its fields
-  when no named ``Bundle`` of that name exists, since a named ``Bundle``
-  would also publish the name. A generic or projected nominal source, whose
+  As ``tsb`` does, a prototype pairs the named ``TSB`` with a named value
+  ``Bundle``: the ``Bundle`` registered under the name with these fields
+  when one exists at the time of the probe, otherwise an unpublished named
+  ``Bundle`` prototype (``TypeRegistry::bundle_prototype``). A provider that
+  compares the two identities, or accepts only a structural value ``Bundle``,
+  decides as it will at wiring. A ``Bundle`` registered after an earlier
+  probe is the next probe's value schema, so a probe changes no later
+  selection. A generic or projected nominal source, whose
   name needs its origin built, is stood in for by its structural ``TSB``.
   A source position whose scalar builds a generic origin relies on
   constructibility alone.

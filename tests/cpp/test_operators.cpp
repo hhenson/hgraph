@@ -2799,7 +2799,10 @@ namespace hgraph_2242_ext
     {
         Any,
         NamedOnly,
-        UnNamedOnly
+        UnNamedOnly,
+        ConsistentValue,  ///< the value Bundle's identity matches the TSB's
+        UnNamedValue,     ///< only a structural value Bundle
+        PublishedValue    ///< only the value Bundle published under its name
     };
 
     template <typename Source, SourceIdentity Identity = SourceIdentity::Any>
@@ -2816,7 +2819,18 @@ namespace hgraph_2242_ext
         }
         if constexpr (Identity == SourceIdentity::NamedOnly) { if (!source->is_named_tsb()) { return nullptr; } }
         if constexpr (Identity == SourceIdentity::UnNamedOnly) { if (!source->is_un_named_tsb()) { return nullptr; } }
-        return source->value_schema;
+        const hgraph::ValueTypeMetaData *value = source->value_schema;
+        if (value == nullptr) { return nullptr; }
+        if constexpr (Identity == SourceIdentity::ConsistentValue)
+        {
+            if (source->is_named_tsb() != value->is_named_bundle()) { return nullptr; }
+        }
+        if constexpr (Identity == SourceIdentity::UnNamedValue) { if (!value->is_un_named_bundle()) { return nullptr; } }
+        if constexpr (Identity == SourceIdentity::PublishedValue)
+        {
+            if (hgraph::TypeRegistry::instance().named_bundle(value->name()) != value) { return nullptr; }
+        }
+        return value;
     }
 }  // namespace hgraph_2242_ext
 
@@ -2972,6 +2986,74 @@ TEST_CASE("operators: a named projection source keeps its named identity", "[ope
     }
 }
 
+TEST_CASE("operators: a named projection source keeps its value Bundle identity", "[operators][hgraph#2242]")
+{
+    // tsb(name, fields) pairs a named TSB with a named value Bundle, so the
+    // probe's prototype does too, without publishing either.
+    auto &registry = TypeRegistry::instance();
+
+    SECTION("a provider that requires matching TSB and Bundle identities")
+    {
+        constexpr fixed_string fresh{"hgraph2242ConsistentFresh"};
+        constexpr fixed_string registered{"hgraph2242ConsistentRegistered"};
+        register_named_projection_2242<fresh, SourceIdentity::ConsistentValue>();
+        register_named_projection_2242<registered, SourceIdentity::ConsistentValue>();
+        REQUIRE(registry.tsb("hgraph2242ConsistentRegistered", {{"a", ts_type<TS<Int>>()}}) != nullptr);
+        CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<fresh>>(values<Int>(3)), values<Int>(1));
+        CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<registered>>(values<Int>(3)), values<Int>(1));
+    }
+    SECTION("a provider that accepts only a structural value Bundle")
+    {
+        constexpr fixed_string fresh{"hgraph2242UnNamedValueFresh"};
+        constexpr fixed_string registered{"hgraph2242UnNamedValueRegistered"};
+        register_named_projection_2242<fresh, SourceIdentity::UnNamedValue>();
+        register_named_projection_2242<registered, SourceIdentity::UnNamedValue>();
+        REQUIRE(registry.tsb("hgraph2242UnNamedValueRegistered", {{"a", ts_type<TS<Int>>()}}) != nullptr);
+        CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<fresh>>(values<Int>(3)), values<Int>(2));
+        CHECK(registry.named_tsb("hgraph2242UnNamedValueFresh") == nullptr);
+        CHECK(registry.named_bundle("hgraph2242UnNamedValueFresh") == nullptr);
+        CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<registered>>(values<Int>(3)), values<Int>(2));
+    }
+}
+
+TEST_CASE("operators: a Bundle registered after a probe is the next probe's value schema",
+          "[operators][hgraph#2242]")
+{
+    // Registering only the matching value Bundle after a probe: the next
+    // probe answers with exactly that Bundle, as tsb() would, and selection
+    // does not depend on whether a probe ran first.
+    auto &registry = TypeRegistry::instance();
+    const std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields{{"a", ts_type<TS<Int>>()}};
+    const std::vector<std::pair<std::string, const ValueTypeMetaData *>> value_fields{{"a", scalar_type<Int>()}};
+
+    const auto *before = registry.tsb_prototype("hgraph2242ProbedThenBundle", fields);
+    REQUIRE(before != nullptr);
+    REQUIRE(before->value_schema != nullptr);
+    CHECK(before->value_schema->is_named_bundle());
+    CHECK(registry.named_bundle("hgraph2242ProbedThenBundle") == nullptr);
+    const auto *bundle = registry.bundle("hgraph2242ProbedThenBundle", value_fields);
+    REQUIRE(bundle != nullptr);
+    CHECK(bundle != before->value_schema);
+    const auto *after = registry.tsb_prototype("hgraph2242ProbedThenBundle", fields);
+    REQUIRE(after != nullptr);
+    CHECK(after->value_schema == bundle);
+    CHECK(registry.named_tsb("hgraph2242ProbedThenBundle") == nullptr);
+    const auto *registered = registry.tsb("hgraph2242ProbedThenBundle", fields);
+    REQUIRE(registered != nullptr);
+    CHECK(registered->value_schema == bundle);
+
+    // Selection with a provider that accepts only the published Bundle.
+    constexpr fixed_string probed{"hgraph2242PublishedValueProbed"};
+    constexpr fixed_string unprobed{"hgraph2242PublishedValueUnprobed"};
+    register_named_projection_2242<probed, SourceIdentity::PublishedValue>();
+    register_named_projection_2242<unprobed, SourceIdentity::PublishedValue>();
+    REQUIRE(registry.tsb_prototype("hgraph2242PublishedValueProbed", fields) != nullptr);
+    REQUIRE(registry.bundle("hgraph2242PublishedValueProbed", value_fields) != nullptr);
+    REQUIRE(registry.bundle("hgraph2242PublishedValueUnprobed", value_fields) != nullptr);
+    CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<probed>>(values<Int>(3)), values<Int>(1));
+    CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<unprobed>>(values<Int>(3)), values<Int>(1));
+}
+
 TEST_CASE("operators: a TSB prototype keeps its name without publishing it", "[operators][hgraph#2242]")
 {
     auto &registry = TypeRegistry::instance();
@@ -2984,11 +3066,23 @@ TEST_CASE("operators: a TSB prototype keeps its name without publishing it", "[o
     CHECK(registry.tsb_prototype("hgraph2242Prototype", fields) == prototype);
     CHECK(registry.named_tsb("hgraph2242Prototype") == nullptr);
     CHECK(registry.named_bundle("hgraph2242Prototype") == nullptr);
+    // Its value Bundle is an unpublished named prototype too.
+    const auto *value = prototype->value_schema;
+    REQUIRE(value != nullptr);
+    CHECK(value->is_named_bundle());
+    CHECK(value->name() == std::string_view{"hgraph2242Prototype"});
+    CHECK(value->wrapped_un_named == registry.un_named_tsb(fields)->value_schema);
+    CHECK(registry.bundle_prototype("hgraph2242Prototype", {{"a", scalar_type<Int>()}}) == value);
+    const auto listed = registry.named_bundles();
+    CHECK(std::ranges::find(listed, value) == listed.end());
     // Registering the name afterwards is unaffected, and the probe then
     // answers with the registered schema.
     const auto *registered = registry.tsb("hgraph2242Prototype", fields);
     REQUIRE(registered != nullptr);
     CHECK(registered != prototype);
+    CHECK(registered->value_schema != value);
+    CHECK(registry.named_bundle("hgraph2242Prototype") == registered->value_schema);
+    CHECK(registry.bundle_prototype("hgraph2242Prototype", {{"a", scalar_type<Int>()}}) == registered->value_schema);
     CHECK(registry.tsb_prototype("hgraph2242Prototype", fields) == registered);
 }
 
