@@ -289,6 +289,20 @@ their current-value compatibility, which accepts ``MutableList<T>``,
 ``MutableSet<T>`` and ``MutableMap<K, V>`` storage, so those mutable scalars
 keep promoting into generic as well as concrete targets.
 
+The same holds for every other structural pattern on a fixed input of a native
+candidate (hgraph#2242). After the structural match, the matcher resolves the
+parameter's pattern under the candidate's bindings, exactly as the generated
+wiring does, and puts the question ``wire_scalar_const`` will ask of that target
+(``auto_const_value_matches``) to the scalar. So a ``MutableList<T>`` or
+``MutableSet<T>`` does not match an atomic ``TS<List<T>>`` / ``TS<Set<T>>``
+(nor a ``TSB`` field of that shape), whose current value has no conversion from
+mutable storage; and an ``UnknownTuple``, plain ``Bundle`` or
+``TSB<TsSchemaVar>`` wildcard, which resolves no target from a scalar, accepts
+none. Python candidates are exempt from this resolved-target check: they receive
+the scalar itself and lift it in their own body. Variadic tail arguments keep
+the structural match, because each tail wiring path picks its own const target
+(some use the scalar's own schema).
+
 **Nominal ancestry.** There is one ancestry walk, ``TypeRegistry::value_is_a``,
 with ``value_inheritance_distance`` computed over the same descent, so
 acceptance and ranking can never disagree: both first descend the covariant

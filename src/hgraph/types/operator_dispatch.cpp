@@ -357,6 +357,27 @@ namespace hgraph
             return value_schema_matches_ts_pattern(pattern, value.schema(), map);
         }
 
+        /** A native candidate lifts a scalar on a fixed input through
+            ``wire_scalar_const`` at the target its pattern resolves to under
+            the candidate's bindings. Ask that call's own question here, so a
+            structural match it would refuse (``MutableList<T>`` into
+            ``TS<List<T>>``) or a wildcard that resolves no target
+            (``UnknownTuple``, a plain ``Bundle``, ``TSB<TsSchemaVar>``) is an
+            ordinary candidate mismatch rather than a ``std::logic_error``
+            after selection (hgraph#2242). */
+        [[nodiscard]] bool scalar_value_wires_as_const(
+            const TypePattern &pattern, const Value &value, const ResolutionMap &map)
+        {
+            const TSValueTypeMetaData *target = ts_pattern_resolve(pattern, map);
+            while (target != nullptr && target->kind == TSTypeKind::REF)
+            {
+                target = target->referenced_ts();
+            }
+            const ValueTypeMetaData *source = value.schema();
+            return target != nullptr && target->value_schema != nullptr && source != nullptr &&
+                   operator_dispatch_detail::auto_const_value_matches(*target, *source);
+        }
+
         // Match one candidate against the supplied arguments, binding into a fresh
         // ``map``. On failure ``why`` records a human-readable reason and ``map`` is
         // discarded by the caller. This is the runtime matcher shared by every
@@ -828,8 +849,13 @@ namespace hgraph
                         // specific than a candidate taking it as a true
                         // scalar parameter (python's overload rule).
                         ++rank_adjustment;
+                        // A Python candidate receives the scalar itself and
+                        // lifts it in its own body, so only a native one is
+                        // held to the generated const wiring's target.
                         if (!scalar_value_matches_ts_pattern(
-                                param.ts, arg.scalar_value, map, rank_adjustment))
+                                param.ts, arg.scalar_value, map, rank_adjustment) ||
+                            (impl.source == OperatorImpl::Source::Cpp &&
+                             !scalar_value_wires_as_const(param.ts, arg.scalar_value, map)))
                         {
                             if (why != nullptr)
                             {

@@ -1793,6 +1793,135 @@ TEST_CASE("operators: auto-const matches mutable list and set scalars as their c
     CHECK_FALSE(current_value_schema_compatible(*ts_type<TSW<Int, 3, 1>>(), *mutable_list));
 }
 
+TEST_CASE("operators: auto-const refuses scalars a structured or wildcard target cannot wire",
+          "[operators][hgraph#2242]")
+{
+    // hgraph#2242: a scalar matched structurally against a TS<...> or TSB
+    // pattern must also wire as a const at the target that pattern resolves
+    // to. MutableList / MutableSet storage has no atomic conversion to the
+    // immutable List / Set a TS<List<T>> / TS<Set<T>> value holds, and the
+    // UnknownTuple, plain Bundle and TSB<TsSchemaVar> wildcards resolve no
+    // target at all. Each is a candidate mismatch (falling through to a wider
+    // overload, or failing resolution), never a std::logic_error raised by
+    // wire_scalar_const after the candidate was selected.
+    const auto register_input = [](std::string_view name, TypePattern pattern) {
+        OperatorImpl impl;
+        impl.name  = std::string{name};
+        impl.label = std::string{name} + ":" + ts_pattern_to_string(pattern);
+        impl.params.push_back(ParamPattern{
+            .kind = ParamPattern::Kind::Input,
+            .name = "ts",
+            .ts   = std::move(pattern),
+        });
+        impl.rank = operator_dispatch_detail::operator_rank(impl.params);
+        OperatorRegistry::instance().register_overload(std::move(impl));
+    };
+    const auto scalar_arg = [](Value value) {
+        WiringArg arg;
+        arg.kind         = WiringArg::Kind::Scalar;
+        arg.scalar_value = std::move(value);
+        arg.scalar_meta  = arg.scalar_value.schema();
+        return arg;
+    };
+    const auto resolve = [&](std::string_view name, const Value &value) {
+        std::array<WiringArg, 1> args{scalar_arg(value)};
+        return OperatorRegistry::instance().resolve(name, std::span<const WiringArg>{args});
+    };
+    const auto empty_value = [](const ValueTypeMetaData *schema) {
+        const auto binding = ValuePlanFactory::instance().type_for(schema);
+        REQUIRE(binding != nullptr);
+        return Value{binding};
+    };
+    // The selected candidate's const must wire at the target its pattern
+    // resolves to, exactly as the generated wiring does.
+    const auto wires_as_const = [&](const ResolvedOperatorCall &call, const Value &value) {
+        REQUIRE(call.impl != nullptr);
+        const auto *target = ts_pattern_resolve(call.impl->params.front().ts, call.map);
+        Wiring      wiring;
+        CHECK_NOTHROW(operator_dispatch_detail::wire_scalar_const(wiring, scalar_arg(value), target));
+    };
+
+    auto       &registry     = TypeRegistry::instance();
+    const auto *int_meta     = scalar_type<Int>();
+    const auto  element      = ValuePlanFactory::instance().type_for(int_meta);
+    const auto  list_of      = [&](const ValueTypeMetaData *schema) {
+        ListBuilder builder{element, *schema};
+        builder.push_back(Value{Int{1}}.view());
+        return builder.build();
+    };
+    const auto bundle_of = [](const ValueTypeMetaData *schema, std::string_view field, const Value &value) {
+        BundleBuilder builder{ValuePlanFactory::instance().type_for(schema)};
+        builder.set(field, value.view());
+        return builder.build();
+    };
+    const Value list         = list_of(registry.list(int_meta));
+    const Value mutable_list = empty_value(registry.mutable_list(int_meta));
+    const Value set          = [&] {
+        SetBuilder builder{element};
+        builder.insert(Value{Int{1}}.view());
+        return builder.build();
+    }();
+    const Value mutable_set  = empty_value(registry.mutable_set(int_meta));
+    const Value tuple        = list_of(registry.list(int_meta, 0, /*variadic_tuple=*/true));
+    const Value bundle       = bundle_of(registry.un_named_bundle({{"a", int_meta}}), "a", Value{Int{1}});
+    const Value empty_bundle = empty_value(registry.un_named_bundle({}));
+
+    const auto list_pattern  = TypePattern::ts(ScalarPattern::list(ScalarPattern::var("T")));
+    const auto set_pattern   = TypePattern::ts(ScalarPattern::set(ScalarPattern::var("T")));
+    const auto tuple_pattern = TypePattern::ts(ScalarPattern::unknown_tuple());
+    const auto bundle_pattern = TypePattern::ts(ScalarPattern::bundle());
+    const auto tsb_var_pattern = TypePattern::tsb_var("S");
+
+    register_input("runtime_structured_list_auto_const", list_pattern);
+    register_input("runtime_structured_set_auto_const", set_pattern);
+    register_input("runtime_unknown_tuple_auto_const", tuple_pattern);
+    register_input("runtime_bundle_wildcard_auto_const", bundle_pattern);
+    register_input("runtime_tsb_schema_var_auto_const", tsb_var_pattern);
+    register_input("runtime_tsb_field_auto_const",
+                   TypePattern::tsb({"a"}, {TypePattern::ts(ScalarPattern::list(ScalarPattern::var("T")))}));
+
+    // The immutable storage still promotes into the structured patterns.
+    wires_as_const(resolve("runtime_structured_list_auto_const", list), list);
+    wires_as_const(resolve("runtime_structured_set_auto_const", set), set);
+
+    // Mutable storage cannot wire into an atomic TS<List<T>> / TS<Set<T>>.
+    CHECK_THROWS_AS(resolve("runtime_structured_list_auto_const", mutable_list), OperatorResolutionError);
+    CHECK_THROWS_AS(resolve("runtime_structured_set_auto_const", mutable_set), OperatorResolutionError);
+
+    // Wildcards that fix no target refuse every scalar.
+    CHECK_THROWS_AS(resolve("runtime_unknown_tuple_auto_const", tuple), OperatorResolutionError);
+    CHECK_THROWS_AS(resolve("runtime_bundle_wildcard_auto_const", bundle), OperatorResolutionError);
+    CHECK_THROWS_AS(resolve("runtime_tsb_schema_var_auto_const", empty_bundle), OperatorResolutionError);
+
+    // A TSB field follows the same rule as the field's own pattern.
+    const auto *list_bundle_meta         = registry.un_named_bundle({{"a", registry.list(int_meta)}});
+    const auto *mutable_list_bundle_meta = registry.un_named_bundle({{"a", registry.mutable_list(int_meta)}});
+    const Value list_bundle              = bundle_of(list_bundle_meta, "a", list);
+    const Value mutable_list_bundle      = bundle_of(mutable_list_bundle_meta, "a", mutable_list);
+    wires_as_const(resolve("runtime_tsb_field_auto_const", list_bundle), list_bundle);
+    CHECK_THROWS_AS(resolve("runtime_tsb_field_auto_const", mutable_list_bundle), OperatorResolutionError);
+
+    // With a wider overload beside each, the refused candidate steps aside
+    // for one whose const does wire.
+    const std::vector<std::pair<TypePattern, Value>> fallbacks{
+        {list_pattern, mutable_list},
+        {set_pattern, mutable_set},
+        {tuple_pattern, tuple},
+        {bundle_pattern, bundle},
+        {tsb_var_pattern, empty_bundle},
+    };
+    for (std::size_t i = 0; i < fallbacks.size(); ++i)
+    {
+        const std::string name = "runtime_structured_auto_const_fallback_" + std::to_string(i);
+        register_input(name, fallbacks[i].first);
+        register_input(name, TypePattern::var("S"));
+        const auto call = resolve(name, fallbacks[i].second);
+        REQUIRE(call.impl != nullptr);
+        CHECK(call.impl->params.front().ts.kind == TypePattern::Kind::Var);
+        wires_as_const(call, fallbacks[i].second);
+    }
+}
+
 TEST_CASE("operators: sink operators return void and do not expose a null output port")
 {
     register_overload<sink_, sink_any>();
