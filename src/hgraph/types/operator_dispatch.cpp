@@ -231,6 +231,16 @@ namespace hgraph
             return std::string{constraint->name()};
         }
 
+        /** A generic nominal TSB (``NominalTSB<Box<T>, ...>``) whose
+            generated wiring constructs its origin from the origin's
+            arguments. */
+        [[nodiscard]] bool generic_nominal_tsb(const TypePattern &pattern) noexcept
+        {
+            return pattern.kind == TypePattern::Kind::TSB && !pattern.schema_var && !pattern.nominal_projected &&
+                   pattern.named_bundle && pattern.scalar.kind == ScalarPattern::Kind::Bundle &&
+                   !pattern.scalar.bundle_origin.empty();
+        }
+
         [[nodiscard]] bool value_schema_matches_ts_pattern(const TypePattern &pattern,
                                                            const ValueTypeMetaData *value_schema,
                                                            ResolutionMap &map)
@@ -355,6 +365,443 @@ namespace hgraph
                 }
             }
             return value_schema_matches_ts_pattern(pattern, value.schema(), map);
+        }
+
+        [[nodiscard]] bool ts_pattern_constructible(const TypePattern &pattern, const ResolutionMap &map);
+        [[nodiscard]] bool pattern_interns_names(const TypePattern &pattern) noexcept;
+        [[nodiscard]] const TSValueTypeMetaData *ts_pattern_probe(const TypePattern &pattern, const ResolutionMap &map);
+        [[nodiscard]] bool scalar_pattern_interns_names(const ScalarPattern &pattern) noexcept;
+
+        /** Whether the bindings can construct the scalar ``pattern``
+            describes, as the generated ``scalar_resolver`` constructs it,
+            without running that (registering) resolver. The question is
+            structural all the way down. A generic nominal origin is built
+            from its OWN arguments, never from the origin's whole-bundle
+            variable, which every instantiation of the origin shares and any
+            other input may bind (GEN-1.3), so ``Wrap<Param<T>>`` needs ``T``
+            bound. The generated resolver also resolves the origin's fields
+            and parents, so those must be constructible too; an origin with
+            no arguments needs only them. A schema projection asks the same
+            of its source pattern rather than resolving it, which could
+            register a name. A composite needs each child, a variable must
+            be bound, and a wildcard never is. */
+        [[nodiscard]] bool scalar_pattern_constructible(const ScalarPattern &pattern, const ResolutionMap &map)
+        {
+            const auto constructible = [&](const ScalarPattern &child) { return scalar_pattern_constructible(child, map); };
+            const auto children_constructible = [&] { return std::ranges::all_of(pattern.children, constructible); };
+            switch (pattern.kind)
+            {
+                case ScalarPattern::Kind::Var: return map.find_scalar(pattern.name) != nullptr;
+                case ScalarPattern::Kind::Concrete: return pattern.meta != nullptr;
+                case ScalarPattern::Kind::Bundle:
+                    if (!pattern.bundle_origin.empty())
+                    {
+                        return children_constructible() && std::ranges::all_of(pattern.bundle_fields, constructible) &&
+                               std::ranges::all_of(pattern.bundle_parents, constructible);
+                    }
+                    return pattern.schema_var && map.find_scalar(pattern.name) != nullptr;
+                case ScalarPattern::Kind::HomogeneousTuple:
+                case ScalarPattern::Kind::List:
+                case ScalarPattern::Kind::Set:
+                case ScalarPattern::Kind::Series:
+                case ScalarPattern::Kind::Map:
+                case ScalarPattern::Kind::FixedTuple:
+                    return children_constructible();
+                case ScalarPattern::Kind::Frame:
+                    return !pattern.children.empty() && constructible(pattern.children[0]) &&
+                           (pattern.children.size() == 1 || pattern.optional_metadata ||
+                            constructible(pattern.children[1]));
+                case ScalarPattern::Kind::Array:
+                    return children_constructible() &&
+                           std::ranges::all_of(pattern.dimensions, [&](const auto &dimension) {
+                               return !dimension.variable || map.find_size(dimension.name).has_value();
+                           });
+                case ScalarPattern::Kind::SchemaProjection:
+                {
+                    if (pattern.projected == nullptr || pattern.project_value == nullptr) { return false; }
+                    // The provider must accept the source the generated
+                    // resolver would build. A named source is never resolved
+                    // here, which would register its name even for a vetoed
+                    // candidate: ts_pattern_probe answers with the schema
+                    // registered under that name, or an unpublished named
+                    // prototype of a fresh one.
+                    if (!ts_pattern_constructible(*pattern.projected, map)) { return false; }
+                    const TSValueTypeMetaData *source = ts_pattern_probe(*pattern.projected, map);
+                    return source == nullptr || pattern.project_value(source) != nullptr;
+                }
+                case ScalarPattern::Kind::UnknownTuple: return false;
+            }
+            return false;
+        }
+
+        /** The time-series counterpart of ``scalar_pattern_constructible``:
+            whether the generated ``ts_resolver`` can build ``pattern`` from
+            the bindings, asked without resolving it. A held projection also
+            builds its temporal parents. */
+        [[nodiscard]] bool ts_pattern_constructible(const TypePattern &pattern, const ResolutionMap &map)
+        {
+            const auto constructible = [&](const TypePattern &child) { return ts_pattern_constructible(child, map); };
+            switch (pattern.kind)
+            {
+                case TypePattern::Kind::Var: return map.find_ts(pattern.name) != nullptr;
+                case TypePattern::Kind::Concrete: return pattern.meta != nullptr;
+                case TypePattern::Kind::TS:
+                case TypePattern::Kind::TSS: return scalar_pattern_constructible(pattern.scalar, map);
+                case TypePattern::Kind::TSW:
+                    return !pattern.any_window && scalar_pattern_constructible(pattern.scalar, map);
+                case TypePattern::Kind::TSL:
+                    return !pattern.children.empty() && constructible(pattern.children[0]) &&
+                           (!pattern.size_var || map.find_size(pattern.size_name).has_value());
+                case TypePattern::Kind::TSD:
+                    return !pattern.children.empty() && scalar_pattern_constructible(pattern.scalar, map) &&
+                           constructible(pattern.children[0]);
+                case TypePattern::Kind::TSB:
+                    if (pattern.schema_var) { return map.find_ts(pattern.name) != nullptr; }
+                    if (!std::ranges::all_of(pattern.children, constructible)) { return false; }
+                    if (pattern.nominal_projected)
+                    {
+                        return scalar_pattern_constructible(pattern.scalar, map) &&
+                               std::ranges::all_of(pattern.nominal_parents, constructible);
+                    }
+                    return !generic_nominal_tsb(pattern) || scalar_pattern_constructible(pattern.scalar, map);
+                case TypePattern::Kind::REF: return !pattern.children.empty() && constructible(pattern.children[0]);
+                case TypePattern::Kind::Signal: return true;
+            }
+            return false;
+        }
+
+        /** The time-series schema a constructible ``pattern`` resolves
+            to, found without publishing a name, so a schema-projection
+            provider can be asked to accept it. A pattern that interns no
+            name is resolved (structure only). A named ``TSB`` keeps its
+            named identity through ``TypeRegistry::tsb_prototype``: the
+            schema registered under its name when that has exactly the
+            probed fields, otherwise an unpublished named prototype. A name
+            already registered with other fields is a conflict the wiring
+            reports (hgraph#2251). A generic or projected nominal ``TSB``,
+            whose name is not known without building its origin, is stood in
+            for by the structural ``TSB`` of its fields. ``nullptr`` when a
+            position cannot be built without publishing a name (a scalar
+            leaf over a generic origin); the caller then relies on
+            constructibility alone. */
+        [[nodiscard]] const TSValueTypeMetaData *ts_pattern_probe(const TypePattern &pattern, const ResolutionMap &map)
+        {
+            if (!pattern_interns_names(pattern)) { return ts_pattern_resolve(pattern, map); }
+            TypeRegistry &registry = TypeRegistry::instance();
+            switch (pattern.kind)
+            {
+                case TypePattern::Kind::TSB:
+                {
+                    if (pattern.schema_var) { return map.find_ts(pattern.name); }
+                    std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields;
+                    fields.reserve(pattern.children.size());
+                    for (std::size_t i = 0; i < pattern.children.size(); ++i)
+                    {
+                        const TSValueTypeMetaData *child = ts_pattern_probe(pattern.children[i], map);
+                        if (child == nullptr) { return nullptr; }
+                        fields.emplace_back(pattern.field_names[i], child);
+                    }
+                    if (pattern.named_bundle && !pattern.nominal_projected && !generic_nominal_tsb(pattern) &&
+                        !pattern.bundle_name.empty())
+                    {
+                        return registry.tsb_prototype(pattern.bundle_name, fields);
+                    }
+                    return registry.un_named_tsb(fields);
+                }
+                case TypePattern::Kind::TSL:
+                {
+                    const TSValueTypeMetaData *element = ts_pattern_probe(pattern.children[0], map);
+                    if (element == nullptr) { return nullptr; }
+                    std::size_t size = pattern.fixed_size;
+                    if (pattern.size_var)
+                    {
+                        const std::optional<std::size_t> bound = map.find_size(pattern.size_name);
+                        if (!bound.has_value()) { return nullptr; }
+                        size = *bound;
+                    }
+                    return registry.tsl(element, size);
+                }
+                case TypePattern::Kind::TSD:
+                {
+                    if (scalar_pattern_interns_names(pattern.scalar)) { return nullptr; }
+                    const ValueTypeMetaData   *key   = scalar_pattern_resolve(pattern.scalar, map);
+                    const TSValueTypeMetaData *value = ts_pattern_probe(pattern.children[0], map);
+                    return key != nullptr && value != nullptr ? registry.tsd(key, value) : nullptr;
+                }
+                case TypePattern::Kind::REF:
+                {
+                    const TSValueTypeMetaData *target = ts_pattern_probe(pattern.children[0], map);
+                    return target != nullptr ? registry.ref(target) : nullptr;
+                }
+                default: return nullptr;
+            }
+        }
+
+        /** Whether resolving the scalar ``pattern`` can intern a NAME: it
+            builds a generic nominal origin, or projects from a source that
+            interns one. Such a pattern cannot be resolved while matching,
+            and the erased resolver would answer a generic origin with the
+            origin's shared whole-bundle binding rather than what the
+            generated resolver builds from the arguments. */
+        [[nodiscard]] bool scalar_pattern_interns_names(const ScalarPattern &pattern) noexcept
+        {
+            if (pattern.kind == ScalarPattern::Kind::Bundle && !pattern.bundle_origin.empty()) { return true; }
+            if (pattern.kind == ScalarPattern::Kind::SchemaProjection)
+            {
+                return pattern.projected != nullptr && pattern_interns_names(*pattern.projected);
+            }
+            return std::ranges::any_of(pattern.children, scalar_pattern_interns_names);
+        }
+
+        /** The schema ``expected`` supplies at each child position of the
+            structural scalar ``pattern``, navigated as the matcher does;
+            empty when ``expected`` does not have that shape. */
+        [[nodiscard]] std::vector<const ValueTypeMetaData *> expected_scalar_children(
+            const ScalarPattern &pattern, const ValueTypeMetaData &expected)
+        {
+            switch (pattern.kind)
+            {
+                case ScalarPattern::Kind::List:
+                case ScalarPattern::Kind::Set:
+                case ScalarPattern::Kind::Series: return {expected.element_type};
+                case ScalarPattern::Kind::HomogeneousTuple:
+                    if (expected.value_kind() == ValueTypeKind::List) { return {expected.element_type}; }
+                    if (expected.value_kind() == ValueTypeKind::Tuple && expected.field_count != 0)
+                    {
+                        return {expected.fields[0].type};
+                    }
+                    return {};
+                case ScalarPattern::Kind::FixedTuple:
+                {
+                    if (expected.value_kind() != ValueTypeKind::Tuple) { return {}; }
+                    std::vector<const ValueTypeMetaData *> out;
+                    for (std::size_t i = 0; i < expected.field_count; ++i) { out.push_back(expected.fields[i].type); }
+                    return out;
+                }
+                case ScalarPattern::Kind::Map: return {expected.key_type, expected.element_type};
+                case ScalarPattern::Kind::Frame: return {expected.element_type, expected.key_type};
+                case ScalarPattern::Kind::Array:
+                {
+                    const ValueTypeMetaData *current = &expected;
+                    for (std::size_t i = 0; i < pattern.dimensions.size() && current != nullptr; ++i)
+                    {
+                        current = current->element_type;
+                    }
+                    return {current};
+                }
+                default: return {};
+            }
+        }
+
+        /** The scalar schema the generated resolver builds for ``pattern``
+            under the bindings, found without registering a name: ``nullptr``
+            unless it is ``expected`` or a structural schema interned from
+            the bindings. ``expected`` is the schema the lifted value supplies
+            at this position, so a generic origin built from its own
+            arguments is recognised only when every argument rebuilds the
+            argument ``expected`` carries: ``Token<HomogeneousTuple<X>>``
+            does not rebuild ``Token[tuple[int, int]]``. A position that
+            interns no name is resolved, since that interns structure only. */
+        [[nodiscard]] const ValueTypeMetaData *scalar_pattern_rebuild(const ScalarPattern &pattern,
+                                                                      const ResolutionMap &map,
+                                                                      const ValueTypeMetaData *expected)
+        {
+            expected = value_schema_without_storage(expected);
+            if (expected == nullptr) { return nullptr; }
+            if (!scalar_pattern_interns_names(pattern)) { return scalar_pattern_resolve(pattern, map); }
+            switch (pattern.kind)
+            {
+                case ScalarPattern::Kind::Bundle:
+                {
+                    if (expected->value_kind() != ValueTypeKind::Bundle ||
+                        (expected->bundle_hierarchy != nullptr && expected->bundle_hierarchy->ordinary_origin != nullptr))
+                    {
+                        return nullptr;
+                    }
+                    const std::string_view name = expected->name();
+                    if (!name.starts_with(pattern.bundle_origin) || name.size() <= pattern.bundle_origin.size() ||
+                        name[pattern.bundle_origin.size()] != '[')
+                    {
+                        return nullptr;
+                    }
+                    // The arguments are compared exactly, storage included:
+                    // the origin is specialized by the argument schema
+                    // itself, so a Token[Owned[B]] is not the Token[B] the
+                    // generated resolver builds from X = B.
+                    const auto &arguments = expected->bundle_generic_arguments();
+                    if (arguments.size() != pattern.children.size()) { return nullptr; }
+                    for (std::size_t i = 0; i < arguments.size(); ++i)
+                    {
+                        if (arguments[i] == nullptr ||
+                            scalar_pattern_rebuild(pattern.children[i], map, arguments[i]) != arguments[i])
+                        {
+                            return nullptr;
+                        }
+                    }
+                    return scalar_pattern_constructible(pattern, map) ? expected : nullptr;
+                }
+                case ScalarPattern::Kind::SchemaProjection:
+                    // Matching checked the exact round trip through the
+                    // bound source; the source itself is never resolved here.
+                    return scalar_pattern_constructible(pattern, map) ? expected : nullptr;
+                case ScalarPattern::Kind::UnknownTuple: return nullptr;
+                default: break;
+            }
+            const std::vector<const ValueTypeMetaData *> slots = expected_scalar_children(pattern, *expected);
+            if (slots.size() < pattern.children.size()) { return nullptr; }
+            ScalarPattern rebuilt = pattern;
+            for (std::size_t i = 0; i < pattern.children.size(); ++i)
+            {
+                if (!scalar_pattern_interns_names(pattern.children[i])) { continue; }
+                const ValueTypeMetaData *child = scalar_pattern_rebuild(pattern.children[i], map, slots[i]);
+                if (child == nullptr) { return nullptr; }
+                rebuilt.children[i] = ScalarPattern::concrete(child);
+            }
+            return scalar_pattern_resolve(rebuilt, map);
+        }
+
+        /** Whether resolving ``pattern`` interns a NAME: a named, nominal
+            or generic-nominal TSB anywhere in it, or a scalar position that
+            builds a generic origin. Resolving such a target registers that
+            name, which matching must not do; resolving any other target
+            only interns structural schemas. */
+        [[nodiscard]] bool pattern_interns_names(const TypePattern &pattern) noexcept
+        {
+            if (scalar_pattern_interns_names(pattern.scalar)) { return true; }
+            switch (pattern.kind)
+            {
+                case TypePattern::Kind::TSB:
+                    if (pattern.schema_var) { return false; }
+                    if (pattern.named_bundle || pattern.nominal_projected || generic_nominal_tsb(pattern)) { return true; }
+                    return std::ranges::any_of(pattern.children, pattern_interns_names);
+                case TypePattern::Kind::TSL:
+                case TypePattern::Kind::TSD:
+                case TypePattern::Kind::REF:
+                    return std::ranges::any_of(pattern.children, pattern_interns_names);
+                default: return false;
+            }
+        }
+
+        /** Field-wise form of the lift check, for a target that interns a
+            name (so it cannot be built while matching).
+            Each position asks what the current-value compatibility of the
+            resolved target would ask. ``top`` marks the lifted value
+            itself, where the auto-const extras (mutable map snapshot,
+            opaque widening) apply; nested positions follow plain
+            current-value compatibility, as the generated const does. */
+        [[nodiscard]] bool scalar_lifts_into_pattern(const TypePattern &pattern,
+                                                     const ValueTypeMetaData &value,
+                                                     const ResolutionMap &map,
+                                                     bool top)
+        {
+            const auto accepts = [&](const TSValueTypeMetaData *target) {
+                if (target == nullptr || target->value_schema == nullptr) { return false; }
+                return top ? operator_dispatch_detail::auto_const_value_matches(*target, value)
+                           : current_value_schema_compatible(*target, value);
+            };
+            switch (pattern.kind)
+            {
+                case TypePattern::Kind::REF:
+                    // The const lifts at the referenced target; the input
+                    // binding inserts the to-REF adaptation.
+                    return top && !pattern.children.empty() &&
+                           scalar_lifts_into_pattern(pattern.children[0], value, map, top);
+                case TypePattern::Kind::Var: return accepts(map.find_ts(pattern.name));
+                case TypePattern::Kind::Concrete: return accepts(pattern.meta);
+                case TypePattern::Kind::TS:
+                case TypePattern::Kind::TSS:
+                case TypePattern::Kind::TSW:
+                {
+                    if (!scalar_pattern_interns_names(pattern.scalar)) { return accepts(ts_pattern_resolve(pattern, map)); }
+                    // Built from the bindings as the generated resolver
+                    // builds it, never from the shared origin binding: the
+                    // scalar is rebuilt against what the value supplies at
+                    // that position (the value itself, a set's element or a
+                    // window list's element), then the leaf is resolved with
+                    // its own shape and checked as any other target.
+                    const ValueTypeMetaData *supplied = &value;
+                    if (pattern.kind != TypePattern::Kind::TS)
+                    {
+                        const auto kind = pattern.kind == TypePattern::Kind::TSS ? ValueTypeKind::Set : ValueTypeKind::List;
+                        if (value.value_kind() != kind) { return false; }
+                        supplied = value.element_type;
+                    }
+                    const auto *scalar = scalar_pattern_rebuild(pattern.scalar, map, supplied);
+                    if (scalar == nullptr) { return false; }
+                    TypePattern leaf = pattern;
+                    leaf.scalar      = ScalarPattern::concrete(scalar);
+                    return accepts(ts_pattern_resolve(leaf, map));
+                }
+                case TypePattern::Kind::Signal: return accepts(ts_pattern_resolve(pattern, map));
+                case TypePattern::Kind::TSL:
+                    return value.value_kind() == ValueTypeKind::List && value.element_type != nullptr &&
+                           scalar_lifts_into_pattern(pattern.children[0], *value.element_type, map, false);
+                case TypePattern::Kind::TSD:
+                {
+                    // As current_value_schema_compatible_dict: the keys agree
+                    // once storage is stripped.
+                    if (value.value_kind() != ValueTypeKind::Map) { return false; }
+                    const auto *key = scalar_pattern_interns_names(pattern.scalar)
+                                          ? scalar_pattern_rebuild(pattern.scalar, map, value.key_type)
+                                          : scalar_pattern_resolve(pattern.scalar, map);
+                    return value.element_type != nullptr &&
+                           key != nullptr &&
+                           value_schema_without_storage(key) == value_schema_without_storage(value.key_type) &&
+                           scalar_lifts_into_pattern(pattern.children[0], *value.element_type, map, false);
+                }
+                case TypePattern::Kind::TSB:
+                {
+                    if (pattern.schema_var) { return accepts(map.find_ts(pattern.name)); }
+                    if (value.value_kind() != ValueTypeKind::Bundle ||
+                        value.field_count != pattern.children.size())
+                    {
+                        return false;
+                    }
+                    for (std::size_t i = 0; i < pattern.children.size(); ++i)
+                    {
+                        const ValueFieldMetaData &field = value.fields[i];
+                        if (field.name == nullptr || field.type == nullptr ||
+                            pattern.field_names[i] != field.name ||
+                            !scalar_lifts_into_pattern(pattern.children[i], *field.type, map, false))
+                        {
+                            return false;
+                        }
+                    }
+                    // The generated wiring must be able to construct the
+                    // nominal origin of a generic or projected TSB from the
+                    // candidate's bindings - the origin's own arguments,
+                    // fields and parents in turn - and a projection's held
+                    // temporal parents as well.
+                    if (pattern.nominal_projected)
+                    {
+                        return scalar_pattern_constructible(pattern.scalar, map) &&
+                               std::ranges::all_of(pattern.nominal_parents, [&](const TypePattern &parent) {
+                                   return ts_pattern_constructible(parent, map);
+                               });
+                    }
+                    return !generic_nominal_tsb(pattern) || scalar_pattern_constructible(pattern.scalar, map);
+                }
+            }
+            return false;
+        }
+
+        /** Whether a scalar of schema ``value`` lifts to a const at the
+            target ``pattern`` resolves to under the candidate's completed
+            bindings, as ``wire_scalar_const`` checks it (hgraph#2242),
+            without publishing any name while the candidate is only being
+            matched. A target that interns no name is resolved and checked
+            exactly; one that does is checked field-wise. Whether the
+            wiring can then INTERN those names (a registry conflict) is not
+            predicted here (hgraph#2251). */
+        [[nodiscard]] bool scalar_lifts_as_const(const TypePattern &pattern,
+                                                 const ValueTypeMetaData &value,
+                                                 const ResolutionMap &map)
+        {
+            if (pattern_interns_names(pattern)) { return scalar_lifts_into_pattern(pattern, value, map, true); }
+            const TSValueTypeMetaData *target = ts_pattern_resolve(pattern, map);
+            while (target != nullptr && target->kind == TSTypeKind::REF) { target = target->referenced_ts(); }
+            return target != nullptr && target->value_schema != nullptr &&
+                   operator_dispatch_detail::auto_const_value_matches(*target, value);
         }
 
         // Match one candidate against the supplied arguments, binding into a fresh
@@ -708,6 +1155,14 @@ namespace hgraph
             // Deferred type arguments (RFC 0033): materialised after the
             // resolvers, at a fixed point with output resolution.
             std::vector<std::size_t> deferred;
+            // Scalars a native candidate will lift through wire_scalar_const
+            // at their parameter's resolved target. Checked once the
+            // candidate's bindings are complete (a later port or resolver may
+            // bind the target), before the requires predicate (hgraph#2242).
+            // A Python candidate receives the scalar itself and lifts it in
+            // its own body, so it is never held to that target.
+            const bool native = impl.source == OperatorImpl::Source::Cpp;
+            std::vector<std::size_t> pending_consts;
             for (std::size_t i = 0; i < args.size(); ++i)
             {
                 const bool          tail  = impl.variadic && i >= fixed_params;
@@ -796,6 +1251,10 @@ namespace hgraph
                     {
                         rank_adjustment += input_adaptation_rank(param.ts, arg.port.schema, map);
                     }
+                    else if (native && impl.variadic_scalars_lift_at_declared_schema)
+                    {
+                        pending_consts.push_back(i);
+                    }
                     continue;
                 }
 
@@ -838,6 +1297,7 @@ namespace hgraph
                             }
                             return false;
                         }
+                        if (native) { pending_consts.push_back(i); }
                     }
                 }
                 else
@@ -1114,6 +1574,21 @@ namespace hgraph
             {
                 if (why != nullptr) { *why = "output type could not be resolved"; }
                 return false;
+            }
+
+            for (const std::size_t i : pending_consts)
+            {
+                const ParamPattern      &param  = impl.params[std::min(i, impl.params.size() - 1)];
+                const ValueTypeMetaData *schema = args[i].scalar_value.schema();
+                if (schema == nullptr || !scalar_lifts_as_const(param.ts, *schema, map))
+                {
+                    if (why != nullptr)
+                    {
+                        *why = fmt::format("scalar argument {} cannot be lifted to a const {}", i,
+                                           ts_pattern_to_string(param.ts));
+                    }
+                    return false;
+                }
             }
 
             if (impl.requires_predicate)
