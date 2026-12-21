@@ -269,8 +269,16 @@ namespace hgraph
                     // samples (hgraph#2163), so a window parameter accepts a
                     // dynamic list or variadic tuple of its element type and
                     // refuses a fixed-extent list here rather than at wiring.
-                    return value_schema->value_kind() == ValueTypeKind::List &&
-                           !value_schema->is_fixed_size() &&
+                    // A scalar fixes no window shape, so a ``TSWAny`` wildcard
+                    // cannot resolve a const target from one; and a window's
+                    // current value is checked atomically against its
+                    // immutable sample list, which has no conversion from
+                    // ``MutableList<T>`` storage. Both are refused here as
+                    // well (hgraph#2224). TSL and TSS current values accept
+                    // mutable list/set storage structurally, so they do not.
+                    return !pattern.any_window &&
+                           value_schema->value_kind() == ValueTypeKind::List &&
+                           !value_schema->is_fixed_size() && !value_schema->is_mutable() &&
                            scalar_pattern_match(pattern.scalar, value_schema->element_type, map);
                 case TypePattern::Kind::TSB:
                     if (value_schema->value_kind() != ValueTypeKind::Bundle ||
