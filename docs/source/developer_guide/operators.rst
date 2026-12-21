@@ -303,40 +303,32 @@ The check (``scalar_lifts_as_const``) asks ``auto_const_value_matches`` of the
 target the generated wiring will lift into, and publishes no name while the
 candidate is only being matched:
 
-- When every named ``TSB`` in the target is already registered, the exact
-  target is computed (structural parts are interned, named ones looked up) and
-  checked as ``wire_scalar_const`` checks it.
-- Interning a name is refused exactly as ``TypeRegistry::tsb(name, fields)``
-  refuses it. The name is the declared one, or, for a generic nominal origin,
-  the instantiation name ``origin[arg, ...]`` derived from the bound arguments
-  without registering it. A registered named ``TSB`` of that name must wrap the
-  same structural ``TSB`` (exact field identity, so a ``REF`` field is not the
-  same as its target). A registered named value ``Bundle`` must carry each
-  field's value schema, including a child ``TSB`` that is not registered yet:
-  that child's value is then the registered value ``Bundle`` of its own name,
-  or a new one. Either conflict makes the candidate step aside.
-- When the target would intern a new name, the field-wise form
-  (``scalar_lifts_into_pattern``) asks each position what current-value
+- A target that interns no name (no named, nominal or generic-nominal ``TSB``
+  anywhere in it) is resolved exactly. Only structural schemas are interned.
+  It is then checked as ``wire_scalar_const`` checks it.
+- A target that interns a name is checked field-wise
+  (``scalar_lifts_into_pattern``). Each position asks what current-value
   compatibility of the resolved target would ask. A ``TSB`` is compared field
   by field, and a ``TSD`` compares its key with the supplied key once storage
   is stripped. A fixed ``Tuple[Int, Int]`` key therefore does not lift into a
   ``TSD`` whose ``HomogeneousTuple<T>`` key resolves to ``tuple[Int, ...]``.
-  The generated wiring must also be able to construct a nominal origin:
-  every argument of a generic or projected origin is bound. That is asked
-  without running the origin's generated resolver, which would register the
-  instantiation while the candidate is only being matched.
+  The bindings must also be able to construct a nominal origin: every argument
+  of a generic or projected origin is bound. That is asked without running the
+  origin's generated resolver, which would register the instantiation.
+  Arguments are bound only by the candidate's patterns (fields, other inputs,
+  resolvers), never read back from the scalar's nominal metadata. A
+  ``NominalTSB<Tag<U>, ...>`` whose fields do not mention ``U`` steps aside
+  even for a ``Tag[Int]`` scalar. Separate instantiations of one origin stay
+  independent (GEN-1.3): ``PairBox<X>`` and ``PairBox<Y>`` inputs accept
+  ``PairBox[Int]`` and ``PairBox[Float]``, while two ``PairBox<X>`` inputs must
+  agree on ``X``.
 
-A generic nominal ``TSB`` (``NominalTSB<Tag<U>, ...>``) takes its origin's
-arguments from a scalar of that origin. The structural match binds each of
-the origin's argument patterns against the ``Tag[Int]`` scalar's nominal
-arguments, so the generated wiring can build ``Tag[Int]`` even when no field
-mentions ``U``. Only the argument variables bind. The origin's whole-bundle
-variable is shared by every input of that origin, and binding it would equate
-independent instantiations (GEN-1.3). So ``PairBox<X>`` and ``PairBox<Y>``
-inputs accept ``PairBox[Int]`` and ``PairBox[Float]``, while two
-``PairBox<X>`` inputs must agree on ``X``. A scalar of another or no nominal
-origin still matches field by field. When no field binds the arguments, it has
-no constructible target and the candidate steps aside.
+Matching does not predict whether the wiring can *intern* the names of a target
+that interns names. ``TypeRegistry`` refuses a name already registered with
+another schema, and the generated wiring resolves a fixed input's target the
+same way for a port as for a scalar (``wiring_input_ref``). Predicting that
+belongs to one registry-owned, non-publishing probe shared by matching and
+wiring, not to a copy of the registry's rules in the matcher (hgraph#2251).
 
 Leaves (``TS``, ``TSS``, ``TSW``, ``SIGNAL``) resolve to their structural
 schemas. Consequently a ``MutableList<T>`` or ``MutableSet<T>`` does not match an
