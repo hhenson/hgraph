@@ -967,17 +967,27 @@ namespace wake_2252
         int              stops{0};
         DateTime         failure_at{MIN_ST + MIN_TD};
         std::string      failure_node{"wake_quote"};
+
+        // A legacy NodeError the outer capture published (hgraph#2253).
+        struct Legacy
+        {
+            std::string signature_name;
+            std::string label;
+            std::string wiring_path;
+            std::string error_msg;
+            DateTime    at{MIN_DT};
+        };
+        std::vector<Legacy> legacy;
     };
 
     inline Trace trace;
 
-    inline void reset(int depth, DateTime failure_at = MIN_ST + MIN_TD)
+    // The failing node is wake_quote at every depth, including a failure
+    // inside an uncaptured nested_ (hgraph#2253).
+    inline void reset(int /*depth*/, DateTime failure_at = MIN_ST + MIN_TD)
     {
         trace = {};
         trace.failure_at = failure_at;
-        // A failure inside an uncaptured nested_ is attributed to its host
-        // node, not to the node that raised it (hgraph#2253).
-        if (depth < 0) { trace.failure_node = "wake_fail_inside_g"; }
     }
 
     [[nodiscard]] inline Int offset_of(DateTime when) { return (when - MIN_ST) / MIN_TD; }
@@ -1153,6 +1163,8 @@ namespace wake_2252
                 CAPTURE(diagnostic.context->node);
                 CHECK(diagnostic.message == "quote divides by zero");
                 CHECK(diagnostic.context->node.find(trace.failure_node) != std::string::npos);
+                // Never the host of the failed graph (hgraph#2253).
+                if (!trace.failure_node.empty()) { CHECK(diagnostic.context->node.find("_g@") == std::string::npos); }
                 CHECK(diagnostic.context->phase == "evaluate");
                 if (trace.failure_at != MAX_DT) { CHECK(diagnostic.context->evaluation_time == trace.failure_at); }
                 out.set(Int{-1});
@@ -1170,6 +1182,40 @@ namespace wake_2252
             auto result = try_except_<CapturedG<Later, Independent, Depth>>(
                 w, ErrorCaptureOptions{.canonical_errors = true}, x);
             return wire<Report>(w, result.template as<CanonicalResult>());
+        }
+    };
+
+    // The legacy capture of the same failure: the NodeError names the node
+    // that raised, with its message, at the failure tick (hgraph#2253).
+    struct LegacyReport
+    {
+        static constexpr auto name = "wake_legacy_report";
+        static void eval(In<"result", Result, InputValidity::Unchecked> r, NodeScheduler scheduler, Out<TS<Int>> out)
+        {
+            auto value = r.template field<"out">();
+            auto exception = r.template field<"exception">();
+            if (exception.modified())
+            {
+                const auto error = exception.base().value().as_bundle();
+                trace.legacy.push_back({std::string{error.at("signature_name").template checked_as<Str>()},
+                                        std::string{error.at("label").template checked_as<Str>()},
+                                        std::string{error.at("wiring_path").template checked_as<Str>()},
+                                        std::string{error.at("error_msg").template checked_as<Str>()},
+                                        scheduler.now()});
+                out.set(Int{-1});
+            }
+            else if (value.modified()) { out.set(value.value()); }
+        }
+    };
+
+    template <LaterWake Later, bool Independent, int Depth>
+    struct LegacyOuterG
+    {
+        static constexpr auto name = "wake_legacy_outer_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            auto result = try_except_<CapturedG<Later, Independent, Depth>>(w, x);
+            return wire<LegacyReport>(w, result.template as<Result>());
         }
     };
 
@@ -1844,6 +1890,37 @@ TEST_CASE("error handling: a captured failure keeps a skipped nested child's lat
     cancelled.template operator()<1>();
     cancelled.template operator()<2>();
     cancelled.template operator()<3>();
+}
+
+TEST_CASE("error handling: a legacy capture names the node that raised, at any nested depth (hgraph#2253)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using wake_2252::LaterWake;
+    using wake_2252::trace;
+
+    stdlib::register_standard_operators();
+    const auto input = values<Int>(2, 0);
+    const auto run = [&]<int Depth>() {
+        CAPTURE(Depth);
+        wake_2252::reset(Depth);
+        // Depth 0 is the direct-child control; -1 fails inside an uncaptured nested_.
+        CHECK_OUTPUT((eval_node<wake_2252::LegacyOuterG<LaterWake::Keep, false, Depth>>(input)),
+                     values<Int>(none, -1, none, 61));
+        REQUIRE(trace.legacy.size() == 1);
+        const auto &error = trace.legacy.front();
+        CHECK(error.signature_name == "wake_quote");
+        CHECK(error.wiring_path.find("wake_quote") != std::string::npos);
+        CHECK(error.error_msg == "quote divides by zero");
+        CHECK(error.at == MIN_ST + MIN_TD);
+        // The #2252 wake assertions hold: one start and stop, the 3us wake kept.
+        CHECK(trace.starts == 1);
+        CHECK(trace.stops == 1);
+        CHECK(trace.reminder == std::vector<Int>{0, 3});
+    };
+    run.template operator()<0>();
+    run.template operator()<-1>();
+    run.template operator()<2>();
 }
 
 TEST_CASE("error handling: a captured failure between a nested child's deadlines keeps both (hgraph#2252)")
