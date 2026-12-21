@@ -305,8 +305,12 @@ namespace hgraph
                     // A scalar of the generic nominal origin itself supplies
                     // the origin's arguments (hgraph#2242), which the
                     // generated wiring needs to construct the target even
-                    // when no field mentions them. A scalar of another or no
-                    // nominal origin matches field-wise, as before.
+                    // when no field mentions them. Only the argument
+                    // patterns bind, each against its own variables: the
+                    // origin's whole-bundle variable is shared by every
+                    // input of that origin, and binding it would equate
+                    // independent instantiations (GEN-1.3). A scalar of
+                    // another or no nominal origin matches field-wise.
                     if (generic_nominal_tsb(pattern))
                     {
                         const std::string_view origin = pattern.scalar.bundle_origin;
@@ -314,7 +318,15 @@ namespace hgraph
                         if (actual.size() > origin.size() && actual.starts_with(origin) &&
                             actual[origin.size()] == '[')
                         {
-                            return scalar_pattern_match(pattern.scalar, value_schema, map);
+                            const auto &arguments = value_schema->bundle_generic_arguments();
+                            if (arguments.size() != pattern.scalar.children.size()) { return false; }
+                            for (std::size_t i = 0; i < arguments.size(); ++i)
+                            {
+                                if (!scalar_pattern_match(pattern.scalar.children[i], arguments[i], map))
+                                {
+                                    return false;
+                                }
+                            }
                         }
                     }
                     return true;
@@ -382,16 +394,47 @@ namespace hgraph
             return value_schema_matches_ts_pattern(pattern, value.schema(), map);
         }
 
-        /** The nominal origin a projected nominal TSB resolves to, or null
-            when the bindings cannot construct it. The generated resolver
-            throws on an unbound argument; that is a candidate mismatch. */
-        [[nodiscard]] const ValueTypeMetaData *projected_nominal_origin(const TypePattern &pattern,
-                                                                        const ResolutionMap &map) noexcept
+        /** The qualified name the generated wiring gives the instantiation
+            of a generic nominal origin under ``map``
+            (``origin[arg, ...]``, as ``scalar_resolver<NominalBundle<...>>``
+            forms it), without registering it; empty when an argument is
+            unbound. */
+        [[nodiscard]] std::string generic_nominal_name(const ScalarPattern &origin, const ResolutionMap &map)
         {
-            if (const auto *origin = scalar_pattern_resolve(pattern.scalar, map)) { return origin; }
-            if (pattern.nominal_origin_resolver == nullptr) { return nullptr; }
-            return fallback_on_exception(static_cast<const ValueTypeMetaData *>(nullptr),
-                                         [&] { return pattern.nominal_origin_resolver(map); });
+            std::string name{origin.bundle_origin};
+            name += '[';
+            for (std::size_t i = 0; i < origin.children.size(); ++i)
+            {
+                const ValueTypeMetaData *argument = scalar_pattern_resolve(origin.children[i], map);
+                if (argument == nullptr) { return {}; }
+                if (i != 0) { name += ", "; }
+                name += argument->name();
+            }
+            name += ']';
+            return name;
+        }
+
+        /** Whether the bindings can construct a nominal origin, asked
+            without running its (registering) generated resolver: a
+            concrete or bound origin, or a generic origin whose arguments
+            are all bound. */
+        [[nodiscard]] bool nominal_origin_constructible(const ScalarPattern &origin, const ResolutionMap &map)
+        {
+            if (scalar_pattern_resolve(origin, map) != nullptr) { return true; }
+            return origin.kind == ScalarPattern::Kind::Bundle && !origin.bundle_origin.empty() &&
+                   std::ranges::all_of(origin.children, [&](const ScalarPattern &argument) {
+                       return scalar_pattern_resolve(argument, map) != nullptr;
+                   });
+        }
+
+        /** The name a named TSB pattern interns, without registering it:
+            the declared name, or a generic origin's instantiation name;
+            empty for a structural TSB or an unbound generic argument. */
+        [[nodiscard]] std::string interned_tsb_name(const TypePattern &pattern, const ResolutionMap &map)
+        {
+            if (pattern.kind != TypePattern::Kind::TSB || pattern.schema_var || pattern.nominal_projected) { return {}; }
+            if (generic_nominal_tsb(pattern)) { return generic_nominal_name(pattern.scalar, map); }
+            return pattern.named_bundle ? pattern.bundle_name : std::string{};
         }
 
         /** The exact target the generated wiring interns for ``pattern``,
@@ -424,31 +467,57 @@ namespace hgraph
                         fresh = fresh || child == nullptr;
                         fields.emplace_back(pattern.field_names[i], child);
                     }
-                    std::string_view name;
-                    if (generic_nominal_tsb(pattern))
-                    {
-                        const auto *origin = scalar_pattern_resolve(pattern.scalar, map);
-                        if (origin == nullptr) { return nullptr; }
-                        name = origin->name();
-                    }
-                    else if (pattern.named_bundle) { name = pattern.bundle_name; }
-                    if (name.empty()) { return fresh ? nullptr : registry.un_named_tsb(fields); }
-                    const auto *registered = registry.named_tsb(name);
-                    if (fresh)
+                    const bool        named = generic_nominal_tsb(pattern) || pattern.named_bundle;
+                    const std::string name  = interned_tsb_name(pattern, map);
+                    if (!named) { return fresh ? nullptr : registry.un_named_tsb(fields); }
+                    // An unbound generic argument: no target; the field-wise
+                    // check refuses it.
+                    if (name.empty()) { return nullptr; }
+
+                    if (const auto *registered = registry.named_tsb(name))
                     {
                         // A registered name cannot already wrap a child
                         // schema that is not registered yet.
-                        conflict = registered != nullptr;
-                        return nullptr;
-                    }
-                    const auto *un_named = registry.un_named_tsb(fields);
-                    if (registered != nullptr)
-                    {
-                        conflict = registered->wrapped_un_named_tsb() != un_named;
+                        conflict = fresh || registered->wrapped_un_named_tsb() != registry.un_named_tsb(fields);
                         return conflict ? nullptr : registered;
                     }
-                    const auto *value_bundle = registry.named_bundle(name);
-                    conflict = value_bundle != nullptr && value_bundle->wrapped_un_named != un_named->value_schema;
+                    if (const auto *value_bundle = registry.named_bundle(name))
+                    {
+                        // Registration builds the named value Bundle from
+                        // the fields' value schemas; a registered one must
+                        // carry exactly those, even while a child TSB is
+                        // not registered yet (its value Bundle is then the
+                        // registered one of its own name, or a new one).
+                        const auto *shape = value_bundle->wrapped_un_named != nullptr ? value_bundle->wrapped_un_named
+                                                                                      : value_bundle;
+                        if (shape->field_count != fields.size())
+                        {
+                            conflict = true;
+                            return nullptr;
+                        }
+                        for (std::size_t i = 0; i < fields.size(); ++i)
+                        {
+                            const ValueFieldMetaData &field = shape->fields[i];
+                            if (field.name == nullptr || fields[i].first != field.name)
+                            {
+                                conflict = true;
+                                return nullptr;
+                            }
+                            const ValueTypeMetaData *value = nullptr;
+                            if (fields[i].second != nullptr) { value = fields[i].second->value_schema; }
+                            else if (const std::string child = interned_tsb_name(pattern.children[i], map);
+                                     !child.empty())
+                            {
+                                value = registry.named_bundle(child);
+                            }
+                            else { continue; }   // a structural child not resolvable here
+                            if (value != field.type)
+                            {
+                                conflict = true;
+                                return nullptr;
+                            }
+                        }
+                    }
                     return nullptr;
                 }
                 case TypePattern::Kind::TSL:
@@ -552,7 +621,7 @@ namespace hgraph
                             return scalar_pattern_resolve(argument, map) != nullptr;
                         });
                     }
-                    if (pattern.nominal_projected) { return projected_nominal_origin(pattern, map) != nullptr; }
+                    if (pattern.nominal_projected) { return nominal_origin_constructible(pattern.scalar, map); }
                     return true;
                 }
             }

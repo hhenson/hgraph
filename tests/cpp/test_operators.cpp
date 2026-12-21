@@ -1873,6 +1873,63 @@ namespace
         }
     };
 
+    // Two generic nominal inputs of one origin: independent (X, Y) or
+    // repeated (X, X) arguments.
+    template <typename A>
+    using PairBox2242 = NominalBundle<"tests.hgraph2242", "PairBox", false, BundleParents<>, BundleArguments<A>,
+                                      Field<"a", A>>;
+    template <fixed_string V>
+    using PairBox2242TS = NominalTSB<PairBox2242<ScalarVar<V>>, Field<"a", TS<ScalarVar<V>>>>;
+
+    struct pair_2242_ : Operator<"hgraph2242_pair", In<"lhs", TsVar<"L">>, In<"rhs", TsVar<"R">>, Out<TS<Int>>>
+    {
+    };
+    struct pair_2242_independent
+    {
+        static constexpr auto name = "pair_2242_independent";
+        static void eval(In<"lhs", PairBox2242TS<"X">>, In<"rhs", PairBox2242TS<"Y">>, Out<TS<Int>> out)
+        {
+            out.set(Int{1});
+        }
+    };
+    struct pair_same_2242_ : Operator<"hgraph2242_pair_same", In<"lhs", TsVar<"L">>, In<"rhs", TsVar<"R">>, Out<TS<Int>>>
+    {
+    };
+    struct pair_2242_repeated
+    {
+        static constexpr auto name = "pair_2242_repeated";
+        static void eval(In<"lhs", PairBox2242TS<"X">>, In<"rhs", PairBox2242TS<"X">>, Out<TS<Int>> out)
+        {
+            out.set(Int{1});
+        }
+    };
+    struct pair_2242_fallback
+    {
+        static constexpr auto name = "pair_2242_fallback";
+        static void eval(In<"lhs", TsVar<"L">>, In<"rhs", TsVar<"R">>, Out<TS<Int>> out) { out.set(Int{2}); }
+    };
+
+    // A projected nominal TSB over a generic origin, vetoed by requires_.
+    using HeldBox2242 = NominalBundle<"tests.hgraph2242", "HeldBox", false, BundleParents<>,
+                                      BundleArguments<ScalarVar<"T">>, Field<"a", ScalarVar<"T">>>;
+    using HeldBox2242Value = HeldNominalBundle<HeldBox2242, BundleParents<>, Field<"a", TS<ScalarVar<"T">>>>;
+    using HeldBox2242TS = NominalTSB<HeldBox2242Value, Field<"a", TS<ScalarVar<"T">>>>;
+
+    struct held_2242_ : Operator<"hgraph2242_held", In<"held", TsVar<"S">>, Out<TS<Int>>>
+    {
+    };
+    struct held_2242_vetoed
+    {
+        static constexpr auto name = "held_2242_vetoed";
+        static bool requires_(const ResolutionMap &) { return false; }
+        static void eval(In<"held", HeldBox2242TS>, Out<TS<Int>> out) { out.set(Int{1}); }
+    };
+    struct held_2242_fallback
+    {
+        static constexpr auto name = "held_2242_fallback";
+        static void eval(In<"held", TsVar<"S">>, Out<TS<Int>> out) { out.set(Int{2}); }
+    };
+
     [[nodiscard]] WiringArg auto_const_arg(Value value)
     {
         WiringArg arg;
@@ -2193,6 +2250,107 @@ TEST_CASE("operators: a TSD auto-const target compares its keys without storage"
     CHECK(kind_for("runtime_tsd_key_auto_const", fixed) == TypePattern::Kind::Var);
     CHECK(kind_for("runtime_tsb_tsd_key_auto_const", in_bundle(variadic_map, variadic)) == TypePattern::Kind::TSB);
     CHECK(kind_for("runtime_tsb_tsd_key_auto_const", in_bundle(fixed_map, fixed)) == TypePattern::Kind::Var);
+}
+
+TEST_CASE("operators: generic nominal inputs of one origin bind their arguments independently",
+          "[operators][hgraph#2242]")
+{
+    // Each input binds its own origin arguments from its scalar; separate
+    // instantiations of one origin are not equated (GEN-1.3), while a
+    // repeated variable still has to agree.
+    register_overload<pair_2242_, pair_2242_independent>();
+    register_overload<pair_2242_, pair_2242_fallback>();
+    register_overload<pair_same_2242_, pair_2242_repeated>();
+    register_overload<pair_same_2242_, pair_2242_fallback>();
+    const auto box = [](const ValueTypeMetaData *meta, Value value) {
+        REQUIRE(meta != nullptr);
+        return auto_const_bundle_of(meta, "a", value);
+    };
+    const Value int_box   = box(value_schema_descriptor<PairBox2242<Int>>::value_meta(), Value{Int{1}});
+    const Value float_box = box(value_schema_descriptor<PairBox2242<Float>>::value_meta(), Value{Float{1.0}});
+
+    CHECK_OUTPUT(eval_node<pair_2242_>(int_box, float_box), values<Int>(1));
+    CHECK_OUTPUT(eval_node<pair_2242_>(int_box, int_box), values<Int>(1));
+    CHECK_OUTPUT(eval_node<pair_same_2242_>(int_box, int_box), values<Int>(1));
+    CHECK_OUTPUT(eval_node<pair_same_2242_>(int_box, float_box), values<Int>(2));
+}
+
+TEST_CASE("operators: a generic nominal TSB target must match its registered instantiation name",
+          "[operators][hgraph#2242]")
+{
+    // The fields bind T from a structural scalar; the instantiation name the
+    // generated wiring interns is derived from T without registering it, and
+    // a registered TSB of that name with other fields steps aside.
+    auto             &registry = TypeRegistry::instance();
+    const std::string name     = fmt::format("tests.hgraph2242::PairBox[{}]", scalar_type<Bool>()->name());
+    REQUIRE(registry.named_tsb(name) == nullptr);
+    REQUIRE(registry.tsb(name, {{"a", registry.ref(ts_type<TS<Bool>>())}}) != nullptr);
+    register_overload<pair_2242_, pair_2242_independent>();
+    register_overload<pair_2242_, pair_2242_fallback>();
+    const Value structural = auto_const_bundle_of(registry.un_named_bundle({{"a", scalar_type<Bool>()}}), "a",
+                                                  Value{Bool{true}});
+    CHECK_OUTPUT(eval_node<pair_2242_>(structural, structural), values<Int>(2));
+}
+
+TEST_CASE("operators: a rejected projected nominal candidate publishes no name", "[operators][hgraph#2242]")
+{
+    // Constructibility of the projected origin is asked without running its
+    // registering resolver, so a candidate the requires predicate vetoes
+    // leaves HeldBox[int] free for a later plain named TSB of that name.
+    auto             &registry = TypeRegistry::instance();
+    const std::string name     = fmt::format("tests.hgraph2242::HeldBox[{}]", scalar_type<Int>()->name());
+    register_overload<held_2242_, held_2242_vetoed>();
+    register_overload<held_2242_, held_2242_fallback>();
+    const Value int_held =
+        auto_const_bundle_of(registry.un_named_bundle({{"a", scalar_type<Int>()}}), "a", Value{Int{1}});
+    CHECK_OUTPUT(eval_node<held_2242_>(int_held), values<Int>(2));
+    CHECK(registry.named_bundle(name) == nullptr);
+    CHECK(registry.named_tsb(name) == nullptr);
+
+    constexpr std::string_view later = "runtime_held_name_later";
+    register_auto_const_inputs(later, {TypePattern::tsb({"a"}, {TypePattern::ts(ScalarPattern::var("T"))}, name, true)});
+    register_auto_const_inputs(later, {TypePattern::var("S")});
+    const Value float_held =
+        auto_const_bundle_of(registry.un_named_bundle({{"a", scalar_type<Float>()}}), "a", Value{Float{1.0}});
+    const auto call = resolve_auto_const(later, {auto_const_arg(float_held)});
+    REQUIRE(call.impl != nullptr);
+    CHECK(call.impl->params.front().ts.kind == TypePattern::Kind::TSB);
+    check_wires_as_const(call, float_held);
+}
+
+TEST_CASE("operators: a named TSB target checks its registered value Bundle before its children register",
+          "[operators][hgraph#2242]")
+{
+    // Only Outer's value Bundle is registered, with another field type, and
+    // Inner is free: registration would refuse Outer, so the candidate steps
+    // aside. When both value Bundles exist and match, neither TSB being
+    // registered, the candidate wins and wires.
+    auto       &registry = TypeRegistry::instance();
+    const auto *int_meta = scalar_type<Int>();
+    const auto  nested   = [](const std::string &outer, const std::string &inner) {
+        return TypePattern::tsb({"inner"}, {TypePattern::tsb({"a"}, {TypePattern::ts(ScalarPattern::var("T"))}, inner, true)},
+                                outer, true);
+    };
+    const auto *inner_meta = registry.un_named_bundle({{"a", int_meta}});
+    const Value inner      = auto_const_bundle_of(inner_meta, "a", Value{Int{1}});
+    const Value outer      = auto_const_bundle_of(registry.un_named_bundle({{"inner", inner_meta}}), "inner", inner);
+
+    REQUIRE(registry.bundle("Hgraph2242Outer", {{"inner", scalar_type<Float>()}}) != nullptr);
+    register_auto_const_inputs("runtime_outer_value_conflict", {nested("Hgraph2242Outer", "Hgraph2242Inner")});
+    register_auto_const_inputs("runtime_outer_value_conflict", {TypePattern::var("S")});
+    const auto conflict = resolve_auto_const("runtime_outer_value_conflict", {auto_const_arg(outer)});
+    REQUIRE(conflict.impl != nullptr);
+    CHECK(conflict.impl->params.front().ts.kind == TypePattern::Kind::Var);
+    check_wires_as_const(conflict, outer);
+
+    const auto *inner_bundle = registry.bundle("Hgraph2242InnerOk", {{"a", int_meta}});
+    REQUIRE(registry.bundle("Hgraph2242OuterOk", {{"inner", inner_bundle}}) != nullptr);
+    register_auto_const_inputs("runtime_outer_value_ok", {nested("Hgraph2242OuterOk", "Hgraph2242InnerOk")});
+    register_auto_const_inputs("runtime_outer_value_ok", {TypePattern::var("S")});
+    const auto ok = resolve_auto_const("runtime_outer_value_ok", {auto_const_arg(outer)});
+    REQUIRE(ok.impl != nullptr);
+    CHECK(ok.impl->params.front().ts.kind == TypePattern::Kind::TSB);
+    check_wires_as_const(ok, outer);
 }
 
 TEST_CASE("operators: a later port can bind the target an auto-const scalar lifts into",

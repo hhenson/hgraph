@@ -307,10 +307,14 @@ candidate is only being matched:
   target is computed (structural parts are interned, named ones looked up) and
   checked as ``wire_scalar_const`` checks it.
 - Interning a name is refused exactly as ``TypeRegistry::tsb(name, fields)``
-  refuses it. A registered named ``TSB`` of that name must wrap the same
-  structural ``TSB`` (exact field identity, so a ``REF`` field is not the same
-  as its target), and a registered named value ``Bundle`` must wrap the same
-  value bundle. Either conflict makes the candidate step aside.
+  refuses it. The name is the declared one, or, for a generic nominal origin,
+  the instantiation name ``origin[arg, ...]`` derived from the bound arguments
+  without registering it. A registered named ``TSB`` of that name must wrap the
+  same structural ``TSB`` (exact field identity, so a ``REF`` field is not the
+  same as its target). A registered named value ``Bundle`` must carry each
+  field's value schema, including a child ``TSB`` that is not registered yet:
+  that child's value is then the registered value ``Bundle`` of its own name,
+  or a new one. Either conflict makes the candidate step aside.
 - When the target would intern a new name, the field-wise form
   (``scalar_lifts_into_pattern``) asks each position what current-value
   compatibility of the resolved target would ask. A ``TSB`` is compared field
@@ -318,14 +322,21 @@ candidate is only being matched:
   is stripped. A fixed ``Tuple[Int, Int]`` key therefore does not lift into a
   ``TSD`` whose ``HomogeneousTuple<T>`` key resolves to ``tuple[Int, ...]``.
   The generated wiring must also be able to construct a nominal origin:
-  every argument of a generic origin bound, and a projected origin resolvable.
+  every argument of a generic or projected origin is bound. That is asked
+  without running the origin's generated resolver, which would register the
+  instantiation while the candidate is only being matched.
 
 A generic nominal ``TSB`` (``NominalTSB<Tag<U>, ...>``) takes its origin's
-arguments from a scalar of that origin. The structural match binds ``U`` from
-a ``Tag[Int]`` scalar's nominal metadata, so the generated wiring can build
-``Tag[Int]`` even when no field mentions ``U``. A scalar of another or no
-nominal origin still matches field by field. When no field binds the
-arguments, it has no constructible target and the candidate steps aside.
+arguments from a scalar of that origin. The structural match binds each of
+the origin's argument patterns against the ``Tag[Int]`` scalar's nominal
+arguments, so the generated wiring can build ``Tag[Int]`` even when no field
+mentions ``U``. Only the argument variables bind. The origin's whole-bundle
+variable is shared by every input of that origin, and binding it would equate
+independent instantiations (GEN-1.3). So ``PairBox<X>`` and ``PairBox<Y>``
+inputs accept ``PairBox[Int]`` and ``PairBox[Float]``, while two
+``PairBox<X>`` inputs must agree on ``X``. A scalar of another or no nominal
+origin still matches field by field. When no field binds the arguments, it has
+no constructible target and the candidate steps aside.
 
 Leaves (``TS``, ``TSS``, ``TSW``, ``SIGNAL``) resolve to their structural
 schemas. Consequently a ``MutableList<T>`` or ``MutableSet<T>`` does not match an
