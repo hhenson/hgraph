@@ -1322,27 +1322,41 @@ TEST_CASE("Nested writer TSS and TSD links follow their target's clock on generi
     f.require_published(t7);
 
     // A stale generic mark joins an open, cancelled window the same way. No
-    // observer sees the historical time.
+    // observer sees the historical time, and a later inverse pair in the
+    // window cannot cancel the mark.
+    const bool empty_mark = GENERATE(false, true);
+    CAPTURE(empty_mark);
     f.clear_wakes();
     f.step(t9, [&] {
         f.add(t9, f.eight);
         f.remove(t9, f.eight);
-        writer.view(t9).begin_mutation(t8).mark_modified();
+        auto mutation = writer.view(t9).begin_mutation(t8);
+        if (empty_mark) { mutation.mark_empty_delta(); }
+        else { mutation.mark_modified(); }
         f.require_published(t9);
         CHECK(std::ranges::find(f.target_wakes.times, t8) == f.target_wakes.times.end());
+        f.add(t9, f.eight);
+        f.remove(t9, f.eight);
+        f.require_published(t9);
     });
     f.require_published(t9);
     const auto at_window = [&](DateTime time) { return time == t9; };
     CHECK(std::ranges::all_of(f.target_wakes.times, at_window));
     CHECK(std::ranges::all_of(f.link_wakes.times, at_window));
-    // A deferring node delivers the target's one wake at the flush.
-    if (deferred) { CHECK(f.target_wakes.times == std::vector<DateTime>{t9}); }
+    // A deferring node delivers each output's one wake at the flush.
+    if (deferred) {
+        CHECK(f.target_wakes.times == std::vector<DateTime>{t9});
+        CHECK(f.link_wakes.times == std::vector<DateTime>{t9});
+    }
 }
 
-TEST_CASE("Nested writer invalidate after a cancelled first TSS or TSD write wakes nobody", "[forwarding]")
+TEST_CASE("Nested writer invalidate after a first TSS or TSD write wakes the link no more than its target",
+          "[forwarding]")
 {
-    // hgraph#2241 review: an unset collection written and invalidated in one
-    // evaluation publishes nothing (TIME-7). The link must not be stamped.
+    // hgraph#2241 review: an unset dictionary written and invalidated in one
+    // deferred evaluation publishes nothing (TIME-7), so the link must not be
+    // stamped. An unset set publishes that withdrawal: its clear hook always
+    // publishes, so each output wakes once.
     using namespace hgraph;
 
     auto &registry = TypeRegistry::instance();
@@ -1366,15 +1380,11 @@ TEST_CASE("Nested writer invalidate after a cancelled first TSS or TSD write wak
     });
     CHECK_FALSE(f.writer.view(t1).modified());
     CHECK_FALSE(f.node.output(t1).modified());
-    // Without deferral each write wakes observers as it lands. A deferring
-    // node withdraws a cancelled dictionary write before anyone wakes, and
-    // the link never wakes more often than its target.
+    // Without deferral each write wakes observers as it lands.
     if (deferred) {
-        CHECK(f.link_wakes.times.size() <= f.target_wakes.times.size());
-        if (!is_set) {
-            CHECK(f.target_wakes.times.empty());
-            CHECK(f.link_wakes.times.empty());
-        }
+        const auto expected = is_set ? std::vector<DateTime>{t1} : std::vector<DateTime>{};
+        CHECK(f.target_wakes.times == expected);
+        CHECK(f.link_wakes.times == expected);
     }
 }
 

@@ -622,7 +622,12 @@ void TSDataMutationView::mark_empty_delta() {
   const auto &table = ops();
   prepare_dict_generic_publication(*this, table, mutation_time_);
   auto &state = *table.mutable_tracking_impl(table.context, storage_.data());
-  state.last_empty_delta_time = mutation_time_;
+  // A stale mark on a collection has joined the newer open window above.
+  // Its explicit publication belongs to that window, so a later inverse
+  // pair cannot cancel it (hgraph#2241).
+  const bool collection = table.kind == TSTypeKind::TSS || table.kind == TSTypeKind::TSD;
+  state.last_empty_delta_time =
+      collection ? std::max(mutation_time_, state.last_modified_time) : mutation_time_;
   if (state.record_modified(mutation_time_)) {
     state.parent.notify_child_modified(mutation_time_);
   }

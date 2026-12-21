@@ -1639,11 +1639,15 @@ at once. It does not wait for the target's deferred notification. A
 generic mark first reconciles the collection's delta window, as a touch
 does. A mark at a new time opens a fresh window. A stale mark joins a newer
 open window at that window's time and never publishes the historical
-time. After an ``invalidate`` that publishes a withdrawal, the link records
-it at the cycle's time. The link and its mutation scope then read invalid,
-unmodified and never-modified (TS-7). A cancelled first write publishes
-nothing, so its ``invalidate`` leaves the link rewound and wakes no one
-(TIME-7). These rules implement hgraph#2241 and hgraph#2245. Forwarded
+time. A stale ``mark_empty_delta`` records its explicit publication at that
+window too, so a later inverse pair cannot cancel it. After an
+``invalidate`` that publishes a withdrawal, the link records it at the
+cycle's time. The link and its mutation scope then read invalid,
+unmodified and never-modified (TS-7). On a ``TSD``, a cancelled first write
+publishes nothing, so its ``invalidate`` in the same deferred evaluation
+leaves the link rewound and wakes no one (TIME-7). A ``TSS`` clear always
+publishes, so the same sequence on a set wakes the target and the link
+once each. These rules implement hgraph#2241 and hgraph#2245. Forwarded
 ``TSB`` and ``TSL`` links remain hgraph#2196.
 
 A TSS instance can be **owning** — a TSS output written by a node — or
