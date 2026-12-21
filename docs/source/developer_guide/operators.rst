@@ -412,10 +412,22 @@ resolver its generated wiring uses (``target_resolver``,
 - a graph ``VarIn`` with a concrete schema, for a tail scalar only
   (``target_resolved_for_ports`` is false: a tail port binds as supplied).
 
+A target the wiring resolves that no supplied argument maps to is recorded
+on the candidate instead (``OperatorImpl::bound_target_resolvers``): a static
+node's whole pack schema, ``Args<>`` (also with no tail arguments) or a typed
+or untyped ``Kwargs<>`` (also ``KeywordOnly``, whose pack has no
+``ParamPattern``), and each context input.
+
 Once the candidate's bindings are complete, after the default resolvers and
 deferred type arguments and before the auto-const checks and the ``requires``
-predicate, ``input_targets_intern`` runs those resolvers in argument order
-inside one registration probe (``TypeRegistry::probe``). The registry applies
+predicate, ``input_targets_intern`` runs those resolvers, per-argument in
+argument order and then the candidate's, inside one registration probe
+(``TypeRegistry::probe``). Where the wiring binds a source to the target
+(``adapt_source_for_input``: a supplied port, the pack aggregate, a context
+input) the probe dereferences the target too, as that does, so a refused
+``<name>_deref`` of a ``REF``-bearing target also makes the candidate step
+aside. An untyped ``Kwargs<>`` target that needs the supplied keywords to
+resolve is unbound at matching and left to the wiring. The registry applies
 the rules it applies at wiring and stages, rather than publishes, every name
 it would intern, so a later input sees an earlier input's names as it would
 at wiring. A refusal (``std::invalid_argument``) makes the candidate step

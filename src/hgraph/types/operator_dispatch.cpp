@@ -1087,32 +1087,48 @@ namespace hgraph
         [[nodiscard]] bool input_targets_intern(const OperatorImpl &impl, std::span<const WiringArg> args,
                                                 const ResolutionMap &map, std::string *why)
         {
-            if (impl.params.empty() ||
+            if (impl.bound_target_resolvers.empty() &&
                 std::ranges::none_of(impl.params, [](const ParamPattern &param) { return param.target_resolver != nullptr; }))
             {
                 return true;
             }
             std::optional<std::string> refusal;
             TypeRegistry &registry = TypeRegistry::instance();
+            // Resolve a target as the wiring does and, where the wiring binds
+            // a source to it (adapt_source_for_input), dereference it too:
+            // that interns a REF-bearing target's "<name>_deref". True when
+            // the registry refuses either, with ``refusal`` set.
+            const auto refused = [&](const auto &resolver, bool binds_source, std::string_view what) {
+                try
+                {
+                    const TSValueTypeMetaData *target = resolver(map);
+                    if (binds_source && target != nullptr) { static_cast<void>(registry.dereference(target)); }
+                }
+                catch (const std::invalid_argument &error)
+                {
+                    refusal = fmt::format("{} target cannot be registered: {}", what, error.what());
+                    return true;
+                }
+                catch (const std::exception &)
+                {
+                    // Not a refusal; the wiring decides.
+                }
+                return false;
+            };
             registry.probe([&] {
-                for (std::size_t i = 0; i < args.size(); ++i)
+                for (std::size_t i = 0; !impl.params.empty() && i < args.size(); ++i)
                 {
                     const ParamPattern &param = impl.params[std::min(i, impl.params.size() - 1)];
                     if (param.kind != ParamPattern::Kind::Input || param.target_resolver == nullptr) { continue; }
-                    if (args[i].kind == WiringArg::Kind::TimeSeries && !param.target_resolved_for_ports) { continue; }
-                    try
-                    {
-                        static_cast<void>(param.target_resolver(map));
-                    }
-                    catch (const std::invalid_argument &error)
-                    {
-                        refusal = fmt::format("input {} target cannot be registered: {}", i, error.what());
-                        return;
-                    }
-                    catch (const std::exception &)
-                    {
-                        // Not a refusal; the wiring decides.
-                    }
+                    const bool port = args[i].kind == WiringArg::Kind::TimeSeries;
+                    if (port && !param.target_resolved_for_ports) { continue; }
+                    // A schema-less port is the None default: an unwired input.
+                    const bool binds_source = port && args[i].port.schema != nullptr;
+                    if (refused(param.target_resolver, binds_source, fmt::format("input {}", i))) { return; }
+                }
+                for (const auto resolver : impl.bound_target_resolvers)
+                {
+                    if (refused(resolver, true, "pack or context input")) { return; }
                 }
             });
             if (!refusal.has_value()) { return true; }

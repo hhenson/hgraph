@@ -129,8 +129,10 @@ set of rules; the probe changes only where a result is kept:
   as the ``TimeSeriesReference`` value schema the first ``REF`` builds) is
   published with its name even inside a probe: the schema is its C++
   type's identity and its plan is bound as it is registered, so there is
-  nothing to stage. A name the probe staged for another schema still
-  refuses it.
+  nothing to stage. The memoized ``SIGNAL`` and ``JSON`` singletons are
+  published the same way, since a name staged for them would never be
+  registered again. A name the probe staged for another schema still
+  refuses any of them.
 - A probe table is keyed by everything its factory reads, so probing the
   same request again answers with the same staged schema, and memory grows
   only with the distinct requests probed. A schema registered after a

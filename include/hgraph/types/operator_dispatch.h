@@ -433,6 +433,13 @@ namespace hgraph
             and per-field schemas for positional and/or keyword pack modes. */
         bool                       has_node_pack_pattern{false};
         TypePattern                node_pack_pattern{};
+        /** Targets a native candidate's generated wiring resolves, and binds a
+            source to (so dereferences), that no supplied argument maps to: a
+            node pack's whole aggregate schema (``Args<>`` or ``Kwargs<>``,
+            with or without tail arguments) and each context input. Matching
+            runs them with the per-input ``ParamPattern::target_resolver``s
+            in one registration probe (hgraph#2251, ``operators.rst``). */
+        std::vector<const TSValueTypeMetaData *(*)(const ResolutionMap &)> bound_target_resolvers{};
         bool                       has_output{false};
         TypePattern                output{};
         /** Composition-backed implementations may establish output-only
@@ -2240,6 +2247,24 @@ namespace hgraph
         impl.params = operator_dispatch_detail::build_node_params<Impl>();
 
         using layout = operator_dispatch_detail::node_param_layout<Impl>;
+        // collect_node_inputs resolves each context input and the whole pack
+        // and adapts a source to it, whatever the call supplies.
+        [&]<std::size_t... I>(std::index_sequence<I...>) {
+            (
+                [&] {
+                    using P = std::tuple_element_t<I, typename layout::params_tuple>;
+                    if constexpr (static_node_detail::is_input_selector<P>::value)
+                    {
+                        if constexpr (call_args_detail::auto_context_param_v<P> ||
+                                      (layout::has_pack && I == layout::pack_index))
+                        {
+                            using schema = typename graph_wiring_detail::in_param_schema<P>::type;
+                            impl.bound_target_resolvers.push_back(&ts_resolver<schema>::resolve);
+                        }
+                    }
+                }(),
+                ...);
+        }(std::make_index_sequence<layout::total>{});
         static_assert(Cardinality.valid(), "operator pack cardinality has its maximum below its minimum");
         impl.variadic = layout::has_pack;
         impl.homogeneous_variadic =

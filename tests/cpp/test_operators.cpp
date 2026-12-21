@@ -13,6 +13,7 @@
 #include <hgraph/lib/std/operators/impl/conversion_impl.h>
 #include <hgraph/lib/std/value_util.h>
 #include <hgraph/runtime/runtime.h>
+#include <hgraph/types/context_wiring.h>
 #include <hgraph/types/graph_wiring.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/type_realization.h>
@@ -3551,12 +3552,79 @@ namespace
     // r32 finding 1: a losing candidate whose target holds a REF field.
     template <fixed_string Name>
     using RefNamed2251TS = TSB<Name, Field<"a", REF<TS<ScalarVar<"T">>>>>;
-    template <fixed_string Name>
+    template <fixed_string Name, bool Accept = false>
     struct ref_named_2251_node
     {
         static constexpr auto name = "ref_named_2251_node";
-        static bool requires_(const ResolutionMap &) { return false; }
+        static bool requires_(const ResolutionMap &) { return Accept; }
         static void eval(In<"v", RefNamed2251TS<Name>>, Out<TS<Int>> out) { out.set(Int{1}); }
+    };
+
+    // r31 finding 3: targets no supplied argument maps to.
+    struct kw_2251_ : Operator<"hgraph2251_kw", VarKwIn<"values">, Out<TS<Int>>>
+    {
+    };
+    struct kw_2251_node
+    {
+        static constexpr auto name = "kw_2251_node";
+        static void eval(In<"values", Kwargs<Field<"x", TSB<"hgraph2251KwN", Field<"a", TS<ScalarVar<"T">>>>>>>,
+                         Out<TS<Int>> out)
+        {
+            out.set(Int{1});
+        }
+    };
+    struct kw_2251_fallback
+    {
+        static constexpr auto name = "kw_2251_fallback";
+        static void eval(In<"values", Kwargs<Field<"x", TsVar<"S">>>>, Out<TS<Int>> out) { out.set(Int{2}); }
+    };
+    struct kw_port_2251_graph
+    {
+        static constexpr auto name = "kw_port_2251_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> a)
+        {
+            return wire<kw_2251_>(w, arg<"x">(stdlib::to_tsb<UnNamedTSB<Field<"a", TS<Int>>>>(w, a))).as<TS<Int>>();
+        }
+    };
+
+    struct empty_pack_2251_ : Operator<"hgraph2251_empty_pack", VarIn<"values", TsVar<"S">>, Out<TS<Int>>>
+    {
+    };
+    struct empty_pack_2251_node
+    {
+        static constexpr auto name = "empty_pack_2251_node";
+        static void eval(In<"values", Args<TSB<"hgraph2251EmptyN", Field<"a", TS<Int>>>>, InputValidity::Unchecked>,
+                         Out<TS<Int>> out)
+        {
+            out.set(Int{1});
+        }
+    };
+    struct empty_pack_2251_fallback
+    {
+        static constexpr auto name = "empty_pack_2251_fallback";
+        static void eval(In<"values", Args<TS<Int>>, InputValidity::Unchecked>, Out<TS<Int>> out) { out.set(Int{2}); }
+    };
+
+    struct ctx_2251_ : Operator<"hgraph2251_ctx", In<"v", TsVar<"S">>, Out<TS<Int>>>
+    {
+    };
+    struct ctx_2251_node
+    {
+        static constexpr auto name = "ctx_2251_node";
+        static void eval(In<"v", TS<Int>>, Context<"ctx2251", TSB<"hgraph2251CtxN", Field<"a", TS<Int>>>>,
+                         Out<TS<Int>> out)
+        {
+            out.set(Int{1});
+        }
+    };
+    struct ctx_2251_graph
+    {
+        static constexpr auto name = "ctx_2251_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> a)
+        {
+            context::scope<"ctx2251"> ctx{w, stdlib::to_tsb<UnNamedTSB<Field<"a", TS<Int>>>>(w, a)};
+            return wire<ctx_2251_>(w, a).as<TS<Int>>();
+        }
     };
 }  // namespace
 
@@ -3580,6 +3648,73 @@ TEST_CASE("operators: a losing candidate with a REF field publishes no dereferen
     const TSValueTypeMetaData *dereferenced = nullptr;
     CHECK_NOTHROW(dereferenced = registry.dereference(later));
     CHECK(registry.named_tsb("hgraph2251RefLosingX_deref") == dereferenced);
+}
+
+TEST_CASE("operators: the first SIGNAL built in a registration probe publishes its name", "[operators][hgraph#2251]")
+{
+    // r31 finding 1: the memoized SIGNAL kept a staged alias the probe forgot.
+    auto &registry = TypeRegistry::instance();
+    REQUIRE(registry.time_series_type("SIGNAL") == nullptr);
+    const auto *signal = registry.probe([&] { return registry.signal(); });
+    REQUIRE(signal != nullptr);
+    CHECK(registry.time_series_type("SIGNAL") == signal);
+    CHECK(registry.signal() == signal);
+}
+
+TEST_CASE("operators: a REF field's dereferenced name the registry refuses: the port falls back",
+          "[operators][hgraph#2251]")
+{
+    // r31 finding 2: the target interns, its "<name>_deref" does not, and
+    // binding the port dereferences it.
+    auto &registry = TypeRegistry::instance();
+
+    constexpr fixed_string name{"hgraph2251RefDerefX"};
+    register_overload<named_2251_<name>, ref_named_2251_node<name, true>>();
+    register_overload<named_2251_<name>, single_v_2242_fallback>();
+    REQUIRE(registry.tsb("hgraph2251RefDerefX_deref", {{"a", ts_type<TS<Float>>()}}) != nullptr);
+    CHECK_OUTPUT((eval_node<port_2251_graph<named_2251_<name>, Int>>(values<Int>(3))), values<Int>(2));
+    CHECK(registry.named_tsb("hgraph2251RefDerefX") == nullptr);
+}
+
+TEST_CASE("operators: a pack or context target the registry refuses: a typed Kwargs<> pack",
+          "[operators][hgraph#2251]")
+{
+    auto &registry = TypeRegistry::instance();
+    register_overload<kw_2251_, kw_2251_node, OperatorNodePack::KeywordOnly>();
+    register_overload<kw_2251_, kw_2251_fallback, OperatorNodePack::KeywordOnly>();
+    REQUIRE(registry.tsb("hgraph2251KwN", {{"a", ts_type<TS<Float>>()}}) != nullptr);
+    CHECK_OUTPUT(eval_node<kw_port_2251_graph>(values<Int>(3)), values<Int>(2));
+}
+
+TEST_CASE("operators: a pack or context target the registry refuses: a typed Kwargs<> pack with a free name",
+          "[operators][hgraph#2251]")
+{
+    register_overload<kw_2251_, kw_2251_node, OperatorNodePack::KeywordOnly>();
+    register_overload<kw_2251_, kw_2251_fallback, OperatorNodePack::KeywordOnly>();
+    CHECK_OUTPUT(eval_node<kw_port_2251_graph>(values<Int>(3)), values<Int>(1));
+    CHECK(TypeRegistry::instance().named_tsb("hgraph2251KwN") != nullptr);
+}
+
+TEST_CASE("operators: a pack or context target the registry refuses: an Args<> pack with no tail arguments",
+          "[operators][hgraph#2251]")
+{
+    auto &registry = TypeRegistry::instance();
+    register_overload<empty_pack_2251_, empty_pack_2251_node>();
+    register_overload<empty_pack_2251_, empty_pack_2251_fallback>();
+    REQUIRE(registry.tsb("hgraph2251EmptyN", {{"a", ts_type<TS<Float>>()}}) != nullptr);
+    Wiring                       wiring;
+    const std::vector<WiringArg> args;
+    CHECK_NOTHROW(wire_operator(wiring, "hgraph2251_empty_pack", std::span<const WiringArg>{args}, true));
+    CHECK(registry.named_tsb("hgraph2251EmptyN")->fields()[0].type == ts_type<TS<Float>>());
+}
+
+TEST_CASE("operators: a pack or context target the registry refuses: a context input", "[operators][hgraph#2251]")
+{
+    auto &registry = TypeRegistry::instance();
+    register_overload<ctx_2251_, ctx_2251_node>();
+    register_overload<ctx_2251_, single_v_2242_fallback>();
+    REQUIRE(registry.tsb("hgraph2251CtxN", {{"a", ts_type<TS<Float>>()}}) != nullptr);
+    CHECK_OUTPUT(eval_node<ctx_2251_graph>(values<Int>(3)), values<Int>(2));
 }
 
 TEST_CASE("operators: a named input name the registry refuses: a TSB registered with a REF field",

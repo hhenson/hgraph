@@ -457,14 +457,20 @@ namespace hgraph
          * (hgraph#2251). Inside a probe every factory applies exactly the
          * rules it applies outside one, and refuses what it would refuse
          * there with the same ``std::invalid_argument``, but publishes no
-         * name: a named ``Bundle``, named ``TSB`` or projected ``Bundle``
-         * the probe creates lives in a probe table that ``value_type``,
+         * name it can stage: a named ``Bundle``, named ``TSB`` or projected
+         * ``Bundle`` the probe creates lives in a probe table that ``value_type``,
          * ``time_series_type``, ``named_bundle``, ``named_tsb``,
          * ``named_bundles``, the hierarchy snapshot and later registrations
          * never see, and its name is visible only to the rest of the same
-         * probe. A schema already registered is answered with itself.
+         * probe, and ``dereference`` keeps a result it computes for the
+         * probe only. A schema already registered is answered with itself.
          * Structural schemas are interned as usual, since they carry no
-         * name. A probe advances no ``bundle_hierarchy_generation`` and
+         * name. The exception is a schema that is its own identity, with
+         * nothing to stage: a scalar (``register_scalar``, the synthetic
+         * atomics such as ``TimeSeriesReference``) and the memoized
+         * ``SIGNAL`` and ``JSON`` singletons are published with their names
+         * even inside a probe; a name the probe staged for another schema
+         * still refuses them. A probe advances no ``bundle_hierarchy_generation`` and
          * links no child into a published parent, so type realizations
          * captured around it stay valid.
          *
@@ -602,7 +608,8 @@ namespace hgraph
         };
         void register_value_alias(std::string_view name, const ValueTypeMetaData *meta,
                                   AliasPublication publication = AliasPublication::Staged);
-        void register_ts_alias(std::string_view name, const TSValueTypeMetaData *meta);
+        void register_ts_alias(std::string_view name, const TSValueTypeMetaData *meta,
+                               AliasPublication publication = AliasPublication::Staged);
 
         /**
          * Populate ``meta.value_schema`` and ``meta.delta_value_schema`` for a

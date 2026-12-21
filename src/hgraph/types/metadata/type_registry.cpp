@@ -912,7 +912,8 @@ namespace hgraph
         value_name_cache_.emplace(std::move(key), meta);
     }
 
-    void TypeRegistry::register_ts_alias(std::string_view name, const TSValueTypeMetaData *meta)
+    void TypeRegistry::register_ts_alias(std::string_view name, const TSValueTypeMetaData *meta,
+                                         AliasPublication publication)
     {
         if (name.empty() || !meta)
         {
@@ -929,7 +930,15 @@ namespace hgraph
             }
             return;
         }
-        if (probing_unlocked())
+        if (probing_unlocked() && publication == AliasPublication::Always)
+        {
+            if (const auto it = probe_ts_names_.find(key); it != probe_ts_names_.end() && it->second != meta)
+            {
+                throw std::invalid_argument("time-series type alias '" + key +
+                                            "' is already registered for a different schema");
+            }
+        }
+        else if (probing_unlocked())
         {
             const auto [it, inserted] = probe_ts_names_.try_emplace(key, meta);
             if (!inserted && it->second != meta)
@@ -2201,7 +2210,8 @@ namespace hgraph
         });
         if (value_name_cache_.find("JSON") == value_name_cache_.end())
         {
-            const_cast<TypeRegistry *>(this)->register_value_type_alias("JSON", &meta);
+            // A singleton, like a scalar: published even inside a probe.
+            const_cast<TypeRegistry *>(this)->register_value_alias("JSON", &meta, AliasPublication::Always);
         }
         return &meta;
     }
@@ -2331,7 +2341,9 @@ namespace hgraph
             signal_meta_ = std::make_unique<TSValueTypeMetaData>(
                 TSTypeKind::SIGNAL, register_scalar<bool>("bool"), store_name_interned("SIGNAL"));
             populate_ts_schemas(*signal_meta_);
-            register_ts_alias("SIGNAL", signal_meta_.get());
+            // Memoized: a name staged in a probe would never be registered
+            // again, so the singleton's name is published even there.
+            register_ts_alias("SIGNAL", signal_meta_.get(), AliasPublication::Always);
         }
         return signal_meta_.get();
     }
