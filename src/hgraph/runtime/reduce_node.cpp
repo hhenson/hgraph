@@ -272,6 +272,11 @@ namespace hgraph
             // combiners save a cursor into evaluation_positions.
             std::size_t              resume_candidate_plus_one{0};
             bool                     has_future_combiner_schedule{false};
+            // Set while a combiner pass runs. Still set when the next pass
+            // prepares, it means an exception interrupted the last one, which
+            // had cleared has_future_combiner_schedule and may not have
+            // reached combiners with later deadlines (hgraph#2252).
+            bool                     combiner_pass_unfinished{false};
 
             // RFC 0047: a lifted reduce keeps plain partial-sum cells in place
             // of combiner graphs. ``combiners`` still carries the tree width
@@ -2277,7 +2282,8 @@ namespace hgraph
             const bool zero_event = context.spec.has_zero &&
                                     root_input.indexed_child_at(1).modified();
             const bool input_event = collection_event || zero_event;
-            bool full_scan = storage.has_future_combiner_schedule || (!rebuilt && !input_event);
+            bool full_scan = storage.has_future_combiner_schedule || storage.combiner_pass_unfinished ||
+                             (!rebuilt && !input_event);
 
             // A structural delta may also modify existing leaves. Rebinding
             // the added/removed paths does not evaluate unaffected sibling
@@ -2348,6 +2354,7 @@ namespace hgraph
                 materialize_descending(storage.evaluation_candidates, storage.evaluation_positions);
             }
             storage.has_future_combiner_schedule = false;
+            storage.combiner_pass_unfinished = true;
         }
 
         bool evaluate_combiner(ReduceNodeStorage &storage, std::size_t position,
@@ -2433,6 +2440,7 @@ namespace hgraph
                     }
                 }
                 storage.evaluation_positions.clear();
+                storage.combiner_pass_unfinished = false;
                 finish_lifted_reduce_publication(storage, evaluation_time);
                 return true;
             }
@@ -2447,6 +2455,7 @@ namespace hgraph
                     storage.evaluation_positions.clear();
                 }
                 if (!evaluate_captured_combiners(storage, evaluation_time)) { return false; }
+                storage.combiner_pass_unfinished = false;
                 finish_reduce_publication(view, storage, evaluation_time);
                 return true;
             }
@@ -2471,6 +2480,7 @@ namespace hgraph
             }
             storage.resume_candidate_plus_one = 0;
             storage.evaluation_positions.clear();
+            storage.combiner_pass_unfinished = false;
             finish_reduce_publication(view, storage, evaluation_time);
             return true;
         }
@@ -2496,6 +2506,7 @@ namespace hgraph
             storage.structural_positions.clear();
             storage.resume_candidate_plus_one = 0;
             storage.has_future_combiner_schedule = false;
+            storage.combiner_pass_unfinished = false;
             storage.lifted_root_dirty = false;
             errors.rethrow_if_any();
         }
