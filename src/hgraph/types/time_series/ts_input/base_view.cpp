@@ -135,6 +135,70 @@ namespace hgraph
             });
         }
 
+        /** A position's part of its sampled root dictionary's delta. The root
+            link captures a sampled dictionary with no update for a window at
+            any depth (TYPE-11, hgraph#2240); a position inside it reads its
+            entry, through dictionary keys, list indices and bundle fields.
+            Answers an absent view off that surface: a root that is not a
+            dictionary, a level that is not a collection, or an entry the
+            delta does not carry. */
+        [[nodiscard]] ValueView sampled_root_delta_at_path(
+            const TSDataView &raw_data,
+            const detail::TSInputTargetLinkStorage *root_link,
+            const detail::TSInputTargetActiveNode *node,
+            DateTime evaluation_time) noexcept
+        {
+            if (node == nullptr || root_link == nullptr) { return {}; }
+            const auto *root_schema = detail::target_link_schema(raw_data);
+            if (root_schema == nullptr || root_schema->kind != TSTypeKind::TSD) { return {}; }
+            return fallback_on_exception(ValueView{}, [&]() -> ValueView {
+                std::vector<std::size_t> slots;
+                for (const auto *cur = node; cur != nullptr && cur->parent != nullptr; cur = cur->parent)
+                {
+                    slots.push_back(cur->slot);
+                }
+                if (slots.empty()) { return {}; }
+                ValueView delta = raw_data.delta_value(
+                    target_delta_time(root_link->tracking.last_modified_time, evaluation_time));
+                TSDataView current = root_link->producer_view().borrowed_ref();
+                const auto *current_schema = root_schema;
+                for (auto it = slots.rbegin(); it != slots.rend(); ++it)
+                {
+                    if (!delta.has_value() || !current.valid() || current_schema == nullptr) { return {}; }
+                    const auto step = [&](const ValueView &entry) { delta = ValueView{entry.binding(), entry.data()}; };
+                    switch (current_schema->kind)
+                    {
+                        case TSTypeKind::TSD:
+                        {
+                            const auto modified = delta.as_bundle().at("modified").as_map();
+                            const auto key = current.as_dict().key_at_slot(*it);
+                            if (!modified.contains(key)) { return {}; }
+                            step(modified.at(key));
+                            break;
+                        }
+                        case TSTypeKind::TSL:
+                        {
+                            const auto modified = delta.as_bundle().at("modified").as_map();
+                            const Value index{static_cast<Int>(*it)};
+                            if (!modified.contains(index.view())) { return {}; }
+                            step(modified.at(index.view()));
+                            break;
+                        }
+                        case TSTypeKind::TSB:
+                            step(delta.as_bundle().at(*it));
+                            break;
+                        default:
+                            return {};
+                    }
+                    const auto &ops = detail::input_endpoint_ops_for(current_schema);
+                    if (ops.target_child == nullptr || ops.child_schema == nullptr) { return {}; }
+                    current = ops.target_child(current, *it);
+                    current_schema = ops.child_schema(current_schema, *it);
+                }
+                return delta;
+            });
+        }
+
         /** Walk a non-keyed target link's bound endpoint along ``node``'s path,
             preserving interior forwarding endpoints (P1). */
         [[nodiscard]] TSOutputHandle endpoint_at_target_path(
@@ -1006,6 +1070,26 @@ namespace hgraph
         {
             if (is_target_position())
             {
+                // A window in a sampled collection has no delta, even for a
+                // value arriving in this cycle (TYPE-11, hgraph#2240). A
+                // directly bound window keeps its own rebind read.
+                if (sampled_through_ancestor())
+                {
+                    if (data.ops().kind == TSTypeKind::TSW) { return ValueView{data.layout().delta_binding, nullptr}; }
+                    // A dictionary, list or bundle holding windows reads its
+                    // part of the sampled root's delta, which omits them at
+                    // any depth.
+                    const auto *declared = schema();
+                    if (declared != nullptr && declared->kind == data.ops().kind &&
+                        (declared->kind == TSTypeKind::TSD || declared->kind == TSTypeKind::TSL ||
+                         declared->kind == TSTypeKind::TSB) &&
+                        declared->contains_window())
+                    {
+                        auto projected = sampled_root_delta_at_path(data_.raw_data, data_.link_storage(),
+                                                                    data_.target_path_node(), evaluation_time_);
+                        if (projected.has_value()) { return projected; }
+                    }
+                }
                 if (!data_.is_target_root())
                 {
                     const auto endpoint = data_.resolved_endpoint_data(evaluation_time_);
@@ -1044,6 +1128,21 @@ namespace hgraph
                     return ValueView{data.layout().delta_binding, nullptr};
                 }
                 const auto *link = data_.link_storage();
+                // A sampled dictionary holding windows publishes the link's
+                // keyed change: the removed keys, and no update for a window
+                // at any depth, whose sample has no delta (TYPE-11,
+                // hgraph#2240). Only a
+                // dictionary input has that link; a SIGNAL keeps its own read.
+                const auto *declared = schema();
+                const bool window_dict = data.ops().kind == TSTypeKind::TSD && declared != nullptr &&
+                                         declared->kind == TSTypeKind::TSD && declared->element_ts() != nullptr &&
+                                         declared->element_ts()->contains_window();
+                if (window_dict && link != nullptr && data_.is_target_root() && delta_is_sampled_rebind())
+                {
+                    auto keyed = data_.raw_data.delta_value(
+                        target_delta_time(link->tracking.last_modified_time, evaluation_time_));
+                    if (keyed.has_value()) { return keyed; }
+                }
                 const DateTime ancestor_sample =
                     ancestor_structural_sample_time(data_.raw_data, link, data_.target_path_node());
                 // A window or dynamic list never publishes its value as a
@@ -1054,7 +1153,7 @@ namespace hgraph
                     link_rebind_in_cycle(*link, data_.is_target_root(), ancestor_sample,
                                          data.last_modified_time(), evaluation_time_) &&
                     data.has_current_value() &&
-                    data.ops().kind != TSTypeKind::TSW &&
+                    data.ops().kind != TSTypeKind::TSW && !window_dict &&
                     !(data.ops().kind == TSTypeKind::TSL && schema() != nullptr &&
                       schema()->is_unbounded_tsl()))
                 {
@@ -1117,6 +1216,23 @@ namespace hgraph
                                      data.last_modified_time(), evaluation_time_) ||
                 (evaluation_time_ != MIN_DT &&
                  ancestor_structural_sample_time(data_.raw_data, link, data_.target_path_node()) == evaluation_time_));
+    }
+
+    bool TSInputView::sampled_through_ancestor() const noexcept
+    {
+        // Only a link strictly above the position counts: the root link's
+        // own sample, or a sampled transition of a forwarding link between
+        // the root and the position. The position's own forwarding link is
+        // a per-key sample, which keeps its rebind read (hgraph#2248).
+        if (evaluation_time_ == MIN_DT || !data_.is_target_position() || data_.is_target_root()) { return false; }
+        const auto *link = data_.link_storage();
+        return sampled_through_chain(link, evaluation_time_) ||
+               ancestor_structural_sample_time(data_.raw_data, link, data_.target_path_node()) == evaluation_time_;
+    }
+
+    bool TSInputView::is_collection_position() const noexcept
+    {
+        return data_.is_target_position() && !data_.is_target_root();
     }
 
     DynamicStorageMetrics TSInputView::dynamic_storage_metrics() const noexcept

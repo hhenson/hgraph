@@ -157,6 +157,24 @@ namespace hgraph
          */
         [[nodiscard]] bool delta_is_sampled_rebind() const noexcept;
 
+        /**
+         * True when this position lies inside a collection that a sampled
+         * link designates in this cycle: the sample belongs to an ancestor
+         * link, not to the position's own. A window there has no delta, even
+         * for a value arriving in the cycle (TYPE-11, hgraph#2240). A
+         * directly bound endpoint answers false.
+         */
+        [[nodiscard]] bool sampled_through_ancestor() const noexcept;
+
+        /**
+         * True when this view is a position inside a target-bound
+         * collection rather than the target root: a dictionary key, a list
+         * element or a bundle field reached through its parent's link. A
+         * window there that its own link re-points reads its arrival, as
+         * its collection's delta does (hgraph#2248).
+         */
+        [[nodiscard]] bool is_collection_position() const noexcept;
+
         /** Dynamic storage owned by this view's complete input endpoint. */
         [[nodiscard]] DynamicStorageMetrics dynamic_storage_metrics() const noexcept;
 

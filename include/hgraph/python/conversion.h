@@ -153,7 +153,9 @@ namespace hgraph::python_bridge
      * in ``form``; ``None`` when it has none. A structural strategy exports
      * each child through this, so that the form asked of an aggregate is the
      * form each child is given in. An endpoint with no delta form of its own
-     * gives its value, the two being one.
+     * gives its value, the two being one. In the delta form ``None`` is no
+     * update: a sampled window gives it, and the aggregate leaves that child
+     * out (TYPE-11, hgraph#2240).
      */
     [[nodiscard]] HGRAPH_EXPORT nb::object current_value_to_python(const TSDataOps &ops, const void *memory,
                                                                    ValueForm form);
@@ -163,7 +165,8 @@ namespace hgraph::python_bridge
      * for where a bound input's delta is its target's current value: a
      * sampled rebind. Dispatches through the endpoint's
      * ``value_as_delta_to_python_impl``; an endpoint that installs none gives
-     * its value, the two forms being one. ``None`` when there is no value.
+     * its value, the two forms being one. ``None`` when there is no value,
+     * and for a window, whose sample has no delta.
      */
     [[nodiscard]] HGRAPH_EXPORT nb::object value_as_delta_to_python(const TSDataView &view);
 
