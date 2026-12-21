@@ -627,8 +627,9 @@ Value and reference crossings
     collection member (``TSInputView::is_collection_position``), and a link
     child of an aggregate does the same, so the aggregate's delta and the
     child's read agree; bound directly, it keeps its value
-    (``sampled_endpoint_delta_to_python``), the direct rebind contract that
-    hgraph#2248 tracks (hgraph#2240).
+    (``sampled_endpoint_delta_to_python``). Both are the direct and
+    per-key rebind contracts that hgraph keeps as documented differences
+    from TYPE-11 (ruling on hgraph#2248; hgraph#2240).
   * A PEP 695 alias that names an ``Optional`` is looked through before the
     annotation is read, so ``TS[Maybe]`` of ``type Maybe = int | None`` is
     ``TS[Optional[int]]``.

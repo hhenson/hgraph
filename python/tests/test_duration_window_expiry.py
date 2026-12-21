@@ -353,8 +353,9 @@ class _WindowAndScalar(hg.TimeSeriesSchema):
 def test_selected_aggregate_window_delta_agrees_with_its_child(shape):
     # hgraph#2240: a whole TSB or fixed TSL designated through a REF binds
     # each window through the field's own link. The aggregate's delta reads
-    # the child's arrival, as the child does, not the held history; moving
-    # such a sample to TYPE-11 is hgraph#2248.
+    # the child's arrival, as the child does, not the held history. hgraph
+    # keeps this per-link read as a documented difference from TYPE-11
+    # (ruling on hgraph#2248).
     window = hg.TSW[int, hg.WindowSize[10 * hg.MIN_TD], hg.WindowSize[timedelta(0)]]
     aggregate = hg.TSB[_WindowAndScalar] if shape == "bundle" else hg.TSL[window, hg.Size[1]]
     observed = []

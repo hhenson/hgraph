@@ -101,7 +101,8 @@ Sampled
    reference moved, keeps its own rebind read: the key reads its arrival,
    as its dictionary's delta does. A whole ``TSB`` or fixed ``TSL`` selected
    through a ``REF`` binds each child through its own link, so its windows
-   follow that read too. Moving those samples to TYPE-11 is hgraph#2248.
+   follow that read too. hgraph keeps these reads as documented differences
+   from TYPE-11 (ruling on hgraph#2248).
 
 The current method names apply those rules directly:
 
