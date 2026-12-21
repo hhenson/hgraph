@@ -1,6 +1,7 @@
 #include "current_delta_checks.h"
 #include "../../src/hgraph/types/metadata/detail/ts_data_seams.h"
 #include "../../src/hgraph/types/time_series/ts_data/deferred_publish.h"
+#include "../../src/hgraph/runtime/nested_output_writer.h"
 
 #include <hgraph/lib/testing/mock_runtime.h>
 #include <hgraph/runtime/nested_bindings.h>
@@ -17,9 +18,12 @@
 #include <hgraph/util/scope.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <algorithm>
 #include <cstdint>
+#include <optional>
 
 #include <functional>
 #include <limits>
@@ -1130,6 +1134,258 @@ TEST_CASE("Peered TSD REF proxies read a written sibling inside a deferred key c
     REQUIRE(output.modified());
     auto projected = output.as_dict().at(second.view());
     REQUIRE(projected.as_set().contains(second_member.view()));
+}
+
+namespace
+{
+    // hgraph#2241: a node-owned TSS or TSD target and a node-owned nested
+    // writer whose link writes it, with wake logs on the target and on the
+    // link. A deferred step evaluates the writer node as node.cpp does.
+    struct NestedWriterFixture
+    {
+        struct WakeLog final : hgraph::Notifiable
+        {
+            std::vector<hgraph::DateTime> times;
+            void notify(hgraph::DateTime time) override { times.push_back(time); }
+        };
+
+        explicit NestedWriterFixture(const hgraph::TSValueTypeMetaData *collection_, bool is_set_, bool deferred_)
+            : collection(collection_), is_set(is_set_), deferred(deferred_),
+              graph(make_builder(collection_)), node(graph.graph().node_at(0)),
+              writer_node(graph.graph().node_at(1)),
+              writer(const_cast<hgraph::TSOutput &>(*writer_node.output(hgraph::MIN_DT).output()))
+        {
+            using namespace hgraph;
+            runtime_detail::bind_nested_output_writer(writer.view(MIN_DT), node.output(MIN_DT));
+            node.output(MIN_DT).data_view().subscribe(&target_wakes);
+            writer.view(MIN_DT).data_view().subscribe(&link_wakes);
+        }
+
+        ~NestedWriterFixture()
+        {
+            node.output(hgraph::MIN_DT).data_view().unsubscribe(&target_wakes);
+            writer.view(hgraph::MIN_DT).data_view().unsubscribe(&link_wakes);
+        }
+
+        static hgraph::GraphBuilder make_builder(const hgraph::TSValueTypeMetaData *collection)
+        {
+            using namespace hgraph;
+            NodeTypeMetaData target;
+            target.display_name = "nested_writer_target";
+            target.output_schema = collection;
+            target.node_kind = NodeKind::PullSource;
+            NodeTypeMetaData terminal;
+            terminal.display_name = "nested_writer_terminal";
+            terminal.output_schema = collection;
+            terminal.output_endpoint_schema = TSEndpointSchema::peered(collection);
+            terminal.node_kind = NodeKind::PullSource;
+            GraphBuilder builder;
+            builder.add_node(NodeBuilder::native(std::move(target)));
+            builder.add_node(NodeBuilder::native(std::move(terminal)));
+            return builder;
+        }
+
+        void add(hgraph::DateTime time, const hgraph::Value &key)
+        {
+            auto view = writer.view(time);
+            if (is_set) { REQUIRE(view.as_set().begin_mutation(time).add(key.view())); }
+            else { view.as_dict().begin_mutation(time).set(key.view(), seven.view()); }
+        }
+        void remove(hgraph::DateTime time, const hgraph::Value &key)
+        {
+            auto view = writer.view(time);
+            if (is_set) { REQUIRE(view.as_set().begin_mutation(time).remove(key.view())); }
+            else { REQUIRE(view.as_dict().begin_mutation(time).erase(key.view())); }
+        }
+        void touch(hgraph::DateTime time, hgraph::DateTime at)
+        {
+            auto view = writer.view(time);
+            if (is_set) { view.as_set().begin_mutation(at).touch(); }
+            else { view.as_dict().begin_mutation(at).touch(); }
+        }
+        // Each step runs inside the owning node's evaluation when deferred.
+        template <typename Write>
+        void step(hgraph::DateTime time, const Write &write)
+        {
+            std::optional<hgraph::detail::DeferredTSDNotificationScope> evaluation;
+            if (deferred)
+            {
+                evaluation.emplace(writer_node.data(), time);
+                evaluation->add_forwarded_output(writer);
+            }
+            write();
+        }
+        [[nodiscard]] hgraph::DateTime link_time(hgraph::DateTime time)
+        {
+            return writer.view(time).data_view().tracking().last_modified_time;
+        }
+        void require_published(hgraph::DateTime time)
+        {
+            const auto view = writer.view(time);
+            CHECK(view.modified());
+            CHECK(view.last_modified_time() == time);
+            CHECK(link_time(time) == time);
+            CHECK(node.output(time).modified());
+        }
+        void clear_wakes()
+        {
+            target_wakes.times.clear();
+            link_wakes.times.clear();
+        }
+
+        const hgraph::TSValueTypeMetaData *collection;
+        bool is_set;
+        bool deferred;
+        hgraph::testing::MockRootGraph graph;
+        hgraph::NodeView node;
+        hgraph::NodeView writer_node;
+        hgraph::TSOutput &writer;
+        WakeLog target_wakes;
+        WakeLog link_wakes;
+        const hgraph::Value five{std::int32_t{5}}, eight{std::int32_t{8}}, seven{std::int32_t{7}};
+    };
+}  // namespace
+
+TEST_CASE("Nested writer TSS and TSD links follow their target's clock on generic publication", "[forwarding]")
+{
+    // hgraph#2241: mark_modified, mark_empty_delta, invalidate and a stale
+    // touch written through a nested writer's link publish on its target.
+    // The link reads the target's tick at once, whether or not the owning
+    // node defers the target's notifications.
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *set = registry.tss(integer);
+    const auto *dict = registry.tsd(integer, registry.ts(integer));
+    const bool deferred = GENERATE(false, true);
+    const auto *collection = GENERATE_COPY(set, dict);
+    const bool is_set = collection == set;
+    CAPTURE(deferred, is_set);
+    NestedWriterFixture f{collection, is_set, deferred};
+    auto &writer = f.writer;
+    auto &node = f.node;
+
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + TimeDelta{1}, t3 = t2 + TimeDelta{1}, t4 = t3 + TimeDelta{1};
+    const auto t5 = t4 + TimeDelta{1}, t6 = t5 + TimeDelta{1}, t7 = t6 + TimeDelta{1};
+    const auto t8 = t7 + TimeDelta{1}, t9 = t8 + TimeDelta{1};
+    f.step(t1, [&] { f.add(t1, f.five); });
+    f.require_published(t1);
+
+    // 1. A generic mark lands on the target and stamps the link.
+    f.step(t2, [&] {
+        writer.view(t2).begin_mutation(t2).mark_modified();
+        f.require_published(t2);
+    });
+    f.require_published(t2);
+
+    // 2. An explicit empty tick does the same.
+    f.step(t3, [&] {
+        writer.view(t3).begin_mutation(t3).mark_empty_delta();
+        f.require_published(t3);
+    });
+    f.require_published(t3);
+
+    // 3. The link records the target's withdrawal at once and reads invalid,
+    // through the view and through the retained mutation scope.
+    const auto require_withdrawn = [&] {
+        const auto view = writer.view(t4);
+        CHECK_FALSE(view.valid());
+        CHECK_FALSE(view.modified());
+        CHECK(view.last_modified_time() == MIN_DT);
+        CHECK(f.link_time(t4) == t4);
+        CHECK_FALSE(node.output(t4).valid());
+    };
+    f.clear_wakes();
+    f.step(t4, [&] {
+        auto mutation = writer.view(t4).begin_mutation(t4);
+        REQUIRE(mutation.invalidate());
+        CHECK_FALSE(mutation.modified());
+        CHECK_FALSE(mutation.view().modified(t4));
+        require_withdrawn();
+    });
+    require_withdrawn();
+    CHECK(f.target_wakes.times == std::vector<DateTime>{t4});
+    CHECK(f.link_wakes.times == std::vector<DateTime>{t4});
+
+    // 4. A stale touch joins the window an inverse pair opened and cancelled.
+    f.step(t5, [&] { f.add(t5, f.five); });
+    f.step(t7, [&] {
+        f.add(t7, f.eight);
+        f.remove(t7, f.eight);
+        CHECK_FALSE(writer.view(t7).modified());
+        CHECK(writer.view(t7).last_modified_time() == t5);
+        f.touch(t7, t6);
+        f.require_published(t7);
+    });
+    f.require_published(t7);
+
+    // A stale generic mark joins an open, cancelled window the same way. No
+    // observer sees the historical time, and a later inverse pair in the
+    // window cannot cancel the mark.
+    const bool empty_mark = GENERATE(false, true);
+    CAPTURE(empty_mark);
+    f.clear_wakes();
+    f.step(t9, [&] {
+        f.add(t9, f.eight);
+        f.remove(t9, f.eight);
+        auto mutation = writer.view(t9).begin_mutation(t8);
+        if (empty_mark) { mutation.mark_empty_delta(); }
+        else { mutation.mark_modified(); }
+        f.require_published(t9);
+        CHECK(std::ranges::find(f.target_wakes.times, t8) == f.target_wakes.times.end());
+        f.add(t9, f.eight);
+        f.remove(t9, f.eight);
+        f.require_published(t9);
+    });
+    f.require_published(t9);
+    const auto at_window = [&](DateTime time) { return time == t9; };
+    CHECK(std::ranges::all_of(f.target_wakes.times, at_window));
+    CHECK(std::ranges::all_of(f.link_wakes.times, at_window));
+    // A deferring node delivers each output's one wake at the flush.
+    if (deferred) {
+        CHECK(f.target_wakes.times == std::vector<DateTime>{t9});
+        CHECK(f.link_wakes.times == std::vector<DateTime>{t9});
+    }
+}
+
+TEST_CASE("Nested writer invalidate after a first TSS or TSD write wakes the link no more than its target",
+          "[forwarding]")
+{
+    // hgraph#2241 review: an unset dictionary written and invalidated in one
+    // deferred evaluation publishes nothing (TIME-7), so the link must not be
+    // stamped. An unset set publishes that withdrawal: its clear hook always
+    // publishes, so each output wakes once.
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *set = registry.tss(integer);
+    const auto *dict = registry.tsd(integer, registry.ts(integer));
+    const bool deferred = GENERATE(false, true);
+    const auto *collection = GENERATE_COPY(set, dict);
+    const bool is_set = collection == set;
+    const bool touch_first = GENERATE(false, true);
+    CAPTURE(deferred, is_set, touch_first);
+    NestedWriterFixture f{collection, is_set, deferred};
+
+    const auto t1 = MIN_ST;
+    f.step(t1, [&] {
+        if (touch_first) { f.touch(t1, t1); }
+        else { f.add(t1, f.five); }
+        static_cast<void>(f.writer.view(t1).begin_mutation(t1).invalidate());
+        CHECK_FALSE(f.writer.view(t1).valid());
+        CHECK_FALSE(f.writer.view(t1).modified());
+    });
+    CHECK_FALSE(f.writer.view(t1).modified());
+    CHECK_FALSE(f.node.output(t1).modified());
+    // Without deferral each write wakes observers as it lands.
+    if (deferred) {
+        const auto expected = is_set ? std::vector<DateTime>{t1} : std::vector<DateTime>{};
+        CHECK(f.target_wakes.times == expected);
+        CHECK(f.link_wakes.times == expected);
+    }
 }
 
 TEST_CASE("TSOutput REF stores TimeSeriesReference as value and delta")
