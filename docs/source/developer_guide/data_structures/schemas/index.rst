@@ -118,6 +118,19 @@ set of rules; the probe changes only where a result is kept:
   parent and ``bundle_hierarchy_generation`` does not advance, so type
   realizations captured around a probe stay valid.
 - Structural schemas are interned as usual; they carry no name.
+- ``projected_bundle`` looks a staged projection up by its origin and held
+  fields, as wiring does, so the same request answers with the same
+  staged schema and other held parents are refused.
+- ``dereference`` inside a probe may stage a ``<name>_deref`` TSB, so its
+  result is kept for that probe only and never in the registry's
+  dereference cache; a dereference asked after the probe computes and
+  publishes its own.
+- A scalar (``register_scalar``, and the synthetic atomics behind it, such
+  as the ``TimeSeriesReference`` value schema the first ``REF`` builds) is
+  published with its name even inside a probe: the schema is its C++
+  type's identity and its plan is bound as it is registered, so there is
+  nothing to stage. A name the probe staged for another schema still
+  refuses it.
 - A probe table is keyed by everything its factory reads, so probing the
   same request again answers with the same staged schema, and memory grows
   only with the distinct requests probed. A schema registered after a

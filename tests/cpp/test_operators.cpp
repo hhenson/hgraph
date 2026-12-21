@@ -3468,6 +3468,120 @@ TEST_CASE("operators: a registration probe stages names without publishing them"
     }
 }
 
+TEST_CASE("operators: a registration probe keeps a dereference it computed to itself", "[operators][hgraph#2251]")
+{
+    // r32 finding 2: deref_cache_ kept the staged "<name>_deref" a probe
+    // computed for a registered schema, so it outlived the probe.
+    auto       &registry  = TypeRegistry::instance();
+    const auto *published = registry.tsb("hgraph2251DerefP", {{"a", registry.ref(ts_type<TS<Int>>())}});
+    REQUIRE(published != nullptr);
+    const auto *staged = registry.probe([&] {
+        const auto *deref = registry.dereference(published);
+        CHECK(registry.named_tsb("hgraph2251DerefP_deref") == deref);
+        return deref;
+    });
+    REQUIRE(staged != nullptr);
+    CHECK(registry.named_tsb("hgraph2251DerefP_deref") == nullptr);
+    const auto *dereferenced = registry.dereference(published);
+    REQUIRE(dereferenced != nullptr);
+    CHECK(dereferenced != staged);
+    CHECK(registry.named_tsb("hgraph2251DerefP_deref") == dereferenced);
+    CHECK(registry.dereference(published) == dereferenced);
+}
+
+TEST_CASE("operators: a registration probe publishes a scalar's name", "[operators][hgraph#2251]")
+{
+    // r32 finding 3: a scalar's schema and plan were published, its name was
+    // staged and forgotten. A scalar is its C++ type's identity, so the
+    // name is published with it.
+    auto       &registry = TypeRegistry::instance();
+    const auto *scalar   = registry.probe([&] { return registry.register_scalar<std::int16_t>("hgraph2251Int16"); });
+    REQUIRE(scalar != nullptr);
+    CHECK(registry.value_type("hgraph2251Int16") == scalar);
+    CHECK(registry.register_scalar<std::int16_t>("hgraph2251Int16") == scalar);
+    // A name the probe staged for another schema still conflicts.
+    registry.probe([&] {
+        REQUIRE(registry.bundle("hgraph2251ScalarName", ValueFields2251{{"a", scalar_type<Int>()}}) != nullptr);
+        CHECK_THROWS_AS(registry.register_scalar<std::int16_t>("hgraph2251ScalarName"), std::invalid_argument);
+    });
+    CHECK(registry.value_type("hgraph2251ScalarName") == nullptr);
+}
+
+TEST_CASE("operators: the first REF built in a registration probe publishes TimeSeriesReference",
+          "[operators][hgraph#2251]")
+{
+    // Registries are reset as each test case starts, so no REF is built yet.
+    auto &registry = TypeRegistry::instance();
+    REQUIRE(registry.value_type("TimeSeriesReference") == nullptr);
+    const auto *ref = registry.probe([&] { return registry.ref(registry.ts(scalar_type<Int>())); });
+    REQUIRE(ref != nullptr);
+    CHECK(registry.value_type("TimeSeriesReference") == ref->value_schema);
+}
+
+TEST_CASE("operators: a registration probe answers a repeated projection with the one it staged",
+          "[operators][hgraph#2251]")
+{
+    // r32 finding 4 asks a probe to look a staged projection up by its
+    // origin and held fields, as wiring does, so different held parents
+    // conflict. Two valid held-parent lists for one origin and held fields
+    // were not constructed; this pins the lookup itself.
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = scalar_type<Int>();
+    const auto *boolean  = scalar_type<Bool>();
+    const auto *pair     = registry.tuple({integer, boolean});
+    const auto *pair_ts  = registry.un_named_tsb({{"0", registry.ts(integer)}, {"1", registry.ts(boolean)}});
+    const auto *base     = registry.bundle("tests.hgraph2251", "HeldParent", {{"pair", pair}}, {}, true);
+    const auto *record   = registry.bundle("tests.hgraph2251", "HeldChild", {{"pair", pair}, {"amount", integer}},
+                                           {base});
+    const ValueFields2251 held_fields{{"pair", pair_ts->value_schema}, {"amount", integer}};
+    const auto generation = registry.bundle_hierarchy_generation();
+    registry.probe([&] {
+        const auto *held_base = registry.projected_bundle(base, {{"pair", pair_ts->value_schema}});
+        const auto *held      = registry.projected_bundle(record, held_fields, {held_base});
+        REQUIRE(held != nullptr);
+        CHECK(registry.projected_bundle(record, held_fields, {held_base}) == held);
+        CHECK_THROWS_AS(registry.projected_bundle(record, held_fields, {base}), std::invalid_argument);
+        CHECK(registry.bundle_descendants(base, false) == std::vector<const ValueTypeMetaData *>{record});
+    });
+    CHECK(registry.bundle_hierarchy_generation() == generation);
+}
+
+namespace
+{
+    // r32 finding 1: a losing candidate whose target holds a REF field.
+    template <fixed_string Name>
+    using RefNamed2251TS = TSB<Name, Field<"a", REF<TS<ScalarVar<"T">>>>>;
+    template <fixed_string Name>
+    struct ref_named_2251_node
+    {
+        static constexpr auto name = "ref_named_2251_node";
+        static bool requires_(const ResolutionMap &) { return false; }
+        static void eval(In<"v", RefNamed2251TS<Name>>, Out<TS<Int>> out) { out.set(Int{1}); }
+    };
+}  // namespace
+
+TEST_CASE("operators: a losing candidate with a REF field publishes no dereferenced name",
+          "[operators][hgraph#2251]")
+{
+    // Ranking the port dereferenced the probed target outside the probe,
+    // publishing "<name>_deref"; registering the name later with other
+    // fields then failed to dereference.
+    auto &registry = TypeRegistry::instance();
+
+    constexpr fixed_string name{"hgraph2251RefLosingX"};
+    register_overload<named_2251_<name>, ref_named_2251_node<name>>();
+    register_overload<named_2251_<name>, single_v_2242_fallback>();
+    CHECK_OUTPUT((eval_node<port_2251_graph<named_2251_<name>, Int>>(values<Int>(3))), values<Int>(2));
+    CHECK(registry.named_tsb("hgraph2251RefLosingX") == nullptr);
+    CHECK(registry.named_tsb("hgraph2251RefLosingX_deref") == nullptr);
+    CHECK(registry.named_bundle("hgraph2251RefLosingX_deref") == nullptr);
+    const auto *later = registry.tsb("hgraph2251RefLosingX", {{"a", registry.ref(ts_type<TS<Float>>())}});
+    REQUIRE(later != nullptr);
+    const TSValueTypeMetaData *dereferenced = nullptr;
+    CHECK_NOTHROW(dereferenced = registry.dereference(later));
+    CHECK(registry.named_tsb("hgraph2251RefLosingX_deref") == dereferenced);
+}
+
 TEST_CASE("operators: a named input name the registry refuses: a TSB registered with a REF field",
           "[operators][hgraph#2251]")
 {

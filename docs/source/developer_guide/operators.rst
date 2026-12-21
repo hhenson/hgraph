@@ -433,13 +433,20 @@ registration and a free name still select the narrow candidate.
 
 Because a probe publishes nothing, a candidate that loses (to its
 ``requires`` predicate, a later input, or a better-ranked overload) leaves
-every name it would have interned free, nested and projected names included.
-The same holds for two other places matching resolves a declared pattern
-only to compare it: the port adaptation rank (``input_adaptation_rank``)
-and a bound schema-projection source in ``scalar_pattern_match``. Both resolve
-inside a probe; a refused target ranks nothing and a refused projection
-source does not match. A Python candidate has no recorded resolver: its
-wiring resolves its own targets.
+every name its *input targets* would have interned free, nested and
+projected names included. The same holds for two other places matching
+resolves a declared input pattern only to compare it: the port adaptation
+rank (``input_adaptation_rank``), which also dereferences and compares the
+target inside its probe, so a ``REF``-bearing target's ``<name>_deref`` stays
+free, and a bound schema-projection source in ``scalar_pattern_match``. Both
+resolve inside a probe; a refused target ranks nothing and a refused
+projection source does not match. A Python candidate has no recorded
+resolver: its wiring resolves its own targets.
+
+This covers inputs only. Matching still resolves a candidate's declared
+output (``materialise_pass``) and its deferred carriers
+(``materialise_deferred_carrier``) by publishing, so a losing candidate can
+still register the names in those; that is the open follow-up hgraph#2255.
 
 Leaves (``TS``, ``TSS``, ``TSW``, ``SIGNAL``) resolve to their structural
 schemas. Consequently a ``MutableList<T>`` or ``MutableSet<T>`` does not match an

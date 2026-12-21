@@ -594,7 +594,14 @@ namespace hgraph
 
         [[nodiscard]] static bool contains_ref_unlocked(const TSValueTypeMetaData *meta);
 
-        void register_value_alias(std::string_view name, const ValueTypeMetaData *meta);
+        /** Whether an alias registered inside a probe is staged (the default) or published. */
+        enum class AliasPublication
+        {
+            Staged,
+            Always
+        };
+        void register_value_alias(std::string_view name, const ValueTypeMetaData *meta,
+                                  AliasPublication publication = AliasPublication::Staged);
         void register_ts_alias(std::string_view name, const TSValueTypeMetaData *meta);
 
         /**
@@ -994,18 +1001,32 @@ namespace hgraph
         // identity caches above; do not own the metadata.
         std::unordered_map<std::string, const ValueTypeMetaData *> value_name_cache_;
         std::unordered_map<std::string, const TSValueTypeMetaData *> ts_name_cache_;
-        // Names staged by the open probes: visible to value_type /
-        // time_series_type only while a probe runs. The journal records each
-        // staged name in order so a nested probe forgets only its own.
+        // What the open probes staged, visible only while a probe runs:
+        // names (to value_type / time_series_type), dereference results (so
+        // deref_cache_ never holds a staged schema) and projections by their
+        // published key (so two requests in one probe conflict as at
+        // wiring). The journal records each entry in order so a nested probe
+        // forgets only its own.
         std::size_t probe_depth_{0};
         std::unordered_map<std::string, const ValueTypeMetaData *> probe_value_names_;
         std::unordered_map<std::string, const TSValueTypeMetaData *> probe_ts_names_;
-        struct ProbeName
+        std::unordered_map<const TSValueTypeMetaData *, const TSValueTypeMetaData *> probe_deref_cache_;
+        std::unordered_map<ProjectedBundleKey, const ValueTypeMetaData *, ProjectedBundleKeyHash> probe_projected_bundles_;
+        struct ProbeEntry
         {
-            bool        time_series{false};
-            std::string name{};
+            enum class Kind
+            {
+                ValueName,
+                TimeSeriesName,
+                Dereference,
+                Projection
+            };
+            Kind                       kind{Kind::ValueName};
+            std::string                name{};
+            const TSValueTypeMetaData *deref_key{nullptr};
+            ProjectedBundleKey         projection{};
         };
-        std::vector<ProbeName> probe_name_journal_;
+        std::vector<ProbeEntry> probe_journal_;
 
         // Transformation cache (REF dereferencing): values are borrowed
         // pointers to metadata owned by other caches.

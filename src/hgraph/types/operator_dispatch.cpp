@@ -840,23 +840,29 @@ namespace hgraph
                 return 0;
             }
 
-            // Only compared, never wired: ask through a registration probe so
-            // a candidate that loses publishes no name, and a target the
-            // registry refuses ranks nothing here (hgraph#2251).
+            // Only compared, never wired: resolve the target and compare it,
+            // dereferences included, in one registration probe, so a
+            // candidate that loses publishes no name (not even a REF-bearing
+            // target's "<name>_deref"), and a target the registry refuses
+            // ranks nothing here (hgraph#2251).
             TypeRegistry &registry = TypeRegistry::instance();
-            const TSValueTypeMetaData *resolved = nullptr;
+            const TSValueTypeMetaData *expected = nullptr;
+            const TSValueTypeMetaData *actual = nullptr;
+            bool equivalent = false;
             try
             {
-                resolved = registry.probe([&] { return ts_pattern_resolve(pattern, map); });
+                registry.probe([&] {
+                    const TSValueTypeMetaData *resolved = ts_pattern_resolve(pattern, map);
+                    expected = registry.dereference(resolved);
+                    actual = registry.dereference(concrete);
+                    equivalent = time_series_value_equivalent(resolved, concrete);
+                });
             }
             catch (const std::invalid_argument &)
             {
                 return 0;
             }
-            const auto *expected = registry.dereference(resolved);
-            const auto *actual = registry.dereference(concrete);
-            if (expected == nullptr || actual == nullptr ||
-                time_series_value_equivalent(resolved, concrete) ||
+            if (expected == nullptr || actual == nullptr || equivalent ||
                 expected->kind != TSTypeKind::TS || actual->kind != TSTypeKind::TS)
             {
                 return 0;

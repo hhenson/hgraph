@@ -800,7 +800,9 @@ namespace hgraph
         ts_name_cache_.clear();
         probe_value_names_.clear();
         probe_ts_names_.clear();
-        probe_name_journal_.clear();
+        probe_deref_cache_.clear();
+        probe_projected_bundles_.clear();
+        probe_journal_.clear();
         deref_cache_.clear();
 
         // Drop auxiliary storage referenced by metadata.
@@ -866,7 +868,8 @@ namespace hgraph
         return ptr;
     }
 
-    void TypeRegistry::register_value_alias(std::string_view name, const ValueTypeMetaData *meta)
+    void TypeRegistry::register_value_alias(std::string_view name, const ValueTypeMetaData *meta,
+                                            AliasPublication publication)
     {
         if (name.empty() || !meta)
         {
@@ -882,7 +885,16 @@ namespace hgraph
             }
             return;
         }
-        if (probing_unlocked())
+        if (probing_unlocked() && publication == AliasPublication::Always)
+        {
+            // Published, but a name this probe staged for another schema
+            // still conflicts, as it would at wiring.
+            if (const auto it = probe_value_names_.find(key); it != probe_value_names_.end() && it->second != meta)
+            {
+                throw std::invalid_argument("value type alias '" + key + "' is already registered for a different schema");
+            }
+        }
+        else if (probing_unlocked())
         {
             // A probe stages the name for its own remaining lookups only.
             const auto [it, inserted] = probe_value_names_.try_emplace(key, meta);
@@ -890,7 +902,10 @@ namespace hgraph
             {
                 throw std::invalid_argument("value type alias '" + key + "' is already registered for a different schema");
             }
-            if (inserted) { probe_name_journal_.push_back(ProbeName{false, std::move(key)}); }
+            if (inserted)
+            {
+                probe_journal_.push_back(ProbeEntry{.kind = ProbeEntry::Kind::ValueName, .name = std::move(key)});
+            }
             return;
         }
 
@@ -922,7 +937,10 @@ namespace hgraph
                 throw std::invalid_argument("time-series type alias '" + key +
                                             "' is already registered for a different schema");
             }
-            if (inserted) { probe_name_journal_.push_back(ProbeName{true, std::move(key)}); }
+            if (inserted)
+            {
+                probe_journal_.push_back(ProbeEntry{.kind = ProbeEntry::Kind::TimeSeriesName, .name = std::move(key)});
+            }
             return;
         }
 
@@ -932,17 +950,22 @@ namespace hgraph
     std::size_t TypeRegistry::begin_probe() noexcept
     {
         ++probe_depth_;
-        return probe_name_journal_.size();
+        return probe_journal_.size();
     }
 
     void TypeRegistry::end_probe(std::size_t mark) noexcept
     {
-        while (probe_name_journal_.size() > mark)
+        while (probe_journal_.size() > mark)
         {
-            const ProbeName &staged = probe_name_journal_.back();
-            if (staged.time_series) { probe_ts_names_.erase(staged.name); }
-            else { probe_value_names_.erase(staged.name); }
-            probe_name_journal_.pop_back();
+            const ProbeEntry &staged = probe_journal_.back();
+            switch (staged.kind)
+            {
+                case ProbeEntry::Kind::ValueName: probe_value_names_.erase(staged.name); break;
+                case ProbeEntry::Kind::TimeSeriesName: probe_ts_names_.erase(staged.name); break;
+                case ProbeEntry::Kind::Dereference: probe_deref_cache_.erase(staged.deref_key); break;
+                case ProbeEntry::Kind::Projection: probe_projected_bundles_.erase(staged.projection); break;
+            }
+            probe_journal_.pop_back();
         }
         if (probe_depth_ != 0) { --probe_depth_; }
     }
@@ -965,7 +988,9 @@ namespace hgraph
         const ValueTypeMetaData &meta = scalar_cache_.intern(std::string{type_key}, [&]() {
             return ValueTypeMetaData(ValueTypeKind::Atomic, flags, store_name_interned(name));
         });
-        register_value_alias(name, &meta);
+        // A scalar is its C++ type's identity, with its plan bound as it is
+        // registered, so its name is published even inside a probe.
+        register_value_alias(name, &meta, AliasPublication::Always);
         return &meta;
     }
 
@@ -974,7 +999,7 @@ namespace hgraph
         const ValueTypeMetaData &meta = synthetic_scalar_cache_.intern(std::string(name), [&]() {
             return ValueTypeMetaData(ValueTypeKind::Atomic, flags, store_name_interned(name));
         });
-        register_value_alias(name, &meta);
+        register_value_alias(name, &meta, AliasPublication::Always);
         return &meta;
     }
 
@@ -1842,14 +1867,25 @@ namespace hgraph
         };
         if (probing_unlocked())
         {
-            // A probe answers a registered projection with itself and
-            // otherwise stages one, keyed by its held parents too; it is
-            // neither enumerated nor linked under its parents.
+            // A probe answers a registered projection with itself, one this
+            // probe already staged for the same origin and held fields with
+            // that one (as intern would, so other held parents conflict),
+            // and otherwise stages one, keyed by its held parents too; it
+            // is neither enumerated nor linked under its parents.
             const ValueTypeMetaData *staged = projected_bundle_cache_.find(key);
+            if (staged == nullptr)
+            {
+                if (const auto it = probe_projected_bundles_.find(key); it != probe_projected_bundles_.end())
+                {
+                    staged = it->second;
+                }
+            }
             if (staged == nullptr)
             {
                 staged = &probe_projected_bundle_cache_.intern(ProbeProjectedBundleKey{origin, structural, parents},
                                                                [&]() { return make(false); });
+                probe_projected_bundles_.emplace(key, staged);
+                probe_journal_.push_back(ProbeEntry{.kind = ProbeEntry::Kind::Projection, .projection = key});
             }
             if (staged->bundle_hierarchy->parents != parents)
                 throw std::invalid_argument("projected_bundle is already registered with different held parents");
@@ -2849,6 +2885,15 @@ namespace hgraph
         {
             return it->second;
         }
+        if (probing_unlocked())
+        {
+            // A result computed inside a probe can be staged (a "<name>_deref"
+            // TSB), so it is kept for the probe only, never in deref_cache_.
+            if (const auto it = probe_deref_cache_.find(meta); it != probe_deref_cache_.end())
+            {
+                return it->second;
+            }
+        }
 
         const TSValueTypeMetaData *result = meta;
         switch (meta->kind)
@@ -2903,6 +2948,12 @@ namespace hgraph
                 break;
         }
 
+        if (probing_unlocked())
+        {
+            probe_deref_cache_.emplace(meta, result);
+            probe_journal_.push_back(ProbeEntry{.kind = ProbeEntry::Kind::Dereference, .deref_key = meta});
+            return result;
+        }
         deref_cache_[meta] = result;
         return result;
     }
