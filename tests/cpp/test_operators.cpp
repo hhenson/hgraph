@@ -2025,6 +2025,106 @@ namespace
         static void eval(In<"tag", TsVar<"S">>, Out<TS<Int>> out) { out.set(Int{2}); }
     };
 
+    // r15 (hgraph#2242): what the generated resolver needs to build a
+    // generic nominal origin, beyond the origin's shared whole-bundle binding.
+    // Each narrow node returns 1 and the wider fallback returns 2.
+    struct single_v_2242_fallback
+    {
+        static constexpr auto name = "single_v_2242_fallback";
+        static void eval(In<"v", TsVar<"S">>, Out<TS<Int>> out) { out.set(Int{2}); }
+    };
+    struct pair_vu_2242_fallback
+    {
+        static constexpr auto name = "pair_vu_2242_fallback";
+        static void eval(In<"v", TsVar<"S">>, In<"u", TsVar<"R">>, Out<TS<Int>> out) { out.set(Int{2}); }
+    };
+#define HGRAPH_2242_SINGLE(op, label, node, input_schema)                                                            \
+    struct op : Operator<label, In<"v", TsVar<"S">>, Out<TS<Int>>>                                                   \
+    {                                                                                                                \
+    };                                                                                                               \
+    struct node                                                                                                      \
+    {                                                                                                                \
+        static constexpr auto name = #node;                                                                          \
+        static void eval(In<"v", input_schema>, Out<TS<Int>> out) { out.set(Int{1}); }                               \
+    };
+#define HGRAPH_2242_PAIR(op, label, node, input_schema, second_schema)                                               \
+    struct op : Operator<label, In<"v", TsVar<"S">>, In<"u", TsVar<"R">>, Out<TS<Int>>>                              \
+    {                                                                                                                \
+    };                                                                                                               \
+    struct node                                                                                                      \
+    {                                                                                                                \
+        static constexpr auto name = #node;                                                                          \
+        static void eval(In<"v", input_schema>, In<"u", second_schema>, Out<TS<Int>> out) { out.set(Int{1}); }       \
+    };
+
+    // An atomic origin: no field mentions the argument.
+    template <typename A>
+    using Token2242 = NominalBundle<"tests.hgraph2242", "Token", false, BundleParents<>, BundleArguments<A>,
+                                    Field<"id", Int>>;
+    HGRAPH_2242_SINGLE(token_unknown_2242_, "hgraph2242_token_unknown", token_unknown_2242_node,
+                       TS<Token2242<UnknownTuple<>>>)
+    HGRAPH_2242_SINGLE(token_variadic_2242_, "hgraph2242_token_variadic", token_variadic_2242_node,
+                       TS<Token2242<HomogeneousTuple<ScalarVar<"X">>>>)
+    HGRAPH_2242_SINGLE(token_var_2242_, "hgraph2242_token_var", token_var_2242_node, TS<Token2242<ScalarVar<"X">>>)
+    using TokenVariadic2242TS = TS<Token2242<HomogeneousTuple<ScalarVar<"X">>>>;
+    using TokenHolder2242TS = TSB<"hgraph2242TokenHolder", Field<"t", TokenVariadic2242TS>>;
+    HGRAPH_2242_SINGLE(token_holder_2242_, "hgraph2242_token_holder", token_holder_2242_node, TokenHolder2242TS)
+    using TokenVarHolder2242TS = TSB<"hgraph2242TokenVarHolder", Field<"t", TS<Token2242<ScalarVar<"X">>>>>;
+    HGRAPH_2242_SINGLE(token_var_holder_2242_, "hgraph2242_token_var_holder", token_var_holder_2242_node,
+                       TokenVarHolder2242TS)
+
+    // An origin with no explicit arguments whose field binds T.
+    using FieldOnly2242 = NominalBundle<"tests.hgraph2242", "FieldOnly", false, BundleParents<>, BundleArguments<>,
+                                        Field<"id", ScalarVar<"T">>>;
+    using FieldOnly2242TS = NominalTSB<FieldOnly2242, Field<"id", TS<ScalarVar<"T">>>>;
+    HGRAPH_2242_SINGLE(field_only_2242_, "hgraph2242_field_only", field_only_2242_node, FieldOnly2242TS)
+
+    // A nested origin whose own field needs U, which nothing binds.
+    template <typename T>
+    using FieldInner2242 = NominalBundle<"tests.hgraph2242", "FieldInner", false, BundleParents<>, BundleArguments<T>,
+                                         Field<"item", ScalarVar<"U">>>;
+    using FieldOuter2242 = NominalBundle<"tests.hgraph2242", "FieldOuter", false, BundleParents<>,
+                                         BundleArguments<FieldInner2242<ScalarVar<"T">>>, Field<"id", ScalarVar<"T">>>;
+    using FieldOuter2242TS = NominalTSB<FieldOuter2242, Field<"id", TS<ScalarVar<"T">>>>;
+    HGRAPH_2242_SINGLE(field_outer_2242_, "hgraph2242_field_outer", field_outer_2242_node, FieldOuter2242TS)
+
+    // An origin whose generic parent needs U: at the top level, and nested.
+    template <typename T>
+    using TokenChild2242 = NominalBundle<"tests.hgraph2242", "TokenChild", false,
+                                         BundleParents<Token2242<ScalarVar<"U">>>, BundleArguments<T>,
+                                         Field<"id", Int>, Field<"n", T>>;
+    using TokenChild2242TS =
+        NominalTSB<TokenChild2242<ScalarVar<"T">>, Field<"id", TS<Int>>, Field<"n", TS<ScalarVar<"T">>>>;
+    HGRAPH_2242_SINGLE(token_child_2242_, "hgraph2242_token_child", token_child_2242_node, TokenChild2242TS)
+    HGRAPH_2242_PAIR(token_child_bound_2242_, "hgraph2242_token_child_bound", token_child_bound_2242_node,
+                     TokenChild2242TS, TS<ScalarVar<"U">>)
+    using ChildOuter2242 = NominalBundle<"tests.hgraph2242", "ChildOuter", false, BundleParents<>,
+                                         BundleArguments<TokenChild2242<ScalarVar<"T">>>, Field<"id", ScalarVar<"T">>>;
+    using ChildOuter2242TS = NominalTSB<ChildOuter2242, Field<"id", TS<ScalarVar<"T">>>>;
+    HGRAPH_2242_SINGLE(child_outer_2242_, "hgraph2242_child_outer", child_outer_2242_node, ChildOuter2242TS)
+
+    // A held projection whose held temporal parent needs U.
+    template <typename T>
+    using Derived2242 = NominalBundle<"tests.hgraph2242", "Derived", false, BundleParents<Token2242<Int>>,
+                                      BundleArguments<T>, Field<"id", Int>, Field<"n", T>>;
+    using HeldToken2242TS =
+        NominalTSB<HeldNominalBundle<Token2242<ScalarVar<"U">>, BundleParents<>, Field<"id", TS<Int>>>,
+                   Field<"id", TS<Int>>>;
+    using HeldDerived2242TS =
+        NominalTSB<HeldNominalBundle<Derived2242<ScalarVar<"T">>, BundleParents<HeldToken2242TS>, Field<"id", TS<Int>>,
+                                     Field<"n", TS<ScalarVar<"T">>>>,
+                   Field<"id", TS<Int>>, Field<"n", TS<ScalarVar<"T">>>>;
+    HGRAPH_2242_SINGLE(held_derived_2242_, "hgraph2242_held_derived", held_derived_2242_node, HeldDerived2242TS)
+    HGRAPH_2242_PAIR(held_derived_bound_2242_, "hgraph2242_held_derived_bound", held_derived_bound_2242_node,
+                     HeldDerived2242TS, TS<ScalarVar<"U">>)
+#undef HGRAPH_2242_SINGLE
+#undef HGRAPH_2242_PAIR
+
+    // A schema-projection argument over a fresh named TSB.
+    template <typename A>
+    using ProjTag2242 = NominalBundle<"tests.hgraph2242", "ProjTag", false, BundleParents<>, BundleArguments<A>,
+                                      Field<"id", Int>>;
+
     [[nodiscard]] WiringArg auto_const_arg(Value value)
     {
         WiringArg arg;
@@ -2431,6 +2531,158 @@ TEST_CASE("operators: a later port can bind the target an auto-const scalar lift
     CHECK(resolve_auto_const(name, {ts_arg(empty_tsb), auto_const_arg(empty_bundle)}).impl != nullptr);
     CHECK_THROWS_AS(resolve_auto_const(name, {auto_const_arg(empty_bundle), auto_const_arg(empty_bundle)}),
                     OperatorResolutionError);
+}
+
+TEST_CASE("operators: an atomic generic nominal argument must be constructible", "[operators][hgraph#2242]")
+{
+    // The erased resolver answers TS<Token<A>> with the whole bundle the
+    // scalar bound; the generated wiring builds Token from A instead, and an
+    // UnknownTuple argument builds nothing.
+    register_overload<token_unknown_2242_, token_unknown_2242_node>();
+    register_overload<token_unknown_2242_, single_v_2242_fallback>();
+    register_overload<token_var_2242_, token_var_2242_node>();
+    register_overload<token_var_2242_, single_v_2242_fallback>();
+    const Value token = auto_const_bundle_of(value_schema_descriptor<Token2242<FixedTuple<Int, Int>>>::value_meta(),
+                                             "id", Value{Int{1}});
+    CHECK_OUTPUT(eval_node<token_var_2242_>(token), values<Int>(1));
+    CHECK_OUTPUT(eval_node<token_unknown_2242_>(token), values<Int>(2));
+}
+
+TEST_CASE("operators: an atomic generic nominal argument must rebuild the bound scalar",
+          "[operators][hgraph#2242]")
+{
+    // HomogeneousTuple<X> builds Token[tuple[int, ...]], not the supplied
+    // Token[tuple[int, int]].
+    register_overload<token_variadic_2242_, token_variadic_2242_node>();
+    register_overload<token_variadic_2242_, single_v_2242_fallback>();
+    const Value token = auto_const_bundle_of(value_schema_descriptor<Token2242<FixedTuple<Int, Int>>>::value_meta(),
+                                             "id", Value{Int{1}});
+    CHECK_OUTPUT(eval_node<token_variadic_2242_>(token), values<Int>(2));
+}
+
+TEST_CASE("operators: a TS leaf inside a named target rebuilds its generic argument", "[operators][hgraph#2242]")
+{
+    register_overload<token_holder_2242_, token_holder_2242_node>();
+    register_overload<token_holder_2242_, single_v_2242_fallback>();
+    register_overload<token_var_holder_2242_, token_var_holder_2242_node>();
+    register_overload<token_var_holder_2242_, single_v_2242_fallback>();
+    const auto *token_meta = value_schema_descriptor<Token2242<FixedTuple<Int, Int>>>::value_meta();
+    REQUIRE(token_meta != nullptr);
+    const Value token  = auto_const_bundle_of(token_meta, "id", Value{Int{1}});
+    const Value holder = auto_const_bundle_of(TypeRegistry::instance().un_named_bundle({{"t", token_meta}}), "t", token);
+    CHECK_OUTPUT(eval_node<token_var_holder_2242_>(holder), values<Int>(1));
+    CHECK_OUTPUT(eval_node<token_holder_2242_>(holder), values<Int>(2));
+}
+
+TEST_CASE("operators: a field-bound generic origin with no arguments lifts", "[operators][hgraph#2242]")
+{
+    // The generated resolver builds an origin with an empty argument pack
+    // from its fields; that is not the plain Bundle wildcard.
+    register_overload<field_only_2242_, field_only_2242_node>();
+    register_overload<field_only_2242_, single_v_2242_fallback>();
+    const Value id = auto_const_bundle_of(TypeRegistry::instance().un_named_bundle({{"id", scalar_type<Int>()}}), "id",
+                                          Value{Int{1}});
+    CHECK_OUTPUT(eval_node<field_only_2242_>(id), values<Int>(1));
+}
+
+TEST_CASE("operators: a nested origin's field dependency must be bound", "[operators][hgraph#2242]")
+{
+    // The generated resolver resolves an origin's fields as well as its
+    // arguments, at every depth: FieldInner's item needs U, bound by nothing.
+    register_overload<field_outer_2242_, field_outer_2242_node>();
+    register_overload<field_outer_2242_, single_v_2242_fallback>();
+    const Value id = auto_const_bundle_of(TypeRegistry::instance().un_named_bundle({{"id", scalar_type<Int>()}}), "id",
+                                          Value{Int{1}});
+    CHECK_OUTPUT(eval_node<field_outer_2242_>(id), values<Int>(2));
+}
+
+TEST_CASE("operators: a nested origin's parent dependency must be bound", "[operators][hgraph#2242]")
+{
+    // TokenChild's parent Token<U> needs U, bound by nothing.
+    register_overload<child_outer_2242_, child_outer_2242_node>();
+    register_overload<child_outer_2242_, single_v_2242_fallback>();
+    const Value id = auto_const_bundle_of(TypeRegistry::instance().un_named_bundle({{"id", scalar_type<Int>()}}), "id",
+                                          Value{Int{1}});
+    CHECK_OUTPUT(eval_node<child_outer_2242_>(id), values<Int>(2));
+}
+
+TEST_CASE("operators: an origin's parent dependency must be bound", "[operators][hgraph#2242]")
+{
+    register_overload<token_child_2242_, token_child_2242_node>();
+    register_overload<token_child_2242_, single_v_2242_fallback>();
+    register_overload<token_child_bound_2242_, token_child_bound_2242_node>();
+    register_overload<token_child_bound_2242_, pair_vu_2242_fallback>();
+    BundleBuilder builder{ValuePlanFactory::instance().type_for(TypeRegistry::instance().un_named_bundle(
+        {{"id", scalar_type<Int>()}, {"n", scalar_type<Int>()}}))};
+    builder.set("id", Value{Int{1}}.view());
+    builder.set("n", Value{Int{2}}.view());
+    const Value child = builder.build();
+    // Bound by another input, the parent builds and the candidate wires.
+    CHECK_OUTPUT(eval_node<token_child_bound_2242_>(child, Value{Int{3}}), values<Int>(1));
+    CHECK_OUTPUT(eval_node<token_child_2242_>(child), values<Int>(2));
+}
+
+TEST_CASE("operators: a held projection's temporal parents must be constructible", "[operators][hgraph#2242]")
+{
+    // The generated wiring resolves the held Token<U> parent of the
+    // projection; T alone is bound by the fields.
+    register_overload<held_derived_2242_, held_derived_2242_node>();
+    register_overload<held_derived_2242_, single_v_2242_fallback>();
+    register_overload<held_derived_bound_2242_, held_derived_bound_2242_node>();
+    register_overload<held_derived_bound_2242_, pair_vu_2242_fallback>();
+    BundleBuilder builder{ValuePlanFactory::instance().type_for(TypeRegistry::instance().un_named_bundle(
+        {{"id", scalar_type<Int>()}, {"n", scalar_type<Int>()}}))};
+    builder.set("id", Value{Int{1}}.view());
+    builder.set("n", Value{Int{2}}.view());
+    const Value derived = builder.build();
+    CHECK_OUTPUT(eval_node<held_derived_bound_2242_>(derived, Value{Int{3}}), values<Int>(1));
+    CHECK_OUTPUT(eval_node<held_derived_2242_>(derived), values<Int>(2));
+}
+
+TEST_CASE("operators: probing a schema-projection argument registers no name", "[operators][hgraph#2242]")
+{
+    // The projection's source is a fresh named TSB. Asking whether the
+    // origin can be built must not resolve that source, which would
+    // register the name even for a candidate its predicate then vetoes.
+    auto                      &registry = TypeRegistry::instance();
+    const std::string          source_name{"hgraph2242Source"};
+    const auto make_target = [] {
+        TypePattern target = to_pattern<NominalTSB<ProjTag2242<ScalarVar<"P">>, Field<"id", TS<ScalarVar<"T">>>>>();
+        REQUIRE(target.scalar.children.size() == 1);
+        ScalarPattern projection;
+        projection.kind      = ScalarPattern::Kind::SchemaProjection;
+        projection.projected = std::make_shared<const TypePattern>(
+            to_pattern<TSB<"hgraph2242Source", Field<"a", TS<ScalarVar<"T">>>>>());
+        projection.project_source = [](const ValueTypeMetaData *) -> const TSValueTypeMetaData * { return nullptr; };
+        projection.project_value  = [](const TSValueTypeMetaData *source) { return source->value_schema; };
+        target.scalar.children[0] = std::move(projection);
+        return target;
+    };
+    const auto register_candidate = [&](std::string_view name, bool allowed) {
+        OperatorImpl impl;
+        impl.name  = std::string{name};
+        impl.label = std::string{name};
+        impl.params.push_back(ParamPattern{.kind = ParamPattern::Kind::Input, .name = "ts0", .ts = make_target()});
+        impl.requires_predicate = [allowed](const ResolutionMap &, OperatorCallContext) { return allowed; };
+        impl.rank = operator_dispatch_detail::operator_rank(impl.params);
+        OperatorRegistry::instance().register_overload(std::move(impl));
+        register_auto_const_inputs(name, {TypePattern::var("A")});
+    };
+    register_candidate("hgraph2242_projection_vetoed", false);
+    register_candidate("hgraph2242_projection_allowed", true);
+    const Value id = auto_const_bundle_of(registry.un_named_bundle({{"id", scalar_type<Int>()}}), "id", Value{Int{1}});
+    REQUIRE(registry.named_tsb(source_name) == nullptr);
+
+    const auto vetoed = resolve_auto_const("hgraph2242_projection_vetoed", {auto_const_arg(id)});
+    REQUIRE(vetoed.impl != nullptr);
+    CHECK(vetoed.impl->params.front().ts.kind == TypePattern::Kind::Var);
+    CHECK(registry.named_tsb(source_name) == nullptr);
+
+    // A permitted candidate still wins, and matching alone registers nothing.
+    const auto allowed = resolve_auto_const("hgraph2242_projection_allowed", {auto_const_arg(id)});
+    REQUIRE(allowed.impl != nullptr);
+    CHECK(allowed.impl->params.front().ts.kind == TypePattern::Kind::TSB);
+    CHECK(registry.named_tsb(source_name) == nullptr);
 }
 
 TEST_CASE("operators: a generic nominal TSB input lifts a matching nominal scalar", "[operators][hgraph#2242]")

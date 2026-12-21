@@ -304,8 +304,9 @@ target the generated wiring will lift into, and publishes no name while the
 candidate is only being matched:
 
 - A target that interns no name (no named, nominal or generic-nominal ``TSB``
-  anywhere in it) is resolved exactly. Only structural schemas are interned.
-  It is then checked as ``wire_scalar_const`` checks it.
+  and no generic nominal scalar origin anywhere in it) is resolved exactly.
+  Only structural schemas are interned. It is then checked as
+  ``wire_scalar_const`` checks it.
 - A target that interns a name is checked field-wise
   (``scalar_lifts_into_pattern``). Each position asks what current-value
   compatibility of the resolved target would ask. A ``TSB`` is compared field
@@ -314,15 +315,38 @@ candidate is only being matched:
   ``TSD`` whose ``HomogeneousTuple<T>`` key resolves to ``tuple[Int, ...]``.
   The bindings must also be able to construct a nominal origin
   (``scalar_pattern_constructible``). As the generated resolver does, a generic
-  origin is built from its own arguments, each constructible in turn. The
+  origin is built from its own arguments, fields and parents, each
+  constructible in turn. A lowered generic origin therefore carries its
+  field and parent schema patterns (``ScalarPattern::bundle_fields`` and
+  ``bundle_parents``) beside its arguments. They are build dependencies only:
+  matching, ranking, substitution and variable collection do not read them.
+  An origin with no explicit arguments, such as ``FieldOnly`` with field
+  ``id: T``, is built from its fields once ``T`` is bound. It is not the
+  plain ``Bundle`` wildcard, which is never constructible. A field's ``U``
+  that nothing binds, in the origin or in an origin nested in its arguments,
+  makes it unconstructible. So does a generic parent ``Token<U>`` whose
+  ``U`` nothing binds. A held projection also builds its held temporal
+  parents, so each of its ``nominal_parents`` must be constructible. The
   origin's shared whole-bundle variable is not consulted: another input's
   ``Param[Float]`` binds ``Param``'s, yet leaves ``T`` unbound for a
   ``TagParam<T>`` input whose origin argument is ``Param<T>``, so that
-  candidate steps aside. The recursion follows nested
-  origins: ``Wrap<Param<T>>`` is constructible once ``T`` is bound by a field
-  or by another input. A variable must be bound, and a wildcard never is. This
-  is asked without running the origin's generated resolver, which would
-  register the instantiation.
+  candidate steps aside. The recursion follows nested origins:
+  ``Wrap<Param<T>>`` is constructible once ``T`` is bound by a field or by
+  another input. A variable must be bound, and a wildcard never is. This is
+  asked without running the origin's generated resolver, which would
+  register the instantiation. A schema-projection argument asks the same of
+  its source pattern instead of resolving it, so probing a candidate that its
+  predicate then vetoes registers no source name.
+  A scalar leaf whose scalar builds a generic origin, such as
+  ``TS<Token<A>>``, inside a named target or on its own, is rebuilt from
+  the bindings rather than resolved (``scalar_pattern_rebuild``). The erased
+  resolver would answer with the origin's shared binding, which is the
+  supplied scalar itself. The rebuilt origin is the supplied scalar only when
+  each argument pattern rebuilds the argument that scalar carries. With
+  scalar ``Token[tuple[int, int]]``, ``TS<Token<X>>`` lifts.
+  ``TS<Token<HomogeneousTuple<X>>>`` builds ``Token[tuple[int, ...]]`` and
+  ``TS<Token<UnknownTuple>>`` builds nothing, so both step aside. A window
+  (``TSW``) over a generic origin is not rebuilt and steps aside.
   Arguments are bound only by the candidate's patterns (fields, other inputs,
   resolvers), never read back from the scalar's nominal metadata. A
   ``NominalTSB<Tag<U>, ...>`` whose fields do not mention ``U`` steps aside
