@@ -390,8 +390,8 @@ namespace hgraph
         {
             if (const auto *origin = scalar_pattern_resolve(pattern.scalar, map)) { return origin; }
             if (pattern.nominal_origin_resolver == nullptr) { return nullptr; }
-            try { return pattern.nominal_origin_resolver(map); }
-            catch (...) { return nullptr; }
+            return fallback_on_exception(static_cast<const ValueTypeMetaData *>(nullptr),
+                                         [&] { return pattern.nominal_origin_resolver(map); });
         }
 
         /** The exact target the generated wiring interns for ``pattern``,
