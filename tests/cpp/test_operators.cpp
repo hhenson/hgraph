@@ -2788,6 +2788,145 @@ TEST_CASE("operators: a bound projection source must be accepted by its provider
     CHECK(ts_port.impl->params.front().ts.kind == TypePattern::Kind::TSB);
 }
 
+// r16 (hgraph#2242, review 12087): a test-only schema-projection extension
+// over a NAMED source. The provider projects a one-field TSB whose field is a
+// TS and rejects one whose field is a TSS. The generated resolver resolves the
+// projection exactly as the erased pattern does.
+namespace hgraph_2242_ext
+{
+    template <typename Source>
+    struct NamedProjection
+    {};
+
+    [[nodiscard]] inline const hgraph::ValueTypeMetaData *project_ts_field(const hgraph::TSValueTypeMetaData *source)
+    {
+        if (source == nullptr || source->kind != hgraph::TSTypeKind::TSB || source->field_count() != 1 ||
+            source->fields()[0].type == nullptr || source->fields()[0].type->kind != hgraph::TSTypeKind::TS)
+        {
+            return nullptr;
+        }
+        return source->value_schema;
+    }
+}  // namespace hgraph_2242_ext
+
+namespace hgraph
+{
+    template <typename Source>
+    struct scalar_descriptor<hgraph_2242_ext::NamedProjection<Source>>
+    {
+        [[nodiscard]] static constexpr bool is_concrete() noexcept { return false; }
+        [[nodiscard]] static const ValueTypeMetaData *value_meta() noexcept { return nullptr; }
+    };
+
+    template <typename Source>
+    struct scalar_pattern_lower<hgraph_2242_ext::NamedProjection<Source>>
+    {
+        [[nodiscard]] static ScalarPattern lower()
+        {
+            ScalarPattern pattern;
+            pattern.kind           = ScalarPattern::Kind::SchemaProjection;
+            pattern.projected      = std::make_shared<const TypePattern>(to_pattern<Source>());
+            pattern.project_source = [](const ValueTypeMetaData *) -> const TSValueTypeMetaData * { return nullptr; };
+            pattern.project_value  = &hgraph_2242_ext::project_ts_field;
+            return pattern;
+        }
+    };
+
+    template <typename Source>
+    struct scalar_resolver<hgraph_2242_ext::NamedProjection<Source>>
+    {
+        [[nodiscard]] static const ValueTypeMetaData *resolve(const ResolutionMap &m)
+        {
+            return scalar_pattern_resolve(to_scalar_pattern<hgraph_2242_ext::NamedProjection<Source>>(), m);
+        }
+    };
+}  // namespace hgraph
+
+namespace
+{
+    // One operator per source name, since an accepted call registers it.
+    template <fixed_string SourceName>
+    using NamedSource2242 = TSB<SourceName, Field<"a", TsVar<"U">>>;
+    template <fixed_string SourceName>
+    using NamedProjTag2242TS =
+        NominalTSB<ProjTag2242<hgraph_2242_ext::NamedProjection<NamedSource2242<SourceName>>>, Field<"id", TS<Int>>>;
+
+    template <fixed_string SourceName>
+    struct named_projection_2242_ : Operator<SourceName, In<"v", TsVar<"S">>, In<"u", TsVar<"R">>, Out<TS<Int>>>
+    {
+    };
+    template <fixed_string SourceName>
+    struct named_projection_2242_node
+    {
+        static constexpr auto name = "named_projection_2242_node";
+        static void eval(In<"v", NamedProjTag2242TS<SourceName>>, In<"u", TsVar<"U">>, Out<TS<Int>> out)
+        {
+            out.set(Int{1});
+        }
+    };
+
+    [[nodiscard]] Value id_2242_value()
+    {
+        return auto_const_bundle_of(TypeRegistry::instance().un_named_bundle({{"id", scalar_type<Int>()}}), "id",
+                                    Value{Int{1}});
+    }
+    template <fixed_string SourceName>
+    struct named_projection_tss_graph_2242
+    {
+        static constexpr auto name = "named_projection_tss_graph_2242";
+        static Port<TS<Int>>  compose(Wiring &w, Port<TSS<Int>> u)
+        {
+            return wire<named_projection_2242_<SourceName>>(w, id_2242_value(), u).template as<TS<Int>>();
+        }
+    };
+    template <fixed_string SourceName>
+    struct named_projection_ts_graph_2242
+    {
+        static constexpr auto name = "named_projection_ts_graph_2242";
+        static Port<TS<Int>>  compose(Wiring &w, Port<TS<Int>> u)
+        {
+            return wire<named_projection_2242_<SourceName>>(w, id_2242_value(), u).template as<TS<Int>>();
+        }
+    };
+    template <fixed_string SourceName>
+    void register_named_projection_2242()
+    {
+        register_overload<named_projection_2242_<SourceName>, named_projection_2242_node<SourceName>>();
+        register_overload<named_projection_2242_<SourceName>, pair_vu_2242_fallback>();
+    }
+}  // namespace
+
+TEST_CASE("operators: a named projection source must be accepted by its provider", "[operators][hgraph#2242]")
+{
+    // The projection appears only in the origin's argument. The provider
+    // must accept the source the generated resolver builds, judged without
+    // publishing the source's name: a TSS field is rejected and the fallback
+    // wires, a TS field is accepted and the narrow node wires.
+    auto &registry = TypeRegistry::instance();
+    const auto set_input = values<Value>(set_delta<Int>({1}, {}));
+
+    SECTION("a fresh name")
+    {
+        constexpr fixed_string name{"hgraph2242FreshSource"};
+        register_named_projection_2242<name>();
+        REQUIRE(registry.named_tsb("hgraph2242FreshSource") == nullptr);
+        CHECK_OUTPUT(eval_node<named_projection_tss_graph_2242<name>>(set_input), values<Int>(2));
+        CHECK(registry.named_tsb("hgraph2242FreshSource") == nullptr);
+        CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<name>>(values<Int>(3)), values<Int>(1));
+    }
+    SECTION("a registered name")
+    {
+        constexpr fixed_string tss_name{"hgraph2242RegisteredTssSource"};
+        constexpr fixed_string ts_name{"hgraph2242RegisteredTsSource"};
+        register_named_projection_2242<tss_name>();
+        register_named_projection_2242<ts_name>();
+        REQUIRE(registry.tsb("hgraph2242RegisteredTssSource", {{"a", ts_type<TSS<Int>>()}}) != nullptr);
+        REQUIRE(registry.tsb("hgraph2242RegisteredTsSource", {{"a", ts_type<TS<Int>>()}}) != nullptr);
+        CHECK_OUTPUT(eval_node<named_projection_tss_graph_2242<tss_name>>(set_input), values<Int>(2));
+        CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<ts_name>>(values<Int>(3)), values<Int>(1));
+    }
+}
+
 TEST_CASE("operators: a generic nominal TSB input lifts a matching nominal scalar", "[operators][hgraph#2242]")
 {
     // The field-wise check needs no erased nominal origin: the generated

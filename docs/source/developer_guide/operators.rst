@@ -336,11 +336,20 @@ candidate is only being matched:
   asked without running the origin's generated resolver, which would
   register the instantiation. A schema-projection argument asks the same of
   its source pattern instead of resolving it, so probing a candidate that its
-  predicate then vetoes registers no source name. A source that interns no
-  name, such as a variable another input binds, is resolved, and the provider
-  must accept it. A projection that only projects ``TS`` sources leaves the
-  origin without an argument for a ``TSS<Int>`` port, so that candidate steps
-  aside.
+  predicate then vetoes registers no source name. The provider must still
+  accept the source the generated resolver would build. A source that
+  interns no name, such as a variable another input binds, is resolved
+  (structure only). A named source is probed without publishing its name
+  (``ts_pattern_probe``). A name already registered with exactly the probed
+  fields answers with that schema. A fresh name answers with the structural
+  ``TSB`` of those fields as a stand-in, so a provider that judges the
+  source by its shape decides the same either way. A projection that only
+  projects ``TS`` sources leaves the origin without an argument for a
+  ``TSS<Int>`` port, so that candidate steps aside, whether its source is a
+  variable or a named ``TSB<"Source", Field<"a", U>>``, fresh or registered.
+  A provider that judges a fresh source by its name cannot be asked before
+  the name exists. Neither can a source position whose scalar builds a
+  generic origin. Those rely on constructibility alone.
   A scalar leaf whose scalar builds a generic origin, such as
   ``TS<Token<A>>``, inside a named target or on its own, is rebuilt from
   the bindings rather than resolved (``scalar_pattern_rebuild``). The erased

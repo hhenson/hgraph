@@ -6,6 +6,7 @@
 #include <fmt/ranges.h>
 
 #include <algorithm>
+#include <ranges>
 #include <sstream>
 #include <atomic>
 #include <exception>
@@ -369,6 +370,8 @@ namespace hgraph
 
         [[nodiscard]] bool ts_pattern_constructible(const TypePattern &pattern, const ResolutionMap &map);
         [[nodiscard]] bool pattern_interns_names(const TypePattern &pattern) noexcept;
+        [[nodiscard]] const TSValueTypeMetaData *ts_pattern_probe(const TypePattern &pattern, const ResolutionMap &map);
+        [[nodiscard]] bool scalar_pattern_interns_names(const ScalarPattern &pattern) noexcept;
 
         /** Whether the bindings can construct the scalar ``pattern``
             describes, as the generated ``scalar_resolver`` constructs it,
@@ -417,13 +420,15 @@ namespace hgraph
                 case ScalarPattern::Kind::SchemaProjection:
                 {
                     if (pattern.projected == nullptr || pattern.project_value == nullptr) { return false; }
-                    // A source that interns no name is resolved (structure
-                    // only) and the provider asked to accept it; a named
-                    // source is never resolved here, which would register
-                    // its name even for a vetoed candidate.
-                    if (pattern_interns_names(*pattern.projected)) { return ts_pattern_constructible(*pattern.projected, map); }
-                    const TSValueTypeMetaData *source = ts_pattern_resolve(*pattern.projected, map);
-                    return source != nullptr && pattern.project_value(source) != nullptr;
+                    // The provider must accept the source the generated
+                    // resolver would build. A named source is never resolved
+                    // here, which would register its name even for a vetoed
+                    // candidate: ts_pattern_probe answers with the schema
+                    // already registered under that name, or a structural
+                    // stand-in for a fresh one.
+                    if (!ts_pattern_constructible(*pattern.projected, map)) { return false; }
+                    const TSValueTypeMetaData *source = ts_pattern_probe(*pattern.projected, map);
+                    return source == nullptr || pattern.project_value(source) != nullptr;
                 }
                 case ScalarPattern::Kind::UnknownTuple: return false;
             }
@@ -464,6 +469,80 @@ namespace hgraph
                 case TypePattern::Kind::Signal: return true;
             }
             return false;
+        }
+
+        /** The time-series schema a constructible ``pattern`` resolves
+            to, found without publishing a name, so a schema-projection
+            provider can be asked to accept it. A pattern that interns no
+            name is resolved (structure only). A named ``TSB`` answers with
+            the schema registered under its name when that has exactly the
+            probed fields, and otherwise with the structural ``TSB`` of those
+            fields as a stand-in for the fresh name. A name already
+            registered with other fields is a conflict the wiring reports
+            (hgraph#2251). A generic or projected nominal ``TSB`` is stood in
+            for the same way. ``nullptr`` when a position cannot be built
+            without publishing a name (a scalar leaf over a generic origin);
+            the caller then relies on constructibility alone. */
+        [[nodiscard]] const TSValueTypeMetaData *ts_pattern_probe(const TypePattern &pattern, const ResolutionMap &map)
+        {
+            if (!pattern_interns_names(pattern)) { return ts_pattern_resolve(pattern, map); }
+            TypeRegistry &registry = TypeRegistry::instance();
+            switch (pattern.kind)
+            {
+                case TypePattern::Kind::TSB:
+                {
+                    if (pattern.schema_var) { return map.find_ts(pattern.name); }
+                    std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields;
+                    fields.reserve(pattern.children.size());
+                    for (std::size_t i = 0; i < pattern.children.size(); ++i)
+                    {
+                        const TSValueTypeMetaData *child = ts_pattern_probe(pattern.children[i], map);
+                        if (child == nullptr) { return nullptr; }
+                        fields.emplace_back(pattern.field_names[i], child);
+                    }
+                    if (pattern.named_bundle && !pattern.nominal_projected && !generic_nominal_tsb(pattern) &&
+                        !pattern.bundle_name.empty())
+                    {
+                        if (const TSValueTypeMetaData *named = registry.named_tsb(pattern.bundle_name);
+                            named != nullptr && named->field_count() == fields.size() &&
+                            std::ranges::all_of(std::views::iota(std::size_t{0}, fields.size()), [&](std::size_t i) {
+                                const TSFieldMetaData &field = named->fields()[i];
+                                return field.name != nullptr && fields[i].first == field.name &&
+                                       field.type == fields[i].second;
+                            }))
+                        {
+                            return named;
+                        }
+                    }
+                    return registry.un_named_tsb(fields);
+                }
+                case TypePattern::Kind::TSL:
+                {
+                    const TSValueTypeMetaData *element = ts_pattern_probe(pattern.children[0], map);
+                    if (element == nullptr) { return nullptr; }
+                    std::size_t size = pattern.fixed_size;
+                    if (pattern.size_var)
+                    {
+                        const std::optional<std::size_t> bound = map.find_size(pattern.size_name);
+                        if (!bound.has_value()) { return nullptr; }
+                        size = *bound;
+                    }
+                    return registry.tsl(element, size);
+                }
+                case TypePattern::Kind::TSD:
+                {
+                    if (scalar_pattern_interns_names(pattern.scalar)) { return nullptr; }
+                    const ValueTypeMetaData   *key   = scalar_pattern_resolve(pattern.scalar, map);
+                    const TSValueTypeMetaData *value = ts_pattern_probe(pattern.children[0], map);
+                    return key != nullptr && value != nullptr ? registry.tsd(key, value) : nullptr;
+                }
+                case TypePattern::Kind::REF:
+                {
+                    const TSValueTypeMetaData *target = ts_pattern_probe(pattern.children[0], map);
+                    return target != nullptr ? registry.ref(target) : nullptr;
+                }
+                default: return nullptr;
+            }
         }
 
         /** Whether resolving the scalar ``pattern`` can intern a NAME: it
