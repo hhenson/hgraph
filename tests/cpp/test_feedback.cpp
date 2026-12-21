@@ -767,6 +767,168 @@ namespace
         };
     };
 
+    // A selector designates a whole dictionary of windows after some keys
+    // already hold history (hgraph#2240). The sampled binding publishes only
+    // the windows that change on that cycle.
+    struct SampledWholeWindowDictGraph
+    {
+        using Window = TSWDuration<Int, 10, 0>;
+        using Dict = WindowDict<Window>;
+        using AdaptedSource = TSD<Owned<Int>, Window>;
+
+        struct WritePlain
+        {
+            static void eval(In<"key", TS<Int>> key, In<"sample", TS<Int>> sample, Out<Dict> out)
+            {
+                out[key.value()].push(sample.value());
+            }
+        };
+
+        struct WriteAdapted
+        {
+            static void eval(In<"key", TS<Int>> key, In<"sample", TS<Int>> sample, Out<AdaptedSource> out)
+            {
+                const Value plain_key{key.value()};
+                auto edit = out.begin_mutation(out.evaluation_time());
+                const Value owned_key{edit.layout().key_binding, plain_key.view()};
+                auto child = edit.at(owned_key.view());
+                child.as_window().begin_mutation(out.evaluation_time()).push(Value{sample.value()}.view());
+            }
+        };
+
+        template <Int Key>
+        struct WriteWindow
+        {
+            static void eval(In<"key", TS<Int>> key, In<"sample", TS<Int>> sample, Out<Window> out)
+            {
+                if (key.value() == Key) { out.push(sample.value()); }
+            }
+        };
+
+        struct JoinWindows
+        {
+            static void eval(In<"one", REF<Window>> one, In<"two", REF<Window>> two, Out<WindowDict<REF<Window>>> out)
+            {
+                if (one.modified()) { out[1].set(one.value()); }
+                if (two.modified()) { out[2].set(two.value()); }
+            }
+        };
+
+        template <typename Source>
+        struct Choose
+        {
+            static void eval(In<"select", TS<Bool>>, In<"dict", Source, InputActivity::Passive> dict,
+                             Out<REF<Source>> out)
+            {
+                out.set(dict.base().reference());
+            }
+        };
+
+        static void describe_change(std::ostringstream &text, const ValueView &change)
+        {
+            const auto fields = change.as_bundle();
+            const auto added = fields.at("added").as_indexed_view();
+            text << " delta";
+            for (std::size_t i = 0; i < added.size(); ++i) { text << ' ' << added.at(i).checked_as<Int>(); }
+            if (fields.at("replacement").has_value()) { text << " replacement"; }
+            if (fields.at("cleared").checked_as<bool>()) { text << " cleared"; }
+        }
+
+        struct Retarget
+        {
+            static void eval(In<"select", TS<Bool>> select, In<"left", Dict, InputActivity::Passive> left,
+                             In<"right", Dict, InputActivity::Passive> right, Out<REF<Dict>> out)
+            {
+                out.set(select.value() ? left.base().reference() : right.base().reference());
+            }
+        };
+
+        struct Read
+        {
+            static void eval(In<"dict", Dict> dict, Out<TS<Str>> out)
+            {
+                const auto now = dict.evaluation_time();
+                REQUIRE(dict.modified());
+                const auto delta = dict.base().delta_value();
+                REQUIRE(delta.has_value());
+                const auto removed = delta.as_bundle().at("removed").as_set();
+                const auto modified = delta.as_bundle().at("modified").as_map();
+                const auto book = dict.base().data_view().as_dict();
+                std::ostringstream text;
+                std::size_t listed = 0;
+                for (const Int key : {Int{1}, Int{2}, Int{3}})
+                {
+                    const Value public_key{key};
+                    if (removed.contains(public_key.view())) { text << (listed++ == 0 ? "" : "; ") << "-" << key; }
+                }
+                for (const Int key : {Int{1}, Int{2}, Int{3}})
+                {
+                    const Value public_key{key};
+                    if (!dict.contains(key)) { continue; }
+                    const auto window = dict[key];
+                    const Value data_key{book.layout().key_binding, public_key.view()};
+                    const auto child = book.at(data_key.view());
+                    const auto arrival = window.base().delta_value();
+                    text << (listed++ == 0 ? "" : "; ") << key << ' ' << window_contents(window);
+                    if (arrival.has_value()) { text << " arrival " << arrival.checked_as<Int>(); }
+                    // The window reports its own arrival through the
+                    // dictionary's modified map, never its held history.
+                    CHECK(modified.contains(public_key.view()) == arrival.has_value());
+                    CHECK(child.as_window().delta_value(now).has_value() == arrival.has_value());
+                    if (modified.contains(public_key.view())) { describe_change(text, modified.at(public_key.view())); }
+                }
+                CHECK(modified.key_set().size() == modified.size());
+                // The link's own delta is the same public change.
+                const auto link = dict.base().input_data_view();
+                if (link.ops().is_target_link) { CHECK(link.delta_value(now) == delta); }
+                // Canonical capture still replicates held history on a sampled bind.
+                if (dict.base().delta_is_sampled_rebind())
+                {
+                    const Value captured = capture_delta(dict.base());
+                    CHECK(captured.as_bundle().at("modified").as_map().size() == dict.size());
+                }
+                text << " keys " << modified.size();
+                out.set(text.str());
+            }
+        };
+
+        enum class Shape { Plain, Proxy, KeyAdapted };
+
+        struct RetargetGraph
+        {
+            static Port<TS<Str>> compose(Wiring &w, Port<TS<Bool>> select, Port<TS<Int>> left_keys,
+                                         Port<TS<Int>> left_samples, Port<TS<Int>> right_keys,
+                                         Port<TS<Int>> right_samples)
+            {
+                return wire<Read>(w, wire<Retarget>(w, select, wire<WritePlain>(w, left_keys, left_samples),
+                                                    wire<WritePlain>(w, right_keys, right_samples)));
+            }
+        };
+
+        template <Shape S>
+        struct Graph
+        {
+            static Port<TS<Str>> compose(Wiring &w, Port<TS<Bool>> select, Port<TS<Int>> keys, Port<TS<Int>> samples)
+            {
+                if constexpr (S == Shape::Plain)
+                {
+                    return wire<Read>(w, wire<Choose<Dict>>(w, select, wire<WritePlain>(w, keys, samples)));
+                }
+                else if constexpr (S == Shape::Proxy)
+                {
+                    auto refs = wire<JoinWindows>(w, wire<WriteWindow<1>>(w, keys, samples),
+                                                  wire<WriteWindow<2>>(w, keys, samples));
+                    return wire<Read>(w, wire<Choose<Dict>>(w, select, Port<Dict>{w, refs.erased()}));
+                }
+                else
+                {
+                    auto source = wire<WriteAdapted>(w, keys, samples);
+                    return wire<Read>(w, wire<Choose<AdaptedSource>>(w, select, source));
+                }
+            }
+        };
+    };
+
     using WindowList = TSL<DurationWindow, 1>;
     using WindowBundle = UnNamedTSB<Field<"window", DurationWindow>, Field<"scalar", TS<Int>>>;
     using WindowDictOfDict = WindowDict<WindowDict<DurationWindow>>;
@@ -958,6 +1120,48 @@ TEST_CASE("Projected dictionary windows publish the change on same-cycle binding
     };
     SECTION("referenced windows") { check.operator()<false>(); }
     SECTION("adapted keys over referenced windows") { check.operator()<true>(); }
+}
+
+TEST_CASE("Sampled whole-dictionary window bindings publish arrivals and omit quiet keys", "[dict_delta][window]")
+{
+    using Graph = SampledWholeWindowDictGraph;
+    const auto select = values<Bool>(none, true);
+    const auto keys = values<Int>(1, 2, 2, 1);
+    const auto samples = values<Int>(4, 5, 6, 8);
+    // Stop before the windows start to expire.
+    const EvalNodeRunOptions run{.end_time = MIN_ST + 4 * MIN_TD};
+    const auto expected = values<Str>(none, "1 [4]; 2 [5] arrival 5 delta 5 keys 1",
+                                      "1 [4]; 2 [5, 6] arrival 6 delta 6 keys 1",
+                                      "1 [4, 8] arrival 8 delta 8; 2 [5, 6] keys 1");
+    SECTION("slot-backed dictionary")
+    {
+        CHECK_OUTPUT(eval_node_with_options<Graph::Graph<Graph::Shape::Plain>>(run, select, keys, samples), expected);
+    }
+    SECTION("dictionary of referenced windows")
+    {
+        CHECK_OUTPUT(eval_node_with_options<Graph::Graph<Graph::Shape::Proxy>>(run, select, keys, samples), expected);
+    }
+    SECTION("adapted keys")
+    {
+        CHECK_OUTPUT(eval_node_with_options<Graph::Graph<Graph::Shape::KeyAdapted>>(run, select, keys, samples),
+                     expected);
+    }
+    SECTION("a quiet sampled bind publishes no window key")
+    {
+        CHECK_OUTPUT(eval_node_with_options<Graph::Graph<Graph::Shape::Plain>>(
+                         run, select, values<Int>(1, none, 1), values<Int>(4, none, 7)),
+                     values<Str>(none, "1 [4] keys 0", "1 [4, 7] arrival 7 delta 7 keys 1"));
+    }
+    SECTION("a re-point publishes the new dictionary's arrivals")
+    {
+        const EvalNodeRunOptions repoint{.end_time = MIN_ST + 2 * MIN_TD};
+        CHECK_OUTPUT(eval_node_with_options<Graph::RetargetGraph>(repoint, values<Bool>(false, true), values<Int>(1, 2),
+                                                                  values<Int>(4, 5), values<Int>(3), values<Int>(9)),
+                     values<Str>("3 [9] arrival 9 delta 9 keys 1", "-3; 1 [4]; 2 [5] arrival 5 delta 5 keys 1"));
+        CHECK_OUTPUT(eval_node_with_options<Graph::RetargetGraph>(repoint, values<Bool>(false, true), values<Int>(1),
+                                                                  values<Int>(4), values<Int>(3), values<Int>(9)),
+                     values<Str>("3 [9] arrival 9 delta 9 keys 1", "-3; 1 [4] keys 0"));
+    }
 }
 
 TEST_CASE("sampled duration windows preserve the source's readiness span", "[window-feedback]")

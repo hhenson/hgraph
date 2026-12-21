@@ -614,7 +614,13 @@ Value and reference crossings
     the C++ capture of the same state, which the shaper makes a
     ``SetDelta`` (hgraph#2152). A representation with no
     children and one form leaves the slot null. The facade asks the ops
-    table and looks at no kind or schema.
+    table and looks at no kind or schema. A dictionary of windows is the
+    one exception, because its held history is not an arrival and the value
+    op takes no evaluation time. A sampled read of such a dictionary goes
+    through ``sampled_value_as_delta_to_python``, which publishes only the
+    windows that arrive or clear in that cycle. A window child of a sampled
+    dictionary reads its arrival through ``window_arrival_to_python``
+    (hgraph#2240).
   * A PEP 695 alias that names an ``Optional`` is looked through before the
     annotation is read, so ``TS[Maybe]`` of ``type Maybe = int | None`` is
     ``TS[Optional[int]]``.

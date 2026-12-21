@@ -202,6 +202,16 @@ namespace hgraph::python_bridge
         return take(table.delta_to_python_impl(table.context, data.data(), view.evaluation_time()));
     }
 
+    namespace
+    {
+        [[nodiscard]] bool in_window_dictionary(const TSInputView &view)
+        {
+            if (!view.has_parent_input()) { return false; }
+            const auto *parent = view.parent_input().schema();
+            return parent != nullptr && parent->kind == TSTypeKind::TSD;
+        }
+    }  // namespace
+
     nb::object delta_value_to_python(const TSInputView &view)
     {
         const auto *view_schema = view.schema();
@@ -224,7 +234,18 @@ namespace hgraph::python_bridge
         // not on the already-valid target. In that case the input delta is
         // the target's current value, exported by the target TSData strategy
         // in the form a delta has (RFC 0050).
-        if (!data.ops().is_target_link && view.delta_is_sampled_rebind()) { return value_as_delta_to_python(data); }
+        // A window in a sampled dictionary publishes only its arrival, also
+        // through a referencing child link; held history is not an arrival
+        // (hgraph#2240).
+        if (view_schema != nullptr && view_schema->kind == TSTypeKind::TSW && view.delta_is_sampled_rebind() &&
+            in_window_dictionary(view))
+        {
+            return window_arrival_to_python(data, view.evaluation_time());
+        }
+        if (!data.ops().is_target_link && view.delta_is_sampled_rebind())
+        {
+            return sampled_value_as_delta_to_python(data, view.evaluation_time());
+        }
 
         nb::object delta = delta_value_to_python(data, view.evaluation_time());
         if (!delta.is_none()) { return delta; }

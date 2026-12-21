@@ -184,6 +184,100 @@ def test_projected_dictionary_window_delta_on_same_cycle_binding(adapt_key, sele
         assert delta == expected_delta
 
 
+def _sampled_window_dictionary_app(shape, observed):
+    """A selector designates a whole dictionary of windows after key 1 already holds history."""
+    import _hgraph
+    from hgraph._types import _TsExpr
+
+    window = hg.TSW[int, hg.WindowSize[10 * hg.MIN_TD], hg.WindowSize[timedelta(0)]]
+    windows = hg.TSD[int, window]
+    refs = hg.TSD[int, hg.REF[window]]
+    read_type = windows
+    if shape == "key_adapter":
+        # Supply an explicit native key layout to force the key adapter.
+        owned_key = _hgraph.owned_vt(_hgraph.value_type("int"))
+        read_type = _TsExpr(_hgraph.tsd(owned_key, window.handle), "TSD[Owned[int], window]")
+
+    @hg.compute_node(valid=())
+    def append(one: hg.TS[int], two: hg.TS[int]) -> windows:
+        return {key: ts.value for key, ts in ((1, one), (2, two)) if ts.modified}
+
+    @hg.compute_node
+    def join(one: hg.REF[window], two: hg.REF[window]) -> refs:
+        return {1: one.value, 2: two.value}
+
+    @hg.compute_node(active=("select",), valid=("select",))
+    def choose(select: hg.TS[bool], book: hg.REF[windows]) -> hg.REF[windows]:
+        return book.value
+
+    @hg.compute_node
+    def read(book: read_type) -> hg.TS[int]:
+        children = {key: book[key].delta_value for key in sorted(book.keys()) if book[key].valid}
+        observed.append((dict(book.delta_value), children))
+        return len(book)
+
+    @hg.graph
+    def app(select: hg.TS[bool], one: hg.TS[int], two: hg.TS[int]) -> hg.TS[int]:
+        if shape == "proxy":
+            period = 10 * hg.MIN_TD
+            book = join(hg.to_window(one, period, timedelta(0)), hg.to_window(two, period, timedelta(0)))
+        else:
+            book = append(one, two)
+        return read(choose(select, book))
+
+    return app
+
+
+@pytest.mark.parametrize("shape", ["slot", "proxy", "key_adapter"])
+@pytest.mark.parametrize(
+    "one,two,expected",
+    [
+        ([4, None, None, 8], [None, 5, 6],
+         [({2: 5}, {1: None, 2: 5}), ({2: 6}, {1: None, 2: 6}), ({1: 8}, {1: 8, 2: None})]),
+        ([4, None, 7], [], [({}, {1: None}), ({1: 7}, {1: 7})]),
+    ],
+    ids=["arrival-on-bind", "quiet-bind"],
+)
+def test_sampled_whole_dictionary_publishes_window_arrivals_not_held_history(shape, one, two, expected):
+    # hgraph#2240: the bind samples key 1's held history; it is not an arrival.
+    observed = []
+    app = _sampled_window_dictionary_app(shape, observed)
+    hg.eval_node(app, [None, True], one, two, __end_time__=hg.MIN_ST + len(one) * hg.MIN_TD)
+    assert observed == expected
+
+
+@pytest.mark.parametrize("quiet", [False, True], ids=["arrival", "quiet"])
+def test_sampled_whole_dictionary_repoint_publishes_window_arrivals(quiet):
+    window = hg.TSW[int, hg.WindowSize[10 * hg.MIN_TD], hg.WindowSize[timedelta(0)]]
+    windows = hg.TSD[int, window]
+    observed = []
+
+    @hg.compute_node
+    def append(key: hg.TS[int], sample: hg.TS[int]) -> windows:
+        return {key.value: sample.value}
+
+    @hg.compute_node(active=("select",), valid=("select",))
+    def choose(select: hg.TS[bool], left: hg.REF[windows], right: hg.REF[windows]) -> hg.REF[windows]:
+        return (left if select.value else right).value
+
+    @hg.compute_node
+    def read(book: windows) -> hg.TS[int]:
+        observed.append((book.delta_value, {key: book[key].delta_value for key in sorted(book.keys())}))
+        return len(book)
+
+    @hg.graph
+    def app(select: hg.TS[bool], left_key: hg.TS[int], left: hg.TS[int], right: hg.TS[int]) -> hg.TS[int]:
+        return read(choose(select, append(left_key, left), append(hg.const(3), right)))
+
+    left_keys, left = ([1], [4]) if quiet else ([1, 2], [4, 5])
+    hg.eval_node(app, [False, True], left_keys, left, [9], __end_time__=hg.MIN_ST + 2 * hg.MIN_TD)
+    assert observed[0] == ({3: 9}, {3: 9})
+    delta, children = observed[1]
+    assert children == ({1: None} if quiet else {1: None, 2: 5})
+    assert {key: value for key, value in delta.items() if value is not hg.REMOVE} == ({} if quiet else {2: 5})
+    assert [key for key, value in delta.items() if value is hg.REMOVE] == [3]
+
+
 def test_direct_owner_expires_equal_timestamp_samples_after_the_inclusive_boundary():
     start = hg.MIN_ST + 10 * hg.MIN_TD
     period = 2 * hg.MIN_TD

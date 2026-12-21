@@ -86,6 +86,13 @@ Sampled
    are removed, new-only keys are added, and live ``TSD`` children on the new
    target are sampled as modified.
 
+   A dictionary of windows is the exception in its delta. A window's held
+   history is not an arrival, so the sampled delta carries only the windows
+   that arrive or clear in that cycle, each with its own change, and a quiet
+   window's delta is empty (hgraph#2240). The children still read modified,
+   and the canonical ``capture_delta`` still replicates every window's
+   history as a replacement.
+
 The current method names apply those rules directly:
 
 ``bind_sampled``

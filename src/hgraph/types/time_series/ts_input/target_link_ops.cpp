@@ -409,9 +409,12 @@ namespace hgraph::detail
             }
 
             Value captured{};
+            // A sampled dictionary of windows takes the keyed capture even
+            // without a transition: its current state is not its delta.
             if (state.schema != nullptr &&
                 (state.schema->kind == TSTypeKind::TSS || state.schema->kind == TSTypeKind::TSD) &&
-                transition)
+                (transition || (sampled_now && state.schema->kind == TSTypeKind::TSD &&
+                                state.schema->element_ts()->kind == TSTypeKind::TSW)))
             {
                 if (memory == nullptr) { return {}; }
                 if (!state.link_type)

@@ -410,7 +410,10 @@ for all values that left. C++ nodes can iterate ``removed_values()`` and
 A dictionary of windows can tick with an empty ``delta_value``. Expiry alone
 or sampling held history leaves the window key out of the dictionary delta.
 Arrivals and explicit clears include the key. The child window's change
-still records its departures on that cycle.
+still records its departures on that cycle. This also applies when a
+reference selects the whole dictionary. The binding cycle publishes only the
+windows that arrive or clear, and a quiet window's ``delta_value`` is
+``None``.
 
 A completed root step keeps its removals readable while the caller inspects
 it, including after a same-time continuation. The next accepted evaluation

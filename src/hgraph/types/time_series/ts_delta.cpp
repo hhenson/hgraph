@@ -2793,7 +2793,23 @@ namespace hgraph
                     }
                 }
                 MapBuilder modified{key_binding, delta_binding};
-                if (sampled)
+                if (sampled && schema.element_ts()->kind == TSTypeKind::TSW)
+                {
+                    // Sampling a dictionary of windows publishes each window's
+                    // own change on this cycle. Held history is not an arrival,
+                    // and a quiet window leaves its key out (hgraph#2240).
+                    for (const auto &[key, child] : dict.valid_items())
+                    {
+                        if (!child.valid() || !detail::dictionary_child_has_public_delta(child, evaluation_time))
+                        {
+                            continue;
+                        }
+                        detail::set_projected_item(
+                            modified, key_binding, delta_binding, key,
+                            capture_window_delta(child.as_window(), evaluation_time).view(), schema.element_ts());
+                    }
+                }
+                else if (sampled)
                 {
                     for (const auto &[key, child] : dict.valid_items())
                     {

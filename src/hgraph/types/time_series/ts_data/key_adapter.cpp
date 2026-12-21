@@ -1795,8 +1795,11 @@ namespace hgraph
                 {
                     if (!dict_slot_matches<2>(nullptr, memory, slot)) { return false; }
                     if (ctx(context)->layout.element_type.ops_ref().kind != TSTypeKind::TSW) { return true; }
-                    const auto dict = tsd_adapter_storage(memory).source_dict();
-                    return detail::dictionary_child_has_public_delta(dict.at_slot(slot), dict.last_modified_time());
+                    // Date the change by the adapter's own clock, as the slot store
+                    // and the proxy do (hgraph#2240).
+                    const auto &adapter = tsd_adapter_storage(memory);
+                    return detail::dictionary_child_has_public_delta(adapter.source_dict().at_slot(slot),
+                                                                    adapter.tracking().last_modified_time);
                 }
             }
 

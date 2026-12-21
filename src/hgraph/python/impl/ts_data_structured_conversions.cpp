@@ -4,6 +4,7 @@
 #include <hgraph/types/time_series/ts_data/base_view.h>
 
 #include "../../types/metadata/detail/ts_data_seams.h"
+#include "../../types/time_series/ts_data/collection_materialization.h"
 
 #include <hgraph/python/bridge_state.h>
 #include <hgraph/python/conversion.h>
@@ -49,8 +50,7 @@ namespace hgraph::python_bridge
 
             // The modified map already selected arrivals and explicit clears.
             // A sampled link can export held history through its Python delta.
-            const auto arrival = child.delta_value(evaluation_time);
-            return arrival.has_value() ? to_python(arrival) : nb::none();
+            return window_arrival_to_python(child, evaluation_time);
         }
 
         // -- shared Python-shape helpers ----------------------------------------------
@@ -1013,6 +1013,40 @@ namespace hgraph::python_bridge
             return result;
         }
     }  // namespace
+
+    nb::object window_arrival_to_python(const TSDataView &window, DateTime evaluation_time)
+    {
+        const auto arrival = window.delta_value(evaluation_time);
+        return arrival.has_value() ? to_python(arrival) : nb::none();
+    }
+
+    bool is_window_dictionary(const TSDataView &view) noexcept
+    {
+        if (!view.valid() || view.ops().kind != TSTypeKind::TSD) { return false; }
+        const auto *schema = view.schema();
+        return schema != nullptr && schema->element_ts() != nullptr && schema->element_ts()->kind == TSTypeKind::TSW;
+    }
+
+    nb::dict sampled_window_dict_modified(const TSDataView &view, DateTime evaluation_time)
+    {
+        nb::dict modified;
+        const auto dict = view.as_dict();
+        for (const auto &[key, child] : dict.valid_items())
+        {
+            if (!child.valid() || !detail::dictionary_child_has_public_delta(child, evaluation_time)) { continue; }
+            modified[to_python(key)] = projected_dict_child_delta(child, evaluation_time);
+        }
+        return modified;
+    }
+
+    nb::object sampled_value_as_delta_to_python(const TSDataView &view, DateTime evaluation_time)
+    {
+        if (!is_window_dictionary(view)) { return value_as_delta_to_python(view); }
+        nb::dict result;
+        result[nb::str{"modified"}] = sampled_window_dict_modified(view, evaluation_time);
+        result[nb::str{"removed"}]  = nb::set{};
+        return result;
+    }
 
     void fill_structured_ts_data_conversions(PythonOps::TSData &section) noexcept
     {

@@ -197,7 +197,7 @@ namespace hgraph::python_bridge
                         if (current_is_dict && current.as_dict().contains(key)) { continue; }
                         removed.add(to_python(key));
                     }
-                    nb::object whole = value_as_delta_to_python(target);
+                    nb::object whole = sampled_value_as_delta_to_python(target, evaluation_time);
                     nb::dict   modified;
                     if (nb::isinstance<nb::dict>(whole))
                     {
@@ -215,7 +215,8 @@ namespace hgraph::python_bridge
             }
             // A sampled link's delta is its target's current value, in the
             // form the target gives a delta (RFC 0050).
-            return sampled ? value_as_delta_to_python(target) : delta_value_to_python(target, evaluation_time);
+            return sampled ? sampled_value_as_delta_to_python(target, evaluation_time)
+                           : delta_value_to_python(target, evaluation_time);
         }
 
         [[nodiscard]] nb::object target_link_dict_delta_to_python(const void *context, const void *memory,
@@ -233,7 +234,11 @@ namespace hgraph::python_bridge
             {
                 removed.add(to_python(key));
             }
-            if (seams::target_link_sampled(context, memory, evaluation_time))
+            if (seams::target_link_sampled(context, memory, evaluation_time) && is_window_dictionary(target))
+            {
+                modified = sampled_window_dict_modified(target, evaluation_time);
+            }
+            else if (seams::target_link_sampled(context, memory, evaluation_time))
             {
                 const auto dict = target.as_dict();
                 const auto items = dict.items();

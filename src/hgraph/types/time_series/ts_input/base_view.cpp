@@ -1044,6 +1044,17 @@ namespace hgraph
                     return ValueView{data.layout().delta_binding, nullptr};
                 }
                 const auto *link = data_.link_storage();
+                // A sampled dictionary of windows publishes the link's keyed
+                // change: removed keys and each window's own change on this
+                // cycle. Its held history is not an arrival (hgraph#2240).
+                const bool window_dict = data.ops().kind == TSTypeKind::TSD && schema() != nullptr &&
+                                         schema()->element_ts()->kind == TSTypeKind::TSW;
+                if (window_dict && link != nullptr && data_.is_target_root() && delta_is_sampled_rebind())
+                {
+                    auto keyed = data_.raw_data.delta_value(
+                        target_delta_time(link->tracking.last_modified_time, evaluation_time_));
+                    if (keyed.has_value()) { return keyed; }
+                }
                 const DateTime ancestor_sample =
                     ancestor_structural_sample_time(data_.raw_data, link, data_.target_path_node());
                 // A window or dynamic list never publishes its value as a
@@ -1054,7 +1065,7 @@ namespace hgraph
                     link_rebind_in_cycle(*link, data_.is_target_root(), ancestor_sample,
                                          data.last_modified_time(), evaluation_time_) &&
                     data.has_current_value() &&
-                    data.ops().kind != TSTypeKind::TSW &&
+                    data.ops().kind != TSTypeKind::TSW && !window_dict &&
                     !(data.ops().kind == TSTypeKind::TSL && schema() != nullptr &&
                       schema()->is_unbounded_tsl()))
                 {
