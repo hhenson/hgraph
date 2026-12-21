@@ -16,6 +16,7 @@
 #include <hgraph/util/date_time.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
 #include <array>
@@ -915,4 +916,75 @@ TEST_CASE("single-shot scheduler: a start-cycle mark survives a later future req
     using testing::values;
     CHECK_OUTPUT(testing::eval_node<StartCycleThenFutureNode<false>>(), values<Int>(1, std::nullopt, std::nullopt, 2));
     CHECK_OUTPUT(testing::eval_node<StartCycleThenFutureNode<true>>(), values<Int>(1, std::nullopt, std::nullopt, 2));
+}
+
+TEST_CASE("node scheduler: failure cleanup retires skipped children without calling their observers (hgraph#2252)",
+          "[scheduler]")
+{
+    // The owner fails at 1us before it evaluates either child. Cleanup keeps
+    // each child's later alarm and calls no schedule observer, so one that
+    // throws cannot end the process from noexcept cleanup.
+    const auto first = base + MIN_TD;
+    const auto sibling_next = base + MIN_TD * 2;
+    const auto child_next = base + MIN_TD * 3;
+    std::vector<DateTime> parent_calls, child_calls, sibling_calls;
+    std::array<GraphView, 2> children;
+    NodeTypeMetaData schema;
+    schema.display_name = "failing_owner";
+    schema.node_kind = NodeKind::PullSource;
+    schema.output_schema = ts_type<TS<Int>>();
+    NodeCallbacks callbacks;
+    callbacks.evaluate = [&](const NodeView &, DateTime now) {
+        parent_calls.push_back(now);
+        if (now == first) { throw std::runtime_error("owner fails"); }
+        for (const auto &child : children)
+            if (child.next_scheduled_time() == now) { REQUIRE(child.evaluate(now)); }
+    };
+    GraphBuilder graph_builder;
+    graph_builder.add_node(NodeBuilder::native(std::move(schema), std::move(callbacks)));
+    GraphExecutorBuilder builder;
+    auto executor = builder.graph_builder(std::move(graph_builder)).mode(GraphExecutorMode::ExternallyDriven)
+        .end_time(base + MIN_TD * 10).make_executor();
+    const auto engine = executor.view();
+    engine.start_external(base);
+    const auto graph = engine.graph();
+    const auto owner = graph.node_at(0);
+    GraphBuilder child_builder, sibling_builder;
+    child_builder.add_node(record_schedule_callbacks(child_calls, true));
+    sibling_builder.add_node(record_schedule_callbacks(sibling_calls, true));
+    auto child = child_builder.make_nested_graph(owner.pointer());
+    auto sibling = sibling_builder.make_nested_graph(owner.pointer());
+    children = {child.view(), sibling.view()};
+    for (const auto &nested : children) { nested.start(base); }
+    NodeScheduler alarm{children[0].node_at(0).scheduler_state(), &child, 0, base};
+    NodeScheduler sibling_alarm{children[1].node_at(0).scheduler_state(), &sibling, 0, base};
+    REQUIRE(alarm.schedule(first, "first"));
+    REQUIRE(alarm.schedule(child_next, "next"));
+    REQUIRE(sibling_alarm.schedule(first, "first"));
+    REQUIRE(sibling_alarm.schedule(sibling_next, "next"));
+    int observed = 0;
+    for (const auto &nested : children)
+    {
+        nested.set_child_schedule_observer(
+            [](void *count, DateTime, bool) {
+                ++*static_cast<int *>(count);
+                throw std::runtime_error("observer fails");
+            },
+            &observed);
+    }
+    REQUIRE(graph.next_scheduled_time() == first);
+
+    CHECK_THROWS_WITH(engine.step(first), Catch::Matchers::ContainsSubstring("owner fails"));
+    graph.finish_failed_evaluation();
+    CHECK(observed == 0);
+    CHECK(children[0].next_scheduled_time() == child_next);
+    CHECK(children[1].next_scheduled_time() == sibling_next);
+    CHECK(graph.next_scheduled_time() == sibling_next);
+    CHECK(NodeScheduler{children[0].node_at(0).scheduler_state(), &child, 0, first}.tag_time("next") == child_next);
+    CHECK_FALSE(NodeScheduler{children[0].node_at(0).scheduler_state(), &child, 0, first}.has_tag("first"));
+    CHECK(child_calls.empty());
+    CHECK(sibling_calls.empty());
+    for (const auto &nested : children) { nested.set_child_schedule_observer(nullptr, nullptr); }
+    for (const auto &nested : children) { nested.stop(); }
+    engine.stop_external();
 }

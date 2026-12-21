@@ -1154,7 +1154,7 @@ namespace wake_2252
                 CHECK(diagnostic.message == "quote divides by zero");
                 CHECK(diagnostic.context->node.find(trace.failure_node) != std::string::npos);
                 CHECK(diagnostic.context->phase == "evaluate");
-                CHECK(diagnostic.context->evaluation_time == trace.failure_at);
+                if (trace.failure_at != MAX_DT) { CHECK(diagnostic.context->evaluation_time == trace.failure_at); }
                 out.set(Int{-1});
             }
             else if (value.modified()) { out.set(value.value()); }
@@ -1170,6 +1170,120 @@ namespace wake_2252
             auto result = try_except_<CapturedG<Later, Independent, Depth>>(
                 w, ErrorCaptureOptions{.canonical_errors = true}, x);
             return wire<Report>(w, result.template as<CanonicalResult>());
+        }
+    };
+
+    // Keyed hosts whose own pass an exception interrupts (hgraph#2252 r5).
+    // Each child computes a price and reminds on it; the child of key 1
+    // fails at 1us, before the host reaches the next due child.
+    struct KeyedChildG
+    {
+        static constexpr auto name = "wake_keyed_child_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            return ReminderG<LaterWake::Keep, false>::compose(w, wire<Quote>(w, x));
+        }
+    };
+
+    using Prices = TSD<Int, TS<Int>>;
+
+    template <bool Mesh>
+    struct KeyedHostG
+    {
+        static constexpr auto name = "wake_keyed_host_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<Prices> xs)
+        {
+            auto mapped = [&] {
+                if constexpr (Mesh) { return wire<stdlib::mesh_>(w, fn<KeyedChildG>(), xs).template as<Prices>(); }
+                else { return wire<stdlib::map_>(w, fn<KeyedChildG>(), xs).template as<Prices>(); }
+            }();
+            return wire<stdlib::getitem_>(w, mapped, Int{2}).template as<TS<Int>>();
+        }
+    };
+
+    // A combiner with its own alarms that fails on a new zero operand. It
+    // publishes only when an operand changes, so an alarm alone wakes no
+    // other combiner.
+    struct Combiner
+    {
+        static constexpr auto name = "wake_combiner";
+        static void start(NodeScheduler scheduler)
+        {
+            REQUIRE(scheduler.schedule(MIN_TD, std::string{"first"}));
+            REQUIRE(scheduler.schedule(MIN_TD * 3, std::string{"next"}));
+        }
+
+        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs, NodeScheduler scheduler, Out<TS<Int>> out)
+        {
+            if ((lhs.modified() && lhs.value() == 0) || (rhs.modified() && rhs.value() == 0))
+            {
+                throw std::runtime_error("quote divides by zero");
+            }
+            if (scheduler.is_scheduled_now()) { trace.reminder.push_back(offset_of(scheduler.now())); }
+            if (lhs.modified() || rhs.modified()) { out.set(lhs.value() + rhs.value()); }
+        }
+    };
+
+    template <bool Ordered>
+    struct ReduceHostG
+    {
+        static constexpr auto name = "wake_reduce_host_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<Prices> xs)
+        {
+            if constexpr (Ordered)
+            {
+                auto zero = wire<stdlib::const_, TS<Int>>(w, Int{100});
+                return wire<stdlib::reduce_>(w, fn<Combiner>(), xs, zero, Bool{false}).template as<TS<Int>>();
+            }
+            else { return wire<stdlib::reduce_>(w, fn<Combiner>(), xs).template as<TS<Int>>(); }
+        }
+    };
+
+    template <typename G, typename Input>
+    struct CaptureOf
+    {
+        static constexpr auto name = "wake_capture_of";
+        static Port<TS<Int>> compose(Wiring &w, Port<Input> x)
+        {
+            auto result = try_except_<G>(w, ErrorCaptureOptions{.canonical_errors = true}, x);
+            return wire<Report>(w, result.template as<CanonicalResult>());
+        }
+    };
+
+    // A child with one distant alarm, notified by every tick of x. The price
+    // ranks the map after the quote, which fails on each zero.
+    struct DistantAlarm
+    {
+        static constexpr auto name = "wake_distant_alarm";
+        static void start(NodeScheduler scheduler)
+        {
+            ++trace.starts;
+            REQUIRE(scheduler.schedule(MIN_TD * 50));
+        }
+
+        static void stop() { ++trace.stops; }
+
+        static void eval(In<"x", TS<Int>> x, In<"price", TS<Int>, InputValidity::Unchecked> price,
+                         NodeScheduler scheduler, Out<TS<Int>> out)
+        {
+            static_cast<void>(x);
+            if (scheduler.is_scheduled_now())
+            {
+                trace.reminder.push_back(offset_of(scheduler.now()));
+                out.set(price.value() * 10 + 1);
+            }
+        }
+    };
+
+    struct DistantMapG
+    {
+        static constexpr auto name = "wake_distant_map_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            auto price = wire<Quote>(w, x);
+            auto mapped = wire<stdlib::map_>(w, fn<DistantAlarm>(), x, price, arg<"__keys__">(MapKeys::compose(w)))
+                              .template as<Prices>();
+            return wire<stdlib::getitem_>(w, mapped, Int{7}).template as<TS<Int>>();
         }
     };
 }  // namespace wake_2252
@@ -1774,4 +1888,100 @@ TEST_CASE("error handling: a captured failure keeps a future-only wake and a coi
     check.template operator()<1>();
     check.template operator()<2>();
     check.template operator()<3>();
+}
+
+TEST_CASE("error handling: an interrupted keyed host keeps its unreached children's later wakes (hgraph#2252)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using wake_2252::trace;
+
+    stdlib::register_standard_operators();
+    // Each failure is raised inside a host's child, so it is attributed to
+    // the host (hgraph#2253): match any node name.
+    const auto reset = [] {
+        trace = {};
+        trace.failure_node.clear();
+    };
+    const auto prices = [](std::initializer_list<std::pair<Int, Int>> first,
+                           std::initializer_list<std::pair<Int, Int>> second, std::size_t gap = 1) {
+        std::vector<std::optional<Value>> ticks{dict_delta<Int, TS<Int>>(first)};
+        for (std::size_t index = 1; index < gap; ++index) { ticks.emplace_back(); }
+        ticks.emplace_back(dict_delta<Int, TS<Int>>(second));
+        return ticks;
+    };
+
+    SECTION("map_ and mesh_")
+    {
+        // Key 1's child fails at 1us. The host had drained key 2's due entry
+        // and never reached it; both children run once at 3us.
+        const auto input = prices({{1, 2}, {2, 2}}, {{1, 0}});
+        reset();
+        CHECK_OUTPUT((eval_node<wake_2252::CaptureOf<wake_2252::KeyedHostG<false>, wake_2252::Prices>>(input)),
+                     values<Int>(none, -1, none, 61));
+        CHECK(trace.reminder == std::vector<Int>{0, 0, 3, 3});
+        CHECK(trace.starts == 2);
+        CHECK(trace.stops == 2);
+        reset();
+        CHECK_OUTPUT((eval_node<wake_2252::CaptureOf<wake_2252::KeyedHostG<true>, wake_2252::Prices>>(input)),
+                     values<Int>(none, -1, none, 61));
+        CHECK(trace.reminder == std::vector<Int>{0, 0, 3, 3});
+        CHECK(trace.starts == 2);
+        CHECK(trace.stops == 2);
+    }
+
+    SECTION("associative reduce with a sparse tick at the later deadline")
+    {
+        // Leaf 2 fails its combiner at 1us before the deeper-first pass
+        // reaches the other leaf pair. At 3us only leaf 3 ticks, yet every
+        // combiner's alarm is delivered once.
+        auto input = prices({{0, 1}, {1, 1}, {2, 1}, {3, 1}}, {{2, 0}});
+        input.emplace_back();
+        input.emplace_back(dict_delta<Int, TS<Int>>({{3, 5}}));
+        reset();
+        CHECK_OUTPUT((eval_node<wake_2252::CaptureOf<wake_2252::ReduceHostG<false>, wake_2252::Prices>>(input)),
+                     values<Int>(4, -1, none, 7));
+        CHECK(trace.reminder == std::vector<Int>{3, 3, 3});
+    }
+
+    SECTION("ordered reduce")
+    {
+        // Link 1 fails at 1us after link 0 took its alarm; links 2 and 3 are
+        // not reached. Every link takes its 3us alarm once, the failed link too.
+        const auto input = prices({{0, 1}, {1, 1}, {2, 1}, {3, 1}}, {{1, 0}});
+        reset();
+        CHECK_OUTPUT((eval_node<wake_2252::CaptureOf<wake_2252::ReduceHostG<true>, wake_2252::Prices>>(input)),
+                     values<Int>(104, -1));
+        CHECK(trace.reminder == std::vector<Int>{1, 3, 3, 3, 3});
+    }
+}
+
+TEST_CASE("error handling: repeated failed passes deliver a skipped map child's deadline once (hgraph#2252)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using wake_2252::trace;
+
+    stdlib::register_standard_operators();
+    // Every tick after the first notifies the child and fails before the map
+    // runs. The child's one deadline at 50us is delivered once, and the run
+    // ends there.
+    for (const std::size_t failures : {1U, 10U, 40U})
+    {
+        CAPTURE(failures);
+        std::vector<std::optional<Int>> input{Int{2}};
+        input.resize(failures + 1, Int{0});
+        wake_2252::reset(1);
+        trace.failure_at = MAX_DT;  // one failure on every pass
+        const auto result =
+            eval_node<wake_2252::CaptureOf<wake_2252::DistantMapG, TS<Int>>>(input);
+        std::vector<std::optional<Int>> expected(failures + 1);
+        for (std::size_t index = 1; index <= failures; ++index) { expected[index] = Int{-1}; }
+        expected.resize(51);
+        expected[50] = Int{61};
+        CHECK_OUTPUT(result, expected);
+        CHECK(trace.reminder == std::vector<Int>{50});
+        CHECK(trace.starts == 1);
+        CHECK(trace.stops == 1);
+    }
 }

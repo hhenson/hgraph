@@ -931,19 +931,23 @@ void retire_failed_pass(const GraphRuntimeContext &runtime, GraphRuntimeBaseStor
 /** Retire the due children of a node that a failed pass did not finish
     (hgraph#2252). Each child that was due at ``now`` gives up that work
     without evaluating, then registers its next deadline with this graph
-    again, so a later wake of a child the pass never reached is kept. Each
-    re-registration lies after ``now``, which ends the loop: one tree
-    operation per due child. */
+    again, so a later wake of a child the pass never reached is kept. A node
+    with no due child costs nothing: its cached earliest child deadline says
+    so. Otherwise each due child costs one extraction and at most one
+    reinsertion, which lies after ``now`` and so after every due entry the
+    walk has still to visit. Keyed hosts keep their own record of which child
+    is due (nested_graphs.rst, "A failed pass"), so no observer is called
+    here: cleanup runs ``noexcept`` and an observer may allocate. */
 void retire_due_children(GraphRuntimeBaseStorage &state, GraphNodeSchedule &schedule, std::size_t index,
                          DateTime now) noexcept {
-  if (!state.child_wakes) { return; }
+  if (schedule.children > now || !state.child_wakes) { return; }
   auto &wakes = *state.child_wakes;
-  for (auto it = wakes.lower_bound({index, MIN_DT});
-       it != wakes.end() && it->first.first == index && it->first.second <= now;
-       it = wakes.lower_bound({index, MIN_DT})) {
+  DateTime earliest = MAX_DT;
+  auto it = wakes.lower_bound({index, MIN_DT});
+  while (it != wakes.end() && it->first.first == index && it->first.second <= now) {
     auto &child = *it->second;
     child.parent_wake.reset();
-    child.detached_parent_wake = wakes.extract(it);
+    child.detached_parent_wake = wakes.extract(it++);
     auto *child_memory = static_cast<std::byte *>(static_cast<void *>(&child)) -
                          child.runtime_context->layout.header_offset;
     retire_failed_pass(*child.runtime_context, child, child_memory, now);
@@ -951,12 +955,10 @@ void retire_due_children(GraphRuntimeBaseStorage &state, GraphNodeSchedule &sche
     if (next == MAX_DT) { continue; }
     child.detached_parent_wake.key().second = next;
     child.parent_wake = wakes.insert(std::move(child.detached_parent_wake));
-    // A keyed parent learns which child the later deadline belongs to.
-    if (child.child_schedule_observer != nullptr) {
-      child.child_schedule_observer(child.child_schedule_observer_context, next, false);
-    }
+    earliest = std::min(earliest, next);
   }
-  schedule.children = next_child_wake(state, index, MIN_DT);
+  const DateTime remaining = it != wakes.end() && it->first.first == index ? it->first.second : MAX_DT;
+  schedule.children = std::min(earliest, remaining);
 }
 
 /** End a pass at ``now`` that a failure stopped, in this graph and in every

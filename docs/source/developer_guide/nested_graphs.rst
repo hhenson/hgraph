@@ -888,19 +888,38 @@ each node in the graph in turn:
   the parent's ``child_wakes`` tree and applies the same cleanup to the child
   graph, then to that child's own due children at every depth;
 - it registers each child again at the child's rebuilt next deadline, which is
-  always later than the failed time. A keyed parent is told through the child's
-  schedule observer.
+  always later than the failed time.
 
 Nothing in such a child runs, its state is untouched, it is neither stopped nor
 restarted, and its later alarms (including any it replaced or cancelled
 earlier) are exactly what remains. The graph's own next wake is rebuilt
 from those registrations, and the host then publishes it as after a normal
 pass. A nested header records its ``GraphRuntimeContext`` so the cleanup can
-reach a child graph from its wake registration alone. The work is one tree
-operation per due child plus one walk of each graph reached, the same order as
-evaluating it. Before this, the cleanup detached a due child's registration
-without touching the child, so a child the pass never reached kept a stale due
-alarm and never advertised its later one: the run ended at the failed time.
+reach a child graph from its wake registration alone. A node with no due child
+costs nothing, because its cached earliest child deadline lies after the failed
+time. Each due child costs one tree extraction and at most one reinsertion,
+plus one walk of its graph. The work is therefore one walk of each graph
+reached, the same order as evaluating it. Before this, the cleanup detached a
+due child's registration without touching the child, so a child the pass never
+reached kept a stale due alarm and never advertised its later one: the run
+ended at the failed time.
+
+The cleanup calls no child schedule observer. It runs ``noexcept``, and an
+observer may allocate or throw. Each keyed host keeps its own record of which
+child is due instead:
+
+- A host the failed pass never reached still holds the due entries it was given
+  (heap entries or due-now bits). Its next pass drains them and rechecks each
+  child's deadline, as for any stale entry. Repeated skipped passes therefore
+  add nothing to its queue.
+- A host whose own pass the exception interrupted had already drained them.
+  ``map_`` keeps that pass's candidate slots for its next pass instead of
+  clearing them. ``mesh_`` clears its candidate bitmap only when a pass
+  completes, so unreached children stay candidates. ``reduce`` scans every
+  combiner on the pass after an unfinished one, because the interrupted pass
+  had cleared its future-schedule flag. ``ordered_reduce`` re-admits the link
+  that was evaluating, which had left its due heap. In every case a recheck of
+  a child that is not due only queues it again at its deadline.
 
 ``map_`` keeps a sparse list alongside each candidate/due-now bitmap and
 clears only the touched bits. It orders sparse candidates by stable slot;

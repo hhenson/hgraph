@@ -1189,7 +1189,12 @@ namespace hgraph
                                           MapNodeStorage &storage, DateTime evaluation_time,
                                           bool was_primed)
         {
-            storage.clear_evaluation_slots();
+            // A completed pass clears its candidates and a paused one resumes
+            // without preparing, so candidates left here belong to a pass an
+            // exception interrupted. Keep them: that pass drained their due
+            // queue entries, and a child it never reached has its later
+            // deadline only in the graph (hgraph#2252). A kept slot whose
+            // child is not due is only re-queued at its deadline.
             storage.evaluation_candidates.resize(storage.entries.slot_capacity());
             storage.resume_position_plus_one = 0;
 
