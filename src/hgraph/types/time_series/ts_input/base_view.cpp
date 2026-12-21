@@ -1006,6 +1006,13 @@ namespace hgraph
         {
             if (is_target_position())
             {
+                // A window in a sampled collection has no delta, even for a
+                // value arriving in this cycle (TYPE-11, hgraph#2240). A
+                // directly bound window keeps its own rebind read.
+                if (data.ops().kind == TSTypeKind::TSW && sampled_through_ancestor())
+                {
+                    return ValueView{data.layout().delta_binding, nullptr};
+                }
                 if (!data_.is_target_root())
                 {
                     const auto endpoint = data_.resolved_endpoint_data(evaluation_time_);
@@ -1045,10 +1052,13 @@ namespace hgraph
                 }
                 const auto *link = data_.link_storage();
                 // A sampled dictionary of windows publishes the link's keyed
-                // change: removed keys and each window's own change on this
-                // cycle. Its held history is not an arrival (hgraph#2240).
-                const bool window_dict = data.ops().kind == TSTypeKind::TSD && schema() != nullptr &&
-                                         schema()->element_ts()->kind == TSTypeKind::TSW;
+                // change: the removed keys, and no update for its windows,
+                // whose samples have no delta (TYPE-11, hgraph#2240). Only a
+                // dictionary input has that link; a SIGNAL keeps its own read.
+                const auto *declared = schema();
+                const bool window_dict = data.ops().kind == TSTypeKind::TSD && declared != nullptr &&
+                                         declared->kind == TSTypeKind::TSD && declared->element_ts() != nullptr &&
+                                         declared->element_ts()->kind == TSTypeKind::TSW;
                 if (window_dict && link != nullptr && data_.is_target_root() && delta_is_sampled_rebind())
                 {
                     auto keyed = data_.raw_data.delta_value(
@@ -1128,6 +1138,11 @@ namespace hgraph
                                      data.last_modified_time(), evaluation_time_) ||
                 (evaluation_time_ != MIN_DT &&
                  ancestor_structural_sample_time(data_.raw_data, link, data_.target_path_node()) == evaluation_time_));
+    }
+
+    bool TSInputView::sampled_through_ancestor() const noexcept
+    {
+        return data_.is_target_position() && !data_.is_target_root() && delta_is_sampled_rebind();
     }
 
     DynamicStorageMetrics TSInputView::dynamic_storage_metrics() const noexcept

@@ -162,6 +162,11 @@ namespace hgraph::python_bridge
                              ts_data_seams::window_value_memory(context, memory));
         }
 
+        // A sampled window has no delta, even for a value arriving in that
+        // cycle; the aggregate that sampled it has no update for it (TYPE-11,
+        // hgraph#2240).
+        [[nodiscard]] nb::object window_value_as_delta_to_python(const void *, const void *) { return nb::none(); }
+
         [[nodiscard]] nb::object window_delta_to_python(const void *context, const void *memory, DateTime evaluation_time)
         {
             const auto arrival = ts_data_seams::window_arrival(context, memory, evaluation_time);
@@ -239,6 +244,7 @@ namespace hgraph::python_bridge
         section.window_to_python                     = &to_python_slot<&window_to_python>;
         section.window_delta_to_python               = &ts_delta_to_python_slot<&window_delta_to_python>;
         section.window_value_to_python               = &to_python_slot<&window_value_to_python>;
+        section.window_value_as_delta_to_python      = &to_python_slot<&window_value_as_delta_to_python>;
     }
 
     void fill_retained_conversions(PythonOps::Retained &section) noexcept

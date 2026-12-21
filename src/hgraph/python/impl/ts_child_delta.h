@@ -7,22 +7,12 @@ namespace hgraph::python_bridge
     /** True while exporting a TSOutputView delta (suppresses withdrawn forwarding outputs). */
     [[nodiscard]] bool exporting_output_delta() noexcept;
 
-    /** A dictionary whose children are windows. */
-    [[nodiscard]] bool is_window_dictionary(const TSDataView &view) noexcept;
-
-    /** The modified map a sampled dictionary of windows publishes: each window
-        that arrives or clears on this cycle, as its arrival (None for a clear).
-        Held history is not an arrival and a quiet window has no key
-        (hgraph#2240). */
-    [[nodiscard]] nb::dict sampled_window_dict_modified(const TSDataView &view, DateTime evaluation_time);
-
-    /** A window's arrival on this cycle, or None. */
-    [[nodiscard]] nb::object window_arrival_to_python(const TSDataView &window, DateTime evaluation_time);
-
-    /** A sampled binding's delta: the target's value in the form a delta has
-        (RFC 0050), except that a dictionary of windows publishes only its
-        windows' changes on this cycle. */
-    [[nodiscard]] nb::object sampled_value_as_delta_to_python(const TSDataView &view, DateTime evaluation_time);
+    /** A sampled endpoint's own delta: its value in the form a delta has
+        (RFC 0050). Where that form has no update, as for a window, the
+        endpoint keeps its value, the direct rebind contract. A collection
+        exports its children through ``value_as_delta_to_python`` instead,
+        so a sampled window inside it has no update (TYPE-11, hgraph#2240). */
+    [[nodiscard]] nb::object sampled_endpoint_delta_to_python(const TSDataView &view);
 
     /** An absent handle means the child has no public update. A valid child
         that changed this cycle can explicitly project Python None. The

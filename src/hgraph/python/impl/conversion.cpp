@@ -151,6 +151,12 @@ namespace hgraph::python_bridge
         return current_value_to_python(view.ops(), view.data(), ValueForm::Delta);
     }
 
+    nb::object sampled_endpoint_delta_to_python(const TSDataView &view)
+    {
+        nb::object delta = value_as_delta_to_python(view);
+        return delta.is_none() ? value_to_python(view) : delta;
+    }
+
     nb::object delta_value_to_python(const TSDataView &view, DateTime evaluation_time)
     {
         const auto &table = view.ops();
@@ -202,16 +208,6 @@ namespace hgraph::python_bridge
         return take(table.delta_to_python_impl(table.context, data.data(), view.evaluation_time()));
     }
 
-    namespace
-    {
-        [[nodiscard]] bool in_window_dictionary(const TSInputView &view)
-        {
-            if (!view.has_parent_input()) { return false; }
-            const auto *parent = view.parent_input().schema();
-            return parent != nullptr && parent->kind == TSTypeKind::TSD;
-        }
-    }  // namespace
-
     nb::object delta_value_to_python(const TSInputView &view)
     {
         const auto *view_schema = view.schema();
@@ -234,17 +230,19 @@ namespace hgraph::python_bridge
         // not on the already-valid target. In that case the input delta is
         // the target's current value, exported by the target TSData strategy
         // in the form a delta has (RFC 0050).
-        // A window in a sampled dictionary publishes only its arrival, also
-        // through a referencing child link; held history is not an arrival
-        // (hgraph#2240).
-        if (view_schema != nullptr && view_schema->kind == TSTypeKind::TSW && view.delta_is_sampled_rebind() &&
-            in_window_dictionary(view))
+        // A position inside a sampled collection is part of the collection's
+        // sample. Its value in the form a delta has is its delta, and a
+        // window there has no update (TYPE-11, hgraph#2240). A followed link
+        // keeps its own delta, removals included, unless the sample gives no
+        // update for a valid endpoint.
+        if (view.sampled_through_ancestor())
         {
-            return window_arrival_to_python(data, view.evaluation_time());
+            nb::object sampled = value_as_delta_to_python(data);
+            if (!data.ops().is_target_link || (sampled.is_none() && data.has_current_value())) { return sampled; }
         }
-        if (!data.ops().is_target_link && view.delta_is_sampled_rebind())
+        else if (!data.ops().is_target_link && view.delta_is_sampled_rebind())
         {
-            return sampled_value_as_delta_to_python(data, view.evaluation_time());
+            return sampled_endpoint_delta_to_python(data);
         }
 
         nb::object delta = delta_value_to_python(data, view.evaluation_time());
@@ -261,7 +259,7 @@ namespace hgraph::python_bridge
         // move keeps that transition, and a cleared window still has none.
         if (is_signal && view.modified() && view.delta_is_sampled_rebind())
         {
-            return value_as_delta_to_python(data);
+            return sampled_endpoint_delta_to_python(data);
         }
         return nb::none();
     }

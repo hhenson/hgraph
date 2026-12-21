@@ -233,13 +233,15 @@ def _sampled_window_dictionary_app(shape, observed):
     "one,two,expected",
     [
         ([4, None, None, 8], [None, 5, 6],
-         [({2: 5}, {1: None, 2: 5}), ({2: 6}, {1: None, 2: 6}), ({1: 8}, {1: 8, 2: None})]),
+         [({}, {1: None, 2: None}), ({2: 6}, {1: None, 2: 6}), ({1: 8}, {1: 8, 2: None})]),
+        ([4, 7, 8], [], [({}, {1: None}), ({1: 8}, {1: 8})]),
         ([4, None, 7], [], [({}, {1: None}), ({1: 7}, {1: 7})]),
     ],
-    ids=["arrival-on-bind", "quiet-bind"],
+    ids=["arrival-on-bind", "coincident-on-selected-key", "quiet-bind"],
 )
-def test_sampled_whole_dictionary_publishes_window_arrivals_not_held_history(shape, one, two, expected):
-    # hgraph#2240: the bind samples key 1's held history; it is not an arrival.
+def test_sampled_whole_dictionary_publishes_no_window_delta_on_the_bind(shape, one, two, expected):
+    # hgraph#2240, TIME-10 and TYPE-11: the bind samples every window. A sample
+    # has no delta, even for a value arriving in that cycle.
     observed = []
     app = _sampled_window_dictionary_app(shape, observed)
     hg.eval_node(app, [None, True], one, two, __end_time__=hg.MIN_ST + len(one) * hg.MIN_TD)
@@ -247,7 +249,7 @@ def test_sampled_whole_dictionary_publishes_window_arrivals_not_held_history(sha
 
 
 @pytest.mark.parametrize("quiet", [False, True], ids=["arrival", "quiet"])
-def test_sampled_whole_dictionary_repoint_publishes_window_arrivals(quiet):
+def test_sampled_whole_dictionary_repoint_keeps_removals_and_samples_windows(quiet):
     window = hg.TSW[int, hg.WindowSize[10 * hg.MIN_TD], hg.WindowSize[timedelta(0)]]
     windows = hg.TSD[int, window]
     observed = []
@@ -271,10 +273,10 @@ def test_sampled_whole_dictionary_repoint_publishes_window_arrivals(quiet):
 
     left_keys, left = ([1], [4]) if quiet else ([1, 2], [4, 5])
     hg.eval_node(app, [False, True], left_keys, left, [9], __end_time__=hg.MIN_ST + 2 * hg.MIN_TD)
-    assert observed[0] == ({3: 9}, {3: 9})
+    assert observed[0] == ({}, {3: None})
     delta, children = observed[1]
-    assert children == ({1: None} if quiet else {1: None, 2: 5})
-    assert {key: value for key, value in delta.items() if value is not hg.REMOVE} == ({} if quiet else {2: 5})
+    assert children == ({1: None} if quiet else {1: None, 2: None})
+    assert {key: value for key, value in delta.items() if value is not hg.REMOVE} == {}
     assert [key for key, value in delta.items() if value is hg.REMOVE] == [3]
 
 

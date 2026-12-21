@@ -382,7 +382,10 @@ namespace hgraph
         // reads ``None``, and its delta reads ``Null``. A strategy with
         // children installs its own too, exporting each child through the
         // child's, so that a sampled aggregate keeps the form all the way
-        // down.
+        // down. A window installs one that gives ``None``: a sampled window
+        // has no delta, even for a value arriving in that cycle, and its
+        // parent has no update for it (TYPE-11, hgraph#2240). A ``None``
+        // child is no update in an aggregate's delta form.
         PyNewRef (*value_as_delta_to_python_impl)(const void *context, const void *memory) = nullptr;
         // User-facing rendering owned by this live TSData strategy. The
         // canonical implementation delegates to the current value's ValueOps

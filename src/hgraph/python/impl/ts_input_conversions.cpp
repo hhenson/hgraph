@@ -53,9 +53,11 @@ namespace hgraph::python_bridge
             {
                 const auto &field = schema.fields()[index];
                 if (field.name == nullptr) { continue; }
-                result[nb::str{field.name}] = child_value_to_python(seams::input_child_type(context, memory, index),
-                                                                    seams::input_child_memory(context, memory, index),
-                                                                    Form);
+                auto child = child_value_to_python(seams::input_child_type(context, memory, index),
+                                                   seams::input_child_memory(context, memory, index), Form);
+                // In the delta form a None child, a sampled window, has no update (TYPE-11).
+                if (Form == ValueForm::Delta && child.is_none()) { continue; }
+                result[nb::str{field.name}] = std::move(child);
             }
             return materialize_tsb_python_value(&schema, std::move(result));
         }
@@ -197,7 +199,7 @@ namespace hgraph::python_bridge
                         if (current_is_dict && current.as_dict().contains(key)) { continue; }
                         removed.add(to_python(key));
                     }
-                    nb::object whole = sampled_value_as_delta_to_python(target, evaluation_time);
+                    nb::object whole = value_as_delta_to_python(target);
                     nb::dict   modified;
                     if (nb::isinstance<nb::dict>(whole))
                     {
@@ -215,8 +217,7 @@ namespace hgraph::python_bridge
             }
             // A sampled link's delta is its target's current value, in the
             // form the target gives a delta (RFC 0050).
-            return sampled ? sampled_value_as_delta_to_python(target, evaluation_time)
-                           : delta_value_to_python(target, evaluation_time);
+            return sampled ? sampled_endpoint_delta_to_python(target) : delta_value_to_python(target, evaluation_time);
         }
 
         [[nodiscard]] nb::object target_link_dict_delta_to_python(const void *context, const void *memory,
@@ -234,17 +235,16 @@ namespace hgraph::python_bridge
             {
                 removed.add(to_python(key));
             }
-            if (seams::target_link_sampled(context, memory, evaluation_time) && is_window_dictionary(target))
-            {
-                modified = sampled_window_dict_modified(target, evaluation_time);
-            }
-            else if (seams::target_link_sampled(context, memory, evaluation_time))
+            if (seams::target_link_sampled(context, memory, evaluation_time))
             {
                 const auto dict = target.as_dict();
                 const auto items = dict.items();
                 for (const auto &[key, child] : items)
                 {
-                    if (child.has_current_value()) { modified[to_python(key)] = value_as_delta_to_python(child); }
+                    if (!child.has_current_value()) { continue; }
+                    // A sampled window child has no update (TYPE-11).
+                    auto sampled = value_as_delta_to_python(child);
+                    if (!sampled.is_none()) { modified[to_python(key)] = std::move(sampled); }
                 }
             }
             nb::dict result;

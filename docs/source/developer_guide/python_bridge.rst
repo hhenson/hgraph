@@ -614,12 +614,16 @@ Value and reference crossings
     the C++ capture of the same state, which the shaper makes a
     ``SetDelta`` (hgraph#2152). A representation with no
     children and one form leaves the slot null. The facade asks the ops
-    table and looks at no kind or schema. A dictionary of windows is the
-    one exception, because its held history is not an arrival and the value
-    op takes no evaluation time. A sampled read of such a dictionary goes
-    through ``sampled_value_as_delta_to_python``, which publishes only the
-    windows that arrive or clear in that cycle. A window child of a sampled
-    dictionary reads its arrival through ``window_arrival_to_python``
+    table and looks at no kind or schema. A window installs one that gives
+    ``None``, which in the delta form means no update: a sampled window has
+    no delta, even for a value arriving in that cycle (TYPE-11). An
+    aggregate leaves a ``None`` child out of its delta form, so a sampled
+    dictionary of windows exports only its removals. A position whose
+    sample belongs to an enclosing link
+    (``TSInputView::sampled_through_ancestor``) reads that form. An
+    endpoint's own sampled read goes through
+    ``sampled_endpoint_delta_to_python``, which keeps the value where the
+    delta form gives no update, the direct rebind contract for a window
     (hgraph#2240).
   * A PEP 695 alias that names an ``Optional`` is looked through before the
     annotation is read, so ``TS[Maybe]`` of ``type Maybe = int | None`` is

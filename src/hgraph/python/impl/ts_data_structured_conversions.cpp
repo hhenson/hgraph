@@ -4,7 +4,6 @@
 #include <hgraph/types/time_series/ts_data/base_view.h>
 
 #include "../../types/metadata/detail/ts_data_seams.h"
-#include "../../types/time_series/ts_data/collection_materialization.h"
 
 #include <hgraph/python/bridge_state.h>
 #include <hgraph/python/conversion.h>
@@ -50,7 +49,8 @@ namespace hgraph::python_bridge
 
             // The modified map already selected arrivals and explicit clears.
             // A sampled link can export held history through its Python delta.
-            return window_arrival_to_python(child, evaluation_time);
+            const auto arrival = child.delta_value(evaluation_time);
+            return arrival.has_value() ? to_python(arrival) : nb::none();
         }
 
         // -- shared Python-shape helpers ----------------------------------------------
@@ -205,7 +205,10 @@ namespace hgraph::python_bridge
             {
                 const char *name = schema.fields()[index].name;
                 if (name == nullptr || *name == '\0') { continue; }
-                result[nb::str{name}] = fixed_child_value_to_python(context, memory, index, Form);
+                auto child = fixed_child_value_to_python(context, memory, index, Form);
+                // In the delta form a None child, a sampled window, has no update (TYPE-11).
+                if (Form == ValueForm::Delta && child.is_none()) { continue; }
+                result[nb::str{name}] = std::move(child);
             }
             return materialize_tsb_python_value(&schema, std::move(result));
         }
@@ -596,8 +599,10 @@ namespace hgraph::python_bridge
             for (std::size_t slot = 0; slot < seams::tsd_slot_capacity(memory); ++slot)
             {
                 if (!seams::tsd_slot_in_surface(memory, slot, seams::MapSurface::live)) { continue; }
-                result[to_python(key_ops, seams::tsd_key_at_slot(memory, slot))] =
-                    current_value_to_python(child_ops, seams::tsd_child_at_slot(memory, slot), Form);
+                auto child = current_value_to_python(child_ops, seams::tsd_child_at_slot(memory, slot), Form);
+                // In the delta form a None child, a sampled window, has no update (TYPE-11).
+                if (Form == ValueForm::Delta && child.is_none()) { continue; }
+                result[to_python(key_ops, seams::tsd_key_at_slot(memory, slot))] = std::move(child);
             }
             if constexpr (Form == ValueForm::Delta) {
                 nb::dict delta;
@@ -794,9 +799,11 @@ namespace hgraph::python_bridge
             for (std::size_t slot = 0; slot < seams::proxy_slot_capacity(memory); ++slot)
             {
                 if (!seams::proxy_slot_live(memory, slot) || !seams::proxy_has_child(memory, slot)) { continue; }
+                auto child = current_value_to_python(child_ops, seams::proxy_child_at_slot(memory, slot), Form);
+                // In the delta form a None child, a sampled window, has no update (TYPE-11).
+                if (Form == ValueForm::Delta && child.is_none()) { continue; }
                 const auto key = seams::proxy_key_at_slot(memory, slot);
-                result[to_python(key.binding(), key.data())] =
-                    current_value_to_python(child_ops, seams::proxy_child_at_slot(memory, slot), Form);
+                result[to_python(key.binding(), key.data())] = std::move(child);
             }
             if constexpr (Form == ValueForm::Delta) {
                 nb::dict delta;
@@ -942,9 +949,11 @@ namespace hgraph::python_bridge
                 if (!seams::key_adapter_dict_slot_live(memory, slot)) { continue; }
                 const auto child = seams::key_adapter_dict_child_at_slot(memory, slot);
                 if (!child.has_current_value()) { continue; }
+                auto exported = current_value_to_python(child.ops(), child.data(), Form);
+                // In the delta form a None child, a sampled window, has no update (TYPE-11).
+                if (Form == ValueForm::Delta && exported.is_none()) { continue; }
                 const auto key = seams::key_adapter_dict_key_at_slot(context, memory, slot);
-                result[to_python(key.binding(), key.data())] =
-                    current_value_to_python(child.ops(), child.data(), Form);
+                result[to_python(key.binding(), key.data())] = std::move(exported);
             }
             if constexpr (Form == ValueForm::Delta)
             {
@@ -1013,40 +1022,6 @@ namespace hgraph::python_bridge
             return result;
         }
     }  // namespace
-
-    nb::object window_arrival_to_python(const TSDataView &window, DateTime evaluation_time)
-    {
-        const auto arrival = window.delta_value(evaluation_time);
-        return arrival.has_value() ? to_python(arrival) : nb::none();
-    }
-
-    bool is_window_dictionary(const TSDataView &view) noexcept
-    {
-        if (!view.valid() || view.ops().kind != TSTypeKind::TSD) { return false; }
-        const auto *schema = view.schema();
-        return schema != nullptr && schema->element_ts() != nullptr && schema->element_ts()->kind == TSTypeKind::TSW;
-    }
-
-    nb::dict sampled_window_dict_modified(const TSDataView &view, DateTime evaluation_time)
-    {
-        nb::dict modified;
-        const auto dict = view.as_dict();
-        for (const auto &[key, child] : dict.valid_items())
-        {
-            if (!child.valid() || !detail::dictionary_child_has_public_delta(child, evaluation_time)) { continue; }
-            modified[to_python(key)] = projected_dict_child_delta(child, evaluation_time);
-        }
-        return modified;
-    }
-
-    nb::object sampled_value_as_delta_to_python(const TSDataView &view, DateTime evaluation_time)
-    {
-        if (!is_window_dictionary(view)) { return value_as_delta_to_python(view); }
-        nb::dict result;
-        result[nb::str{"modified"}] = sampled_window_dict_modified(view, evaluation_time);
-        result[nb::str{"removed"}]  = nb::set{};
-        return result;
-    }
 
     void fill_structured_ts_data_conversions(PythonOps::TSData &section) noexcept
     {

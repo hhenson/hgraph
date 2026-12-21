@@ -2793,27 +2793,15 @@ namespace hgraph
                     }
                 }
                 MapBuilder modified{key_binding, delta_binding};
-                if (sampled && schema.element_ts()->kind == TSTypeKind::TSW)
+                if (sampled)
                 {
-                    // Sampling a dictionary of windows publishes each window's
-                    // own change on this cycle. Held history is not an arrival,
-                    // and a quiet window leaves its key out (hgraph#2240).
+                    // A sampled window has no delta, even for a value arriving
+                    // in this cycle, so a sampled dictionary of windows has no
+                    // update for any of them (TYPE-11, hgraph#2240).
+                    const bool windows = schema.element_ts()->kind == TSTypeKind::TSW;
                     for (const auto &[key, child] : dict.valid_items())
                     {
-                        if (!child.valid() || !detail::dictionary_child_has_public_delta(child, evaluation_time))
-                        {
-                            continue;
-                        }
-                        detail::set_projected_item(
-                            modified, key_binding, delta_binding, key,
-                            capture_window_delta(child.as_window(), evaluation_time).view(), schema.element_ts());
-                    }
-                }
-                else if (sampled)
-                {
-                    for (const auto &[key, child] : dict.valid_items())
-                    {
-                        if (!child.valid() || !child.has_current_value()) { continue; }
+                        if (windows || !child.valid() || !child.has_current_value()) { continue; }
                         detail::set_projected_item(
                             modified, key_binding, delta_binding, key,
                             capture_current_data_delta(child, evaluation_time).view(), schema.element_ts());

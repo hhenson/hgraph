@@ -853,7 +853,6 @@ namespace
                 REQUIRE(delta.has_value());
                 const auto removed = delta.as_bundle().at("removed").as_set();
                 const auto modified = delta.as_bundle().at("modified").as_map();
-                const auto book = dict.base().data_view().as_dict();
                 std::ostringstream text;
                 std::size_t listed = 0;
                 for (const Int key : {Int{1}, Int{2}, Int{3}})
@@ -866,15 +865,14 @@ namespace
                     const Value public_key{key};
                     if (!dict.contains(key)) { continue; }
                     const auto window = dict[key];
-                    const Value data_key{book.layout().key_binding, public_key.view()};
-                    const auto child = book.at(data_key.view());
                     const auto arrival = window.base().delta_value();
                     text << (listed++ == 0 ? "" : "; ") << key << ' ' << window_contents(window);
                     if (arrival.has_value()) { text << " arrival " << arrival.checked_as<Int>(); }
-                    // The window reports its own arrival through the
-                    // dictionary's modified map, never its held history.
+                    // A window reports an arrival only to a reader already
+                    // following it. A sampled window has no delta, even for
+                    // a value arriving in this cycle (TYPE-11).
                     CHECK(modified.contains(public_key.view()) == arrival.has_value());
-                    CHECK(child.as_window().delta_value(now).has_value() == arrival.has_value());
+                    if (dict.base().delta_is_sampled_rebind()) { CHECK_FALSE(arrival.has_value()); }
                     if (modified.contains(public_key.view())) { describe_change(text, modified.at(public_key.view())); }
                 }
                 CHECK(modified.key_set().size() == modified.size());
@@ -889,6 +887,25 @@ namespace
                 }
                 text << " keys " << modified.size();
                 out.set(text.str());
+            }
+        };
+
+        // A SIGNAL bound to the selected dictionary reads its own delta.
+        struct ReadSignal
+        {
+            static void eval(In<"signal", SIGNAL> signal, Out<TS<Bool>> out)
+            {
+                static_cast<void>(signal.base().delta_value());
+                out.set(true);
+            }
+        };
+
+        struct SignalGraph
+        {
+            static Port<TS<Bool>> compose(Wiring &w, Port<TS<Bool>> select, Port<TS<Int>> keys, Port<TS<Int>> samples)
+            {
+                auto chosen = wire<Choose<Dict>>(w, select, wire<WritePlain>(w, keys, samples));
+                return wire<ReadSignal>(w, Port<SIGNAL>{w, chosen.erased()});
             }
         };
 
@@ -1122,16 +1139,18 @@ TEST_CASE("Projected dictionary windows publish the change on same-cycle binding
     SECTION("adapted keys over referenced windows") { check.operator()<true>(); }
 }
 
-TEST_CASE("Sampled whole-dictionary window bindings publish arrivals and omit quiet keys", "[dict_delta][window]")
+TEST_CASE("Sampled whole-dictionary window bindings publish no window delta", "[dict_delta][window]")
 {
+    // hgraph#2240, TIME-10 and TYPE-11: the cycle that designates the whole
+    // dictionary samples every window. A sample has no delta, even for a
+    // value arriving in that cycle; readers already following get arrivals.
     using Graph = SampledWholeWindowDictGraph;
     const auto select = values<Bool>(none, true);
     const auto keys = values<Int>(1, 2, 2, 1);
     const auto samples = values<Int>(4, 5, 6, 8);
     // Stop before the windows start to expire.
     const EvalNodeRunOptions run{.end_time = MIN_ST + 4 * MIN_TD};
-    const auto expected = values<Str>(none, "1 [4]; 2 [5] arrival 5 delta 5 keys 1",
-                                      "1 [4]; 2 [5, 6] arrival 6 delta 6 keys 1",
+    const auto expected = values<Str>(none, "1 [4]; 2 [5] keys 0", "1 [4]; 2 [5, 6] arrival 6 delta 6 keys 1",
                                       "1 [4, 8] arrival 8 delta 8; 2 [5, 6] keys 1");
     SECTION("slot-backed dictionary")
     {
@@ -1146,21 +1165,32 @@ TEST_CASE("Sampled whole-dictionary window bindings publish arrivals and omit qu
         CHECK_OUTPUT(eval_node_with_options<Graph::Graph<Graph::Shape::KeyAdapted>>(run, select, keys, samples),
                      expected);
     }
+    SECTION("a coincident arrival on the selected key is sampled, the next one is a delta")
+    {
+        CHECK_OUTPUT(eval_node_with_options<Graph::Graph<Graph::Shape::Plain>>(
+                         run, select, values<Int>(1, 1, 1), values<Int>(4, 7, 8)),
+                     values<Str>(none, "1 [4, 7] keys 0", "1 [4, 7, 8] arrival 8 delta 8 keys 1"));
+    }
     SECTION("a quiet sampled bind publishes no window key")
     {
         CHECK_OUTPUT(eval_node_with_options<Graph::Graph<Graph::Shape::Plain>>(
                          run, select, values<Int>(1, none, 1), values<Int>(4, none, 7)),
                      values<Str>(none, "1 [4] keys 0", "1 [4, 7] arrival 7 delta 7 keys 1"));
     }
-    SECTION("a re-point publishes the new dictionary's arrivals")
+    SECTION("a re-point keeps the removals and samples the new dictionary")
     {
         const EvalNodeRunOptions repoint{.end_time = MIN_ST + 2 * MIN_TD};
         CHECK_OUTPUT(eval_node_with_options<Graph::RetargetGraph>(repoint, values<Bool>(false, true), values<Int>(1, 2),
                                                                   values<Int>(4, 5), values<Int>(3), values<Int>(9)),
-                     values<Str>("3 [9] arrival 9 delta 9 keys 1", "-3; 1 [4]; 2 [5] arrival 5 delta 5 keys 1"));
+                     values<Str>("3 [9] keys 0", "-3; 1 [4]; 2 [5] keys 0"));
         CHECK_OUTPUT(eval_node_with_options<Graph::RetargetGraph>(repoint, values<Bool>(false, true), values<Int>(1),
                                                                   values<Int>(4), values<Int>(3), values<Int>(9)),
-                     values<Str>("3 [9] arrival 9 delta 9 keys 1", "-3; 1 [4] keys 0"));
+                     values<Str>("3 [9] keys 0", "-3; 1 [4] keys 0"));
+    }
+    SECTION("a SIGNAL bound to the selection reads its delta")
+    {
+        CHECK_OUTPUT(eval_node_with_options<Graph::SignalGraph>(run, select, values<Int>(1), values<Int>(4)),
+                     values<Bool>(none, true));
     }
 }
 
