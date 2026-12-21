@@ -1012,6 +1012,14 @@ namespace hgraph
         return MemoryUtils::cast<OrderedReduceStorage>(storage_)->live_count;
     }
 
+    GraphView OrderedReduceNodeView::failed_child_graph() const noexcept
+    {
+        const auto &storage = *MemoryUtils::cast<OrderedReduceStorage>(storage_);
+        if (storage.evaluating_index_plus_one == 0) { return {}; }
+        const auto *entry = storage.entries.entry_at(storage.evaluating_index_plus_one - 1);
+        return entry != nullptr && entry->graph.has_value() ? entry->graph.view() : GraphView{};
+    }
+
     bool OrderedReduceNodeView::child_graphs_use_in_place_storage() const noexcept
     {
         const auto &storage = *MemoryUtils::cast<OrderedReduceStorage>(storage_);

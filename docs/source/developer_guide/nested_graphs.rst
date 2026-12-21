@@ -930,6 +930,16 @@ child is due instead:
   that was evaluating, which had left its due heap. In every case a recheck of
   a child that is not due only queues it again at its deadline.
 
+Each keyed host also records the child it is evaluating, in one store before the
+child runs and one clear after it returns or pauses (``evaluating_slot_plus_one``
+in ``map_`` and ``mesh_``, the combiner and link records of ``reduce`` and
+ordered ``reduce``, the index in the dynamic-TSL ``map_``). An exception leaves
+it set, so it names the child that raised, never a sibling that ran healthily
+at the same time. The host view's ``failed_child_graph()`` hands that graph to
+``raising_node``, which a capture uses to report the throwing node rather than
+the host (``error_handling.rst``; hgraph#2259). The record is read only on the
+failure path and costs the nesting depth, not a scan of the host's children.
+
 ``map_`` keeps a sparse list alongside each candidate/due-now bitmap and
 clears only the touched bits. It orders sparse candidates by stable slot;
 dense updates use bitmap enumeration instead of sorting. Ordinary broadcast

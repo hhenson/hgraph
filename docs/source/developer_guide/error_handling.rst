@@ -202,8 +202,18 @@ reusing the same storage and child-graph binding model").
   ``signature_name`` / ``label`` / ``wiring_path`` and the canonical
   ``context.node``. The message, phase and failure time are unchanged, and an
   error that already carries its context keeps it (hgl_spec ERR-4;
-  hgraph#2253). A failure inside a keyed host (``map_``, ``mesh_``,
-  ``reduce``) is still reported against that host.
+  hgraph#2253). The same lookup follows a failed keyed host (``map_`` over a
+  TSD or a dynamic TSL, ``mesh_``, the associative and the ordered ``reduce``)
+  to the child it was evaluating. Each host records that child in its storage
+  while the child evaluates (a single store, cleared when the child returns
+  or pauses), so an exception leaves it set. The host's view exposes it as
+  ``failed_child_graph()`` and ``raising_node`` (``raising_node.h``) reads it.
+  The record names the child an exception interrupted, never a sibling that ran
+  healthily at the same evaluation time, and the lookup costs the nesting depth
+  rather than a scan of the host's children (hgraph#2259). ``map_`` capture
+  (``exception_time_series`` over a mapped child) takes the failing node from
+  the same function, so a ``nested_`` or keyed host inside a mapped child no
+  longer stands in for the node that raised (hgraph#2259).
 - **Scheduling / lifecycle** delegate to the shared nested helpers
   (``single_nested_graph_bind_inputs`` / ``…_propagate_schedule``); start/stop
   reuse the substrate (custom start/evaluate skip the forwarding bind). After a

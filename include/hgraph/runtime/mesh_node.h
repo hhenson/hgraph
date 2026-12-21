@@ -61,6 +61,14 @@ namespace hgraph
         [[nodiscard]] bool            child_graphs_use_in_place_storage() const noexcept;
 
         /**
+         * The child graph whose evaluation an exception interrupted, or an
+         * invalid view when none is recorded. A host's own failure names the
+         * host; this lets the capture follow it to the child that raised
+         * (``raising_node``; hgraph#2259).
+         */
+        [[nodiscard]] GraphView failed_child_graph() const noexcept;
+
+        /**
          * The key of the instance whose child graph is currently being evaluated.
          * A ``mesh_subscribe`` inside that instance reads this as its requester
          * (``my_key``) when registering a dependency. Empty outside instance eval.

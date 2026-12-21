@@ -24,6 +24,14 @@ namespace hgraph
         [[nodiscard]] std::size_t child_graph_count() const noexcept;
         [[nodiscard]] bool child_graphs_use_in_place_storage() const noexcept;
 
+        /**
+         * The child graph whose evaluation an exception interrupted, or an
+         * invalid view when none is recorded. A host's own failure names the
+         * host; this lets the capture follow it to the child that raised
+         * (``raising_node``; hgraph#2259).
+         */
+        [[nodiscard]] GraphView failed_child_graph() const noexcept;
+
         [[nodiscard]] const void *internal_context() const noexcept { return context_; }
         [[nodiscard]] void *internal_storage() const noexcept { return storage_; }
 
