@@ -151,7 +151,7 @@ registration signatures also prevent older unversioned callers from linking.
      - 13
      - ``include/hgraph/types/value/value_type_ref.h``
    * - ``TS_DATA_OPS_ABI_VERSION``
-     - 31
+     - 32
      - ``include/hgraph/types/time_series/ts_type_ref.h``
    * - ``NODE_OPS_ABI_VERSION``
      - 10
@@ -417,7 +417,7 @@ context is the interned per-shape layout/context object; generic policy
      - Members
    * - identity / policy
      - ``kind`` · ``context`` · ``allows_mutation`` ·
-       ``indexed_child_growth`` · ``direct_native_value`` ·
+       ``indexed_child_growth`` · ``sample_has_delta`` · ``direct_native_value`` ·
        ``is_target_link`` · ``is_input_binding``
    * - sub-tables
      - ``ownership_ops`` (nullable) · ``inspection_ops`` ·

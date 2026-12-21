@@ -658,7 +658,12 @@ namespace hgraph
             return Value{*schema.delta_value_schema};
         }
 
-        [[nodiscard]] Value capture_current_data_delta(const TSDataView &data, DateTime evaluation_time);
+        /** The current state as a delta. ``sampled`` captures it for a reader
+            that newly samples it: a window has no delta there, so each
+            collection omits its windows at any depth (TYPE-11, hgraph#2240).
+            Canonical replacement capture keeps them. */
+        [[nodiscard]] Value capture_current_data_delta(const TSDataView &data, DateTime evaluation_time,
+                                                       bool sampled = false);
 
         [[nodiscard]] Value build_set_delta_from_ranges(ValueTypeRef canonical, Range<ValueView> added_values,
                                                         Range<ValueView> removed_values, const char *fn)
@@ -686,9 +691,12 @@ namespace hgraph
             return bundle.build();
         }
 
-        [[nodiscard]] Value capture_current_data_delta(const TSDataView &data, DateTime evaluation_time)
+        [[nodiscard]] Value capture_current_data_delta(const TSDataView &data, DateTime evaluation_time, bool sampled)
         {
             const auto &schema = require_schema(data.schema(), "capture_current_delta");
+            const auto omitted = [sampled](const TSDataView &child) {
+                return sampled && child.ops().kind == TSTypeKind::TSW;
+            };
             switch (schema.kind)
             {
                 case TSTypeKind::TS:
@@ -726,10 +734,10 @@ namespace hgraph
                     const auto dict = data.as_dict();
                     for (const auto &[key, child] : dict.valid_items())
                     {
-                        if (!child.valid() || !child.has_current_value()) { continue; }
+                        if (!child.valid() || !child.has_current_value() || omitted(child)) { continue; }
                         detail::set_projected_item(
                             modified, key_binding, delta_binding, key,
-                            capture_current_data_delta(child, evaluation_time).view(), schema.element_ts());
+                            capture_current_data_delta(child, evaluation_time, sampled).view(), schema.element_ts());
                     }
                     SetStorage removed_storage  = removed.build_storage();
                     MapStorage modified_storage = modified.build_storage();
@@ -749,9 +757,9 @@ namespace hgraph
                     const auto list = data.as_list();
                     for (const auto &[index, child] : list.valid_items())
                     {
-                        if (!child.valid() || !child.has_current_value()) { continue; }
+                        if (!child.valid() || !child.has_current_value() || omitted(child)) { continue; }
                         const std::int64_t key = static_cast<std::int64_t>(index);
-                        Value child_delta = capture_current_data_delta(child, evaluation_time);
+                        Value child_delta = capture_current_data_delta(child, evaluation_time, sampled);
                         builder.set_item(ValueView{key_binding, std::addressof(key)}, child_delta.view());
                     }
                     MapStorage storage = builder.build_storage();
@@ -773,8 +781,8 @@ namespace hgraph
                     {
                         field_bindings.push_back(builder.field_binding(index));
                         auto child = bundle.at(index);
-                        if (!child.valid() || !child.has_current_value()) { continue; }
-                        captured[index].emplace(capture_current_data_delta(child, evaluation_time));
+                        if (!child.valid() || !child.has_current_value() || omitted(child)) { continue; }
+                        captured[index].emplace(capture_current_data_delta(child, evaluation_time, sampled));
                         const auto child_binding = captured[index]->binding();
                         if (field_bindings[index] != child_binding)
                         {
@@ -2795,12 +2803,18 @@ namespace hgraph
                 MapBuilder modified{key_binding, delta_binding};
                 if (sampled)
                 {
+                    // A sampled window has no delta, even for a value arriving
+                    // in this cycle, so a sampled dictionary has no update for
+                    // a window at any depth (TYPE-11, hgraph#2240).
                     for (const auto &[key, child] : dict.valid_items())
                     {
-                        if (!child.valid() || !child.has_current_value()) { continue; }
+                        if (!child.valid() || !child.has_current_value() || child.ops().kind == TSTypeKind::TSW)
+                        {
+                            continue;
+                        }
                         detail::set_projected_item(
                             modified, key_binding, delta_binding, key,
-                            capture_current_data_delta(child, evaluation_time).view(), schema.element_ts());
+                            capture_current_data_delta(child, evaluation_time, true).view(), schema.element_ts());
                     }
                 }
                 else if (has_transition)

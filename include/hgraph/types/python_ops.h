@@ -147,6 +147,9 @@ namespace hgraph
             DeltaToPythonFn window_delta_to_python{nullptr};
             /** The window's value surface (a value-ops slot over the storage). */
             ToPythonFn      window_value_to_python{nullptr};
+            /** A sampled window's delta: ``None``, no update (TYPE-11,
+                hgraph#2240). */
+            ToPythonFn      window_value_as_delta_to_python{nullptr};
             // fixed structured TSB and TSL (the factory selects the shape's
             // entries once), and their value projections
             FromPythonFn    fixed_bundle_from_python{nullptr};

@@ -1,5 +1,6 @@
 """Public graph-clock behavior for live, owned duration windows."""
 
+from dataclasses import dataclass
 from datetime import timedelta
 
 import pytest
@@ -165,7 +166,7 @@ def test_projected_dictionary_window_delta_on_same_cycle_binding(adapt_key, sele
 
     @hg.compute_node
     def read(book: read_type) -> hg.TS[int]:
-        observed.append((tuple(book.value[1]), dict(book.delta_value)))
+        observed.append((tuple(book.value[1]), dict(book.delta_value), book[1].delta_value))
         return len(book[1])
 
     @hg.graph
@@ -178,10 +179,286 @@ def test_projected_dictionary_window_delta_on_same_cycle_binding(adapt_key, sele
         return read(designate(links) if adapt_key else links)
 
     hg.eval_node(app, select, left, right, reset, __end_time__=hg.MIN_ST + len(select) * hg.MIN_TD)
-    for (value, delta), (expected_value, expected_delta) in zip(observed, expected, strict=True):
+    for (value, delta, child), (expected_value, expected_delta) in zip(observed, expected, strict=True):
         assert value == expected_value
         assert type(delta[1]) is type(expected_delta[1])
         assert delta == expected_delta
+        # The key's own link re-points it: the input child reads what the
+        # dictionary publishes for it (hgraph#2248).
+        assert child == expected_delta[1]
+
+
+def _sampled_window_dictionary_app(shape, observed):
+    """A selector designates a whole dictionary of windows after key 1 already holds history."""
+    import _hgraph
+    from hgraph._types import _TsExpr
+
+    window = hg.TSW[int, hg.WindowSize[10 * hg.MIN_TD], hg.WindowSize[timedelta(0)]]
+    windows = hg.TSD[int, window]
+    refs = hg.TSD[int, hg.REF[window]]
+    read_type = windows
+    if shape == "key_adapter":
+        # Supply an explicit native key layout to force the key adapter.
+        owned_key = _hgraph.owned_vt(_hgraph.value_type("int"))
+        read_type = _TsExpr(_hgraph.tsd(owned_key, window.handle), "TSD[Owned[int], window]")
+
+    @hg.compute_node(valid=())
+    def append(one: hg.TS[int], two: hg.TS[int]) -> windows:
+        return {key: ts.value for key, ts in ((1, one), (2, two)) if ts.modified}
+
+    @hg.compute_node
+    def join(one: hg.REF[window], two: hg.REF[window]) -> refs:
+        return {1: one.value, 2: two.value}
+
+    @hg.compute_node(active=("select",), valid=("select",))
+    def choose(select: hg.TS[bool], book: hg.REF[windows]) -> hg.REF[windows]:
+        return book.value
+
+    @hg.compute_node
+    def read(book: read_type) -> hg.TS[int]:
+        children = {key: book[key].delta_value for key in sorted(book.keys()) if book[key].valid}
+        observed.append((dict(book.delta_value), children))
+        return len(book)
+
+    @hg.graph
+    def app(select: hg.TS[bool], one: hg.TS[int], two: hg.TS[int]) -> hg.TS[int]:
+        if shape == "proxy":
+            period = 10 * hg.MIN_TD
+            book = join(hg.to_window(one, period, timedelta(0)), hg.to_window(two, period, timedelta(0)))
+        else:
+            book = append(one, two)
+        return read(choose(select, book))
+
+    return app
+
+
+@pytest.mark.parametrize("shape", ["slot", "proxy", "key_adapter"])
+@pytest.mark.parametrize(
+    "one,two,expected",
+    [
+        ([4, None, None, 8], [None, 5, 6],
+         [({}, {1: None, 2: None}), ({2: 6}, {1: None, 2: 6}), ({1: 8}, {1: 8, 2: None})]),
+        ([4, 7, 8], [], [({}, {1: None}), ({1: 8}, {1: 8})]),
+        ([4, None, 7], [], [({}, {1: None}), ({1: 7}, {1: 7})]),
+    ],
+    ids=["arrival-on-bind", "coincident-on-selected-key", "quiet-bind"],
+)
+def test_sampled_whole_dictionary_publishes_no_window_delta_on_the_bind(shape, one, two, expected):
+    # hgraph#2240, TIME-10 and TYPE-11: the bind samples every window. A sample
+    # has no delta, even for a value arriving in that cycle.
+    observed = []
+    app = _sampled_window_dictionary_app(shape, observed)
+    hg.eval_node(app, [None, True], one, two, __end_time__=hg.MIN_ST + len(one) * hg.MIN_TD)
+    assert observed == expected
+
+
+@pytest.mark.parametrize("quiet", [False, True], ids=["arrival", "quiet"])
+def test_sampled_whole_dictionary_repoint_keeps_removals_and_samples_windows(quiet):
+    window = hg.TSW[int, hg.WindowSize[10 * hg.MIN_TD], hg.WindowSize[timedelta(0)]]
+    windows = hg.TSD[int, window]
+    observed = []
+
+    @hg.compute_node
+    def append(key: hg.TS[int], sample: hg.TS[int]) -> windows:
+        return {key.value: sample.value}
+
+    @hg.compute_node(active=("select",), valid=("select",))
+    def choose(select: hg.TS[bool], left: hg.REF[windows], right: hg.REF[windows]) -> hg.REF[windows]:
+        return (left if select.value else right).value
+
+    @hg.compute_node
+    def read(book: windows) -> hg.TS[int]:
+        observed.append((book.delta_value, {key: book[key].delta_value for key in sorted(book.keys())}))
+        return len(book)
+
+    @hg.graph
+    def app(select: hg.TS[bool], left_key: hg.TS[int], left: hg.TS[int], right: hg.TS[int]) -> hg.TS[int]:
+        return read(choose(select, append(left_key, left), append(hg.const(3), right)))
+
+    left_keys, left = ([1], [4]) if quiet else ([1, 2], [4, 5])
+    hg.eval_node(app, [False, True], left_keys, left, [9], __end_time__=hg.MIN_ST + 2 * hg.MIN_TD)
+    assert observed[0] == ({}, {3: None})
+    delta, children = observed[1]
+    assert children == ({1: None} if quiet else {1: None, 2: None})
+    assert {key: value for key, value in delta.items() if value is not hg.REMOVE} == {}
+    assert [key for key, value in delta.items() if value is hg.REMOVE] == [3]
+
+
+class _Pair(hg.CompoundScalar):
+    x: int
+    y: int
+
+
+def test_sampled_whole_dictionary_keeps_unset_bundle_fields():
+    # hgraph#2240: only a child with a value but no update is omitted from a
+    # sampled dictionary's delta. A bundle field without a value stays, so a
+    # CompoundScalar bundle still materializes.
+    book_type = hg.TSD[int, hg.TSB[_Pair]]
+    observed = []
+
+    @hg.compute_node
+    def emit(x: hg.TS[int]) -> book_type:
+        return {1: {"x": x.value}}
+
+    @hg.compute_node(active=("select",), valid=("select",))
+    def choose(select: hg.TS[bool], book: hg.REF[book_type]) -> hg.REF[book_type]:
+        return book.value
+
+    @hg.compute_node
+    def read(book: book_type) -> hg.TS[int]:
+        observed.append(dict(book.delta_value))
+        return len(book)
+
+    @hg.graph
+    def app(select: hg.TS[bool], x: hg.TS[int]) -> hg.TS[int]:
+        return read(choose(select, emit(x)))
+
+    hg.eval_node(app, [None, True], [4], __end_time__=hg.MIN_ST + 2 * hg.MIN_TD)
+    assert observed == [{1: _Pair(x=4, y=None)}]
+
+
+_exports = []
+
+
+@dataclass(frozen=True, init=False)
+class _Recorded(hg.CompoundScalar):
+    x: int
+
+    def __new__(cls, x):
+        _exports.append(x)
+        self = object.__new__(cls)
+        object.__setattr__(self, "x", x)
+        return self
+
+
+def test_sampled_whole_dictionary_delta_read_exports_the_value_once():
+    # hgraph#2240: choosing a sampled read asks the endpoint's erased
+    # ``sample_has_delta``, so one delta read builds each scalar once.
+    book_type = hg.TSD[int, hg.TSB[_Recorded]]
+    observed = []
+
+    @hg.compute_node
+    def emit(x: hg.TS[int]) -> book_type:
+        return {1: {"x": x.value}}
+
+    @hg.compute_node(active=("select",), valid=("select",))
+    def choose(select: hg.TS[bool], book: hg.REF[book_type]) -> hg.REF[book_type]:
+        return book.value
+
+    @hg.compute_node
+    def read(book: book_type) -> hg.TS[int]:
+        _exports.clear()
+        delta = dict(book.delta_value)
+        observed.append((delta, list(_exports)))
+        return len(book)
+
+    @hg.graph
+    def app(select: hg.TS[bool], x: hg.TS[int]) -> hg.TS[int]:
+        return read(choose(select, emit(x)))
+
+    hg.eval_node(app, [None, True], [4], __end_time__=hg.MIN_ST + 2 * hg.MIN_TD)
+    assert observed == [({1: _Recorded(4)}, [4])]
+
+
+@pytest.mark.parametrize("shape", ["list", "bundle"])
+def test_sampled_whole_dictionary_omits_windows_through_lists_and_bundles(shape):
+    # hgraph#2240, TYPE-11 at any depth: the root and each position agree.
+    window = hg.TSW[int, hg.WindowSize[10 * hg.MIN_TD], hg.WindowSize[timedelta(0)]]
+    element = hg.TSL[window, hg.Size[1]] if shape == "list" else hg.TSB[_WindowAndScalar]
+    book_type = hg.TSD[int, element]
+    observed = []
+
+    @hg.compute_node
+    def emit(x: hg.TS[int]) -> book_type:
+        return {2: {0: x.value} if shape == "list" else {"a": x.value, "b": x.value}}
+
+    @hg.compute_node(active=("select",), valid=("select",))
+    def choose(select: hg.TS[bool], book: hg.REF[book_type]) -> hg.REF[book_type]:
+        return book.value
+
+    @hg.compute_node
+    def read(book: book_type) -> hg.TS[int]:
+        child = book[2][0] if shape == "list" else book[2].a
+        observed.append((dict(book.delta_value), dict(book[2].delta_value), child.delta_value))
+        return len(book)
+
+    @hg.graph
+    def app(select: hg.TS[bool], x: hg.TS[int]) -> hg.TS[int]:
+        return read(choose(select, emit(x)))
+
+    hg.eval_node(app, [None, True], [4, 7, 8], __end_time__=hg.MIN_ST + 3 * hg.MIN_TD)
+    sampled = {} if shape == "list" else {"b": 7}
+    later = {0: 8} if shape == "list" else {"a": 8, "b": 8}
+    assert observed == [({2: sampled}, sampled, None), ({2: later}, later, 8)]
+
+
+def test_sampled_nested_window_dictionary_publishes_no_window_delta_at_any_depth():
+    # hgraph#2240, TYPE-11 at any depth: the outer key is modified with no
+    # update for its windows; a later arrival is published at every level.
+    window = hg.TSW[int, hg.WindowSize[10 * hg.MIN_TD], hg.WindowSize[timedelta(0)]]
+    outer = hg.TSD[int, hg.TSD[int, window]]
+    observed = []
+
+    @hg.compute_node
+    def emit(x: hg.TS[int]) -> outer:
+        return {1: {1: x.value}}
+
+    @hg.compute_node(active=("select",), valid=("select",))
+    def choose(select: hg.TS[bool], book: hg.REF[outer]) -> hg.REF[outer]:
+        return book.value
+
+    @hg.compute_node
+    def read(book: outer) -> hg.TS[int]:
+        observed.append((dict(book.delta_value), dict(book[1].delta_value), book[1][1].delta_value))
+        return len(book)
+
+    @hg.graph
+    def app(select: hg.TS[bool], x: hg.TS[int]) -> hg.TS[int]:
+        return read(choose(select, emit(x)))
+
+    hg.eval_node(app, [None, True], [4, 7, 8], __end_time__=hg.MIN_ST + 3 * hg.MIN_TD)
+    assert observed == [({1: {}}, {}, None), ({1: {1: 8}}, {1: 8}, 8)]
+
+
+class _WindowAndScalar(hg.TimeSeriesSchema):
+    a: hg.TSW[int, hg.WindowSize[10 * hg.MIN_TD], hg.WindowSize[timedelta(0)]]
+    b: hg.TS[int]
+
+
+@pytest.mark.parametrize("shape", ["bundle", "list"])
+def test_selected_aggregate_window_delta_agrees_with_its_child(shape):
+    # hgraph#2240: a whole TSB or fixed TSL designated through a REF binds
+    # each window through the field's own link. The aggregate's delta reads
+    # the child's arrival, as the child does, not the held history. hgraph
+    # keeps this per-link read as a documented difference from TYPE-11
+    # (ruling on hgraph#2248).
+    window = hg.TSW[int, hg.WindowSize[10 * hg.MIN_TD], hg.WindowSize[timedelta(0)]]
+    aggregate = hg.TSB[_WindowAndScalar] if shape == "bundle" else hg.TSL[window, hg.Size[1]]
+    observed = []
+
+    @hg.compute_node
+    def emit(x: hg.TS[int]) -> aggregate:
+        return {"a": x.value, "b": x.value} if shape == "bundle" else {0: x.value}
+
+    @hg.compute_node(active=("select",), valid=("select",))
+    def choose(select: hg.TS[bool], book: hg.REF[aggregate]) -> hg.REF[aggregate]:
+        return book.value
+
+    @hg.compute_node
+    def read(book: aggregate) -> hg.TS[int]:
+        child = book.a if shape == "bundle" else book[0]
+        observed.append((dict(book.delta_value), child.delta_value))
+        return 1
+
+    @hg.graph
+    def app(select: hg.TS[bool], x: hg.TS[int]) -> hg.TS[int]:
+        return read(choose(select, emit(x)))
+
+    hg.eval_node(app, [None, True], [4, 7, 8], __end_time__=hg.MIN_ST + 3 * hg.MIN_TD)
+    name = "a" if shape == "bundle" else 0
+    scalar = {"b": 7} if shape == "bundle" else {}
+    later = {"b": 8} if shape == "bundle" else {}
+    assert observed == [({name: 7, **scalar}, 7), ({name: 8, **later}, 8)]
 
 
 def test_direct_owner_expires_equal_timestamp_samples_after_the_inclusive_boundary():

@@ -219,8 +219,11 @@ TSW intentionally uses ``all_valid`` for minimum-window readiness instead.
     ``Output`` roles. Data and Output select mutable role-specific ops; an
     owned Input selects the corresponding physical plan under a read-only
     role, while peered positions select target-link storage and ops.
-    ``TS_DATA_OPS_ABI_VERSION`` is 31. Rebuild native extensions against TS
-    ABI 31 and value ABI 13. The new ``current_delta_view_impl`` hook supports
+    ``TS_DATA_OPS_ABI_VERSION`` is 32. Rebuild native extensions against TS
+    ABI 32 and value ABI 13. ABI 32 adds ``sample_has_delta``: false for a
+    window, whose sample has no delta (TYPE-11, hgraph#2240), so a caller
+    chooses a window's sampled read without exporting its value. ABI 31
+    added ``current_delta_view_impl``, which supports
     ``TSDataView::current_delta_value()``. It projects all present children
     recursively, independent of the tick clock. The view borrows producer
     storage and follows the same lifetime rules as the producer delta.

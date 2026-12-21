@@ -16,7 +16,7 @@ namespace hgraph
     struct TSParentLink;
 
     // 31: current-state delta projection on producer storage.
-    inline constexpr std::uint16_t TS_DATA_OPS_ABI_VERSION = 31;
+    inline constexpr std::uint16_t TS_DATA_OPS_ABI_VERSION = 32;
 
     class HGRAPH_CLASS_EXPORT TSRoleTypeRef
     {

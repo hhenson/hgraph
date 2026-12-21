@@ -277,7 +277,21 @@ published key whose value is gone still counts as removed — and the newly
 sampled contents are ``modified`` (``target_link_delta_to_python`` applies
 the dictionary follower's own removed-key reconciliation,
 ``TSDInputView::removed_keys``, to the transition record), exactly the
-dictionary follower's delta. The modification-time operators over a
+dictionary follower's delta. A window in the sampled contents is itself
+sampled and has no update there, even for a value arriving in the cycle
+(TYPE-11), at any depth. The C++ link capture
+(``capture_target_link_keyed_delta``) captures the sampled contents with
+``capture_current_data_delta(..., sampled = true)``, which leaves every
+window out of each collection's change, and ``TSInputView::delta_value``
+returns that link delta for a dictionary whose elements hold windows. A
+position inside the collection answers ``sampled_through_ancestor()``
+when a link strictly above it sampled: the root link, or a forwarding
+link between the root and the position, never the position's own link.
+A window there reads no delta, and a dictionary, list or bundle there
+reads its entry of the root's delta (``sampled_root_delta_at_path``, which
+follows dictionary keys, list indices and bundle fields), so each position
+agrees with the root (hgraph#2240). The
+modification-time operators over a
 ``REF`` read the designation's own stamp when the selector published this
 cycle (``timestamp_ref_compute``), so a publication coincident with the
 chosen owner's clear keeps its timestamp instead of reading the owner's

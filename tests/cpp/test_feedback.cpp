@@ -714,10 +714,14 @@ namespace
             }
         };
 
+        // Reads the producer's book and the input's own child. The input
+        // child keeps a per-key rebind read (hgraph#2248) but has no delta
+        // on the cycle its whole dictionary is first designated (TYPE-11,
+        // hgraph#2240); "-" marks a child that has no delta.
         template <typename Dictionary>
         struct ReadBoundWindow
         {
-            static void eval(In<"dict", Dictionary> dict, Out<TS<Int>> out)
+            static void eval(In<"dict", Dictionary> dict, Out<TS<Str>> out)
             {
                 const TSInputView &input = dict.base();
                 const auto &data = input.data_view();
@@ -732,19 +736,23 @@ namespace
                 const auto change = modified.at(key.view()).as_bundle();
                 const auto added = change.at("added").as_indexed_view();
                 const auto arrival = window.delta_value(now);
+                const auto input_arrival = input.as_dict().at(key.view()).delta_value();
+                const std::string read =
+                    input_arrival.has_value() ? std::to_string(input_arrival.checked_as<Int>()) : std::string{"-"};
                 CHECK(change.at("cleared").checked_as<bool>() == window.cleared(now));
                 if (window.cleared(now))
                 {
                     CHECK_FALSE(arrival.has_value());
                     CHECK(added.size() == 0);
-                    out.set(Int{-1});
+                    out.set(Str{"cleared input " + read});
                 }
                 else
                 {
                     REQUIRE(added.size() == 1);
                     REQUIRE(arrival.has_value());
                     CHECK(added.at(0).equals(arrival));
-                    out.set(arrival.checked_as<Int>());
+                    if (input_arrival.has_value()) { CHECK(input_arrival.equals(arrival)); }
+                    out.set(Str{std::to_string(arrival.checked_as<Int>()) + " input " + read});
                 }
             }
         };
@@ -752,7 +760,7 @@ namespace
         template <bool AdaptKey>
         struct RetargetGraph
         {
-            static Port<TS<Int>> compose(Wiring &w, Port<TS<Bool>> select, Port<TS<Int>> left, Port<TS<Int>> right)
+            static Port<TS<Str>> compose(Wiring &w, Port<TS<Bool>> select, Port<TS<Int>> left, Port<TS<Int>> right)
             {
                 auto links = wire<Retarget>(w, select, wire<WriteReferenced>(w, left), wire<WriteReferenced>(w, right));
                 if constexpr (AdaptKey)
@@ -765,6 +773,321 @@ namespace
                 }
             }
         };
+    };
+
+    // A selector designates a whole dictionary of windows after some keys
+    // already hold history (hgraph#2240). The sampled binding publishes the
+    // removed keys and no window update; later cycles publish arrivals.
+    struct SampledWholeWindowDictGraph
+    {
+        using Window = TSWDuration<Int, 10, 0>;
+        using Dict = WindowDict<Window>;
+        using AdaptedSource = TSD<Owned<Int>, Window>;
+
+        struct WritePlain
+        {
+            static void eval(In<"key", TS<Int>> key, In<"sample", TS<Int>> sample, Out<Dict> out)
+            {
+                out[key.value()].push(sample.value());
+            }
+        };
+
+        struct WriteAdapted
+        {
+            static void eval(In<"key", TS<Int>> key, In<"sample", TS<Int>> sample, Out<AdaptedSource> out)
+            {
+                const Value plain_key{key.value()};
+                auto edit = out.begin_mutation(out.evaluation_time());
+                const Value owned_key{edit.layout().key_binding, plain_key.view()};
+                auto child = edit.at(owned_key.view());
+                child.as_window().begin_mutation(out.evaluation_time()).push(Value{sample.value()}.view());
+            }
+        };
+
+        template <Int Key>
+        struct WriteWindow
+        {
+            static void eval(In<"key", TS<Int>> key, In<"sample", TS<Int>> sample, Out<Window> out)
+            {
+                if (key.value() == Key) { out.push(sample.value()); }
+            }
+        };
+
+        struct JoinWindows
+        {
+            static void eval(In<"one", REF<Window>> one, In<"two", REF<Window>> two, Out<WindowDict<REF<Window>>> out)
+            {
+                if (one.modified()) { out[1].set(one.value()); }
+                if (two.modified()) { out[2].set(two.value()); }
+            }
+        };
+
+        template <typename Source>
+        struct Choose
+        {
+            static void eval(In<"select", TS<Bool>>, In<"dict", Source, InputActivity::Passive> dict,
+                             Out<REF<Source>> out)
+            {
+                out.set(dict.base().reference());
+            }
+        };
+
+        static void describe_change(std::ostringstream &text, const ValueView &change)
+        {
+            const auto fields = change.as_bundle();
+            const auto added = fields.at("added").as_indexed_view();
+            text << " delta";
+            for (std::size_t i = 0; i < added.size(); ++i) { text << ' ' << added.at(i).checked_as<Int>(); }
+            if (fields.at("replacement").has_value()) { text << " replacement"; }
+            if (fields.at("cleared").checked_as<bool>()) { text << " cleared"; }
+        }
+
+        struct Retarget
+        {
+            static void eval(In<"select", TS<Bool>> select, In<"left", Dict, InputActivity::Passive> left,
+                             In<"right", Dict, InputActivity::Passive> right, Out<REF<Dict>> out)
+            {
+                out.set(select.value() ? left.base().reference() : right.base().reference());
+            }
+        };
+
+        struct Read
+        {
+            static void eval(In<"dict", Dict> dict, Out<TS<Str>> out)
+            {
+                const auto now = dict.evaluation_time();
+                REQUIRE(dict.modified());
+                const auto delta = dict.base().delta_value();
+                REQUIRE(delta.has_value());
+                const auto removed = delta.as_bundle().at("removed").as_set();
+                const auto modified = delta.as_bundle().at("modified").as_map();
+                std::ostringstream text;
+                std::size_t listed = 0;
+                for (const Int key : {Int{1}, Int{2}, Int{3}})
+                {
+                    const Value public_key{key};
+                    if (removed.contains(public_key.view())) { text << (listed++ == 0 ? "" : "; ") << "-" << key; }
+                }
+                for (const Int key : {Int{1}, Int{2}, Int{3}})
+                {
+                    const Value public_key{key};
+                    if (!dict.contains(key)) { continue; }
+                    const auto window = dict[key];
+                    const auto arrival = window.base().delta_value();
+                    text << (listed++ == 0 ? "" : "; ") << key << ' ' << window_contents(window);
+                    if (arrival.has_value()) { text << " arrival " << arrival.checked_as<Int>(); }
+                    // A window reports an arrival only to a reader already
+                    // following it. A sampled window has no delta, even for
+                    // a value arriving in this cycle (TYPE-11).
+                    CHECK(modified.contains(public_key.view()) == arrival.has_value());
+                    if (dict.base().delta_is_sampled_rebind()) { CHECK_FALSE(arrival.has_value()); }
+                    if (modified.contains(public_key.view())) { describe_change(text, modified.at(public_key.view())); }
+                }
+                CHECK(modified.key_set().size() == modified.size());
+                // The link's own delta is the same public change.
+                const auto link = dict.base().input_data_view();
+                if (link.ops().is_target_link) { CHECK(link.delta_value(now) == delta); }
+                // Canonical capture still replicates held history on a sampled bind.
+                if (dict.base().delta_is_sampled_rebind())
+                {
+                    const Value captured = capture_delta(dict.base());
+                    CHECK(captured.as_bundle().at("modified").as_map().size() == dict.size());
+                }
+                text << " keys " << modified.size();
+                out.set(text.str());
+            }
+        };
+
+        // A SIGNAL bound to the selected dictionary reads its own delta.
+        struct ReadSignal
+        {
+            static void eval(In<"signal", SIGNAL> signal, Out<TS<Bool>> out)
+            {
+                static_cast<void>(signal.base().delta_value());
+                out.set(true);
+            }
+        };
+
+        struct SignalGraph
+        {
+            static Port<TS<Bool>> compose(Wiring &w, Port<TS<Bool>> select, Port<TS<Int>> keys, Port<TS<Int>> samples)
+            {
+                auto chosen = wire<Choose<Dict>>(w, select, wire<WritePlain>(w, keys, samples));
+                return wire<ReadSignal>(w, Port<SIGNAL>{w, chosen.erased()});
+            }
+        };
+
+        enum class Shape { Plain, Proxy, KeyAdapted };
+
+        struct RetargetGraph
+        {
+            static Port<TS<Str>> compose(Wiring &w, Port<TS<Bool>> select, Port<TS<Int>> left_keys,
+                                         Port<TS<Int>> left_samples, Port<TS<Int>> right_keys,
+                                         Port<TS<Int>> right_samples)
+            {
+                return wire<Read>(w, wire<Retarget>(w, select, wire<WritePlain>(w, left_keys, left_samples),
+                                                    wire<WritePlain>(w, right_keys, right_samples)));
+            }
+        };
+
+        template <Shape S>
+        struct Graph
+        {
+            static Port<TS<Str>> compose(Wiring &w, Port<TS<Bool>> select, Port<TS<Int>> keys, Port<TS<Int>> samples)
+            {
+                if constexpr (S == Shape::Plain)
+                {
+                    return wire<Read>(w, wire<Choose<Dict>>(w, select, wire<WritePlain>(w, keys, samples)));
+                }
+                else if constexpr (S == Shape::Proxy)
+                {
+                    auto refs = wire<JoinWindows>(w, wire<WriteWindow<1>>(w, keys, samples),
+                                                  wire<WriteWindow<2>>(w, keys, samples));
+                    return wire<Read>(w, wire<Choose<Dict>>(w, select, Port<Dict>{w, refs.erased()}));
+                }
+                else
+                {
+                    auto source = wire<WriteAdapted>(w, keys, samples);
+                    return wire<Read>(w, wire<Choose<AdaptedSource>>(w, select, source));
+                }
+            }
+        };
+    };
+
+    // The same sample one level down (hgraph#2240): a whole dictionary of
+    // dictionaries of windows has no window update at any depth, on the
+    // outer link's delta and on each inner dictionary's own.
+    struct SampledNestedWindowDictGraph
+    {
+        using Window = SampledWholeWindowDictGraph::Window;
+        using Inner = WindowDict<Window>;
+        using Outer = WindowDict<Inner>;
+
+        struct Write
+        {
+            static void eval(In<"sample", TS<Int>> sample, Out<Outer> out) { out[1][1].push(sample.value()); }
+        };
+
+        struct Read
+        {
+            static void eval(In<"dict", Outer> dict, Out<TS<Str>> out)
+            {
+                const Value key{Int{1}};
+                const auto outer = dict.base().delta_value().as_bundle().at("modified").as_map();
+                const auto inner = dict[1];
+                const auto inner_delta = inner.base().delta_value();
+                const auto arrival = inner[1].base().delta_value();
+                std::ostringstream text;
+                text << window_contents(inner[1]) << " outer " << outer.size();
+                if (outer.contains(key.view()))
+                {
+                    text << " nested " << outer.at(key.view()).as_bundle().at("modified").as_map().size();
+                }
+                if (inner_delta.has_value())
+                {
+                    text << " inner " << inner_delta.as_bundle().at("modified").as_map().size();
+                }
+                if (arrival.has_value()) { text << " arrival " << arrival.checked_as<Int>(); }
+                // Canonical capture still replicates the held history.
+                if (dict.base().delta_is_sampled_rebind())
+                {
+                    const Value captured = capture_delta(dict.base());
+                    const auto nested = captured.as_bundle().at("modified").as_map().at(key.view());
+                    CHECK(nested.as_bundle().at("modified").as_map().size() == 1);
+                }
+                out.set(text.str());
+            }
+        };
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Bool>> select, Port<TS<Int>> samples)
+        {
+            return wire<Read>(
+                w, wire<SampledWholeWindowDictGraph::Choose<Outer>>(w, select, wire<Write>(w, samples)));
+        }
+    };
+
+    // The same sample through a list or bundle inside the dictionary
+    // (hgraph#2240): each position's own delta agrees with the root's, which
+    // omits the window at any depth.
+    enum class MixedPath { List, Bundle, ListOfDict };
+
+    template <MixedPath P>
+    struct SampledMixedWindowPathGraph
+    {
+        using Window = SampledWholeWindowDictGraph::Window;
+        using Bundle = UnNamedTSB<Field<"a", Window>, Field<"b", TS<Int>>>;
+        using Element = std::conditional_t<P == MixedPath::List, TSL<Window, 1>,
+                                           std::conditional_t<P == MixedPath::Bundle, Bundle,
+                                                              TSL<WindowDict<Window>, 1>>>;
+        using Outer = WindowDict<Element>;
+
+        template <typename Cursor>
+        static auto window_of(Cursor &&element)
+        {
+            if constexpr (P == MixedPath::List) { return element[0]; }
+            else if constexpr (P == MixedPath::Bundle) { return element.template field<"a">(); }
+            else { return element[0][3]; }
+        }
+
+        struct Write
+        {
+            static void eval(In<"sample", TS<Int>> sample, Out<Outer> out)
+            {
+                window_of(out[2]).push(sample.value());
+                if constexpr (P == MixedPath::Bundle) { out[2].template field<"b">().set(sample.value()); }
+            }
+        };
+
+        // The window's entry in an element's delta: "-" when absent.
+        static std::string describe(const ValueView &element)
+        {
+            if (!element.has_value()) { return "none"; }
+            if constexpr (P == MixedPath::Bundle)
+            {
+                const auto fields = element.as_bundle();
+                return std::string{fields.at("a").has_value() ? "a" : "-"} + (fields.at("b").has_value() ? "b" : "-");
+            }
+            else
+            {
+                const auto modified = element.as_bundle().at("modified").as_map();
+                if constexpr (P == MixedPath::List) { return std::to_string(modified.size()); }
+                else
+                {
+                    const Value index{Int{0}};
+                    if (!modified.contains(index.view())) { return "-"; }
+                    return std::to_string(
+                        modified.at(index.view()).as_bundle().at("modified").as_map().size());
+                }
+            }
+        }
+
+        struct Read
+        {
+            static void eval(In<"dict", Outer> dict, Out<TS<Str>> out)
+            {
+                const Value key{Int{2}};
+                const auto root = dict.base().delta_value().as_bundle().at("modified").as_map();
+                REQUIRE(root.contains(key.view()));
+                const auto element = dict[2];
+                std::ostringstream text;
+                text << "root " << describe(root.at(key.view())) << " position "
+                     << describe(element.base().delta_value());
+                if constexpr (P == MixedPath::ListOfDict)
+                {
+                    const auto inner = element[0].base().delta_value();
+                    text << " inner " << inner.as_bundle().at("modified").as_map().size();
+                }
+                const auto arrival = window_of(element).base().delta_value();
+                text << " window " << (arrival.has_value() ? std::to_string(arrival.template checked_as<Int>()) : std::string{"-"});
+                out.set(text.str());
+            }
+        };
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Bool>> select, Port<TS<Int>> samples)
+        {
+            return wire<Read>(
+                w, wire<SampledWholeWindowDictGraph::Choose<Outer>>(w, select, wire<Write>(w, samples)));
+        }
     };
 
     using WindowList = TSL<DurationWindow, 1>;
@@ -946,18 +1269,111 @@ TEST_CASE("Projected dictionaries publish window arrivals and clears but omit qu
 
 TEST_CASE("Projected dictionary windows publish the change on same-cycle binding", "[dict_delta][window]")
 {
-    const auto check = []<bool AdaptKey> {
+    // A key that changes its own reference keeps the window's arrival on the
+    // input child (hgraph#2248). Through a designated, key-adapted
+    // dictionary, the first designation samples the whole dictionary, so
+    // the input child has no delta on that cycle (TYPE-11, hgraph#2240).
+    const auto check = []<bool AdaptKey>(Str first) {
         using Graph = ProjectedWindowDeltaGraph::RetargetGraph<AdaptKey>;
         const EvalNodeRunOptions join{.end_time = MIN_ST + 2 * MIN_TD};
         CHECK_OUTPUT(eval_node_with_options<Graph>(join, values<Bool>(none, true), values<Int>(4, 7), values<Int>(6)),
-                     values<Int>(none, 7));
+                     values<Str>(none, first));
         CHECK_OUTPUT(eval_node_with_options<Graph>(join, values<Bool>(none, true), values<Int>(4, -1), values<Int>(6)),
-                     values<Int>(none, -1));
+                     values<Str>(none, "cleared input -"));
         CHECK_OUTPUT(eval_node<Graph>(values<Bool>(true, false, true), values<Int>(4, none, -1), values<Int>(6, 7)),
-                     values<Int>(4, 7, -1));
+                     values<Str>(AdaptKey ? "4 input -" : "4 input 4", "7 input 7", "cleared input -"));
     };
-    SECTION("referenced windows") { check.operator()<false>(); }
-    SECTION("adapted keys over referenced windows") { check.operator()<true>(); }
+    SECTION("referenced windows") { check.operator()<false>("7 input 7"); }
+    SECTION("adapted keys over referenced windows") { check.operator()<true>("7 input -"); }
+}
+
+TEST_CASE("Sampled nested window dictionaries publish no window delta at any depth", "[dict_delta][window]")
+{
+    // hgraph#2240, TYPE-11: the rule applies at any depth. The outer key is
+    // modified with no update for its windows; a later arrival is published.
+    const EvalNodeRunOptions run{.end_time = MIN_ST + 3 * MIN_TD};
+    CHECK_OUTPUT(eval_node_with_options<SampledNestedWindowDictGraph>(run, values<Bool>(none, true), values<Int>(4, 7, 8)),
+                 values<Str>(none, "[4, 7] outer 1 nested 0 inner 0", "[4, 7, 8] outer 1 nested 1 inner 1 arrival 8"));
+}
+
+TEST_CASE("Sampled whole dictionaries omit windows through lists and bundles", "[dict_delta][window]")
+{
+    // hgraph#2240, TYPE-11 at any depth, through list indices and bundle
+    // fields: each position's own delta agrees with the root's.
+    const EvalNodeRunOptions run{.end_time = MIN_ST + 3 * MIN_TD};
+    const auto select = values<Bool>(none, true);
+    const auto samples = values<Int>(4, 7, 8);
+    SECTION("list")
+    {
+        CHECK_OUTPUT(eval_node_with_options<SampledMixedWindowPathGraph<MixedPath::List>>(run, select, samples),
+                     values<Str>(none, "root 0 position 0 window -", "root 1 position 1 window 8"));
+    }
+    SECTION("bundle")
+    {
+        CHECK_OUTPUT(eval_node_with_options<SampledMixedWindowPathGraph<MixedPath::Bundle>>(run, select, samples),
+                     values<Str>(none, "root -b position -b window -", "root ab position ab window 8"));
+    }
+    SECTION("dictionary in a list")
+    {
+        CHECK_OUTPUT(
+            eval_node_with_options<SampledMixedWindowPathGraph<MixedPath::ListOfDict>>(run, select, samples),
+            values<Str>(none, "root 0 position 0 inner 0 window -", "root 1 position 1 inner 1 window 8"));
+    }
+}
+
+TEST_CASE("Sampled whole-dictionary window bindings publish no window delta", "[dict_delta][window]")
+{
+    // hgraph#2240, TIME-10 and TYPE-11: the cycle that designates the whole
+    // dictionary samples every window. A sample has no delta, even for a
+    // value arriving in that cycle; readers already following get arrivals.
+    using Graph = SampledWholeWindowDictGraph;
+    const auto select = values<Bool>(none, true);
+    const auto keys = values<Int>(1, 2, 2, 1);
+    const auto samples = values<Int>(4, 5, 6, 8);
+    // Stop before the windows start to expire.
+    const EvalNodeRunOptions run{.end_time = MIN_ST + 4 * MIN_TD};
+    const auto expected = values<Str>(none, "1 [4]; 2 [5] keys 0", "1 [4]; 2 [5, 6] arrival 6 delta 6 keys 1",
+                                      "1 [4, 8] arrival 8 delta 8; 2 [5, 6] keys 1");
+    SECTION("slot-backed dictionary")
+    {
+        CHECK_OUTPUT(eval_node_with_options<Graph::Graph<Graph::Shape::Plain>>(run, select, keys, samples), expected);
+    }
+    SECTION("dictionary of referenced windows")
+    {
+        CHECK_OUTPUT(eval_node_with_options<Graph::Graph<Graph::Shape::Proxy>>(run, select, keys, samples), expected);
+    }
+    SECTION("adapted keys")
+    {
+        CHECK_OUTPUT(eval_node_with_options<Graph::Graph<Graph::Shape::KeyAdapted>>(run, select, keys, samples),
+                     expected);
+    }
+    SECTION("a coincident arrival on the selected key is sampled, the next one is a delta")
+    {
+        CHECK_OUTPUT(eval_node_with_options<Graph::Graph<Graph::Shape::Plain>>(
+                         run, select, values<Int>(1, 1, 1), values<Int>(4, 7, 8)),
+                     values<Str>(none, "1 [4, 7] keys 0", "1 [4, 7, 8] arrival 8 delta 8 keys 1"));
+    }
+    SECTION("a quiet sampled bind publishes no window key")
+    {
+        CHECK_OUTPUT(eval_node_with_options<Graph::Graph<Graph::Shape::Plain>>(
+                         run, select, values<Int>(1, none, 1), values<Int>(4, none, 7)),
+                     values<Str>(none, "1 [4] keys 0", "1 [4, 7] arrival 7 delta 7 keys 1"));
+    }
+    SECTION("a re-point keeps the removals and samples the new dictionary")
+    {
+        const EvalNodeRunOptions repoint{.end_time = MIN_ST + 2 * MIN_TD};
+        CHECK_OUTPUT(eval_node_with_options<Graph::RetargetGraph>(repoint, values<Bool>(false, true), values<Int>(1, 2),
+                                                                  values<Int>(4, 5), values<Int>(3), values<Int>(9)),
+                     values<Str>("3 [9] keys 0", "-3; 1 [4]; 2 [5] keys 0"));
+        CHECK_OUTPUT(eval_node_with_options<Graph::RetargetGraph>(repoint, values<Bool>(false, true), values<Int>(1),
+                                                                  values<Int>(4), values<Int>(3), values<Int>(9)),
+                     values<Str>("3 [9] keys 0", "-3; 1 [4] keys 0"));
+    }
+    SECTION("a SIGNAL bound to the selection reads its delta")
+    {
+        CHECK_OUTPUT(eval_node_with_options<Graph::SignalGraph>(run, select, values<Int>(1), values<Int>(4)),
+                     values<Bool>(none, true));
+    }
 }
 
 TEST_CASE("sampled duration windows preserve the source's readiness span", "[window-feedback]")

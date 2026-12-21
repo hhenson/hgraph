@@ -614,7 +614,25 @@ Value and reference crossings
     the C++ capture of the same state, which the shaper makes a
     ``SetDelta`` (hgraph#2152). A representation with no
     children and one form leaves the slot null. The facade asks the ops
-    table and looks at no kind or schema.
+    table and looks at no kind or schema. A window installs one that gives
+    ``None``, which in the delta form means no update: a sampled window has
+    no delta, even for a value arriving in that cycle (TYPE-11). An
+    aggregate asks each child through ``sampled_child_update``: a child
+    that holds a value but gives ``None`` has no update and is left out,
+    so a sampled dictionary of windows exports only its removals. A child
+    with no value still exports ``None``, so a ``CompoundScalar`` bundle
+    keeps every field it constructs from. A position whose sample belongs
+    to a link above it (``TSInputView::sampled_through_ancestor``) reads
+    that form. A window that its own link re-points reads its arrival as a
+    collection member (``TSInputView::is_collection_position``), and a link
+    child of an aggregate does the same, so the aggregate's delta and the
+    child's read agree; bound directly, it keeps its value
+    (``sampled_endpoint_delta_to_python``). The view chooses that read from
+    the endpoint's erased ``TSDataOps::sample_has_delta``, which a window
+    sets false, so one delta read exports the value once. Both reads are
+    the direct and per-key rebind contracts that hgraph keeps as
+    documented differences from TYPE-11 (ruling on hgraph#2248;
+    hgraph#2240).
   * A PEP 695 alias that names an ``Optional`` is looked through before the
     annotation is read, so ``TS[Maybe]`` of ``type Maybe = int | None`` is
     ``TS[Optional[int]]``.

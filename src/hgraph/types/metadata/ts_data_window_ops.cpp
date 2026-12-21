@@ -1394,10 +1394,15 @@ namespace hgraph::ts_data_plan_factory_detail
                     .capture_delta_impl        = &ts_data_detail::capture_delta_tsw,
                     .delta_has_effect_impl     = &ts_data_detail::delta_has_effect_atomic,
                     .apply_delta_impl          = &ts_data_detail::apply_delta_tsw,
+                    // A sampled window has no delta (TYPE-11, hgraph#2240).
+                    .sample_has_delta          = false,
                     .python_family             = PythonTSDataFamily::window,
                     .from_python_impl          = &python_ops_detail::forwarder<&PythonOps::TSData::window_from_python>::call,
                     .to_python_impl            = &python_ops_detail::forwarder<&PythonOps::TSData::window_to_python>::call,
                     .delta_to_python_impl      = &python_ops_detail::forwarder<&PythonOps::TSData::window_delta_to_python>::call,
+                    // A sampled window has no delta (TYPE-11, hgraph#2240).
+                    .value_as_delta_to_python_impl =
+                        &python_ops_detail::forwarder<&PythonOps::TSData::window_value_as_delta_to_python>::call,
                 };
                 ops.change_view_impl = &window_change_view;
                 ops.size_impl        = &window_size;
