@@ -367,17 +367,42 @@ namespace hgraph
             return value_schema_matches_ts_pattern(pattern, value.schema(), map);
         }
 
-        /** Whether the bindings can construct a nominal origin, asked
-            without running its (registering) generated resolver: a
-            concrete or bound origin, or a generic origin whose arguments
-            are all bound. */
-        [[nodiscard]] bool nominal_origin_constructible(const ScalarPattern &origin, const ResolutionMap &map)
+        /** Whether the bindings can construct the scalar ``pattern``
+            describes, asked without running a (registering) generated
+            resolver. It holds when the pattern resolves, or when it is a
+            generic nominal origin or a composite whose children are all
+            constructible: the generated ``scalar_resolver`` recurses into
+            a nested origin (``Wrap<Param<T>>`` builds ``Param[T]`` from
+            ``T``), whereas the erased resolution only looks up the origin's
+            whole-bundle variable, which matching never binds. A variable
+            must be bound, and a wildcard is never constructible. */
+        [[nodiscard]] bool scalar_pattern_constructible(const ScalarPattern &pattern, const ResolutionMap &map)
         {
-            if (scalar_pattern_resolve(origin, map) != nullptr) { return true; }
-            return origin.kind == ScalarPattern::Kind::Bundle && !origin.bundle_origin.empty() &&
-                   std::ranges::all_of(origin.children, [&](const ScalarPattern &argument) {
-                       return scalar_pattern_resolve(argument, map) != nullptr;
-                   });
+            if (scalar_pattern_resolve(pattern, map) != nullptr) { return true; }
+            const auto children_constructible = [&] {
+                return !pattern.children.empty() &&
+                       std::ranges::all_of(pattern.children, [&](const ScalarPattern &child) {
+                           return scalar_pattern_constructible(child, map);
+                       });
+            };
+            switch (pattern.kind)
+            {
+                case ScalarPattern::Kind::Bundle: return !pattern.bundle_origin.empty() && children_constructible();
+                case ScalarPattern::Kind::HomogeneousTuple:
+                case ScalarPattern::Kind::List:
+                case ScalarPattern::Kind::FixedTuple:
+                case ScalarPattern::Kind::Set:
+                case ScalarPattern::Kind::Map:
+                case ScalarPattern::Kind::Series:
+                case ScalarPattern::Kind::Frame:
+                    return children_constructible();
+                case ScalarPattern::Kind::Array:
+                    return children_constructible() &&
+                           std::ranges::all_of(pattern.dimensions, [&](const auto &dimension) {
+                               return !dimension.variable || map.find_size(dimension.name).has_value();
+                           });
+                default: return false;   // an unbound Var, a wildcard, an unresolved projection
+            }
         }
 
         /** Whether resolving ``pattern`` interns a NAME: a named, nominal
@@ -464,13 +489,10 @@ namespace hgraph
                     // The generated wiring must be able to construct the
                     // nominal origin: every argument of a generic origin is
                     // bound, and a projected origin resolves.
-                    if (generic_nominal_tsb(pattern))
+                    if (generic_nominal_tsb(pattern) || pattern.nominal_projected)
                     {
-                        return std::ranges::all_of(pattern.scalar.children, [&](const ScalarPattern &argument) {
-                            return scalar_pattern_resolve(argument, map) != nullptr;
-                        });
+                        return scalar_pattern_constructible(pattern.scalar, map);
                     }
-                    if (pattern.nominal_projected) { return nominal_origin_constructible(pattern.scalar, map); }
                     return true;
                 }
             }

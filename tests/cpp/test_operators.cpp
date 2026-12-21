@@ -1843,8 +1843,9 @@ namespace
         static void compose(Wiring &, VarIn<"values", TS<Set<ScalarVar<"T">>>>) {}
     };
 
-    // A generic nominal origin whose argument no field mentions: only the
-    // scalar's own nominal metadata can supply U.
+    // A generic nominal origin whose argument no field mentions: nothing in
+    // the candidate binds U (arguments are never read back from the
+    // scalar's nominal metadata), so the candidate steps aside.
     using Tag2242 = NominalBundle<"tests.hgraph2242", "Tag", false, BundleParents<>, BundleArguments<ScalarVar<"U">>,
                                   Field<"value", Int>>;
     using IntTag2242 =
@@ -1928,6 +1929,68 @@ namespace
     {
         static constexpr auto name = "held_2242_fallback";
         static void eval(In<"held", TsVar<"S">>, Out<TS<Int>> out) { out.set(Int{2}); }
+    };
+
+    // Nested generic nominal origins: Wrap's argument is itself the generic
+    // Param<T>, which the generated wiring builds from T (r31, hgraph#2242).
+    template <typename T>
+    using Param2242 = NominalBundle<"tests.hgraph2242", "Param", false, BundleParents<>, BundleArguments<T>,
+                                    Field<"a", T>>;
+    template <typename T>
+    using Wrap2242 = NominalBundle<"tests.hgraph2242", "Wrap", false, BundleParents<>,
+                                   BundleArguments<Param2242<T>>, Field<"a", T>>;
+    using Wrap2242TS = NominalTSB<Wrap2242<ScalarVar<"T">>, Field<"a", TS<ScalarVar<"T">>>>;
+    using HeldWrap2242TS = NominalTSB<HeldNominalBundle<Wrap2242<ScalarVar<"T">>, BundleParents<>,
+                                                        Field<"a", TS<ScalarVar<"T">>>>,
+                                      Field<"a", TS<ScalarVar<"T">>>>;
+    // No field mentions T: only another input can bind it.
+    template <typename T>
+    using TagParam2242 = NominalBundle<"tests.hgraph2242", "TagParam", false, BundleParents<>,
+                                       BundleArguments<Param2242<T>>, Field<"value", Int>>;
+    using TagParam2242TS = NominalTSB<TagParam2242<ScalarVar<"T">>, Field<"value", TS<Int>>>;
+
+    struct wrap_2242_ : Operator<"hgraph2242_wrap", In<"w", TsVar<"S">>, Out<TS<Int>>>
+    {
+    };
+    struct wrap_2242_node
+    {
+        static constexpr auto name = "wrap_2242_node";
+        static void eval(In<"w", Wrap2242TS>, Out<TS<Int>> out) { out.set(Int{1}); }
+    };
+    struct held_wrap_2242_ : Operator<"hgraph2242_held_wrap", In<"w", TsVar<"S">>, Out<TS<Int>>>
+    {
+    };
+    struct held_wrap_2242_node
+    {
+        static constexpr auto name = "held_wrap_2242_node";
+        static void eval(In<"w", HeldWrap2242TS>, Out<TS<Int>> out) { out.set(Int{1}); }
+    };
+    struct tag_param_2242_ : Operator<"hgraph2242_tag_param", In<"tag", TsVar<"S">>, Out<TS<Int>>>
+    {
+    };
+    struct tag_param_2242_node
+    {
+        static constexpr auto name = "tag_param_2242_node";
+        static void eval(In<"tag", TagParam2242TS>, Out<TS<Int>> out) { out.set(Int{1}); }
+    };
+    struct tag_param_bound_2242_
+        : Operator<"hgraph2242_tag_param_bound", In<"tag", TsVar<"S">>, In<"t", TsVar<"R">>, Out<TS<Int>>>
+    {
+    };
+    struct tag_param_bound_2242_node
+    {
+        static constexpr auto name = "tag_param_bound_2242_node";
+        static void eval(In<"tag", TagParam2242TS>, In<"t", TS<ScalarVar<"T">>>, Out<TS<Int>> out) { out.set(Int{1}); }
+    };
+    struct single_2242_fallback
+    {
+        static constexpr auto name = "single_2242_fallback";
+        static void eval(In<"w", TsVar<"S">>, Out<TS<Int>> out) { out.set(Int{2}); }
+    };
+    struct single_tag_2242_fallback
+    {
+        static constexpr auto name = "single_tag_2242_fallback";
+        static void eval(In<"tag", TsVar<"S">>, Out<TS<Int>> out) { out.set(Int{2}); }
     };
 
     [[nodiscard]] WiringArg auto_const_arg(Value value)
@@ -2244,6 +2307,40 @@ TEST_CASE("operators: a rejected projected nominal candidate publishes no name",
     REQUIRE(call.impl != nullptr);
     CHECK(call.impl->params.front().ts.kind == TypePattern::Kind::TSB);
     check_wires_as_const(call, float_held);
+}
+
+TEST_CASE("operators: a nested generic nominal origin argument is constructible once its variables bind",
+          "[operators][hgraph#2242]")
+{
+    // Constructibility recurses through a nested origin as the generated
+    // resolver does: Wrap<Param<T>> is constructible once T is bound,
+    // whether a field binds T (directly or under a projection) or another
+    // input does. With T unbound the candidate still steps aside.
+    auto &registry = TypeRegistry::instance();
+    register_overload<wrap_2242_, wrap_2242_node>();
+    register_overload<wrap_2242_, single_2242_fallback>();
+    register_overload<held_wrap_2242_, held_wrap_2242_node>();
+    register_overload<held_wrap_2242_, single_2242_fallback>();
+    register_overload<tag_param_2242_, tag_param_2242_node>();
+    register_overload<tag_param_2242_, single_tag_2242_fallback>();
+    register_overload<tag_param_bound_2242_, tag_param_bound_2242_node>();
+
+    const auto *wrap_meta = value_schema_descriptor<Wrap2242<Int>>::value_meta();
+    REQUIRE(wrap_meta != nullptr);
+    const Value wrap       = auto_const_bundle_of(wrap_meta, "a", Value{Int{1}});
+    const Value structural = auto_const_bundle_of(registry.un_named_bundle({{"a", scalar_type<Int>()}}), "a",
+                                                  Value{Int{1}});
+    const Value tag_value  = auto_const_bundle_of(registry.un_named_bundle({{"value", scalar_type<Int>()}}),
+                                                  "value", Value{Int{1}});
+
+    // Bound through the field.
+    CHECK_OUTPUT(eval_node<wrap_2242_>(wrap), values<Int>(1));
+    CHECK_OUTPUT(eval_node<wrap_2242_>(structural), values<Int>(1));
+    // Bound through the field, under a projected origin.
+    CHECK_OUTPUT(eval_node<held_wrap_2242_>(structural), values<Int>(1));
+    // Bound through another input; and unbound, stepping aside.
+    CHECK_OUTPUT(eval_node<tag_param_bound_2242_>(tag_value, Int{1}), values<Int>(1));
+    CHECK_OUTPUT(eval_node<tag_param_2242_>(tag_value), values<Int>(2));
 }
 
 TEST_CASE("operators: a later port can bind the target an auto-const scalar lifts into",

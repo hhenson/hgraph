@@ -312,9 +312,14 @@ candidate is only being matched:
   by field, and a ``TSD`` compares its key with the supplied key once storage
   is stripped. A fixed ``Tuple[Int, Int]`` key therefore does not lift into a
   ``TSD`` whose ``HomogeneousTuple<T>`` key resolves to ``tuple[Int, ...]``.
-  The bindings must also be able to construct a nominal origin: every argument
-  of a generic or projected origin is bound. That is asked without running the
-  origin's generated resolver, which would register the instantiation.
+  The bindings must also be able to construct a nominal origin
+  (``scalar_pattern_constructible``). An origin is constructible when it
+  resolves, or when every argument of a generic or projected origin is
+  constructible in turn. That recursion follows the generated resolver into a
+  nested origin: ``Wrap<Param<T>>`` is constructible once ``T`` is bound by a
+  field or by another input. A variable must be bound, and a wildcard never
+  is. This is asked without running the origin's generated resolver, which
+  would register the instantiation.
   Arguments are bound only by the candidate's patterns (fields, other inputs,
   resolvers), never read back from the scalar's nominal metadata. A
   ``NominalTSB<Tag<U>, ...>`` whose fields do not mention ``U`` steps aside
