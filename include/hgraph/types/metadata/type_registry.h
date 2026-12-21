@@ -439,6 +439,41 @@ namespace hgraph
          */
         [[nodiscard]] const TSValueTypeMetaData *named_tsb(std::string_view name) const;
         /**
+         * The named ``TSB`` that ``tsb(name, fields)`` would return, without
+         * publishing ``name``. When ``name`` is registered with exactly
+         * these fields that schema is returned. Otherwise the answer is a
+         * *prototype*: a named TSB (``is_named_tsb()``, ``bundle_name()`` is
+         * ``name``) kept in its own table, never visible to ``named_tsb``,
+         * ``time_series_type`` or a later ``tsb(name, ...)``. Its value
+         * schema is chosen on every call, as ``tsb`` chooses it: the
+         * registered named Bundle of these fields when one exists now,
+         * otherwise ``bundle_prototype(name, ...)``. A prototype is keyed by
+         * the requested name together with that value schema and the
+         * structural twin, so a Bundle registered after a probe is seen by
+         * the next one, and a value Bundle registered under several names
+         * answers each name with its own TSB. Wiring-time probes (the operator dispatcher's
+         * auto-const check, hgraph#2242) use it to ask a schema-projection
+         * provider about a source they must not register. A name registered
+         * with other fields is not a conflict here; ``tsb`` reports that
+         * (hgraph#2251).
+         */
+        [[nodiscard]] const TSValueTypeMetaData *tsb_prototype(
+            std::string_view name, const std::vector<std::pair<std::string, const TSValueTypeMetaData *>> &fields);
+        /**
+         * The value-side counterpart of ``tsb_prototype``: the named Bundle
+         * ``bundle(name, fields)`` would return (no parents, not abstract,
+         * no generic arguments, the default discriminator), without
+         * publishing ``name``. The registered Bundle when it has exactly
+         * these fields, otherwise an unpublished named prototype
+         * (``is_named_bundle()``, ``name()`` is ``name``, ``wrapped_un_named``
+         * the structural twin) that ``named_bundle``, ``value_type`` and a
+         * later ``bundle(name, ...)`` never see. Creating a prototype does
+         * not advance ``bundle_hierarchy_generation``: no published
+         * hierarchy changes, so realization snapshots stay valid.
+         */
+        [[nodiscard]] const ValueTypeMetaData *bundle_prototype(
+            std::string_view name, const std::vector<std::pair<std::string, const ValueTypeMetaData *>> &fields);
+        /**
          * Intern a ``REF`` to the supplied time-series. Idempotent: the
          * reference to a reference is that reference (``ref(REF[X])`` is
          * ``REF[X]``), so a consumer wrapping a possibly-referenced schema
@@ -616,6 +651,22 @@ namespace hgraph
         struct ExactTSBundleKeyHash {
             size_t operator()(const ExactTSBundleKey &key) const noexcept {
                 return combine(std::hash<const ValueTypeMetaData *>{}(key.value),
+                               std::hash<const TSValueTypeMetaData *>{}(key.structural));
+            }
+        };
+        /** Key for ``tsb_prototype``: the requested TSB name with the exact
+            value schema and structural twin. The name is part of it because
+            one value Bundle can be registered under several names. */
+        struct PrototypeTSBundleKey {
+            std::string name{};
+            const ValueTypeMetaData *value{nullptr};
+            const TSValueTypeMetaData *structural{nullptr};
+            bool operator==(const PrototypeTSBundleKey &) const noexcept = default;
+        };
+        struct PrototypeTSBundleKeyHash {
+            size_t operator()(const PrototypeTSBundleKey &key) const noexcept {
+                return combine(combine(std::hash<std::string>{}(key.name),
+                                       std::hash<const ValueTypeMetaData *>{}(key.value)),
                                std::hash<const TSValueTypeMetaData *>{}(key.structural));
             }
         };
@@ -800,6 +851,8 @@ namespace hgraph
         InternTable<NamedBundleKey, ValueTypeMetaData, NamedBundleKeyHash> named_bundle_cache_;
         InternTable<ProjectedBundleKey, ValueTypeMetaData, ProjectedBundleKeyHash> projected_bundle_cache_;
         std::vector<std::unique_ptr<BundleHierarchyMetaData>> projected_bundle_hierarchy_storage_;
+        /** Hierarchies of ``bundle_prototype``'s Bundles, kept apart so enumeration never lists them. */
+        std::vector<std::unique_ptr<BundleHierarchyMetaData>> bundle_prototype_hierarchy_storage_;
         std::vector<const ValueTypeMetaData *> projected_bundle_schemas_;
         std::vector<std::unique_ptr<ValueTypeMetaData>> recursive_bundle_storage_;
         InternTable<std::string, ValueTypeMetaData> named_enum_cache_;
@@ -832,6 +885,10 @@ namespace hgraph
         InternTable<TSWindowKey, TSValueTypeMetaData, TSWindowKeyHash> tsw_cache_;
         InternTable<TSBundleKey, TSValueTypeMetaData, TSBundleKeyHash> tsb_cache_;
         InternTable<NamedTSBundleKey, TSValueTypeMetaData, NamedTSBundleKeyHash> named_tsb_cache_;
+        /** ``tsb_prototype``'s unpublished named TSBs, keyed by requested name, exact value schema and structural twin. */
+        InternTable<PrototypeTSBundleKey, TSValueTypeMetaData, PrototypeTSBundleKeyHash> tsb_prototype_cache_;
+        /** ``bundle_prototype``'s unpublished named Bundles, keyed as ``named_bundle_cache_``. */
+        InternTable<NamedBundleKey, ValueTypeMetaData, NamedBundleKeyHash> bundle_prototype_cache_;
         InternTable<ExactTSBundleKey, TSValueTypeMetaData, ExactTSBundleKeyHash> exact_tsb_cache_;
         InternTable<const TSValueTypeMetaData *, TSValueTypeMetaData> ref_cache_;
 

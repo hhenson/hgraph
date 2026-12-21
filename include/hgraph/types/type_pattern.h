@@ -80,6 +80,14 @@ namespace hgraph
         std::vector<DimensionPattern> dimensions{}; ///< ``Array`` dimensions, outermost first.
         bool                       schema_var{false}; ///< ``Bundle``: true when ``name`` is a schema variable.
         std::string                bundle_origin{}; ///< ``Bundle``: qualified generic origin, when constrained.
+        // ``Bundle`` with a ``bundle_origin``: what the generated
+        // ``scalar_resolver`` resolves besides the arguments in ``children``
+        // when it builds the origin - each field's schema and each parent.
+        // Build dependencies only: matching, ranking, substitution and
+        // variable collection do not read them. The operator dispatcher's
+        // non-registering auto-const probe does (hgraph#2242).
+        std::vector<ScalarPattern> bundle_fields{};
+        std::vector<ScalarPattern> bundle_parents{};
         // A wiring-only projection between an ordinary schema and its source
         // temporal schema. The provider owns formation rules; the core retains
         // the nested pattern and applies the shared type-variable machinery.
@@ -764,7 +772,12 @@ namespace hgraph
                 arguments.reserve(sizeof...(TArguments));
                 (arguments.push_back(to_scalar_pattern<TArguments>()), ...);
                 const std::string origin = std::string{Namespace.sv()} + "::" + std::string{LocalName.sv()};
-                return ScalarPattern::bundle_generic("__bundle__" + origin, origin, std::move(arguments));
+                ScalarPattern pattern = ScalarPattern::bundle_generic("__bundle__" + origin, origin, std::move(arguments));
+                pattern.bundle_fields = {to_scalar_pattern<typename value_field_descriptor<TFields>::schema>()...};
+                pattern.bundle_parents = []<typename... Parents>(BundleParents<Parents...>) {
+                    return std::vector<ScalarPattern>{to_scalar_pattern<Parents>()...};
+                }(TParents{});
+                return pattern;
             }
         }
     };

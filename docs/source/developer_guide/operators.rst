@@ -289,6 +289,135 @@ their current-value compatibility, which accepts ``MutableList<T>``,
 ``MutableSet<T>`` and ``MutableMap<K, V>`` storage, so those mutable scalars
 keep promoting into generic as well as concrete targets.
 
+The same holds for every other structural pattern a native candidate lifts a
+scalar into (hgraph#2242). The structural match runs per argument as before; each
+scalar the candidate's generated wiring will lift through ``wire_scalar_const`` at
+a declared target is then checked once the candidate's bindings are complete,
+after every argument, the default resolvers and the deferred type arguments,
+and before its ``requires`` predicate. A later port or resolver can therefore
+bind the target a scalar lifts into: with two ``UnNamedTSB<TsVar<"P">>``
+inputs, an empty scalar bundle followed by an empty ``TSB`` port matches in
+either order, and is refused only when nothing binds ``P``.
+
+The check (``scalar_lifts_as_const``) asks ``auto_const_value_matches`` of the
+target the generated wiring will lift into, and publishes no name while the
+candidate is only being matched:
+
+- A target that interns no name (no named, nominal or generic-nominal ``TSB``
+  and no generic nominal scalar origin anywhere in it) is resolved exactly.
+  Only structural schemas are interned. It is then checked as
+  ``wire_scalar_const`` checks it.
+- A target that interns a name is checked field-wise
+  (``scalar_lifts_into_pattern``). Each position asks what current-value
+  compatibility of the resolved target would ask. A ``TSB`` is compared field
+  by field, and a ``TSD`` compares its key with the supplied key once storage
+  is stripped. A fixed ``Tuple[Int, Int]`` key therefore does not lift into a
+  ``TSD`` whose ``HomogeneousTuple<T>`` key resolves to ``tuple[Int, ...]``.
+  The bindings must also be able to construct a nominal origin
+  (``scalar_pattern_constructible``). As the generated resolver does, a generic
+  origin is built from its own arguments, fields and parents, each
+  constructible in turn. A lowered generic origin therefore carries its
+  field and parent schema patterns (``ScalarPattern::bundle_fields`` and
+  ``bundle_parents``) beside its arguments. They are build dependencies only:
+  matching, ranking, substitution and variable collection do not read them.
+  An origin with no explicit arguments, such as ``FieldOnly`` with field
+  ``id: T``, is built from its fields once ``T`` is bound. It is not the
+  plain ``Bundle`` wildcard, which is never constructible. A field's ``U``
+  that nothing binds, in the origin or in an origin nested in its arguments,
+  makes it unconstructible. So does a generic parent ``Token<U>`` whose
+  ``U`` nothing binds. A held projection also builds its held temporal
+  parents, so each of its ``nominal_parents`` must be constructible. The
+  origin's shared whole-bundle variable is not consulted: another input's
+  ``Param[Float]`` binds ``Param``'s, yet leaves ``T`` unbound for a
+  ``TagParam<T>`` input whose origin argument is ``Param<T>``, so that
+  candidate steps aside. The recursion follows nested origins:
+  ``Wrap<Param<T>>`` is constructible once ``T`` is bound by a field or by
+  another input. A variable must be bound, and a wildcard never is. This is
+  asked without running the origin's generated resolver, which would
+  register the instantiation. A schema-projection argument asks the same of
+  its source pattern instead of resolving it, so probing a candidate that its
+  predicate then vetoes registers no source name. The provider must still
+  accept the source the generated resolver would build. A source that
+  interns no name, such as a variable another input binds, is resolved
+  (structure only). A named source keeps its named identity without
+  publishing its name (``ts_pattern_probe``, ``TypeRegistry::tsb_prototype``).
+  A name already registered with exactly the probed fields answers with
+  that schema. A fresh name answers with an unpublished named prototype:
+  ``is_named_tsb()`` holds and ``bundle_name()`` is the name, but
+  ``named_tsb`` and later registrations never see it. A provider that
+  accepts only named, or only structural, sources therefore decides as it
+  will at wiring, for a fresh or a registered name. A projection that only
+  projects ``TS`` sources leaves the origin without an argument for a
+  ``TSS<Int>`` port, so that candidate steps aside, whether its source is a
+  variable or a named ``TSB<"Source", Field<"a", U>>``, fresh or registered.
+  As ``tsb`` does, a prototype pairs the named ``TSB`` with a named value
+  ``Bundle``: the ``Bundle`` registered under the name with these fields
+  when one exists at the time of the probe, otherwise an unpublished named
+  ``Bundle`` prototype (``TypeRegistry::bundle_prototype``). A provider that
+  compares the two identities, or accepts only a structural value ``Bundle``,
+  decides as it will at wiring. A ``Bundle`` registered after an earlier
+  probe is the next probe's value schema, and a prototype is keyed by the
+  requested name too, so probing one name of an aliased ``Bundle`` does not
+  change what another name answers. A probe therefore changes no later
+  selection. It also leaves ``bundle_hierarchy_generation`` alone, so it
+  invalidates no type realization. A generic or projected nominal source, whose
+  name needs its origin built, is stood in for by its structural ``TSB``.
+  A source position whose scalar builds a generic origin relies on
+  constructibility alone.
+  A scalar leaf whose scalar builds a generic origin, such as
+  ``TS<Token<A>>``, inside a named target or on its own, is rebuilt from
+  the bindings rather than resolved (``scalar_pattern_rebuild``). The erased
+  resolver would answer with the origin's shared binding, which is the
+  supplied scalar itself. The rebuilt origin is the supplied scalar only when
+  each argument pattern rebuilds the argument that scalar carries. The
+  arguments are compared exactly, storage included. ``X`` binds the stripped
+  ``B`` for ``Token[Owned[B]]`` or ``Token[Shared[B]]``, so ``TS<Token<X>>``
+  would build ``Token[B]``, a different specialization, and steps aside.
+  With scalar ``Token[tuple[int, int]]``, ``TS<Token<X>>`` lifts.
+  ``TS<Token<HomogeneousTuple<X>>>`` builds ``Token[tuple[int, ...]]`` and
+  ``TS<Token<UnknownTuple>>`` builds nothing, so both step aside. A ``TSS``
+  rebuilds its element against the supplied set's element. A tick or
+  duration window (``TSW``) rebuilds it against the supplied list's element.
+  The leaf is then resolved with its own shape and checked like any other
+  target: ``TSW<Token<X>, 3, 1>`` and ``TSWDuration<Token<X>, 100, 0>`` lift
+  a list of ``Token[int]``.
+  Matching such a leaf binds ``X`` from the supplied scalar's generic
+  arguments. A nominal ``TSB`` input is different. Its origin's arguments
+  are bound only by the candidate's patterns (fields, other inputs,
+  resolvers), never read back from the scalar's nominal metadata. A
+  ``NominalTSB<Tag<U>, ...>`` whose fields do not mention ``U`` steps aside
+  even for a ``Tag[Int]`` scalar. Separate instantiations of one origin stay
+  independent (GEN-1.3): ``PairBox<X>`` and ``PairBox<Y>`` inputs accept
+  ``PairBox[Int]`` and ``PairBox[Float]``, while two ``PairBox<X>`` inputs must
+  agree on ``X``.
+
+Matching does not predict whether the wiring can *intern* the names of a target
+that interns names. ``TypeRegistry`` refuses a name already registered with
+another schema, and the generated wiring resolves a fixed input's target the
+same way for a port as for a scalar (``wiring_input_ref``). Predicting that
+belongs to one registry-owned, non-publishing probe shared by matching and
+wiring, not to a copy of the registry's rules in the matcher (hgraph#2251).
+
+Leaves (``TS``, ``TSS``, ``TSW``, ``SIGNAL``) resolve to their structural
+schemas. Consequently a ``MutableList<T>`` or ``MutableSet<T>`` does not match an
+atomic ``TS<List<T>>`` / ``TS<Set<T>>`` (nor a ``TSB`` field of that shape),
+whose current value has no conversion from mutable storage. An
+``UnknownTuple`` or plain ``Bundle`` wildcard, or a ``TSB<TsSchemaVar>`` that no
+argument or resolver binds, has no target and accepts no scalar.
+
+Which scalars are held to a declared target follows the wiring path:
+
+- every fixed input of a native candidate;
+- the variadic tail when ``OperatorImpl::variadic_scalars_lift_at_declared_schema``
+  is set: by a static node's ``Args<>`` pack (each element wires at the resolved
+  element schema), and by a graph ``VarIn`` with a concrete schema (for example
+  ``VarIn<"xs", TS<Set<Int>>>``);
+- not a graph ``VarIn`` with a generic schema, nor a ``Kwargs<>`` pack: both lift
+  a tail scalar at the scalar's own schema, so ``VarIn<"xs", TS<Set<T>>>`` keeps
+  accepting a ``MutableSet<Int>``;
+- not a Python candidate, which receives the scalar itself and lifts it in its
+  own body.
+
 **Nominal ancestry.** There is one ancestry walk, ``TypeRegistry::value_is_a``,
 with ``value_inheritance_distance`` computed over the same descent, so
 acceptance and ranking can never disagree: both first descend the covariant
