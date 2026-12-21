@@ -439,6 +439,22 @@ namespace hgraph
          */
         [[nodiscard]] const TSValueTypeMetaData *named_tsb(std::string_view name) const;
         /**
+         * The named ``TSB`` that ``tsb(name, fields)`` would return, without
+         * publishing ``name``. When ``name`` is registered with exactly
+         * these fields that schema is returned. Otherwise the answer is a
+         * *prototype*: a named TSB (``is_named_tsb()``, ``bundle_name()`` is
+         * ``name``) kept in its own table, never visible to ``named_tsb``,
+         * ``time_series_type`` or a later ``tsb(name, ...)``. A prototype's
+         * value schema is the registered named Bundle of these fields when
+         * one exists, otherwise their structural Bundle. Wiring-time probes
+         * (the operator dispatcher's auto-const check, hgraph#2242) use it to
+         * ask a schema-projection provider about a source they must not
+         * register. A name registered with other fields is not a conflict
+         * here; ``tsb`` reports that (hgraph#2251).
+         */
+        [[nodiscard]] const TSValueTypeMetaData *tsb_prototype(
+            std::string_view name, const std::vector<std::pair<std::string, const TSValueTypeMetaData *>> &fields);
+        /**
          * Intern a ``REF`` to the supplied time-series. Idempotent: the
          * reference to a reference is that reference (``ref(REF[X])`` is
          * ``REF[X]``), so a consumer wrapping a possibly-referenced schema
@@ -832,6 +848,8 @@ namespace hgraph
         InternTable<TSWindowKey, TSValueTypeMetaData, TSWindowKeyHash> tsw_cache_;
         InternTable<TSBundleKey, TSValueTypeMetaData, TSBundleKeyHash> tsb_cache_;
         InternTable<NamedTSBundleKey, TSValueTypeMetaData, NamedTSBundleKeyHash> named_tsb_cache_;
+        /** ``tsb_prototype``'s unpublished named TSBs, keyed as ``named_tsb_cache_``. */
+        InternTable<NamedTSBundleKey, TSValueTypeMetaData, NamedTSBundleKeyHash> tsb_prototype_cache_;
         InternTable<ExactTSBundleKey, TSValueTypeMetaData, ExactTSBundleKeyHash> exact_tsb_cache_;
         InternTable<const TSValueTypeMetaData *, TSValueTypeMetaData> ref_cache_;
 

@@ -339,17 +339,23 @@ candidate is only being matched:
   predicate then vetoes registers no source name. The provider must still
   accept the source the generated resolver would build. A source that
   interns no name, such as a variable another input binds, is resolved
-  (structure only). A named source is probed without publishing its name
-  (``ts_pattern_probe``). A name already registered with exactly the probed
-  fields answers with that schema. A fresh name answers with the structural
-  ``TSB`` of those fields as a stand-in, so a provider that judges the
-  source by its shape decides the same either way. A projection that only
+  (structure only). A named source keeps its named identity without
+  publishing its name (``ts_pattern_probe``, ``TypeRegistry::tsb_prototype``).
+  A name already registered with exactly the probed fields answers with
+  that schema. A fresh name answers with an unpublished named prototype:
+  ``is_named_tsb()`` holds and ``bundle_name()`` is the name, but
+  ``named_tsb`` and later registrations never see it. A provider that
+  accepts only named, or only structural, sources therefore decides as it
+  will at wiring, for a fresh or a registered name. A projection that only
   projects ``TS`` sources leaves the origin without an argument for a
   ``TSS<Int>`` port, so that candidate steps aside, whether its source is a
   variable or a named ``TSB<"Source", Field<"a", U>>``, fresh or registered.
-  A provider that judges a fresh source by its name cannot be asked before
-  the name exists. Neither can a source position whose scalar builds a
-  generic origin. Those rely on constructibility alone.
+  A fresh prototype's value schema is the structural ``Bundle`` of its fields
+  when no named ``Bundle`` of that name exists, since a named ``Bundle``
+  would also publish the name. A generic or projected nominal source, whose
+  name needs its origin built, is stood in for by its structural ``TSB``.
+  A source position whose scalar builds a generic origin relies on
+  constructibility alone.
   A scalar leaf whose scalar builds a generic origin, such as
   ``TS<Token<A>>``, inside a named target or on its own, is rebuilt from
   the bindings rather than resolved (``scalar_pattern_rebuild``). The erased

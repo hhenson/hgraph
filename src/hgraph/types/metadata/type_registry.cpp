@@ -777,6 +777,7 @@ namespace hgraph
         tsw_cache_.clear();
         tsb_cache_.clear();
         named_tsb_cache_.clear();
+        tsb_prototype_cache_.clear();
         exact_tsb_cache_.clear();
         ref_cache_.clear();
 
@@ -2389,6 +2390,32 @@ namespace hgraph
             return m;
         });
         register_ts_alias(name, &meta);
+        return &meta;
+    }
+
+    const TSValueTypeMetaData *
+    TypeRegistry::tsb_prototype(std::string_view name,
+                                const std::vector<std::pair<std::string, const TSValueTypeMetaData *>> &fields)
+    {
+        const std::lock_guard lock(mutex_);
+        if (name.empty()) { throw std::invalid_argument("tsb_prototype requires a non-empty name"); }
+        const TSValueTypeMetaData *un_named = un_named_tsb(fields);
+        if (const TSValueTypeMetaData *existing = named_tsb(name);
+            existing != nullptr && existing->wrapped_un_named_tsb() == un_named)
+        {
+            return existing;
+        }
+        NamedTSBundleKey key{std::string{name}, un_named};
+        const TSValueTypeMetaData &meta = tsb_prototype_cache_.intern(std::move(key), [&]() {
+            const ValueTypeMetaData *value = named_bundle(name);
+            if (value == nullptr || value->wrapped_un_named != un_named->value_schema) { value = un_named->value_schema; }
+            const char *interned_name = store_name_interned(name);
+            TSValueTypeMetaData m(TSTypeKind::TSB, value, interned_name);
+            // Field array is shared with the un-named twin, as for tsb().
+            m.set_tsb(un_named->fields(), un_named->field_count(), interned_name, un_named);
+            populate_ts_schemas(m);
+            return m;
+        });
         return &meta;
     }
 

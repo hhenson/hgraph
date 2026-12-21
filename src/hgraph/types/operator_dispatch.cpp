@@ -6,7 +6,6 @@
 #include <fmt/ranges.h>
 
 #include <algorithm>
-#include <ranges>
 #include <sstream>
 #include <atomic>
 #include <exception>
@@ -424,8 +423,8 @@ namespace hgraph
                     // resolver would build. A named source is never resolved
                     // here, which would register its name even for a vetoed
                     // candidate: ts_pattern_probe answers with the schema
-                    // already registered under that name, or a structural
-                    // stand-in for a fresh one.
+                    // registered under that name, or an unpublished named
+                    // prototype of a fresh one.
                     if (!ts_pattern_constructible(*pattern.projected, map)) { return false; }
                     const TSValueTypeMetaData *source = ts_pattern_probe(*pattern.projected, map);
                     return source == nullptr || pattern.project_value(source) != nullptr;
@@ -474,15 +473,17 @@ namespace hgraph
         /** The time-series schema a constructible ``pattern`` resolves
             to, found without publishing a name, so a schema-projection
             provider can be asked to accept it. A pattern that interns no
-            name is resolved (structure only). A named ``TSB`` answers with
-            the schema registered under its name when that has exactly the
-            probed fields, and otherwise with the structural ``TSB`` of those
-            fields as a stand-in for the fresh name. A name already
-            registered with other fields is a conflict the wiring reports
-            (hgraph#2251). A generic or projected nominal ``TSB`` is stood in
-            for the same way. ``nullptr`` when a position cannot be built
-            without publishing a name (a scalar leaf over a generic origin);
-            the caller then relies on constructibility alone. */
+            name is resolved (structure only). A named ``TSB`` keeps its
+            named identity through ``TypeRegistry::tsb_prototype``: the
+            schema registered under its name when that has exactly the
+            probed fields, otherwise an unpublished named prototype. A name
+            already registered with other fields is a conflict the wiring
+            reports (hgraph#2251). A generic or projected nominal ``TSB``,
+            whose name is not known without building its origin, is stood in
+            for by the structural ``TSB`` of its fields. ``nullptr`` when a
+            position cannot be built without publishing a name (a scalar
+            leaf over a generic origin); the caller then relies on
+            constructibility alone. */
         [[nodiscard]] const TSValueTypeMetaData *ts_pattern_probe(const TypePattern &pattern, const ResolutionMap &map)
         {
             if (!pattern_interns_names(pattern)) { return ts_pattern_resolve(pattern, map); }
@@ -503,16 +504,7 @@ namespace hgraph
                     if (pattern.named_bundle && !pattern.nominal_projected && !generic_nominal_tsb(pattern) &&
                         !pattern.bundle_name.empty())
                     {
-                        if (const TSValueTypeMetaData *named = registry.named_tsb(pattern.bundle_name);
-                            named != nullptr && named->field_count() == fields.size() &&
-                            std::ranges::all_of(std::views::iota(std::size_t{0}, fields.size()), [&](std::size_t i) {
-                                const TSFieldMetaData &field = named->fields()[i];
-                                return field.name != nullptr && fields[i].first == field.name &&
-                                       field.type == fields[i].second;
-                            }))
-                        {
-                            return named;
-                        }
+                        return registry.tsb_prototype(pattern.bundle_name, fields);
                     }
                     return registry.un_named_tsb(fields);
                 }
