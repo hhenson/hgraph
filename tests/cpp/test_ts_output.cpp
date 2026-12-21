@@ -1,6 +1,7 @@
 #include "current_delta_checks.h"
 #include "../../src/hgraph/types/metadata/detail/ts_data_seams.h"
 #include "../../src/hgraph/types/time_series/ts_data/deferred_publish.h"
+#include "../../src/hgraph/runtime/nested_output_writer.h"
 
 #include <hgraph/lib/testing/mock_runtime.h>
 #include <hgraph/runtime/nested_bindings.h>
@@ -17,9 +18,11 @@
 #include <hgraph/util/scope.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <cstdint>
+#include <optional>
 
 #include <functional>
 #include <limits>
@@ -1130,6 +1133,116 @@ TEST_CASE("Peered TSD REF proxies read a written sibling inside a deferred key c
     REQUIRE(output.modified());
     auto projected = output.as_dict().at(second.view());
     REQUIRE(projected.as_set().contains(second_member.view()));
+}
+
+TEST_CASE("Nested writer TSS and TSD links follow their target's clock on generic publication", "[forwarding]")
+{
+    // hgraph#2241: mark_modified, mark_empty_delta, invalidate and a stale
+    // touch written through a nested writer's link publish on its target.
+    // The link reads the target's tick at once, whether or not the owning
+    // node defers the target's notifications.
+    using namespace hgraph;
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *set = registry.tss(integer);
+    const auto *dict = registry.tsd(integer, registry.ts(integer));
+    const bool deferred = GENERATE(false, true);
+    const auto *collection = GENERATE_COPY(set, dict);
+    const bool is_set = collection == set;
+    CAPTURE(deferred, is_set);
+
+    NodeTypeMetaData schema;
+    schema.display_name = "nested_writer_target";
+    schema.output_schema = collection;
+    schema.node_kind = NodeKind::PullSource;
+    GraphBuilder builder;
+    builder.add_node(NodeBuilder::native(std::move(schema)));
+    testing::MockRootGraph graph{builder};
+    auto node = graph.graph().node_at(0);
+
+    TSOutput writer{TSEndpointSchema::peered(collection)};
+    runtime_detail::bind_nested_output_writer(writer.view(MIN_DT), node.output(MIN_DT));
+
+    const Value five{std::int32_t{5}}, eight{std::int32_t{8}}, seven{std::int32_t{7}};
+    const auto add = [&](DateTime time, const Value &key) {
+        auto view = writer.view(time);
+        if (is_set) { REQUIRE(view.as_set().begin_mutation(time).add(key.view())); }
+        else { view.as_dict().begin_mutation(time).set(key.view(), seven.view()); }
+    };
+    const auto remove = [&](DateTime time, const Value &key) {
+        auto view = writer.view(time);
+        if (is_set) { REQUIRE(view.as_set().begin_mutation(time).remove(key.view())); }
+        else { REQUIRE(view.as_dict().begin_mutation(time).erase(key.view())); }
+    };
+    const auto touch = [&](DateTime time, DateTime at) {
+        auto view = writer.view(time);
+        if (is_set) { view.as_set().begin_mutation(at).touch(); }
+        else { view.as_dict().begin_mutation(at).touch(); }
+    };
+    // Each step runs inside the owning node's evaluation when deferred.
+    const auto step = [&](DateTime time, const auto &write) {
+        std::optional<detail::DeferredTSDNotificationScope> evaluation;
+        if (deferred) { evaluation.emplace(node.data(), time); }
+        write();
+    };
+    const auto link_time = [&](DateTime time) {
+        return writer.view(time).data_view().tracking().last_modified_time;
+    };
+    const auto require_published = [&](DateTime time) {
+        const auto view = writer.view(time);
+        CHECK(view.modified());
+        CHECK(view.last_modified_time() == time);
+        CHECK(link_time(time) == time);
+        CHECK(node.output(time).modified());
+    };
+
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + TimeDelta{1}, t3 = t2 + TimeDelta{1}, t4 = t3 + TimeDelta{1};
+    const auto t5 = t4 + TimeDelta{1}, t6 = t5 + TimeDelta{1}, t7 = t6 + TimeDelta{1};
+    step(t1, [&] { add(t1, five); });
+    require_published(t1);
+
+    // 1. A generic mark lands on the target and stamps the link.
+    step(t2, [&] {
+        writer.view(t2).begin_mutation(t2).mark_modified();
+        require_published(t2);
+    });
+    require_published(t2);
+
+    // 2. An explicit empty tick does the same.
+    step(t3, [&] {
+        writer.view(t3).begin_mutation(t3).mark_empty_delta();
+        require_published(t3);
+    });
+    require_published(t3);
+
+    // 3. The link records the target's withdrawal at once and reads invalid.
+    const auto require_withdrawn = [&] {
+        const auto view = writer.view(t4);
+        CHECK_FALSE(view.valid());
+        CHECK_FALSE(view.modified());
+        CHECK(view.last_modified_time() == MIN_DT);
+        CHECK(link_time(t4) == t4);
+        CHECK_FALSE(node.output(t4).valid());
+    };
+    step(t4, [&] {
+        REQUIRE(writer.view(t4).begin_mutation(t4).invalidate());
+        require_withdrawn();
+    });
+    require_withdrawn();
+
+    // 4. A stale touch joins the window an inverse pair opened and cancelled.
+    step(t5, [&] { add(t5, five); });
+    step(t7, [&] {
+        add(t7, eight);
+        remove(t7, eight);
+        CHECK_FALSE(writer.view(t7).modified());
+        CHECK(writer.view(t7).last_modified_time() == t5);
+        touch(t7, t6);
+        require_published(t7);
+    });
+    require_published(t7);
 }
 
 TEST_CASE("TSOutput REF stores TimeSeriesReference as value and delta")

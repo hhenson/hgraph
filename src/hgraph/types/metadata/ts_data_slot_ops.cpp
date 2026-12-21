@@ -766,27 +766,40 @@ namespace hgraph::ts_data_plan_factory_detail
                 ensure_delta_capacity();
             }
 
+            // A touch publishes the open window, which a stale touch joins
+            // (as TSSSlotStorage::touch). Every clock it stamps is the window's.
             [[nodiscard]] bool touch(DateTime modified_time)
             {
                 validate_mutation_time(modified_time);
                 prepare_delta(modified_time);
                 if (key_set_tracking_.last_modified_time == MIN_DT)
                 {
-                    if (key_set_cancelled_at(modified_time))
+                    if (key_set_cancelled_at(delta_time_))
                     {
-                        rewind_key_set_clock(modified_time);
+                        rewind_key_set_clock(delta_time_);
                     }
                     else
                     {
-                        record_key_set_modified(modified_time);
+                        record_key_set_modified(delta_time_);
                     }
                 }
-                if (tracking_.last_modified_time != modified_time)
+                if (tracking_.last_modified_time != delta_time_)
                 {
                     explicit_empty_tick_ = true;
                     return true;
                 }
                 return false;
+            }
+
+            // An older write joins the open window even if a cancellation
+            // just rewound tracking. Record that window before the caller's
+            // ordinary (monotonic) write can stamp the historical time.
+            void record_joined_write(DateTime requested_time)
+            {
+                if (requested_time < delta_time_ && tracking_.record_modified(delta_time_))
+                {
+                    tracking_.parent.notify_child_modified(delta_time_);
+                }
             }
 
             [[nodiscard]] SlotTSDataMutationResult insert_key(const ValueView &key, DateTime modified_time)
@@ -2080,10 +2093,12 @@ namespace hgraph::ts_data_plan_factory_detail
                     // An explicit empty publication survives inverse edits
                     // even when its clock update coalesces with a prior write.
                     store.mutable_tracking().last_empty_delta_time = store.delta_time();
-                    store.record_joined_write(modified_time);
-                    return first && modified_time == store.delta_time();
                 }
-                return first;
+                // A stale touch joins the open window and publishes it there.
+                // Only a touch at the window's own time asks the caller to
+                // stamp its clock (hgraph#2241).
+                store.record_joined_write(modified_time);
+                return first && modified_time == store.delta_time();
             }
 
             static void tss_reserve(const void *, void *memory, std::size_t capacity)
