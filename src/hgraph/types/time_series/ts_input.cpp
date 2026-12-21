@@ -1312,6 +1312,11 @@ namespace hgraph
                 {
                     fmt::format_to(std::back_inserter(out), "{}", binding.ops_ref().to_string(child));
                 }
+                else
+                {
+                    // An unset field is written <null>, as the borrowed indexed formatter does (hgraph#2244).
+                    fmt::format_to(std::back_inserter(out), "<null>");
+                }
             }
             fmt::format_to(std::back_inserter(out), "{}", endpoint_ops.value_close);
             return fmt::to_string(out);
@@ -1576,9 +1581,11 @@ namespace hgraph
                 if (index > 0) { fmt::format_to(std::back_inserter(out), ", "); }
                 const auto *name = state->schema->fields()[index].name;
                 // A TSB delta is a dictionary too: its keys are quoted (hgraph#2217).
+                const auto child = input_child_delta_view(context, memory, index);
+                // An unmodified field has no delta: write <null>, not an empty string (hgraph#2244).
                 fmt::format_to(std::back_inserter(out), "{}: {}",
                                value_ops_detail::quote_string(name != nullptr ? name : ""),
-                               input_child_delta_view(context, memory, index).to_string());
+                               child.has_value() ? child.to_string() : std::string{"<null>"});
             }
             fmt::format_to(std::back_inserter(out), "}}");
             return fmt::to_string(out);
