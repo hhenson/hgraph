@@ -43,6 +43,24 @@ namespace hgraph
             }
         }
 
+        // The node that raised. The captured graph's failed node is the host
+        // of a failure one graph lower, so follow each failed single-child
+        // host (an uncaptured nested_) to the node its child graph failed in
+        // on this pass (hgraph#2253; hgl_spec ERR-4). Cost is the nesting depth.
+        NodeView raising_node(NodeView failed, DateTime evaluation_time)
+        {
+            while (failed.valid() && failed.is<SingleNestedGraphNodeView>())
+            {
+                const GraphView child = failed.as<SingleNestedGraphNodeView>().child_graph();
+                // A child that did not evaluate on this pass holds a stale mark.
+                if (!child.valid() || child.evaluation_time() != evaluation_time) { break; }
+                NodeView inner = child.failed_node();
+                if (!inner.valid()) { break; }
+                failed = std::move(inner);
+            }
+            return failed;
+        }
+
         void try_except_start(const NodeView &view, DateTime evaluation_time)
         {
             auto nested = view.as<SingleNestedGraphNodeView>();
@@ -74,7 +92,7 @@ namespace hgraph
                 [&](const char *) { active = std::current_exception(); });
             if (active) {
                 const auto *schema = view.schema();
-                const auto failed = nested.child_graph().failed_node();
+                const auto failed = raising_node(nested.child_graph().failed_node(), evaluation_time);
                 const bool canonical = schema && schema->error_capture.canonical_errors;
                 struct ObservedFailure {
                     std::string message;

@@ -194,6 +194,16 @@ reusing the same storage and child-graph binding model").
   terminal; on an exception it moves a freshly built ``NodeError`` into
   ``exception`` instead. The child graph is **kept** across an exception
   (Python parity) and the graph continues.
+- **Which node is reported.** The error names the node that raised, at any
+  depth. A graph's ``failed_node()`` is the host when the failure came from
+  below it, so the catch follows each failed ``nested_`` host to the node its
+  child graph failed in on this pass (``raising_node`` in
+  ``try_except_node.cpp``), and uses that node for ``NodeError``
+  ``signature_name`` / ``label`` / ``wiring_path`` and the canonical
+  ``context.node``. The message, phase and failure time are unchanged, and an
+  error that already carries its context keeps it (hgl_spec ERR-4;
+  hgraph#2253). A failure inside a keyed host (``map_``, ``mesh_``,
+  ``reduce``) is still reported against that host.
 - **Scheduling / lifecycle** delegate to the shared nested helpers
   (``single_nested_graph_bind_inputs`` / ``…_propagate_schedule``); start/stop
   reuse the substrate (custom start/evaluate skip the forwarding bind). After a
