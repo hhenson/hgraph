@@ -1507,7 +1507,7 @@ namespace hgraph
             [[nodiscard]] static std::string delta_to_string(const void *context, const void *memory)
             {
                 const auto *state = ctx(context);
-                return fmt::format("{{removed: {}, modified: {}}}",
+                return fmt::format("{{'removed': {}, 'modified': {}}}",
                                    state->removed_set_binding.ops_ref().to_string(memory),
                                    state->modified_map_binding.ops_ref().to_string(memory));
             }
