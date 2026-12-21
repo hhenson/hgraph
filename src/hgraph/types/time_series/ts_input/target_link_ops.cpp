@@ -1016,6 +1016,10 @@ namespace hgraph::detail
             .find_slot = &dict_access_find_slot,
             .find_stored_slot = &dict_access_find_stored_slot,
             .sync_after_write = [](TSInputTargetLinkStorage &link, const TSDataView &target, DateTime time) {
+                // A stale write joins the window already open on the target.
+                // Reconcile the link at that window, not the stale time
+                // (hgraph#2241).
+                time = std::max(time, target.last_modified_time());
                 sync_target_link_after_write<TSDDataOps>(link, target, time);
                 // A completed dictionary write can change a held child alone.
                 // A slot lookup may still be followed by a cancelling child edit.
@@ -2555,10 +2559,14 @@ namespace hgraph::ts_input_seams
 
     void sync_target_link_after_write(const TSOutputView &output, const TSOutputView &target)
     {
-        const auto &data = output.data_view();
-        const auto &state = *static_cast<const detail::TSInputTargetLinkContext *>(data.ops().context);
+        sync_target_link_after_write(output.data_view(), target.data_view(), output.evaluation_time());
+    }
+
+    void sync_target_link_after_write(const TSDataView &link_view, const TSDataView &target, DateTime modified_time)
+    {
+        const auto &state = *static_cast<const detail::TSInputTargetLinkContext *>(link_view.ops().context);
         if (state.slot_access == nullptr) { return; }
-        auto *link = detail::target_link_storage_at(state, data.mutable_data());
-        state.slot_access->sync_after_write(*link, target.data_view(), output.evaluation_time());
+        auto *link = detail::target_link_storage_at(state, link_view.mutable_data());
+        state.slot_access->sync_after_write(*link, target, modified_time);
     }
 }  // namespace hgraph::ts_input_seams
