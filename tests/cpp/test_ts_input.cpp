@@ -1458,7 +1458,7 @@ TEST_CASE("TSInput projected owned children use their nonzero child storage offs
         REQUIRE(current.hash() != 0);
         REQUIRE(current.equals(current));
         REQUIRE(std::is_eq(current.compare(current)));
-        REQUIRE(current.to_string() == "{first: 101, second: 202, third: 303}");
+        REQUIRE(current.to_string() == "{'first': 101, 'second': 202, 'third': 303}");
 
         snapshot = Value{current};
         clone = current.clone();

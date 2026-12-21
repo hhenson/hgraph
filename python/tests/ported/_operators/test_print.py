@@ -282,10 +282,10 @@ def test_log_and_print_dereference_ref_arguments(caplog, capsys):
     with caplog.at_level(logging.ERROR, logger="hgraph"):
         assert eval_node(main, [True], [8], [-6]) == [-6]
 
-    assert "Selected -6 details {selected: -6}" in caplog.text
+    assert "Selected -6 details {'selected': -6}" in caplog.text
     assert "TimeSeriesReference" not in caplog.text
     stdout = capsys.readouterr().out
-    assert "Selected -6 details {selected: -6}" in stdout
+    assert "Selected -6 details {'selected': -6}" in stdout
     assert "TimeSeriesReference" not in stdout
 
 

@@ -103,7 +103,7 @@ def test_try_except_wraps_python_value_graph():
     assert result[1]["exception"].additional_context is None
     # issue #247: the back trace names the USER function (upstream parity)
     assert "divide" in result[1]["exception"].activation_back_trace
-    assert "*args*: value={_0: 9, _1: 0}" in result[1]["exception"].activation_back_trace
+    assert "*args*: value={'_0': 9, '_1': 0}" in result[1]["exception"].activation_back_trace
     assert result[2] == {"out": 2}
 
 
@@ -181,7 +181,7 @@ def test_try_except_uses_native_error_output_for_python_compute_node():
     assert "division by zero" in result[1]["exception"].error_msg
     # issue #247: the back trace names the USER function (upstream parity)
     assert "divide" in result[1]["exception"].activation_back_trace
-    assert "*args*: value={_0: 9, _1: 0}" in result[1]["exception"].activation_back_trace
+    assert "*args*: value={'_0': 9, '_1': 0}" in result[1]["exception"].activation_back_trace
     assert result[2] == {"out": 2}
 
 
@@ -236,7 +236,7 @@ def test_try_except_preserves_keyed_map_errors():
     assert "division by zero" in result[1]["exception"][1].error_msg
     # issue #247: the back trace names the USER function (upstream parity)
     assert "divide" in result[1]["exception"][1].activation_back_trace
-    assert "value={_0: 9, _1: 0}" in result[1]["exception"][1].activation_back_trace
+    assert "value={'_0': 9, '_1': 0}" in result[1]["exception"][1].activation_back_trace
     assert result[1]["out"] == {}
     assert result[2]["out"] == {2: 2}
     assert "exception" not in result[2]

@@ -30,7 +30,7 @@ namespace
     const DateTime t2 = MIN_ST + MIN_TD;
     const DateTime t3 = MIN_ST + 2 * MIN_TD;
 
-    void require_detached_parity(const ValueView &borrowed, bool same_text = true)
+    void require_detached_parity(const ValueView &borrowed)
     {
         REQUIRE(borrowed.has_value());
         const Value detached{borrowed};
@@ -39,7 +39,7 @@ namespace
         CHECK(detached.view().equals(borrowed));
         CHECK(borrowed.hash() == detached.view().hash());
         CHECK(std::is_eq(borrowed.compare(detached.view())));
-        if (same_text) { CHECK(borrowed.to_string() == detached.to_string()); }
+        CHECK(borrowed.to_string() == detached.to_string());
         // Copying the detached value again keeps the same value.
         const Value again{detached.view()};
         CHECK(again.view().equals(borrowed));
@@ -125,9 +125,11 @@ TEST_CASE("A bundle holding a partly filled count window copies only its live sa
         const Value detached{borrowed};
         require_samples(borrowed.as_bundle().at(0), step.live);
         require_samples(detached.view().as_bundle().at(0), step.live);
-        // The borrowed bundle quotes its field names in to_string and the
-        // owned bundle does not, for any field kind: hgraph#2217.
-        require_detached_parity(borrowed, /*same_text=*/false);
+        // An un-named bundle renders as a dictionary in both forms, with its
+        // field names quoted (hgraph#2217).
+        require_detached_parity(borrowed);
+        CHECK(borrowed.to_string() == detached.to_string());
+        CHECK(borrowed.to_string().starts_with("{'w': ["));
         require_detached_parity(borrowed.as_bundle().at(0));
     }
 }

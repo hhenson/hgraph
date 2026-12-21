@@ -159,7 +159,7 @@ def test_graph_configuration_controls_uncaught_error_detail():
     assert "Activation Back Trace" in message
     # issue #247: the failing node is named by the user function
     assert "divide" in message
-    assert "value={_0: 9, _1: 0}" in message
+    assert "value={'_0': 9, '_1': 0}" in message
 
 
 def test_graph_configuration_rejects_negative_traceback_depth():
