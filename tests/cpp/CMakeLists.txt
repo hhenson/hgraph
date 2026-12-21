@@ -390,6 +390,7 @@ hgraph_add_test_objects(hgraph_value_test_objects
     test_type_record.cpp
     test_type_pointer.cpp
     test_dict_delta_key_set.cpp
+    test_delta_bundle_to_string_parity.cpp
     test_tsd_proxy.cpp
     test_tsd_proxy_sparse.cpp
     test_python_ops.cpp

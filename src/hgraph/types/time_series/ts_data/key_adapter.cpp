@@ -884,7 +884,7 @@ namespace hgraph
 
             [[nodiscard]] static std::string delta_to_string(const void *context, const void *memory)
             {
-                return fmt::format("{{added: {}, removed: {}}}",
+                return fmt::format("{{'added': {}, 'removed': {}}}",
                                    set_to_string<AdapterSetSurface::Added>(context, memory),
                                    set_to_string<AdapterSetSurface::Removed>(context, memory));
             }
@@ -2188,7 +2188,7 @@ namespace hgraph
 
             [[nodiscard]] static std::string delta_to_string(const void *context, const void *memory)
             {
-                return fmt::format("{{removed: {}, modified: {}}}",
+                return fmt::format("{{'removed': {}, 'modified': {}}}",
                                    set_to_string<AdapterSetSurface::Removed>(context, memory),
                                    map_to_string<AdapterMapSurface::Modified>(context, memory));
             }
@@ -2286,7 +2286,7 @@ namespace hgraph
 
             [[nodiscard]] static std::string key_set_delta_to_string(const void *context, const void *memory)
             {
-                return fmt::format("{{added: {}, removed: {}}}",
+                return fmt::format("{{'added': {}, 'removed': {}}}",
                                    set_to_string<AdapterSetSurface::Added, true>(context, memory),
                                    set_to_string<AdapterSetSurface::Removed, true>(context, memory));
             }

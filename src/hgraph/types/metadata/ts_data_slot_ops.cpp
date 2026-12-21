@@ -2340,7 +2340,7 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] static std::string delta_bundle_to_string(const void *context, const void *memory)
             {
                 const auto *state = ctx(context);
-                return fmt::format("{{added: {}, removed: {}}}",
+                return fmt::format("{{'added': {}, 'removed': {}}}",
                                    state->added_set_binding.ops_ref().to_string(memory),
                                    state->removed_set_binding.ops_ref().to_string(memory));
             }
@@ -3889,7 +3889,7 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] static std::string dict_delta_to_string(const void *context, const void *memory)
             {
                 const auto *state = ctxd(context);
-                return fmt::format("{{removed: {}, modified: {}}}",
+                return fmt::format("{{'removed': {}, 'modified': {}}}",
                                    state->removed_set_binding.ops_ref().to_string(memory),
                                    state->modified_map_binding.ops_ref().to_string(memory));
             }
