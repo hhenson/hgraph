@@ -56,8 +56,13 @@ Time-Series Kinds
     call: the named ``Bundle`` registered with those fields, or else
     ``bundle_prototype(name, {...})``. That is the matching unpublished
     named ``Bundle``, which ``named_bundle``, ``named_bundles`` and later
-    registration never see either. Prototypes are keyed by that value
-    schema, so a ``Bundle`` registered after a probe is seen. It is a
+    registration never see either. A TSB prototype is keyed by the
+    requested name with that value schema and the structural twin. A
+    ``Bundle`` registered after a probe is therefore seen, and a value
+    ``Bundle`` aliased under a second name answers each name with a TSB of
+    that name, as ``tsb`` does. Creating a prototype does not advance
+    ``bundle_hierarchy_generation``, so realization snapshots captured
+    around a probe stay the same snapshot. It is a
     wiring-time probe for code that must ask about a named schema it may
     not register: the operator dispatcher's auto-const check
     (``operators.rst``, hgraph#2242).

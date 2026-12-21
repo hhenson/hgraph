@@ -15,6 +15,7 @@
 #include <hgraph/runtime/runtime.h>
 #include <hgraph/types/graph_wiring.h>
 #include <hgraph/types/metadata/type_registry.h>
+#include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/operator_dispatch.h>
 #include <hgraph/types/static_node.h>
 #include <hgraph/types/time_series/ts_delta.h>
@@ -2802,7 +2803,9 @@ namespace hgraph_2242_ext
         UnNamedOnly,
         ConsistentValue,  ///< the value Bundle's identity matches the TSB's
         UnNamedValue,     ///< only a structural value Bundle
-        PublishedValue    ///< only the value Bundle published under its name
+        PublishedValue,   ///< only the value Bundle published under its name
+        MatchingNames,    ///< the TSB's name is its value Bundle's name
+        DifferentNames    ///< the TSB's name is not its value Bundle's name
     };
 
     template <typename Source, SourceIdentity Identity = SourceIdentity::Any>
@@ -2826,6 +2829,20 @@ namespace hgraph_2242_ext
             if (source->is_named_tsb() != value->is_named_bundle()) { return nullptr; }
         }
         if constexpr (Identity == SourceIdentity::UnNamedValue) { if (!value->is_un_named_bundle()) { return nullptr; } }
+        if constexpr (Identity == SourceIdentity::MatchingNames)
+        {
+            if (source->bundle_name() == nullptr || std::string_view{source->bundle_name()} != value->name())
+            {
+                return nullptr;
+            }
+        }
+        if constexpr (Identity == SourceIdentity::DifferentNames)
+        {
+            if (source->bundle_name() == nullptr || std::string_view{source->bundle_name()} == value->name())
+            {
+                return nullptr;
+            }
+        }
         if constexpr (Identity == SourceIdentity::PublishedValue)
         {
             if (hgraph::TypeRegistry::instance().named_bundle(value->name()) != value) { return nullptr; }
@@ -3052,6 +3069,80 @@ TEST_CASE("operators: a Bundle registered after a probe is the next probe's valu
     REQUIRE(registry.bundle("hgraph2242PublishedValueUnprobed", value_fields) != nullptr);
     CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<probed>>(values<Int>(3)), values<Int>(1));
     CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<unprobed>>(values<Int>(3)), values<Int>(1));
+}
+
+TEST_CASE("operators: a TSB prototype answers each alias of a Bundle with its own name",
+          "[operators][hgraph#2242]")
+{
+    // One value Bundle registered under X and aliased as Y: tsb("Y", ...)
+    // is a TSB named Y over that Bundle, so the probe for Y must be too,
+    // whether or not X was probed first.
+    auto &registry = TypeRegistry::instance();
+    const std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields{{"a", ts_type<TS<Int>>()}};
+    const auto *value = registry.bundle("hgraph2242AliasX", {{"a", scalar_type<Int>()}});
+    REQUIRE(value != nullptr);
+    registry.register_value_type_alias("hgraph2242AliasY", value);
+    const auto *x = registry.tsb_prototype("hgraph2242AliasX", fields);
+    const auto *y = registry.tsb_prototype("hgraph2242AliasY", fields);
+    REQUIRE(x != nullptr);
+    REQUIRE(y != nullptr);
+    CHECK(x != y);
+    CHECK(std::string_view{x->bundle_name()} == "hgraph2242AliasX");
+    CHECK(std::string_view{y->bundle_name()} == "hgraph2242AliasY");
+    CHECK(x->value_schema == value);
+    CHECK(y->value_schema == value);
+    CHECK(registry.named_tsb("hgraph2242AliasY") == nullptr);
+    const auto *real_y = registry.tsb("hgraph2242AliasY", fields);
+    REQUIRE(real_y != nullptr);
+    CHECK(std::string_view{real_y->bundle_name()} == "hgraph2242AliasY");
+    CHECK(real_y->value_schema == value);
+    CHECK(registry.tsb_prototype("hgraph2242AliasY", fields) == real_y);
+}
+
+TEST_CASE("operators: probing an aliased source name does not change selection", "[operators][hgraph#2242]")
+{
+    // A provider accepting only a TSB whose name is its value Bundle's name:
+    // for the alias Y (value Bundle named X) wiring passes a TSB named Y, so
+    // the candidate steps aside, with or without a prior probe of X.
+    auto &registry = TypeRegistry::instance();
+    const std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields{{"a", ts_type<TS<Int>>()}};
+    const std::vector<std::pair<std::string, const ValueTypeMetaData *>> value_fields{{"a", scalar_type<Int>()}};
+    constexpr fixed_string probed{"hgraph2242AliasProbedY"};
+    constexpr fixed_string unprobed{"hgraph2242AliasUnprobedY"};
+    register_named_projection_2242<probed, SourceIdentity::MatchingNames>();
+    register_named_projection_2242<unprobed, SourceIdentity::MatchingNames>();
+    registry.register_value_type_alias("hgraph2242AliasProbedY",
+                                       registry.bundle("hgraph2242AliasProbedX", value_fields));
+    registry.register_value_type_alias("hgraph2242AliasUnprobedY",
+                                       registry.bundle("hgraph2242AliasUnprobedX", value_fields));
+    REQUIRE(registry.tsb_prototype("hgraph2242AliasProbedX", fields) != nullptr);
+    CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<unprobed>>(values<Int>(3)), values<Int>(2));
+    CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<probed>>(values<Int>(3)), values<Int>(2));
+
+    // The inverted provider accepts exactly that TSB, so Y wins and wires
+    // after X was probed too.
+    constexpr fixed_string inverted{"hgraph2242AliasInvertedY"};
+    register_named_projection_2242<inverted, SourceIdentity::DifferentNames>();
+    registry.register_value_type_alias("hgraph2242AliasInvertedY",
+                                       registry.bundle("hgraph2242AliasInvertedX", value_fields));
+    REQUIRE(registry.tsb_prototype("hgraph2242AliasInvertedX", fields) != nullptr);
+    CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<inverted>>(values<Int>(3)), values<Int>(1));
+}
+
+TEST_CASE("operators: an unpublished probe leaves type realizations valid", "[operators][hgraph#2242]")
+{
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = scalar_type<Int>();
+    const auto *base = registry.bundle("tests.hgraph2242", "RealizedBase", {{"id", integer}}, {}, true);
+    REQUIRE(registry.bundle("tests.hgraph2242", "RealizedLeaf", {{"id", integer}, {"n", integer}}, {base}) != nullptr);
+    const auto generation = registry.bundle_hierarchy_generation();
+    const auto first = TypeRealizationSnapshot::capture(registry);
+    const auto first_type = first->type_for(base);
+    REQUIRE(registry.tsb_prototype("hgraph2242UnrelatedProbe", {{"a", ts_type<TS<Int>>()}}) != nullptr);
+    CHECK(registry.bundle_hierarchy_generation() == generation);
+    const auto second = TypeRealizationSnapshot::capture(registry);
+    CHECK(second == first);
+    CHECK(second->type_for(base) == first_type);
 }
 
 TEST_CASE("operators: a TSB prototype keeps its name without publishing it", "[operators][hgraph#2242]")

@@ -356,8 +356,11 @@ candidate is only being matched:
   ``Bundle`` prototype (``TypeRegistry::bundle_prototype``). A provider that
   compares the two identities, or accepts only a structural value ``Bundle``,
   decides as it will at wiring. A ``Bundle`` registered after an earlier
-  probe is the next probe's value schema, so a probe changes no later
-  selection. A generic or projected nominal source, whose
+  probe is the next probe's value schema, and a prototype is keyed by the
+  requested name too, so probing one name of an aliased ``Bundle`` does not
+  change what another name answers. A probe therefore changes no later
+  selection. It also leaves ``bundle_hierarchy_generation`` alone, so it
+  invalidates no type realization. A generic or projected nominal source, whose
   name needs its origin built, is stood in for by its structural ``TSB``.
   A source position whose scalar builds a generic origin relies on
   constructibility alone.

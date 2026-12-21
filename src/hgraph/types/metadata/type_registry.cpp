@@ -2422,7 +2422,8 @@ namespace hgraph
             }
             value = bundle_prototype(name, value_fields);
         }
-        const TSValueTypeMetaData &meta = tsb_prototype_cache_.intern(ExactTSBundleKey{value, un_named}, [&]() {
+        PrototypeTSBundleKey key{std::string{name}, value, un_named};
+        const TSValueTypeMetaData &meta = tsb_prototype_cache_.intern(std::move(key), [&]() {
             const char *interned_name = store_name_interned(name);
             TSValueTypeMetaData m(TSTypeKind::TSB, value, interned_name);
             // Field array is shared with the un-named twin, as for tsb().
@@ -2467,7 +2468,9 @@ namespace hgraph
             fix_nominal_ancestry(*hierarchy);
             hierarchy->discriminator       = store_name_interned("__type__");
             hierarchy->discriminator_value = store_name_interned(qualified_name);
-            hierarchy->generation          = ++bundle_hierarchy_generation_;
+            // An unpublished Bundle changes no published hierarchy, so the
+            // generation that realization snapshots key on is not advanced.
+            hierarchy->generation          = bundle_hierarchy_generation_;
             m.bundle_hierarchy             = hierarchy.get();
             bundle_prototype_hierarchy_storage_.push_back(std::move(hierarchy));
             return m;
