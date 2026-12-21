@@ -368,6 +368,7 @@ namespace hgraph
         }
 
         [[nodiscard]] bool ts_pattern_constructible(const TypePattern &pattern, const ResolutionMap &map);
+        [[nodiscard]] bool pattern_interns_names(const TypePattern &pattern) noexcept;
 
         /** Whether the bindings can construct the scalar ``pattern``
             describes, as the generated ``scalar_resolver`` constructs it,
@@ -414,8 +415,16 @@ namespace hgraph
                                return !dimension.variable || map.find_size(dimension.name).has_value();
                            });
                 case ScalarPattern::Kind::SchemaProjection:
-                    return pattern.projected != nullptr && pattern.project_value != nullptr &&
-                           ts_pattern_constructible(*pattern.projected, map);
+                {
+                    if (pattern.projected == nullptr || pattern.project_value == nullptr) { return false; }
+                    // A source that interns no name is resolved (structure
+                    // only) and the provider asked to accept it; a named
+                    // source is never resolved here, which would register
+                    // its name even for a vetoed candidate.
+                    if (pattern_interns_names(*pattern.projected)) { return ts_pattern_constructible(*pattern.projected, map); }
+                    const TSValueTypeMetaData *source = ts_pattern_resolve(*pattern.projected, map);
+                    return source != nullptr && pattern.project_value(source) != nullptr;
+                }
                 case ScalarPattern::Kind::UnknownTuple: return false;
             }
             return false;
@@ -456,8 +465,6 @@ namespace hgraph
             }
             return false;
         }
-
-        [[nodiscard]] bool pattern_interns_names(const TypePattern &pattern) noexcept;
 
         /** Whether resolving the scalar ``pattern`` can intern a NAME: it
             builds a generic nominal origin, or projects from a source that
@@ -546,12 +553,16 @@ namespace hgraph
                     {
                         return nullptr;
                     }
+                    // The arguments are compared exactly, storage included:
+                    // the origin is specialized by the argument schema
+                    // itself, so a Token[Owned[B]] is not the Token[B] the
+                    // generated resolver builds from X = B.
                     const auto &arguments = expected->bundle_generic_arguments();
                     if (arguments.size() != pattern.children.size()) { return nullptr; }
                     for (std::size_t i = 0; i < arguments.size(); ++i)
                     {
-                        if (value_schema_without_storage(scalar_pattern_rebuild(pattern.children[i], map, arguments[i])) !=
-                            value_schema_without_storage(arguments[i]))
+                        if (arguments[i] == nullptr ||
+                            scalar_pattern_rebuild(pattern.children[i], map, arguments[i]) != arguments[i])
                         {
                             return nullptr;
                         }
@@ -627,26 +638,29 @@ namespace hgraph
                 case TypePattern::Kind::Var: return accepts(map.find_ts(pattern.name));
                 case TypePattern::Kind::Concrete: return accepts(pattern.meta);
                 case TypePattern::Kind::TS:
-                    if (scalar_pattern_interns_names(pattern.scalar))
-                    {
-                        // Built from the bindings as the generated resolver
-                        // builds it, never from the shared origin binding.
-                        const auto *scalar = scalar_pattern_rebuild(pattern.scalar, map, &value);
-                        return scalar != nullptr && accepts(TypeRegistry::instance().ts(scalar));
-                    }
-                    return accepts(ts_pattern_resolve(pattern, map));
                 case TypePattern::Kind::TSS:
-                    if (scalar_pattern_interns_names(pattern.scalar))
-                    {
-                        if (value.value_kind() != ValueTypeKind::Set) { return false; }
-                        const auto *element = scalar_pattern_rebuild(pattern.scalar, map, value.element_type);
-                        return element != nullptr && accepts(TypeRegistry::instance().tss(element));
-                    }
-                    return accepts(ts_pattern_resolve(pattern, map));
                 case TypePattern::Kind::TSW:
-                    // A window over a generic nominal element is not
-                    // rebuilt here; such a target steps aside.
-                    return !scalar_pattern_interns_names(pattern.scalar) && accepts(ts_pattern_resolve(pattern, map));
+                {
+                    if (!scalar_pattern_interns_names(pattern.scalar)) { return accepts(ts_pattern_resolve(pattern, map)); }
+                    // Built from the bindings as the generated resolver
+                    // builds it, never from the shared origin binding: the
+                    // scalar is rebuilt against what the value supplies at
+                    // that position (the value itself, a set's element or a
+                    // window list's element), then the leaf is resolved with
+                    // its own shape and checked as any other target.
+                    const ValueTypeMetaData *supplied = &value;
+                    if (pattern.kind != TypePattern::Kind::TS)
+                    {
+                        const auto kind = pattern.kind == TypePattern::Kind::TSS ? ValueTypeKind::Set : ValueTypeKind::List;
+                        if (value.value_kind() != kind) { return false; }
+                        supplied = value.element_type;
+                    }
+                    const auto *scalar = scalar_pattern_rebuild(pattern.scalar, map, supplied);
+                    if (scalar == nullptr) { return false; }
+                    TypePattern leaf = pattern;
+                    leaf.scalar      = ScalarPattern::concrete(scalar);
+                    return accepts(ts_pattern_resolve(leaf, map));
+                }
                 case TypePattern::Kind::Signal: return accepts(ts_pattern_resolve(pattern, map));
                 case TypePattern::Kind::TSL:
                     return value.value_kind() == ValueTypeKind::List && value.element_type != nullptr &&

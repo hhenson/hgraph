@@ -2117,6 +2117,19 @@ namespace
     HGRAPH_2242_SINGLE(held_derived_2242_, "hgraph2242_held_derived", held_derived_2242_node, HeldDerived2242TS)
     HGRAPH_2242_PAIR(held_derived_bound_2242_, "hgraph2242_held_derived_bound", held_derived_bound_2242_node,
                      HeldDerived2242TS, TS<ScalarVar<"U">>)
+    // r16: windows over a generic origin, and an argument with storage.
+    using TokenWindow2242TS   = TSW<Token2242<ScalarVar<"X">>, 3, 1>;
+    using TokenDuration2242TS = TSWDuration<Token2242<ScalarVar<"X">>, 100, 0>;
+    using TokenUnknownWindow2242TS = TSW<Token2242<UnknownTuple<>>, 3, 1>;
+    HGRAPH_2242_SINGLE(token_window_2242_, "hgraph2242_token_window", token_window_2242_node, TokenWindow2242TS)
+    HGRAPH_2242_SINGLE(token_duration_2242_, "hgraph2242_token_duration", token_duration_2242_node,
+                       TokenDuration2242TS)
+    HGRAPH_2242_SINGLE(token_unknown_window_2242_, "hgraph2242_token_unknown_window", token_unknown_window_2242_node,
+                       TokenUnknownWindow2242TS)
+    HGRAPH_2242_SINGLE(token_storage_2242_, "hgraph2242_token_storage", token_storage_2242_node,
+                       TS<Token2242<ScalarVar<"X">>>)
+    HGRAPH_2242_SINGLE(token_shared_2242_, "hgraph2242_token_shared", token_shared_2242_node,
+                       TS<Token2242<ScalarVar<"X">>>)
 #undef HGRAPH_2242_SINGLE
 #undef HGRAPH_2242_PAIR
 
@@ -2683,6 +2696,96 @@ TEST_CASE("operators: probing a schema-projection argument registers no name", "
     REQUIRE(allowed.impl != nullptr);
     CHECK(allowed.impl->params.front().ts.kind == TypePattern::Kind::TSB);
     CHECK(registry.named_tsb(source_name) == nullptr);
+}
+
+TEST_CASE("operators: a window over a generic origin rebuilds its element", "[operators][hgraph#2242]")
+{
+    // The element is rebuilt against the supplied list's element and the
+    // window resolved with its own shape: tick and duration windows over
+    // Token<X> lift a list of Token[int]; an unbuildable argument still
+    // steps aside.
+    register_overload<token_window_2242_, token_window_2242_node>();
+    register_overload<token_window_2242_, single_v_2242_fallback>();
+    register_overload<token_duration_2242_, token_duration_2242_node>();
+    register_overload<token_duration_2242_, single_v_2242_fallback>();
+    register_overload<token_unknown_window_2242_, token_unknown_window_2242_node>();
+    register_overload<token_unknown_window_2242_, single_v_2242_fallback>();
+    const auto *token_meta = value_schema_descriptor<Token2242<Int>>::value_meta();
+    REQUIRE(token_meta != nullptr);
+    const Value token = auto_const_bundle_of(token_meta, "id", Value{Int{1}});
+    ListBuilder builder{ValuePlanFactory::instance().type_for(token_meta), *TypeRegistry::instance().list(token_meta)};
+    builder.push_back(token.view());
+    const Value tokens = builder.build();
+    CHECK_OUTPUT(eval_node<token_window_2242_>(tokens), values<Int>(1));
+    // A duration window keeps the evaluation running; its first tick lifts.
+    const auto duration = eval_node<token_duration_2242_>(tokens);
+    REQUIRE_FALSE(duration.empty());
+    REQUIRE(duration.front().has_value());
+    CHECK(*duration.front()->try_as<Int>() == 1);
+    CHECK_OUTPUT(eval_node<token_unknown_window_2242_>(tokens), values<Int>(2));
+}
+
+namespace
+{
+    [[nodiscard]] Value token_2242_of(const ValueTypeMetaData *meta)
+    {
+        REQUIRE(meta != nullptr);
+        return auto_const_bundle_of(meta, "id", Value{Int{1}});
+    }
+}  // namespace
+
+TEST_CASE("operators: a rebuilt generic argument keeps its Owned storage", "[operators][hgraph#2242]")
+{
+    // X binds the stripped B for Token[Owned[B]], so the generated resolver
+    // builds Token[B]: a different specialization. Token[B] itself lifts.
+    register_overload<token_storage_2242_, token_storage_2242_node>();
+    register_overload<token_storage_2242_, single_v_2242_fallback>();
+    using B = ProjTag2242<Int>;
+    CHECK_OUTPUT(eval_node<token_storage_2242_>(token_2242_of(value_schema_descriptor<Token2242<B>>::value_meta())),
+                 values<Int>(1));
+    CHECK_OUTPUT(
+        eval_node<token_storage_2242_>(token_2242_of(value_schema_descriptor<Token2242<Owned<B>>>::value_meta())),
+        values<Int>(2));
+}
+
+TEST_CASE("operators: a rebuilt generic argument keeps its Shared storage", "[operators][hgraph#2242]")
+{
+    register_overload<token_shared_2242_, token_shared_2242_node>();
+    register_overload<token_shared_2242_, single_v_2242_fallback>();
+    using B = ProjTag2242<Int>;
+    CHECK_OUTPUT(
+        eval_node<token_shared_2242_>(token_2242_of(value_schema_descriptor<Token2242<Shared<B>>>::value_meta())),
+        values<Int>(2));
+}
+
+TEST_CASE("operators: a bound projection source must be accepted by its provider", "[operators][hgraph#2242]")
+{
+    // The projection's source U is bound by another input; the provider
+    // projects only a TS source. A TSS<Int> port leaves the origin with no
+    // argument, so the candidate steps aside; a TS<Int> port wins.
+    auto &registry = TypeRegistry::instance();
+    TypePattern target = to_pattern<NominalTSB<ProjTag2242<ScalarVar<"P">>, Field<"id", TS<Int>>>>();
+    REQUIRE(target.scalar.children.size() == 1);
+    ScalarPattern projection;
+    projection.kind           = ScalarPattern::Kind::SchemaProjection;
+    projection.projected      = std::make_shared<const TypePattern>(TypePattern::var("U"));
+    projection.project_source = [](const ValueTypeMetaData *schema) { return TypeRegistry::instance().ts(schema); };
+    projection.project_value  = [](const TSValueTypeMetaData *schema) -> const ValueTypeMetaData * {
+        return schema->kind == TSTypeKind::TS ? schema->value_schema : nullptr;
+    };
+    target.scalar.children[0] = std::move(projection);
+    constexpr std::string_view name = "hgraph2242_projection_provider";
+    register_auto_const_inputs(name, {std::move(target), TypePattern::var("U")});
+    register_auto_const_inputs(name, {TypePattern::var("A"), TypePattern::var("B")});
+    const Value id = auto_const_bundle_of(registry.un_named_bundle({{"id", scalar_type<Int>()}}), "id", Value{Int{1}});
+
+    const auto set_port = resolve_auto_const(name, {auto_const_arg(id), ts_arg(registry.tss(scalar_type<Int>()))});
+    REQUIRE(set_port.impl != nullptr);
+    CHECK(set_port.impl->params.front().ts.kind == TypePattern::Kind::Var);
+
+    const auto ts_port = resolve_auto_const(name, {auto_const_arg(id), ts_arg(registry.ts(scalar_type<Int>()))});
+    REQUIRE(ts_port.impl != nullptr);
+    CHECK(ts_port.impl->params.front().ts.kind == TypePattern::Kind::TSB);
 }
 
 TEST_CASE("operators: a generic nominal TSB input lifts a matching nominal scalar", "[operators][hgraph#2242]")

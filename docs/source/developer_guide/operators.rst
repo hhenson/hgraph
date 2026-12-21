@@ -336,18 +336,31 @@ candidate is only being matched:
   asked without running the origin's generated resolver, which would
   register the instantiation. A schema-projection argument asks the same of
   its source pattern instead of resolving it, so probing a candidate that its
-  predicate then vetoes registers no source name.
+  predicate then vetoes registers no source name. A source that interns no
+  name, such as a variable another input binds, is resolved, and the provider
+  must accept it. A projection that only projects ``TS`` sources leaves the
+  origin without an argument for a ``TSS<Int>`` port, so that candidate steps
+  aside.
   A scalar leaf whose scalar builds a generic origin, such as
   ``TS<Token<A>>``, inside a named target or on its own, is rebuilt from
   the bindings rather than resolved (``scalar_pattern_rebuild``). The erased
   resolver would answer with the origin's shared binding, which is the
   supplied scalar itself. The rebuilt origin is the supplied scalar only when
-  each argument pattern rebuilds the argument that scalar carries. With
-  scalar ``Token[tuple[int, int]]``, ``TS<Token<X>>`` lifts.
+  each argument pattern rebuilds the argument that scalar carries. The
+  arguments are compared exactly, storage included. ``X`` binds the stripped
+  ``B`` for ``Token[Owned[B]]`` or ``Token[Shared[B]]``, so ``TS<Token<X>>``
+  would build ``Token[B]``, a different specialization, and steps aside.
+  With scalar ``Token[tuple[int, int]]``, ``TS<Token<X>>`` lifts.
   ``TS<Token<HomogeneousTuple<X>>>`` builds ``Token[tuple[int, ...]]`` and
-  ``TS<Token<UnknownTuple>>`` builds nothing, so both step aside. A window
-  (``TSW``) over a generic origin is not rebuilt and steps aside.
-  Arguments are bound only by the candidate's patterns (fields, other inputs,
+  ``TS<Token<UnknownTuple>>`` builds nothing, so both step aside. A ``TSS``
+  rebuilds its element against the supplied set's element. A tick or
+  duration window (``TSW``) rebuilds it against the supplied list's element.
+  The leaf is then resolved with its own shape and checked like any other
+  target: ``TSW<Token<X>, 3, 1>`` and ``TSWDuration<Token<X>, 100, 0>`` lift
+  a list of ``Token[int]``.
+  Matching such a leaf binds ``X`` from the supplied scalar's generic
+  arguments. A nominal ``TSB`` input is different. Its origin's arguments
+  are bound only by the candidate's patterns (fields, other inputs,
   resolvers), never read back from the scalar's nominal metadata. A
   ``NominalTSB<Tag<U>, ...>`` whose fields do not mention ``U`` steps aside
   even for a ``Tag[Int]`` scalar. Separate instantiations of one origin stay
