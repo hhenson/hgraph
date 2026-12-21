@@ -231,6 +231,16 @@ namespace hgraph
             return std::string{constraint->name()};
         }
 
+        /** A generic nominal TSB (``NominalTSB<Box<T>, ...>``) whose
+            generated wiring constructs its origin from the origin's
+            arguments. */
+        [[nodiscard]] bool generic_nominal_tsb(const TypePattern &pattern) noexcept
+        {
+            return pattern.kind == TypePattern::Kind::TSB && !pattern.schema_var && !pattern.nominal_projected &&
+                   pattern.named_bundle && pattern.scalar.kind == ScalarPattern::Kind::Bundle &&
+                   !pattern.scalar.bundle_origin.empty();
+        }
+
         [[nodiscard]] bool value_schema_matches_ts_pattern(const TypePattern &pattern,
                                                            const ValueTypeMetaData *value_schema,
                                                            ResolutionMap &map)
@@ -291,6 +301,21 @@ namespace hgraph
                         const ValueFieldMetaData &field = value_schema->fields[i];
                         if (field.name == nullptr || pattern.field_names[i] != field.name) { return false; }
                         if (!value_schema_matches_ts_pattern(pattern.children[i], field.type, map)) { return false; }
+                    }
+                    // A scalar of the generic nominal origin itself supplies
+                    // the origin's arguments (hgraph#2242), which the
+                    // generated wiring needs to construct the target even
+                    // when no field mentions them. A scalar of another or no
+                    // nominal origin matches field-wise, as before.
+                    if (generic_nominal_tsb(pattern))
+                    {
+                        const std::string_view origin = pattern.scalar.bundle_origin;
+                        const std::string_view actual = value_schema->name();
+                        if (actual.size() > origin.size() && actual.starts_with(origin) &&
+                            actual[origin.size()] == '[')
+                        {
+                            return scalar_pattern_match(pattern.scalar, value_schema, map);
+                        }
                     }
                     return true;
                 case TypePattern::Kind::REF:
@@ -357,18 +382,112 @@ namespace hgraph
             return value_schema_matches_ts_pattern(pattern, value.schema(), map);
         }
 
-        /** Whether a scalar of schema ``value`` lifts to a const at the
-            target ``pattern`` resolves to under the candidate's completed
-            bindings, as ``wire_scalar_const`` checks it (hgraph#2242).
+        /** The nominal origin a projected nominal TSB resolves to, or null
+            when the bindings cannot construct it. The generated resolver
+            throws on an unbound argument; that is a candidate mismatch. */
+        [[nodiscard]] const ValueTypeMetaData *projected_nominal_origin(const TypePattern &pattern,
+                                                                        const ResolutionMap &map) noexcept
+        {
+            if (const auto *origin = scalar_pattern_resolve(pattern.scalar, map)) { return origin; }
+            if (pattern.nominal_origin_resolver == nullptr) { return nullptr; }
+            try { return pattern.nominal_origin_resolver(map); }
+            catch (...) { return nullptr; }
+        }
 
-            This asks the question without resolving the whole target: a
-            ``TSB`` is checked field by field (its current-value
-            compatibility is field-wise) and never synthesised, so a losing
-            candidate publishes no named schema, and a nominal or generic
-            bundle needs no erased origin. Leaves (``TS``, ``TSS``, ``TSW``,
-            ``Signal``) resolve to structural schemas. ``top`` marks the
-            lifted value itself, where the auto-const extras (mutable map
-            snapshot, opaque widening) apply; nested positions follow plain
+        /** The exact target the generated wiring interns for ``pattern``,
+            computed without interning a new name: null when the target
+            would carry a named TSB not registered yet (or cannot be
+            determined without publishing). ``conflict`` is set when the
+            wiring would be refused because a name it interns is already
+            registered with another schema, mirroring the checks of
+            ``TypeRegistry::tsb(name, fields)``: the registered named TSB
+            wraps exactly the same structural TSB, and a registered named
+            value Bundle wraps exactly its value bundle. */
+        [[nodiscard]] const TSValueTypeMetaData *peek_lift_target(const TypePattern &pattern,
+                                                                  const ResolutionMap &map,
+                                                                  bool &conflict)
+        {
+            TypeRegistry &registry = TypeRegistry::instance();
+            switch (pattern.kind)
+            {
+                case TypePattern::Kind::TSB:
+                {
+                    if (pattern.schema_var) { return map.find_ts(pattern.name); }
+                    if (pattern.nominal_projected) { return nullptr; }
+                    std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields;
+                    fields.reserve(pattern.children.size());
+                    bool fresh = false;
+                    for (std::size_t i = 0; i < pattern.children.size(); ++i)
+                    {
+                        const auto *child = peek_lift_target(pattern.children[i], map, conflict);
+                        if (conflict) { return nullptr; }
+                        fresh = fresh || child == nullptr;
+                        fields.emplace_back(pattern.field_names[i], child);
+                    }
+                    std::string_view name;
+                    if (generic_nominal_tsb(pattern))
+                    {
+                        const auto *origin = scalar_pattern_resolve(pattern.scalar, map);
+                        if (origin == nullptr) { return nullptr; }
+                        name = origin->name();
+                    }
+                    else if (pattern.named_bundle) { name = pattern.bundle_name; }
+                    if (name.empty()) { return fresh ? nullptr : registry.un_named_tsb(fields); }
+                    const auto *registered = registry.named_tsb(name);
+                    if (fresh)
+                    {
+                        // A registered name cannot already wrap a child
+                        // schema that is not registered yet.
+                        conflict = registered != nullptr;
+                        return nullptr;
+                    }
+                    const auto *un_named = registry.un_named_tsb(fields);
+                    if (registered != nullptr)
+                    {
+                        conflict = registered->wrapped_un_named_tsb() != un_named;
+                        return conflict ? nullptr : registered;
+                    }
+                    const auto *value_bundle = registry.named_bundle(name);
+                    conflict = value_bundle != nullptr && value_bundle->wrapped_un_named != un_named->value_schema;
+                    return nullptr;
+                }
+                case TypePattern::Kind::TSL:
+                {
+                    const auto *element = peek_lift_target(pattern.children[0], map, conflict);
+                    if (element == nullptr) { return nullptr; }
+                    std::size_t size = pattern.fixed_size;
+                    if (pattern.size_var)
+                    {
+                        const std::optional<std::size_t> bound = map.find_size(pattern.size_name);
+                        if (!bound.has_value()) { return nullptr; }
+                        size = *bound;
+                    }
+                    return registry.tsl(element, size);
+                }
+                case TypePattern::Kind::TSD:
+                {
+                    const auto *key   = scalar_pattern_resolve(pattern.scalar, map);
+                    const auto *value = peek_lift_target(pattern.children[0], map, conflict);
+                    return key != nullptr && value != nullptr ? registry.tsd(key, value) : nullptr;
+                }
+                case TypePattern::Kind::REF:
+                {
+                    const auto *target = peek_lift_target(pattern.children[0], map, conflict);
+                    return target != nullptr ? registry.ref(target) : nullptr;
+                }
+                default:
+                    // Var, Concrete, TS, TSS, TSW, SIGNAL: no named TSB to
+                    // intern, so the erased resolution is the exact target.
+                    return ts_pattern_resolve(pattern, map);
+            }
+        }
+
+        /** Field-wise form of the lift check, for a target that would
+            intern a new named TSB (so it cannot be built while matching).
+            Each position asks what the current-value compatibility of the
+            resolved target would ask. ``top`` marks the lifted value
+            itself, where the auto-const extras (mutable map snapshot,
+            opaque widening) apply; nested positions follow plain
             current-value compatibility, as the generated const does. */
         [[nodiscard]] bool scalar_lifts_into_pattern(const TypePattern &pattern,
                                                      const ValueTypeMetaData &value,
@@ -397,9 +516,15 @@ namespace hgraph
                     return value.value_kind() == ValueTypeKind::List && value.element_type != nullptr &&
                            scalar_lifts_into_pattern(pattern.children[0], *value.element_type, map, false);
                 case TypePattern::Kind::TSD:
+                {
+                    // As current_value_schema_compatible_dict: the keys agree
+                    // once storage is stripped.
+                    const auto *key = scalar_pattern_resolve(pattern.scalar, map);
                     return value.value_kind() == ValueTypeKind::Map && value.element_type != nullptr &&
-                           scalar_pattern_resolve(pattern.scalar, map) != nullptr &&
+                           key != nullptr &&
+                           value_schema_without_storage(key) == value_schema_without_storage(value.key_type) &&
                            scalar_lifts_into_pattern(pattern.children[0], *value.element_type, map, false);
+                }
                 case TypePattern::Kind::TSB:
                 {
                     if (pattern.schema_var) { return accepts(map.find_ts(pattern.name)); }
@@ -418,26 +543,42 @@ namespace hgraph
                             return false;
                         }
                     }
-                    // A plainly named TSB resolves by interning its name,
-                    // which refuses a name already registered with other
-                    // fields. Check the registered schema instead of
-                    // interning, so the candidate steps aside.
-                    const bool plainly_named =
-                        pattern.named_bundle && !pattern.bundle_name.empty() && !pattern.nominal_projected &&
-                        !(pattern.scalar.kind == ScalarPattern::Kind::Bundle && !pattern.scalar.bundle_origin.empty());
-                    if (plainly_named)
+                    // The generated wiring must be able to construct the
+                    // nominal origin: every argument of a generic origin is
+                    // bound, and a projected origin resolves.
+                    if (generic_nominal_tsb(pattern))
                     {
-                        if (const TSValueTypeMetaData *registered =
-                                TypeRegistry::instance().named_tsb(pattern.bundle_name))
-                        {
-                            ResolutionMap scratch = map;
-                            return ts_pattern_match(pattern, registered, scratch);
-                        }
+                        return std::ranges::all_of(pattern.scalar.children, [&](const ScalarPattern &argument) {
+                            return scalar_pattern_resolve(argument, map) != nullptr;
+                        });
                     }
+                    if (pattern.nominal_projected) { return projected_nominal_origin(pattern, map) != nullptr; }
                     return true;
                 }
             }
             return false;
+        }
+
+        /** Whether a scalar of schema ``value`` lifts to a const at the
+            target ``pattern`` resolves to under the candidate's completed
+            bindings, as ``wire_scalar_const`` checks it (hgraph#2242),
+            without publishing any name while the candidate is only being
+            matched. When every name in the target is registered, the exact
+            target is checked; otherwise the field-wise form is. */
+        [[nodiscard]] bool scalar_lifts_as_const(const TypePattern &pattern,
+                                                 const ValueTypeMetaData &value,
+                                                 const ResolutionMap &map)
+        {
+            bool        conflict = false;
+            const auto *target   = peek_lift_target(pattern, map, conflict);
+            if (conflict) { return false; }
+            while (target != nullptr && target->kind == TSTypeKind::REF) { target = target->referenced_ts(); }
+            if (target != nullptr)
+            {
+                return target->value_schema != nullptr &&
+                       operator_dispatch_detail::auto_const_value_matches(*target, value);
+            }
+            return scalar_lifts_into_pattern(pattern, value, map, true);
         }
 
         // Match one candidate against the supplied arguments, binding into a fresh
@@ -1216,7 +1357,7 @@ namespace hgraph
             {
                 const ParamPattern      &param  = impl.params[std::min(i, impl.params.size() - 1)];
                 const ValueTypeMetaData *schema = args[i].scalar_value.schema();
-                if (schema == nullptr || !scalar_lifts_into_pattern(param.ts, *schema, map, true))
+                if (schema == nullptr || !scalar_lifts_as_const(param.ts, *schema, map))
                 {
                     if (why != nullptr)
                     {

@@ -299,17 +299,38 @@ bind the target a scalar lifts into: with two ``UnNamedTSB<TsVar<"P">>``
 inputs, an empty scalar bundle followed by an empty ``TSB`` port matches in
 either order, and is refused only when nothing binds ``P``.
 
-The check (``scalar_lifts_into_pattern``) asks ``auto_const_value_matches`` of
-the target the pattern resolves to, without synthesising it. A ``TSB`` is
-checked field by field, which is how its current value is compared, so a
-candidate interns no named schema while it is only being matched, and a
-generic nominal ``TSB`` needs no erased nominal origin. A plainly named
-``TSB`` whose name is already registered must match that registered schema, or
-the candidate steps aside instead of failing when it would intern the name.
+The check (``scalar_lifts_as_const``) asks ``auto_const_value_matches`` of the
+target the generated wiring will lift into, and publishes no name while the
+candidate is only being matched:
+
+- When every named ``TSB`` in the target is already registered, the exact
+  target is computed (structural parts are interned, named ones looked up) and
+  checked as ``wire_scalar_const`` checks it.
+- Interning a name is refused exactly as ``TypeRegistry::tsb(name, fields)``
+  refuses it. A registered named ``TSB`` of that name must wrap the same
+  structural ``TSB`` (exact field identity, so a ``REF`` field is not the same
+  as its target), and a registered named value ``Bundle`` must wrap the same
+  value bundle. Either conflict makes the candidate step aside.
+- When the target would intern a new name, the field-wise form
+  (``scalar_lifts_into_pattern``) asks each position what current-value
+  compatibility of the resolved target would ask. A ``TSB`` is compared field
+  by field, and a ``TSD`` compares its key with the supplied key once storage
+  is stripped. A fixed ``Tuple[Int, Int]`` key therefore does not lift into a
+  ``TSD`` whose ``HomogeneousTuple<T>`` key resolves to ``tuple[Int, ...]``.
+  The generated wiring must also be able to construct a nominal origin:
+  every argument of a generic origin bound, and a projected origin resolvable.
+
+A generic nominal ``TSB`` (``NominalTSB<Tag<U>, ...>``) takes its origin's
+arguments from a scalar of that origin. The structural match binds ``U`` from
+a ``Tag[Int]`` scalar's nominal metadata, so the generated wiring can build
+``Tag[Int]`` even when no field mentions ``U``. A scalar of another or no
+nominal origin still matches field by field. When no field binds the
+arguments, it has no constructible target and the candidate steps aside.
+
 Leaves (``TS``, ``TSS``, ``TSW``, ``SIGNAL``) resolve to their structural
 schemas. Consequently a ``MutableList<T>`` or ``MutableSet<T>`` does not match an
 atomic ``TS<List<T>>`` / ``TS<Set<T>>`` (nor a ``TSB`` field of that shape),
-whose current value has no conversion from mutable storage; and an
+whose current value has no conversion from mutable storage. An
 ``UnknownTuple`` or plain ``Bundle`` wildcard, or a ``TSB<TsSchemaVar>`` that no
 argument or resolver binds, has no target and accepts no scalar.
 

@@ -1843,6 +1843,36 @@ namespace
         static void compose(Wiring &, VarIn<"values", TS<Set<ScalarVar<"T">>>>) {}
     };
 
+    // A generic nominal origin whose argument no field mentions: only the
+    // scalar's own nominal metadata can supply U.
+    using Tag2242 = NominalBundle<"tests.hgraph2242", "Tag", false, BundleParents<>, BundleArguments<ScalarVar<"U">>,
+                                  Field<"value", Int>>;
+    using IntTag2242 =
+        NominalBundle<"tests.hgraph2242", "Tag", false, BundleParents<>, BundleArguments<Int>, Field<"value", Int>>;
+    using Tag2242TS = NominalTSB<Tag2242, Field<"value", TS<Int>>>;
+
+    struct tag_input_2242_ : Operator<"hgraph2242_tag_input", In<"tag", TsVar<"S">>, Out<TS<Int>>>
+    {
+    };
+    struct tag_input_2242_node
+    {
+        static constexpr auto name = "tag_input_2242_node";
+        static void eval(In<"tag", Tag2242TS> tag, Out<TS<Int>> out)
+        {
+            static_cast<void>(tag);
+            out.set(Int{1});
+        }
+    };
+    struct tag_input_2242_fallback
+    {
+        static constexpr auto name = "tag_input_2242_fallback";
+        static void eval(In<"tag", TsVar<"S">> tag, Out<TS<Int>> out)
+        {
+            static_cast<void>(tag);
+            out.set(Int{2});
+        }
+    };
+
     [[nodiscard]] WiringArg auto_const_arg(Value value)
     {
         WiringArg arg;
@@ -2055,6 +2085,114 @@ TEST_CASE("operators: a losing auto-const candidate publishes no named TSB", "[o
     REQUIRE(third.impl != nullptr);
     CHECK(third.impl->params.front().ts.kind == TypePattern::Kind::Var);
     check_wires_as_const(third, int_foo);
+}
+
+TEST_CASE("operators: a named TSB target must match every registered schema of its name",
+          "[operators][hgraph#2242]")
+{
+    // TypeRegistry::tsb(name, fields) refuses a name whose registered TSB
+    // wraps a different structural TSB, or whose registered value Bundle
+    // wraps a different value bundle. Matching mirrors both checks exactly,
+    // without interning, so either conflict steps aside for the fallback.
+    auto       &registry = TypeRegistry::instance();
+    const auto *int_meta = scalar_type<Int>();
+    const Value int_foo  = auto_const_bundle_of(registry.un_named_bundle({{"a", int_meta}}), "a", Value{Int{1}});
+    const auto  register_named = [](std::string_view name, const std::string &tsb_name) {
+        register_auto_const_inputs(name, {TypePattern::tsb({"a"}, {TypePattern::ts(ScalarPattern::var("T"))}, tsb_name, true)});
+        register_auto_const_inputs(name, {TypePattern::var("S")});
+    };
+
+    // Control: an unregistered name selects the named candidate.
+    register_named("runtime_named_tsb_free", "Hgraph2242Free");
+    const auto free_call = resolve_auto_const("runtime_named_tsb_free", {auto_const_arg(int_foo)});
+    REQUIRE(free_call.impl != nullptr);
+    CHECK(free_call.impl->params.front().ts.kind == TypePattern::Kind::TSB);
+    check_wires_as_const(free_call, int_foo);
+
+    // A registered TSB whose field is a reference: matching follows the
+    // REF, but registration compares exact field identity.
+    REQUIRE(registry.tsb("Hgraph2242RefField", {{"a", registry.ref(ts_type<TS<Int>>())}}) != nullptr);
+    register_named("runtime_named_tsb_ref_field", "Hgraph2242RefField");
+    const auto ref_call = resolve_auto_const("runtime_named_tsb_ref_field", {auto_const_arg(int_foo)});
+    REQUIRE(ref_call.impl != nullptr);
+    CHECK(ref_call.impl->params.front().ts.kind == TypePattern::Kind::Var);
+    check_wires_as_const(ref_call, int_foo);
+}
+
+TEST_CASE("operators: a named TSB target must match a registered value Bundle of its name",
+          "[operators][hgraph#2242]")
+{
+    // Only a named value Bundle of the name is registered, with other fields:
+    // registration would refuse it, so the candidate steps aside.
+    auto       &registry = TypeRegistry::instance();
+    const auto *int_meta = scalar_type<Int>();
+    const Value int_foo  = auto_const_bundle_of(registry.un_named_bundle({{"a", int_meta}}), "a", Value{Int{1}});
+    const auto  register_named = [](std::string_view name, const std::string &tsb_name) {
+        register_auto_const_inputs(name, {TypePattern::tsb({"a"}, {TypePattern::ts(ScalarPattern::var("T"))}, tsb_name, true)});
+        register_auto_const_inputs(name, {TypePattern::var("S")});
+    };
+    REQUIRE(registry.bundle("Hgraph2242ValueOnly", {{"a", scalar_type<Float>()}}) != nullptr);
+    REQUIRE(registry.named_tsb("Hgraph2242ValueOnly") == nullptr);
+    register_named("runtime_named_tsb_value_only", "Hgraph2242ValueOnly");
+    const auto value_call = resolve_auto_const("runtime_named_tsb_value_only", {auto_const_arg(int_foo)});
+    REQUIRE(value_call.impl != nullptr);
+    CHECK(value_call.impl->params.front().ts.kind == TypePattern::Kind::Var);
+    check_wires_as_const(value_call, int_foo);
+}
+
+TEST_CASE("operators: a generic nominal TSB input binds its origin's arguments from the scalar",
+          "[operators][hgraph#2242]")
+{
+    // No field mentions U, so the generated wiring can construct Tag[U] only
+    // when the scalar is itself a Tag: a Tag[Int] scalar binds U and selects
+    // the Tag input; a structural bundle leaves U unbound and steps aside.
+    register_overload<tag_input_2242_, tag_input_2242_node>();
+    register_overload<tag_input_2242_, tag_input_2242_fallback>();
+    auto       &registry = TypeRegistry::instance();
+    const auto *tag_meta = value_schema_descriptor<IntTag2242>::value_meta();
+    REQUIRE(tag_meta != nullptr);
+    const Value tag = auto_const_bundle_of(tag_meta, "value", Value{Int{3}});
+    const Value structural =
+        auto_const_bundle_of(registry.un_named_bundle({{"value", scalar_type<Int>()}}), "value", Value{Int{3}});
+
+    CHECK_OUTPUT(eval_node<tag_input_2242_>(tag), values<Int>(1));
+    CHECK_OUTPUT(eval_node<tag_input_2242_>(structural), values<Int>(2));
+}
+
+TEST_CASE("operators: a TSD auto-const target compares its keys without storage", "[operators][hgraph#2242]")
+{
+    // A fixed Tuple[Int, Int] key matches HomogeneousTuple<T> structurally
+    // and binds T, but the target key is the variadic tuple[Int, ...]. The
+    // lift compares keys as current-value compatibility does, directly and
+    // inside a TSB field.
+    auto       &registry     = TypeRegistry::instance();
+    const auto *int_meta     = scalar_type<Int>();
+    const auto *fixed_key    = registry.tuple({int_meta, int_meta});
+    const auto *variadic_key = registry.list(int_meta, 0, /*variadic_tuple=*/true);
+    const auto  tsd_pattern  = TypePattern::tsd(ScalarPattern::homogeneous_tuple(ScalarPattern::var("T")),
+                                                TypePattern::concrete(ts_type<TS<Int>>()));
+    register_auto_const_inputs("runtime_tsd_key_auto_const", {tsd_pattern});
+    register_auto_const_inputs("runtime_tsd_key_auto_const", {TypePattern::var("S")});
+    register_auto_const_inputs("runtime_tsb_tsd_key_auto_const", {TypePattern::tsb({"m"}, {tsd_pattern})});
+    register_auto_const_inputs("runtime_tsb_tsd_key_auto_const", {TypePattern::var("S")});
+
+    const auto *fixed_map    = registry.map(fixed_key, int_meta);
+    const auto *variadic_map = registry.map(variadic_key, int_meta);
+    const Value fixed        = auto_const_empty_value(fixed_map);
+    const Value variadic     = auto_const_empty_value(variadic_map);
+    const auto  in_bundle    = [&](const ValueTypeMetaData *map_meta, const Value &map) {
+        return auto_const_bundle_of(registry.un_named_bundle({{"m", map_meta}}), "m", map);
+    };
+
+    const auto kind_for = [](std::string_view name, const Value &value) {
+        const auto call = resolve_auto_const(name, {auto_const_arg(value)});
+        REQUIRE(call.impl != nullptr);
+        return call.impl->params.front().ts.kind;
+    };
+    CHECK(kind_for("runtime_tsd_key_auto_const", variadic) == TypePattern::Kind::TSD);
+    CHECK(kind_for("runtime_tsd_key_auto_const", fixed) == TypePattern::Kind::Var);
+    CHECK(kind_for("runtime_tsb_tsd_key_auto_const", in_bundle(variadic_map, variadic)) == TypePattern::Kind::TSB);
+    CHECK(kind_for("runtime_tsb_tsd_key_auto_const", in_bundle(fixed_map, fixed)) == TypePattern::Kind::Var);
 }
 
 TEST_CASE("operators: a later port can bind the target an auto-const scalar lifts into",
