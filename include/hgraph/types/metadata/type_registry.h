@@ -27,11 +27,13 @@
 #include <hgraph/types/utils/counted_mutex.h>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <functional>
 #include <string_view>
 #include <typeindex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace hgraph
@@ -92,6 +94,18 @@ namespace hgraph
 
     /** Describes the specialization with the given qualified name. */
     using RecursiveBundleDescriber = std::function<RecursiveBundleRequest(std::string_view qualified_name)>;
+
+    /**
+     * Thrown inside ``TypeRegistry::probe`` by a registration the probe
+     * cannot stage without publishing it: an enum, an opaque Python type, or
+     * a batch of recursive Bundles. It is not a refusal; outside the probe
+     * the registration may well succeed.
+     */
+    class HGRAPH_CLASS_EXPORT RegistrationProbeUnsupported : public std::logic_error
+    {
+      public:
+        using std::logic_error::logic_error;
+    };
 
     /**
      * Process-wide registry that interns value and time-series schemas.
@@ -439,40 +453,43 @@ namespace hgraph
          */
         [[nodiscard]] const TSValueTypeMetaData *named_tsb(std::string_view name) const;
         /**
-         * The named ``TSB`` that ``tsb(name, fields)`` would return, without
-         * publishing ``name``. When ``name`` is registered with exactly
-         * these fields that schema is returned. Otherwise the answer is a
-         * *prototype*: a named TSB (``is_named_tsb()``, ``bundle_name()`` is
-         * ``name``) kept in its own table, never visible to ``named_tsb``,
-         * ``time_series_type`` or a later ``tsb(name, ...)``. Its value
-         * schema is chosen on every call, as ``tsb`` chooses it: the
-         * registered named Bundle of these fields when one exists now,
-         * otherwise ``bundle_prototype(name, ...)``. A prototype is keyed by
-         * the requested name together with that value schema and the
-         * structural twin, so a Bundle registered after a probe is seen by
-         * the next one, and a value Bundle registered under several names
-         * answers each name with its own TSB. Wiring-time probes (the operator dispatcher's
-         * auto-const check, hgraph#2242) use it to ask a schema-projection
-         * provider about a source they must not register. A name registered
-         * with other fields is not a conflict here; ``tsb`` reports that
-         * (hgraph#2251).
+         * Run ``fn`` as a *registration probe* and return its result
+         * (hgraph#2251). Inside a probe every factory applies exactly the
+         * rules it applies outside one, and refuses what it would refuse
+         * there with the same ``std::invalid_argument``, but publishes no
+         * name: a named ``Bundle``, named ``TSB`` or projected ``Bundle``
+         * the probe creates lives in a probe table that ``value_type``,
+         * ``time_series_type``, ``named_bundle``, ``named_tsb``,
+         * ``named_bundles``, the hierarchy snapshot and later registrations
+         * never see, and its name is visible only to the rest of the same
+         * probe. A schema already registered is answered with itself.
+         * Structural schemas are interned as usual, since they carry no
+         * name. A probe advances no ``bundle_hierarchy_generation`` and
+         * links no child into a published parent, so type realizations
+         * captured around it stay valid.
+         *
+         * A probe table is keyed by everything its factory reads, so
+         * probing the same request again answers with the same schema, and
+         * memory is bounded by the distinct requests probed. A schema
+         * registered after a probe is what the next probe answers.
+         *
+         * The probe holds the registry lock throughout, so no other thread
+         * sees its staged names. Probes nest. A registration the probe
+         * cannot stage without publishing (an enum, an opaque Python type,
+         * a batch of recursive Bundles) throws
+         * ``RegistrationProbeUnsupported``, which is not a refusal.
+         *
+         * The operator dispatcher runs a native candidate's generated input
+         * resolvers in one probe, so matching and wiring share these rules
+         * (``operators.rst``).
          */
-        [[nodiscard]] const TSValueTypeMetaData *tsb_prototype(
-            std::string_view name, const std::vector<std::pair<std::string, const TSValueTypeMetaData *>> &fields);
-        /**
-         * The value-side counterpart of ``tsb_prototype``: the named Bundle
-         * ``bundle(name, fields)`` would return (no parents, not abstract,
-         * no generic arguments, the default discriminator), without
-         * publishing ``name``. The registered Bundle when it has exactly
-         * these fields, otherwise an unpublished named prototype
-         * (``is_named_bundle()``, ``name()`` is ``name``, ``wrapped_un_named``
-         * the structural twin) that ``named_bundle``, ``value_type`` and a
-         * later ``bundle(name, ...)`` never see. Creating a prototype does
-         * not advance ``bundle_hierarchy_generation``: no published
-         * hierarchy changes, so realization snapshots stay valid.
-         */
-        [[nodiscard]] const ValueTypeMetaData *bundle_prototype(
-            std::string_view name, const std::vector<std::pair<std::string, const ValueTypeMetaData *>> &fields);
+        template <typename Fn>
+        decltype(auto) probe(Fn &&fn)
+        {
+            const std::lock_guard lock(mutex_);
+            const ProbeScope      scope{*this};
+            return std::forward<Fn>(fn)();
+        }
         /**
          * Intern a ``REF`` to the supplied time-series. Idempotent: the
          * reference to a reference is that reference (``ref(REF[X])`` is
@@ -523,6 +540,41 @@ namespace hgraph
 
     private:
         TypeRegistry() = default;
+
+        /** One ``probe`` level: entered under the registry lock. */
+        struct ProbeScope
+        {
+            explicit ProbeScope(TypeRegistry &registry) noexcept
+                : registry_{registry}, mark_{registry.begin_probe()} {}
+            ProbeScope(const ProbeScope &)            = delete;
+            ProbeScope &operator=(const ProbeScope &) = delete;
+            ~ProbeScope() { registry_.end_probe(mark_); }
+
+          private:
+            TypeRegistry &registry_;
+            std::size_t   mark_;
+        };
+        /** Enter a probe level; returns the staged-name journal mark to restore. */
+        std::size_t begin_probe() noexcept;
+        /** Leave a probe level, forgetting the names staged since ``mark``. */
+        void end_probe(std::size_t mark) noexcept;
+        [[nodiscard]] bool probing_unlocked() const noexcept { return probe_depth_ != 0; }
+        /** Throw ``RegistrationProbeUnsupported`` for ``what`` inside a probe. */
+        void refuse_unstaged(std::string_view what) const;
+        /** Build a named Bundle as ``bundle`` does; ``publish`` false keeps it out of every published table. */
+        ValueTypeMetaData make_named_bundle(std::string_view bundle_namespace, std::string_view local_name,
+                                            std::string_view qualified_name, const ValueTypeMetaData *un_named,
+                                            const std::vector<const ValueTypeMetaData *> &parents, bool is_abstract,
+                                            std::string_view discriminator, std::string_view discriminator_value,
+                                            const std::vector<const ValueTypeMetaData *> &generic_arguments,
+                                            bool publish);
+        /** The value Bundle ``tsb(name, fields)`` pairs a new named TSB with. */
+        const ValueTypeMetaData *named_tsb_value(std::string_view name,
+                                                 const std::vector<std::pair<std::string, const TSValueTypeMetaData *>> &fields,
+                                                 const TSValueTypeMetaData *un_named);
+        /** Build a named TSB over ``value`` sharing ``un_named``'s fields, as ``tsb`` does. */
+        TSValueTypeMetaData make_named_tsb(std::string_view name, const ValueTypeMetaData *value,
+                                           const TSValueTypeMetaData *un_named);
 
         const char *store_name(std::string_view name);
         const char *store_name_interned(std::string_view name);
@@ -654,20 +706,65 @@ namespace hgraph
                                std::hash<const TSValueTypeMetaData *>{}(key.structural));
             }
         };
-        /** Key for ``tsb_prototype``: the requested TSB name with the exact
-            value schema and structural twin. The name is part of it because
-            one value Bundle can be registered under several names. */
-        struct PrototypeTSBundleKey {
+        /** Key for the probe's named TSBs: the requested TSB name with the
+            exact value schema ``tsb`` chose and the structural twin. The
+            name is part of it because one value Bundle can be registered
+            under several names. */
+        struct ProbeTSBundleKey {
             std::string name{};
             const ValueTypeMetaData *value{nullptr};
             const TSValueTypeMetaData *structural{nullptr};
-            bool operator==(const PrototypeTSBundleKey &) const noexcept = default;
+            bool operator==(const ProbeTSBundleKey &) const noexcept = default;
         };
-        struct PrototypeTSBundleKeyHash {
-            size_t operator()(const PrototypeTSBundleKey &key) const noexcept {
+        struct ProbeTSBundleKeyHash {
+            size_t operator()(const ProbeTSBundleKey &key) const noexcept {
                 return combine(combine(std::hash<std::string>{}(key.name),
                                        std::hash<const ValueTypeMetaData *>{}(key.value)),
                                std::hash<const TSValueTypeMetaData *>{}(key.structural));
+            }
+        };
+        /** Key for the probe's named Bundles: everything ``bundle`` builds
+            one from, so a staged Bundle is reused only for the same request. */
+        struct ProbeBundleKey {
+            std::string bundle_namespace{};
+            std::string local_name{};
+            const ValueTypeMetaData *un_named{nullptr};
+            std::vector<const ValueTypeMetaData *> parents{};
+            bool is_abstract{false};
+            std::string discriminator{};
+            std::string discriminator_value{};
+            std::vector<const ValueTypeMetaData *> generic_arguments{};
+            bool operator==(const ProbeBundleKey &) const noexcept = default;
+        };
+        struct ProbeBundleKeyHash {
+            size_t operator()(const ProbeBundleKey &key) const noexcept {
+                size_t seed = combine(std::hash<std::string>{}(key.bundle_namespace),
+                                      std::hash<std::string>{}(key.local_name));
+                seed = combine(seed, std::hash<const ValueTypeMetaData *>{}(key.un_named));
+                for (const auto *parent : key.parents) { seed = combine(seed, std::hash<const ValueTypeMetaData *>{}(parent)); }
+                seed = combine(seed, std::hash<bool>{}(key.is_abstract));
+                seed = combine(seed, std::hash<std::string>{}(key.discriminator));
+                seed = combine(seed, std::hash<std::string>{}(key.discriminator_value));
+                for (const auto *argument : key.generic_arguments) {
+                    seed = combine(seed, std::hash<const ValueTypeMetaData *>{}(argument));
+                }
+                return seed;
+            }
+        };
+        /** Key for the probe's projected Bundles: the published key plus the
+            held parents ``projected_bundle`` builds one with. */
+        struct ProbeProjectedBundleKey {
+            const ValueTypeMetaData *origin{nullptr};
+            const ValueTypeMetaData *structural{nullptr};
+            std::vector<const ValueTypeMetaData *> parents{};
+            bool operator==(const ProbeProjectedBundleKey &) const noexcept = default;
+        };
+        struct ProbeProjectedBundleKeyHash {
+            size_t operator()(const ProbeProjectedBundleKey &key) const noexcept {
+                size_t seed = combine(std::hash<const ValueTypeMetaData *>{}(key.origin),
+                                      std::hash<const ValueTypeMetaData *>{}(key.structural));
+                for (const auto *parent : key.parents) { seed = combine(seed, std::hash<const ValueTypeMetaData *>{}(parent)); }
+                return seed;
             }
         };
 
@@ -851,8 +948,8 @@ namespace hgraph
         InternTable<NamedBundleKey, ValueTypeMetaData, NamedBundleKeyHash> named_bundle_cache_;
         InternTable<ProjectedBundleKey, ValueTypeMetaData, ProjectedBundleKeyHash> projected_bundle_cache_;
         std::vector<std::unique_ptr<BundleHierarchyMetaData>> projected_bundle_hierarchy_storage_;
-        /** Hierarchies of ``bundle_prototype``'s Bundles, kept apart so enumeration never lists them. */
-        std::vector<std::unique_ptr<BundleHierarchyMetaData>> bundle_prototype_hierarchy_storage_;
+        /** Hierarchies of the Bundles a ``probe`` staged, kept apart so enumeration never lists them. */
+        std::vector<std::unique_ptr<BundleHierarchyMetaData>> probe_hierarchy_storage_;
         std::vector<const ValueTypeMetaData *> projected_bundle_schemas_;
         std::vector<std::unique_ptr<ValueTypeMetaData>> recursive_bundle_storage_;
         InternTable<std::string, ValueTypeMetaData> named_enum_cache_;
@@ -885,10 +982,11 @@ namespace hgraph
         InternTable<TSWindowKey, TSValueTypeMetaData, TSWindowKeyHash> tsw_cache_;
         InternTable<TSBundleKey, TSValueTypeMetaData, TSBundleKeyHash> tsb_cache_;
         InternTable<NamedTSBundleKey, TSValueTypeMetaData, NamedTSBundleKeyHash> named_tsb_cache_;
-        /** ``tsb_prototype``'s unpublished named TSBs, keyed by requested name, exact value schema and structural twin. */
-        InternTable<PrototypeTSBundleKey, TSValueTypeMetaData, PrototypeTSBundleKeyHash> tsb_prototype_cache_;
-        /** ``bundle_prototype``'s unpublished named Bundles, keyed as ``named_bundle_cache_``. */
-        InternTable<NamedBundleKey, ValueTypeMetaData, NamedBundleKeyHash> bundle_prototype_cache_;
+        // ``probe``'s staged schemas: never published, reused by a later
+        // probe of the same request (see ``probe``).
+        InternTable<ProbeTSBundleKey, TSValueTypeMetaData, ProbeTSBundleKeyHash> probe_tsb_cache_;
+        InternTable<ProbeBundleKey, ValueTypeMetaData, ProbeBundleKeyHash> probe_bundle_cache_;
+        InternTable<ProbeProjectedBundleKey, ValueTypeMetaData, ProbeProjectedBundleKeyHash> probe_projected_bundle_cache_;
         InternTable<ExactTSBundleKey, TSValueTypeMetaData, ExactTSBundleKeyHash> exact_tsb_cache_;
         InternTable<const TSValueTypeMetaData *, TSValueTypeMetaData> ref_cache_;
 
@@ -896,6 +994,18 @@ namespace hgraph
         // identity caches above; do not own the metadata.
         std::unordered_map<std::string, const ValueTypeMetaData *> value_name_cache_;
         std::unordered_map<std::string, const TSValueTypeMetaData *> ts_name_cache_;
+        // Names staged by the open probes: visible to value_type /
+        // time_series_type only while a probe runs. The journal records each
+        // staged name in order so a nested probe forgets only its own.
+        std::size_t probe_depth_{0};
+        std::unordered_map<std::string, const ValueTypeMetaData *> probe_value_names_;
+        std::unordered_map<std::string, const TSValueTypeMetaData *> probe_ts_names_;
+        struct ProbeName
+        {
+            bool        time_series{false};
+            std::string name{};
+        };
+        std::vector<ProbeName> probe_name_journal_;
 
         // Transformation cache (REF dereferencing): values are borrowed
         // pointers to metadata owned by other caches.

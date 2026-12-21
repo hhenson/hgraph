@@ -267,6 +267,22 @@ namespace hgraph
         };
         std::optional<DeferredCarrier> default_pattern{};
 
+        // ---- Input only ----
+        /**
+         * The resolver a native candidate's generated wiring resolves this
+         * input's target with (``ts_resolver<Schema>::resolve``), for an
+         * argument supplied at this position; null when the wiring resolves
+         * none. Matching runs it inside ``TypeRegistry::probe``, so a
+         * candidate whose target the registry would refuse steps aside
+         * before it wins, and a candidate that loses publishes no name
+         * (hgraph#2251, ``operators.rst``). Set by the native reflectors.
+         */
+        const TSValueTypeMetaData *(*target_resolver)(const ResolutionMap &){nullptr};
+        /** The wiring resolves the target for a supplied port, not only for
+            a scalar it lifts (false for a graph ``VarIn``, whose ports bind
+            as supplied). */
+        bool target_resolved_for_ports{true};
+
         [[nodiscard]] bool has_default() const noexcept
         {
             return default_value.has_value() || default_pattern.has_value();
@@ -1149,9 +1165,12 @@ namespace hgraph
             ParamPattern pp;
             if constexpr (static_node_detail::is_input_selector<P>::value)
             {
+                using schema = typename graph_wiring_detail::in_param_schema<P>::type;
                 pp.kind = ParamPattern::Kind::Input;
                 pp.name = std::string{P::field_name.sv()};
-                pp.ts = to_pattern<typename graph_wiring_detail::in_param_schema<P>::type>();
+                pp.ts = to_pattern<schema>();
+                // wiring_input_ref resolves it for a port and a scalar alike.
+                pp.target_resolver = &ts_resolver<schema>::resolve;
             }
             else if constexpr (static_node_detail::is_type_arg_selector<P>::value)
             {
@@ -1203,7 +1222,10 @@ namespace hgraph
                 pack.name = std::string{PackParam::field_name.sv()};
                 if constexpr (layout::pack_kind == graph_wiring_detail::node_collection_pack_kind::tsl)
                 {
-                    pack.ts = to_pattern<typename node_pack_schema<PackSchema>::element>();
+                    using element_schema = typename node_pack_schema<PackSchema>::element;
+                    pack.ts = to_pattern<element_schema>();
+                    // Each tail argument wires through wiring_input_ref at the element schema.
+                    pack.target_resolver = &ts_resolver<element_schema>::resolve;
                 }
                 else { pack.ts = TypePattern::var("__node_pack_member"); }
                 params.push_back(std::move(pack));
@@ -1269,6 +1291,13 @@ namespace hgraph
                 pp.kind = ParamPattern::Kind::Input;
                 pp.name = std::string{P::field_name.sv()};
                 pp.ts   = to_pattern<typename P::schema_type>();
+                // A tail scalar lifts at a concrete VarIn schema; a tail port
+                // binds as supplied.
+                if constexpr (schema_descriptor<typename P::schema_type>::is_concrete())
+                {
+                    pp.target_resolver           = &ts_resolver<typename P::schema_type>::resolve;
+                    pp.target_resolved_for_ports = false;
+                }
             }
             else if constexpr (operator_dispatch_detail::is_named_port<P>::value)
             {
@@ -1278,14 +1307,19 @@ namespace hgraph
                 // A named erased port (``NamedPort<"ts", void>``) takes the port as
                 // supplied under its public name, as ``Port<void>`` does unnamed.
                 if constexpr (std::is_void_v<S>) { pp.ts = TypePattern::var(std::string{"__erased_port_"} + std::to_string(I)); }
-                else { pp.ts = to_pattern<S>(); }
+                else
+                {
+                    pp.ts              = to_pattern<S>();
+                    pp.target_resolver = &ts_resolver<S>::resolve;  // make_graph_port_arg
+                }
             }
             else if constexpr (graph_wiring_detail::is_port<P>::value)
             {
                 pp.kind = ParamPattern::Kind::Input;
                 if constexpr (!std::is_void_v<typename port_schema<P>::type>)
                 {
-                    pp.ts = to_pattern<typename port_schema<P>::type>();
+                    pp.ts              = to_pattern<typename port_schema<P>::type>();
+                    pp.target_resolver = &ts_resolver<typename port_schema<P>::type>::resolve;  // make_graph_port_arg
                 }
                 else
                 {

@@ -422,11 +422,20 @@ namespace hgraph
                     // The provider must accept the source the generated
                     // resolver would build. A named source is never resolved
                     // here, which would register its name even for a vetoed
-                    // candidate: ts_pattern_probe answers with the schema
-                    // registered under that name, or an unpublished named
-                    // prototype of a fresh one.
+                    // candidate: ts_pattern_probe stages it in a registry
+                    // probe, which answers with the schema registered under
+                    // that name or an unpublished staged one, and refuses
+                    // what the registry would refuse at wiring.
                     if (!ts_pattern_constructible(*pattern.projected, map)) { return false; }
-                    const TSValueTypeMetaData *source = ts_pattern_probe(*pattern.projected, map);
+                    const TSValueTypeMetaData *source = nullptr;
+                    try
+                    {
+                        source = ts_pattern_probe(*pattern.projected, map);
+                    }
+                    catch (const std::invalid_argument &)
+                    {
+                        return false;  // the registry refuses the source the wiring would build
+                    }
                     return source == nullptr || pattern.project_value(source) != nullptr;
                 }
                 case ScalarPattern::Kind::UnknownTuple: return false;
@@ -474,11 +483,12 @@ namespace hgraph
             to, found without publishing a name, so a schema-projection
             provider can be asked to accept it. A pattern that interns no
             name is resolved (structure only). A named ``TSB`` keeps its
-            named identity through ``TypeRegistry::tsb_prototype``: the
-            schema registered under its name when that has exactly the
-            probed fields, otherwise an unpublished named prototype. A name
-            already registered with other fields is a conflict the wiring
-            reports (hgraph#2251). A generic or projected nominal ``TSB``,
+            named identity through ``tsb`` run inside ``TypeRegistry::probe``:
+            the schema registered under its name when that has exactly the
+            probed fields, otherwise an unpublished staged one. A name the
+            registry would refuse (registered with other fields, or a value
+            ``Bundle`` of other fields) throws its ``std::invalid_argument``
+            (hgraph#2251). A generic or projected nominal ``TSB``,
             whose name is not known without building its origin, is stood in
             for by the structural ``TSB`` of its fields. ``nullptr`` when a
             position cannot be built without publishing a name (a scalar
@@ -504,7 +514,8 @@ namespace hgraph
                     if (pattern.named_bundle && !pattern.nominal_projected && !generic_nominal_tsb(pattern) &&
                         !pattern.bundle_name.empty())
                     {
-                        return registry.tsb_prototype(pattern.bundle_name, fields);
+                        // Staged, not published; a refusal propagates.
+                        return registry.probe([&] { return registry.tsb(pattern.bundle_name, fields); });
                     }
                     return registry.un_named_tsb(fields);
                 }
@@ -791,8 +802,8 @@ namespace hgraph
             without publishing any name while the candidate is only being
             matched. A target that interns no name is resolved and checked
             exactly; one that does is checked field-wise. Whether the
-            wiring can then INTERN those names (a registry conflict) is not
-            predicted here (hgraph#2251). */
+            wiring can then INTERN those names is asked separately of the
+            registry, by ``input_targets_intern`` (hgraph#2251). */
         [[nodiscard]] bool scalar_lifts_as_const(const TypePattern &pattern,
                                                  const ValueTypeMetaData &value,
                                                  const ResolutionMap &map)
@@ -829,8 +840,19 @@ namespace hgraph
                 return 0;
             }
 
-            const auto *resolved = ts_pattern_resolve(pattern, map);
+            // Only compared, never wired: ask through a registration probe so
+            // a candidate that loses publishes no name, and a target the
+            // registry refuses ranks nothing here (hgraph#2251).
             TypeRegistry &registry = TypeRegistry::instance();
+            const TSValueTypeMetaData *resolved = nullptr;
+            try
+            {
+                resolved = registry.probe([&] { return ts_pattern_resolve(pattern, map); });
+            }
+            catch (const std::invalid_argument &)
+            {
+                return 0;
+            }
             const auto *expected = registry.dereference(resolved);
             const auto *actual = registry.dereference(concrete);
             if (expected == nullptr || actual == nullptr ||
@@ -1045,6 +1067,51 @@ namespace hgraph
             for (auto &filled_arg : filled) { out.args.push_back(std::move(*filled_arg)); }
             for (auto &arg : tail) { out.args.push_back(std::move(arg)); }
             return true;
+        }
+
+        /** Whether the registry would intern every input target the
+            candidate's generated wiring resolves, asked without publishing
+            a name (hgraph#2251). Each input's ``target_resolver`` runs, in
+            argument order, inside one ``TypeRegistry::probe``, so names one
+            input stages are seen by the next as at wiring. The registry
+            refusing a target (``std::invalid_argument``) makes the
+            candidate step aside. Any other failure is not a refusal - an
+            unbound variable, a registration the probe cannot stage - and
+            leaves the decision to the wiring, as before. */
+        [[nodiscard]] bool input_targets_intern(const OperatorImpl &impl, std::span<const WiringArg> args,
+                                                const ResolutionMap &map, std::string *why)
+        {
+            if (impl.params.empty() ||
+                std::ranges::none_of(impl.params, [](const ParamPattern &param) { return param.target_resolver != nullptr; }))
+            {
+                return true;
+            }
+            std::optional<std::string> refusal;
+            TypeRegistry &registry = TypeRegistry::instance();
+            registry.probe([&] {
+                for (std::size_t i = 0; i < args.size(); ++i)
+                {
+                    const ParamPattern &param = impl.params[std::min(i, impl.params.size() - 1)];
+                    if (param.kind != ParamPattern::Kind::Input || param.target_resolver == nullptr) { continue; }
+                    if (args[i].kind == WiringArg::Kind::TimeSeries && !param.target_resolved_for_ports) { continue; }
+                    try
+                    {
+                        static_cast<void>(param.target_resolver(map));
+                    }
+                    catch (const std::invalid_argument &error)
+                    {
+                        refusal = fmt::format("input {} target cannot be registered: {}", i, error.what());
+                        return;
+                    }
+                    catch (const std::exception &)
+                    {
+                        // Not a refusal; the wiring decides.
+                    }
+                }
+            });
+            if (!refusal.has_value()) { return true; }
+            if (why != nullptr) { *why = std::move(*refusal); }
+            return false;
         }
 
         bool try_match(const OperatorImpl &impl,
@@ -1575,6 +1642,8 @@ namespace hgraph
                 if (why != nullptr) { *why = "output type could not be resolved"; }
                 return false;
             }
+
+            if (!input_targets_intern(impl, args, map, why)) { return false; }
 
             for (const std::size_t i : pending_consts)
             {

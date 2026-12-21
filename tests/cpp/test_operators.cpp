@@ -2323,8 +2323,8 @@ TEST_CASE("operators: a losing auto-const candidate publishes no named TSB", "[o
 {
     // Matching asks whether the const would wire without interning the
     // candidate's named target, so a candidate that loses on a later input
-    // leaves the name free for a later call to win and wire. (Whether a name
-    // already registered with other fields can be interned is hgraph#2251.)
+    // leaves the name free for a later call to win and wire. (A name already
+    // registered with other fields is refused: hgraph#2251 tests below.)
     auto                      &registry = TypeRegistry::instance();
     constexpr std::string_view name     = "runtime_named_tsb_auto_const";
     const std::string          tsb_name{"Hgraph2242Foo"};
@@ -2975,7 +2975,7 @@ TEST_CASE("operators: a named projection source keeps its named identity", "[ope
 {
     // The provider sees the source the generated resolver builds: a named
     // TSB, fresh or registered. Probing a fresh name passes an unpublished
-    // named prototype, so a provider accepting only named sources selects
+    // staged named TSB, so a provider accepting only named sources selects
     // the narrow node and one accepting only structural sources steps aside,
     // exactly as wiring decides, and the rejected fresh name stays free.
     auto &registry = TypeRegistry::instance();
@@ -3006,7 +3006,7 @@ TEST_CASE("operators: a named projection source keeps its named identity", "[ope
 TEST_CASE("operators: a named projection source keeps its value Bundle identity", "[operators][hgraph#2242]")
 {
     // tsb(name, fields) pairs a named TSB with a named value Bundle, so the
-    // probe's prototype does too, without publishing either.
+    // probe's staged TSB does too, without publishing either.
     auto &registry = TypeRegistry::instance();
 
     SECTION("a provider that requires matching TSB and Bundle identities")
@@ -3033,6 +3033,25 @@ TEST_CASE("operators: a named projection source keeps its value Bundle identity"
     }
 }
 
+namespace
+{
+    /** What tsb(name, fields) answers inside a registration probe (hgraph#2251). */
+    const TSValueTypeMetaData *probe_tsb(std::string_view name,
+                                         const std::vector<std::pair<std::string, const TSValueTypeMetaData *>> &fields)
+    {
+        auto &registry = TypeRegistry::instance();
+        return registry.probe([&] { return registry.tsb(name, fields); });
+    }
+
+    /** What bundle(name, fields) answers inside a registration probe. */
+    const ValueTypeMetaData *probe_bundle(std::string_view name,
+                                          const std::vector<std::pair<std::string, const ValueTypeMetaData *>> &fields)
+    {
+        auto &registry = TypeRegistry::instance();
+        return registry.probe([&] { return registry.bundle(name, fields); });
+    }
+}  // namespace
+
 TEST_CASE("operators: a Bundle registered after a probe is the next probe's value schema",
           "[operators][hgraph#2242]")
 {
@@ -3043,7 +3062,7 @@ TEST_CASE("operators: a Bundle registered after a probe is the next probe's valu
     const std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields{{"a", ts_type<TS<Int>>()}};
     const std::vector<std::pair<std::string, const ValueTypeMetaData *>> value_fields{{"a", scalar_type<Int>()}};
 
-    const auto *before = registry.tsb_prototype("hgraph2242ProbedThenBundle", fields);
+    const auto *before = probe_tsb("hgraph2242ProbedThenBundle", fields);
     REQUIRE(before != nullptr);
     REQUIRE(before->value_schema != nullptr);
     CHECK(before->value_schema->is_named_bundle());
@@ -3051,7 +3070,7 @@ TEST_CASE("operators: a Bundle registered after a probe is the next probe's valu
     const auto *bundle = registry.bundle("hgraph2242ProbedThenBundle", value_fields);
     REQUIRE(bundle != nullptr);
     CHECK(bundle != before->value_schema);
-    const auto *after = registry.tsb_prototype("hgraph2242ProbedThenBundle", fields);
+    const auto *after = probe_tsb("hgraph2242ProbedThenBundle", fields);
     REQUIRE(after != nullptr);
     CHECK(after->value_schema == bundle);
     CHECK(registry.named_tsb("hgraph2242ProbedThenBundle") == nullptr);
@@ -3064,14 +3083,14 @@ TEST_CASE("operators: a Bundle registered after a probe is the next probe's valu
     constexpr fixed_string unprobed{"hgraph2242PublishedValueUnprobed"};
     register_named_projection_2242<probed, SourceIdentity::PublishedValue>();
     register_named_projection_2242<unprobed, SourceIdentity::PublishedValue>();
-    REQUIRE(registry.tsb_prototype("hgraph2242PublishedValueProbed", fields) != nullptr);
+    REQUIRE(probe_tsb("hgraph2242PublishedValueProbed", fields) != nullptr);
     REQUIRE(registry.bundle("hgraph2242PublishedValueProbed", value_fields) != nullptr);
     REQUIRE(registry.bundle("hgraph2242PublishedValueUnprobed", value_fields) != nullptr);
     CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<probed>>(values<Int>(3)), values<Int>(1));
     CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<unprobed>>(values<Int>(3)), values<Int>(1));
 }
 
-TEST_CASE("operators: a TSB prototype answers each alias of a Bundle with its own name",
+TEST_CASE("operators: a TSB probe answers each alias of a Bundle with its own name",
           "[operators][hgraph#2242]")
 {
     // One value Bundle registered under X and aliased as Y: tsb("Y", ...)
@@ -3082,8 +3101,8 @@ TEST_CASE("operators: a TSB prototype answers each alias of a Bundle with its ow
     const auto *value = registry.bundle("hgraph2242AliasX", {{"a", scalar_type<Int>()}});
     REQUIRE(value != nullptr);
     registry.register_value_type_alias("hgraph2242AliasY", value);
-    const auto *x = registry.tsb_prototype("hgraph2242AliasX", fields);
-    const auto *y = registry.tsb_prototype("hgraph2242AliasY", fields);
+    const auto *x = probe_tsb("hgraph2242AliasX", fields);
+    const auto *y = probe_tsb("hgraph2242AliasY", fields);
     REQUIRE(x != nullptr);
     REQUIRE(y != nullptr);
     CHECK(x != y);
@@ -3096,7 +3115,7 @@ TEST_CASE("operators: a TSB prototype answers each alias of a Bundle with its ow
     REQUIRE(real_y != nullptr);
     CHECK(std::string_view{real_y->bundle_name()} == "hgraph2242AliasY");
     CHECK(real_y->value_schema == value);
-    CHECK(registry.tsb_prototype("hgraph2242AliasY", fields) == real_y);
+    CHECK(probe_tsb("hgraph2242AliasY", fields) == real_y);
 }
 
 TEST_CASE("operators: probing an aliased source name does not change selection", "[operators][hgraph#2242]")
@@ -3115,7 +3134,7 @@ TEST_CASE("operators: probing an aliased source name does not change selection",
                                        registry.bundle("hgraph2242AliasProbedX", value_fields));
     registry.register_value_type_alias("hgraph2242AliasUnprobedY",
                                        registry.bundle("hgraph2242AliasUnprobedX", value_fields));
-    REQUIRE(registry.tsb_prototype("hgraph2242AliasProbedX", fields) != nullptr);
+    REQUIRE(probe_tsb("hgraph2242AliasProbedX", fields) != nullptr);
     CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<unprobed>>(values<Int>(3)), values<Int>(2));
     CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<probed>>(values<Int>(3)), values<Int>(2));
 
@@ -3125,7 +3144,7 @@ TEST_CASE("operators: probing an aliased source name does not change selection",
     register_named_projection_2242<inverted, SourceIdentity::DifferentNames>();
     registry.register_value_type_alias("hgraph2242AliasInvertedY",
                                        registry.bundle("hgraph2242AliasInvertedX", value_fields));
-    REQUIRE(registry.tsb_prototype("hgraph2242AliasInvertedX", fields) != nullptr);
+    REQUIRE(probe_tsb("hgraph2242AliasInvertedX", fields) != nullptr);
     CHECK_OUTPUT(eval_node<named_projection_ts_graph_2242<inverted>>(values<Int>(3)), values<Int>(1));
 }
 
@@ -3138,23 +3157,23 @@ TEST_CASE("operators: an unpublished probe leaves type realizations valid", "[op
     const auto generation = registry.bundle_hierarchy_generation();
     const auto first = TypeRealizationSnapshot::capture(registry);
     const auto first_type = first->type_for(base);
-    REQUIRE(registry.tsb_prototype("hgraph2242UnrelatedProbe", {{"a", ts_type<TS<Int>>()}}) != nullptr);
+    REQUIRE(probe_tsb("hgraph2242UnrelatedProbe", {{"a", ts_type<TS<Int>>()}}) != nullptr);
     CHECK(registry.bundle_hierarchy_generation() == generation);
     const auto second = TypeRealizationSnapshot::capture(registry);
     CHECK(second == first);
     CHECK(second->type_for(base) == first_type);
 }
 
-TEST_CASE("operators: a TSB prototype keeps its name without publishing it", "[operators][hgraph#2242]")
+TEST_CASE("operators: a probed TSB keeps its name without publishing it", "[operators][hgraph#2242]")
 {
     auto &registry = TypeRegistry::instance();
     const std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields{{"a", ts_type<TS<Int>>()}};
-    const auto *prototype = registry.tsb_prototype("hgraph2242Prototype", fields);
+    const auto *prototype = probe_tsb("hgraph2242Prototype", fields);
     REQUIRE(prototype != nullptr);
     CHECK(prototype->is_named_tsb());
     CHECK(std::string_view{prototype->bundle_name()} == "hgraph2242Prototype");
     CHECK(prototype->wrapped_un_named_tsb() == registry.un_named_tsb(fields));
-    CHECK(registry.tsb_prototype("hgraph2242Prototype", fields) == prototype);
+    CHECK(probe_tsb("hgraph2242Prototype", fields) == prototype);
     CHECK(registry.named_tsb("hgraph2242Prototype") == nullptr);
     CHECK(registry.named_bundle("hgraph2242Prototype") == nullptr);
     // Its value Bundle is an unpublished named prototype too.
@@ -3163,7 +3182,7 @@ TEST_CASE("operators: a TSB prototype keeps its name without publishing it", "[o
     CHECK(value->is_named_bundle());
     CHECK(value->name() == std::string_view{"hgraph2242Prototype"});
     CHECK(value->wrapped_un_named == registry.un_named_tsb(fields)->value_schema);
-    CHECK(registry.bundle_prototype("hgraph2242Prototype", {{"a", scalar_type<Int>()}}) == value);
+    CHECK(probe_bundle("hgraph2242Prototype", {{"a", scalar_type<Int>()}}) == value);
     const auto listed = registry.named_bundles();
     CHECK(std::ranges::find(listed, value) == listed.end());
     // Registering the name afterwards is unaffected, and the probe then
@@ -3173,8 +3192,8 @@ TEST_CASE("operators: a TSB prototype keeps its name without publishing it", "[o
     CHECK(registered != prototype);
     CHECK(registered->value_schema != value);
     CHECK(registry.named_bundle("hgraph2242Prototype") == registered->value_schema);
-    CHECK(registry.bundle_prototype("hgraph2242Prototype", {{"a", scalar_type<Int>()}}) == registered->value_schema);
-    CHECK(registry.tsb_prototype("hgraph2242Prototype", fields) == registered);
+    CHECK(probe_bundle("hgraph2242Prototype", {{"a", scalar_type<Int>()}}) == registered->value_schema);
+    CHECK(probe_tsb("hgraph2242Prototype", fields) == registered);
 }
 
 TEST_CASE("operators: a generic nominal TSB input lifts a matching nominal scalar", "[operators][hgraph#2242]")
@@ -3224,6 +3243,528 @@ TEST_CASE("operators: typed native packs refuse auto-const scalars their declare
         std::vector<WiringArg> args = pack_args(*value);
         CHECK_NOTHROW(wire_operator(wiring, "hgraph2242_set_varin", std::span<const WiringArg>{args}, false));
     }
+}
+
+namespace
+{
+    // hgraph#2251: a native candidate whose generated wiring would ask the
+    // registry to intern a name it refuses steps aside for the wider
+    // fallback (single_v_2242_fallback, which returns 2); a narrow node that
+    // wins returns 1. One operator per name, named after it, since a winning
+    // call registers the name.
+    template <fixed_string Name>
+    using Named2251TS = TSB<Name, Field<"a", TS<ScalarVar<"T">>>>;
+    template <fixed_string Name>
+    struct named_2251_ : Operator<Name, In<"v", TsVar<"S">>, Out<TS<Int>>>
+    {
+    };
+    template <fixed_string Name, bool Accept = true>
+    struct named_2251_node
+    {
+        static constexpr auto name = "named_2251_node";
+        static bool requires_(const ResolutionMap &) { return Accept; }
+        static void eval(In<"v", Named2251TS<Name>>, Out<TS<Int>> out) { out.set(Int{1}); }
+    };
+    template <fixed_string Name, bool Accept = true>
+    void register_named_2251()
+    {
+        register_overload<named_2251_<Name>, named_2251_node<Name, Accept>>();
+        register_overload<named_2251_<Name>, single_v_2242_fallback>();
+    }
+
+    // A named TSB nested in a named TSB, directly or through a structural wrapper.
+    template <fixed_string Outer, fixed_string Inner>
+    using Outer2251TS = TSB<Outer, Field<"inner", TSB<Inner, Field<"a", TS<ScalarVar<"T">>>>>>;
+    template <fixed_string Outer, fixed_string Inner>
+    using WrappedOuter2251TS =
+        TSB<Outer, Field<"inner", UnNamedTSB<Field<"sub", TSB<Inner, Field<"a", TS<ScalarVar<"T">>>>>>>>;
+    template <fixed_string Outer, typename Schema, bool Accept = true>
+    struct nested_2251_node
+    {
+        static constexpr auto name = "nested_2251_node";
+        static bool requires_(const ResolutionMap &) { return Accept; }
+        static void eval(In<"v", Schema>, Out<TS<Int>> out) { out.set(Int{1}); }
+    };
+    template <fixed_string Outer, typename Schema, bool Accept = true>
+    void register_nested_2251()
+    {
+        register_overload<named_2251_<Outer>, nested_2251_node<Outer, Schema, Accept>>();
+        register_overload<named_2251_<Outer>, single_v_2242_fallback>();
+    }
+
+#define HGRAPH_2251_SINGLE(op, label, node, input_schema)                                                            \
+    struct op : Operator<label, In<"v", TsVar<"S">>, Out<TS<Int>>>                                                   \
+    {                                                                                                                \
+    };                                                                                                               \
+    template <bool Accept = true>                                                                                    \
+    struct node                                                                                                      \
+    {                                                                                                                \
+        static constexpr auto name = #node;                                                                          \
+        static bool requires_(const ResolutionMap &) { return Accept; }                                              \
+        static void eval(In<"v", input_schema>, Out<TS<Int>> out) { out.set(Int{1}); }                               \
+    };
+    // Generic nominal inputs: an ordinary origin, one in the empty namespace,
+    // and a held projection.
+    template <typename A>
+    using Occupied2251 = NominalBundle<"tests.hgraph2251", "Occupied", false, BundleParents<>, BundleArguments<A>,
+                                       Field<"a", A>>;
+    using Occupied2251TS = NominalTSB<Occupied2251<ScalarVar<"T">>, Field<"a", TS<ScalarVar<"T">>>>;
+    HGRAPH_2251_SINGLE(occupied_2251_, "hgraph2251_occupied", occupied_2251_node, Occupied2251TS)
+    HGRAPH_2251_SINGLE(pair_box_2251_, "hgraph2251_pair_box", pair_box_2251_node, PairBox2242TS<"X">)
+    using Local2251 = NominalBundle<"", "Local2251", false, BundleParents<>, BundleArguments<ScalarVar<"T">>,
+                                    Field<"a", ScalarVar<"T">>>;
+    using Local2251TS = NominalTSB<Local2251, Field<"a", TS<ScalarVar<"T">>>>;
+    HGRAPH_2251_SINGLE(local_2251_, "hgraph2251_local", local_2251_node, Local2251TS)
+    using HeldBad2251 = NominalBundle<"tests.hgraph2251", "HeldBad", false, BundleParents<>,
+                                      BundleArguments<ScalarVar<"T">>, Field<"a", ScalarVar<"T">>>;
+    using HeldBad2251TS = NominalTSB<HeldNominalBundle<HeldBad2251, BundleParents<>, Field<"a", TS<ScalarVar<"T">>>>,
+                                     Field<"a", TS<ScalarVar<"T">>>>;
+    HGRAPH_2251_SINGLE(held_bad_2251_, "hgraph2251_held_bad", held_bad_2251_node, HeldBad2251TS)
+#undef HGRAPH_2251_SINGLE
+    template <typename Op, typename Node>
+    void register_single_2251()
+    {
+        register_overload<Op, Node>();
+        register_overload<Op, single_v_2242_fallback>();
+    }
+
+    // The same inputs given a TSB port {a: TS<Scalar>} rather than a scalar.
+    template <typename Op, typename Scalar>
+    struct port_2251_graph
+    {
+        static constexpr auto name = "port_2251_graph";
+        static Port<TS<Int>>  compose(Wiring &w, Port<TS<Scalar>> a)
+        {
+            return wire<Op>(w, stdlib::to_tsb<UnNamedTSB<Field<"a", TS<Scalar>>>>(w, a)).template as<TS<Int>>();
+        }
+    };
+
+    // An Args<> node pack and a concrete graph VarIn over a named element.
+    template <fixed_string Name>
+    struct named_pack_2251_ : Operator<Name, VarIn<"values", TsVar<"S">>, Out<TS<Int>>>
+    {
+    };
+    template <fixed_string Name>
+    struct named_pack_2251_node
+    {
+        static constexpr auto name = "named_pack_2251_node";
+        static void eval(In<"values", Args<Named2251TS<Name>>, InputValidity::Unchecked>, Out<TS<Int>> out)
+        {
+            out.set(Int{1});
+        }
+    };
+    struct named_pack_2251_fallback
+    {
+        static constexpr auto name = "named_pack_2251_fallback";
+        static void eval(In<"values", Args<TsVar<"S">>, InputValidity::Unchecked>, Out<TS<Int>> out) { out.set(Int{2}); }
+    };
+    template <fixed_string Name>
+    struct named_varin_2251_ : Operator<Name, VarIn<"values", TsVar<"S">>>
+    {
+    };
+    template <fixed_string Name>
+    struct named_varin_2251_concrete
+    {
+        static constexpr auto name = "named_varin_2251_concrete";
+        static void compose(Wiring &, VarIn<"values", TSB<Name, Field<"a", TS<Int>>>>) {}
+    };
+    struct named_varin_2251_generic
+    {
+        static constexpr auto name = "named_varin_2251_generic";
+        static void compose(Wiring &, VarIn<"values", TsVar<"S">>) {}
+    };
+
+    [[nodiscard]] Value bundle_2251(std::string_view field, const Value &value)
+    {
+        return auto_const_bundle_of(TypeRegistry::instance().un_named_bundle({{std::string{field}, value.schema()}}),
+                                    field, value);
+    }
+    using TSFields2251    = std::vector<std::pair<std::string, const TSValueTypeMetaData *>>;
+    using ValueFields2251 = std::vector<std::pair<std::string, const ValueTypeMetaData *>>;
+}  // namespace
+
+TEST_CASE("operators: a registration probe stages names without publishing them", "[operators][hgraph#2251]")
+{
+    auto            &registry = TypeRegistry::instance();
+    const TSFields2251 int_a{{"a", ts_type<TS<Int>>()}};
+    const TSFields2251 float_a{{"a", ts_type<TS<Float>>()}};
+
+    SECTION("a fresh name is staged, answered again, and left free")
+    {
+        const auto generation = registry.bundle_hierarchy_generation();
+        const auto *staged    = registry.probe([&] {
+            const auto *tsb = registry.tsb("hgraph2251Fresh", int_a);
+            // The rest of the probe sees the staged name, as wiring would.
+            CHECK(registry.named_tsb("hgraph2251Fresh") == tsb);
+            CHECK(registry.named_bundle("hgraph2251Fresh") == tsb->value_schema);
+            CHECK_THROWS_AS(registry.tsb("hgraph2251Fresh", float_a), std::invalid_argument);
+            return tsb;
+        });
+        REQUIRE(staged != nullptr);
+        CHECK(staged->is_named_tsb());
+        CHECK(std::string_view{staged->bundle_name()} == "hgraph2251Fresh");
+        CHECK(registry.named_tsb("hgraph2251Fresh") == nullptr);
+        CHECK(registry.named_bundle("hgraph2251Fresh") == nullptr);
+        CHECK(registry.value_type("hgraph2251Fresh") == nullptr);
+        CHECK(registry.bundle_hierarchy_generation() == generation);
+        const auto listed = registry.named_bundles();
+        CHECK(std::ranges::find(listed, staged->value_schema) == listed.end());
+        CHECK(probe_tsb("hgraph2251Fresh", int_a) == staged);
+        // The name is still free for any schema.
+        const auto *registered = registry.tsb("hgraph2251Fresh", float_a);
+        REQUIRE(registered != nullptr);
+        CHECK(registered != staged);
+        CHECK(probe_tsb("hgraph2251Fresh", float_a) == registered);
+    }
+    SECTION("a registered name answers with itself and refuses other fields")
+    {
+        const auto *registered = registry.tsb("hgraph2251Taken", int_a);
+        CHECK(probe_tsb("hgraph2251Taken", int_a) == registered);
+        CHECK_THROWS_AS(probe_tsb("hgraph2251Taken", float_a), std::invalid_argument);
+        CHECK(registry.named_tsb("hgraph2251Taken") == registered);
+    }
+    SECTION("a value Bundle of other fields refuses the TSB")
+    {
+        REQUIRE(registry.bundle("hgraph2251ValueOnly", ValueFields2251{{"a", scalar_type<Float>()}}) != nullptr);
+        CHECK_THROWS_AS(probe_tsb("hgraph2251ValueOnly", int_a), std::invalid_argument);
+        CHECK(registry.named_tsb("hgraph2251ValueOnly") == nullptr);
+    }
+    SECTION("a staged child is not linked under its published parent")
+    {
+        const auto *base = registry.bundle("tests.hgraph2251", "Base", {{"id", scalar_type<Int>()}}, {}, true);
+        REQUIRE(base != nullptr);
+        const auto generation = registry.bundle_hierarchy_generation();
+        const auto *child     = registry.probe([&] {
+            return registry.bundle("tests.hgraph2251", "Child", {{"id", scalar_type<Int>()}, {"n", scalar_type<Int>()}},
+                                   {base});
+        });
+        REQUIRE(child != nullptr);
+        CHECK(registry.value_is_a(child, base));
+        CHECK(registry.bundle_descendants(base, false).empty());
+        CHECK(registry.bundle_hierarchy_generation() == generation);
+        CHECK(registry.named_bundle("tests.hgraph2251::Child") == nullptr);
+        const auto *published = registry.bundle("tests.hgraph2251", "Child",
+                                                {{"id", scalar_type<Int>()}, {"n", scalar_type<Int>()}}, {base});
+        REQUIRE(published != nullptr);
+        CHECK(published != child);
+        CHECK(registry.bundle_descendants(base, false) == std::vector<const ValueTypeMetaData *>{published});
+    }
+    SECTION("a nested probe forgets only its own names")
+    {
+        registry.probe([&] {
+            REQUIRE(registry.tsb("hgraph2251Outer", int_a) != nullptr);
+            registry.probe([&] { REQUIRE(registry.tsb("hgraph2251Inner", int_a) != nullptr); });
+            CHECK(registry.named_tsb("hgraph2251Outer") != nullptr);
+            CHECK(registry.named_tsb("hgraph2251Inner") == nullptr);
+        });
+        CHECK(registry.named_tsb("hgraph2251Outer") == nullptr);
+    }
+    SECTION("a registration the probe cannot stage is not a refusal")
+    {
+        CHECK_THROWS_AS(registry.probe([&] { return registry.enum_type("hgraph2251Enum", {{"A", 1}}); }),
+                        RegistrationProbeUnsupported);
+        CHECK(registry.value_type("hgraph2251Enum") == nullptr);
+        CHECK(registry.enum_type("hgraph2251Enum", {{"A", 1}}) != nullptr);
+    }
+}
+
+TEST_CASE("operators: a named input name the registry refuses: a TSB registered with a REF field",
+          "[operators][hgraph#2251]")
+{
+    // Before hgraph#2251 the narrow node won selection here and then threw
+    // in its generated wiring; the scalar and the port both fall back now.
+    auto       &registry = TypeRegistry::instance();
+    const Value int_a    = bundle_2251("a", Value{Int{1}});
+
+    constexpr fixed_string name{"hgraph2251RefX"};
+    register_named_2251<name>();
+    REQUIRE(registry.tsb("hgraph2251RefX", {{"a", registry.ref(ts_type<TS<Int>>())}}) != nullptr);
+    CHECK_OUTPUT(eval_node<named_2251_<name>>(int_a), values<Int>(2));
+    CHECK_OUTPUT((eval_node<port_2251_graph<named_2251_<name>, Int>>(values<Int>(3))), values<Int>(2));
+}
+
+TEST_CASE("operators: a named input name the registry refuses: only a value Bundle of other fields registered",
+          "[operators][hgraph#2251]")
+{
+    auto       &registry = TypeRegistry::instance();
+    const Value int_a    = bundle_2251("a", Value{Int{1}});
+
+    constexpr fixed_string name{"hgraph2251ValueX"};
+    register_named_2251<name>();
+    REQUIRE(registry.bundle("hgraph2251ValueX", ValueFields2251{{"a", scalar_type<Float>()}}) != nullptr);
+    CHECK_OUTPUT(eval_node<named_2251_<name>>(int_a), values<Int>(2));
+    CHECK_OUTPUT((eval_node<port_2251_graph<named_2251_<name>, Int>>(values<Int>(3))), values<Int>(2));
+    CHECK(registry.named_tsb("hgraph2251ValueX") == nullptr);
+}
+
+TEST_CASE("operators: a named input name the registry refuses: a compatible registration still wires the narrow node",
+          "[operators][hgraph#2251]")
+{
+    auto       &registry = TypeRegistry::instance();
+    const Value int_a    = bundle_2251("a", Value{Int{1}});
+
+    constexpr fixed_string name{"hgraph2251GoodX"};
+    register_named_2251<name>();
+    const auto *registered = registry.tsb("hgraph2251GoodX", {{"a", ts_type<TS<Int>>()}});
+    CHECK_OUTPUT(eval_node<named_2251_<name>>(int_a), values<Int>(1));
+    CHECK_OUTPUT((eval_node<port_2251_graph<named_2251_<name>, Int>>(values<Int>(3))), values<Int>(1));
+    CHECK(registry.named_tsb("hgraph2251GoodX") == registered);
+}
+
+TEST_CASE("operators: a named input name the registry refuses: an unused name wires the narrow node, which registers it",
+          "[operators][hgraph#2251]")
+{
+    auto       &registry = TypeRegistry::instance();
+    const Value int_a    = bundle_2251("a", Value{Int{1}});
+
+    constexpr fixed_string name{"hgraph2251FreeX"};
+    register_named_2251<name>();
+    CHECK_OUTPUT(eval_node<named_2251_<name>>(int_a), values<Int>(1));
+    CHECK(registry.named_tsb("hgraph2251FreeX") != nullptr);
+}
+
+TEST_CASE("operators: a named input name the registry refuses: a losing candidate leaves the name free",
+          "[operators][hgraph#2251]")
+{
+    auto       &registry = TypeRegistry::instance();
+    const Value int_a    = bundle_2251("a", Value{Int{1}});
+
+    constexpr fixed_string name{"hgraph2251LosingX"};
+    register_named_2251<name, false>();
+    CHECK_OUTPUT(eval_node<named_2251_<name>>(int_a), values<Int>(2));
+    CHECK_OUTPUT((eval_node<port_2251_graph<named_2251_<name>, Int>>(values<Int>(3))), values<Int>(2));
+    CHECK(registry.named_tsb("hgraph2251LosingX") == nullptr);
+    CHECK(registry.named_bundle("hgraph2251LosingX") == nullptr);
+    CHECK(registry.tsb("hgraph2251LosingX", {{"a", ts_type<TS<Float>>()}}) != nullptr);
+}
+
+TEST_CASE("operators: nested input names the registry refuses: the outer value Bundle has other fields",
+          "[operators][hgraph#2251]")
+{
+    auto       &registry = TypeRegistry::instance();
+    const Value nested   = bundle_2251("inner", bundle_2251("a", Value{Int{1}}));
+    const Value wrapped  = bundle_2251("inner", bundle_2251("sub", bundle_2251("a", Value{Int{1}})));
+
+    constexpr fixed_string outer{"hgraph2251Outer"};
+    register_nested_2251<outer, Outer2251TS<outer, "hgraph2251Inner">>();
+    REQUIRE(registry.bundle("hgraph2251Outer", ValueFields2251{{"inner", scalar_type<Float>()}}) != nullptr);
+    CHECK_OUTPUT(eval_node<named_2251_<outer>>(nested), values<Int>(2));
+    // Wiring the narrow node would have registered the inner name first.
+    CHECK(registry.named_tsb("hgraph2251Inner") == nullptr);
+    CHECK(registry.named_bundle("hgraph2251Inner") == nullptr);
+}
+
+TEST_CASE("operators: nested input names the registry refuses: through a structural wrapper",
+          "[operators][hgraph#2251]")
+{
+    auto       &registry = TypeRegistry::instance();
+    const Value nested   = bundle_2251("inner", bundle_2251("a", Value{Int{1}}));
+    const Value wrapped  = bundle_2251("inner", bundle_2251("sub", bundle_2251("a", Value{Int{1}})));
+
+    constexpr fixed_string outer{"hgraph2251OuterB"};
+    register_nested_2251<outer, WrappedOuter2251TS<outer, "hgraph2251InnerB">>();
+    REQUIRE(registry.bundle("hgraph2251OuterB", ValueFields2251{{"inner", scalar_type<Float>()}}) != nullptr);
+    CHECK_OUTPUT(eval_node<named_2251_<outer>>(wrapped), values<Int>(2));
+    CHECK(registry.named_tsb("hgraph2251InnerB") == nullptr);
+}
+
+TEST_CASE("operators: nested input names the registry refuses: free names wire the narrow node",
+          "[operators][hgraph#2251]")
+{
+    auto       &registry = TypeRegistry::instance();
+    const Value nested   = bundle_2251("inner", bundle_2251("a", Value{Int{1}}));
+    const Value wrapped  = bundle_2251("inner", bundle_2251("sub", bundle_2251("a", Value{Int{1}})));
+
+    constexpr fixed_string outer{"hgraph2251OuterFree"};
+    register_nested_2251<outer, Outer2251TS<outer, "hgraph2251InnerFree">>();
+    CHECK_OUTPUT(eval_node<named_2251_<outer>>(nested), values<Int>(1));
+    CHECK(registry.named_tsb("hgraph2251InnerFree") != nullptr);
+    CHECK(registry.named_tsb("hgraph2251OuterFree") != nullptr);
+}
+
+TEST_CASE("operators: nested input names the registry refuses: a losing candidate leaves both names free",
+          "[operators][hgraph#2251]")
+{
+    auto       &registry = TypeRegistry::instance();
+    const Value nested   = bundle_2251("inner", bundle_2251("a", Value{Int{1}}));
+    const Value wrapped  = bundle_2251("inner", bundle_2251("sub", bundle_2251("a", Value{Int{1}})));
+
+    constexpr fixed_string outer{"hgraph2251OuterLosing"};
+    register_nested_2251<outer, Outer2251TS<outer, "hgraph2251InnerLosing">, false>();
+    CHECK_OUTPUT(eval_node<named_2251_<outer>>(nested), values<Int>(2));
+    CHECK(registry.named_tsb("hgraph2251InnerLosing") == nullptr);
+    CHECK(registry.named_bundle("hgraph2251InnerLosing") == nullptr);
+    CHECK(registry.named_tsb("hgraph2251OuterLosing") == nullptr);
+    CHECK(registry.named_bundle("hgraph2251OuterLosing") == nullptr);
+}
+
+TEST_CASE("operators: a generic instantiation the registry refuses: a PairBox instantiation registered as a TSB with a REF field",
+          "[operators][hgraph#2251]")
+{
+    auto       &registry = TypeRegistry::instance();
+    const Value int_a    = bundle_2251("a", Value{Int{1}});
+    const Value bool_a   = bundle_2251("a", Value{Bool{true}});
+    const auto  int_name = std::string{scalar_type<Int>()->name()};
+
+    register_single_2251<pair_box_2251_, pair_box_2251_node<>>();
+    const std::string name = fmt::format("tests.hgraph2242::PairBox[{}]", scalar_type<Bool>()->name());
+    REQUIRE(registry.tsb(name, {{"a", registry.ref(ts_type<TS<Bool>>())}}) != nullptr);
+    CHECK_OUTPUT(eval_node<pair_box_2251_>(bool_a), values<Int>(2));
+    CHECK_OUTPUT((eval_node<port_2251_graph<pair_box_2251_, Bool>>(values<Bool>(true))), values<Int>(2));
+}
+
+TEST_CASE("operators: a generic instantiation the registry refuses: an instantiation registered without its generic arguments",
+          "[operators][hgraph#2251]")
+{
+    auto       &registry = TypeRegistry::instance();
+    const Value int_a    = bundle_2251("a", Value{Int{1}});
+    const Value bool_a   = bundle_2251("a", Value{Bool{true}});
+    const auto  int_name = std::string{scalar_type<Int>()->name()};
+
+    register_single_2251<occupied_2251_, occupied_2251_node<>>();
+    REQUIRE(registry.tsb("tests.hgraph2251::Occupied[" + int_name + "]", {{"a", ts_type<TS<Int>>()}}) != nullptr);
+    CHECK_OUTPUT(eval_node<occupied_2251_>(int_a), values<Int>(2));
+    CHECK_OUTPUT((eval_node<port_2251_graph<occupied_2251_, Int>>(values<Int>(3))), values<Int>(2));
+}
+
+TEST_CASE("operators: a generic instantiation the registry refuses: an empty-namespace origin",
+          "[operators][hgraph#2251]")
+{
+    auto       &registry = TypeRegistry::instance();
+    const Value int_a    = bundle_2251("a", Value{Int{1}});
+    const Value bool_a   = bundle_2251("a", Value{Bool{true}});
+    const auto  int_name = std::string{scalar_type<Int>()->name()};
+
+    register_single_2251<local_2251_, local_2251_node<>>();
+    REQUIRE(registry.bundle("Local2251[" + int_name + "]", ValueFields2251{{"a", scalar_type<Float>()}}) != nullptr);
+    CHECK_OUTPUT(eval_node<local_2251_>(int_a), values<Int>(2));
+    CHECK_OUTPUT((eval_node<port_2251_graph<local_2251_, Int>>(values<Int>(3))), values<Int>(2));
+}
+
+TEST_CASE("operators: a generic instantiation the registry refuses: free instantiations wire the narrow node",
+          "[operators][hgraph#2251]")
+{
+    auto       &registry = TypeRegistry::instance();
+    const Value int_a    = bundle_2251("a", Value{Int{1}});
+    const Value bool_a   = bundle_2251("a", Value{Bool{true}});
+    const auto  int_name = std::string{scalar_type<Int>()->name()};
+
+    register_single_2251<occupied_2251_, occupied_2251_node<>>();
+    register_single_2251<local_2251_, local_2251_node<>>();
+    CHECK_OUTPUT(eval_node<occupied_2251_>(int_a), values<Int>(1));
+    CHECK_OUTPUT(eval_node<local_2251_>(int_a), values<Int>(1));
+    CHECK(registry.named_bundle("tests.hgraph2251::Occupied[" + int_name + "]") != nullptr);
+    CHECK(registry.named_bundle("Local2251[" + int_name + "]") != nullptr);
+}
+
+TEST_CASE("operators: a generic instantiation the registry refuses: a losing candidate leaves the instantiation free",
+          "[operators][hgraph#2251]")
+{
+    auto       &registry = TypeRegistry::instance();
+    const Value int_a    = bundle_2251("a", Value{Int{1}});
+    const Value bool_a   = bundle_2251("a", Value{Bool{true}});
+    const auto  int_name = std::string{scalar_type<Int>()->name()};
+
+    register_single_2251<occupied_2251_, occupied_2251_node<false>>();
+    CHECK_OUTPUT(eval_node<occupied_2251_>(int_a), values<Int>(2));
+    CHECK_OUTPUT((eval_node<port_2251_graph<occupied_2251_, Int>>(values<Int>(3))), values<Int>(2));
+    CHECK(registry.named_bundle("tests.hgraph2251::Occupied[" + int_name + "]") == nullptr);
+}
+
+TEST_CASE("operators: a projected origin the registry refuses: the ordinary origin is registered with other fields",
+          "[operators][hgraph#2251]")
+{
+    auto              &registry = TypeRegistry::instance();
+    const Value        int_a    = bundle_2251("a", Value{Int{1}});
+    const std::string  name     = fmt::format("tests.hgraph2251::HeldBad[{}]", scalar_type<Int>()->name());
+
+    register_single_2251<held_bad_2251_, held_bad_2251_node<>>();
+    REQUIRE(registry.bundle(name, ValueFields2251{{"a", scalar_type<Float>()}}) != nullptr);
+    CHECK_OUTPUT(eval_node<held_bad_2251_>(int_a), values<Int>(2));
+    CHECK_OUTPUT((eval_node<port_2251_graph<held_bad_2251_, Int>>(values<Int>(3))), values<Int>(2));
+}
+
+TEST_CASE("operators: a projected origin the registry refuses: a free origin wires the narrow node",
+          "[operators][hgraph#2251]")
+{
+    auto              &registry = TypeRegistry::instance();
+    const Value        int_a    = bundle_2251("a", Value{Int{1}});
+    const std::string  name     = fmt::format("tests.hgraph2251::HeldBad[{}]", scalar_type<Int>()->name());
+
+    register_single_2251<held_bad_2251_, held_bad_2251_node<>>();
+    CHECK_OUTPUT(eval_node<held_bad_2251_>(int_a), values<Int>(1));
+    CHECK(registry.named_bundle(name) != nullptr);
+}
+
+TEST_CASE("operators: a projected origin the registry refuses: a losing candidate leaves the origin free",
+          "[operators][hgraph#2251]")
+{
+    auto              &registry = TypeRegistry::instance();
+    const Value        int_a    = bundle_2251("a", Value{Int{1}});
+    const std::string  name     = fmt::format("tests.hgraph2251::HeldBad[{}]", scalar_type<Int>()->name());
+
+    register_single_2251<held_bad_2251_, held_bad_2251_node<false>>();
+    CHECK_OUTPUT(eval_node<held_bad_2251_>(int_a), values<Int>(2));
+    CHECK_OUTPUT((eval_node<port_2251_graph<held_bad_2251_, Int>>(values<Int>(3))), values<Int>(2));
+    CHECK(registry.named_bundle(name) == nullptr);
+    CHECK(registry.bundle(name, ValueFields2251{{"a", scalar_type<Float>()}}) != nullptr);
+}
+
+TEST_CASE("operators: a pack element name the registry refuses: an Args<> node pack", "[operators][hgraph#2251]")
+{
+    auto       &registry = TypeRegistry::instance();
+    const Value int_a    = bundle_2251("a", Value{Int{1}});
+
+    constexpr fixed_string name{"hgraph2251PackX"};
+    register_overload<named_pack_2251_<name>, named_pack_2251_node<name>>();
+    register_overload<named_pack_2251_<name>, named_pack_2251_fallback>();
+    REQUIRE(registry.tsb("hgraph2251PackX", {{"a", ts_type<TS<Float>>()}}) != nullptr);
+    CHECK_OUTPUT(eval_node<named_pack_2251_<name>>(int_a, int_a), values<Int>(2));
+}
+
+TEST_CASE("operators: a pack element name the registry refuses: an Args<> node pack over a free name",
+          "[operators][hgraph#2251]")
+{
+    const Value int_a    = bundle_2251("a", Value{Int{1}});
+
+    constexpr fixed_string name{"hgraph2251PackFree"};
+    register_overload<named_pack_2251_<name>, named_pack_2251_node<name>>();
+    register_overload<named_pack_2251_<name>, named_pack_2251_fallback>();
+    CHECK_OUTPUT(eval_node<named_pack_2251_<name>>(int_a, int_a), values<Int>(1));
+}
+
+TEST_CASE("operators: a pack element name the registry refuses: a concrete graph VarIn", "[operators][hgraph#2251]")
+{
+    auto       &registry = TypeRegistry::instance();
+    const Value int_a    = bundle_2251("a", Value{Int{1}});
+    const auto  args     = [&] { return std::vector<WiringArg>{auto_const_arg(int_a), auto_const_arg(int_a)}; };
+
+    constexpr fixed_string name{"hgraph2251VarInX"};
+    register_graph_overload<named_varin_2251_<name>, named_varin_2251_concrete<name>>();
+    register_graph_overload<named_varin_2251_<name>, named_varin_2251_generic>();
+    REQUIRE(registry.tsb("hgraph2251VarInX", {{"a", ts_type<TS<Float>>()}}) != nullptr);
+    const auto call = resolve_auto_const("hgraph2251VarInX", args());
+    REQUIRE(call.impl != nullptr);
+    CHECK(call.impl->label.find("named_varin_2251_generic") != std::string::npos);
+    Wiring                 wiring;
+    std::vector<WiringArg> wiring_args = args();
+    CHECK_NOTHROW(wire_operator(wiring, "hgraph2251VarInX", std::span<const WiringArg>{wiring_args}, false));
+}
+
+TEST_CASE("operators: a pack element name the registry refuses: a concrete graph VarIn over a free name",
+          "[operators][hgraph#2251]")
+{
+    auto       &registry = TypeRegistry::instance();
+    const Value int_a    = bundle_2251("a", Value{Int{1}});
+    const auto  args     = [&] { return std::vector<WiringArg>{auto_const_arg(int_a), auto_const_arg(int_a)}; };
+
+    constexpr fixed_string name{"hgraph2251VarInFree"};
+    register_graph_overload<named_varin_2251_<name>, named_varin_2251_concrete<name>>();
+    register_graph_overload<named_varin_2251_<name>, named_varin_2251_generic>();
+    const auto call = resolve_auto_const("hgraph2251VarInFree", args());
+    REQUIRE(call.impl != nullptr);
+    CHECK(call.impl->label.find("named_varin_2251_concrete") != std::string::npos);
+    CHECK(registry.named_tsb("hgraph2251VarInFree") == nullptr);
 }
 
 TEST_CASE("operators: sink operators return void and do not expose a null output port")
