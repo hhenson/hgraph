@@ -338,8 +338,11 @@ struct NestedGraphRuntimeStorage : GraphRuntimeBaseStorage {
   [[nodiscard]] NodeView parent_node() { return NodeView{parent_node_ptr}; }
 
   NodePtr parent_node_ptr{};
-  /** This graph's shape, so a parent's failure cleanup can reach the child
-      from its wake registration alone (hgraph#2252). */
+  /** This graph's shape, set once at construction. With the header's own
+      address it locates the graph's memory (nested_graph_memory), so code
+      holding only the header reaches the graph: a parent's failure cleanup
+      from a wake registration (hgraph#2252) and the root's retired-graph
+      expiry. The context is interned and outlives every instance. */
   const GraphRuntimeContext *runtime_context{nullptr};
   std::optional<ChildWakes::iterator> parent_wake{};
   // Retain the tree allocation across idle periods and same-cycle deliveries.
@@ -353,8 +356,6 @@ struct NestedGraphRuntimeStorage : GraphRuntimeBaseStorage {
   RootGraphRuntimeStorage *retired_root{nullptr};
   NestedGraphRuntimeStorage *retired_prev{nullptr};
   NestedGraphRuntimeStorage *retired_next{nullptr};
-  const GraphRuntimeContext *retired_context{nullptr};
-  void *retired_memory{nullptr};
   DateTime retired_at{MIN_DT};
 };
 
@@ -541,6 +542,12 @@ template <typename Header>
                                          const void *memory) {
   return *MemoryUtils::cast<Header>(
       MemoryUtils::advance(memory, context.layout.header_offset));
+}
+
+/** The memory of the graph whose header this is: the header lies at the
+    context's ``header_offset`` within it, and graph storage never moves. */
+[[nodiscard]] void *nested_graph_memory(NestedGraphRuntimeStorage &header) noexcept {
+  return static_cast<std::byte *>(static_cast<void *>(&header)) - header.runtime_context->layout.header_offset;
 }
 
 [[nodiscard]] void *graph_node_memory(const GraphRuntimeContext &context,
@@ -948,9 +955,7 @@ void retire_due_children(GraphRuntimeBaseStorage &state, GraphNodeSchedule &sche
     auto &child = *it->second;
     child.parent_wake.reset();
     child.detached_parent_wake = wakes.extract(it++);
-    auto *child_memory = static_cast<std::byte *>(static_cast<void *>(&child)) -
-                         child.runtime_context->layout.header_offset;
-    retire_failed_pass(*child.runtime_context, child, child_memory, now);
+    retire_failed_pass(*child.runtime_context, child, nested_graph_memory(child), now);
     const DateTime next = child.started && !child.stopping ? child.next_scheduled_time : MAX_DT;
     if (next == MAX_DT) { continue; }
     child.detached_parent_wake.key().second = next;
@@ -1287,9 +1292,10 @@ void expire_retired_nested_graphs(GraphPtr root_ptr) {
     state.retired_cursor = entry->retired_next;
     if (entry->retired_at < now) {
       unlink_retired(*entry);
-      for (const auto &[index, kind] : entry->retired_context->owned_outputs) {
-        auto output = edge_source_root(graph_node_view(*entry->retired_context, entry->retired_memory, index),
-                                       entry->retired_at, kind);
+      const auto &runtime = *entry->runtime_context;
+      void *memory = nested_graph_memory(*entry);
+      for (const auto &[index, kind] : runtime.owned_outputs) {
+        auto output = edge_source_root(graph_node_view(runtime, memory, index), entry->retired_at, kind);
         // Owned-tree invalidation also releases followers of forwarding
         // endpoints whose producers survived the stopped graph.
         detail::invalidate_owned_ts_data_tree(output.data_view().borrowed_ref());
@@ -1521,8 +1527,6 @@ void stop_impl(const void *context, const GraphView &graph,
       const auto engine = root.executor().engine_control();
       if (engine.valid() && !root.is_stopping() && state.retired_root == nullptr) {
           auto &root_state = graph_header<RootGraphRuntimeStorage>(graph_context(root.type().ops_ref().context), root.data());
-          state.retired_context = &runtime;
-          state.retired_memory  = graph.data();
           state.retired_at      = stop_time;
           state.retired_prev    = root_state.retired_tail;
           state.retired_next    = nullptr;

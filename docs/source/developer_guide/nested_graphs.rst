@@ -194,6 +194,11 @@ active/previous banks.
 Stopping a child also retires its owned endpoints logically. The root header
 keeps the nested graphs awaiting that expiry in an intrusive list threaded
 through their own headers, so a stop links one entry and allocates nothing.
+An entry is the header alone: the callback reaches the graph's nodes through
+the header's ``GraphRuntimeContext`` and the memory that context's
+``header_offset`` places the header in (see "A failed pass" below). Graph
+storage never moves while its header can be linked, and the interned context
+outlives every graph of its shape, so no second copy of either is kept.
 The first stop under a root in a cycle queues one cycle-boundary callback for
 the root; later stops in that cycle, and stops that land while the callback is
 already waiting, only join the list. The callback invalidates subscriptions in
@@ -894,8 +899,12 @@ Nothing in such a child runs, its state is untouched, it is neither stopped nor
 restarted, and its later alarms (including any it replaced or cancelled
 earlier) are exactly what remains. The graph's own next wake is rebuilt
 from those registrations, and the host then publishes it as after a normal
-pass. A nested header records its ``GraphRuntimeContext`` so the cleanup can
-reach a child graph from its wake registration alone. A node with no due child
+pass. A nested header records its ``GraphRuntimeContext`` once, at
+construction, so the cleanup can reach a child graph from its wake registration
+alone. The graph's memory is the header's address less the context's
+``header_offset`` (``nested_graph_memory`` in ``graph.cpp``). The retired-graph
+expiry uses the same pair, so it is the single record of where a nested graph
+lives. A node with no due child
 costs nothing, because its cached earliest child deadline lies after the failed
 time. Each due child costs one tree extraction and at most one reinsertion,
 plus one walk of its graph. The work is therefore one walk of each graph

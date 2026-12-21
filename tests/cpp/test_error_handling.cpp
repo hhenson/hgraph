@@ -1286,6 +1286,30 @@ namespace wake_2252
             return wire<stdlib::getitem_>(w, mapped, Int{7}).template as<TS<Int>>();
         }
     };
+
+    // DistantMapG with its keys as an input, so a test can remove and re-add
+    // the key of a child a failed pass skipped.
+    struct KeyedDistantMapG
+    {
+        static constexpr auto name = "wake_keyed_distant_map_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x, Port<TSS<Int>> keys)
+        {
+            auto price = wire<Quote>(w, x);
+            auto mapped = wire<stdlib::map_>(w, fn<DistantAlarm>(), x, price, arg<"__keys__">(keys))
+                              .template as<Prices>();
+            return wire<stdlib::getitem_>(w, mapped, Int{7}).template as<TS<Int>>();
+        }
+    };
+
+    struct CaptureKeyedDistantMapG
+    {
+        static constexpr auto name = "wake_capture_keyed_distant_map_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x, Port<TSS<Int>> keys)
+        {
+            auto result = try_except_<KeyedDistantMapG>(w, ErrorCaptureOptions{.canonical_errors = true}, x, keys);
+            return wire<Report>(w, result.template as<CanonicalResult>());
+        }
+    };
 }  // namespace wake_2252
 
 TEST_CASE("uncaught errors use the executor diagnostic policy")
@@ -1984,4 +2008,29 @@ TEST_CASE("error handling: repeated failed passes deliver a skipped map child's 
         CHECK(trace.starts == 1);
         CHECK(trace.stops == 1);
     }
+}
+
+TEST_CASE("error handling: a skipped child's registration retires with its key and its slot is reused (hgraph#2252)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using wake_2252::trace;
+
+    stdlib::register_standard_operators();
+    // A failure at 1us skips the map, and cleanup registers key 7's child
+    // again at its 50us deadline. Removing the key at 3us stops the child; the
+    // root expires the retired graph's outputs at the next cycle (4us), found
+    // from its header alone. Re-adding the key at 5us builds a new child in
+    // the same slot, whose own deadline (55us) is the only one delivered.
+    const auto x = values<Int>(2, 0, none, none, 3, 3);
+    const auto keys = values<Value>(set_delta<Int>({Int{7}}, {}), none, none, set_delta<Int>({}, {Int{7}}), none,
+                                    set_delta<Int>({Int{7}}, {}));
+    wake_2252::reset(1);
+    const auto result = eval_node<wake_2252::CaptureKeyedDistantMapG>(x, keys);
+    REQUIRE(result.size() == 56);
+    CHECK(result[1] == std::optional<Int>{-1});
+    CHECK(result[55] == std::optional<Int>{41});
+    CHECK(trace.reminder == std::vector<Int>{55});
+    CHECK(trace.starts == 2);
+    CHECK(trace.stops == 2);
 }
