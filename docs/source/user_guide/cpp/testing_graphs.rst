@@ -470,7 +470,7 @@ delta ``Value`` from ``set_delta``.
 
 By hand: ``wire<stdlib::replay_impl, TSS<T>>`` re-creates ticks from a delta ``Value``
 (remove then add); ``wire<stdlib::dense_record_impl>`` captures the per-tick delta; ``CHECK_OUTPUT`` renders each delta as
-``{added: {…}, removed: {…}}`` on mismatch. A constant set source is
+``{'added': {…}, 'removed': {…}}`` on mismatch. A constant set source is
 ``wire<stdlib::const_, TSS<T>>(w, stdlib::make_set<T>({values...}))``.
 
 List time-series (``TSL``) — recursive

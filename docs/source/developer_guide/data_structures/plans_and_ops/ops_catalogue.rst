@@ -250,9 +250,14 @@ argument** to every slot. Groups of slots:
    un-named bundle renders as the dictionary it stands for,
    ``{'a': 1, 'b': 'x'}``, wherever its text is produced: the value-layer
    bundle (``composite_value_to_string``), the borrowed time-series value and
-   delta (``indexed_to_string``) and the TSB input's value and delta
-   projections (``ts_input.cpp``). A detached copy therefore quotes its names
-   as its source does. The rule pins the field-name quoting only, not full text
+   delta (``indexed_to_string``), the TSB input's value and delta
+   projections (``ts_input.cpp``), and the borrowed ``TSS`` and ``TSD`` delta
+   bundles -- ``{'added': ..., 'removed': ...}`` and
+   ``{'removed': ..., 'modified': ...}`` -- of the slot-backed set and
+   dictionary (``ts_data_slot_ops.cpp``), the set and dictionary key adapters,
+   including the dictionary key-set delta (``key_adapter.cpp``), and the
+   dictionary proxy (``proxy.cpp``) (issue #2243). A detached copy therefore
+   quotes its names as its source does. The rule pins the field-name quoting only, not full text
    parity: a field that holds no value is written ``<null>`` by the borrowed
    formatter and ``<unset>`` by the value-layer one, so a partly populated
    bundle can read differently after detachment. A *named* bundle scalar keeps
