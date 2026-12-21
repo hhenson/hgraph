@@ -534,7 +534,14 @@ ValueView TSDataMutationView::delta_value(DateTime evaluation_time) const {
 }
 
 bool TSDataMutationView::modified(DateTime evaluation_time) const {
-  return modified(ops(), evaluation_time);
+  const auto &table = ops();
+  // A link keeps its withdrawal stamp for delivery but reads it as the view
+  // does: invalid and unmodified (TS-7, hgraph#2241).
+  if (table.is_target_link) {
+    require_active_mutation();
+    return view().modified(evaluation_time);
+  }
+  return modified(table, evaluation_time);
 }
 
 namespace {
@@ -544,15 +551,27 @@ void prepare_dict_generic_publication(TSDataMutationView &mutation,
   // Capture opening validity and reconcile the key-set projection before
   // generic stamping advances tracking_.last_modified_time, even when a delta
   // window is already open (e.g. after invalidate() or an absent-key erase()).
-  if (table.kind != TSTypeKind::TSD || table.is_target_link) {
+  // A set rolls its window too, and a stale mark joins a newer open window
+  // at that window's time instead of publishing a historical tick
+  // (hgraph#2241, hgraph#2245).
+  if (table.is_target_link) {
     return;
   }
-  const auto &dict_ops = static_cast<const TSDDataOps &>(table);
-  if (dict_ops.touch_impl == nullptr) {
-    return;
+  if (table.kind == TSTypeKind::TSD) {
+    const auto &dict_ops = static_cast<const TSDDataOps &>(table);
+    if (dict_ops.touch_impl == nullptr) {
+      return;
+    }
+    static_cast<void>(
+        dict_ops.touch_impl(dict_ops.context, mutation.mutable_data(), mutation_time));
+  } else if (table.kind == TSTypeKind::TSS) {
+    const auto &set_ops = static_cast<const TSSDataOps &>(table);
+    if (set_ops.touch_impl == nullptr) {
+      return;
+    }
+    static_cast<void>(
+        set_ops.touch_impl(set_ops.context, mutation.mutable_data(), mutation_time));
   }
-  static_cast<void>(
-      dict_ops.touch_impl(dict_ops.context, mutation.mutable_data(), mutation_time));
 }
 } // namespace
 
@@ -795,11 +814,16 @@ bool TSDataMutationView::invalidate() {
   if (auto *link = writing_link(view()); link != nullptr && link->target_output().bound()) {
     const auto target = writing_link_target(*link, mutation_time_);
     if (!target.begin_mutation(mutation_time_).invalidate()) { return false; }
-    // The target's withdrawal wakes its observers, this link among them,
-    // unless the evaluating node defers it. Record it on the link now, as
-    // that notification would (TS-7: the link reads invalid, unmodified).
-    const auto kind = target.data_view().ops().kind;
-    if (kind == TSTypeKind::TSD || kind == TSTypeKind::TSS) { link->record_target_modified(mutation_time_); }
+    // A published withdrawal wakes the target's observers, this link among
+    // them, unless the evaluating node defers it. Record it on the link now,
+    // as that notification would (TS-7: the link reads invalid, unmodified).
+    // A cancelled first write publishes nothing and has already rewound
+    // the link (TIME-7).
+    const auto &data = target.data_view();
+    const auto kind = data.ops().kind;
+    if ((kind == TSTypeKind::TSD || kind == TSTypeKind::TSS) && data.tracking().cleared_at(mutation_time_)) {
+      link->record_target_modified(mutation_time_);
+    }
     return true;
   }
   return invalidate_value(*this, RetainedHistory::Preserve);

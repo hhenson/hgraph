@@ -783,12 +783,10 @@ namespace hgraph::ts_data_plan_factory_detail
                         record_key_set_modified(delta_time_);
                     }
                 }
-                if (tracking_.last_modified_time != delta_time_)
-                {
-                    explicit_empty_tick_ = true;
-                    return true;
-                }
-                return false;
+                // The explicit publication survives later inverse edits even
+                // when the window is already stamped, as on a TSS.
+                explicit_empty_tick_ = true;
+                return tracking_.last_modified_time != delta_time_;
             }
 
             // An older write joins the open window even if a cancellation

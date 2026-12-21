@@ -2003,14 +2003,35 @@ struct ReplaySetWrites {
     }
     case 22: case 23: {
       // A generic mark publishes the window an inverse pair opened and
-      // cancelled. The writer reads the tick at once (hgraph#2241). The pair
-      // opens the window: a mark alone keeps the previous delta (hgraph#2245).
+      // cancelled. The writer reads the tick at once (hgraph#2241).
       REQUIRE(out.add(8));
       REQUIRE(out.remove(8));
       CHECK_FALSE(out.modified());
       auto mutation = out.base().begin_mutation(out.evaluation_time());
       if (step.value() == 22) { mutation.mark_modified(); }
       else { mutation.mark_empty_delta(); }
+      CHECK(out.modified());
+      CHECK(out.last_modified_time() == out.evaluation_time());
+      break;
+    }
+    case 26: case 27: {
+      // A generic mark at a new time opens a fresh, empty window. It never
+      // republishes the previous cycle's membership (hgraph#2245).
+      auto mutation = out.base().begin_mutation(out.evaluation_time());
+      if (step.value() == 26) { mutation.mark_modified(); }
+      else { mutation.mark_empty_delta(); }
+      CHECK(out.modified());
+      CHECK(std::ranges::empty(out.added()));
+      CHECK(std::ranges::empty(out.removed()));
+      break;
+    }
+    case 25: {
+      // A stale touch between inverse edits still publishes the window.
+      const auto stale_time = out.evaluation_time() - TimeDelta{1};
+      REQUIRE(out.last_modified_time() < stale_time);
+      REQUIRE(out.add(8));
+      out.begin_mutation(stale_time).touch();
+      REQUIRE(out.remove(8));
       CHECK(out.modified());
       CHECK(out.last_modified_time() == out.evaluation_time());
       break;
@@ -2073,6 +2094,17 @@ struct ReplayDictWrites {
       CHECK(out.last_modified_time() == now);
       CHECK(std::ranges::empty(out.added_keys()));
       CHECK(std::ranges::empty(out.removed_keys()));
+      break;
+    }
+    case 6: {
+      // A stale touch between inverse edits still publishes the window.
+      const auto stale_time = now - TimeDelta{1};
+      REQUIRE(out.last_modified_time() < stale_time);
+      out.set(8, Int{1});
+      out.begin_mutation(stale_time).touch();
+      REQUIRE(out.erase(8));
+      CHECK(out.modified());
+      CHECK(out.last_modified_time() == now);
       break;
     }
     }
@@ -2229,18 +2261,26 @@ TEST_CASE("collection publication: forwarded TSS and TSD generic writes keep the
   // touch on a forwarded collection publish what the direct output does,
   // and the writer reads the result before deferred delivery.
   stdlib::register_standard_operators();
-  const auto keys = values<Str>(Str{"a"}, none, none, none, none, none, none);
+  const auto keys = values<Str>(Str{"a"}, none, none, none, none, none, none, none, none);
 
-  const auto set_steps = values<Int>(1, 22, 23, 24, 1, none, 21);
+  const auto set_steps = values<Int>(1, 22, 23, 24, 1, none, 21, none, 25);
   const auto set_expected = values<Value>(set_delta<Int>({5}, {}), set_delta<Int>({}, {}), set_delta<Int>({}, {}),
-                                          none, set_delta<Int>({5}, {}), none, set_delta<Int>({}, {}));
+                                          none, set_delta<Int>({5}, {}), none, set_delta<Int>({}, {}), none,
+                                          set_delta<Int>({}, {}));
   CHECK_OUTPUT(eval_node<ReplaySetWrites>(set_steps), set_expected);
   CHECK_OUTPUT(eval_node<ForwardedSetWrites>(keys, set_steps), set_expected);
 
-  const auto dict_steps = values<Int>(1, 2, 3, 4, 1, none, 5);
+  const auto fresh_marks = values<Int>(1, 26, 1, 27);
+  const auto fresh_expected = values<Value>(set_delta<Int>({5}, {}), set_delta<Int>({}, {}), none,
+                                            set_delta<Int>({}, {}));
+  CHECK_OUTPUT(eval_node<ReplaySetWrites>(fresh_marks), fresh_expected);
+  CHECK_OUTPUT(eval_node<ForwardedSetWrites>(values<Str>(Str{"a"}, none, none, none), fresh_marks), fresh_expected);
+
+  const auto dict_steps = values<Int>(1, 2, 3, 4, 1, none, 5, none, 6);
   const auto dict_expected = values<Value>(dict_delta<Int, TS<Int>>({{1, 5}}), dict_delta<Int, TS<Int>>({}),
                                            dict_delta<Int, TS<Int>>({}), none,
-                                           dict_delta<Int, TS<Int>>({{1, 5}}), none, dict_delta<Int, TS<Int>>({}));
+                                           dict_delta<Int, TS<Int>>({{1, 5}}), none, dict_delta<Int, TS<Int>>({}),
+                                           none, dict_delta<Int, TS<Int>>({}));
   CHECK_OUTPUT(eval_node<ReplayDictWrites>(dict_steps), dict_expected);
   CHECK_OUTPUT(eval_node<ForwardedDictWrites>(keys, dict_steps), dict_expected);
 }
