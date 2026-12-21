@@ -945,6 +945,235 @@ namespace
     };
 }  // namespace
 
+// hgraph#2252: a captured failure that ends a pass before a nested child is
+// reached must retire the child's due alarm without running it and keep the
+// child's later alarm. The shapes follow the HGL reproducer in
+// hgl-compiler#2135: a reminder asks for tagged wakes at 1us and 3us on start,
+// and the price it reads fails at 1us in the enclosing captured graph.
+namespace wake_2252
+{
+    using namespace hgraph;
+
+    // Keep, replace or cancel the 3us wake on the first call; Only asks for
+    // the 3us wake alone.
+    enum class LaterWake { Keep, Replace, Cancel, Only };
+
+    struct Trace
+    {
+        std::vector<Int> reminder;   // the offset of every reminder handler call
+        std::vector<Int> sibling;    // the same for a scheduled sibling in the child
+        std::vector<Int> parent;     // the same for a scheduled node beside the child
+        int              starts{0};
+        int              stops{0};
+        DateTime         failure_at{MIN_ST + MIN_TD};
+        std::string      failure_node{"wake_quote"};
+    };
+
+    inline Trace trace;
+
+    inline void reset(int depth, DateTime failure_at = MIN_ST + MIN_TD)
+    {
+        trace = {};
+        trace.failure_at = failure_at;
+        // A failure inside an uncaptured nested_ is attributed to its host
+        // node, not to the node that raised it (hgraph#2253).
+        if (depth < 0) { trace.failure_node = "wake_fail_inside_g"; }
+    }
+
+    [[nodiscard]] inline Int offset_of(DateTime when) { return (when - MIN_ST) / MIN_TD; }
+
+    struct Quote
+    {
+        static constexpr auto name = "wake_quote";
+        static void eval(In<"x", TS<Int>> x, Out<TS<Int>> out)
+        {
+            if (x.value() == 0) { throw std::runtime_error("quote divides by zero"); }
+            out.set(12 / x.value());
+        }
+    };
+
+    template <LaterWake Later>
+    struct Reminder
+    {
+        static constexpr auto name = "wake_reminder";
+        static void start(NodeScheduler scheduler)
+        {
+            ++trace.starts;
+            if constexpr (Later != LaterWake::Only) { REQUIRE(scheduler.schedule(MIN_TD, std::string{"first"})); }
+            REQUIRE(scheduler.schedule(MIN_TD * 3, std::string{"next"}));
+        }
+
+        static void stop() { ++trace.stops; }
+
+        static void eval(In<"price", TS<Int>, InputValidity::Unchecked> price, NodeScheduler scheduler,
+                         State<Int> fired, Out<TS<Int>> out)
+        {
+            const auto at = offset_of(scheduler.now());
+            trace.reminder.push_back(at);
+            if (at == 0)
+            {
+                if constexpr (Later == LaterWake::Replace) { REQUIRE(scheduler.schedule(MIN_TD * 5, std::string{"next"})); }
+                if constexpr (Later == LaterWake::Cancel) { scheduler.un_schedule("next"); }
+            }
+            if (scheduler.is_scheduled_now())
+            {
+                // The state counts deliveries: a retried or restarted wake shows here.
+                fired.set(fired.get() + 1);
+                out.set(price.valid() ? price.value() * 10 + fired.get() : -100 - fired.get());
+            }
+        }
+    };
+
+    // Independent work beside the reminder, due at the failing time and later.
+    template <std::vector<Int> Trace::*Log>
+    struct Alarm
+    {
+        static constexpr auto name = "wake_alarm";
+        static void start(NodeScheduler scheduler)
+        {
+            REQUIRE(scheduler.schedule(MIN_TD));
+            REQUIRE(scheduler.schedule(MIN_TD * 2));
+        }
+
+        static void eval(In<"price", TS<Int>, InputValidity::Unchecked>, NodeScheduler scheduler)
+        {
+            if (scheduler.is_scheduled_now()) { (trace.*Log).push_back(offset_of(scheduler.now())); }
+        }
+    };
+
+    template <LaterWake Later, bool Independent>
+    struct ReminderG
+    {
+        static constexpr auto name = "wake_reminder_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> price)
+        {
+            if constexpr (Independent) { wire<Alarm<&Trace::sibling>>(w, price); }
+            return wire<Reminder<Later>>(w, price);
+        }
+    };
+
+    using Result = UnNamedTSB<Field<"exception", TS<NodeError>>, Field<"out", TS<Int>>>;
+
+    struct OutValue
+    {
+        static constexpr auto name = "wake_out_value";
+        static void eval(In<"r", Result, InputValidity::Unchecked> r, Out<TS<Int>> out)
+        {
+            auto field = r.template field<"out">();
+            if (field.valid() && field.modified()) { out.set(field.value()); }
+        }
+    };
+
+    struct MapKeys
+    {
+        static constexpr auto name = "wake_map_keys";
+        static Port<TSS<Int>> compose(Wiring &w)
+        {
+            return wire<stdlib::const_, TSS<Int>>(w, stdlib::make_set<Int>({Int{7}}));
+        }
+    };
+
+    // Depth counts the graphs between the failed graph and the reminder's:
+    // 1 is a capture around the reminder, 2 adds a nested_ inside it, and 3
+    // holds the reminder in one keyed map_ child instead.
+    template <LaterWake Later, bool Independent, int Depth>
+    struct ChildG
+    {
+        static constexpr auto name = "wake_child_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> price)
+        {
+            if constexpr (Depth == 0) { return ReminderG<Later, Independent>::compose(w, price); }
+            else if constexpr (Depth == 1)
+            {
+                return wire<OutValue>(w, try_except_<ReminderG<Later, Independent>>(w, price).template as<Result>());
+            }
+            else if constexpr (Depth == 2)
+            {
+                return nested_<ChildG<Later, Independent, Depth - 1>>(w, price);
+            }
+            else
+            {
+                auto mapped = wire<stdlib::map_>(w, fn<ReminderG<Later, Independent>>(), price,
+                                                 arg<"__keys__">(MapKeys::compose(w)))
+                                  .template as<TSD<Int, TS<Int>>>();
+                return wire<stdlib::getitem_>(w, mapped, Int{7}).template as<TS<Int>>();
+            }
+        }
+    };
+
+    // Depth -1: the price fails inside an uncaptured nested_ that also holds
+    // the reminder, so the failed pass ends in a graph below the capture.
+    template <LaterWake Later, bool Independent>
+    struct FailInsideG
+    {
+        static constexpr auto name = "wake_fail_inside_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            return ChildG<Later, Independent, 0>::compose(w, wire<Quote>(w, x));
+        }
+    };
+
+    // The graph the outer capture wraps. Depth 0 is the single-boundary control.
+    template <LaterWake Later, bool Independent, int Depth>
+    struct CapturedG
+    {
+        static constexpr auto name = "wake_captured_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            if constexpr (Depth < 0)
+            {
+                auto out = nested_<FailInsideG<Later, Independent>>(w, x);
+                // Ranked after the failed host, as the other depths rank it after the price.
+                if constexpr (Independent) { wire<Alarm<&Trace::parent>>(w, out); }
+                return out;
+            }
+            else
+            {
+                auto price = wire<Quote>(w, x);
+                if constexpr (Independent) { wire<Alarm<&Trace::parent>>(w, price); }
+                return ChildG<Later, Independent, Depth>::compose(w, price);
+            }
+        }
+    };
+
+    using CanonicalResult = UnNamedTSB<Field<"value", TS<Int>>, Field<"error", TS<CanonicalError>>>;
+
+    // Report the outer capture once per pass: -1 for the error, else the value.
+    struct Report
+    {
+        static constexpr auto name = "wake_report";
+        static void eval(In<"result", CanonicalResult, InputValidity::Unchecked> r, Out<TS<Int>> out)
+        {
+            auto value = r.field<"value">();
+            auto error = r.field<"error">();
+            if (error.modified())
+            {
+                const auto &diagnostic = error.value();
+                REQUIRE(diagnostic.context);
+                CAPTURE(diagnostic.context->node);
+                CHECK(diagnostic.message == "quote divides by zero");
+                CHECK(diagnostic.context->node.find(trace.failure_node) != std::string::npos);
+                CHECK(diagnostic.context->phase == "evaluate");
+                CHECK(diagnostic.context->evaluation_time == trace.failure_at);
+                out.set(Int{-1});
+            }
+            else if (value.modified()) { out.set(value.value()); }
+        }
+    };
+
+    template <LaterWake Later, bool Independent, int Depth>
+    struct OuterG
+    {
+        static constexpr auto name = "wake_outer_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            auto result = try_except_<CapturedG<Later, Independent, Depth>>(
+                w, ErrorCaptureOptions{.canonical_errors = true}, x);
+            return wire<Report>(w, result.template as<CanonicalResult>());
+        }
+    };
+}  // namespace wake_2252
+
 TEST_CASE("uncaught errors use the executor diagnostic policy")
 {
     using namespace hgraph;
@@ -1401,4 +1630,148 @@ TEST_CASE("try_except_ and nested_: forward a boundary TSD key-set projection as
                          set_delta<Str>({}, {"b"s}),
                          set_delta<Str>({"a"s}, {})));
     }
+}
+
+TEST_CASE("error handling: a captured failure keeps a skipped nested child's later wake (hgraph#2252)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using wake_2252::LaterWake;
+    using wake_2252::OuterG;
+    using wake_2252::trace;
+
+    stdlib::register_standard_operators();
+    const auto input = values<Int>(2, 0);
+    const auto run = [&]<LaterWake Later, bool Independent, int Depth>() {
+        wake_2252::reset(Depth);
+        const auto result = eval_node<OuterG<Later, Independent, Depth>>(input);
+        // The child is started once and kept: no retry, restart or extra stop.
+        CHECK(trace.starts == 1);
+        CHECK(trace.stops == 1);
+        return result;
+    };
+
+    // Depth 0 is the single-boundary control: the reminder sits in the
+    // failed graph itself. Depth 1 is the HGL two-boundary case and depth 2
+    // relays the deadline through one more enclosing graph. Depth -1 fails
+    // inside an uncaptured nested_ that also holds the reminder.
+    const auto keep = [&]<int Depth>() {
+        CAPTURE(Depth);
+        // The 1us alarm is retired without a call; the 3us alarm runs once
+        // with the last good price (6) and the first delivery count.
+        CHECK_OUTPUT((run.template operator()<LaterWake::Keep, false, Depth>()), values<Int>(none, -1, none, 61));
+        CHECK(trace.reminder == std::vector<Int>{0, 3});
+    };
+    keep.template operator()<-1>();
+    keep.template operator()<0>();
+    keep.template operator()<1>();
+    keep.template operator()<2>();
+    keep.template operator()<3>();
+
+    const auto independent = [&]<int Depth>() {
+        CAPTURE(Depth);
+        CHECK_OUTPUT((run.template operator()<LaterWake::Keep, true, Depth>()), values<Int>(none, -1, none, 61));
+        CHECK(trace.reminder == std::vector<Int>{0, 3});
+        // A scheduled sibling inside the child and a scheduled node beside
+        // it each lose only the alarm due on the failed pass.
+        CHECK(trace.sibling == std::vector<Int>{2});
+        CHECK(trace.parent == std::vector<Int>{2});
+    };
+    independent.template operator()<-1>();
+    independent.template operator()<0>();
+    independent.template operator()<1>();
+    independent.template operator()<2>();
+    independent.template operator()<3>();
+
+    const auto replaced = [&]<int Depth>() {
+        CAPTURE(Depth);
+        CHECK_OUTPUT((run.template operator()<LaterWake::Replace, false, Depth>()),
+                     values<Int>(none, -1, none, none, none, 61));
+        CHECK(trace.reminder == std::vector<Int>{0, 5});
+    };
+    replaced.template operator()<-1>();
+    replaced.template operator()<0>();
+    replaced.template operator()<1>();
+    replaced.template operator()<2>();
+    replaced.template operator()<3>();
+
+    const auto cancelled = [&]<int Depth>() {
+        CAPTURE(Depth);
+        // Nothing is left to wake: the run ends with the failed pass.
+        CHECK_OUTPUT((run.template operator()<LaterWake::Cancel, false, Depth>()), values<Int>(none, -1));
+        CHECK(trace.reminder == std::vector<Int>{0});
+    };
+    cancelled.template operator()<-1>();
+    cancelled.template operator()<0>();
+    cancelled.template operator()<1>();
+    cancelled.template operator()<2>();
+    cancelled.template operator()<3>();
+}
+
+TEST_CASE("error handling: a captured failure between a nested child's deadlines keeps both (hgraph#2252)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using wake_2252::LaterWake;
+    using wake_2252::OuterG;
+    using wake_2252::trace;
+
+    stdlib::register_standard_operators();
+    const auto between = [&]<int Depth>() {
+        CAPTURE(Depth);
+        wake_2252::reset(Depth, MIN_ST + MIN_TD * 2);
+        // The 1us wake runs before the failure, the 3us wake after it.
+        CHECK_OUTPUT((eval_node<OuterG<LaterWake::Keep, true, Depth>>(values<Int>(2, none, 0))),
+                     values<Int>(none, 61, -1, 62));
+        CHECK(trace.reminder == std::vector<Int>{0, 1, 3});
+        CHECK(trace.sibling == std::vector<Int>{1});
+        CHECK(trace.parent == std::vector<Int>{1});
+        CHECK(trace.starts == 1);
+        CHECK(trace.stops == 1);
+    };
+    between.template operator()<-1>();
+    between.template operator()<0>();
+    between.template operator()<1>();
+    between.template operator()<2>();
+    between.template operator()<3>();
+}
+
+TEST_CASE("error handling: a captured failure keeps a future-only wake and a coincident input (hgraph#2252)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using wake_2252::LaterWake;
+    using wake_2252::OuterG;
+    using wake_2252::trace;
+
+    stdlib::register_standard_operators();
+    const auto check = [&]<int Depth>() {
+        CAPTURE(Depth);
+        // Core #665's shape: the only wake is in the future when the first
+        // price fails, so nothing is due on the failed pass. The reminder
+        // runs once at 3us and sees no price. A map_ skipped on its first
+        // pass has created no child yet, so depth 3 has no reminder here.
+        if constexpr (Depth != 3)
+        {
+            wake_2252::reset(Depth, MIN_ST);
+            CHECK_OUTPUT((eval_node<OuterG<LaterWake::Only, false, Depth>>(values<Int>(0))),
+                         values<Int>(-1, none, none, -101));
+            CHECK(trace.reminder == std::vector<Int>{3});
+            CHECK(trace.starts == 1);
+            CHECK(trace.stops == 1);
+        }
+
+        // A new price at the later deadline: one call delivers both.
+        wake_2252::reset(Depth);
+        CHECK_OUTPUT((eval_node<OuterG<LaterWake::Keep, false, Depth>>(values<Int>(2, 0, none, 3))),
+                     values<Int>(none, -1, none, 41));
+        CHECK(trace.reminder == std::vector<Int>{0, 3});
+        CHECK(trace.starts == 1);
+        CHECK(trace.stops == 1);
+    };
+    check.template operator()<-1>();
+    check.template operator()<0>();
+    check.template operator()<1>();
+    check.template operator()<2>();
+    check.template operator()<3>();
 }

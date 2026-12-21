@@ -196,7 +196,11 @@ reusing the same storage and child-graph binding model").
   (Python parity) and the graph continues.
 - **Scheduling / lifecycle** delegate to the shared nested helpers
   (``single_nested_graph_bind_inputs`` / ``…_propagate_schedule``); start/stop
-  reuse the substrate (custom start/evaluate skip the forwarding bind).
+  reuse the substrate (custom start/evaluate skip the forwarding bind). After a
+  caught failure the child graph's ``finish_failed_evaluation`` retires the work
+  due on the failed pass in every node the pass did not reach, including nested
+  graphs at any depth below it, and keeps their later deadlines
+  (``nested_graphs.rst``, "A failed pass"; hgraph#2252).
 - **Interning.** Like ``nested_``: same ``G`` + equal inputs dedup; the child
   builder and its program-lifetime context are created on an intern miss.
 

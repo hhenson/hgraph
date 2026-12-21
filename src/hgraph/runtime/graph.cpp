@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -337,6 +338,9 @@ struct NestedGraphRuntimeStorage : GraphRuntimeBaseStorage {
   [[nodiscard]] NodeView parent_node() { return NodeView{parent_node_ptr}; }
 
   NodePtr parent_node_ptr{};
+  /** This graph's shape, so a parent's failure cleanup can reach the child
+      from its wake registration alone (hgraph#2252). */
+  const GraphRuntimeContext *runtime_context{nullptr};
   std::optional<ChildWakes::iterator> parent_wake{};
   // Retain the tree allocation across idle periods and same-cycle deliveries.
   ChildWakes::node_type detached_parent_wake{};
@@ -804,6 +808,9 @@ void construct_graph_storage(GraphTypeRef type, const GraphBuilder &builder,
 
   std::construct_at(&graph_header<Header>(context, memory));
   header_constructed = true;
+  if constexpr (std::is_same_v<Header, NestedGraphRuntimeStorage>) {
+    graph_header<Header>(context, memory).runtime_context = &context;
+  }
   std::forward<InitHeader>(init_header)(graph_header<Header>(context, memory));
 
   for (std::size_t index = 0; index < context.layout.node_count; ++index) {
@@ -918,10 +925,46 @@ NodeView failed_node_impl(const void *context, void *memory) noexcept {
              : NodeView{};
 }
 
-template <typename Storage>
-void finish_failed_evaluation_impl(const void *context, void *memory) noexcept {
-  const auto &runtime = graph_context(context);
-  auto &state = graph_header<Storage>(runtime, memory);
+void retire_failed_pass(const GraphRuntimeContext &runtime, GraphRuntimeBaseStorage &state, void *memory,
+                        DateTime now) noexcept;
+
+/** Retire the due children of a node that a failed pass did not finish
+    (hgraph#2252). Each child that was due at ``now`` gives up that work
+    without evaluating, then registers its next deadline with this graph
+    again, so a later wake of a child the pass never reached is kept. Each
+    re-registration lies after ``now``, which ends the loop: one tree
+    operation per due child. */
+void retire_due_children(GraphRuntimeBaseStorage &state, GraphNodeSchedule &schedule, std::size_t index,
+                         DateTime now) noexcept {
+  if (!state.child_wakes) { return; }
+  auto &wakes = *state.child_wakes;
+  for (auto it = wakes.lower_bound({index, MIN_DT});
+       it != wakes.end() && it->first.first == index && it->first.second <= now;
+       it = wakes.lower_bound({index, MIN_DT})) {
+    auto &child = *it->second;
+    child.parent_wake.reset();
+    child.detached_parent_wake = wakes.extract(it);
+    auto *child_memory = static_cast<std::byte *>(static_cast<void *>(&child)) -
+                         child.runtime_context->layout.header_offset;
+    retire_failed_pass(*child.runtime_context, child, child_memory, now);
+    const DateTime next = child.started && !child.stopping ? child.next_scheduled_time : MAX_DT;
+    if (next == MAX_DT) { continue; }
+    child.detached_parent_wake.key().second = next;
+    child.parent_wake = wakes.insert(std::move(child.detached_parent_wake));
+    // A keyed parent learns which child the later deadline belongs to.
+    if (child.child_schedule_observer != nullptr) {
+      child.child_schedule_observer(child.child_schedule_observer_context, next, false);
+    }
+  }
+  schedule.children = next_child_wake(state, index, MIN_DT);
+}
+
+/** End a pass at ``now`` that a failure stopped, in this graph and in every
+    nested graph it left with work due: nodes the pass never reached lose
+    their due alarms and notifications without running, keep their later
+    ones, and the graph's next wake is rebuilt from what remains. */
+void retire_failed_pass(const GraphRuntimeContext &runtime, GraphRuntimeBaseStorage &state, void *memory,
+                        DateTime now) noexcept {
   state.evaluation_cursor = 0;
   state.evaluation_failed = false;
   state.next_scheduled_time = MAX_DT;
@@ -929,14 +972,22 @@ void finish_failed_evaluation_impl(const void *context, void *memory) noexcept {
     auto &scheduled = graph_schedule(runtime, memory, index);
     auto node = graph_node_view(runtime, memory, index);
     if (node.has_scheduler()) {
-      NodeScheduler scheduler{node.scheduler_state(), nullptr, index, state.evaluation_time};
+      NodeScheduler scheduler{node.scheduler_state(), nullptr, index, now};
       scheduler.advance();
       scheduled.scheduler = scheduler.next_scheduled_time();
     }
-    consume_node_wake(state, scheduled, index);
+    if (scheduled.notification <= now) { scheduled.notification = MIN_DT; }
+    retire_due_children(state, scheduled, index, now);
     state.next_scheduled_time = std::min(state.next_scheduled_time,
-        next_node_wake(state, scheduled, index, state.evaluation_time + MIN_TD));
+        next_node_wake(state, scheduled, index, now + MIN_TD));
   }
+}
+
+template <typename Storage>
+void finish_failed_evaluation_impl(const void *context, void *memory) noexcept {
+  const auto &runtime = graph_context(context);
+  auto &state = graph_header<Storage>(runtime, memory);
+  retire_failed_pass(runtime, state, memory, state.evaluation_time);
 }
 
 template <typename Storage>

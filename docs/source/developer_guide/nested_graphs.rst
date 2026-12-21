@@ -875,6 +875,33 @@ deadline and the child's due-ness are re-checked. Current-cycle entries
 observed after the initial queue drain are discarded before the parent is
 re-armed, so they cannot hide a later deadline.
 
+**A failed pass** (hgraph#2252). A captured failure ends a pass before the
+nodes ranked after the failing one run, and those nodes may host nested graphs
+with work due in that cycle. The capturing host (``try_except_``, or ``map_``
+for a captured key) calls ``GraphView::finish_failed_evaluation`` on the graph
+it evaluated. That cleanup (``retire_failed_pass`` in ``graph.cpp``) handles
+each node in the graph in turn:
+
+- it advances the node's scheduler and clears its notification, so a due alarm
+  or input wake is retired without running the handler;
+- it takes every child registration of that node due by the failed time out of
+  the parent's ``child_wakes`` tree and applies the same cleanup to the child
+  graph, then to that child's own due children at every depth;
+- it registers each child again at the child's rebuilt next deadline, which is
+  always later than the failed time. A keyed parent is told through the child's
+  schedule observer.
+
+Nothing in such a child runs, its state is untouched, it is neither stopped nor
+restarted, and its later alarms (including any it replaced or cancelled
+earlier) are exactly what remains. The graph's own next wake is rebuilt
+from those registrations, and the host then publishes it as after a normal
+pass. A nested header records its ``GraphRuntimeContext`` so the cleanup can
+reach a child graph from its wake registration alone. The work is one tree
+operation per due child plus one walk of each graph reached, the same order as
+evaluating it. Before this, the cleanup detached a due child's registration
+without touching the child, so a child the pass never reached kept a stale due
+alarm and never advertised its later one: the run ended at the failed time.
+
 ``map_`` keeps a sparse list alongside each candidate/due-now bitmap and
 clears only the touched bits. It orders sparse candidates by stable slot;
 dense updates use bitmap enumeration instead of sorting. Ordinary broadcast
