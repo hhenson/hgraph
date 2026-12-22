@@ -46,6 +46,9 @@ namespace
     using CivilPredicateTSB = UnNamedTSB<Field<"timestamp", TS<CivilDateTime>>>;
     using BColumnTSB = UnNamedTSB<Field<"b", TS<Int>>>;
     using CColumnTSB = UnNamedTSB<Field<"c", TS<Int>>>;
+    using BCColumnsTSB = UnNamedTSB<Field<"b", TS<Int>>, Field<"c", TS<Int>>>;
+    using WideRow = Bundle<"tests.data_frame::WideRow", Field<"a", Int>,
+                           Field<"b", Int>, Field<"c", Int>>;
     using CSeriesColumnTSB = UnNamedTSB<Field<"c", TS<SeriesOf<Int>>>>;
     using FrameSeriesColumnsTSB =
         UnNamedTSB<Field<"a", TS<SeriesOf<Int>>>, Field<"b", TS<SeriesOf<Int>>>>;
@@ -585,6 +588,30 @@ namespace
             auto columns = stdlib::to_tsb<CColumnTSB>(w, c);
             return wire<stdlib::data_frame::with_columns,
                         TS<FrameOf<ProjectedRow>>>(w, ts, columns);
+        }
+    };
+
+    struct AddColumnsGraph
+    {
+        static constexpr auto name = "add_columns_graph";
+
+        static Port<TS<FrameOf<WideRow>>> compose(
+            Wiring &w, Port<TS<FrameOf<Row>>> ts, Port<TS<Int>> b, Port<TS<Int>> c)
+        {
+            auto columns = stdlib::to_tsb<BCColumnsTSB>(w, b, c);
+            return wire<stdlib::data_frame::with_columns, TS<FrameOf<WideRow>>>(w, ts, columns);
+        }
+    };
+
+    struct AddMetadataColumnsGraph
+    {
+        static constexpr auto name = "add_metadata_columns_graph";
+
+        static Port<TS<FrameOf<WideRow, FrameMeta>>> compose(
+            Wiring &w, Port<TS<FrameOf<Row, FrameMeta>>> ts, Port<TS<Int>> b, Port<TS<Int>> c)
+        {
+            auto columns = stdlib::to_tsb<BCColumnsTSB>(w, b, c);
+            return wire<stdlib::data_frame::with_columns, TS<FrameOf<WideRow, FrameMeta>>>(w, ts, columns);
         }
     };
 
@@ -1287,6 +1314,30 @@ TEST_CASE("data frame operators: with_columns replaces and projects through C++ 
     INFO("actual:\n" << series[0]->table->ToString()
                        << "\nexpected:\n" << (*series_expected)->ToString());
     CHECK(series[0]->table->Equals(**series_expected));
+}
+
+TEST_CASE("data frame operators: with_columns waits until every column is valid (hgraph#2348)")
+{
+    stdlib::register_standard_operators();
+    const auto check = [](const auto &result, std::size_t ticks_at) {
+        REQUIRE(result.size() == ticks_at + 1);
+        for (std::size_t index = 0; index < ticks_at; ++index) { CHECK_FALSE(result[index].has_value()); }
+        REQUIRE(result[ticks_at].has_value());
+        const auto expected = joined_frame({1, 2}, {8, 8}, {9, 9}).table->RenameColumns({"a", "b", "c"});
+        require_arrow(expected.status());
+        CHECK(result[ticks_at]->table->Equals(**expected));
+    };
+    const Frame plain = frame({1, 2}, {10, 20});
+    const Frame meta  = metadata_frame({1, 2}, {10, 20}, 7);
+
+    // The frame first, then the frame between the two columns.
+    check(eval_node<AddColumnsGraph>(values<Frame>(plain, none), values<Int>(8, none), values<Int>(none, 9)), 1);
+    check(eval_node<AddColumnsGraph>(values<Frame>(none, plain, none), values<Int>(8, none, none),
+                                     values<Int>(none, none, 9)), 2);
+    check(eval_node<AddMetadataColumnsGraph>(values<Frame>(meta, none), values<Int>(8, none),
+                                             values<Int>(none, 9)), 1);
+    check(eval_node<AddMetadataColumnsGraph>(values<Frame>(none, meta, none), values<Int>(8, none, none),
+                                             values<Int>(none, none, 9)), 2);
 }
 
 TEST_CASE("data frame operators: Frame column and row access use the declared row schema")

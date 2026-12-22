@@ -760,7 +760,7 @@ namespace hgraph::stdlib
         }
 
         static void eval(In<"ts", TS<FrameOf<ScalarVar<"R">>>> ts,
-                         In<"columns", TsVar<"C">> columns,
+                         In<"columns", TsVar<"C">, InputValidity::AllValid> columns,
                          Out<TS<FrameOf<ScalarVar<"O">>>> out)
         {
             auto &erased = const_cast<TSInputView &>(columns.base());
@@ -858,7 +858,7 @@ namespace hgraph::stdlib
                    columns->kind == TSTypeKind::TSB;
         }
         static void eval(In<"ts", TS<FrameOf<ScalarVar<"R">, ScalarVar<"M">>>> ts,
-                         In<"columns", TsVar<"C">> columns,
+                         In<"columns", TsVar<"C">, InputValidity::AllValid> columns,
                          Out<TS<FrameOf<ScalarVar<"O">, ScalarVar<"M">>>> out)
         {
             auto &erased = const_cast<TSInputView &>(columns.base());
