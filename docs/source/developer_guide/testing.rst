@@ -30,11 +30,17 @@ python-user-nodes" job of ``native-cpp.yml`` is the leg that builds it.
 C++ integration tier
 ~~~~~~~~~~~~~~~~~~~~
 
-Cases that start real worker processes and judge them against wall-clock
-deadlines build into ``hgraph_integration_tests``, not ``hgraph_unit_tests``.
-At present these are the ``spawn_`` process failures in
-``test_spawn_process_failures.cpp``: crash, hang, start and stop failure, and
-idle exit. CTest labels them ``integration``. An unfiltered ``ctest`` still runs
+Cases that start real worker processes, or reproduce a thread hang, and judge
+them against wall-clock deadlines build into ``hgraph_integration_tests``, not
+``hgraph_unit_tests``. At present these are:
+
+- the ``spawn_`` process failures in ``test_spawn_process_failures.cpp``: crash,
+  hang, start and stop failure, and idle exit; and
+- ``test_push_source_stop.cpp``: a push source stopped while a producer is
+  destroying a refused payload. Run it for a change to the push-source policies
+  or sender.
+
+CTest labels them ``integration``. An unfiltered ``ctest`` still runs
 them; ``ctest -LE integration`` leaves them out, and ``ctest -L integration``
 runs them alone, which is required for a change to ``spawn_``, the distributed
 transport or the worker host.
@@ -60,6 +66,17 @@ scalar type when a test needs to exercise unregistered-type behaviour.
    ``reset_all_registries()`` in ``hgraph/types/registry_reset.h`` — and the
    listener only delegates to it. Any new pointer-keyed registry must be added
    **there**, never as a second teardown sequence.
+
+Python integration tier
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Python cases that run real-time graphs in a subprocess under a deadline carry
+``@pytest.mark.integration``. In ``python/tests`` these are the push-source hang
+cases of ``test_push_source_queues.py``. The wheel matrix leaves them out.
+``release-wheels.yml`` runs them once per platform when ``tools/ci_path_gate.py``
+selects the ``core`` tier for the changed paths, and always for a release. The
+full local gate (``-m "not wip"``) includes them, and ``-m integration`` runs
+them alone.
 
 The graph unit-testing toolkit (design record)
 ----------------------------------------------

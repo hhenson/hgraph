@@ -15,7 +15,6 @@
 #include <chrono>
 #include <cstddef>
 #include <future>
-#include <latch>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -117,14 +116,11 @@ namespace
         std::optional<GraphExecutorValue> executor_{};
     };
 
-    /** Reports every copy of a payload, and can hold a payload's destructor. */
+    /** Records the thread of every copy of a payload. */
     struct PayloadProbe
     {
         std::mutex                   mutex{};
         std::vector<std::thread::id> copied_on{};
-        std::latch                   destroying{1};
-        std::latch                   release{1};
-        std::thread::id              held_thread{};
     };
 
     struct ProbedPayload
@@ -148,14 +144,6 @@ namespace
             id    = other.id;
             probe = std::exchange(other.probe, nullptr);
             return *this;
-        }
-        ~ProbedPayload()
-        {
-            if (probe != nullptr && probe->held_thread == std::this_thread::get_id())
-            {
-                probe->destroying.count_down();
-                probe->release.wait();
-            }
         }
 
         void record_copy() const
@@ -623,6 +611,18 @@ TEST_CASE("conflating push source gives each window sample its own cycle")
     CHECK(source.pending() == 0);
 }
 
+TEST_CASE("conflating push source merges a scalar sent with an empty window change")
+{
+    using Sampled = TSB<"ConflatedSampled", Field<"window", TSW<Int, 3, 1>>, Field<"last", TS<Int>>>;
+    ConflatingSource source{*ts_type<Sampled>()};
+
+    source.send(tsb_delta<Sampled>(window_delta<Int>(Int{1}), Int{10}));
+    source.send(tsb_delta<Sampled>(window_delta<Int>(std::nullopt), Int{11}));
+    CHECK(source.cycle() == tsb_delta<Sampled>(window_delta<Int>(Int{1}), Int{11}));
+    CHECK(source.pending() == 0);
+    CHECK_FALSE(source.wakes());
+}
+
 TEST_CASE("conflating push source never copies a payload on the sending thread")
 {
     auto       &registry = TypeRegistry::instance();
@@ -641,48 +641,4 @@ TEST_CASE("conflating push source never copies a payload on the sending thread")
         CHECK(source.cycle().has_value());
     }
     CHECK(std::ranges::count(probe.copied_on, sending_thread) == 0);
-}
-
-// Without the fix ``stop`` waits for a sender that is waiting for ``stop``, so
-// a regression here hangs rather than failing a check.
-TEST_CASE("stopping a push source does not wait for a refused payload to be destroyed")
-{
-    auto       &registry = TypeRegistry::instance();
-    const auto *ts       = registry.ts(registry.register_scalar<ProbedPayload>("ProbedPayload"));
-
-    PayloadProbe            queued;
-    PayloadProbe            refused;
-    PushSourceSender        sender;
-    PushSourceNodeExtension extension;
-    extension.on_start = [&](PushSourceSender started, const NodeView &, DateTime) {
-        sender = std::move(started);
-        REQUIRE(sender.try_send(ProbedPayload{1, queued}));  // the queue is now full
-    };
-    // The stop callback runs only once stop has finished waiting for senders.
-    extension.on_stop = [&](const NodeView &) { refused.release.count_down(); };
-
-    GraphBuilder builder;
-    builder.add_node(
-        make_push_source_node_with_view(*ts, make_push_source_queue_policy(*ts, 1), std::move(extension)));
-
-    const DateTime       start_time = hgraph::testing::wall_now();
-    GraphExecutorBuilder executor_builder;
-    executor_builder.graph_builder(std::move(builder))
-        .mode(GraphExecutorMode::RealTime)
-        .start_time(start_time)
-        .end_time(start_time + TimeDelta{1'000'000});
-    auto executor = executor_builder.make_executor();
-    auto graph    = executor.view().graph();
-    graph.start(start_time);
-
-    bool        accepted = true;
-    std::thread producer([&] {
-        refused.held_thread = std::this_thread::get_id();
-        accepted            = sender.try_send(ProbedPayload{2, refused});
-    });
-    refused.destroying.wait();
-    graph.stop(start_time);
-    producer.join();
-
-    CHECK_FALSE(accepted);
 }

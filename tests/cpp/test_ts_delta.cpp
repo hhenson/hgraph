@@ -1437,6 +1437,43 @@ TEST_CASE("ts_delta: a growing list truncated this cycle cannot grow back until 
   CHECK_FALSE(list.at(1).valid());
 }
 
+TEST_CASE("ts_delta: any growth into a tail truncated this cycle conflicts") {
+  using Growing = TSL<TS<Int>>;
+  const auto shrink = dynamic_list_delta<TS<Int>>({}, {}, 1);
+  const auto now_time = MIN_ST + MIN_TD;
+  TSOutput output{schema_descriptor<Growing>::ts_meta()};
+
+  SECTION("a position past the end grows the list without a size") {
+    apply_delta(output.view(MIN_ST), dynamic_list_delta<TS<Int>>({{0, 1}, {1, 2}, {2, 3}}, {}, 3).view());
+    auto now = output.view(now_time);
+    apply_delta(now, shrink.view());
+    CHECK(delta_conflicts(now, dynamic_list_delta<TS<Int>>({{2, 9}}).view()));
+  }
+
+  SECTION("the list ends the truncation at the length it started the cycle with") {
+    apply_delta(output.view(MIN_ST), dynamic_list_delta<TS<Int>>({{0, 1}}, {}, 1).view());
+    auto now = output.view(now_time);
+    const auto grow = dynamic_list_delta<TS<Int>>({{1, 2}}, {}, 3);
+    CHECK_FALSE(delta_conflicts(now, grow.view()));
+    apply_delta(now, grow.view());
+    apply_delta(now, shrink.view());
+    CHECK(delta_conflicts(now, dynamic_list_delta<TS<Int>>({{2, 9}}, {}, 3).view()));
+    CHECK_FALSE(delta_conflicts(now, dynamic_list_delta<TS<Int>>({{0, 9}}).view()));
+  }
+
+  auto next = output.view(now_time + MIN_TD);
+  const auto regrow = dynamic_list_delta<TS<Int>>({{2, 9}});
+  CHECK_FALSE(delta_conflicts(next, regrow.view()));
+  apply_delta(next, regrow.view());
+  const auto list = next.as_list();
+  REQUIRE(list.size() == 3);
+  CHECK_FALSE(list.at(1).valid());
+}
+
+TEST_CASE("ts_delta: asking an unbound output about conflicts is reported") {
+  CHECK_THROWS_AS(delta_conflicts(TSOutputView{}, Value{Int{1}}.view()), std::logic_error);
+}
+
 TEST_CASE("ts_delta: a delta conflicts through nested keys only where a window already ticked") {
   using Books = TSD<Int, TSD<Int, TSW<Int, 3, 1>>>;
   const auto sample = [](Int outer, Int inner, Int value) {

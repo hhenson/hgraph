@@ -490,6 +490,10 @@ not need the GIL to leave.  The sender keeps ownership of its value until the
 policy accepts it, and destroys a refused value only after the operation has
 left.
 
+Policy stop allocates nothing before it has refused new sends and woken the
+blocked ones.  A failed allocation there would leave a producer waiting on a
+queue that the graph is about to destroy.
+
 After step 1, both sender operations return ``false`` without accessing node
 storage.  ``valid()`` means the control is attached to a running, accepting
 policy, rather than merely holding a non-null historical pointer.  This is one

@@ -103,7 +103,8 @@ namespace hgraph
      * - growing a ``TSL`` truncated this cycle.
      *
      * The last two reuse the retained child, so anything the new delta leaves
-     * out would keep its value from before the removal. Reads only.
+     * out would keep its value from before the removal. Reads only. An unbound
+     * ``out`` is a logic error, as it is for ``apply_delta``.
      */
     [[nodiscard]] HGRAPH_EXPORT bool delta_conflicts(const TSOutputView &out, const ValueView &delta);
 

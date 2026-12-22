@@ -216,7 +216,7 @@ def test_conflated_window_keeps_every_sample():
 
 
 _PYTHON_PAYLOAD_GRAPH = textwrap.dedent("""
-    import datetime, sys, threading
+    import datetime, sys, threading, traceback
     from dataclasses import dataclass
     import hgraph as hg
     from hgraph import TS, graph
@@ -232,32 +232,41 @@ _PYTHON_PAYLOAD_GRAPH = textwrap.dedent("""
     case, payload = sys.argv[1:]
     tp, make = {"dataclass": (TS[Plain], Plain), "object": (TS[object], Opaque)}[payload]
     options, ticks = {"running": ({"conflate": True}, 2000), "stopping": ({"max_pending": 1}, 20)}[case]
-    workers = []
+    workers, errors, delivered = [], [], 0
 
     @hg.push_queue(tp, **options)
     def source(sender):
         def produce():
             i = 0
-            while sender(make(i)):
-                i += 1
+            try:
+                while sender(make(i)):
+                    i += 1
+            except BaseException:
+                errors.append(traceback.format_exc())
         for _ in range(4):
             workers.append(threading.Thread(target=produce, daemon=True))
             workers[-1].start()
 
     @hg.sink_node
-    def sink(ts: tp, api: hg.EvaluationEngineApi = None, state: hg.STATE = None):
-        state.n = getattr(state, "n", 0) + 1
-        if state.n >= ticks:
+    def sink(ts: tp, api: hg.EvaluationEngineApi = None):
+        global delivered
+        assert type(ts.value) is type(make(0))
+        delivered += 1
+        if delivered >= ticks:
             api.request_engine_stop()
 
     @graph
     def app():
         sink(source())
 
-    end = datetime.datetime.now(datetime.UTC).replace(tzinfo=None) + datetime.timedelta(seconds=10)
+    end = datetime.datetime.now(datetime.UTC).replace(tzinfo=None) + datetime.timedelta(seconds=60)
     hg.run_graph(app, end_time=end, run_mode=hg.EvaluationMode.REAL_TIME)
     for worker in workers:
         worker.join()
+    if errors:
+        sys.exit("a producer failed:\\n" + errors[0])
+    if delivered < ticks:
+        sys.exit(f"the graph delivered {delivered} of {ticks} ticks")
     print("finished")
 """)
 
@@ -267,7 +276,8 @@ _PYTHON_PAYLOAD_GRAPH = textwrap.dedent("""
 @pytest.mark.parametrize("case", ["running", "stopping"])
 def test_python_owned_payload_does_not_hang_the_process(case, payload):
     # A subprocess, because the hang keeps the GIL and no in-process check could report it.
-    # The limit is only reached by a hang: the graph itself ends within ten seconds.
+    # The limit is only reached by a hang: the graph ends once it has delivered its
+    # ticks, or after a minute, which the child reports as a failure.
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
     result = subprocess.run([sys.executable, "-c", _PYTHON_PAYLOAD_GRAPH, case, payload],
                             capture_output=True, text=True, env=env, timeout=120)

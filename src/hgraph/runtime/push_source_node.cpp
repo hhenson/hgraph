@@ -118,9 +118,7 @@ namespace hgraph
             void start(const PushSourcePolicyContext &context,
                        const TSValueTypeMetaData *burst_output_schema = nullptr)
             {
-                std::deque<Value> discarded;  // destroyed after the lock is released
-                std::lock_guard   lock{mutex};
-                discarded.swap(values);
+                std::lock_guard lock{mutex};
                 max_pending          = context.max_pending;
                 burst_element_binding = {};
                 burst_value_binding   = {};
@@ -137,7 +135,6 @@ namespace hgraph
 
             void stop()
             {
-                std::deque<Value> discarded;  // destroyed after the lock is released
                 {
                     std::lock_guard lock{mutex};
                     accepting = false;
@@ -147,6 +144,7 @@ namespace hgraph
                     consumer_thread = {};
                 }
                 capacity_available.notify_all();
+                discarded.clear();
             }
 
             [[nodiscard]] PushSourceSendResult try_send(
@@ -265,6 +263,10 @@ namespace hgraph
             mutable std::mutex      mutex{};
             std::condition_variable capacity_available{};
             std::deque<Value>       values{};
+            // Values stop destroys after unlocking. A member, because making a
+            // deque can allocate, and stop must not throw before it has refused
+            // new sends and woken the blocked ones. Otherwise always empty.
+            std::deque<Value>       discarded{};
             ValueTypeRef            burst_element_binding{};
             ValueTypeRef            burst_value_binding{};
             std::size_t             max_pending{0};
@@ -285,19 +287,19 @@ namespace hgraph
         {
             void start(const TSValueTypeMetaData &schema)
             {
-                std::deque<Value> discarded;  // destroyed after the lock is released
-                std::lock_guard   lock{mutex};
-                discarded.swap(pending);
+                std::lock_guard lock{mutex};
                 latest_only = schema.kind == TSTypeKind::TS;
                 accepting   = true;
             }
 
             void stop()
             {
-                std::deque<Value> discarded;  // destroyed after the lock is released
-                std::lock_guard   lock{mutex};
-                accepting = false;
-                discarded.swap(pending);
+                {
+                    std::lock_guard lock{mutex};
+                    accepting = false;
+                    batch.swap(pending);
+                }
+                batch.clear();
             }
 
             [[nodiscard]] PushSourceSendResult try_send(
@@ -334,7 +336,8 @@ namespace hgraph
              * already made this cycle. Returns true when any are left. */
             [[nodiscard]] bool emit_next(const TSOutputView &output)
             {
-                std::deque<Value> batch;
+                // Whatever a failed merge leaves here is dropped with the run.
+                auto drop_batch = UnwindCleanupGuard([this] { batch.clear(); });
                 {
                     std::lock_guard lock{mutex};
                     batch.swap(pending);
@@ -343,7 +346,7 @@ namespace hgraph
                 {
                     if (delta_conflicts(output, batch.front().view()))
                     {
-                        put_back(batch);
+                        put_back();
                         return true;
                     }
                     apply_delta(output, batch.front().view());
@@ -361,15 +364,23 @@ namespace hgraph
           private:
             /** Return unapplied deltas to the front, ahead of later arrivals.
              * Moves only the arrivals, so draining n deltas stays linear. */
-            void put_back(std::deque<Value> &batch)
+            void put_back()
             {
-                std::lock_guard lock{mutex};
-                for (Value &arrival : pending) { batch.push_back(std::move(arrival)); }
-                pending.swap(batch);
+                {
+                    std::lock_guard lock{mutex};
+                    for (Value &arrival : pending) { batch.push_back(std::move(arrival)); }
+                    pending.swap(batch);
+                }
+                batch.clear();  // only moved-from arrivals are left
             }
 
             mutable std::mutex mutex{};
             std::deque<Value>  pending{};
+            // The deltas being merged or discarded, outside the lock. Used only
+            // by the graph thread and empty between its calls. A member, because
+            // making a deque can allocate, and stop must not throw before it has
+            // refused new sends.
+            std::deque<Value>  batch{};
             bool               latest_only{false};
             bool               accepting{false};
         };
