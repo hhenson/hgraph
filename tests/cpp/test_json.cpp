@@ -561,3 +561,33 @@ TEST_CASE("json: every key type reads back the object key it writes")
 
     CHECK_THROWS_AS(from_json_string(registry.map(integer, integer), R"({"1x": 1})"), std::invalid_argument);
 }
+
+TEST_CASE("json: a surrogate pair is one character and half a pair is an error")
+{
+    const Str face{"\xF0\x9F\x98\x80"};  // U+1F600
+    CHECK(parse_json_value<Str>(R"("\ud83d\ude00")") == face);
+    CHECK(parse_json_value<Str>(R"("\uD83D\uDE00")") == face);
+    CHECK(parse_json_value<Str>("\"" + face + "\"") == face);
+    CHECK(parse_json_value<Str>(R"("\ud800\udc00\udbff\udfff")") == Str{"\xF0\x90\x80\x80\xF4\x8F\xBF\xBF"});
+    // Below U+10000 nothing changes, on either side of the surrogates.
+    CHECK(parse_json_value<Str>(R"("\u0041\u00e9\ud7ff\ue000\uffff")") ==
+          Str{"A\xC3\xA9\xED\x9F\xBF\xEE\x80\x80\xEF\xBF\xBF"});
+
+    for (const std::string_view text :
+         {R"("\ud83d")", R"("\ude00")", R"("\ude00\ud83d")", R"("\ud83d\ud83d")", R"("\ud83dx")", R"("\ud83d\n")",
+          R"("\ud83d\u0041")", R"("\ud83d\ude0")", R"("\ud83d\u)"})
+    {
+        CAPTURE(text);
+        CHECK_THROWS_AS(parse_json_value<Str>(text), std::invalid_argument);
+    }
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<Int>("int");
+    const auto *string = registry.register_scalar<Str>("str");
+    const Value map = from_json_string(registry.map(string, integer), R"({"\ud83d\ude00": 1})");
+    CHECK((*map.view().as_map().begin()).first.checked_as<Str>() == face);
+    const auto *bundle = registry.un_named_bundle({{"s", string}});
+    const Value read = from_json_string(bundle, R"({"zzz": "\ud83d\ude00", "s": "\ud83d\ude00"})");
+    CHECK(read.view().as_bundle().at("s").checked_as<Str>() == face);
+    CHECK_THROWS_AS(from_json_string(bundle, R"({"zzz": "\ud83d", "s": "a"})"), std::invalid_argument);
+}

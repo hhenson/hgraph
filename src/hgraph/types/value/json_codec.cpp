@@ -403,6 +403,23 @@ namespace hgraph
                 return false;
             }
 
+            /** The four hex digits of a ``\\u`` escape. */
+            [[nodiscard]] unsigned parse_hex4()
+            {
+                if (pos + 4 > text.size()) { fail("truncated \\u escape"); }
+                unsigned code = 0;
+                for (int i = 0; i < 4; ++i)
+                {
+                    const char h = text[pos++];
+                    code <<= 4;
+                    if (h >= '0' && h <= '9') { code += static_cast<unsigned>(h - '0'); }
+                    else if (h >= 'a' && h <= 'f') { code += static_cast<unsigned>(h - 'a' + 10); }
+                    else if (h >= 'A' && h <= 'F') { code += static_cast<unsigned>(h - 'A' + 10); }
+                    else { fail("bad \\u escape"); }
+                }
+                return code;
+            }
+
             [[nodiscard]] std::string parse_string()
             {
                 expect('"');
@@ -430,22 +447,31 @@ namespace hgraph
                         case 'r': result.push_back('\r'); break;
                         case 't': result.push_back('\t'); break;
                         case 'u': {
-                            if (pos + 4 > text.size()) { fail("truncated \\u escape"); }
-                            unsigned code = 0;
-                            for (int i = 0; i < 4; ++i)
+                            unsigned code = parse_hex4();
+                            // A character above U+FFFF is a high and a low
+                            // surrogate escape (RFC 8259, section 7). Half a
+                            // pair is no character and has no UTF-8 form.
+                            if (code >= 0xDC00 && code <= 0xDFFF) { fail("unpaired surrogate escape"); }
+                            if (code >= 0xD800 && code <= 0xDBFF)
                             {
-                                const char h = text[pos++];
-                                code <<= 4;
-                                if (h >= '0' && h <= '9') { code += static_cast<unsigned>(h - '0'); }
-                                else if (h >= 'a' && h <= 'f') { code += static_cast<unsigned>(h - 'a' + 10); }
-                                else if (h >= 'A' && h <= 'F') { code += static_cast<unsigned>(h - 'A' + 10); }
-                                else { fail("bad \\u escape"); }
+                                if (text.substr(pos, 2) != "\\u") { fail("unpaired surrogate escape"); }
+                                pos += 2;
+                                const unsigned low = parse_hex4();
+                                if (low < 0xDC00 || low > 0xDFFF) { fail("unpaired surrogate escape"); }
+                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
                             }
-                            // UTF-8 encode (BMP only; surrogate pairs are not combined).
+                            // UTF-8 encode.
                             if (code < 0x80) { result.push_back(static_cast<char>(code)); }
                             else if (code < 0x800)
                             {
                                 result.push_back(static_cast<char>(0xC0 | (code >> 6)));
+                                result.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                            }
+                            else if (code >= 0x10000)
+                            {
+                                result.push_back(static_cast<char>(0xF0 | (code >> 18)));
+                                result.push_back(static_cast<char>(0x80 | ((code >> 12) & 0x3F)));
+                                result.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
                                 result.push_back(static_cast<char>(0x80 | (code & 0x3F)));
                             }
                             else

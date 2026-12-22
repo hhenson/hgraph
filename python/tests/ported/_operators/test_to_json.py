@@ -454,3 +454,10 @@ def test_json_delta_removes_a_structured_key():
     text = eval_node(to_json[tp], ticks, delta=True)
     assert [list(json.loads(t).values()) for t in text] == [[5], [None]]
     assert eval_node(from_json[tp], text) == ticks
+
+
+def test_from_json_reads_what_json_dumps_writes_for_an_emoji():
+    text = json.dumps("\U0001f600")
+    assert text == '"\\ud83d\\ude00"'
+    assert eval_node(from_json[TS[str]], [text]) == ["\U0001f600"]
+    assert eval_node(from_json[TSD[str, TS[int]]], ["{" + text + ": 1}"]) == [{"\U0001f600": 1}]
