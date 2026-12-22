@@ -142,20 +142,39 @@ namespace hgraph::stdlib
             return result;
         }
 
+        /** Python's ``divmod`` for a non-zero float divisor: the floor of the
+            exact quotient, and the remainder paired with it.
+
+            ``floor(lhs / rhs)`` is not enough. The division rounds first, so
+            ``1.0 / 0.1`` is 10 although the exact quotient is just below it.
+            ``fmod`` is exact, so the quotient is taken from the remainder. */
+        [[nodiscard]] inline std::pair<Float, Float> floor_divmod_float(Float lhs, Float rhs)
+        {
+            Float remainder = std::fmod(lhs, rhs);
+            Float quotient  = (lhs - remainder) / rhs;
+            if (remainder == Float{0}) { remainder = std::copysign(Float{0}, rhs); }
+            else if ((remainder < Float{0}) != (rhs < Float{0}))
+            {
+                remainder += rhs;
+                quotient -= Float{1};
+            }
+            if (quotient == Float{0}) { return {std::copysign(Float{0}, lhs / rhs), remainder}; }
+            // The quotient is within rounding of a whole number: take the nearest.
+            Float whole = std::floor(quotient);
+            if (quotient - whole > Float{0.5}) { whole += Float{1}; }
+            return {whole, remainder};
+        }
+
         [[nodiscard]] inline Float floor_divide_float(Float lhs, Float rhs)
         {
             if (rhs == Float{0}) { throw std::domain_error("floordiv_: division by zero"); }
-            return std::floor(lhs / rhs);
+            return floor_divmod_float(lhs, rhs).first;
         }
 
         [[nodiscard]] inline Float modulo_float(Float lhs, Float rhs)
         {
             if (rhs == Float{0}) { throw std::domain_error("mod_: division by zero"); }
-            // Form the remainder directly: a quotient may overflow/underflow,
-            // and multiplying zero by an infinite divisor would produce NaN.
-            const Float remainder = std::fmod(lhs, rhs);
-            if (remainder == Float{0}) { return std::copysign(Float{0}, rhs); }
-            return (remainder < Float{0}) != (rhs < Float{0}) ? remainder + rhs : remainder;
+            return floor_divmod_float(lhs, rhs).second;
         }
 
         /** Shift semantics at and past the integer width.

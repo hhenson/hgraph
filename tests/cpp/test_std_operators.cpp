@@ -3883,6 +3883,39 @@ TEST_CASE("std operators: divmod_ returns quotient and remainder as a two-elemen
                  values<Value>(list_delta<TS<Float>>({{0, 2.0}, {1, 1.0}})));
 }
 
+TEST_CASE("std operators: float floor division takes the floor of the exact quotient")
+{
+    stdlib::register_standard_operators();
+    constexpr Float inf = std::numeric_limits<Float>::infinity();
+    struct Row
+    {
+        Float lhs, rhs, quotient, remainder;  // Python's divmod(lhs, rhs)
+    };
+    for (const Row &row : {Row{1.0, 0.1, 9.0, 0.09999999999999995}, Row{0.5, 0.1, 4.0, 0.09999999999999998},
+                           Row{1.0, 0.2, 4.0, 0.19999999999999996}, Row{-1.0, 0.1, -10.0, 5.551115123125783e-17},
+                           Row{1.0, -0.1, -10.0, -5.551115123125783e-17}, Row{-1.0, -0.1, 9.0, -0.09999999999999995},
+                           Row{5.0, inf, 0.0, 5.0}, Row{-5.0, inf, -1.0, inf}, Row{-7.5, 2.0, -4.0, 0.5}})
+    {
+        CAPTURE(row.lhs, row.rhs);
+        const auto lhs = values<Float>(row.lhs);
+        const auto rhs = values<Float>(row.rhs);
+        CHECK_OUTPUT(eval_node<stdlib::floordiv_>(lhs, rhs), values<Float>(row.quotient));
+        CHECK_OUTPUT(eval_node<stdlib::floordiv_>(lhs, rhs, stdlib::DivideByZero::Nan), values<Float>(row.quotient));
+        CHECK_OUTPUT(eval_node<stdlib::mod_>(lhs, rhs), values<Float>(row.remainder));
+        CHECK_OUTPUT(eval_node<stdlib::divmod_>(lhs, rhs),
+                     values<Value>(list_delta<TS<Float>>({{0, row.quotient}, {1, row.remainder}})));
+    }
+
+    // A mixed int and float pair uses the same arithmetic.
+    CHECK_OUTPUT(eval_node<stdlib::floordiv_>(values<Int>(1), values<Float>(0.1)), values<Float>(9.0));
+    CHECK_OUTPUT(eval_node<stdlib::floordiv_>(values<Int>(1), values<Float>(0.1), stdlib::DivideByZero::Nan),
+                 values<Float>(9.0));
+    CHECK_OUTPUT(eval_node<stdlib::divmod_>(values<Int>(1), values<Float>(0.1)),
+                 values<Value>(list_delta<TS<Float>>({{0, 9.0}, {1, 0.09999999999999995}})));
+    CHECK_OUTPUT(eval_node<stdlib::divmod_>(values<Float>(-5.5), values<Int>(2)),
+                 values<Value>(list_delta<TS<Float>>({{0, -3.0}, {1, 0.5}})));
+}
+
 TEST_CASE("std operators: pow_ preserves homogeneous integer results")
 {
     stdlib::register_standard_operators();
