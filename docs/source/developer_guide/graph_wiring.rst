@@ -252,7 +252,9 @@ there the tag covers the tagged member, which
 ``NodeTypeMetaData::passive_members`` records and ``activate_input_position``
 leaves out, and the member's tag is part of the node's key. A node that
 activates its own inputs in ``start`` must do so through
-``activate_input_position`` (``merge``). Marking every input passive throws
+``activate_input_position`` (``merge``). ``dmap_`` and ``spawn_`` drop the tag
+from the inputs of their own node: it forwards every tick to its workers, so
+one that did not wake it would be lost. Marking every input passive throws
 (the node could never fire). The motivating idiom is the feedback read —
 ``add_(ts, passive(fb()))`` — which lets a bound feedback loop quiesce
 instead of re-ticking forever.
