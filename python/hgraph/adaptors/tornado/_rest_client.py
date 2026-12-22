@@ -71,8 +71,8 @@ def rest_create(
         url=base_url,
         headers=frozendict({"Content-Type": "application/json"}),
         body=format_(
-            '{{ "id": "{}", "value": {} }}',
-            id_,
+            '{{ "id": {}, "value": {} }}',
+            to_json(id_),
             to_json(value),
         ),
     )

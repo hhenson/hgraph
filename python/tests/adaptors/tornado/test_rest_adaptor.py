@@ -16,6 +16,7 @@ from hgraph.adaptors.tornado._rest_handler import (
     _SingleRestRequest,
 )
 from hgraph.adaptors.tornado import (
+    _rest_client,
     HttpDeleteRequest,
     HttpGetRequest,
     HttpPostRequest,
@@ -924,3 +925,82 @@ def test_rest_client_helpers_round_trip_against_rest_handler(free_tcp_port):
     ]
     assert not any(key.startswith("http_client_adaptor://") for key in state.keys())
     assert not any(key.startswith("http_server_adaptor://") for key in state.keys())
+
+
+hg.TS[RestListResponse]
+
+
+@hg.graph
+def _convert_to_listed_ids(
+    ts: hg.TS[HttpResponse],
+) -> hg.TS[RestListResponse]:
+    return hg.convert[hg.TS[RestListResponse]](ts)
+
+
+# A quote, a backslash, control characters, and text that needs no escape.
+# Ids stay in the BMP: from_json cannot read a surrogate pair yet (#2316).
+_JSON_TEXT = ['no "x"', "c\\d", 'end\\', "two\nlines\t\x01", "é €", ""]
+
+
+@pytest.mark.parametrize("text", _JSON_TEXT)
+@pytest.mark.parametrize(
+    ("response", "converter"),
+    [
+        (
+            lambda text: RestListResponse(status=RestResultEnum.OK, ids=(text, "b")),
+            _convert_to_listed_ids,
+        ),
+        *(
+            (
+                lambda text, tp=tp: tp[MyCS](
+                    status=RestResultEnum.OK, id=text, value=MyCS(a=1, b=text)),
+                converter,
+            )
+            for tp, converter in (
+                (RestReadResponse, _convert_to_read_response),
+                (RestCreateResponse, _convert_to_create_response),
+                (RestUpdateResponse, _convert_to_update_response),
+            )
+        ),
+    ],
+    ids=["list", "read", "create", "update"],
+)
+def test_rest_ids_round_trip_through_json(response, converter, text):
+    expected = response(text)
+    (http_response,) = hg.eval_node(_convert_from_rest_response, [expected])
+    json.loads(http_response.body)
+    assert hg.eval_node(converter, [http_response]) == [expected]
+
+
+@pytest.mark.parametrize("text", [*_JSON_TEXT, "😀"])
+def test_rest_error_reason_is_a_json_string(text):
+    (http_response,) = hg.eval_node(
+        _convert_from_rest_response,
+        [RestReadResponse[MyCS](status=RestResultEnum.NOT_FOUND, reason=text)],
+    )
+    assert json.loads(http_response.body) == {"reason": text}
+    assert b"\\u" not in http_response.body or "\x01" in text  # plain UTF-8
+
+
+@pytest.mark.parametrize("text", _JSON_TEXT)
+def test_rest_create_sends_the_id_as_a_json_string(monkeypatch, text):
+    sent = []
+
+    @hg.compute_node
+    def http_client(request: hg.TS[HttpRequest]) -> hg.TS[HttpResponse]:
+        sent.append(request.value)
+        return HttpResponse(status_code=201, body=request.value.body.encode())
+
+    monkeypatch.setattr(_rest_client, "http_client_adaptor", http_client)
+
+    @hg.graph
+    def create(id_: hg.TS[str]) -> hg.TS[RestCreateResponse[MyCS]]:
+        return rest_create(URL, id_, hg.const(MyCS(a=1, b="b")))
+
+    assert hg.eval_node(create, [text]) == [RestCreateResponse[MyCS](
+        status=RestResultEnum.CREATED, id=text, value=MyCS(a=1, b="b"))]
+    (request,) = sent
+    assert json.loads(request.body) == {"id": text, "value": {"a": 1, "b": "b"}}
+    # hgraph's own server reads the same id.
+    assert hg.eval_node(_convert_to_request, [request]) == [
+        RestCreateRequest[MyCS](url=URL, id=text, value=MyCS(a=1, b="b"))]

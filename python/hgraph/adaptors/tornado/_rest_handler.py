@@ -526,6 +526,11 @@ def convert_to_rest_delete_response(
 REST_RESPONSE = TypeVar("REST_RESPONSE", bound=RestResponse)
 
 
+def _json_string(value) -> str:
+    # Not ASCII-escaped: the body is UTF-8.
+    return json.dumps(str(value), ensure_ascii=False)
+
+
 @compute_node(overloads=convert)
 def convert_from_rest_response(
     ts: TS[REST_RESPONSE],
@@ -533,13 +538,12 @@ def convert_from_rest_response(
 ) -> TS[HttpResponse]:
     value = ts.value
     if value.status not in (RestResultEnum.OK, RestResultEnum.CREATED):
-        body = f'{{ "reason": "{value.reason}" }}'.encode()
+        body = f'{{ "reason": {_json_string(value.reason)} }}'.encode()
     elif isinstance(value, RestListResponse):
-        values = (f'"{item}"' for item in value.ids)
-        body = f'[ {", ".join(values)} ]'.encode()
+        body = f'[ {", ".join(map(_json_string, value.ids))} ]'.encode()
     elif isinstance(value, (RestCreateResponse, RestUpdateResponse, RestReadResponse)):
         body = (
-            f'{{ "id": "{value.id}", "value": '
+            f'{{ "id": {_json_string(value.id)}, "value": '
             f'{to_json_builder(type(value.value))(value.value)} }}'
         ).encode()
     else:
