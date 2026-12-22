@@ -96,6 +96,7 @@ namespace hgraph
         const ValueTypeMetaData *(*project_value)(const TSValueTypeMetaData *){nullptr};
         std::optional<std::size_t> list_size{}; ///< absent: dynamic list, present: exact extent (including zero).
         bool                       optional_metadata{false}; ///< ``Frame``: the metadata (``children[1]``) may be absent.
+        bool                       tuples_only{false}; ///< a tuple kind that takes no array or list, which share its value kind.
 
         [[nodiscard]] static ScalarPattern var(std::string name,
                                                std::vector<const ValueTypeMetaData *> constraints = {},

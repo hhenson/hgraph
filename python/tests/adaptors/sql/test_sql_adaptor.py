@@ -324,6 +324,9 @@ def test_catalogue_publish_writes_each_dataset_with_its_own_scope(
     @hg.sink_node
     def stop(dataset: str, response: hg.TSB[hg.stream.Stream[hg.stream.Data[datetime]]],
              engine: hg.EvaluationEngineApi = None):
+        # A failed write is final: report it rather than wait for its reply.
+        if response.status.value in (StreamStatus.ERROR, StreamStatus.FATAL):
+            raise RuntimeError(f"{dataset}: {response.status_msg.value}")
         if response.status.value is StreamStatus.OK:
             replied.add(dataset)
             if len(replied) == 2:
@@ -460,6 +463,9 @@ def test_sql_batch_adaptor_keeps_unfiltered_options_apart(tmp_path):
         response: hg.TSB[hg.stream.Stream[hg.stream.Data[hg.Frame[_BatchRow]]]],
         engine: hg.EvaluationEngineApi = None,
     ):
+        # A failed query is final: report it rather than wait for its rows.
+        if response.status.value in (StreamStatus.ERROR, StreamStatus.FATAL):
+            raise RuntimeError(f"{name}: {response.status_msg.value}")
         if response.status.value is StreamStatus.OK:
             captured[name] = [
                 row["value"] for row in response["values"].value.to_pylist()]
@@ -564,6 +570,29 @@ def test_batch_sql_requests_that_cannot_be_compared_have_their_own_query():
     # The format comes from an option in ``filters``, the value from another.
     day = datetime(2026, 1, 1)
     assert _render_with_asof("select {asof:{symbol}}", day, day).keys() == {(1,), (2,)}
+
+
+def test_batch_sql_query_is_the_text_the_requests_were_compared_by():
+    """A value whose text changes is formatted once, as ``render`` would."""
+    class Named:
+        def __init__(self, *names):
+            self.names = iter(names)
+
+        def __format__(self, spec):
+            return next(self.names)
+
+        @property
+        def next(self):
+            return next(self.names)
+
+    for field in ("{asof}", "{asof.next}"):
+        query = f"select '{field}' {{{{x}}}} where {{symbol}}"
+        assert _render_with_asof(query, Named("A", "B")) == {
+            (1,): "select 'A' {x} where 'A'"}
+        assert _render_with_asof(query, Named("A", "B"), Named("A", "C")) == {
+            (1, 2): "select 'A' {x} where 'A', 'A'"}
+        assert _render_with_asof(query, Named("A", "B"), Named("B", "A")) == {
+            (1,): "select 'A' {x} where 'A'", (2,): "select 'B' {x} where 'A'"}
 
 
 def test_batch_sql_request_waits_for_its_own_scope():

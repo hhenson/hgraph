@@ -26,6 +26,9 @@ except ImportError as error:  # pragma: no cover - exercised without the wheel
         allow_module_level=True,
     )
 
+# Every test here serves on a real socket.
+pytestmark = pytest.mark.integration
+
 MAX_BODY = 1 << 20
 GOOD = b'{"name": "py", "count": 2}'
 DEEP = b'{"name": "py", "x": ' + b"[" * 200_000 + b"]" * 200_000 + b"}"
@@ -148,6 +151,15 @@ def _exchange(port, raw, *, half_close=False):
             connection.shutdown(socket.SHUT_WR)
         with connection.makefile("rb") as stream:
             return _read_answer(stream)
+
+
+def _raw_answer(port, raw):
+    """Send one raw request; return all that comes back until the server closes."""
+
+    with _connect(port) as connection:
+        connection.sendall(raw)
+        with connection.makefile("rb") as stream:
+            return stream.read()
 
 
 def _open_websocket(port, target):
@@ -297,6 +309,31 @@ def test_a_refused_head_request_has_no_body_and_keeps_the_connection():
             return refused, _read_answer(stream)
 
     assert _run(serve, "site", client) == ((400, b""), (200, b"ok"))
+
+
+def test_a_head_request_that_cannot_be_read_is_answered_without_a_body():
+    long = b"x" * 70_000
+    cases = {
+        "headers too large": (
+            _request(b"HEAD", b"/echo/a", headers=b"X-A: " + long + b"\r\n"), 431),
+        "target too large": (_request(b"HEAD", b"/echo/" + long), 431),
+        "too large": (_request(b"HEAD", b"/echo/a", length=MAX_BODY + 1), 413),
+        "bad length": (
+            b"HEAD /echo/a HTTP/1.1\r\nHost: x\r\nContent-Length: z\r\n\r\n", 400),
+        "bad version": (b"HEAD /echo/a HTTP/x\r\n\r\n", 400),
+    }
+
+    def client(port):
+        answers = {name: _raw_answer(port, raw) for name, (raw, _) in cases.items()}
+        return answers, _exchange(port, _request(b"POST", b"/echo/a", b"ok"))
+
+    answers, good = _run(_serve_compat, compat.compat_service_path(0), client)
+    found = {}
+    for name, answer in answers.items():
+        header, _, body = answer.partition(b"\r\n\r\n")
+        found[name] = int(header.split()[1]), body
+    assert found == {name: (status, b"") for name, (_, status) in cases.items()}
+    assert good == (200, b"ok")
 
 
 # Not JSON, not text, not an Order, and nested deeper than the native decoder

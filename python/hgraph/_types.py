@@ -2324,12 +2324,34 @@ def _observed_annotation(annotation):
     declares references, ``None`` where it declares none. A bundle of ``REF``
     fields has none either: its observed schema has a name of its own."""
     annotation = resolve_type_alias(annotation)
-    if isinstance(annotation, _GenericTsExpr) and annotation.is_ref:
-        return annotation.inner
+    if isinstance(annotation, _GenericTsExpr):
+        if annotation.is_ref:
+            return _observed_annotation(annotation.inner) or annotation.inner
+        child = None if annotation.child is None else _observed_annotation(annotation.child)
+        return None if child is None else annotation.around(child)
     if (isinstance(annotation, _TsExpr) and not annotation.handle.is_tsb
             and _hgraph.contains_ref(annotation.handle)):
         return _TsExpr(_hgraph.value_ts(annotation.handle), repr(annotation))
     return None
+
+
+def _declared_shape(annotation, observed):
+    """``observed``, the type a value consumer sees at a port, with the
+    references ``annotation`` declares put back in. For a declaration that
+    names no one type, as ``REF`` of a window of any size does."""
+    annotation = resolve_type_alias(annotation)
+    if isinstance(annotation, _TsExpr) and _hgraph.contains_ref(annotation.handle):
+        return annotation.handle
+    if isinstance(annotation, _GenericTsExpr):
+        if annotation.is_ref:
+            return _hgraph.ref_ts(_declared_shape(annotation.inner, observed))
+        if annotation.child is not None and observed.is_tsd:
+            return _hgraph.tsd(_hgraph.tsd_key_vt(observed),
+                               _declared_shape(annotation.child, _hgraph.tsd_element_ts(observed)))
+        if annotation.child is not None and observed.is_tsl:
+            return _hgraph.tsl(_declared_shape(annotation.child, _hgraph.tsl_element_ts(observed)),
+                               observed.fixed_size)
+    return observed
 
 
 def _type_pattern(ts):
@@ -2565,7 +2587,8 @@ def _may_observe_reference(annotation):
     annotation = resolve_type_alias(annotation)
     if isinstance(annotation, _TsExpr):
         return _hgraph.contains_ref(annotation.handle)
-    return isinstance(annotation, _GenericTsExpr) and annotation.accepted is None
+    return (isinstance(annotation, _GenericTsExpr)
+            and _hgraph.type_pattern_observes_reference(_type_pattern(annotation)))
 
 
 def _accepted_around(child, build):
@@ -2758,6 +2781,7 @@ class _TSDMeta(type):
                 variables=_type_variables_of((key, value)),
                 accepted=None if _may_observe_reference(value)
                 else lambda: _accepted_generic_dict(key, value),
+                child=value, around=lambda child: TSD[key, child],
             )
 
 
@@ -2942,6 +2966,7 @@ class _TSLMeta(type):
                 variables=_type_variables_of((element, size)),
                 accepted=None if _may_observe_reference(element) else lambda: _accepted_around(
                     element, lambda child: _hgraph.type_pattern_tsl(child, _size_pattern(size))),
+                child=element, around=lambda child: TSL[child, size],
             )
 
 
@@ -3616,10 +3641,11 @@ class _GenericTsExpr:
     sample values. ``is_ref``/``inner`` carry REF[TYPEVAR] structure so
     generic py nodes can resolve from actual arguments."""
 
-    __slots__ = ("label", "is_ref", "inner", "pattern", "variables", "accepted")
+    __slots__ = ("label", "is_ref", "inner", "pattern", "variables", "accepted",
+                 "child", "around")
 
     def __init__(self, label, is_ref=False, inner=None, pattern=None, variables=(),
-                 accepted=None):
+                 accepted=None, child=None, around=None):
         self.label = label
         self.is_ref = is_ref
         self.inner = inner
@@ -3628,6 +3654,10 @@ class _GenericTsExpr:
         # Builds what ``_accepted_pattern_of`` returns; ``None`` on a kind that
         # is never widened (``REF``, ``TSB``) and on a collection of one.
         self.accepted = accepted
+        # A collection's element annotation, and what builds the same
+        # collection of another one.
+        self.child = child
+        self.around = around
 
     def __repr__(self):
         return self.label

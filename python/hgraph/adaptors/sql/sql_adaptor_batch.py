@@ -167,27 +167,25 @@ def _format_names(field: str, spec: str) -> set[str]:
     return names
 
 
-def _fixed_text(source: BatchSqlDataSource, fixed: dict[str, object]) -> tuple[str, ...] | None:
-    """The text ``source.render`` puts in the query for the options outside
-    ``filters``, or ``None`` when that cannot be told from these options alone.
+def _query_parts(source: BatchSqlDataSource) -> list[tuple[str, str, bool]] | None:
+    """The query as ``(literal text, replacement field, filtered)`` parts, or
+    ``None`` when it cannot be put together from its fields.
 
-    Equal values are not enough to share a query, nor is equal ``str``: the
-    query decides what is read, as ``{asof:%Z}`` does.
+    That is a data source with its own ``render``, and a field that reads
+    options both inside and outside ``filters``.
     """
     if type(source).render is not BatchSqlDataSource.render:
         return None
-    text = []
-    for _, field, spec, conversion in string.Formatter().parse(source.query):
-        if field is None:
-            continue
-        names = _format_names(field, spec)
-        if names.isdisjoint(source.filters):
-            text.append("".join((
-                "{", field, f"!{conversion}" if conversion else "",
-                f":{spec}" if spec else "", "}")).format(**fixed))
-        elif not names.issubset(source.filters):
+    parts = []
+    for literal, field, spec, conversion in string.Formatter().parse(source.query):
+        names = set() if field is None else _format_names(field, spec)
+        filtered = not names.isdisjoint(source.filters)
+        if filtered and not names.issubset(source.filters):
             return None
-    return tuple(text)
+        parts.append((literal, "" if field is None else "".join((
+            "{", field, f"!{conversion}" if conversion else "",
+            f":{spec}" if spec else "", "}")), filtered))
+    return parts
 
 
 @compute_node(active=("scopes", "options"))
@@ -200,9 +198,13 @@ def render_batch_query(
 
     Only the columns in ``filters`` can separate the rows again afterwards, so
     requests share a query only if every other option puts the same text in it.
-    A request whose text cannot be compared gets a query of its own.
+    Equal values are not enough, nor is equal ``str``: the query decides what is
+    read, as ``{asof:%Z}`` does. An option is formatted once and the query is
+    built from that text, since formatting again can give another. A request
+    whose text cannot be compared gets a query of its own.
     """
     source = ds.value
+    parts = _query_parts(source)
     # A request can get its scope after its options: the two are throttled apart.
     changed = dict.fromkeys((*options.modified_keys(), *scopes.added_keys()))
     requests = {
@@ -227,17 +229,18 @@ def render_batch_query(
             if name not in source.filters
         }
         # A missing value is reported for its own request, never rendered.
-        text = (None if any(value is None for value in fixed.values())
-                else _fixed_text(source, fixed))
+        text = (None if parts is None or any(value is None for value in fixed.values())
+                else tuple(field.format(**fixed)
+                           for _, field, filtered in parts if not filtered))
         group = (
             request_id if text is None else text,
             frozenset((name, id(item)) for name, item in scope.items()
                       if name in source.filters),
         )
-        groups.setdefault(group, (scope, fixed, []))[2].append(request_id)
+        groups.setdefault(group, (scope, fixed, text, []))[3].append(request_id)
 
     queries = {}
-    for scope, adjusted, request_ids in groups.values():
+    for scope, adjusted, text, request_ids in groups.values():
         for name, item in scope.items():
             if name in source.filters:
                 values = [requests[request_id][1][name]
@@ -251,7 +254,14 @@ def render_batch_query(
                 {request_id: requests[request_id][1] for request_id in request_ids},
             )
             continue
-        queries[tuple(request_ids)] = source.render(**adjusted)
+        if text is None:
+            query = source.render(**adjusted)
+        else:
+            fixed_text = iter(text)
+            query = "".join(
+                literal + (field.format(**adjusted) if filtered else next(fixed_text))
+                for literal, field, filtered in parts)
+        queries[tuple(request_ids)] = query
     return queries or None
 
 
