@@ -106,19 +106,21 @@ namespace
     }
 
     [[nodiscard]] Frame joined_frame(std::vector<std::int64_t> a,
-                                     std::vector<std::int64_t> b,
+                                     std::vector<std::optional<std::int64_t>> b,
                                      std::vector<std::optional<std::int64_t>> b_right)
     {
         arrow::Int64Builder a_builder;
         arrow::Int64Builder b_builder;
         arrow::Int64Builder right_builder;
+        const auto append = [](arrow::Int64Builder &builder, const auto &column) {
+            for (const auto value : column)
+            {
+                require_arrow(value.has_value() ? builder.Append(*value) : builder.AppendNull());
+            }
+        };
         require_arrow(a_builder.AppendValues(a));
-        require_arrow(b_builder.AppendValues(b));
-        for (const auto value : b_right)
-        {
-            require_arrow(value.has_value() ? right_builder.Append(*value)
-                                            : right_builder.AppendNull());
-        }
+        append(b_builder, b);
+        append(right_builder, b_right);
         std::shared_ptr<arrow::Array> a_array;
         std::shared_ptr<arrow::Array> b_array;
         std::shared_ptr<arrow::Array> right_array;
@@ -950,6 +952,33 @@ TEST_CASE("data frame operators: join resolves and executes through native C++ w
     REQUIRE(result.size() == 1);
     REQUIRE(result[0].has_value());
     CHECK(equals(*result[0], expected));
+}
+
+TEST_CASE("data frame operators: a right or full join keeps the key of a row found only on the right (hgraph#2361)")
+{
+    stdlib::register_standard_operators();
+    // b is in both frames and is not a key.
+    const auto lhs = frame({1, 3}, {10, 30});
+    const auto rhs = frame({2, 3}, {200, 300});
+    const auto run = [&](const char *how) {
+        const auto result = eval_node<JoinFrameGraph>(values<Frame>(lhs), values<Frame>(rhs), Str{"a"}, Str{how},
+                                                      Str{"_right"});
+        REQUIRE(result.size() == 1);
+        REQUIRE(result[0].has_value());
+        return *result[0];
+    };
+    for (const char *how : {"right", "right outer"})
+    {
+        CAPTURE(how);
+        CHECK(equals(run(how), joined_frame({2, 3}, {std::nullopt, 30}, {200, 300})));
+    }
+    for (const char *how : {"full", "outer", "full outer"})
+    {
+        CAPTURE(how);
+        CHECK(equals(run(how), joined_frame({1, 2, 3}, {10, std::nullopt, 30}, {std::nullopt, 200, 300})));
+    }
+    CHECK(equals(run("inner"), joined_frame({3}, {30}, {300})));
+    CHECK(equals(run("left"), joined_frame({1, 3}, {10, 30}, {std::nullopt, 300})));
 }
 
 TEST_CASE("data frame operators: structural and compound predicates filter natively")

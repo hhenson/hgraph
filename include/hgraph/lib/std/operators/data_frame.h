@@ -148,6 +148,8 @@ namespace hgraph::stdlib
             @param rhs Right frame.
             @param on Wiring-time join column or columns.
             @param how Join policy such as inner, left, right, or full where supported.
+                Each key is one column that holds the key of every row, also of a row
+                found in one frame only.
             @param suffix Suffix applied to colliding right-hand column names.
             @return A frame with the explicitly resolved joined row schema.
             @par Python example

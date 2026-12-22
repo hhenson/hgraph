@@ -55,6 +55,52 @@ def test_join():
     )
 
 
+@pytest.mark.parametrize(
+    "how, expected",
+    [
+        ("inner", [(3, "r", 30, 300)]),
+        ("left", [(1, "p", 10, None), (3, "r", 30, 300)]),
+        ("right", [(2, "q", None, 200), (3, "r", 30, 300)]),
+        ("full", [(1, "p", 10, None), (2, "q", None, 200), (3, "r", 30, 300)]),
+        ("outer", [(1, "p", 10, None), (2, "q", None, 200), (3, "r", 30, 300)]),
+    ],
+)
+def test_join_keeps_both_key_columns_of_every_row(how, expected):
+    # The keys are neither first nor in the same order in the two frames.
+    left = pa.table({"x": [10, 30], "k1": [1, 3], "k2": ["p", "r"]})
+    right = pa.table({"k2": ["q", "r"], "y": [200, 300], "k1": [2, 3]})
+    lhs_row = compound_scalar(x=int, k1=int, k2=str)
+    rhs_row = compound_scalar(k2=str, y=int, k1=int)
+    out = compound_scalar(x=int, k1=int, k2=str, y=int)
+
+    @graph
+    def app(lhs: TS[Frame[lhs_row]], rhs: TS[Frame[rhs_row]]) -> TS[Frame[out]]:
+        return join(lhs, rhs, on=("k1", "k2"), how=how)
+
+    result = eval_node(app, [left], [right])[0]
+    assert result.schema == pa.schema({"x": pa.int64(), "k1": pa.int64(), "k2": pa.string(), "y": pa.int64()})
+    assert sorted((r["k1"], r["k2"], r["x"], r["y"]) for r in result.to_pylist()) == expected
+
+
+@pytest.mark.parametrize("how", ["right", "full"])
+def test_join_keeps_a_null_key_and_a_column_named_like_a_suffixed_key(how):
+    left = pa.table({"a": [1, 3], "a_right": [10, 30]})
+    right = pa.table({"a": [None, 2, 3], "y": [0, 200, 300]}, schema=pa.schema({"a": pa.int64(), "y": pa.int64()}))
+    lhs_row = compound_scalar(a=int, a_right=int)
+    rhs_row = compound_scalar(a=int, y=int)
+    out = compound_scalar(a=int, a_right=int, y=int)
+
+    @graph
+    def app(lhs: TS[Frame[lhs_row]], rhs: TS[Frame[rhs_row]]) -> TS[Frame[out]]:
+        return join(lhs, rhs, on="a", how=how)
+
+    result = eval_node(app, [left], [right])[0]
+    assert result.column_names == ["a", "a_right", "y"]
+    rows = {tuple(r.values()) for r in result.to_pylist()}
+    only_left = {(1, 10, None)} if how == "full" else set()
+    assert rows == {(None, None, 0), (2, None, 200), (3, 30, 300)} | only_left
+
+
 def test_join_semi_and_anti():
     left = pa.table({"a": [1, 2], "b": [10, 20]})
     right = pa.table({"a": [2, 3], "b": [200, 300]})
