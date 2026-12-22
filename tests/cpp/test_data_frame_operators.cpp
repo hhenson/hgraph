@@ -4,6 +4,7 @@
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/static_schema.h>
+#include <hgraph/types/table_config.h>
 #include <hgraph/types/value/value_builder.h>
 
 #include <arrow/api.h>
@@ -98,6 +99,33 @@ namespace
             arrow::schema({arrow::field("name", arrow::utf8_view()),
                            arrow::field("rank", arrow::int64())}),
             {std::move(name_array), std::move(rank_array)})};
+    }
+
+    /** Rows (1, 10), (1, null), (2, 20), (null, 30), (2, 40), as one chunk or as five with an empty one. */
+    [[nodiscard]] Frame nullable_rows(bool chunked)
+    {
+        const std::vector<std::vector<std::array<std::optional<std::int64_t>, 2>>> chunks{
+            {{{1, 10}}}, {{{1, std::nullopt}}}, {}, {{{2, 20}}, {{std::nullopt, 30}}}, {{{2, 40}}}};
+        std::array<arrow::ArrayVector, 2> columns;
+        for (std::size_t column = 0; column < columns.size(); ++column)
+        {
+            arrow::Int64Builder builder;
+            const auto finish = [&] {
+                std::shared_ptr<arrow::Array> array;
+                require_arrow(builder.Finish(&array));
+                columns[column].push_back(std::move(array));
+            };
+            for (const auto &chunk : chunks)
+            {
+                for (const auto &row : chunk) { require_arrow(builder.AppendOrNull(row[column])); }
+                if (chunked) { finish(); }
+            }
+            if (!chunked) { finish(); }
+        }
+        return Frame{arrow::Table::Make(
+            arrow::schema({arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64())}),
+            {std::make_shared<arrow::ChunkedArray>(std::move(columns[0])),
+             std::make_shared<arrow::ChunkedArray>(std::move(columns[1]))})};
     }
 
     [[nodiscard]] bool equals(const Frame &lhs, const Frame &rhs)
@@ -436,6 +464,18 @@ namespace
                                                         Scalar<"by", Str> by)
         {
             return wire<stdlib::group_by>(w, ts, by).as<TSD<Int, TS<FrameOf<Row>>>>();
+        }
+    };
+
+    struct FrameRowsGraph
+    {
+        static constexpr auto name = "frame_rows_graph";
+
+        using Rows = TS<HomogeneousTuple<Tuple<DateTime, DateTime, Int, Int>>>;
+
+        static Port<Rows> compose(Wiring &w, Port<TS<FrameOf<Row>>> ts)
+        {
+            return wire<stdlib::to_table>(w, ts).as<Rows>();
         }
     };
 
@@ -938,6 +978,65 @@ TEST_CASE("data frame operators: group_by publishes groups and removed keys nati
     const auto second_modified = second_delta["modified"].as_map();
     CHECK(second_modified.size() == 1);
     CHECK(equals(second_modified[one.view()].checked_as<Frame>(), frame({1}, {12})));
+}
+
+TEST_CASE("data frame operators: a frame of many chunks reads as the same frame in one chunk (hgraph#2311)")
+{
+    stdlib::register_standard_operators();
+    GlobalContext context;
+    table::set_config(context.state().view(), table::TableConfig{.as_of = MIN_ST});
+    const Frame one  = nullable_rows(false);
+    const Frame many = nullable_rows(true);
+    REQUIRE(many.table->column(0)->num_chunks() == 5);
+    REQUIRE(equals(one, many));
+
+    // Reading a cell copies no column.
+    const auto *pool   = arrow::default_memory_pool();
+    const auto  before = pool->num_allocations();
+    const auto &converter = table_converter(scalar_descriptor<Row>::value_meta());
+    for (std::int64_t row = 0; row < frame_rows(one); ++row)
+    {
+        CAPTURE(row);
+        CHECK(frame_cell(many, "b", scalar_descriptor<Int>::value_meta(), row) ==
+              frame_cell(one, "b", scalar_descriptor<Int>::value_meta(), row));
+        CHECK(frame_cell_at(many, 0, scalar_descriptor<Int>::value_meta(), row) ==
+              frame_cell_at(one, 0, scalar_descriptor<Int>::value_meta(), row));
+        CHECK(read_row(converter, many, row) == read_row(converter, one, row));
+    }
+    CHECK(pool->num_allocations() == before);
+    CHECK_THROWS_AS(frame_cell(many, "b", scalar_descriptor<Int>::value_meta(), 5), std::out_of_range);
+    CHECK_THROWS_AS(frame_cell(many, "b", scalar_descriptor<Int>::value_meta(), -1), std::out_of_range);
+
+    // A loop joins the chunks once; one chunk is used as it is.
+    CHECK(contiguous_frame(one).table == one.table);
+    CHECK(contiguous_frame(many).table->column(0)->num_chunks() == 1);
+
+    const auto grouped = eval_node<GroupFrameGraph>(values<Frame>(many), Str{"a"});
+    REQUIRE(grouped.size() == 1);
+    REQUIRE(grouped[0].has_value());
+    const auto  delta  = grouped[0]->as_bundle();
+    const auto  groups = delta["modified"].as_map();
+    CHECK(groups.size() == 2);   // the row with a null key is in no group
+    CHECK(equals(groups[Value{Int{1}}.view()].checked_as<Frame>(), Frame{one.table->Slice(0, 2)}));
+    CHECK(equals(groups[Value{Int{2}}.view()].checked_as<Frame>(), frame({2, 2}, {20, 40})));
+    CHECK(eval_node<FrameRowsGraph>(values<Frame>(many)) == eval_node<FrameRowsGraph>(values<Frame>(one)));
+}
+
+TEST_CASE("data frame operators: from_data_frame reads a frame of many chunks (hgraph#2311)")
+{
+    stdlib::register_standard_operators();
+    auto joined = arrow::ConcatenateTables({scalar_batch({MIN_ST}, {1}).table, scalar_batch({}, {}).table,
+                                            scalar_batch({MIN_ST + TimeDelta{1}, MIN_ST + TimeDelta{2}}, {2, 3}).table});
+    require_arrow(joined.status());
+    REQUIRE((*joined)->column(0)->num_chunks() > 1);
+    const auto result = eval_node<stdlib::from_data_frame, TS<Int>>(
+        Frame{*joined}, Str{"date"}, Str{"key"}, Str{"value"}, TimeDelta{});
+    REQUIRE(result.size() == 3);
+    for (std::size_t index = 0; index < result.size(); ++index)
+    {
+        REQUIRE(result[index].has_value());
+        CHECK(result[index]->view().checked_as<Int>() == static_cast<Int>(index + 1));
+    }
 }
 
 TEST_CASE("data frame operators: join resolves and executes through native C++ wiring")

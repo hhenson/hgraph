@@ -919,7 +919,7 @@ namespace hgraph::stdlib
                                  const RowSink &sink, bool reject_empty_frames)
             {
                 const ValueView view = leaf.value();
-                const Frame    &frame = view.checked_as<Frame>();
+                const Frame     frame = contiguous_frame(view.checked_as<Frame>());
                 if (!frame.has_value())
                 {
                     return;

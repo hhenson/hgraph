@@ -272,6 +272,14 @@ namespace hgraph
         const arrow::Schema *schema = nullptr);
 
     /**
+     * ``frame`` with each column's chunks joined, or ``frame`` itself when
+     * no column has more than one. A loop over rows calls this once first:
+     * the cell readers below walk a column's chunks to find a row, so a frame
+     * of many chunks would otherwise cost rows times chunks.
+     */
+    [[nodiscard]] HGRAPH_EXPORT Frame contiguous_frame(const Frame &frame);
+
+    /**
      * Read one cell by column NAME at ``row``, typed by ``leaf`` (an atomic
      * scalar meta). An Arrow null yields an empty ``Value``; a missing
      * column throws (the input-minimum rule).

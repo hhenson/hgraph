@@ -942,6 +942,26 @@ namespace hgraph
             }
         }
 
+        struct ChunkCell
+        {
+            const arrow::Array &array;
+            std::int64_t        row;
+        };
+
+        /** The chunk holding ``row`` and its position there. Copies nothing. */
+        [[nodiscard]] ChunkCell chunk_cell(const arrow::ChunkedArray &column, std::int64_t row)
+        {
+            if (row >= 0)
+            {
+                for (const auto &chunk : column.chunks())
+                {
+                    if (row < chunk->length()) { return {*chunk, row}; }
+                    row -= chunk->length();
+                }
+            }
+            throw std::out_of_range("table codec: Arrow array row is out of range");
+        }
+
         void append_bundle(const Column &column, const ValueView &value, arrow::ArrayBuilder &builder)
         {
             auto &fields = static_cast<arrow::StructBuilder &>(builder);
@@ -1597,6 +1617,19 @@ namespace hgraph
         return std::move(*cast);
     }
 
+    Frame contiguous_frame(const Frame &frame)
+    {
+        if (!frame.has_value() ||
+            std::ranges::all_of(frame.table->columns(),
+                                [](const auto &column) { return column->num_chunks() <= 1; }))
+        {
+            return frame;
+        }
+        auto combined = frame.table->CombineChunks();
+        if (!combined.ok()) { fail_status(combined.status(), "combine chunks"); }
+        return Frame{std::move(*combined)};
+    }
+
     Value frame_cell(const Frame &frame, std::string_view column, const ValueTypeMetaData *leaf,
                      std::int64_t row)
     {
@@ -1606,18 +1639,11 @@ namespace hgraph
         {
             throw std::invalid_argument(fmt::format("table codec: frame is missing column '{}'", column));
         }
-        std::shared_ptr<arrow::Array> array;
-        if (chunked->num_chunks() != 1)
-        {
-            const auto combined = arrow::Concatenate(chunked->chunks());
-            if (!combined.ok()) { fail_status(combined.status(), "concatenate chunks"); }
-            array = *combined;
-        }
-        else { array = chunked->chunk(0); }
+        const auto cell = chunk_cell(*chunked, row);
         validate_versioned_array_type(
-            *array, leaf, *frame.table->schema(),
+            cell.array, leaf, *frame.table->schema(),
             fmt::format("column '{}'", column));
-        return array_cell(*array, leaf, row);
+        return array_cell(cell.array, leaf, cell.row);
     }
 
     Value frame_cell_at(const Frame &frame, int column, const ValueTypeMetaData *leaf,
@@ -1630,18 +1656,11 @@ namespace hgraph
                 fmt::format("table codec: column index {} is outside the frame", column));
         }
         const auto chunked = frame.table->column(column);
-        std::shared_ptr<arrow::Array> array;
-        if (chunked->num_chunks() != 1)
-        {
-            const auto combined = arrow::Concatenate(chunked->chunks());
-            if (!combined.ok()) { fail_status(combined.status(), "concatenate chunks"); }
-            array = *combined;
-        }
-        else { array = chunked->chunk(0); }
+        const auto cell = chunk_cell(*chunked, row);
         validate_versioned_array_type(
-            *array, leaf, *frame.table->schema(),
+            cell.array, leaf, *frame.table->schema(),
             fmt::format("column '{}'", frame.table->schema()->field(column)->name()));
-        return array_cell(*array, leaf, row);
+        return array_cell(cell.array, leaf, cell.row);
     }
 
     Frame frame_rename_columns(const Frame &frame,
@@ -1676,44 +1695,36 @@ namespace hgraph
             throw std::out_of_range("table codec: row index out of range");
         }
 
-        const auto column_array = [&](const std::string &name) -> std::shared_ptr<arrow::Array> {
-            const auto chunked = table.GetColumnByName(name);
+        const auto column_cell = [&](const Column &column) -> ChunkCell {
+            const auto chunked = table.GetColumnByName(column.name);
             if (chunked == nullptr)
             {
                 // The input-minimum rule: required columns must be present
                 // (extra frame columns are simply never asked for).
-                throw std::invalid_argument(fmt::format("table codec: frame is missing column '{}'", name));
+                throw std::invalid_argument(fmt::format("table codec: frame is missing column '{}'", column.name));
             }
-            if (chunked->num_chunks() != 1)
-            {
-                const auto combined = arrow::Concatenate(chunked->chunks());
-                if (!combined.ok()) { fail_status(combined.status(), "concatenate chunks"); }
-                return *combined;
-            }
-            return chunked->chunk(0);
+            const auto cell = chunk_cell(*chunked, row);
+            validate_versioned_array_type(
+                cell.array, column.leaf_meta, *table.schema(),
+                fmt::format("column '{}'", column.name));
+            return cell;
         };
 
         if (converter.meta->value_kind() != ValueTypeKind::Bundle)
         {
             const auto &column = converter.columns.front();
-            auto array = column_array(column.name);
-            validate_versioned_array_type(
-                *array, column.leaf_meta, *table.schema(),
-                fmt::format("column '{}'", column.name));
-            if (array->IsNull(row)) { return Value{*converter.meta}; }
-            return column.read(column, *array, row);
+            const auto  cell   = column_cell(column);
+            if (cell.array.IsNull(cell.row)) { return Value{*converter.meta}; }
+            return column.read(column, cell.array, cell.row);
         }
 
         const auto binding = ValuePlanFactory::instance().type_for(converter.meta);
         BundleBuilder builder{binding};
         for (const auto &column : converter.columns)
         {
-            auto array = column_array(column.name);
-            validate_versioned_array_type(
-                *array, column.leaf_meta, *table.schema(),
-                fmt::format("column '{}'", column.name));
-            if (array->IsNull(row)) { continue; }
-            builder.set(column.path.front(), column.read(column, *array, row));
+            const auto cell = column_cell(column);
+            if (cell.array.IsNull(cell.row)) { continue; }
+            builder.set(column.path.front(), column.read(column, cell.array, cell.row));
         }
         return builder.build();
     }

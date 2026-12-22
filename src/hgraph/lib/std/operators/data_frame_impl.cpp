@@ -216,7 +216,7 @@ namespace hgraph::stdlib
                              const TSOutputView &out, FromFramePlan *&plan_out)
         {
             auto plan      = std::make_unique<FromFramePlan>();
-            plan->frame    = frame;
+            plan->frame    = contiguous_frame(frame);
             plan->dt_col   = std::string{dt_col};
             plan->offset   = offset;
 
@@ -952,7 +952,7 @@ namespace hgraph::stdlib
         void eval_group_by(const GroupByPlan &plan, const TSInputView &ts, const TSOutputView &out)
         {
             const ValueView view  = ts.value();
-            const Frame    &frame = view.checked_as<Frame>();
+            const Frame     frame = contiguous_frame(view.checked_as<Frame>());
             const auto      rows  = frame.has_value() ? frame_rows(frame) : 0;
 
             RowBuckets buckets;
