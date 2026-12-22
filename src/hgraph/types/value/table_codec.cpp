@@ -1721,6 +1721,35 @@ namespace hgraph
                                         std::move(columns), frame.table->num_rows())};
     }
 
+    Frame frame_without_rows(const ValueTypeMetaData *row)
+    {
+        arrow::FieldVector                     fields;
+        std::vector<const ValueTypeMetaData *> leaves;
+        fields.reserve(row->field_count);
+        leaves.reserve(row->field_count);
+        for (std::size_t i = 0; i < row->field_count; ++i)
+        {
+            const auto *leaf = row->fields[i].type;
+            auto        type = arrow::null();
+            try
+            {
+                type = leaf_ops_for(leaf).type;
+                leaves.push_back(leaf);
+            }
+            catch (const std::logic_error &)
+            {
+                // Rows of such a field are only ever passed on, never encoded
+                // here, so having none of them is not an error either.
+            }
+            fields.push_back(arrow::field(row->fields[i].name != nullptr ? row->fields[i].name : "",
+                                          std::move(type)));
+        }
+        auto table = arrow::Table::MakeEmpty(
+            arrow::schema(std::move(fields), table_schema_metadata(leaves)));
+        if (!table.ok()) { fail_status(table.status(), "make a frame with no rows"); }
+        return Frame{std::move(*table)};
+    }
+
     Value read_row(const TableConverter &converter, const Frame &frame, std::int64_t row)
     {
         if (!frame.has_value()) { throw std::invalid_argument("table codec: cannot read from an empty frame"); }

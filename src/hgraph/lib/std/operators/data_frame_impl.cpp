@@ -1773,7 +1773,7 @@ namespace hgraph::stdlib
                 tables.push_back(std::move(table));
             }
             // Nothing left is a frame with no rows, never one with no table.
-            if (tables.empty()) { return frame_from_values(table_converter(output_row), {}); }
+            if (tables.empty()) { return frame_without_rows(output_row); }
             return concatenate_rows(std::move(tables), output_row, "ungroup");
         }
 
@@ -1786,6 +1786,7 @@ namespace hgraph::stdlib
                 static_cast<void>(key);
                 rows.emplace_back(child.value());
             }
+            if (rows.empty()) { return frame_without_rows(output_row); }
             return frame_from_values(table_converter(output_row), rows);
         }
 

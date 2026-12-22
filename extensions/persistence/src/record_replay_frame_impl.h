@@ -190,11 +190,6 @@ namespace hgraph::persistence
             std::int64_t observation_row{-1};
             std::size_t value_cells{0};
             bool incomplete{false};
-            bool empty_frame{false};
-
-            static void skip_empty_frame(void *context) {
-                static_cast<RecordingSink *>(context)->empty_frame = true;
-            }
 
             static void cell(void *context, std::size_t column, const ValueView &value)
             {
@@ -237,15 +232,13 @@ namespace hgraph::persistence
                 end_row(context);
             }
             [[nodiscard]] table_ts_detail::RowSink counting_sink() {
-                return {.context = this, .cell = &count_cell, .end_row = &count_row,
-                        .empty_frame = &skip_empty_frame};
+                return {.context = this, .cell = &count_cell, .end_row = &count_row};
             }
 
             [[nodiscard]] table_ts_detail::RowSink sink()
             {
                 return table_ts_detail::RowSink{
-                    .context = this, .cell = &cell, .end_row = &end_row,
-                    .empty_frame = &skip_empty_frame};
+                    .context = this, .cell = &cell, .end_row = &end_row};
             }
         };
 
@@ -709,7 +702,7 @@ namespace hgraph::persistence
                 // A fully populated one-level bundle row cannot carry a field withdrawal.
                 const bool single = handle->observe_withdrawals && layout.levels.size() == 1;
                 emit_rows_to(layout, ts.base(), static_cast<Int>(handle->mode), now, as_of_cell,
-                             handle->emit_removals, single ? recording.counting_sink() : recording.sink(), true);
+                             handle->emit_removals, single ? recording.counting_sink() : recording.sink());
                 if (handle->observe_withdrawals && (!single || recording.incomplete)) {
                     record_replay_frame_detail::PartitionObservation observation{layout, !handle->validity_columns.empty()};
                     record_replay_frame_detail::FieldPath fields;
@@ -718,7 +711,7 @@ namespace hgraph::persistence
                         recording.observation = &observation;
                         recording.observation_row = first_row;
                         emit_rows_to(layout, ts.base(), static_cast<Int>(handle->mode), now, as_of_cell,
-                                     handle->emit_removals, recording.sink(), true);
+                                     handle->emit_removals, recording.sink());
                         recording.observation_row = -1;
                         recording.observation = nullptr;
                         observation.finish_tick(now, as_of_cell, handle->withdrawn_rows,
@@ -737,7 +730,8 @@ namespace hgraph::persistence
                 handle->discard = true;
                 throw;
             }
-            if (recording.empty_frame && !handle->empty_frame_reported)
+            if (!handle->empty_frame_reported &&
+                has_empty_frame(layout, ts.base(), static_cast<Int>(handle->mode)))
             {
                 handle->empty_frame_reported = true;
                 log.warn("record: '{}' at {:%Y-%m-%d %H:%M:%S}: the empty frame was not written, and a "

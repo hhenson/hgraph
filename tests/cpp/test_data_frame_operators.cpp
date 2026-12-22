@@ -32,6 +32,8 @@ namespace
                                  Field<"name", Str>, Field<"rank", Int>>;
     using KeyedStringViewRow = Bundle<"tests.data_frame::KeyedStringViewRow",
                                       Field<"name", Str>, Field<"rank", Int>, Field<"key", Str>>;
+    using TaggedRow = Bundle<"tests.data_frame::TaggedRow", Field<"a", Int>,
+                             Field<"tags", HomogeneousTuple<Str>>>;
     using FixedRows = Tuple<Row, Row>;
     using MixedFixedRows = Tuple<Row, Int>;
     using FrameMetaDetails = Bundle<"tests.data_frame::FrameMetaDetails",
@@ -696,6 +698,16 @@ namespace
         {
             return wire<stdlib::data_frame::ungroup>(w, ts)
                 .as<TS<FrameOf<Row>>>();
+        }
+    };
+
+    struct UngroupTaggedFrameGraph
+    {
+        static constexpr auto name = "ungroup_tagged_frame_graph";
+
+        static Port<TS<FrameOf<TaggedRow>>> compose(Wiring &w, Port<TSD<Str, TS<FrameOf<TaggedRow>>>> ts)
+        {
+            return wire<stdlib::data_frame::ungroup>(w, ts).as<TS<FrameOf<TaggedRow>>>();
         }
     };
 
@@ -1628,6 +1640,34 @@ TEST_CASE("data frame operators: ungroup with nothing left publishes its row sch
     }
 
     check(eval_node<UngroupItemsGraph>(values<Int>(1, 0)), frame({1}, {10}), empty);
+
+    // A list column has no row converter, but it does have an Arrow type.
+    arrow::Int64Builder a;
+    require_arrow(a.Append(1));
+    arrow::ListBuilder tags{arrow::default_memory_pool(), std::make_shared<arrow::StringBuilder>()};
+    require_arrow(tags.Append());
+    require_arrow(static_cast<arrow::StringBuilder *>(tags.value_builder())->Append("x"));
+    std::shared_ptr<arrow::Array> a_column, tags_column;
+    require_arrow(a.Finish(&a_column));
+    require_arrow(tags.Finish(&tags_column));
+    const Frame tagged{arrow::Table::Make(
+        arrow::schema({arrow::field("a", arrow::int64()), arrow::field("tags", arrow::list(arrow::utf8()))}),
+        {a_column, tags_column})};
+    using TaggedFrames = TS<FrameOf<TaggedRow>>;
+    const auto out = eval_node<UngroupTaggedFrameGraph>(values<Value>(
+        dict_delta<Str, TaggedFrames>({{Str{"p"}, tagged}}), dict_delta<Str, TaggedFrames>({}, {Str{"p"}})));
+    REQUIRE(out.size() == 2);
+    REQUIRE(out[1].has_value());
+    REQUIRE(out[1]->has_value());
+    CHECK(frame_rows(*out[1]) == 0);
+    CHECK(out[1]->table->schema()->field_names() == std::vector<std::string>{"a", "tags"});
+    CHECK(out[1]->table->schema()->field(1)->type()->id() == arrow::Type::LIST);
+
+    // A field with no Arrow type at all is a null column.
+    auto       &registry = TypeRegistry::instance();
+    const auto *numbers = registry.set(scalar_descriptor<Int>::value_meta());
+    const auto  odd = frame_without_rows(registry.un_named_bundle({{"numbers", numbers}}));
+    CHECK(odd.table->schema()->field(0)->type()->id() == arrow::Type::NA);
 }
 
 TEST_CASE("data frame operators: ungroup dereferences projected TSD bundle fields")

@@ -698,6 +698,13 @@ TEST_CASE("partitioned record/replay: a frame with no rows is not written, and i
         (void)eval_node<RecordGraph<Frames>>(values<Frame>(full, next));
         CHECK(log.sink->last_formatted().empty());
     }
+    SECTION("a tick that only removes a key writes no row, and is not an empty frame")
+    {
+        CapturedWarnings log;
+        (void)eval_node<RecordGraph<KeyedFrames>>(values<Value>(first, dict_delta<Str, Frames>({}, {Str{"p"}})));
+        CHECK(frame_rows(test_detail::store_read("book.ticks")) == 2);
+        CHECK(log.sink->last_formatted().empty());
+    }
 }
 
 TEST_CASE("partitioned record/replay: a frame with no table is rejected explicitly")
@@ -707,7 +714,7 @@ TEST_CASE("partitioned record/replay: a frame with no table is rejected explicit
 
     CHECK_THROWS_WITH(
         (void)eval_node<RecordGraph<TS<FrameOf<Row>>>>(values<Frame>(Frame{})),
-        Catch::Matchers::ContainsSubstring("record: the Frame holds no table"));
+        Catch::Matchers::ContainsSubstring("the Frame holds no table"));
     CHECK_FALSE(test_detail::store_contains("book.ticks"));
 }
 
