@@ -1283,6 +1283,7 @@ namespace hgraph::stdlib
             auto        set     = erased.as_set();
             auto        mutation = set.begin_mutation(erased.evaluation_time());
             reconcile_collection_to_tss(ts.base().value(), mutation);
+            if (!erased.valid()) { mutation.touch(); }  // an empty first value is still a value
         }
     };
 
@@ -1298,6 +1299,7 @@ namespace hgraph::stdlib
         {
             auto mutation = out.begin_mutation(out.evaluation_time());
             reconcile_collection_to_tss(ts.base().value(), mutation);
+            if (!out.valid()) { mutation.touch(); }  // an empty first value is still a value
         }
     };
 
@@ -1389,6 +1391,7 @@ namespace hgraph::stdlib
                 auto element_mutation = element.begin_mutation(erased.evaluation_time());
                 static_cast<void>(element_mutation.copy_value_from(entry_value));
             }
+            if (!erased.valid()) { mutation.touch(); }  // an empty first value is still a value
         }
     };
 
@@ -1998,6 +2001,8 @@ namespace hgraph::stdlib
                 auto element_mutation = element.begin_mutation(erased.evaluation_time());
                 static_cast<void>(element_mutation.copy_value_from(values->at(index)));
             }
+            // An empty first pair is still a value; one side alone is not a pair.
+            if (keys && values && !erased.valid()) { mutation.touch(); }
         }
     };
 
@@ -2822,6 +2827,7 @@ namespace hgraph::stdlib
                 auto element_mutation = element.begin_mutation(erased.evaluation_time());
                 static_cast<void>(element_mutation.copy_value_from(items.at(index)));
             }
+            if (!erased.valid()) { mutation.touch(); }  // an empty first value is still a value
         }
     };
 

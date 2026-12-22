@@ -165,6 +165,10 @@ namespace hgraph::testing
     };
 
     template <>
+    struct ts_harness<TS<Map<Int, Int>>> : bundle_ts_harness<TS<Map<Int, Int>>>
+    {};
+
+    template <>
     struct ts_harness<TS<Map<Str, polymorphic_emit_repro::Event>>>
         : bundle_ts_harness<TS<Map<Str, polymorphic_emit_repro::Event>>>
     {
@@ -5143,6 +5147,67 @@ TEST_CASE("std operators: convert publishes the first empty tuple as a fixed-emp
     const auto empty = int_tuple({});
     CHECK_OUTPUT(eval_node<TupleToFixedEmptyTslGraph>(values<Value>(none, empty, empty)),
                  values<Value>(none, list_delta<TS<Int>>({}), none));
+}
+
+namespace
+{
+    template <typename From, typename To>
+    struct ConvertedSizeGraph
+    {
+        static constexpr auto name = "converted_size_graph";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<From> ts)
+        {
+            return wire<stdlib::len_>(w, wire<stdlib::convert, To>(w, ts)).template as<TS<Int>>();
+        }
+    };
+
+    struct ZippedSizeGraph
+    {
+        static constexpr auto name = "zipped_size_graph";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<HomogeneousTuple<Int>>> keys,
+                                     Port<TS<HomogeneousTuple<Int>>> items)
+        {
+            return wire<stdlib::len_>(w, wire<stdlib::convert, TSD<Int, TS<Int>>>(w, keys, items)).as<TS<Int>>();
+        }
+    };
+
+    struct TupleToSetGraph
+    {
+        static constexpr auto name = "tuple_to_set_graph";
+
+        static Port<TSS<Int>> compose(Wiring &w, Port<TS<HomogeneousTuple<Int>>> ts)
+        {
+            return wire<stdlib::convert, TSS<Int>>(w, ts);
+        }
+    };
+}  // namespace
+
+TEST_CASE("std operators: converting an empty first value publishes an empty collection once")
+{
+    stdlib::register_standard_operators();
+    using IntTuple = TS<HomogeneousTuple<Int>>;
+
+    const auto sizes  = values<Int>(0, none, 1);
+    const auto tuples = values<Value>(int_tuple({}), int_tuple({}), int_tuple({7}));
+    CHECK_OUTPUT((eval_node<ConvertedSizeGraph<IntTuple, TSS<Int>>>(tuples)), sizes);
+    CHECK_OUTPUT((eval_node<ConvertedSizeGraph<IntTuple, TSD<Int, TS<Int>>>>(tuples)), sizes);
+    CHECK_OUTPUT((eval_node<ConvertedSizeGraph<TS<Set<Int>>, TSS<Int>>>(
+                     values<Value>(int_set({}), int_set({}), int_set({7})))),
+                 sizes);
+    CHECK_OUTPUT((eval_node<ConvertedSizeGraph<TS<Map<Int, Int>>, TSD<Int, TS<Int>>>>(
+                     values<Value>(int_map({}), int_map({}), int_map({{7, 70}})))),
+                 sizes);
+    CHECK_OUTPUT(eval_node<ZippedSizeGraph>(tuples, tuples), sizes);
+    // One side alone is not an empty pair of tuples.
+    CHECK_OUTPUT(eval_node<ZippedSizeGraph>(values<Value>(int_tuple({7}), none),
+                                            values<Value>(none, int_tuple({70}))),
+                 values<Int>(none, 1));
+
+    // The repeated empty value publishes nothing.
+    CHECK_OUTPUT(eval_node<TupleToSetGraph>(tuples),
+                 values<Value>(set_delta<Int>({}, {}), none, set_delta<Int>({7}, {})));
 }
 
 TEST_CASE("std operators: Arrow Series arithmetic and access use public typed wiring")
