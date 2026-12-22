@@ -1543,8 +1543,11 @@ do not use the slot stores.
     payload. ``insert_fresh()`` is for an owner whose per-slot payload cannot
     be resurrected, such as a stopped nested graph: the key takes a new slot,
     lookups by key find that one, and the old slot stays constructed and
-    pending until the same ``erase_pending()``. If the insert throws, lookups
-    still find the old slot. ``mesh_`` uses it.
+    pending until the same ``erase_pending()``. The key's index entry changes
+    hands in place, without hashing the new key, so if the new slot cannot be
+    built lookups still find the old one. An observer that throws from
+    ``on_insert`` does so after the insert is complete, as for ``insert()``.
+    ``mesh_`` uses it.
 
     Free slots are handed out last-in first-out, and keys iterate in slot
     order, so the free order decides what every later consumer observes.

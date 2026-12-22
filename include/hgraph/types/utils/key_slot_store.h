@@ -508,8 +508,10 @@ namespace hgraph
          * owner whose per-slot payload cannot be resurrected (a stopped nested
          * graph is terminal) uses this instead: the removed key keeps its slot,
          * constructed and pending, until the ordinary flush erases it, and the
-         * lookups by key find the new slot from here on. If the insert throws,
-         * they still find the old one.
+         * lookups by key find the new slot from here on. If the new slot cannot
+         * be built, nothing changes and they still find the old one. An
+         * observer that throws from ``on_insert`` does so once the insert is
+         * complete, as for ``insert``.
          */
         [[nodiscard]] InsertResult insert_fresh(const ValueView &key) {
             require_value_binding();
@@ -937,10 +939,11 @@ namespace hgraph
             auto rollback = rollback_new_slot(slot);
             rollback_value.release();
             rollback_free.release();
-            // The index holds one slot per key, so the old entry has to go
-            // first. By now the new key is built and the index has room for it.
-            if (replaced != npos) { m_index->erase(replaced); }
-            m_index->insert(slot);
+            if (replaced == npos) {
+                m_index->insert(slot);
+            } else {
+                reindex_slot(replaced, slot);
+            }
             static_cast<void>(key_storage.mark_live(slot));
             ++m_size;
             rollback.release();
@@ -960,6 +963,22 @@ namespace hgraph
         /** False once ``insert_fresh`` has left a pending slot out of the index. */
         [[nodiscard]] bool all_constructed_slots_indexed() const noexcept {
             return m_index->size() == m_size + m_pending_erase_count;
+        }
+
+        /**
+         * Hand the index entry of ``from`` to ``to``, which holds an equal key.
+         *
+         * Equal keys hash alike, so the entry is already where ``to`` belongs
+         * and only the slot it names changes. An erase and an insert would hash
+         * the new key in between, and a hash that throws there would leave the
+         * key with no entry. Only the lookup can throw, before any change.
+         */
+        void reindex_slot(size_t from, size_t to) {
+            const auto it = m_index->find(from);
+            if (it == m_index->end()) { throw std::logic_error("KeySlotStore slot is not indexed"); }
+            // The set exposes its entries as const because a change of key would
+            // break it. The entry itself is not a const object.
+            const_cast<size_t &>(*it) = to;
         }
 
         /** Drop ``slot`` from the index, unless its key now belongs to a newer slot. */
