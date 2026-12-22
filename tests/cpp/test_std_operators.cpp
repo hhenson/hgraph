@@ -6989,3 +6989,99 @@ TEST_CASE("std operators: a reset on its own clears collect[TSD] (hgraph#2351)")
                                                 values<Bool>(none, none, true, true)),
                  values<Value>(put(a, 1), put(b, 2), dict_delta<Str, TS<Int>>({}, {a, b}), put(b, 3)));
 }
+
+namespace source_gap
+{
+    // The input is the element at key 0, which goes away and comes back.
+    using Sets = TSD<Int, TSS<Int>>;
+    using Dict = TSD<Int, TS<Int>>;
+    using Dicts = TSD<Int, Dict>;
+
+    struct Dedup
+    {
+        static Port<TSS<Int>> compose(Wiring &w, Port<Sets> d)
+        {
+            return wire<stdlib::dedup>(w, wire<stdlib::getitem_>(w, d, Int{0}).as<TSS<Int>>()).as<TSS<Int>>();
+        }
+    };
+
+    template <typename Op>
+    struct Adjust
+    {
+        static Port<TSS<Int>> compose(Wiring &w, Port<Sets> d, Port<TS<Int>> scalar)
+        {
+            return wire<Op>(w, wire<stdlib::getitem_>(w, d, Int{0}).as<TSS<Int>>(), scalar).template as<TSS<Int>>();
+        }
+    };
+
+    struct Difference
+    {
+        static Port<Dict> compose(Wiring &w, Port<Dict> lhs, Port<Dicts> d)
+        {
+            return wire<stdlib::difference_>(w, lhs, wire<stdlib::getitem_>(w, d, Int{0}).as<Dict>()).as<Dict>();
+        }
+    };
+
+    std::vector<std::optional<Value>> gap(Value first, Value second)
+    {
+        return values<Value>(dict_delta<Int, TSS<Int>>({{0, std::move(first)}}), none, dict_delta<Int, TSS<Int>>({}, {0}),
+                             none, dict_delta<Int, TSS<Int>>({{0, std::move(second)}}));
+    }
+}  // namespace source_gap
+
+TEST_CASE("std operators: set operators drop the members of a source that went away")
+{
+    using namespace source_gap;
+    stdlib::register_standard_operators();
+    const auto set = [](std::vector<Int> added, std::vector<Int> removed) {
+        return set_delta<Int>(std::move(added), std::move(removed));
+    };
+
+    CHECK_OUTPUT(eval_node<Dedup>(gap(set({1, 2}, {}), set({2, 3}, {}))),
+                 values<Value>(set({1, 2}, {}), none, none, none, set({3}, {1})));
+    CHECK_OUTPUT(eval_node<Dedup>(gap(set({1, 2}, {}), set({}, {}))),
+                 values<Value>(set({1, 2}, {}), none, none, none, set({}, {1, 2})));
+    CHECK_OUTPUT(eval_node<Adjust<stdlib::add_>>(gap(set({1, 2}, {}), set({2, 3}, {})), values<Int>(9)),
+                 values<Value>(set({1, 2, 9}, {}), none, none, none, set({3}, {1})));
+    // The scalar keeps a member that only the old source had.
+    CHECK_OUTPUT(eval_node<Adjust<stdlib::add_>>(gap(set({1, 2}, {}), set({2, 3}, {})), values<Int>(1)),
+                 values<Value>(set({1, 2}, {}), none, none, none, set({3}, {})));
+    CHECK_OUTPUT(eval_node<Adjust<stdlib::sub_>>(gap(set({1, 2}, {}), set({2, 3}, {})), values<Int>(2)),
+                 values<Value>(set({1}, {}), none, none, none, set({3}, {1})));
+}
+
+TEST_CASE("std operators: a set that switches source keeps the elements of earlier scalars")
+{
+    using namespace source_gap;
+    stdlib::register_standard_operators();
+
+    struct Switched
+    {
+        static Port<TSS<Int>> compose(Wiring &w, Port<TS<Bool>> first, Port<TSS<Int>> a, Port<TSS<Int>> b,
+                                      Port<TS<Int>> scalar)
+        {
+            auto source = wire<stdlib::if_then_else>(w, first, a, b).as<TSS<Int>>();
+            return wire<stdlib::add_>(w, source, scalar).as<TSS<Int>>();
+        }
+    };
+    CHECK_OUTPUT(eval_node<Switched>(values<Bool>(true, none, false),
+                                     values<Value>(set_delta<Int>({1, 2}, {})),
+                                     values<Value>(set_delta<Int>({2, 3}, {})), values<Int>(8, 9)),
+                 values<Value>(set_delta<Int>({1, 2, 8}, {}), set_delta<Int>({9}, {}), set_delta<Int>({3}, {1})));
+}
+
+TEST_CASE("std operators: a dictionary difference gives back the keys only the old source had")
+{
+    using namespace source_gap;
+    stdlib::register_standard_operators();
+
+    // The value at key 4 moves while the right-hand side has no source.
+    CHECK_OUTPUT(eval_node<Difference>(
+                     values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 20}, {3, 30}, {4, 40}}), none, none,
+                                   dict_delta<Int, TS<Int>>({{4, 41}})),
+                     values<Value>(dict_delta<Int, Dict>({{0, dict_delta<Int, TS<Int>>({{1, 0}, {2, 0}})}}), none,
+                                   dict_delta<Int, Dict>({}, {0}), none,
+                                   dict_delta<Int, Dict>({{0, dict_delta<Int, TS<Int>>({{2, 0}, {3, 0}})}}))),
+                 values<Value>(dict_delta<Int, TS<Int>>({{3, 30}, {4, 40}}), none, none, none,
+                               dict_delta<Int, TS<Int>>({{1, 10}, {4, 41}}, {3})));
+}

@@ -379,6 +379,49 @@ TEST_CASE("json operators: to_json writes a NaN dictionary key")
                  values<Str>(Str{"{\"NaN\": 1}"}));
 }
 
+namespace
+{
+    template <typename Element>
+    struct DeltaOfElement
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TSD<Int, Element>> d)
+        {
+            auto element = wire<stdlib::getitem_>(w, d, Int{0}).template as<Element>();
+            return wire<stdlib::to_json>(w, element, true).template as<TS<Str>>();
+        }
+    };
+
+    // Key 0 goes, and comes back with other contents.
+    template <typename Element>
+    auto element_gap(Value first, Value second)
+    {
+        return values<Value>(dict_delta<Int, Element>({{0, std::move(first)}}), none, dict_delta<Int, Element>({}, {0}),
+                             none, dict_delta<Int, Element>({{0, std::move(second)}}));
+    }
+}  // namespace
+
+TEST_CASE("json operators: a delta removes the members of a source that goes away")
+{
+    using Dict = TSD<Int, TS<Int>>;
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(eval_node<DeltaOfElement<TSS<Int>>>(
+                     element_gap<TSS<Int>>(set_delta<Int>({1, 2}, {}), set_delta<Int>({2, 3}, {}))),
+                 values<Str>(Str{R"({"added": [1, 2]})"}, none, Str{R"({"removed": [1, 2]})"}, none,
+                             Str{R"({"added": [2, 3]})"}));
+    CHECK_OUTPUT(eval_node<DeltaOfElement<Dict>>(element_gap<Dict>(dict_delta<Int, TS<Int>>({{1, 1}, {2, 2}}),
+                                                                   dict_delta<Int, TS<Int>>({{2, 2}, {3, 3}}))),
+                 values<Str>(Str{R"({"1": 1, "2": 2})"}, none, Str{R"({"1": null, "2": null})"}, none,
+                             Str{R"({"2": 2, "3": 3})"}));
+    // An empty set, and a scalar, have no member to remove.
+    CHECK_OUTPUT(eval_node<DeltaOfElement<TSS<Int>>>(
+                     element_gap<TSS<Int>>(set_delta<Int>({}, {}), set_delta<Int>({3}, {}))),
+                 values<Str>(Str{"{}"}, none, none, none, Str{R"({"added": [3]})"}));
+    CHECK_OUTPUT(eval_node<DeltaOfElement<TS<Int>>>(
+                     values<Value>(dict_delta<Int, TS<Int>>({{0, 1}}), none, dict_delta<Int, TS<Int>>({}, {0}), none,
+                                   dict_delta<Int, TS<Int>>({{0, 2}}))),
+                 values<Str>(Str{"1"}, none, none, none, Str{"2"}));
+}
+
 TEST_CASE("json operators: from_json parses into the resolved output type")
 {
     stdlib::register_standard_operators();

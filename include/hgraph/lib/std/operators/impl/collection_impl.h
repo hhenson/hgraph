@@ -1025,6 +1025,17 @@ namespace hgraph::stdlib
                     if (Add && key.equals(scalar)) { continue; }   // the scalar keeps it alive
                     removed.emplace_back(key);
                 }
+                // An lhs that had no source removes nothing when it gets one,
+                // so the output is compared with it instead. Elements of past
+                // scalars cannot be told from the old source's, and go too
+                // (hgraph#2451).
+                if (removed.empty() && lhs.base().delta_is_sampled_rebind() && all_added(set))
+                {
+                    for (const ValueView &key : out.values())
+                    {
+                        if (!set.contains(key) && !key.equals(scalar)) { removed.emplace_back(key); }
+                    }
+                }
                 if (Add)
                 {
                     if (!out.contains(scalar)) { added.emplace_back(Value{scalar}); }
@@ -1034,6 +1045,14 @@ namespace hgraph::stdlib
                     if (out.contains(scalar)) { removed.emplace_back(Value{scalar}); }
                 }
                 apply_tss_delta(out, removed, added);
+            }
+
+          private:
+            [[nodiscard]] static bool all_added(const TSSInputView &set)
+            {
+                std::size_t count = 0;
+                for ([[maybe_unused]] const ValueView &key : set.added()) { ++count; }
+                return count == set.size();
             }
         };
 
@@ -2184,13 +2203,15 @@ namespace hgraph::stdlib
                         adopt_tsd_child(mutation, out_dict, key, lhs_dict.at(key));
                     }
                 }
-                // Gated first cycles: lhs keys the output never saw (ticked
-                // while rhs was still invalid) backfill once, on admission.
-                if (first_admission)
+                // Gated cycles: what lhs did while rhs was invalid was never
+                // seen. Take it once, on the first admission and again when
+                // rhs gets a source: after a time without one it lists no
+                // removed key (hgraph#2451). A ticked child is forwarded above.
+                if (first_admission || rhs.base().delta_is_sampled_rebind())
                 {
                     for (const auto [key, child] : lhs.items())
                     {
-                        if (!rhs_dict.contains(key) && !out_dict.contains(key))
+                        if (!rhs_dict.contains(key) && !child.modified())
                         {
                             adopt_tsd_child(mutation, out_dict, key, child);
                         }

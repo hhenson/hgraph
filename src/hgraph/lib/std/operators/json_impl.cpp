@@ -1355,6 +1355,24 @@ namespace hgraph::stdlib
             plan.write(ts, plan, out);
         }
 
+        bool has_lost_members(const TSInputView &ts)
+        {
+            if (ts.valid() || !ts.modified()) { return false; }
+            const auto any = [](const auto &keys) { return keys.begin() != keys.end(); };
+            switch (ts.schema()->kind)
+            {
+                case TSTypeKind::TSS: {
+                    const auto set = ts.as_set();
+                    return any(set.removed());
+                }
+                case TSTypeKind::TSD: {
+                    const auto dict = ts.as_dict();
+                    return any(dict.removed_keys());
+                }
+                default: return false;
+            }
+        }
+
         void apply_ts_json(const TSOutputView &out, const TsJsonPlan &plan, json_fragment::Cursor &cursor)
         {
             plan.read(out, plan, cursor);

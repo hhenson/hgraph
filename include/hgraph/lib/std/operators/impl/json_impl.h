@@ -79,6 +79,10 @@ namespace hgraph::stdlib
             fields, leaves = the value. */
         void write_ts_delta(const TSInputView &ts, const TsJsonPlan &plan, std::string &out);
 
+        /** True for a set or dictionary that lost its source in this cycle:
+            it is invalid, and its delta removes the members it showed. */
+        [[nodiscard]] bool has_lost_members(const TSInputView &ts);
+
         /** The inverse: parse ``cursor`` per the OUTPUT's TS shape and apply
             it as that shape's tick delta. */
         void apply_ts_json(const TSOutputView &out, const TsJsonPlan &plan,
@@ -121,7 +125,9 @@ namespace hgraph::stdlib
         }
     };
 
-    /** ``to_json(ts, delta=true)`` — serialises the canonical per-tick delta. */
+    /** ``to_json(ts, delta=true)`` — serialises the canonical per-tick delta.
+        A set or dictionary that loses its source writes its removals, so that
+        a reader applying the deltas does not keep them (hgraph#2451). */
     struct to_json_delta_impl
     {
         static constexpr auto name = "to_json";
@@ -137,7 +143,8 @@ namespace hgraph::stdlib
             return delta != nullptr && *delta;
         }
 
-        static void start(In<"ts", TsVar<"S">> ts, State<json_ts_detail::TsJsonPlanState> plan)
+        static void start(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts,
+                          State<json_ts_detail::TsJsonPlanState> plan)
         {
             plan.set(json_ts_detail::TsJsonPlanState{
                 json_ts_detail::build_ts_json_plan(ts.base().schema())});
@@ -151,10 +158,11 @@ namespace hgraph::stdlib
             plan.set(current);
         }
 
-        static void eval(In<"ts", TsVar<"S">> ts, Scalar<"delta", Bool> delta,
+        static void eval(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts, Scalar<"delta", Bool> delta,
                          State<json_ts_detail::TsJsonPlanState> plan, Out<TS<Str>> out)
         {
             static_cast<void>(delta);   // resolved at wiring; always true here
+            if (!ts.base().valid() && !json_ts_detail::has_lost_members(ts.base())) { return; }
             std::string text;
             json_ts_detail::write_ts_delta(ts.base(), *plan.get().plan, text);
             out.set(std::move(text));
