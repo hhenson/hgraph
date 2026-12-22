@@ -589,6 +589,28 @@ struct ExprFn {
   }
 };
 
+// ``ExprFn`` whose output does not tick when the result is unchanged.
+struct DedupExprFn {
+  static constexpr auto name = "mesh_dedup_expr_fn";
+  static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> val,
+                               Port<TS<Int>> link) {
+    return wire<stdlib::dedup>(w, ExprFn::compose(w, val, link)).as<TS<Int>>();
+  }
+};
+
+// ``ExprFn`` over explicit keys, so ``val`` can hold a value for an instance
+// that only exists on demand.
+struct KeyedExprG {
+  static constexpr auto name = "mesh_keyed_expr_g";
+  static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> val,
+                                         Port<TSD<Int, TS<Int>>> link,
+                                         Port<TSS<Int>> keys) {
+    return wire<stdlib::mesh_>(w, fn<ExprFn>(), val, link,
+                               arg<"__keys__">(keys))
+        .as<TSD<Int, TS<Int>>>();
+  }
+};
+
 // Only ``keys`` are requested; every other link of the chain is created on
 // demand by the instance above it.
 struct TopDownChainG {
@@ -1338,6 +1360,108 @@ TEST_CASE("mesh_: a dependent waits while its dependency expands") {
           dict_delta<Int, TS<Int>>({{0, 12}, {1, 10}, {2, 2}}),
           dict_delta<Int, TS<Int>>(
               {{0, 39}, {1, 35}, {2, 3}, {11, 12}, {12, 13}})));
+}
+
+TEST_CASE("mesh_: a dependent waits when its dependency is itself parked",
+          "[hgraph#2372]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+
+  // 0 reads 1 and 1 reads 2. In cycle 2 instance 2 moves to the new key 9
+  // while 0's own value ticks, so 1 is parked, not due, when 0 is offered.
+  CHECK_OUTPUT(
+      (eval_node<stdlib::mesh_, TSD<Int, TS<Int>>, TSD<Int, TS<Int>>>(
+          fn<ExprFn>(),
+          values<Value>(dict_delta<Int, TS<Int>>({{0, 100}, {1, 10}, {2, 1}}),
+                        dict_delta<Int, TS<Int>>({{0, 200}, {9, 5}})),
+          values<Value>(dict_delta<Int, TS<Int>>({{0, 1}, {1, 2}}),
+                        dict_delta<Int, TS<Int>>({{2, 9}})))),
+      values<Value>(
+          dict_delta<Int, TS<Int>>({{0, 111}, {1, 11}, {2, 1}}),
+          dict_delta<Int, TS<Int>>({{0, 216}, {1, 16}, {2, 6}, {9, 5}})));
+}
+
+TEST_CASE("mesh_: a chain of parked dependencies settles from its base",
+          "[hgraph#2372]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+
+  CHECK_OUTPUT(
+      (eval_node<stdlib::mesh_, TSD<Int, TS<Int>>, TSD<Int, TS<Int>>>(
+          fn<ExprFn>(),
+          values<Value>(
+              dict_delta<Int, TS<Int>>({{0, 100}, {1, 10}, {2, 1}, {3, 0}}),
+              dict_delta<Int, TS<Int>>({{0, 200}, {9, 5}})),
+          values<Value>(dict_delta<Int, TS<Int>>({{0, 1}, {1, 2}, {2, 3}}),
+                        dict_delta<Int, TS<Int>>({{3, 9}})))),
+      values<Value>(
+          dict_delta<Int, TS<Int>>({{0, 111}, {1, 11}, {2, 1}, {3, 0}}),
+          dict_delta<Int, TS<Int>>(
+              {{0, 216}, {1, 16}, {2, 6}, {3, 5}, {9, 5}})));
+}
+
+TEST_CASE("mesh_: a parked dependency that turns out to have no work releases "
+          "its waiters",
+          "[hgraph#2372]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+
+  // Instance 2 re-evaluates to the same value, so instance 1 is woken but
+  // never becomes due. Instance 0 must still run.
+  CHECK_OUTPUT(
+      (eval_node<stdlib::mesh_, TSD<Int, TS<Int>>, TSD<Int, TS<Int>>>(
+          fn<DedupExprFn>(),
+          values<Value>(dict_delta<Int, TS<Int>>({{0, 100}, {1, 10}, {2, 1}}),
+                        dict_delta<Int, TS<Int>>({{0, 200}, {9, 0}})),
+          values<Value>(dict_delta<Int, TS<Int>>({{0, 1}, {1, 2}}),
+                        dict_delta<Int, TS<Int>>({{2, 9}})))),
+      values<Value>(dict_delta<Int, TS<Int>>({{0, 111}, {1, 11}, {2, 1}}),
+                    dict_delta<Int, TS<Int>>({{0, 211}, {9, 0}})));
+}
+
+TEST_CASE("mesh_: retargeting onto an instance whose own dependency is "
+          "expanding waits for it",
+          "[hgraph#2372]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+
+  // Instance 0 starts at the top of its own chain, so it already outranks
+  // instance 1. In cycle 2 it moves to 1 while the base of 1's chain moves to
+  // the new on-demand key 9. Nothing else selects 1 for evaluation, so 0 is
+  // the first to ask for it.
+  SECTION("the dependency reads the expanding instance directly") {
+    CHECK_OUTPUT(
+        (eval_node<KeyedExprG>(
+            values<Value>(dict_delta<Int, TS<Int>>({{0, 100}, {1, 10}, {2, 1},
+                                                    {3, 0}, {4, 0}, {5, 0},
+                                                    {9, 5}}),
+                          dict_delta<Int, TS<Int>>({{0, 200}})),
+            values<Value>(
+                dict_delta<Int, TS<Int>>({{0, 3}, {3, 4}, {4, 5}, {1, 2}}),
+                dict_delta<Int, TS<Int>>({{0, 1}, {2, 9}})),
+            values<Value>(set_delta<Int>({0, 1, 2, 3, 4, 5}, {}), none))),
+        values<Value>(
+            dict_delta<Int, TS<Int>>(
+                {{0, 100}, {1, 11}, {2, 1}, {3, 0}, {4, 0}, {5, 0}}),
+            dict_delta<Int, TS<Int>>({{0, 216}, {1, 16}, {2, 6}, {9, 5}})));
+  }
+  SECTION("another idle instance sits between them") {
+    CHECK_OUTPUT(
+        (eval_node<KeyedExprG>(
+            values<Value>(dict_delta<Int, TS<Int>>({{0, 100}, {1, 10}, {2, 1},
+                                                    {3, 0}, {4, 0}, {5, 0},
+                                                    {6, 0}, {7, 0}, {9, 5}}),
+                          dict_delta<Int, TS<Int>>({{0, 200}})),
+            values<Value>(dict_delta<Int, TS<Int>>({{0, 3}, {3, 4}, {4, 5},
+                                                    {5, 7}, {1, 6}, {6, 2}}),
+                          dict_delta<Int, TS<Int>>({{0, 1}, {2, 9}})),
+            values<Value>(set_delta<Int>({0, 1, 2, 3, 4, 5, 6, 7}, {}), none))),
+        values<Value>(
+            dict_delta<Int, TS<Int>>({{0, 100}, {1, 11}, {2, 1}, {3, 0}, {4, 0},
+                                      {5, 0}, {6, 1}, {7, 0}}),
+            dict_delta<Int, TS<Int>>(
+                {{0, 216}, {1, 16}, {2, 6}, {6, 6}, {9, 5}})));
+  }
 }
 
 TEST_CASE("mesh_: retargeting onto an existing quiescent instance settles "

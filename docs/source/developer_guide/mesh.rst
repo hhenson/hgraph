@@ -253,16 +253,22 @@ pause, and the mesh node is the pause *boundary* that resolves it). The model:
   yielding ``mesh_subscribe`` node, which now reads the available result and
   produces its output, after which the downstream portion runs. The committed
   prefix is never re-entered. A dependency whose result was already available
-  causes no pause. "Already available" is precise: the dependency settled
-  *this* cycle, **or** it exists, is not itself paused, and has nothing
-  scheduled at or before the current time — a **quiescent** instance's current
-  output *is* its settled result and is read directly. Pausing on a quiescent
-  dependency would deadlock: the resolver only evaluates due-or-paused
-  instances, so the requester would re-pause on every pass until the settle
-  guard threw (regression 2026-07-15, exposed by the comparative bench's churn
-  scenario — a dependent re-registering against an instance that has no work
-  this cycle). Rank order keeps the quiescence test sound: a due dependency is
-  ranked below its requester and therefore ran earlier in the same pass.
+  causes no pause. "Already available" is precise: this cycle has **resolved**
+  the dependency. Either it settled *this* cycle, or the settle loop offered it
+  *this* cycle, after resolving its own dependencies, and it had nothing to do.
+  Such a **quiescent** instance's current output *is* its settled result and is
+  read directly.
+- Having nothing scheduled is **not** enough to be quiescent. An instance that is
+  itself parked, or that nothing has selected this cycle, is not due either, yet
+  a dependency further down its chain may still tick and change its result.
+  Reading it then publishes last cycle's value, and the settled reader is not
+  offered again (hgraph#2372). A requester therefore parks on every unresolved
+  dependency. Parking adds the dependency to the worklist, which offers it and,
+  by the same rule, its own dependencies first. An instance found quiescent wakes
+  its waiters exactly as a settled one does, so parking on one cannot deadlock
+  (regression 2026-07-15: a requester that paused on a quiescent instance was
+  retried until the settle guard threw). Once an instance is resolved, its other
+  readers use its output without waiting.
 - The orchestration is an **iterative worklist with a waiting stack** (not deep
   recursion): a parked instance is set aside, its dependency is run, then it is
   resumed. This bounds the C++ call stack regardless of dependency depth — the
@@ -336,10 +342,10 @@ multi-cycle-settle ordering:
 
   The loop is **dependency-aware** (2026-09-18). An instance that pauses on a
   dependency which will settle this cycle is *parked* on it: it leaves the
-  candidate set and is offered again only when that dependency settles or is
-  removed. Rank order is therefore a heuristic that avoids needless pauses,
-  not what correctness rests on -- an instance evaluated ahead of its
-  dependency merely parks and is woken in its turn. Three things follow, each
+  candidate set and is offered again only when that dependency settles, is found
+  quiescent, or is removed. Rank order is therefore a heuristic that avoids
+  needless pauses, not what correctness rests on -- an instance evaluated ahead
+  of its dependency merely parks and is woken in its turn. Three things follow, each
   of which was separately quadratic in the depth of a chain discovered within
   one cycle:
 

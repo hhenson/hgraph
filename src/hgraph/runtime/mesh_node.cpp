@@ -89,9 +89,13 @@ struct MeshEntry {
   // Pause/resume settle state, per cycle:
   bool paused{false};            // paused this cycle, awaiting a dependency
   DateTime settled_time{MIN_DT}; // completed (no pause) at this evaluation time
+  // Offered at this evaluation time, with every dependency resolved, and found
+  // to have no work. Not being due is not enough: a dependency further down may
+  // still tick and make it due.
+  DateTime quiescent_time{MIN_DT};
   // Dependency-aware wake-up. An instance that pauses on a dependency which
   // will settle this cycle is PARKED on it: it leaves the candidate set and is
-  // offered again only when that dependency settles or is removed. Retrying
+  // offered again only when that dependency resolves or is removed. Retrying
   // every paused instance on every pass made a chain of depth D discovered in
   // one cycle cost D * D child evaluations.
   std::size_t awaiting_slot{KeySlotStore::npos}; // the dependency parked on, if any
@@ -791,7 +795,18 @@ void park_on_dependency(MeshNodeStorage &storage, MeshEntry &requester,
   }
 }
 
-/** Return a recorded dependency which still has work in this cycle. */
+/** True when the instance's output is its final result for this cycle. */
+[[nodiscard]] bool resolved_this_cycle(const MeshEntry &entry,
+                                       DateTime evaluation_time) {
+  if (entry.settled_time == evaluation_time) {
+    return true;
+  }
+  return entry.quiescent_time == evaluation_time && !entry.paused &&
+         entry.awaiting_slot == KeySlotStore::npos && entry.graph.has_value() &&
+         entry.graph.view().next_scheduled_time() > evaluation_time;
+}
+
+/** Return a recorded dependency which is not yet resolved in this cycle. */
 [[nodiscard]] std::size_t dependency_to_await(
     const MeshNodeStorage &storage, const MeshEntry &requester,
     DateTime evaluation_time) {
@@ -809,11 +824,7 @@ void park_on_dependency(MeshNodeStorage &storage, MeshEntry &requester,
     if (dependency == nullptr || !dependency->graph.has_value()) {
       throw std::logic_error("mesh_ dependency has no child graph");
     }
-    if (dependency->settled_time == evaluation_time) {
-      continue;
-    }
-    if (dependency->paused ||
-        dependency->graph.view().next_scheduled_time() <= evaluation_time) {
+    if (!resolved_this_cycle(*dependency, evaluation_time)) {
       return slot;
     }
   }
@@ -1291,6 +1302,10 @@ bool mesh_evaluate_impl(const void *, const NodeView &view,
         } else {
           entry->schedule_context.pulled_when = MAX_DT;
         }
+        // Its dependencies are resolved and it has no work, so its current
+        // output is final. Whoever waits for it can run.
+        entry->quiescent_time = evaluation_time;
+        wake_waiters(storage, *entry, ranked.second);
         continue;
       }
 
@@ -2234,34 +2249,23 @@ bool MeshNodeView::add_dependency(const ValueView &key,
     // order.
     ValueSet on_stack;
     re_rank(storage, key, depends_on, on_stack);
-    if (dep_entry->paused ||
-        (dep_entry->graph.has_value() &&
-         dep_entry->graph.view().next_scheduled_time() <= t)) {
+    if (!resolved_this_cycle(*dep_entry, t)) {
       storage.pause_dependency_slot = storage.find_slot(depends_on);
     }
     return false;
   }
 
-  // The dependency exists and is ranked below us: available if it produced its
-  // result this cycle, OR if it has nothing to do this cycle — a quiescent
-  // instance's current output IS its settled result, and the settle loop only
-  // runs due-or-paused instances, so pausing on it would never be resolved
-  // (the requester would re-pause every pass until the guard threw). Rank
-  // order makes the quiescence test sound: a due dependency ran earlier in
-  // the same pass and is already settled or paused by the time we ask.
-  if (dep_entry->settled_time == t) {
+  // The dependency exists and is ranked below us. It is available once this
+  // cycle has resolved it: it settled, or it was offered and had no work. An
+  // instance nobody selected this cycle has not been offered yet, and something
+  // it depends on may be about to tick, so its current output cannot be trusted
+  // on sight. Parking on it makes the settle loop offer it, and in turn its own
+  // dependencies, before this requester resumes.
+  if (resolved_this_cycle(*dep_entry, t)) {
     return true;
   }
-  if (!dep_entry->graph.has_value()) {
-    return false;
-  }
-  if (dep_entry->paused || dep_entry->graph.view().next_scheduled_time() <= t) {
-    // Due or paused: it will settle this cycle, so wait for that rather than
-    // be retried on every pass until it does.
-    storage.pause_dependency_slot = storage.find_slot(depends_on);
-    return false;
-  }
-  return true;
+  storage.pause_dependency_slot = storage.find_slot(depends_on);
+  return false;
 }
 
 void MeshNodeView::remove_dependency(const ValueView &key,

@@ -65,3 +65,26 @@ def test_mesh_waits_for_a_paused_dependency_before_settling_its_dependent():
         {0: 12, 1: 10, 2: 2},
         {0: 28, 1: 25, 2: 3, 11: 12, 12: 13},
     ]
+
+
+@hg.graph
+def _linked(val: hg.TS[int], link: hg.TS[int]) -> hg.TS[int]:
+    return val + hg.default(hg.mesh_(_linked)[link], 0)
+
+
+def test_mesh_waits_for_a_dependency_that_is_itself_waiting():
+    # hgraph#2372: 0 reads 1, 1 reads 2, and 2 moves to the new key 9.
+    @hg.graph
+    def g(val: hg.TSD[int, hg.TS[int]], link: hg.TSD[int, hg.TS[int]]) -> hg.TSD[int, hg.TS[int]]:
+        return hg.mesh_(_linked, val, link)
+
+    assert hg.eval_node(
+        g,
+        [{0: 100, 1: 10, 2: 1}, {0: 200, 9: 5}, None, {0: 300}],
+        [{0: 1, 1: 2}, {2: 9}, None, None],
+    ) == [
+        {0: 111, 1: 11, 2: 1},
+        {0: 216, 1: 16, 2: 6, 9: 5},
+        None,
+        {0: 316},
+    ]
