@@ -1,8 +1,10 @@
 #include <hgraph/lib/std/operators/impl/json_impl.h>
 #include <hgraph/util/scope.h>
 #include <hgraph/types/time_series/visitor.h>
+#include <hgraph/types/value/value_hash.h>
 #include <hgraph/types/value/visitor.h>
 
+#include <ankerl/unordered_dense.h>
 #include <fmt/format.h>
 // The fetched simdjson is not a system include (#2107), so MSVC /W4 reports
 // warnings inside its headers. Quiet them for this include only.
@@ -1211,7 +1213,6 @@ namespace hgraph::stdlib
                     parsed.value       = json_fragment::parse_value(legacy, cursor);
                 }
             }
-            validate_delta(schema, parsed.value.view());
             return parsed;
         }
 
@@ -1269,6 +1270,60 @@ namespace hgraph::stdlib
                 default:
                     return {.form  = ParsedDelta::Form::Current,
                             .value = json_fragment::parse_value(plan.value, cursor)};
+            }
+        }
+
+        /** Raise for what the output would refuse while ``parsed`` is written,
+            so that nothing of it is written. */
+        static void validate_parsed(const TSValueTypeMetaData &schema, const DeltaTarget &target, const ParsedDelta &parsed)
+        {
+            switch (parsed.form)
+            {
+                case ParsedDelta::Form::Current: validate_current_value(schema, parsed.value.view()); return;
+                case ParsedDelta::Form::Delta: validate_delta(schema, parsed.value.view(), target); return;
+                case ParsedDelta::Form::Changes: break;
+            }
+            // A set refuses nothing, and only a window's own state decides.
+            if (schema.kind == TSTypeKind::TSS) { return; }
+            const bool  is_bundle = schema.kind == TSTypeKind::TSB;
+            const bool  stateful  = schema.contains_window();
+            const auto  child     = [&](const ParsedChange &change, const std::optional<TSOutputView> &held, bool changed) {
+                validate_parsed(is_bundle ? *schema.fields()[change.field].type : *schema.element_ts(),
+                                {.out = held ? &*held : nullptr, .now = target.now, .changed = target.changed || changed},
+                                change.delta);
+            };
+            ankerl::unordered_dense::set<Value, ValueHash, ValueEqual> named;
+            std::vector<bool>                                          written(is_bundle ? schema.field_count() : 0);
+            for (std::size_t index = 0; index < parsed.changes.size(); ++index)
+            {
+                const ParsedChange         &change = parsed.changes[index];
+                std::optional<TSOutputView> held;
+                bool                        repeated = false;
+                if (stateful && schema.kind == TSTypeKind::TSD)
+                {
+                    repeated = !named.insert(change.key).second;
+                    if (target.out != nullptr)
+                    {
+                        const auto dict = target.out->as_dict();
+                        if (dict.contains(change.key.view())) { held.emplace(dict.at_slot(dict.find_slot(change.key.view()))); }
+                    }
+                }
+                else if (stateful && is_bundle)
+                {
+                    repeated              = written[change.field];
+                    written[change.field] = true;
+                    if (target.out != nullptr)
+                    {
+                        const auto bundle = target.out->as_bundle();
+                        held.emplace(bundle.at(change.field));
+                    }
+                }
+                else if (stateful && target.out != nullptr)
+                {
+                    const auto list = target.out->as_list();
+                    if (index < list.size()) { held.emplace(list.at(index)); }
+                }
+                if (!change.is_null) { child(change, held, repeated); }
             }
         }
 
@@ -1385,7 +1440,6 @@ namespace hgraph::stdlib
                         json_fragment::fail(scan, "trailing window recording data");
                     }
                     if (!decoded.has_value()) { decode_event(*event); }
-                    validate_delta(*plan.schema, decoded.view());
                     cursor = scan;
                     return {.form = ParsedDelta::Form::Delta, .value = std::move(decoded)};
                 }
@@ -1405,6 +1459,7 @@ namespace hgraph::stdlib
             {
                 json_fragment::fail(cursor, "trailing content");
             }
+            validate_parsed(*plan.schema, {.out = &out, .now = out.evaluation_time()}, parsed);
             apply_parsed(out, parsed);
         }
     }  // namespace json_ts_detail

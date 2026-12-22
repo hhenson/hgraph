@@ -562,7 +562,7 @@ def test_editable_table_reports_only_the_user_edit(empty_row):
     pytest.importorskip("perspective")
     manager = PerspectiveTablesManager()
     published = threading.Semaphore(0)
-    edited = threading.Event()
+    delivered = threading.Event()
     received = []
     errors = []
     senders = {}
@@ -589,12 +589,13 @@ def test_editable_table_reports_only_the_user_edit(empty_row):
             {key: child.value for key, child in value.edits.modified_items()},
             set(value.removes.added()) if value.removes.modified else set(),
         ))
-        if received[-1][0].get(2) == 25.0:
-            edited.set()
 
     @hg.sink_node
     def stop(value: hg.TS[bool], engine: hg.EvaluationEngineApi = None):
-        engine.request_engine_stop()
+        if value.value:
+            engine.request_engine_stop()
+        else:
+            delivered.set()
 
     @hg.graph
     def app():
@@ -613,8 +614,11 @@ def test_editable_table_reports_only_the_user_edit(empty_row):
             if empty_row:
                 row["_id"] = 1
             table.update([row], port_id=table.make_port())
-            # The edit comes after both rows, so it is the last to arrive.
-            edited.wait()
+            # The table reports an edit before ``update`` returns, so by now
+            # the graph has been sent all it will be. What is sent before the
+            # first of these two ticks arrives by the second, whatever it is.
+            senders["finished"](False)
+            delivered.wait()
         except BaseException as error:
             errors.append(error)
         finally:
@@ -630,7 +634,7 @@ def test_editable_table_reports_only_the_user_edit(empty_row):
             # A graph that failed releases none of these; its error is the
             # result.
             published.release(2)
-            edited.set()
+            delivered.set()
             thread.join()
             manager.close()
 

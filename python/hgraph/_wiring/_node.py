@@ -15,7 +15,7 @@ from .._types import (AUTO_RESOLVE, SIGNAL, TS,
                       wiring_signature_of as _wiring_signature_of,
                       _ContextExpr, _GenericTsExpr, _Required, _TsExpr,
                       _TypeVarSentinel, _ACCEPTED_PREFIX, _accepted_pattern_of,
-                      _evaluated_annotations, _observed_annotation,
+                      _declared_shape, _evaluated_annotations, _observed_annotation,
                       _is_ts_annotation, _pattern_of, _ts_union_members,
                       _type_var_name, _value_type)
 from ._core import (IncorrectTypeBinding, RequirementsNotMetWiringError,
@@ -101,9 +101,12 @@ def binding_matches(annotation, port_tp, scope, pattern=None):
                 return True
         if (handle.kind == _tsw_kind() and port_tp is not None and
                 _hgraph.value_ts(port_tp).kind == _tsw_kind()):
+            observed = _hgraph.value_ts(port_tp)
             element, produced = (
                 _hgraph.ts(_hgraph.vt_element(_hgraph.ts_value_vt(window)))
-                for window in (handle, _hgraph.value_ts(port_tp)))
+                for window in (handle, observed))
+            if port_tp != observed:   # the rules of a ``TS`` differ by reference
+                produced = _hgraph.ref_ts(produced)
             return binding_matches(_TsExpr(element, f"TS[{element!r}]"), produced, scope)
         if (handle.is_tsb and port_tp is not None and
                 _hgraph.value_ts(port_tp).is_tsb and
@@ -170,7 +173,8 @@ def _union_member_shape(members, port_tp, scope):
     a value consumer observes there (the member decides whether the input
     follows a reference, as for every other input: TS-18), then the first one
     ``binding_matches`` accepts. A member whose pattern names no one type, as a
-    window of any size does, takes the shape the port shows a value consumer.
+    window of any size does, takes the shape the port shows a value consumer,
+    with the member's own references.
     A failed match can leave variables bound, so each is tried on a copy of
     ``scope``.
     """
@@ -189,7 +193,8 @@ def _union_member_shape(members, port_tp, scope):
         if binding_matches(member, port_tp, trial):
             binding_matches(member, port_tp, scope)
             return (member.handle if isinstance(member, _TsExpr)
-                    else scope.resolve_ts(_pattern_of(member)) or observed)
+                    else scope.resolve_ts(_pattern_of(member))
+                    or _declared_shape(member, observed))
     return None
 
 

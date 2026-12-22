@@ -119,6 +119,7 @@ namespace hgraph
                 const ValueTypeMetaData *element = nullptr;
                 if (concrete != nullptr && concrete->value_kind() == ValueTypeKind::List)
                 {
+                    if (pattern.tuples_only && !concrete->is_variadic_tuple()) { return false; }
                     element = concrete->element_type;
                 }
                 else if (concrete != nullptr && concrete->value_kind() == ValueTypeKind::Tuple)
@@ -247,6 +248,7 @@ namespace hgraph
             case ScalarPattern::Kind::UnknownTuple:
                 if (concrete->value_kind() == ValueTypeKind::List)
                 {
+                    if (pattern.tuples_only && !concrete->is_variadic_tuple()) { return false; }
                     return pattern.children.empty() ||
                            scalar_pattern_match(pattern.children[0], concrete->element_type, map);
                 }
@@ -260,7 +262,11 @@ namespace hgraph
             case ScalarPattern::Kind::HomogeneousTuple:
             {
                 const ValueTypeMetaData *element = nullptr;
-                if (concrete->value_kind() == ValueTypeKind::List) { element = concrete->element_type; }
+                if (concrete->value_kind() == ValueTypeKind::List)
+                {
+                    if (pattern.tuples_only && !concrete->is_variadic_tuple()) { return false; }
+                    element = concrete->element_type;
+                }
                 else if (concrete->value_kind() == ValueTypeKind::Tuple) { element = homogeneous_tuple_element(concrete); }
                 return element != nullptr && !pattern.children.empty() &&
                        scalar_pattern_match(pattern.children[0], element, map);
