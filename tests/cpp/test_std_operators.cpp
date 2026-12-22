@@ -2171,18 +2171,74 @@ namespace
         }
     };
 
-    // The first source is ``a`` or ``b``.
-    struct UnionSelectedSetGraph
+    // The first source of the set operator is ``a`` or ``b``.
+    template <typename Operator>
+    struct SelectedSetGraph
     {
-        static constexpr auto name = "union_selected_set_graph";
+        static constexpr auto name = "selected_set_graph";
 
         static Port<TSS<Int>> compose(Wiring &w, Port<TS<Bool>> first, Port<TSS<Int>> a, Port<TSS<Int>> b,
                                       Port<TSS<Int>> other)
         {
             auto selected = wire<stdlib::if_then_else>(w, first, a, b).as<TSS<Int>>();
-            return wire<stdlib::union_>(w, selected, other).as<TSS<Int>>();
+            return wire<Operator>(w, selected, other).template as<TSS<Int>>();
         }
     };
+
+    // The members of ``ts``, or no value at all while ``live`` is false. The
+    // output is cleared in place: its consumers are not re-pointed.
+    struct ClearableSet
+    {
+        static constexpr auto name = "clearable_set";
+
+        static void eval(In<"ts", TSS<Int>> ts, In<"live", TS<Bool>> live, Out<TSS<Int>> out, DateTime now)
+        {
+            TSSOutputView &erased = out;
+            if (!live.value())
+            {
+                static_cast<void>(erased.TSOutputTypedView<TSSOutputView>::begin_mutation(now).invalidate());
+                return;
+            }
+            auto                mutation = erased.begin_mutation(now);
+            const TSSInputView &source   = ts;
+            for (const ValueView &key : source.removed()) { static_cast<void>(mutation.remove(key)); }
+            for (const ValueView &key : source.values()) { static_cast<void>(mutation.add(key)); }
+        }
+    };
+
+    template <typename Operator>
+    struct ClearedSetGraph
+    {
+        static constexpr auto name = "cleared_set_graph";
+
+        static Port<TSS<Int>> compose(Wiring &w, Port<TSS<Int>> lhs, Port<TSS<Int>> rhs, Port<TS<Bool>> live)
+        {
+            return wire<Operator>(w, lhs, wire<ClearableSet>(w, rhs, live)).template as<TSS<Int>>();
+        }
+    };
+
+    // The members a set operator reads in a last cycle that applies the given
+    // changes to two sets of ``size`` members that share half of them: a run
+    // with that cycle, less a run in which nothing ticks. ``none`` is no change.
+    template <typename Evaluate>
+    std::size_t member_reads(Evaluate evaluate, std::int64_t size, std::optional<Value> lhs, std::optional<Value> rhs)
+    {
+        const auto range = [](std::int64_t from, std::int64_t to) {
+            std::vector<CountedMember> members;
+            for (std::int64_t value = from; value < to; ++value) { members.emplace_back(value); }
+            return set_delta<CountedMember>(std::move(members), {});
+        };
+        const auto reads = [&](std::optional<Value> x, std::optional<Value> y) {
+            const std::vector<std::optional<Value>> xs{range(0, size), std::move(x)};
+            const std::vector<std::optional<Value>> ys{range(size / 2, size + size / 2), std::move(y)};
+            CountedMember::reads = 0;
+            static_cast<void>(evaluate(xs, ys));
+            return CountedMember::reads;
+        };
+        return reads(std::move(lhs), std::move(rhs)) - reads(std::nullopt, std::nullopt);
+    }
+
+    std::vector<CountedMember> counted(std::int64_t value) { return {CountedMember{value}}; }
 
     struct CreateInvalidTsdChild
     {
@@ -5890,35 +5946,16 @@ TEST_CASE("std operators: a set union and merge read only the members that chang
     static_cast<void>(TypeRegistry::instance().register_scalar<CountedMember>("tests.CountedMember"));
     using Set = TSS<CountedMember>;
 
-    const auto range = [](std::int64_t from, std::int64_t to) {
-        std::vector<CountedMember> members;
-        for (std::int64_t value = from; value < to; ++value) { members.emplace_back(value); }
-        return set_delta<CountedMember>(std::move(members), {});
-    };
-    const auto one = [](std::int64_t value) { return std::vector<CountedMember>{CountedMember{value}}; };
-
-    // The members read by a last cycle that applies ``change`` to the first
-    // set: a run with that cycle, less a run in which nothing ticks.
-    const auto cost = [&](auto evaluate, std::int64_t size, Value change) {
-        const auto y     = values<Value>(range(size / 2, size + size / 2), none);
-        const auto reads = [&](const auto &x) {
-            CountedMember::reads = 0;
-            static_cast<void>(evaluate(x, y));
-            return CountedMember::reads;
-        };
-        return reads(values<Value>(range(0, size), std::move(change))) - reads(values<Value>(range(0, size), none));
-    };
-
     const auto check = [&](auto evaluate) {
         const auto compare = [&](auto change) {
-            const std::size_t small = cost(evaluate, 1'000, change(1'000));
+            const std::size_t small = member_reads(evaluate, 1'000, change(1'000), std::nullopt);
             CHECK(small > 0);
-            CHECK(cost(evaluate, 100'000, change(100'000)) == small);
+            CHECK(member_reads(evaluate, 100'000, change(100'000), std::nullopt) == small);
         };
-        compare([&](std::int64_t) { return set_delta<CountedMember>(one(-1), {}); });
+        compare([](std::int64_t) { return set_delta<CountedMember>(counted(-1), {}); });
         // One that no other set holds, and one that another set still holds.
-        compare([&](std::int64_t) { return set_delta<CountedMember>({}, one(0)); });
-        compare([&](std::int64_t size) { return set_delta<CountedMember>({}, one(size - 1)); });
+        compare([](std::int64_t) { return set_delta<CountedMember>({}, counted(0)); });
+        compare([](std::int64_t size) { return set_delta<CountedMember>({}, counted(size - 1)); });
     };
     check([](const auto &x, const auto &y) { return eval_node<stdlib::union_, Set, Set>(x, y); });
     check([](const auto &x, const auto &y) { return eval_node<stdlib::merge, Set, Set>(x, y); });
@@ -5935,7 +5972,7 @@ TEST_CASE("std operators: a set union follows a re-pointed source and then its c
     };
     // The third cycle moves to b, which changes in the same cycle; b then
     // changes twice; a changes unseen; the last two cycles move back to a.
-    CHECK_OUTPUT(eval_node<UnionSelectedSetGraph>(
+    CHECK_OUTPUT(eval_node<SelectedSetGraph<stdlib::union_>>(
                      values<Bool>(true, none, false, none, none, none, true, none),
                      values<Value>(set({1, 2}), set({3}), none, none, none, set({4}, {1}), none, set({}, {2})),
                      values<Value>(set({2, 7}), none, set({8}), set({9}, {7}), set({}, {8}), none, none, set({5})),
@@ -5949,6 +5986,94 @@ TEST_CASE("std operators: a set union follows a re-pointed source and then its c
     CHECK_OUTPUT(eval_node<MergeRoutedSetGraph>(keys, values<Bool>(true, false, none, true, none),
                                                 values<Value>(set({2, 3}), none, set({6}), none, set({}, {2}))),
                  values<Value>(set({1, 2, 3}), set({}, {1}), set({6}), set({1, 4}), set({5}, {1})));
+}
+
+// hgraph#2459: as for union. A change of either set can add a member to the
+// result or remove one.
+TEST_CASE("std operators: set intersection and differences read only the members that changed")
+{
+    stdlib::register_standard_operators();
+    static_cast<void>(TypeRegistry::instance().register_scalar<CountedMember>("tests.CountedMember"));
+    using Set = TSS<CountedMember>;
+
+    const auto check = [](auto evaluate) {
+        const auto compare = [&](auto lhs, auto rhs) {
+            const std::size_t small = member_reads(evaluate, 1'000, lhs(1'000), rhs(1'000));
+            CHECK(small > 0);
+            CHECK(member_reads(evaluate, 100'000, lhs(100'000), rhs(100'000)) == small);
+        };
+        const auto add    = [](auto member) {
+            return [=](std::int64_t size) {
+                return std::optional{set_delta<CountedMember>(counted(member(size)), {})};
+            };
+        };
+        const auto remove = [](auto member) {
+            return [=](std::int64_t size) {
+                return std::optional{set_delta<CountedMember>({}, counted(member(size)))};
+            };
+        };
+        const auto idle       = [](std::int64_t) { return std::optional<Value>{}; };
+        const auto lhs_only   = [](std::int64_t) { return std::int64_t{0}; };
+        const auto shared     = [](std::int64_t size) { return size - 1; };
+        const auto rhs_only   = [](std::int64_t size) { return size; };
+        const auto in_neither = [](std::int64_t) { return std::int64_t{-1}; };
+
+        compare(add(in_neither), idle);
+        compare(add(rhs_only), idle);
+        compare(remove(lhs_only), idle);
+        compare(remove(shared), idle);
+        compare(idle, add(in_neither));
+        compare(idle, add(lhs_only));
+        compare(idle, remove(rhs_only));
+        compare(idle, remove(shared));
+        compare(remove(shared), remove(shared));
+    };
+    check([](const auto &x, const auto &y) { return eval_node<stdlib::intersection_, Set, Set>(x, y); });
+    check([](const auto &x, const auto &y) { return eval_node<stdlib::difference_, Set, Set>(x, y); });
+    check([](const auto &x, const auto &y) { return eval_node<stdlib::symmetric_difference_, Set, Set>(x, y); });
+}
+
+// The inputs of the union test above, for the three other operators.
+TEST_CASE("std operators: set intersection and differences follow a re-pointed source and then its changes")
+{
+    stdlib::register_standard_operators();
+    const auto set = [](std::vector<Int> added, std::vector<Int> removed = {}) {
+        return set_delta<Int>(std::move(added), std::move(removed));
+    };
+    const auto first = values<Bool>(true, none, false, none, none, none, true, none);
+    const auto a     = values<Value>(set({1, 2}), set({3}), none, none, none, set({4}, {1}), none, set({}, {2}));
+    const auto b     = values<Value>(set({2, 7}), none, set({8}), set({9}, {7}), set({}, {8}), none, none, set({5}));
+    const auto other = values<Value>(set({3, 9}), none, none, none, set({}, {9}), none, none, set({6}));
+    CHECK_OUTPUT(eval_node<SelectedSetGraph<stdlib::intersection_>>(first, a, b, other),
+                 values<Value>(set({}), set({3}), set({}, {3}), set({9}), set({}, {9}), none, set({3}), none));
+    CHECK_OUTPUT(eval_node<SelectedSetGraph<stdlib::difference_>>(first, a, b, other),
+                 values<Value>(set({1, 2}), none, set({7, 8}, {1}), set({}, {7}), set({9}, {8}), none, set({4}, {9}),
+                               set({}, {2})));
+    CHECK_OUTPUT(eval_node<SelectedSetGraph<stdlib::symmetric_difference_>>(first, a, b, other),
+                 values<Value>(set({1, 2, 3, 9}), set({}, {3}), set({3, 7, 8}, {1}), set({}, {7, 9}), set({9}, {8}),
+                               none, set({4}, {3, 9}), set({6}, {2})));
+}
+
+// difference does not run while an input has no value, so it does not see what
+// the other input changes meanwhile. The second source is cleared in the second
+// cycle and is back, with the same members, in the fourth.
+TEST_CASE("std operators: set operators catch up when a cleared source has a value again")
+{
+    stdlib::register_standard_operators();
+    const auto set = [](std::vector<Int> added, std::vector<Int> removed = {}) {
+        return set_delta<Int>(std::move(added), std::move(removed));
+    };
+    const auto lhs  = values<Value>(set({1, 2, 3}), none, set({4}, {1}), set({5}), set({}, {2}));
+    const auto rhs  = values<Value>(set({3, 9}), none, none, none, none);
+    const auto live = values<Bool>(true, false, none, true, none);
+    CHECK_OUTPUT(eval_node<ClearedSetGraph<stdlib::difference_>>(lhs, rhs, live),
+                 values<Value>(set({1, 2}), none, none, set({4, 5}, {1}), set({}, {2})));
+    CHECK_OUTPUT(eval_node<ClearedSetGraph<stdlib::intersection_>>(lhs, rhs, live),
+                 values<Value>(set({3}), set({}, {3}), none, set({3}), none));
+    CHECK_OUTPUT(eval_node<ClearedSetGraph<stdlib::symmetric_difference_>>(lhs, rhs, live),
+                 values<Value>(set({1, 2, 9}), set({3}, {9}), set({4}, {1}), set({5, 9}, {3}), set({}, {2})));
+    CHECK_OUTPUT(eval_node<ClearedSetGraph<stdlib::union_>>(lhs, rhs, live),
+                 values<Value>(set({1, 2, 3, 9}), set({}, {9}), set({4}, {1}), set({5, 9}), set({}, {2})));
 }
 
 TEST_CASE("std operators: fixed TSL REF composition flips through an empty reference")

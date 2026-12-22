@@ -383,18 +383,20 @@ namespace
             return stdlib::component<UnpartitionStrategy>(w, "strategy", input);
         }
     };
-    struct UnionStrategy
+    template <typename Operator>
+    struct SetStrategy
     {
         static Port<TSS<Int>> compose(Wiring &w, NamedPort<"lhs", TSS<Int>> lhs, NamedPort<"rhs", TSS<Int>> rhs)
         {
-            return wire<stdlib::union_>(w, lhs, rhs).as<TSS<Int>>();
+            return wire<Operator>(w, lhs, rhs).template as<TSS<Int>>();
         }
     };
-    struct UnionComponent
+    template <typename Operator>
+    struct SetComponent
     {
         static Port<TSS<Int>> compose(Wiring &w, Port<TSS<Int>> lhs, Port<TSS<Int>> rhs)
         {
-            return stdlib::component<UnionStrategy>(w, "strategy", lhs, rhs);
+            return stdlib::component<SetStrategy<Operator>>(w, "strategy", lhs, rhs);
         }
     };
 }  // namespace
@@ -421,25 +423,36 @@ TEST_CASE("component checkpoint restores unpartition's partition ownership", "[c
                  values<Value>(set_delta<Int>({3}, {}), set_delta<Int>({}, {2, 3})));
 }
 
-// Which sets union last read is derived state (hgraph#2457): a restored union
-// is still a component member and knows what each source holds.
-TEST_CASE("component checkpoint restores a set union", "[checkpoint][component]")
+// Which sets an operator last read is derived state (hgraph#2457, hgraph#2459):
+// a restored operator is still a component member and knows what each source
+// holds.
+TEST_CASE("component checkpoint restores the set operators", "[checkpoint][component]")
 {
     stdlib::register_standard_operators();
-    GlobalContext context;
-    std::optional<ComponentCheckpoint> completed;
-    configure_component_recovery(context.state().view(), {
-        .component_id = "strategy", .load = [&] { return completed; },
-        .commit = [&](const auto &image) { completed = image; }});
-    CHECK_OUTPUT(eval_node_with_options<UnionComponent>(interval(0, 1), values<Value>(set_delta<Int>({1, 2}, {})),
-                                                        values<Value>(set_delta<Int>({2, 3}, {}))),
-                 values<Value>(set_delta<Int>({1, 2, 3}, {})));
-    REQUIRE(completed);
-    // Resumed: 2 leaves with its last holder, after the first full read.
-    CHECK_OUTPUT(eval_node_with_options<UnionComponent>(
-                     interval(1, 4), values<Value>(set_delta<Int>({}, {1}), set_delta<Int>({4}, {2}), none),
-                     values<Value>(none, none, set_delta<Int>({}, {2}))),
-                 values<Value>(set_delta<Int>({}, {1}), set_delta<Int>({4}, {}), set_delta<Int>({}, {2})));
+    const auto set = [](std::vector<Int> added, std::vector<Int> removed = {}) {
+        return set_delta<Int>(std::move(added), std::move(removed));
+    };
+    // Resumed after the first cycle, in which the sources hold 1, 2 and 2, 3.
+    const auto check = [&]<typename Operator>(std::type_identity<Operator>, Value first, auto resumed) {
+        GlobalContext context;
+        std::optional<ComponentCheckpoint> completed;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "strategy", .load = [&] { return completed; },
+            .commit = [&](const auto &image) { completed = image; }});
+        CHECK_OUTPUT(eval_node_with_options<SetComponent<Operator>>(interval(0, 1), values<Value>(set({1, 2})),
+                                                                    values<Value>(set({2, 3}))),
+                     values<Value>(std::move(first)));
+        REQUIRE(completed);
+        CHECK_OUTPUT(eval_node_with_options<SetComponent<Operator>>(
+                         interval(1, 4), values<Value>(set({}, {1}), set({4}, {2}), none),
+                         values<Value>(none, none, set({}, {2}))),
+                     resumed);
+    };
+    check(std::type_identity<stdlib::union_>{}, set({1, 2, 3}), values<Value>(set({}, {1}), set({4}), set({}, {2})));
+    check(std::type_identity<stdlib::intersection_>{}, set({2}), values<Value>(none, set({}, {2}), none));
+    check(std::type_identity<stdlib::difference_>{}, set({1}), values<Value>(set({}, {1}), set({4}), none));
+    check(std::type_identity<stdlib::symmetric_difference_>{}, set({1, 3}),
+          values<Value>(set({}, {1}), set({2, 4}), set({}, {2})));
 }
 
 TEST_CASE("component checkpoint preserves until_true passivation across completed days", "[checkpoint][component]")
