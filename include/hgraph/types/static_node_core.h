@@ -1139,6 +1139,13 @@ namespace hgraph
 
         Out(TSOutputView view, DateTime /*evaluation_time*/) noexcept : TSSOutputView(std::move(view)) {}
 
+        using TSSOutputView::contains;
+        [[nodiscard]] bool contains(const TValue &key) const
+        {
+            return static_node_detail::with_typed_view(data_view().layout().key_binding, key,
+                                                       [this](const ValueView &k) { return TSSOutputView::contains(k); });
+        }
+
         /** Add ``key`` to the set; returns whether the set delta changed. */
         bool add(const TValue &key) const
         {

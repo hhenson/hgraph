@@ -4,7 +4,6 @@
 #include <hgraph/types/static_node.h>
 
 #include <concepts>
-#include <memory>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -13,10 +12,6 @@ namespace hgraph
 {
     namespace output_mutation_detail
     {
-        template <typename TValue> [[nodiscard]] ValueView key_view(const Out<TSS<TValue>> &out, const TValue &value) {
-            return ValueView{out.data_view().layout().key_binding, std::addressof(value)};
-        }
-
         template <typename TSchema> using output_value_t = typename Out<TSchema>::value_type;
 
         template <typename TSchema, typename TValue>
@@ -42,7 +37,7 @@ namespace hgraph
 
     /** Insert an absent member into a set output. */
     template <typename TValue> void insert(const Out<TSS<TValue>> &out, const TValue &value) {
-        if (out.contains(output_mutation_detail::key_view(out, value))) {
+        if (out.contains(value)) {
             throw std::invalid_argument("insert requires an absent TSS member");
         }
         if (!out.add(value)) { throw std::logic_error("TSS insert did not add the absent member"); }
@@ -50,12 +45,12 @@ namespace hgraph
 
     /** Ensure that a member exists in a set output. */
     template <typename TValue> void upsert(const Out<TSS<TValue>> &out, const TValue &value) {
-        if (!out.contains(output_mutation_detail::key_view(out, value))) { static_cast<void>(out.add(value)); }
+        if (!out.contains(value)) { static_cast<void>(out.add(value)); }
     }
 
     /** Remove a present member from a set output. */
     template <typename TValue> void remove(const Out<TSS<TValue>> &out, const TValue &value) {
-        if (!out.contains(output_mutation_detail::key_view(out, value))) {
+        if (!out.contains(value)) {
             throw std::out_of_range("remove requires a present TSS member");
         }
         if (!out.remove(value)) { throw std::logic_error("TSS remove did not remove the present member"); }
@@ -63,7 +58,7 @@ namespace hgraph
 
     /** Remove a member from a set output if it exists. */
     template <typename TValue> void discard(const Out<TSS<TValue>> &out, const TValue &value) {
-        if (out.contains(output_mutation_detail::key_view(out, value))) { static_cast<void>(out.remove(value)); }
+        if (out.contains(value)) { static_cast<void>(out.remove(value)); }
     }
 
     /** Remove every member from a set output. */
