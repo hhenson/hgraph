@@ -521,7 +521,7 @@ namespace
         static Port<Out> compose(Wiring &w, Port<TS<Str>> text)
         {
             auto parsed = wire<stdlib::from_json, Out>(w, text).template as<Out>();
-            static_cast<void>(exception_time_series(parsed));
+            w.activate_error_capture(parsed.erased().peered_node(), node_error_ts_meta(), {});
             return parsed;
         }
     };
@@ -550,7 +550,7 @@ TEST_CASE("json operators: a message that raises changes nothing")
         values<Value>(none, list_delta<TS<Int>>({{1, 2}}), none, list_delta<TS<Int>>({{0, 8}})));
     CHECK_OUTPUT(
         eval_node<GuardedFromJsonGraph<List>>(
-            values<Str>(Str{"[1, 2, 3]"}, Str{R"([9, "bad"])"}, Str{R"({"removed": [0], "1": "bad"})"},
+            values<Str>(Str{"[1, 2, 3]"}, Str{R"([9, "bad"])"}, Str{R"({"removed": [0], "modified": {"1": "bad"}})"},
                         Str{"[null, 5]"})),
         values<Value>(dynamic_list_delta<TS<Int>>({{0, 1}, {1, 2}, {2, 3}}, {}, 3), none, none,
                       dynamic_list_delta<TS<Int>>({{1, 5}}, {2}, 2)));
