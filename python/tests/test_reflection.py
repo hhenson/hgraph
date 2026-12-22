@@ -11,7 +11,8 @@ import pytest
 
 from hgraph import (Frame, K, REF, TIME_SERIES_TYPE, TS, TSB, TSD, TSL, TSS,
                     SCALAR, TS_SCHEMA, CompoundScalar, IncorrectTypeBinding,
-                    TimeSeriesSchema, compute_node, graph, operator)
+                    TimeSeriesSchema, compute_node, graph, operator,
+                    SIZE, Size, TIME_SERIES_TYPE_1)
 from hgraph.reflection import (
     bundle_schema_type,
     dereference,
@@ -168,6 +169,76 @@ def test_partly_specialised_generic_tsb_keeps_its_schema_argument():
 
     with pytest.raises(IncorrectTypeBinding):
         eval_node(mismatched, [{"requested": {"value": "z"}, "tag": "t"}])
+
+
+def test_tsb_schema_keeps_the_arguments_given_to_its_generic_base():
+    class Base(TimeSeriesSchema, Generic[SCALAR]):
+        v: TS[SCALAR]
+
+    class Child(Base[int]):
+        pass
+
+    Item = TypeVar("Item")
+
+    class Mid(Base[Item], Generic[Item]):
+        pass
+
+    class Leaf(Mid[int]):
+        pass
+
+    class Own(Base[int], Generic[SCALAR]):
+        w: TS[SCALAR]
+
+    assert fields(TSB[Child]) == {"v": TS[int]}
+    assert fields(TSB[Leaf]) == {"v": TS[int]}
+    assert fields(TSB[Mid[str]]) == {"v": TS[str]}
+    assert fields(TSB[Own[str]]) == {"v": TS[int], "w": TS[str]}
+
+    @compute_node
+    def n(b: TSB[Child]) -> TS[str]:
+        return repr(b.v.value)
+
+    @graph
+    def wrong(s: TS[str]) -> TS[str]:
+        return n(TSB[Base[str]].from_ts(v=s))
+
+    with pytest.raises(IncorrectTypeBinding):
+        eval_node(wrong, ["a"])
+
+    @compute_node
+    def out(a: TS[int]) -> TSB[Child]:
+        return {"v": a.value}
+
+    assert eval_node(out, [1]) == [{"v": 1}]
+
+
+def test_tsb_schema_keeps_time_series_and_size_arguments_of_its_base():
+    class Values(TimeSeriesSchema, Generic[K, TIME_SERIES_TYPE]):
+        edits: TSD[K, TIME_SERIES_TYPE]
+
+    class Sized(TimeSeriesSchema, Generic[SIZE]):
+        items: TSL[TS[int], SIZE]
+
+    class Both(Values[str, TS[int]]):
+        pass
+
+    class Two(Sized[Size[2]]):
+        pass
+
+    assert fields(TSB[Both]) == {"edits": TSD[str, TS[int]]}
+
+    class Whole(TimeSeriesSchema, Generic[TIME_SERIES_TYPE]):
+        v: TIME_SERIES_TYPE
+
+    class Renamed(Whole[TIME_SERIES_TYPE_1], Generic[TIME_SERIES_TYPE_1]):
+        pass
+
+    class Wrapped(Whole[TSS[SCALAR]], Generic[SCALAR]):
+        pass
+
+    assert fields(TSB[Renamed[TS[int]]]) == {"v": TS[int]}
+    assert fields(TSB[Wrapped[str]]) == {"v": TSS[str]}
+    assert fields(TSB[Two]) == {"items": TSL[TS[int], Size[2]]}
 
 
 def test_mixed_generic_tsb_rejects_cross_kind_specialization():
