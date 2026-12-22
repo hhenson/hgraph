@@ -35,6 +35,30 @@ namespace hgraph::detail
     };
 
     /**
+     * A waiting dictionary path's subscription to its own key. A producer
+     * notifies its observers once per cycle, so a key written after another
+     * one would otherwise be missed (hgraph#2115).
+     */
+    struct TSInputTargetKeyWatch final : Notifiable
+    {
+        TSInputTargetKeyWatch(TSInputTargetLinkState &state_, TSInputTargetActiveNode &node_, Value key_)
+            : state(&state_), node(&node_), key(std::move(key_))
+        {
+        }
+        TSInputTargetKeyWatch(const TSInputTargetKeyWatch &) = delete;
+        TSInputTargetKeyWatch &operator=(const TSInputTargetKeyWatch &) = delete;
+        ~TSInputTargetKeyWatch() noexcept override;
+        void notify(DateTime modified_time) override;
+        void source_invalidated(const TSDataTracking *) noexcept override { key_set.reset(); }
+
+        TSInputTargetLinkState  *state;
+        TSInputTargetActiveNode *node;
+        Value                    key;
+        /** The key set subscribed to; unbound once the source is gone. */
+        TSOutputHandle key_set{};
+    };
+
+    /**
      * Non-pruning invariant (RFC 0008 stage 5): an active-trie node, once
      * created, lives until its owning ``TSInputTargetLinkStorage`` is
      * destroyed or assigned over. Deactivation (``make_passive``) resets
@@ -90,6 +114,8 @@ namespace hgraph::detail
         Value entry_key{};
         /** Extra nodes this (TSD) node owns under synthetic ``children`` keys. */
         std::size_t extra_children{0};
+        /** Held while this node's own key is missing from the dictionary. */
+        std::unique_ptr<TSInputTargetKeyWatch> key_watch{};
         /** Key index of this (TSD) node's keyed children. */
         std::unique_ptr<TSInputTargetEntryIndex, TSInputTargetEntryIndexDelete> entry_index{};
         /**
@@ -150,6 +176,8 @@ namespace hgraph::detail
         void source_invalidated(const TSDataTracking *source) noexcept override;
         [[nodiscard]] TSInputTargetActiveNode *active_root() const noexcept;
         [[nodiscard]] TSInputTargetActiveNode &ensure_active_root();
+        /** The watched key of the waiting path ``node`` changed. */
+        void key_modified(TSInputTargetActiveNode &node, DateTime modified_time);
         void clear_active_observed() noexcept;
         /** Forget the observed / resolved handles of every active path
             observing ``source`` (which has already detached its observers);

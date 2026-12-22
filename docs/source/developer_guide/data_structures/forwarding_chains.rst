@@ -112,6 +112,11 @@ the other key stays silent. A key the producer lacks makes the path wait, as a
 growing list's missing position does: the producer's next ticks retry it,
 including a dictionary that first becomes reachable on a retry (a list
 position that appears), and the arrival of the key reaches the consumer once.
+A producer notifies its observers once per cycle, so a key written after
+another one in the same cycle would be missed. The waiting path therefore also
+subscribes to its own key on that dictionary (``TSInputTargetKeyWatch``), and
+the arrival retries that path alone, however many keys arrive with it. The
+watch is released when the path stops waiting.
 A node is reused for a new key read at its slot when it carries no activity,
 so reading successive keys retains one node per slot, not one per key ever
 read; an active node keeps its key. ``[dict-key-scaling]`` measures the

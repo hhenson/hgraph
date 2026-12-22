@@ -2968,9 +2968,29 @@ TEST_CASE("Active dictionary keys scale linearly across retargets and navigation
         }
         const double first_navigation = ns_per(start, static_cast<std::size_t>(count));
         REQUIRE(seen == static_cast<std::size_t>(count));
+        // Every active key is awaited here; all arrive in one later cycle,
+        // where each must retry its own path only.
+        TSOutput arriving{dict};
+        fill(arriving, false, 2 * count, 2 * count + 1);
+        tick = tick + MIN_TD;
+        relay.view(tick).bind_forwarding_target_sampled(arriving.view(tick));
+        tick = tick + MIN_TD;
+        start = std::chrono::steady_clock::now();
+        {
+            auto view     = arriving.view(tick);
+            auto mutation = view.as_dict().begin_mutation(tick);
+            for (int key = 0; key < count; ++key) {
+                Value k{key}, v{key};
+                mutation.set(k.view(), v.view());
+            }
+        }
+        const double arrival = ns_per(start, static_cast<std::size_t>(count));
+        for (int key = 0; key < count; key += count / 8) {
+            REQUIRE(children[static_cast<std::size_t>(key)].borrowed_ref(tick).value().checked_as<int>() == key);
+        }
         std::cout << "dict_key_identity count=" << count << " activate_ns=" << activate
                   << " retarget_ns=" << retarget << " retarget_back_ns=" << retarget_back
-                  << " first_navigation_ns=" << first_navigation << '\n';
+                  << " first_navigation_ns=" << first_navigation << " arrival_ns=" << arrival << '\n';
     }
 }
 
@@ -6310,4 +6330,77 @@ TEST_CASE("an active dictionary key reads the producer an interior forwarding li
     require_value(3, std::nullopt);
     repoint(first, 4, false);
     require_value(4, 70);
+}
+
+TEST_CASE("an awaited dictionary key is delivered when another key is written first in its cycle",
+          "[ts][input][dict-key-identity]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    const Value seven{7}, eight{8}, nine{9}, ten{10};
+    const auto  put = [](TSOutput &out, DateTime time, const Value &key, int value) {
+        const Value stored{value};
+        auto        view = out.view(time);
+        view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+    const auto erase = [](TSOutput &out, DateTime time, const Value &key) {
+        auto view = out.view(time);
+        REQUIRE(view.as_dict().begin_mutation(time).erase(key.view()));
+    };
+
+    TSOutput                first{dict};
+    std::optional<TSOutput> owned_sparse{std::in_place, dict};
+    TSOutput               &sparse = *owned_sparse;
+    put(first, at(0), seven, 70);
+    put(sparse, at(0), eight, 81);
+
+    RecordingNotifiable recorder;
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*dict, TSEndpointSchema::peered(dict))};
+    input.view().bind_output(first.view(at(0)));
+    auto root  = input.view(&recorder, at(0));
+    auto items = root.as_dict();
+    auto held  = items.at(seven.view());
+    held.make_active();
+
+    input.view(&recorder, at(1)).bind_output(sparse.view(at(1)));
+    recorder.notified.clear();
+
+    // Key 7 is written once, after another key, and never again.
+    put(sparse, at(2), nine, 91);
+    put(sparse, at(2), seven, 71);
+    REQUIRE(recorder.notified == std::vector<DateTime>{at(2)});
+    auto arrived = held.borrowed_ref(at(2));
+    REQUIRE(arrived.valid());
+    CHECK(arrived.modified());
+    CHECK(arrived.value().checked_as<int>() == 71);
+
+    // The same after the key is removed and its slot released.
+    erase(sparse, at(3), seven);
+    recorder.notified.clear();
+    put(sparse, at(5), ten, 101);
+    put(sparse, at(5), seven, 72);
+    REQUIRE(recorder.notified == std::vector<DateTime>{at(5)});
+    CHECK(held.borrowed_ref(at(5)).value().checked_as<int>() == 72);
+
+    // A path made passive while it waits releases its watch.
+    erase(sparse, at(6), seven);
+    put(sparse, at(7), nine, 93);
+    held.make_passive();
+    recorder.notified.clear();
+    put(sparse, at(8), ten, 102);
+    put(sparse, at(8), seven, 73);
+    CHECK(recorder.notified.empty());
+
+    // A watch outstanding at unbind and at destruction is released too.
+    erase(sparse, at(9), seven);
+    put(sparse, at(10), nine, 94);
+    held.make_active();
+    input.view(&recorder, at(11)).bind_output(first.view(at(11)));
+    input.view(&recorder, at(12)).bind_output(sparse.view(at(12)));
+    // So is one whose producer is destroyed first.
+    owned_sparse.reset();
 }
