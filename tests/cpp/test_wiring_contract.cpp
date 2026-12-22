@@ -16,10 +16,13 @@
 #include <hgraph/types/type_pattern.h>
 #include <hgraph/types/time_series/ts_delta.h>
 
+#include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <algorithm>
 #include <string>
+#include <type_traits>
 
 namespace
 {
@@ -1075,12 +1078,17 @@ namespace
         return wire<X>(w, Port<void>{w, wire<Make2284<Supplied>>(w, v).erased()}...).erased().schema;
     }
     template <fixed_string Row, typename X, typename... Supplied>
-    void check_both(const TSValueTypeMetaData *expected)
+    void check_each(const TSValueTypeMetaData *direct, const TSValueTypeMetaData *dispatched)
     {
         using Op = std::conditional_t<sizeof...(Supplied) == 1, Op2284<Row>, Op2284B<Row>>;
         register_overload<Op, X>();
-        CHECK((wired<X, Supplied...>()) == expected);
-        CHECK((wired<Op, Supplied...>()) == expected);
+        CHECK((wired<X, Supplied...>()) == direct);
+        CHECK((wired<Op, Supplied...>()) == dispatched);
+    }
+    template <fixed_string Row, typename X, typename... Supplied>
+    void check_both(const TSValueTypeMetaData *expected)
+    {
+        check_each<Row, X, Supplied...>(expected, expected);
     }
     template <fixed_string Row, typename X, typename... Supplied>
     void check_neither()
@@ -1217,11 +1225,14 @@ namespace
         const auto *integer = ts_type<TS<Int>>();
         const auto *base    = ts_type<TS<Base2284>>();
         const auto *middle  = ts_type<TS<Middle2284>>();
+        // Where every use of the variable is shared, wire<X> keeps the storage
+        // it was given (hgraph#2444).
+        const auto *kept = std::is_same_v<Stored<Base2284>, Shared<Base2284>> ? ts_type<TS<Shared<Base2284>>>() : base;
         // A repeated variable, in both orders, and one that is used once.
         check_both<row_name(Row, "_plain_stored"), Repeated2284, TS<Base2284>, TS<Stored<Base2284>>>(base);
         check_both<row_name(Row, "_stored_plain"), Repeated2284, TS<Stored<Base2284>>, TS<Base2284>>(base);
-        check_both<row_name(Row, "_stored_stored"), Repeated2284, TS<Stored<Base2284>>, TS<Stored<Base2284>>>(base);
-        check_both<row_name(Row, "_single"), Bounded2284<>, TS<Stored<Base2284>>>(base);
+        check_each<row_name(Row, "_stored_stored"), Repeated2284, TS<Stored<Base2284>>, TS<Stored<Base2284>>>(kept, base);
+        check_each<row_name(Row, "_single"), Bounded2284<>, TS<Stored<Base2284>>>(kept, base);
         // Concrete, generic nominal and constrained parameters, derived payloads included.
         check_both<row_name(Row, "_concrete"), Takes2285<TS<Base2284>>, TS<Stored<Base2284>>>(integer);
         check_both<row_name(Row, "_generic_node"), Generic2284, TS<Stored<Derived2284>>, TS<Int>>(integer);
@@ -1243,11 +1254,11 @@ TEST_CASE("wiring: a storage category takes no part in type resolution", "[hgrap
     check_storage_is_not_compared<Shared, "shared_2285">();
 }
 
-TEST_CASE("wiring: wire<X> keeps a storage category below another scalar", "[hgraph#2285]")
+TEST_CASE("wiring: wire<X> accepts a storage category below another scalar", "[hgraph#2285][hgraph#2444]")
 {
     stdlib::register_standard_operators();
-    // The category is part of the container's schema here, so binding the bare
-    // element type would resolve an input that the port does not match.
+    // The variable binds the bare element type, and the input keeps the layout
+    // the port has. test_nested_storage_resolution.cpp covers what it resolves to.
     const auto *integer = ts_type<TS<Int>>();
     CHECK((wired<Takes2285<TS<Set<ScalarVar<"T">>>>, TS<Set<Owned<Int>>>>()) == integer);
     CHECK((wired<Takes2285<TS<Map<Int, ScalarVar<"T">>>>, TS<Map<Int, Owned<Base2284>>>>()) == integer);
@@ -1270,6 +1281,120 @@ TEST_CASE("wiring: a stored payload reaches a generic node's output", "[hgraph#2
     CHECK_OUTPUT((eval_node<ReadStored2285<Base2284>>(values<Int>(7, 8))), values<Int>(7, 8));
     CHECK_OUTPUT((eval_node<ReadStored2285<Owned<Base2284>>>(values<Int>(7, 8))), values<Int>(7, 8));
     CHECK_OUTPUT((eval_node<ReadStored2285<Shared<Base2284>>>(values<Int>(7, 8))), values<Int>(7, 8));
+}
+
+namespace
+{
+    // The standard operators over a container whose elements are stored, as a
+    // Python field of a recursive base class is (hgraph#2444).
+    struct Beside2444
+    {
+        static constexpr auto name = "beside_2444";
+        static void eval(In<"a", TS<HomogeneousTuple<ScalarVar<"T">>>>, In<"b", TS<ScalarVar<"T">>>, Out<TS<ScalarVar<"T">>>)
+        {
+        }
+    };
+    template <typename Element>
+    Value element_2444(Int x)
+    {
+        auto         &plans = ValuePlanFactory::instance();
+        BundleBuilder builder{plans.type_for(scalar_descriptor<Base2284>::value_meta())};
+        builder.set("x", Value{x});
+        const Value plain = builder.build();
+        return Value{plans.type_for(scalar_descriptor<Element>::value_meta()), plain.view()};
+    }
+    template <typename Element>
+    struct EmitTuple2444
+    {
+        static constexpr auto name = "emit_tuple_2444";
+        static void eval(In<"v", TS<Int>> v, Out<TS<HomogeneousTuple<Element>>> out)
+        {
+            const auto *schema = scalar_descriptor<HomogeneousTuple<Element>>::value_meta();
+            ListBuilder builder{ValuePlanFactory::instance().type_for(schema->element_type), *schema};
+            const Value value = element_2444<Element>(v.value());
+            builder.push_back(value.view());
+            out.apply(builder.build().view());
+        }
+    };
+    template <typename Element>
+    struct EmitMap2444
+    {
+        static constexpr auto name = "emit_map_2444";
+        static void eval(In<"v", TS<Int>> v, Out<TS<Map<Str, Element>>> out)
+        {
+            auto       &plans = ValuePlanFactory::instance();
+            MapBuilder  builder{plans.type_for(scalar_descriptor<Str>::value_meta()),
+                               plans.type_for(scalar_descriptor<Element>::value_meta())};
+            const Value key{Str{"a"}};
+            const Value value = element_2444<Element>(v.value());
+            builder.set_item(key.view(), value.view());
+            out.apply(builder.build().view());
+        }
+    };
+    struct NewestX2444
+    {
+        static constexpr auto name = "newest_x_2444";
+        static void eval(In<"s", TSS<Base2284>> s, Out<TS<Int>> out)
+        {
+            Int newest = 0;
+            const auto members = s.base().value().as_set();
+            for (const auto item : members)
+            {
+                newest = std::max(newest, item.concrete().as_bundle().at(0).checked_as<Int>());
+            }
+            out.set(newest);
+        }
+    };
+    template <typename Element>
+    struct MapItem2444
+    {
+        static auto compose(Wiring &w, Port<TS<Int>> v) -> Port<TS<Int>>
+        {
+            const auto item = wire<stdlib::getitem_>(w, wire<EmitMap2444<Element>>(w, v), Str{"a"});
+            return wire<ReadX2285>(w, Port<void>{w, item.erased()});
+        }
+    };
+    template <typename Element>
+    struct TupleItem2444
+    {
+        static auto compose(Wiring &w, Port<TS<Int>> v) -> Port<TS<Int>>
+        {
+            const auto item = wire<stdlib::getitem_>(w, wire<EmitTuple2444<Element>>(w, v), Int{0});
+            return wire<ReadX2285>(w, Port<void>{w, item.erased()});
+        }
+    };
+    template <typename Element>
+    struct TupleToSet2444
+    {
+        static auto compose(Wiring &w, Port<TS<Int>> v) -> Port<TS<Int>>
+        {
+            const auto set = wire<stdlib::convert, TSS<Base2284>>(w, wire<EmitTuple2444<Element>>(w, v));
+            return wire<NewestX2444>(w, Port<void>{w, set.erased()});
+        }
+    };
+    template <typename Element>
+    void check_standard_operators_2444()
+    {
+        CHECK_OUTPUT((eval_node<MapItem2444<Element>>(values<Int>(7, 8))), values<Int>(7, 8));
+        CHECK_OUTPUT((eval_node<TupleItem2444<Element>>(values<Int>(7, 8))), values<Int>(7, 8));
+        CHECK_OUTPUT((eval_node<TupleToSet2444<Element>>(values<Int>(7, 8))), values<Int>(7, 8));
+    }
+}  // namespace
+
+TEST_CASE("wiring: the standard operators take a container of stored elements", "[hgraph#2444]")
+{
+    stdlib::register_standard_operators();
+    SECTION("plain") { check_standard_operators_2444<Base2284>(); }
+    SECTION("owned") { check_standard_operators_2444<Owned<Base2284>>(); }
+}
+
+TEST_CASE("wiring: a derived payload is taken beside a stored element", "[hgraph#2284][hgraph#2444]")
+{
+    stdlib::register_standard_operators();
+    using Elements = TS<HomogeneousTuple<Owned<Base2284>>>;
+    const auto *base = ts_type<TS<Base2284>>();
+    check_both<"beside_2444_derived", Beside2444, Elements, TS<Derived2284>>(base);
+    check_both<"beside_2444_owned", Beside2444, Elements, TS<Owned<Derived2284>>>(base);
 }
 
 namespace
@@ -1515,4 +1640,124 @@ TEST_CASE("wiring contract: a lifted Bundle value with a wrong field is refused 
     CHECK_THROWS_AS((eval_node<LiftedValueGraph<reordered_, value_wrong_type>>()), OperatorResolutionError);
     CHECK_THROWS_AS((eval_node<LiftedValueGraph<reordered_int_, value_wrong_type>>()), OperatorResolutionError);
     CHECK_THROWS_AS((eval_node<LiftedValueGraph<reordered_named_, value_wrong_name>>()), OperatorResolutionError);
+}
+
+namespace
+{
+    struct Upcast2444 : Operator<"upcast_2444", In<"a", TsVar<"A">>, Out<TsVar<"O">>> {};
+    // Takes the base type and adds 100, so a result says which overload ran.
+    template <typename Declared>
+    struct UpcastRead2444
+    {
+        static constexpr auto name = "upcast_read_2444";
+        static void eval(In<"a", Declared> a, Out<TS<Int>> out)
+        {
+            out.set(a.base().value().as_bundle().at(0).template checked_as<Int>() + 100);
+        }
+    };
+    struct UpcastAny2444
+    {
+        static constexpr auto name = "upcast_any_2444";
+        static void eval(In<"a", TsVar<"Q">>, Out<TS<Int>> out) { out.set(-1); }
+    };
+    template <typename Declared>
+    struct ForwardReference2444
+    {
+        static constexpr auto name = "forward_reference_2444";
+        static void eval(In<"a", REF<Declared>> a, Out<REF<Declared>> out) { out.set(a.value()); }
+    };
+    template <typename Stored>
+    struct EmitDerived2444
+    {
+        static constexpr auto name = "emit_derived_2444";
+        static void eval(In<"v", TS<Int>> v, Out<TS<Stored>> out)
+        {
+            auto         &plans = ValuePlanFactory::instance();
+            BundleBuilder builder{plans.type_for(scalar_descriptor<Derived2284>::value_meta())};
+            builder.set("x", Value{Int{v.value()}});
+            const Value plain = builder.build();
+            apply_delta(out, Value{plans.type_for(scalar_descriptor<Stored>::value_meta()), plain.view()}.view());
+        }
+    };
+    template <typename X, typename Stored, bool ThroughReference>
+    struct UpcastGraph2444
+    {
+        static auto compose(Wiring &w, Port<TS<Int>> v) -> Port<TS<Int>>
+        {
+            Port<void> source{w, wire<EmitDerived2444<Stored>>(w, v).erased()};
+            if constexpr (ThroughReference)
+            {
+                source = Port<void>{w, wire<ForwardReference2444<TsVar<"Q">>>(w, source).erased()};
+            }
+            const Port<void> result{w, wire<X>(w, source).erased()};
+            if (result.erased().schema == ts_type<TS<Int>>()) { return Port<TS<Int>>{w, result.erased()}; }
+            return wire<UpcastRead2444<TS<Base2284>>>(w, result);
+        }
+    };
+    template <typename X, typename Stored>
+    void check_upcast_runs_2444()
+    {
+        CHECK_OUTPUT((eval_node<UpcastGraph2444<X, Stored, false>>(values<Int>(7, 8))), values<Int>(107, 108));
+        CHECK_OUTPUT((eval_node<UpcastGraph2444<X, Stored, true>>(values<Int>(7, 8))), values<Int>(107, 108));
+        // An operator must not select a node that then fails to bind when a
+        // more general one would run.
+        OperatorRegistry::instance().reset();
+        stdlib::register_standard_operators();
+        register_overload<Upcast2444, X>();
+        register_overload<Upcast2444, UpcastAny2444>();
+        CHECK_OUTPUT((eval_node<UpcastGraph2444<Upcast2444, Stored, false>>(values<Int>(7, 8))), values<Int>(107, 108));
+        CHECK_OUTPUT((eval_node<UpcastGraph2444<Upcast2444, Stored, true>>(values<Int>(7, 8))), values<Int>(107, 108));
+    }
+
+    struct SamePayload2444
+    {
+        static constexpr auto name = "same_payload_2444";
+        static void eval(In<"a", TS<Base2284>> a, In<"b", TS<Base2284>> b, Out<TS<Bool>> out)
+        {
+            out.set(a.base().value().data() == b.base().value().data());
+        }
+    };
+    struct RepeatedReference2444
+    {
+        static constexpr auto name = "repeated_reference_2444";
+        using Reference = REF<TS<ScalarVar<"T">>>;
+        static void eval(In<"a", Reference> a, In<"b", Reference>, Out<Reference> out) { out.set(a.value()); }
+    };
+    struct RepeatedReferenceOp2444
+        : Operator<"repeated_reference_2444", In<"a", TsVar<"A">>, In<"b", TsVar<"B">>, Out<TsVar<"O">>>
+    {
+    };
+    template <typename X, typename Beside>
+    struct ForwardShared2444
+    {
+        static auto compose(Wiring &w, Port<TS<Int>> v) -> Port<TS<Bool>>
+        {
+            const Port<void> shared{w, wire<EmitX2285<Shared<Base2284>>>(w, v).erased()};
+            const Port<void> beside{w, wire<EmitX2285<Beside>>(w, v).erased()};
+            return wire<SamePayload2444>(w, shared, Port<void>{w, wire<X>(w, shared, beside).erased()});
+        }
+    };
+}  // namespace
+
+TEMPLATE_TEST_CASE("wiring: a derived value runs where its base is declared, however it is stored",
+                   "[hgraph#2284][hgraph#2285][hgraph#2444]", Derived2284, Owned<Derived2284>, Shared<Derived2284>)
+{
+    using Bounded = ScalarVar<"T", Base2284>;
+    stdlib::register_standard_operators();
+    SECTION("a concrete input") { check_upcast_runs_2444<UpcastRead2444<TS<Base2284>>, TestType>(); }
+    SECTION("a constrained variable") { check_upcast_runs_2444<UpcastRead2444<TS<Bounded>>, TestType>(); }
+    SECTION("a reference") { check_upcast_runs_2444<ForwardReference2444<TS<Base2284>>, TestType>(); }
+    SECTION("a reference to a variable") { check_upcast_runs_2444<ForwardReference2444<TS<Bounded>>, TestType>(); }
+}
+
+TEST_CASE("wiring: a shared value passed on by reference is not copied", "[hgraph#2285][hgraph#2444]")
+{
+    stdlib::register_standard_operators();
+    register_overload<RepeatedReferenceOp2444, RepeatedReference2444>();
+    const auto input = values<Int>(7, 8);
+    const auto same  = values<Bool>(true, true);
+    CHECK_OUTPUT((eval_node<ForwardShared2444<RepeatedReference2444, Shared<Base2284>>>(input)), same);
+    CHECK_OUTPUT((eval_node<ForwardShared2444<RepeatedReference2444, Base2284>>(input)), same);
+    CHECK_OUTPUT((eval_node<ForwardShared2444<RepeatedReferenceOp2444, Shared<Base2284>>>(input)), same);
+    CHECK_OUTPUT((eval_node<ForwardShared2444<RepeatedReferenceOp2444, Base2284>>(input)), same);
 }

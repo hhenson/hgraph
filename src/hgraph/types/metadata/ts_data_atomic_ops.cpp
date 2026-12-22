@@ -259,6 +259,21 @@ namespace hgraph::ts_data_plan_factory_detail
                        atomic_value_memory(context, memory), source);
         }
 
+        /** The value behind an ``Owned`` source of a plain bound value, or an
+            invalid view. The owner is how the source is stored, not its type,
+            so a node may write an element of its ``tuple[Owned[B], ...]`` input
+            to its ``TS[B]`` output (hgraph#2444). */
+        [[nodiscard]] static ValueView owned_source_value(const ValueView &source, ValueTypeRef bound)
+        {
+            const auto *schema = source.schema();
+            if (schema == nullptr || !schema->is_owned() || bound.schema() == nullptr || bound.schema()->is_indirect())
+            {
+                return ValueView{};
+            }
+            ValueView value = source.concrete();
+            return value.has_value() && value.binding() != source.binding() ? std::move(value) : ValueView{};
+        }
+
         template <bool InvalidatePythonCache, bool SuppressEqualDesignation = false>
         [[nodiscard]] static bool atomic_copy_value_from(
             const void *context, void *memory, const ValueView &source,
@@ -280,6 +295,11 @@ namespace hgraph::ts_data_plan_factory_detail
             const auto *layout = atomic_layout(context);
             if (!atomic_value_binding_compatible(source.binding(), layout->value_binding))
             {
+                if (const ValueView owned = owned_source_value(source, layout->value_binding); owned.has_value())
+                {
+                    return atomic_copy_value_from<InvalidatePythonCache, SuppressEqualDesignation>(
+                        context, memory, owned, modified_time);
+                }
                 throw std::invalid_argument(
                     "TSData atomic copy cannot assign source '" +
                     std::string{source.schema() != nullptr ? source.schema()->name() : "<unbound>"} +
@@ -336,6 +356,11 @@ namespace hgraph::ts_data_plan_factory_detail
             const auto *layout = atomic_layout(context);
             if (!atomic_value_binding_compatible(source.binding(), layout->value_binding))
             {
+                if (const ValueView owned = owned_source_value(source, layout->value_binding); owned.has_value())
+                {
+                    return atomic_copy_value_from<InvalidatePythonCache, SuppressEqualDesignation>(
+                        context, memory, owned, modified_time);
+                }
                 throw std::invalid_argument("TSData atomic move requires the bound value schema and plan");
             }
 

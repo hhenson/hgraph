@@ -367,7 +367,14 @@ namespace hgraph
                     return scalar_value_matches_ts_schema(target, value, rank_adjustment);
                 }
             }
-            return value_schema_matches_ts_pattern(pattern, value.schema(), map);
+            // A plain value lifts to a const of the resolved type. It is no
+            // port whose layout an input keeps, so how it is stored is not
+            // recorded: ``TS<Token<X>>`` still steps aside for a
+            // ``Token[Owned[B]]`` value (hgraph#2242).
+            auto       storage = map.scalar_storage;
+            const bool matched = value_schema_matches_ts_pattern(pattern, value.schema(), map);
+            map.scalar_storage = std::move(storage);
+            return matched;
         }
 
         [[nodiscard]] bool ts_pattern_constructible(const TypePattern &pattern, const ResolutionMap &map);
@@ -836,9 +843,15 @@ namespace hgraph
 
         constexpr int variadic_pack_fixed_input_penalty = 100'000'000;
 
+        /** The rank an input adds for how far its port is from the resolved
+            type. ``storage_adaptations`` counts the ports that differ from it
+            only in how they are stored: never a rank, but it separates
+            overloads that rank the same, so ``TS<Owned<B>>`` still beats
+            ``TS<B>`` for a ``TS[Owned[B]]`` port. */
         [[nodiscard]] int input_adaptation_rank(const TypePattern &pattern,
                                                 const TSValueTypeMetaData *concrete,
-                                                const ResolutionMap &map)
+                                                const ResolutionMap &map,
+                                                int &storage_adaptations)
         {
             if (concrete == nullptr)
             {
@@ -867,6 +880,7 @@ namespace hgraph
             {
                 return 0;
             }
+            if (equivalent && expected != actual) { ++storage_adaptations; }
             if (expected == nullptr || actual == nullptr || equivalent ||
                 expected->kind != TSTypeKind::TS || actual->kind != TSTypeKind::TS)
             {
@@ -1148,6 +1162,7 @@ namespace hgraph
                        const TSValueTypeMetaData *expected_output,
                        ResolutionMap &map,
                        int &rank_adjustment,
+                       int &storage_adaptations,
                        std::string *why,
                        GlobalStateView global_state,
                        Wiring *wiring,
@@ -1343,7 +1358,8 @@ namespace hgraph
                     }
                     if (arg.kind == WiringArg::Kind::TimeSeries)
                     {
-                        rank_adjustment += input_adaptation_rank(param.ts, arg.port.schema, map);
+                        rank_adjustment += input_adaptation_rank(param.ts, arg.port.schema, map,
+                                                                 storage_adaptations);
                     }
                     else if (native && impl.variadic_scalars_lift_at_declared_schema)
                     {
@@ -1373,7 +1389,8 @@ namespace hgraph
                             }
                             return false;
                         }
-                        rank_adjustment += input_adaptation_rank(param.ts, arg.port.schema, map);
+                        rank_adjustment += input_adaptation_rank(param.ts, arg.port.schema, map,
+                                                                 storage_adaptations);
                     }
                     else
                     {
@@ -2450,6 +2467,7 @@ namespace hgraph
             ResolutionMap       map;
             NormalizedCall      call;
             int                 rank{0};
+            int                 storage_adaptations{0};
         };
 
         std::vector<Survivor>    survivors;
@@ -2487,11 +2505,13 @@ namespace hgraph
             // Each default an overload falls back on makes it a little less
             // specific than one whose parameters were all supplied.
             int rank_adjustment = call.defaults_used;
-            if (try_match(impl, call.args, call.kwargs, output_required, expected_output, map, rank_adjustment, why,
+            int storage_adaptations = 0;
+            if (try_match(impl, call.args, call.kwargs, output_required, expected_output, map, rank_adjustment,
+                          storage_adaptations, why,
                           global_state, wiring, any_requires_rejected))
             {
                 effective_rank = impl.rank + rank_adjustment;
-                return Survivor{&impl, std::move(map), std::move(call), effective_rank};
+                return Survivor{&impl, std::move(map), std::move(call), effective_rank, storage_adaptations};
             }
             effective_rank = impl.rank + rank_adjustment;
             return std::nullopt;
@@ -2563,16 +2583,21 @@ namespace hgraph
             throw OperatorResolutionError(std::move(message));
         }
 
-        // Lowest rank wins; a stable sort preserves registration order on ties.
-        std::stable_sort(survivors.begin(), survivors.end(),
-                         [](const Survivor &a, const Survivor &b) { return a.rank < b.rank; });
+        // Lowest rank wins, then the fewest storage differences; a stable sort
+        // preserves registration order on ties.
+        const auto precedence = [](const Survivor &survivor) {
+            return std::pair{survivor.rank, survivor.storage_adaptations};
+        };
+        std::stable_sort(survivors.begin(), survivors.end(), [&](const Survivor &a, const Survivor &b) {
+            return precedence(a) < precedence(b);
+        });
 
-        if (survivors.size() > 1 && survivors[0].rank == survivors[1].rank)
+        if (survivors.size() > 1 && precedence(survivors[0]) == precedence(survivors[1]))
         {
             std::vector<std::string> tied;
             for (const Survivor &s : survivors)
             {
-                if (s.rank == survivors[0].rank)
+                if (precedence(s) == precedence(survivors[0]))
                 {
                     tied.push_back(fmt::format("  {} [rank {}]", s.impl->label, s.rank));
                     if (diagnostics_enabled)

@@ -1627,13 +1627,17 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
                                   std::string{input_schema->name()} + "' (#2166)");
     }
   }
+  // A reference to a base type refers to the converted output: a reference to
+  // the derived one cannot be bound to it. The storage category is not part of
+  // the type, so a derived value held behind one is upcast as well.
   const bool nominal_upcast =
-      input_schema->kind == TSTypeKind::TS && source.schema != nullptr &&
-      input != nullptr && output != nullptr && input->kind == TSTypeKind::TS &&
+      (input_schema->kind == TSTypeKind::TS || input_schema->kind == TSTypeKind::REF) &&
+      source.schema != nullptr && input != nullptr && output != nullptr && input->kind == TSTypeKind::TS &&
       output->kind == TSTypeKind::TS && input->value_schema != nullptr &&
       output->value_schema != nullptr &&
-      TypeRegistry::instance().value_is_a(output->value_schema,
-                                          input->value_schema);
+      TypeRegistry::instance().value_is_a(
+          value_schema_without_storage(output->value_schema),
+          value_schema_without_storage(input->value_schema));
   const bool keyed_nominal_upcast =
       input_schema->kind == TSTypeKind::TSD && source.schema != nullptr &&
       source.schema->kind == TSTypeKind::TSD &&
@@ -1650,7 +1654,7 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
     arg.port = std::move(source);
     std::array<WiringArg, 1> args{std::move(arg)};
     return wire_operator(w, "convert", std::span<const WiringArg>{args}, true,
-                         input_schema)
+                         nominal_upcast ? input : input_schema)
         .output.erased();
   }
 

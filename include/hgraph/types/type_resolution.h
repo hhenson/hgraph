@@ -41,6 +41,10 @@ namespace hgraph
         std::unordered_map<std::string, const TSValueTypeMetaData *> ts_vars;
         std::unordered_map<std::string, const ValueTypeMetaData *>   scalar_vars;
         std::unordered_map<std::string, std::size_t>                 size_vars;
+        /** How each scalar variable was supplied: ``Owned[B]`` for a variable
+            bound to ``B`` by ``tuple[Owned[B], ...]``. The null entry of a
+            variable whose uses were supplied in different ways means plain. */
+        std::unordered_map<std::string, const ValueTypeMetaData *>   scalar_storage;
 
         /**
          * Whether ``name`` already has a concrete wiring-time resolution.
@@ -96,6 +100,62 @@ namespace hgraph
             {
                 throw std::logic_error(fmt::format("scalar variable '{}' resolved inconsistently", name));
             }
+        }
+
+        /**
+         * Bind scalar variable ``name`` to the type of a supplied value and
+         * record its storage. ``Owned`` and ``Shared`` say how a value is
+         * stored and are not part of its type (hgraph#2285).
+         */
+        void bind_supplied_scalar(std::string_view name, const ValueTypeMetaData *supplied)
+        {
+            const auto *type  = value_schema_without_storage(supplied);
+            const auto *bound = find_scalar(name);
+            if (type == nullptr || bound == nullptr || value_schema_without_storage(bound) != type)
+            {
+                bind_scalar(name, type);
+            }
+            record_scalar_storage(name, supplied);
+        }
+
+        /** Record how one use of ``name`` was supplied. Uses that differ leave it plain. */
+        void record_scalar_storage(std::string_view name, const ValueTypeMetaData *supplied)
+        {
+            auto [it, inserted] = scalar_storage.try_emplace(std::string{name}, supplied);
+            if (!inserted && it->second != supplied) { it->second = nullptr; }
+        }
+
+        /**
+         * The schema a position of variable ``name`` resolves to: the bound
+         * type, in the storage every use was supplied in. A container's layout
+         * and a key's layout follow their elements, so an input that resolves
+         * to ``tuple[T, ...]`` is then exactly the ``tuple[Owned[B], ...]`` it
+         * was given, with ``T`` bound to ``B`` (hgraph#2444).
+         */
+        [[nodiscard]] const ValueTypeMetaData *find_stored_scalar(std::string_view name) const
+        {
+            const auto *type = find_scalar(name);
+            const auto  it   = scalar_storage.find(std::string{name});
+            return type != nullptr && it != scalar_storage.end() && it->second != nullptr &&
+                           value_schema_without_storage(it->second) == value_schema_without_storage(type)
+                       ? it->second
+                       : type;
+        }
+
+        [[nodiscard]] const ValueTypeMetaData *stored_scalar(std::string_view name) const
+        {
+            static_cast<void>(scalar(name));  // throws when unresolved
+            return find_stored_scalar(name);
+        }
+
+        /**
+         * The schema of a parameter ``TS<name>``. No other layout depends on
+         * it, so an owner is dropped. A shared handle stays, as supplied.
+         */
+        [[nodiscard]] const ValueTypeMetaData *find_payload_scalar(std::string_view name) const
+        {
+            const auto *stored = find_stored_scalar(name);
+            return value_schema_is_shared(stored) ? stored : find_scalar(name);
         }
 
         /** Bind size variable ``name``; re-binding to a different value is an error. */
@@ -173,7 +233,7 @@ namespace hgraph
     template <fixed_string Name, typename... C>
     struct scalar_resolver<ScalarVar<Name, C...>>
     {
-        [[nodiscard]] static const ValueTypeMetaData *resolve(const ResolutionMap &m) { return m.scalar(Name.sv()); }
+        [[nodiscard]] static const ValueTypeMetaData *resolve(const ResolutionMap &m) { return m.stored_scalar(Name.sv()); }
     };
 
     template <fixed_string Namespace, fixed_string LocalName, bool Abstract, typename... TParents,
@@ -337,6 +397,33 @@ namespace hgraph
         }
     };
 
+    template <fixed_string Name, typename... C>
+    struct ts_resolver<TS<ScalarVar<Name, C...>>>
+    {
+        [[nodiscard]] static const TSValueTypeMetaData *resolve(const ResolutionMap &m)
+        {
+            static_cast<void>(m.scalar(Name.sv()));  // throws when unresolved
+            return TypeRegistry::instance().ts(m.find_payload_scalar(Name.sv()));
+        }
+    };
+
+    /** A time-series inside another. A payload variable there keeps the
+        storage it was supplied in, as the structure around it may depend on
+        it: a nominal ``TSB`` names its fields' exact types. */
+    template <typename S>
+    struct ts_child_resolver : ts_resolver<S>
+    {
+    };
+
+    template <fixed_string Name, typename... C>
+    struct ts_child_resolver<TS<ScalarVar<Name, C...>>>
+    {
+        [[nodiscard]] static const TSValueTypeMetaData *resolve(const ResolutionMap &m)
+        {
+            return TypeRegistry::instance().ts(m.stored_scalar(Name.sv()));
+        }
+    };
+
     template <typename V>
     struct ts_resolver<TSS<V>>
     {
@@ -351,7 +438,7 @@ namespace hgraph
     {
         [[nodiscard]] static const TSValueTypeMetaData *resolve(const ResolutionMap &m)
         {
-            return TypeRegistry::instance().tsl(ts_resolver<C>::resolve(m), size_resolver<N>::resolve(m));
+            return TypeRegistry::instance().tsl(ts_child_resolver<C>::resolve(m), size_resolver<N>::resolve(m));
         }
     };
 
@@ -363,7 +450,7 @@ namespace hgraph
             const auto count = size_resolver<SIZE<"args_len">>::resolve(m);
             // An empty argument pack uses an unwired growing list. Keep its actual
             // cardinality in the resolution map for other size-dependent arguments.
-            return TypeRegistry::instance().tsl(ts_resolver<C>::resolve(m), count == 0 ? unbounded_tsl_size : count);
+            return TypeRegistry::instance().tsl(ts_child_resolver<C>::resolve(m), count == 0 ? unbounded_tsl_size : count);
         }
     };
 
@@ -395,7 +482,7 @@ namespace hgraph
     {
         [[nodiscard]] static const TSValueTypeMetaData *resolve(const ResolutionMap &m)
         {
-            return TypeRegistry::instance().tsd(scalar_resolver<K>::resolve(m), ts_resolver<V>::resolve(m));
+            return TypeRegistry::instance().tsd(scalar_resolver<K>::resolve(m), ts_child_resolver<V>::resolve(m));
         }
     };
 
@@ -407,7 +494,7 @@ namespace hgraph
             std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields;
             fields.reserve(sizeof...(Fields));
             (fields.emplace_back(ts_field_descriptor<Fields>::field_name(),
-                                 ts_resolver<typename ts_field_descriptor<Fields>::schema>::resolve(m)),
+                                 ts_child_resolver<typename ts_field_descriptor<Fields>::schema>::resolve(m)),
              ...);
             return TypeRegistry::instance().un_named_tsb(fields);
         }
@@ -430,7 +517,7 @@ namespace hgraph
             std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields;
             fields.reserve(sizeof...(Fields));
             (fields.emplace_back(ts_field_descriptor<Fields>::field_name(),
-                                 ts_resolver<typename ts_field_descriptor<Fields>::schema>::resolve(m)),
+                                 ts_child_resolver<typename ts_field_descriptor<Fields>::schema>::resolve(m)),
              ...);
             return TypeRegistry::instance().tsb(Name.sv(), fields);
         }
@@ -449,7 +536,7 @@ namespace hgraph
             std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields;
             fields.reserve(sizeof...(Fields));
             (fields.emplace_back(ts_field_descriptor<Fields>::field_name(),
-                                 ts_resolver<typename ts_field_descriptor<Fields>::schema>::resolve(m)),
+                                 ts_child_resolver<typename ts_field_descriptor<Fields>::schema>::resolve(m)),
              ...);
             if constexpr (requires { typename ValueBundle::ordinary_origin; }) {
                 const auto *origin = scalar_resolver<typename ValueBundle::ordinary_origin>::resolve(m);
@@ -486,7 +573,7 @@ namespace hgraph
     {
         [[nodiscard]] static const TSValueTypeMetaData *resolve(const ResolutionMap &m)
         {
-            return TypeRegistry::instance().ref(ts_resolver<S>::resolve(m));
+            return TypeRegistry::instance().ref(ts_child_resolver<S>::resolve(m));
         }
     };
 
@@ -494,20 +581,30 @@ namespace hgraph
     // scalar_unifier<T> / ts_unifier<S> — bind variables by matching a
     // pattern schema type against a concrete runtime meta (e.g. a connected
     // input port's schema). A concrete leaf is a no-op (structural match is
-    // already enforced at compile time on the concrete wiring path).
+    // already enforced at compile time on the concrete wiring path). Each
+    // unifier takes the schema as supplied and looks through its ``Owned`` or
+    // ``Shared`` itself, so a variable at any depth can record it.
     //
     // ``Input`` is the rule for a supplied time-series input, where a payload
     // may derive from the declared one: the static form of the runtime
-    // matcher's ``input_ts_pattern_match``. ``Strict`` is everything else --
-    // a requested output, a type argument, a key, a set or window element --
-    // and is ``ts_pattern_match``. The two must agree (writing_nodes.rst,
-    // "The matcher and unifier contract").
+    // matcher's ``input_ts_pattern_match``. ``InputElement`` is the same rule
+    // for an element of that payload's container. ``Strict`` is everything
+    // else -- a requested output, a type argument, a key, a set or window
+    // element -- and is ``ts_pattern_match``. The two must agree
+    // (writing_nodes.rst, "The matcher and unifier contract").
     // -----------------------------------------------------------------
     enum class MatchMode : std::uint8_t
     {
         Strict,
         Input,
+        InputElement,
     };
+
+    /** The mode for the elements of a container matched in ``mode``. */
+    [[nodiscard]] constexpr MatchMode element_mode(MatchMode mode) noexcept
+    {
+        return mode == MatchMode::Strict ? MatchMode::Strict : MatchMode::InputElement;
+    }
 
     /**
      * Bind scalar variable ``name`` from an input's payload, for the runtime
@@ -515,11 +612,18 @@ namespace hgraph
      * payload that derives from its binding; an unbound one binds the nearest
      * of its ``constraints`` by inheritance, which must itself satisfy
      * ``bound`` when there is one. False when none fits.
+     *
+     * ``supplied`` is the schema as supplied, and its storage category is not
+     * compared. An ``element`` of a container that is stored must be the type
+     * itself, since no conversion reaches inside a container; one held by a
+     * ``Shared`` handle also needs every other use to be supplied the same way.
+     * The caller records the storage (``ResolutionMap::record_scalar_storage``).
      */
     [[nodiscard]] HGRAPH_EXPORT bool bind_input_scalar_variable(std::string_view name,
                                                                 std::span<const ValueTypeMetaData *const> constraints,
                                                                 const ValueTypeMetaData *bound,
-                                                                const ValueTypeMetaData *concrete,
+                                                                const ValueTypeMetaData *supplied,
+                                                                bool element,
                                                                 ResolutionMap &map);
 
     template <typename T>
@@ -527,18 +631,6 @@ namespace hgraph
     {
         static void unify(const ValueTypeMetaData *, ResolutionMap &, MatchMode = MatchMode::Strict) noexcept {}
     };
-
-    /**
-     * Unify a time-series payload, a key, an element or a type argument. The
-     * storage category it arrives behind (``Owned`` / ``Shared``) takes no part
-     * in type resolution, as in the runtime matcher. A category below another
-     * scalar (``Set<Owned<B>>``) is part of that scalar's schema and is kept.
-     */
-    template <typename T>
-    void unify_scalar(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
-    {
-        scalar_unifier<T>::unify(value_schema_without_storage(concrete), m, mode);
-    }
 
     template <fixed_string Namespace, fixed_string LocalName, bool Abstract, typename TParents,
               typename... TArguments, typename... TFields>
@@ -552,8 +644,9 @@ namespace hgraph
             {
                 // Nothing to bind, and a derived payload is accepted: the
                 // input's own schema check decides (input_binds_output_schema).
-                if (mode == MatchMode::Input) { return; }
+                if (mode != MatchMode::Strict) { return; }
             }
+            concrete = value_schema_without_storage(concrete);
             const std::string origin = qualified_bundle_name(Namespace.sv(), LocalName.sv());
             const auto name = concrete ? concrete->name() : std::string_view{};
             if (!concrete || concrete->try_value_kind() != ValueTypeKind::Bundle ||
@@ -574,26 +667,29 @@ namespace hgraph
     {
         static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
-            if (mode == MatchMode::Input && (sizeof...(C) > 0 || m.find_scalar(Name.sv()) != nullptr))
+            if (mode != MatchMode::Strict && (sizeof...(C) > 0 || m.find_scalar(Name.sv()) != nullptr))
             {
                 const std::vector<const ValueTypeMetaData *> constraints{scalar_descriptor<C>::value_meta()...};
                 const bool repeated = m.find_scalar(Name.sv()) != nullptr;
-                if (!bind_input_scalar_variable(Name.sv(), constraints, nullptr, concrete, m))
+                if (!bind_input_scalar_variable(Name.sv(), constraints, nullptr, concrete,
+                                                mode == MatchMode::InputElement, m))
                 {
                     throw std::logic_error(fmt::format("scalar variable '{}' resolved {}", Name.sv(),
                                                        repeated ? "inconsistently" : "outside its constraints"));
                 }
+                m.record_scalar_storage(Name.sv(), concrete);
                 return;
             }
             if constexpr (sizeof...(C) > 0)
             {
-                if (!((concrete == value_schema_without_storage(scalar_descriptor<C>::value_meta())) || ...))
+                const auto *type = value_schema_without_storage(concrete);
+                if (!((type == value_schema_without_storage(scalar_descriptor<C>::value_meta())) || ...))
                 {
                     throw std::logic_error(
                         fmt::format("scalar variable '{}' resolved outside its constraints", Name.sv()));
                 }
             }
-            m.bind_scalar(Name.sv(), concrete);
+            m.bind_supplied_scalar(Name.sv(), concrete);
         }
     };
 
@@ -602,6 +698,7 @@ namespace hgraph
     {
         static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
+            concrete = value_schema_without_storage(concrete);
             auto &registry = TypeRegistry::instance();
             if (!registry.is_series(concrete) || concrete->element_type == nullptr)
             {
@@ -616,12 +713,13 @@ namespace hgraph
     {
         static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
+            concrete = value_schema_without_storage(concrete);
             auto &registry = TypeRegistry::instance();
             if (!registry.is_frame(concrete) || concrete->element_type == nullptr)
             {
                 throw std::logic_error("expected a typed Frame scalar");
             }
-            scalar_unifier<TSchema>::unify(concrete->element_type, m, mode);
+            scalar_unifier<TSchema>::unify(concrete->element_type, m, element_mode(mode));
             if constexpr (std::is_void_v<TMetadata>)
             {
                 if (concrete->key_type != nullptr)
@@ -645,6 +743,7 @@ namespace hgraph
     {
         static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
+            concrete = value_schema_without_storage(concrete);
             if (!TypeRegistry::is_array(concrete))
             {
                 throw std::logic_error("expected a shaped Array scalar");
@@ -700,6 +799,7 @@ namespace hgraph
     {
         static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
+            concrete = value_schema_without_storage(concrete);
             const ValueTypeMetaData *element = nullptr;
             if (concrete != nullptr && concrete->value_kind() == ValueTypeKind::List) { element = concrete->element_type; }
             else { element = type_resolution_detail::homogeneous_tuple_element(concrete); }
@@ -712,10 +812,11 @@ namespace hgraph
     {
         static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
+            concrete = value_schema_without_storage(concrete);
             const ValueTypeMetaData *element = nullptr;
             if (concrete != nullptr && concrete->value_kind() == ValueTypeKind::List) { element = concrete->element_type; }
             else { element = type_resolution_detail::homogeneous_tuple_element(concrete); }
-            scalar_unifier<TElement>::unify(element, m, mode);
+            scalar_unifier<TElement>::unify(element, m, element_mode(mode));
         }
     };
 
@@ -724,6 +825,7 @@ namespace hgraph
     {
         static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
+            concrete = value_schema_without_storage(concrete);
             if (concrete == nullptr || concrete->value_kind() != ValueTypeKind::Tuple ||
                 concrete->field_count != sizeof...(TElements))
             {
@@ -739,6 +841,7 @@ namespace hgraph
     {
         static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
+            concrete = value_schema_without_storage(concrete);
             if (concrete == nullptr || concrete->value_kind() != ValueTypeKind::Set) { return; }
             scalar_unifier<TElement>::unify(concrete->element_type, m);
         }
@@ -749,6 +852,7 @@ namespace hgraph
     {
         static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
+            concrete = value_schema_without_storage(concrete);
             if (concrete == nullptr || concrete->value_kind() != ValueTypeKind::Map) { return; }
             scalar_unifier<TKey>::unify(concrete->key_type, m);
             scalar_unifier<TValue>::unify(concrete->element_type, m);
@@ -843,7 +947,7 @@ namespace hgraph
         static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
             c = unify_dereference(c);
-            unify_scalar<V>(c != nullptr ? c->value_schema : nullptr, m, mode);
+            scalar_unifier<V>::unify(c != nullptr ? c->value_schema : nullptr, m, mode);
         }
     };
 
@@ -854,7 +958,7 @@ namespace hgraph
         {
             c = unify_dereference(c);
             const ValueTypeMetaData *elem = (c != nullptr && c->value_schema != nullptr) ? c->value_schema->element_type : nullptr;
-            unify_scalar<V>(elem, m);
+            scalar_unifier<V>::unify(elem, m);
         }
     };
 
@@ -880,7 +984,7 @@ namespace hgraph
         static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
             c = unify_dereference(c);
-            unify_scalar<K>(c != nullptr ? c->key_type() : nullptr, m);
+            scalar_unifier<K>::unify(c != nullptr ? c->key_type() : nullptr, m);
             ts_unifier<V>::unify(c != nullptr ? c->element_ts() : nullptr, m, mode);
         }
     };
@@ -901,7 +1005,7 @@ namespace hgraph
         static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
             c = unify_dereference(c);
-            unify_scalar<V>(c != nullptr && c->kind == TSTypeKind::TSW ? c->value_type : nullptr, m);
+            scalar_unifier<V>::unify(c != nullptr && c->kind == TSTypeKind::TSW ? c->value_type : nullptr, m);
         }
     };
 
@@ -910,7 +1014,7 @@ namespace hgraph
     {
         static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode = MatchMode::Strict) {
             c = unify_dereference(c);
-            unify_scalar<V>(c != nullptr && c->kind == TSTypeKind::TSW ? c->value_type : nullptr, m);
+            scalar_unifier<V>::unify(c != nullptr && c->kind == TSTypeKind::TSW ? c->value_type : nullptr, m);
         }
     };
 
@@ -919,7 +1023,7 @@ namespace hgraph
         static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
             c = unify_dereference(c);
-            unify_scalar<V>(c != nullptr && c->kind == TSTypeKind::TSW ? c->value_type : nullptr, m);
+            scalar_unifier<V>::unify(c != nullptr && c->kind == TSTypeKind::TSW ? c->value_type : nullptr, m);
         }
     };
 
@@ -1023,7 +1127,7 @@ namespace hgraph
                 if (origin != nullptr && origin->bundle_hierarchy != nullptr && origin->bundle_hierarchy->ordinary_origin != nullptr) {
                     origin = origin->bundle_hierarchy->ordinary_origin;
                 }
-                unify_scalar<typename ValueBundle::ordinary_origin>(origin, m);
+                scalar_unifier<typename ValueBundle::ordinary_origin>::unify(origin, m);
             }
             (type_resolution_detail::unify_tsb_field<Fields>(c, m, mode), ...);
         }

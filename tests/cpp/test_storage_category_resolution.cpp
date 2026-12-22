@@ -3,6 +3,7 @@
 // matcher) must therefore resolve a stored payload as its type, and agree
 // (hgraph#2285; writing_nodes.rst, "The matcher and unifier contract").
 
+#include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/types/graph_wiring.h>
@@ -67,14 +68,21 @@ namespace
     }
 
     // One node, wired directly and as the only overload of an operator.
+    template <typename X, typename TDirect, typename TOperator, typename... TPorts>
+    void check_each()
+    {
+        // A derived payload is wired through the standard ``convert``.
+        OperatorRegistry::instance().reset();
+        stdlib::register_standard_operators();
+        CHECK(wired_schema<X, TPorts...>() == ts_type<TDirect>());
+        using Op = std::conditional_t<sizeof...(TPorts) == 1, unary_op, binary_op>;
+        register_overload<Op, X>();
+        CHECK(wired_schema<Op, TPorts...>() == ts_type<TOperator>());
+    }
     template <typename X, typename TExpected, typename... TPorts>
     void check_both()
     {
-        CHECK(wired_schema<X, TPorts...>() == ts_type<TExpected>());
-        OperatorRegistry::instance().reset();
-        using Op = std::conditional_t<sizeof...(TPorts) == 1, unary_op, binary_op>;
-        register_overload<Op, X>();
-        CHECK(wired_schema<Op, TPorts...>() == ts_type<TExpected>());
+        check_each<X, TExpected, TExpected, TPorts...>();
     }
 
     // Runtime: a stored payload read through inputs resolved as its type.
@@ -136,19 +144,22 @@ TEMPLATE_TEST_CASE("type resolution ignores the storage category of a TS payload
     using StoredBase    = typename TestType::template type<Base>;
     using StoredDerived = typename TestType::template type<Derived>;
     using StoredBox     = typename TestType::template type<Box<Int>>;
+    // Where every use is shared, wire<X> keeps the storage it was given
+    // (hgraph#2444).
+    using Kept = std::conditional_t<std::is_same_v<TestType, shared_storage>, StoredBase, Base>;
 
     SECTION("a variable used twice, in every order")
     {
         using Same = binary_node<TS<T>, TS<T>, TS<T>>;
         check_both<Same, TS<Base>, TS<Base>, TS<StoredBase>>();
         check_both<Same, TS<Base>, TS<StoredBase>, TS<Base>>();
-        check_both<Same, TS<Base>, TS<StoredBase>, TS<StoredBase>>();
+        check_each<Same, TS<Kept>, TS<Base>, TS<StoredBase>, TS<StoredBase>>();
     }
     SECTION("a variable binds the type underneath")
     {
-        check_both<unary_node<TS<T>, TS<T>>, TS<Base>, TS<StoredBase>>();
+        check_each<unary_node<TS<T>, TS<T>>, TS<Kept>, TS<Base>, TS<StoredBase>>();
         using Constrained = ScalarVar<"T", Base>;
-        check_both<unary_node<TS<Constrained>, TS<Constrained>>, TS<Base>, TS<StoredBase>>();
+        check_each<unary_node<TS<Constrained>, TS<Constrained>>, TS<Kept>, TS<Base>, TS<StoredBase>>();
     }
     SECTION("a concrete input")
     {

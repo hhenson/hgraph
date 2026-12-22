@@ -316,6 +316,7 @@ namespace hgraph
         {
             for (const auto &[name, meta] : source.ts_vars) { target.bind_ts(name, meta); }
             for (const auto &[name, meta] : source.scalar_vars) { target.bind_scalar(name, meta); }
+            for (const auto &[name, meta] : source.scalar_storage) { target.record_scalar_storage(name, meta); }
             for (const auto &[name, size] : source.size_vars) { target.bind_size(name, size); }
         }
 
@@ -334,8 +335,10 @@ namespace hgraph
             for (const auto &[name, meta] : target.scalar_vars)
             {
                 if (already_in_path.find_scalar(name) != nullptr) { continue; }
+                // The storage names the path too: it decides the layouts the
+                // service resolves to.
                 std::string value;
-                append_escaped_path_component(value, metadata_name(meta));
+                append_escaped_path_component(value, metadata_name(target.find_stored_scalar(name)));
                 segments.emplace_back(name, std::move(value));
             }
             for (const auto &[name, size] : target.size_vars)
@@ -758,7 +761,7 @@ namespace hgraph
             if constexpr (std::is_same_v<Arg, TypeCarrier>)
             {
                 if (argument.ts() != nullptr) { ts_unifier<Pattern>::unify(argument.ts(), map); }
-                else if (argument.scalar() != nullptr) { unify_scalar<Pattern>(argument.scalar(), map); }
+                else if (argument.scalar() != nullptr) { scalar_unifier<Pattern>::unify(argument.scalar(), map); }
                 else { throw std::invalid_argument("wire<T>: a size type argument resolves only through the registry"); }
             }
             else if constexpr (std::is_convertible_v<Arg, const TSValueTypeMetaData *>)
@@ -767,7 +770,7 @@ namespace hgraph
             }
             else if constexpr (std::is_convertible_v<Arg, const ValueTypeMetaData *>)
             {
-                unify_scalar<Pattern>(argument, map);
+                scalar_unifier<Pattern>::unify(argument, map);
             }
             else
             {
@@ -2055,12 +2058,12 @@ namespace hgraph
                                     using ST = typename graph_wiring_detail::scalar_param_schema<P>::type;
                                     if constexpr (arg_index != call_args_detail::npos)
                                     {
-                                        unify_scalar<ST>(graph_wiring_detail::scalar_argument_meta(
+                                        scalar_unifier<ST>::unify(graph_wiring_detail::scalar_argument_meta(
                                             call_args_detail::payload_at<arg_index>(arg_tuple)), map);
                                     }
                                     else
                                     {
-                                        unify_scalar<ST>(graph_wiring_detail::scalar_argument_meta(
+                                        scalar_unifier<ST>::unify(graph_wiring_detail::scalar_argument_meta(
                                             call_args_detail::payload_at<default_index>(default_args)), map);
                                     }
                                 }
