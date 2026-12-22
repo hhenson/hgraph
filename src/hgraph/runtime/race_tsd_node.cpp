@@ -18,6 +18,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include <algorithm>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -28,131 +29,113 @@ namespace hgraph
         constexpr const char *race_tsd_storage_field_name = "race_tsd";
         struct RaceTsdStorage;
 
-        struct RaceTsdNotifier final : Notifiable
+        /** One candidate: a key, for one raced field. It observes its own
+            target, and stays observed whether or not it is winning: the time
+            it became valid decides a later race, so a change while another
+            key wins must be seen when it happens. */
+        struct RaceTsdEntry final : Notifiable
         {
-            GraphValue     *graph{nullptr};
-            RaceTsdStorage *storage{nullptr};
-            std::size_t     node_index{0};
-
-            void notify(DateTime modified_time) override
+            struct Observed
             {
-                if (graph == nullptr) { return; }
-                const DateTime when = modified_time != MIN_DT
-                                          ? std::max(modified_time, graph->view().evaluation_time())
-                                          : graph->view().evaluation_time();
-                graph->schedule_node(node_index, when);
+                const TSDataTracking *tracking{nullptr};
+                TSOutputHandle        handle{};
+            };
+
+            RaceTsdEntry(RaceTsdStorage &storage_, std::size_t field_) noexcept : storage(&storage_), field(field_) {}
+            RaceTsdEntry(const RaceTsdEntry &) = delete;
+            RaceTsdEntry &operator=(const RaceTsdEntry &) = delete;
+            ~RaceTsdEntry() override { unsubscribe(); }
+
+            void notify(DateTime modified_time) override;
+            void source_invalidated(const TSDataTracking *source) noexcept override;
+
+            void unsubscribe() noexcept
+            {
+                for (Observed &source : observed)
+                {
+                    static_cast<void>(fallback_on_exception(false, [&] {
+                        source.handle.data_view().unsubscribe(this);
+                        return true;
+                    }));
+                }
+                observed.clear();
             }
 
-            void source_invalidated(const TSDataTracking *source) noexcept override;
-        };
-
-        struct RaceTsdEntry
-        {
-            DateTime                    first_valid{MAX_DT};
-            TimeSeriesReference         source{};
-            TimeSeriesReference         last_item{};   // identity: a NEW reference re-stamps first-valid
-            std::vector<TSOutputHandle> subscribed{};
-            bool                        seen{false};
+            RaceTsdStorage       *storage{nullptr};
+            std::size_t           field{0};
+            DateTime              first_valid{MAX_DT};
+            TimeSeriesReference   source{};   // the key's reference
+            TimeSeriesReference   item{};     // this field of it, while its target is valid
+            std::vector<Observed> observed{};
+            bool                  seen{false};
+            bool                  changed{false};   // queued in RaceTsdStorage::changed
         };
 
         /** One race per FIELD (hgraph's reduce_tsd_of_bundles_with_race);
             a non-bundle OUT is the single-field degenerate case. */
         struct RaceFieldState
         {
-            ankerl::unordered_dense::map<Value, RaceTsdEntry, ValueHash, ValueEqual> entries{};
+            RaceFieldState() = default;
+            RaceFieldState(const RaceFieldState &) = delete;
+            RaceFieldState &operator=(const RaceFieldState &) = delete;
+            RaceFieldState(RaceFieldState &&) = default;
+            RaceFieldState &operator=(RaceFieldState &&) = default;
+
+            // Entries are observers, so each keeps its address.
+            ankerl::unordered_dense::map<Value, std::unique_ptr<RaceTsdEntry>, ValueHash, ValueEqual> entries{};
             Value winner{};
         };
 
         struct RaceTsdStorage
         {
-            struct Subscription
-            {
-                TSOutputHandle handle{};
-                std::size_t    references{0};
-            };
+            RaceTsdStorage() = default;
+            RaceTsdStorage(const RaceTsdStorage &) = delete;
+            RaceTsdStorage &operator=(const RaceTsdStorage &) = delete;
 
-            RaceTsdNotifier notifier{};
+            GraphValue                 *graph{nullptr};
+            std::size_t                 node_index{0};
             std::vector<RaceFieldState> fields{};
-            // One shared subscription per observed source, by its tracking
-            // record. Every candidate key subscribes and unsubscribes here on
-            // every evaluation until a winner exists, so this is a map: finding
-            // the source in a list made n pending keys cost n * n.
-            ankerl::unordered_dense::map<const TSDataTracking *, Subscription> subscriptions{};
+            // Candidates whose target ticked since the last evaluation. Only
+            // these are read again, so a tick costs its own candidate and not
+            // a walk over every key.
+            std::vector<RaceTsdEntry *> changed{};
+            bool                        scanned{false};   // entries match the dictionary
             TimeSeriesReference         published{};
+            // Scratch for observe(): what the entry should observe now.
+            std::vector<RaceTsdEntry::Observed>                    targets{};
+            ankerl::unordered_dense::set<const TSDataTracking *>   visited{};
 
-            void subscribe(RaceTsdEntry &entry, TSOutputHandle handle)
+            void mark_changed(RaceTsdEntry &entry)
             {
-                if (!handle.bound() || std::ranges::any_of(
-                        entry.subscribed,
-                        [&](const TSOutputHandle &existing) { return existing.same_as(handle); }))
-                {
-                    return;
-                }
-
-                const auto *tracking = &handle.data_view().tracking();
-                auto subscription = subscriptions.find(tracking);
-                if (subscription == subscriptions.end())
-                {
-                    handle.data_view().subscribe(&notifier);
-                    subscriptions.emplace(tracking, Subscription{handle, 1});
-                }
-                else { ++subscription->second.references; }
-                entry.subscribed.push_back(std::move(handle));
-            }
-
-            void unsubscribe(RaceTsdEntry &entry) noexcept
-            {
-                for (TSOutputHandle &handle : entry.subscribed)
-                {
-                    static_cast<void>(fallback_on_exception(false, [&] {
-                        const auto subscription = subscriptions.find(&handle.data_view().tracking());
-                        if (subscription == subscriptions.end()) { return true; }
-                        if (--subscription->second.references == 0)
-                        {
-                            subscription->second.handle.data_view().unsubscribe(&notifier);
-                            subscriptions.erase(subscription);
-                        }
-                        return true;
-                    }));
-                }
-                entry.subscribed.clear();
-            }
-
-            void source_invalidated(const TSDataTracking *source) noexcept
-            {
-                const auto subscription = subscriptions.find(source);
-                if (subscription == subscriptions.end()) { return; }
-
-                for (auto &field : fields)
-                {
-                    for (auto &[key, entry] : field.entries)
-                    {
-                        std::erase_if(entry.subscribed, [&](const TSOutputHandle &handle) {
-                            return &handle.data_view().tracking() == source;
-                        });
-                    }
-                }
-                subscriptions.erase(subscription);
+                if (entry.changed) { return; }
+                changed.push_back(&entry);
+                entry.changed = true;
             }
 
             void unsubscribe_all() noexcept
             {
                 for (auto &field : fields)
                 {
-                    for (auto &[key, entry] : field.entries) { unsubscribe(entry); }
+                    for (auto &[key, entry] : field.entries) { entry->unsubscribe(); }
                 }
-                subscriptions.clear();
+                scanned = false;
             }
-
-            ~RaceTsdStorage() noexcept { unsubscribe_all(); }
         };
 
-        void RaceTsdNotifier::source_invalidated(const TSDataTracking *source) noexcept
+        void RaceTsdEntry::notify(DateTime modified_time)
         {
-            if (storage != nullptr) { storage->source_invalidated(source); }
-            if (graph == nullptr) { return; }
+            storage->mark_changed(*this);
+            if (storage->graph == nullptr) { return; }
+            const DateTime now = storage->graph->view().evaluation_time();
+            storage->graph->schedule_node(storage->node_index,
+                                          modified_time != MIN_DT ? std::max(modified_time, now) : now);
+        }
+
+        void RaceTsdEntry::source_invalidated(const TSDataTracking *source) noexcept
+        {
+            std::erase_if(observed, [&](const Observed &entry) { return entry.tracking == source; });
             static_cast<void>(fallback_on_exception(false, [&] {
-                graph->schedule_node(node_index, graph->view().evaluation_time());
+                notify(MIN_DT);
                 return true;
             }));
         }
@@ -164,26 +147,22 @@ namespace hgraph
             bool        bundle{false};   // OUT is a TSB, raced field by field (one field included)
         };
 
-        void subscribe_output_tree(RaceTsdStorage &storage, RaceTsdEntry &entry,
-                                   TSOutputHandle handle)
+        /** Collect ``handle``, what it forwards to and, with ``children``,
+            every position below. Returns at a source already collected. */
+        void collect_output(RaceTsdStorage &storage, TSOutputHandle handle, bool children)
         {
-            if (!handle.bound() || std::ranges::any_of(
-                    entry.subscribed,
-                    [&](const TSOutputHandle &existing) { return existing.same_as(handle); }))
-            {
-                return;
-            }
+            if (!handle.bound()) { return; }
+            const TSDataTracking *tracking = &handle.data_view().tracking();
+            if (!storage.visited.insert(tracking).second) { return; }
+            storage.targets.push_back({tracking, handle});
 
-            storage.subscribe(entry, handle);
             auto view = handle.view(MIN_DT);
             if (view.forwarding())
             {
-                if (view.forwarding_bound())
-                {
-                    subscribe_output_tree(storage, entry, view.forwarding_target());
-                }
+                if (view.forwarding_bound()) { collect_output(storage, view.forwarding_target(), children); }
                 return;
             }
+            if (!children) { return; }
 
             const auto *schema = handle.schema();
             const std::size_t child_count =
@@ -207,26 +186,48 @@ namespace hgraph
                 {
                     child = data.indexed_child_at(index);
                 }
-                if (child.valid())
-                {
-                    subscribe_output_tree(storage, entry, TSOutputHandle{handle.output(), child});
-                }
+                if (child.valid()) { collect_output(storage, TSOutputHandle{handle.output(), child}, true); }
             }
         }
 
-        /** Subscribe the notifier to every endpoint inside ``reference``. */
-        void subscribe_reference_targets(RaceTsdStorage &storage, RaceTsdEntry &entry,
-                                         const TimeSeriesReference &reference)
+        /** Collect every endpoint inside ``reference``. */
+        void collect_reference(RaceTsdStorage &storage, const TimeSeriesReference &reference)
         {
             if (reference.is_empty()) { return; }
             if (reference.is_peered())
             {
-                subscribe_output_tree(storage, entry, reference.target_output());
+                collect_output(storage, reference.target_output(), true);
                 return;
             }
-            for (const TimeSeriesReference &item : reference.items())
+            for (const TimeSeriesReference &item : reference.items()) { collect_reference(storage, item); }
+        }
+
+        /** Observe the endpoints of ``item``. The subscriptions change only
+            when the endpoints do, which an ordinary tick does not cause. */
+        void observe(RaceTsdStorage &storage, RaceTsdEntry &entry, const TimeSeriesReference &item, bool bundle)
+        {
+            storage.targets.clear();
+            storage.visited.clear();
+            collect_reference(storage, item);
+            // A field is found through its bundle, so a bundle that forwards
+            // elsewhere is watched as well.
+            if (bundle && entry.source.is_peered())
             {
-                subscribe_reference_targets(storage, entry, item);
+                collect_output(storage, entry.source.target_output(), false);
+            }
+
+            if (std::ranges::equal(entry.observed, storage.targets, [](const auto &lhs, const auto &rhs) {
+                    return lhs.tracking == rhs.tracking && lhs.handle.same_as(rhs.handle);
+                }))
+            {
+                return;
+            }
+            entry.unsubscribe();
+            entry.observed.reserve(storage.targets.size());
+            for (const auto &target : storage.targets)
+            {
+                target.handle.data_view().subscribe(&entry);
+                entry.observed.push_back(target);
             }
         }
 
@@ -296,54 +297,37 @@ namespace hgraph
                              data.schema()->fields()[field].type);
         }
 
-        bool race_tsd_evaluate(const NodeView &view, DateTime evaluation_time, RaceTsdStorage &storage,
-                               const RaceTsdContext &context)
+        /** Read a candidate again: a key keeps the time it became valid for
+            as long as it stays valid, also when its reference moves. */
+        void refresh_entry(RaceTsdStorage &storage, RaceTsdEntry &entry, DateTime evaluation_time, bool bundle)
         {
-            const std::size_t field_count = context.field_count;
-            auto  root    = view.input(evaluation_time);
-            auto  bundle  = root.as_bundle();
-            auto  tsd_ts  = bundle[0];
-            auto  tsd     = tsd_ts.as_dict();
+            TimeSeriesReference item  = field_item(entry.source, entry.field, bundle);
+            const bool          valid = !item.is_empty() && item.is_valid(evaluation_time);
+            if (!valid) { entry.first_valid = MAX_DT; }
+            else if (entry.first_valid == MAX_DT) { entry.first_valid = evaluation_time; }
+            observe(storage, entry, item, bundle);
+            entry.item = valid ? std::move(item) : TimeSeriesReference{};
+        }
 
-            if (storage.fields.size() != field_count) { storage.fields.resize(field_count); }
-
+        /** Match the entries to the dictionary and read every candidate. */
+        void scan_entries(RaceTsdStorage &storage, const TSDInputView &tsd, DateTime evaluation_time, bool bundle)
+        {
             for (auto &field : storage.fields)
             {
-                for (auto &[key, entry] : field.entries) { entry.seen = false; }
+                for (auto &[key, entry] : field.entries) { entry->seen = false; }
             }
 
-            // Scan the live key set, per field (hgraph's per-field loop with
-            // reference-identity re-stamping).
             for (auto &&[key, child] : tsd.items())
             {
-                const bool has_reference = child.valid();
                 const TimeSeriesReference reference =
-                    has_reference ? child.value().checked_as<TimeSeriesReference>() : TimeSeriesReference{};
-
-                for (std::size_t f = 0; f < field_count; ++f)
+                    child.valid() ? child.value().checked_as<TimeSeriesReference>() : TimeSeriesReference{};
+                for (std::size_t f = 0; f < storage.fields.size(); ++f)
                 {
-                    auto &field = storage.fields[f];
-                    auto &entry = field.entries[Value{key}];
-                    entry.seen  = true;
-                    entry.source = reference;
-
-                    const TimeSeriesReference item = field_item(reference, f, context.bundle);
-                    const bool item_valid = !item.is_empty() && item.is_valid(evaluation_time);
-                    if (item_valid)
-                    {
-                        if (entry.first_valid == MAX_DT || !(entry.last_item == item))
-                        {
-                            entry.first_valid = evaluation_time;
-                            entry.last_item   = item;
-                        }
-                        storage.unsubscribe(entry);
-                    }
-                    else
-                    {
-                        entry.first_valid = MAX_DT;
-                        entry.last_item   = TimeSeriesReference{};
-                        storage.unsubscribe(entry);
-                    }
+                    auto &entry = storage.fields[f].entries[Value{key}];
+                    if (entry == nullptr) { entry = std::make_unique<RaceTsdEntry>(storage, f); }
+                    entry->seen   = true;
+                    entry->source = reference;
+                    refresh_entry(storage, *entry, evaluation_time, bundle);
                 }
             }
 
@@ -351,80 +335,62 @@ namespace hgraph
             {
                 for (auto it = field.entries.begin(); it != field.entries.end();)
                 {
-                    if (!it->second.seen)
-                    {
-                        storage.unsubscribe(it->second);
-                        it = field.entries.erase(it);
-                    }
+                    if (!it->second->seen) { it = field.entries.erase(it); }
                     else { ++it; }
                 }
             }
+            storage.scanned = true;
+        }
 
-            // Per-field winners: keep a still-valid winner; else the earliest
-            // first-valid key (smallest key on ties). With no winner, PENDING
-            // candidates (valid reference, invalid target) subscribe so a
-            // target becoming valid wakes the node.
-            bool any_field_unwon = false;
+        bool race_tsd_evaluate(const NodeView &view, DateTime evaluation_time, RaceTsdStorage &storage,
+                               const RaceTsdContext &context)
+        {
+            const std::size_t field_count = context.field_count;
+            auto  root    = view.input(evaluation_time);
+            auto  bundle  = root.as_bundle();
+            auto  tsd_ts  = bundle[0];
+
+            if (storage.fields.size() != field_count) { storage.fields.resize(field_count); }
+
+            // A tick of the dictionary re-reads every key; a tick of a target
+            // re-reads the candidates it belongs to.
+            if (!storage.scanned || !tsd_ts.valid() || tsd_ts.modified())
+            {
+                for (RaceTsdEntry *entry : storage.changed) { entry->changed = false; }
+                storage.changed.clear();
+                scan_entries(storage, tsd_ts.as_dict(), evaluation_time, context.bundle);
+            }
+            else
+            {
+                for (RaceTsdEntry *entry : storage.changed)
+                {
+                    entry->changed = false;
+                    refresh_entry(storage, *entry, evaluation_time, context.bundle);
+                }
+                storage.changed.clear();
+            }
+
+            // Per-field winners: keep a still-valid winner; else the key that
+            // became valid first of those still valid (smallest key on ties).
             for (auto &field : storage.fields)
             {
                 const auto winner_it = field.winner.has_value() ? field.entries.find(field.winner)
                                                                 : field.entries.end();
-                const bool winner_ok = winner_it != field.entries.end() && winner_it->second.first_valid != MAX_DT;
-                if (winner_ok) { continue; }
+                if (winner_it != field.entries.end() && winner_it->second->first_valid != MAX_DT) { continue; }
 
                 const Value *best      = nullptr;
                 DateTime     best_time = MAX_DT;
                 for (const auto &[key, entry] : field.entries)
                 {
-                    if (entry.first_valid < best_time ||
-                        (entry.first_valid == best_time && best != nullptr &&
+                    if (entry->first_valid < best_time ||
+                        (entry->first_valid == best_time && best != nullptr &&
                          key.view().compare(best->view()) == std::partial_ordering::less))
                     {
-                        best_time = entry.first_valid;
+                        best_time = entry->first_valid;
                         best      = &key;
                     }
                 }
-                if (best != nullptr) { field.winner = Value{best->view()}; }
-                else
-                {
-                    field.winner = Value{};
-                    any_field_unwon = true;
-                }
-            }
-
-            // The REF value is stable while its target can invalidate. Keep
-            // the winning field observed so a silent target unbind schedules
-            // the node to choose the next eligible key.
-            for (auto &field : storage.fields)
-            {
-                if (!field.winner.has_value()) { continue; }
-                auto winner = field.entries.find(field.winner);
-                if (winner == field.entries.end() || !winner->second.subscribed.empty()) { continue; }
-                subscribe_reference_targets(storage, winner->second, winner->second.source);
-                subscribe_reference_targets(storage, winner->second, winner->second.last_item);
-            }
-
-            if (any_field_unwon)
-            {
-                const std::size_t f_count = storage.fields.size();
-                for (auto &&[key, child] : tsd.items())
-                {
-                    if (!child.valid()) { continue; }
-                    const TimeSeriesReference reference = child.value().checked_as<TimeSeriesReference>();
-                    for (std::size_t f = 0; f < f_count; ++f)
-                    {
-                        auto &field = storage.fields[f];
-                        if (field.winner.has_value()) { continue; }
-                        const TimeSeriesReference item = field_item(reference, f, context.bundle);
-                        if (item.is_empty() || item.is_valid(evaluation_time)) { continue; }
-                        auto &entry = field.entries[Value{key}];
-                        if (entry.subscribed.empty())
-                        {
-                            subscribe_reference_targets(storage, entry, reference);
-                            subscribe_reference_targets(storage, entry, item);
-                        }
-                    }
-                }
+                field.winner = best != nullptr ? Value{best->view()} : Value{};
             }
 
             // Assemble + publish (same-reference dedup: an unchanged assembly
@@ -433,7 +399,7 @@ namespace hgraph
             if (!context.bundle)
             {
                 auto &field = storage.fields[0];
-                if (field.winner.has_value()) { assembled = field.entries[field.winner].last_item; }
+                if (field.winner.has_value()) { assembled = field.entries.find(field.winner)->second->item; }
             }
             else
             {
@@ -444,7 +410,7 @@ namespace hgraph
                 {
                     if (field.winner.has_value())
                     {
-                        items.push_back(field.entries[field.winner].last_item);
+                        items.push_back(field.entries.find(field.winner)->second->item);
                         any = true;
                     }
                     else { items.push_back(TimeSeriesReference{}); }
@@ -495,9 +461,8 @@ namespace hgraph
         {
             auto typed = view.as<RaceTsdView>();
             auto &storage = *MemoryUtils::cast<RaceTsdStorage>(typed.storage);
-            storage.notifier.graph      = view.graph_value();
-            storage.notifier.storage    = &storage;
-            storage.notifier.node_index = view.node_index();
+            storage.graph      = view.graph_value();
+            storage.node_index = view.node_index();
         }
 
         void race_tsd_stop(const NodeView &view, DateTime)

@@ -293,6 +293,56 @@ TEST_CASE("race over a TSD of one-field bundles publishes a bundle reference", "
         values<Value>(tsb_delta<OneField>(Int{11}), tsb_delta<OneField>(Int{21})));
 }
 
+namespace
+{
+    /** Publishes one reference per key while ``drop`` is 0, then removes the
+        key ``drop`` names. The references do not tick with their targets. */
+    struct RaceKeyedReferences
+    {
+        static constexpr auto name = "race_keyed_references";
+        using Candidate = REF<TS<Int>>;
+
+        static void eval(In<"drop", TS<Int>> drop, In<"a", Candidate, InputValidity::Unchecked> a,
+                         In<"b", Candidate, InputValidity::Unchecked> b,
+                         In<"c", Candidate, InputValidity::Unchecked> c, Out<TSD<Int, Candidate>> out)
+        {
+            if (drop.value() != 0) { static_cast<void>(out.erase(drop.value())); return; }
+            out.set(Int{1}, a.value());
+            out.set(Int{2}, b.value());
+            out.set(Int{3}, c.value());
+        }
+    };
+
+    struct RaceKeyedReferencesGraph
+    {
+        static constexpr auto name = "race_keyed_references_graph";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> drop, Port<TS<Int>> a, Port<TS<Int>> b,
+                                     Port<TS<Int>> c)
+        {
+            auto candidates = wire<RaceKeyedReferences>(w, drop, a, b, c);
+            return wire<stdlib::reduce_tsd_with_race>(w, candidates).template as<TS<Int>>();
+        }
+    };
+}  // namespace
+
+TEST_CASE("a keyed race falls back to the key that became valid first", "[hgraph#2343]")
+{
+    stdlib::register_standard_operators();
+    using namespace hgraph::testing;
+
+    // Key 3 becomes valid before key 2, both while key 1 is winning.
+    CHECK_OUTPUT(eval_node<RaceKeyedReferencesGraph>(values<Int>(0, none, none, 1), values<Int>(10, none, none, none),
+                                                     values<Int>(none, none, 20, none),
+                                                     values<Int>(none, 30, none, none)),
+                 values<Int>(10, none, none, 30));
+    // The other order, so that a fixed choice of either key fails.
+    CHECK_OUTPUT(eval_node<RaceKeyedReferencesGraph>(values<Int>(0, none, none, 1), values<Int>(10, none, none, none),
+                                                     values<Int>(none, 20, none, none),
+                                                     values<Int>(none, none, 30, none)),
+                 values<Int>(10, none, none, 20));
+}
+
 TEST_CASE("race over mapped switches falls back when the winning bundle becomes invalid")
 {
     stdlib::register_standard_operators();

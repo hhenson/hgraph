@@ -56,10 +56,11 @@ namespace hgraph::stdlib
     {
     };
 
-    /** Select the first valid referenced value in key iteration order.
-        The output falls through when the selected entry is removed or invalidated.
-        @param tsd Keyed references considered in deterministic key order.
-        @return A reference to the first currently valid entry.
+    /** Follow the entry whose target became valid first.
+        When that entry is removed or invalidated, the output moves to the entry that became
+        valid first of those still valid. The lowest key breaks a tie.
+        @param tsd Keyed candidate references.
+        @return A reference to the entry followed.
         @par Python example
         @code{.py}
         active = hg.reduce_tsd_with_race(candidates)
@@ -69,10 +70,10 @@ namespace hgraph::stdlib
     {
     };
 
-    /** Bundle-specialized keyed race reduction with the same first-valid and fall-through
-        semantics as ``reduce_tsd_with_race``.
-        @param tsd Keyed bundle references considered in deterministic key order.
-        @return A reference to the first currently valid bundle.
+    /** Race keyed bundles field by field. Each field follows the same rule as
+        ``reduce_tsd_with_race``, so fields can come from different keys.
+        @param tsd Keyed candidate bundle references.
+        @return A reference to a bundle of the fields followed.
         @par Python example
         @code{.py}
         active_bundle = hg.reduce_tsd_of_bundles_with_race(candidates)
@@ -83,10 +84,11 @@ namespace hgraph::stdlib
     {
     };
 
-    /** Expose the first valid input in argument order, independently of which input ticks.
-        If the selected input invalidates, the output falls through to the next valid input.
+    /** Follow the input that became valid first, independently of which input ticks.
+        When that input invalidates, the output moves to the input that became valid first of
+        those still valid. Argument order breaks a tie.
         @param ts Ordered candidate streams.
-        @return The first currently valid candidate.
+        @return The candidate followed.
         @par Python example
         @code{.py}
         effective_price = hg.race(live_price, cached_price, fallback_price)
