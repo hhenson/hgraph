@@ -265,6 +265,10 @@ Wire-format decisions (vs Python, recorded):
 - Value forms match Python exactly for atomics (dates/times/timedeltas in the
   strftime shapes), bundles/tuples, lists/sets, and maps (non-string keys
   rendered then quoted).
+- An object key has one writer and one reader, ``JsonConverter::write_key`` and
+  ``read_key``, for ``Mapping`` values and for ``TSD`` in both modes. A key
+  whose own form is a JSON string is written as it stands; any other form is
+  escaped and quoted as a string.
 - **Delta mode serialises the canonical delta value** (``capture_delta``) —
   for ``TS`` scalars/compounds this equals the value form; for set/dict
   time-series the canonical delta shape is the wire form rather than

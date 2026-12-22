@@ -413,3 +413,44 @@ def test_to_json_builder_serializes_none_mapping_value_as_null():
 
     assert payload_dict == {"data": {"Key": None}}
     assert from_json_builder(type(expected))(payload_dict) == expected
+
+
+@dataclass(frozen=True)
+class MyKey(CompoundScalar):
+    s: str
+    n: int
+
+
+@pytest.mark.parametrize("delta", [False, True])
+@pytest.mark.parametrize(
+    ["key_tp", "key"],
+    [
+        [str, 'a"b\\c'],
+        [int, 1],
+        [float, 1.5],
+        [bool, True],
+        [date, date(2024, 6, 13)],
+        [datetime, datetime(2024, 6, 13, 10, 15, 30, 42)],
+        [time, time(10, 15, 30)],
+        [timedelta, timedelta(seconds=15, microseconds=42)],
+        [ExpEnum, ExpEnum.E2],
+        [tuple[str, int], ('a"b\\c', 1)],
+        [MyKey, MyKey(s='a"b\\c', n=1)],
+    ],
+)
+def test_json_object_keys_round_trip(key_tp, key, delta):
+    text = eval_node(to_json[TSD[key_tp, TS[int]]], [{key: 5}], delta=delta)
+    assert list(json.loads(text[0]).values()) == [5]
+    assert eval_node(from_json[TSD[key_tp, TS[int]]], text) == [{key: 5}]
+
+    text = eval_node(to_json[TS[Mapping[key_tp, int]]], [{key: 5}], delta=delta)
+    assert list(json.loads(text[0]).values()) == [5]
+    assert eval_node(from_json[TS[Mapping[key_tp, int]]], text) == [{key: 5}]
+
+
+def test_json_delta_removes_a_structured_key():
+    tp = TSD[tuple[str, int], TS[int]]
+    ticks = [{("a", 1): 5}, {("a", 1): REMOVE}]
+    text = eval_node(to_json[tp], ticks, delta=True)
+    assert [list(json.loads(t).values()) for t in text] == [[5], [None]]
+    assert eval_node(from_json[tp], text) == ticks

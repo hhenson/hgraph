@@ -47,6 +47,14 @@ namespace hgraph
         void write(const ValueView &view, std::string &out) const { write_(*this, view, out); }
         [[nodiscard]] Value read(json_detail::Reader &reader) const;
 
+        /** Write ``view`` as a JSON object key. THE one key rule, shared with
+         *  the TS-shaped operator encoder: a value whose own form is a JSON
+         *  string is the key as it stands; any other form is escaped and
+         *  quoted. */
+        void write_key(const ValueView &view, std::string &out) const;
+        /** Read an object key ``write_key`` wrote. */
+        [[nodiscard]] Value read_key(json_detail::Reader &reader) const;
+
         /** Which atomic wire form this converter uses (Atomic kinds only). */
         enum class AtomicTag : unsigned char
         {
@@ -117,6 +125,8 @@ namespace hgraph
         [[nodiscard]] const ValueTypeMetaData *schema() const noexcept;
         void write(const ValueView &view, std::string &out) const;
         [[nodiscard]] Value read(json_detail::Reader &reader) const;
+        void write_key(const ValueView &view, std::string &out) const;
+        [[nodiscard]] Value read_key(json_detail::Reader &reader) const;
 
       private:
         struct Impl;
@@ -193,6 +203,9 @@ namespace hgraph
         /** Parse one value through a run-bound conversion plan. */
         HGRAPH_EXPORT Value parse_value(const BoundJsonConverter &converter,
                                         Cursor &cursor);
+        /** Parse one object key through a run-bound conversion plan. */
+        HGRAPH_EXPORT Value parse_key(const BoundJsonConverter &converter,
+                                      Cursor &cursor);
         /** Throw a parse error at the cursor position. */
         [[noreturn]] HGRAPH_EXPORT void fail(Cursor &cursor, std::string_view message);
     }  // namespace json_fragment

@@ -737,7 +737,6 @@ namespace hgraph::stdlib
             BoundJsonConverter        delta{};    // TSL positional delta
             BoundJsonConverter        list_indices{};  // legacy fixed-list JSON
             BoundJsonConverter        key{};      // TSD key
-            const ValueTypeMetaData  *key_meta{nullptr};
             std::vector<std::unique_ptr<TsJsonPlan>> children{};
         };
 
@@ -811,8 +810,7 @@ namespace hgraph::stdlib
             {
                 case TSTypeKind::TSD: {
                     const auto *dict = time_series_schema_as<AnyTSD>(schema);
-                    plan->key_meta   = dict->key_type();
-                    plan->key        = bind_json_converter(plan->key_meta);
+                    plan->key        = bind_json_converter(dict->key_type());
                     plan->children.emplace_back(build_friendly_plan(dict->element_ts()));
                     break;
                 }
@@ -887,23 +885,6 @@ namespace hgraph::stdlib
 
         namespace
         {
-            void write_json_key(const BoundJsonConverter &converter,
-                                const ValueView &key,
-                                std::string &out)
-            {
-                // Keys are STRINGIFIED (python json.dumps): a Str renders as
-                // its JSON string; other scalars render then quote.
-                std::string rendered;
-                converter.write(key, rendered);
-                if (!rendered.empty() && rendered.front() == '"') { out += rendered; }
-                else
-                {
-                    out.push_back('"');
-                    out += rendered;
-                    out.push_back('"');
-                }
-            }
-
             void write_separator(bool &first, std::string &out)
             {
                 if (!first) { out += ", "; }
@@ -921,13 +902,13 @@ namespace hgraph::stdlib
                     for (const ValueView key : dict.removed_keys())
                     {
                         write_separator(first, out);
-                        write_json_key(plan.key, key, out);
+                        plan.key.write_key(key, out);
                         out += ": null";
                     }
                     for (auto &&[key, child] : dict.modified_items())
                     {
                         write_separator(first, out);
-                        write_json_key(plan.key, key, out);
+                        plan.key.write_key(key, out);
                         out += ": ";
                         write_friendly(child, *plan.children[0], out);
                     }
@@ -1008,14 +989,9 @@ namespace hgraph::stdlib
                         if (!dict.valid()) { mutation.touch(); }
                         return;
                     }
-                    const bool string_key =
-                        plan.key_meta == scalar_descriptor<Str>::value_meta();
                     while (true)
                     {
-                        const std::string key_text = json_fragment::parse_string(cursor);
-                        const Value       key =
-                            string_key ? Value{Str{key_text}}
-                                       : from_json_string(plan.key, key_text);
+                        const Value key = json_fragment::parse_key(plan.key, cursor);
                         if (!json_fragment::consume(cursor, ':'))
                         {
                             json_fragment::fail(cursor, "expected ':' after a TSD key");

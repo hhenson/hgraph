@@ -528,3 +528,36 @@ TEST_CASE("json: unset bundle fields are omitted on write and null on read")
     CHECK(bundle.at("count").checked_as<Int>() == Int{5});
     CHECK_FALSE(bundle.at("label").has_value());
 }
+
+TEST_CASE("json: every key type reads back the object key it writes")
+{
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<Int>("int");
+    const auto *text = registry.register_scalar<Str>("str");
+    const auto *side = registry.enum_type("tests.json_key.Side", {{"BUY", 1}, {"SELL", 2}});
+    const auto *pair = registry.tuple({integer, text});
+    const auto *bundle = registry.un_named_bundle({{"n", integer}, {"s", text}});
+
+    const auto check = [&](const ValueTypeMetaData *key, std::string_view json) {
+        CAPTURE(json);
+        const auto *meta = registry.map(key, integer);
+        CHECK(to_json_string(from_json_string(meta, json).view()) == json);
+        const auto bound = bind_json_converter(meta);
+        std::string out;
+        bound.write(from_json_string(bound, json).view(), out);
+        CHECK(out == json);
+    };
+    check(text, R"({"a\"b\\c": 1})");
+    check(integer, R"({"42": 1})");
+    check(scalar_descriptor<Bool>::value_meta(), R"({"true": 1})");
+    check(scalar_descriptor<Float>::value_meta(), R"({"1.5": 1})");
+    check(scalar_descriptor<Date>::value_meta(), R"({"2024-06-13": 1})");
+    check(scalar_descriptor<DateTime>::value_meta(), R"({"2024-06-13T10:15:30.000042Z": 1})");
+    check(scalar_descriptor<Time>::value_meta(), R"({"10:15:30": 1})");
+    check(scalar_descriptor<TimeDelta>::value_meta(), R"({"15000042us": 1})");
+    check(side, R"({"SELL": 1})");
+    check(pair, R"({"[1, \"a\\\"b\"]": 1})");
+    check(bundle, R"({"{\"n\": 1, \"s\": \"a\\\\b\"}": 1})");
+
+    CHECK_THROWS_AS(from_json_string(registry.map(integer, integer), R"({"1x": 1})"), std::invalid_argument);
+}

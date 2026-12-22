@@ -11,6 +11,7 @@
 #include <hgraph/types/value/value_builder.h>
 #include <hgraph/types/temporal.h>
 
+#include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
@@ -153,6 +154,18 @@ namespace
         {
             auto text = wire<stdlib::to_json>(w, ts, true).as<TS<Str>>();
             return wire<stdlib::from_json, TSL<TS<Int>>>(w, text).as<TSL<TS<Int>>>();
+        }
+    };
+
+    /// Text to a dictionary and back to text, in either ``to_json`` mode.
+    template <typename Key, bool Delta>
+    struct DictJsonRoundTripGraph
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Str>> text)
+        {
+            using Dict = TSD<Key, TS<Int>>;
+            auto dict = wire<stdlib::from_json, Dict>(w, text).template as<Dict>();
+            return wire<stdlib::to_json>(w, dict, Delta).template as<TS<Str>>();
         }
     };
 
@@ -696,4 +709,22 @@ TEST_CASE("historical fixed-list JSON replays indexed scalar window arrivals")
                  values<Value>(list_delta<RecordedWindow>({{0, window_delta<Int>(7)}, {1, window_delta<Int>(7)}}),
                                none, none, none,
                                list_delta<RecordedWindow>({{0, window_delta<Int>(8, {{7, MIN_ST}})}})));
+}
+
+TEMPLATE_TEST_CASE_SIG("json operators: a dictionary reads the object keys it writes", "", ((bool Delta), Delta), false, true)
+{
+    stdlib::register_standard_operators();
+    const auto check = [](auto key, std::string_view json) {
+        CAPTURE(json);
+        using Graph = DictJsonRoundTripGraph<decltype(key), Delta>;
+        CHECK_OUTPUT(eval_node<Graph>(values<Str>(Str{json})), values<Str>(Str{json}));
+    };
+    check(Str{}, R"({"a\"b\\c": 5})");
+    check(Int{}, R"({"42": 5})");
+    check(Date{}, R"({"2024-06-13": 5})");
+    check(DateTime{}, R"({"2024-06-13T10:15:30.000042Z": 5})");
+    check(Time{}, R"({"10:15:30": 5})");
+    check(TimeDelta{}, R"({"15000042us": 5})");
+    // A key whose own form is an object holds quotes, which must be escaped.
+    check(Period{}, R"({"{\"months\": 1, \"days\": 2}": 5})");
 }

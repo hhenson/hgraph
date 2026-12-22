@@ -1378,19 +1378,29 @@ namespace hgraph
             return *provider;
         }
 
-        [[nodiscard]] bool structured_map_key(AtomicTag tag) noexcept
+        /// Whether the converter's own form is a JSON string, so that an
+        /// object key carries it without its quotes.
+        [[nodiscard]] bool has_string_form(const JsonConverter &converter) noexcept
         {
-            switch (tag)
+            if (converter.meta->is_indirect() || converter.meta->is_optional())
             {
+                return has_string_form(*converter.children[0]);
+            }
+            if (converter.meta->value_kind() != ValueTypeKind::Atomic) { return false; }
+            switch (converter.atomic_tag)
+            {
+            case AtomicTag::Bool:
+            case AtomicTag::Int:
+            case AtomicTag::Float:
             case AtomicTag::Tenor:
             case AtomicTag::Period:
             case AtomicTag::InstantRange:
             case AtomicTag::CivilDateRange:
             case AtomicTag::InstantRangeSet:
             case AtomicTag::CivilDateRangeSet:
-                return true;
-            default:
                 return false;
+            default:
+                return true;  // an enum has no tag: it is its member's name
             }
         }
 
@@ -1694,12 +1704,7 @@ namespace hgraph
             for (const auto [key, value] : map)
             {
                 if (!std::exchange(first, false)) { out += ", "; }
-                // A string-rendered key is used directly; other keys render
-                // their token and are wrapped in quotes (the Python rule).
-                std::string key_text;
-                self.children[0]->write(key, key_text);
-                if (!key_text.empty() && key_text.front() == '"') { out += key_text; }
-                else { json_detail::append_escaped(key_text, out); }
+                self.children[0]->write_key(key, out);
                 out += ": ";
                 // An UNSET entry (a None-valued mapping value) is JSON null.
                 if (!value.has_value()) { out += "null"; }
@@ -2271,33 +2276,7 @@ namespace hgraph
             {
                 while (true)
                 {
-                    // The key arrives as a JSON string; string-tagged keys use
-                    // its content, other keys parse the content as their token.
-                    const std::string key_text = reader.parse_string();
-                    Value             key;
-                    if (self.children[0]->atomic_tag == AtomicTag::Str)
-                    {
-                        key = read_bound_atomic(
-                            *self.children[0], Str{key_text});
-                    }
-                    else
-                    {
-                        Reader key_reader{std::string_view{key_text}};
-                        // Quoted forms (dates etc.) arrive without their quotes;
-                        // re-wrap so the atomic reader sees its expected shape.
-                        std::string requoted;
-                        if (!structured_map_key(
-                                self.children[0]->atomic_tag) &&
-                            self.children[0]->atomic_tag != AtomicTag::Int &&
-                            self.children[0]->atomic_tag != AtomicTag::Float &&
-                            self.children[0]->atomic_tag != AtomicTag::Bool)
-                        {
-                            requoted   = fmt::format("\"{}\"", key_text);
-                            key_reader = Reader{std::string_view{requoted}};
-                            key        = self.children[0]->read(key_reader);
-                        }
-                        else { key = self.children[0]->read(key_reader); }
-                    }
+                    const Value key = self.children[0]->read_key(reader);
                     reader.expect(':');
                     if (!self.children[1]->meta->is_optional() && reader.consume_keyword("null"))
                     {
@@ -2589,6 +2568,32 @@ namespace hgraph
 
     Value JsonConverter::read(json_detail::Reader &reader) const { return read_realized(*this, reader); }
 
+    void JsonConverter::write_key(const ValueView &view, std::string &out) const
+    {
+        std::string text;
+        write(view, text);
+        if (!text.empty() && text.front() == '"') { out += text; }
+        else { json_detail::append_escaped(text, out); }
+    }
+
+    Value JsonConverter::read_key(json_detail::Reader &reader) const
+    {
+        std::string text = reader.parse_string();
+        if (atomic_tag == AtomicTag::Str) { return read_bound_atomic(*this, Str{std::move(text)}); }
+        if (has_string_form(*this))
+        {
+            // The key type's reader expects the quotes the key lost.
+            std::string quoted;
+            json_detail::append_escaped(text, quoted);
+            text = std::move(quoted);
+        }
+        json_detail::Reader key_reader{text};
+        Value               key = read(key_reader);
+        key_reader.skip_ws();
+        if (key_reader.pos != text.size()) { key_reader.fail("trailing content in an object key"); }
+        return key;
+    }
+
     BoundJsonConverter::BoundJsonConverter(
         std::shared_ptr<const Impl> impl) noexcept
         : impl_{std::move(impl)}
@@ -2623,6 +2628,17 @@ namespace hgraph
     Value BoundJsonConverter::read(json_detail::Reader &reader) const
     {
         return converter().read(reader);
+    }
+
+    void BoundJsonConverter::write_key(const ValueView &view,
+                                       std::string &out) const
+    {
+        converter().write_key(view, out);
+    }
+
+    Value BoundJsonConverter::read_key(json_detail::Reader &reader) const
+    {
+        return converter().read_key(reader);
     }
 
     BoundJsonConverter bind_json_converter(const ValueTypeMetaData *meta)
@@ -2754,6 +2770,14 @@ namespace hgraph
         {
             json_detail::Reader reader{cursor.text, cursor.offset};
             Value               result = converter.read(reader);
+            cursor.offset              = reader.pos;
+            return result;
+        }
+
+        Value parse_key(const BoundJsonConverter &converter, Cursor &cursor)
+        {
+            json_detail::Reader reader{cursor.text, cursor.offset};
+            Value               result = converter.read_key(reader);
             cursor.offset              = reader.pos;
             return result;
         }
