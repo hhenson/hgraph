@@ -93,6 +93,21 @@ namespace
         }
     };
 
+    using JsonFields = TSB<"JsonDeltaFields", Field<"d", TSD<Str, TS<Int>>>, Field<"s", TSS<Int>>,
+                           Field<"l", TSL<TS<Int>, 2>>, Field<"n", TS<Int>>>;
+    using JsonOuter  = TSB<"JsonDeltaOuter", Field<"inner", JsonFields>, Field<"n", TS<Int>>>;
+
+    /** Text -> ``S`` -> text: the tick's delta, or the whole value. */
+    template <typename S, bool Delta>
+    struct RereadJson
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Str>> ts)
+        {
+            auto read = wire<stdlib::from_json, S>(w, ts).template as<S>();
+            return wire<stdlib::to_json>(w, read, Delta).template as<TS<Str>>();
+        }
+    };
+
     struct FromJsonDateTimeGraph
     {
         [[maybe_unused]] static constexpr auto name =
@@ -394,6 +409,49 @@ TEST_CASE("json operators: a null TSL element does not tick")
             values<Str>(Str{"[1, 2]"}, Str{"[null, 9]"})),
         values<Value>(list_delta<TS<Int>>({{0, 1}, {1, 2}}),
                       list_delta<TS<Int>>({{1, 9}})));
+}
+
+TEST_CASE("json operators: a TSB field is read as a delta of its own shape (hgraph#2360)")
+{
+    stdlib::register_standard_operators();
+    using Delta = RereadJson<JsonFields, true>;
+    using State = RereadJson<JsonFields, false>;
+    // An absent key stays, and null removes that key only.
+    CHECK_OUTPUT(eval_node<Delta>(values<Str>(R"({"d": {"a": 1}})", R"({"d": {"b": 2}})")),
+                 values<Str>(R"({"d": {"a": 1}})", R"({"d": {"b": 2}})"));
+    CHECK_OUTPUT(eval_node<State>(values<Str>(R"({"d": {"a": 1, "b": 2}})", R"({"d": {"a": null}})")),
+                 values<Str>(R"({"d": {"a": 1, "b": 2}})", R"({"d": {"b": 2}})"));
+    // A bare array adds. The object form adds and removes.
+    CHECK_OUTPUT(eval_node<Delta>(values<Str>(R"({"s": [1]})", R"({"s": [3]})",
+                                              R"({"s": {"added": [4], "removed": [1]}})")),
+                 values<Str>(R"({"s": {"added": [1]}})", R"({"s": {"added": [3]}})",
+                             R"({"s": {"added": [4], "removed": [1]}})"));
+    // A list position, and a null element that does not tick.
+    CHECK_OUTPUT(eval_node<State>(values<Str>(R"({"l": [1, 2]})", R"({"l": {"0": 5}})", R"({"l": [null, 9]})")),
+                 values<Str>(R"({"l": [1, 2]})", R"({"l": [5, 2]})", R"({"l": [5, 9]})"));
+    // A null field and an unknown field change nothing.
+    CHECK_OUTPUT(eval_node<Delta>(values<Str>(R"({"d": {"a": 1}, "n": 1})", R"({"d": null, "zz": [{"q": 1}], "n": 2})")),
+                 values<Str>(R"({"d": {"a": 1}, "n": 1})", R"({"n": 2})"));
+    // An empty collection is a first tick, and nothing after that.
+    CHECK_OUTPUT(eval_node<Delta>(values<Str>(R"({"d": {}, "s": {}})", R"({"d": {}, "s": []})")),
+                 values<Str>(R"({"d": {}, "s": {}})", none));
+}
+
+TEST_CASE("json operators: a TSB below another shape is read as a delta (hgraph#2360)")
+{
+    stdlib::register_standard_operators();
+    using Dict   = RereadJson<TSD<Str, JsonFields>, false>;
+    using List   = RereadJson<TSL<JsonFields, 2>, false>;
+    using Bundle = RereadJson<JsonOuter, false>;
+    CHECK_OUTPUT(eval_node<Dict>(
+                     values<Str>(R"({"k": {"d": {"a": 1}}})", R"({"k": {"d": {"b": 2}}})")),
+                 values<Str>(R"({"k": {"d": {"a": 1}}})", R"({"k": {"d": {"a": 1, "b": 2}}})"));
+    CHECK_OUTPUT(eval_node<List>(
+                     values<Str>(R"([{"n": 1, "s": [1]}, {"n": 2}])", R"([{"s": [2]}, null])")),
+                 values<Str>(R"([{"s": [1], "n": 1}, {"n": 2}])", R"([{"s": [1, 2], "n": 1}, {"n": 2}])"));
+    CHECK_OUTPUT(eval_node<Bundle>(
+                     values<Str>(R"({"inner": {"d": {"a": 1}}, "n": 1})", R"({"inner": {"d": {"b": 2}}})")),
+                 values<Str>(R"({"inner": {"d": {"a": 1}}, "n": 1})", R"({"inner": {"d": {"a": 1, "b": 2}}, "n": 1})"));
 }
 
 TEST_CASE("json operators: a dynamic TSL array sets the list length")

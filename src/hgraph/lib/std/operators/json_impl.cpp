@@ -732,7 +732,7 @@ namespace hgraph::stdlib
             };
             std::unique_ptr<WindowRecord> window_record;
             std::unique_ptr<LegacyList> legacy_list;
-            BoundJsonConverter        value{};    // leaf / whole-value
+            BoundJsonConverter        value{};    // leaf / held collection
             BoundJsonConverter        element{};  // TSS element
             BoundJsonConverter        delta{};    // TSL positional delta
             BoundJsonConverter        list_indices{};  // legacy fixed-list JSON
@@ -842,10 +842,9 @@ namespace hgraph::stdlib
                     break;
                 }
                 case TSTypeKind::TSB: {
-                    // write_ts_delta recurses the fields; apply_ts_json
-                    // treats a TSB as a whole-value leaf — carry both.
+                    // Both directions recurse the fields: each one is a
+                    // delta of its own shape.
                     const auto *bundle = time_series_schema_as<AnyTSB>(schema);
-                    plan->value = bind_json_converter(schema->value_schema);
                     for (std::size_t index = 0; index < bundle->field_count(); ++index)
                     {
                         plan->children.emplace_back(
@@ -1003,7 +1002,12 @@ namespace hgraph::stdlib
                         json_fragment::fail(cursor, "expected '{' for a TSD");
                     }
                     auto mutation = dict.begin_mutation(dict.evaluation_time());
-                    if (json_fragment::consume(cursor, '}')) { return; }
+                    if (json_fragment::consume(cursor, '}'))
+                    {
+                        // The writer's form of an empty dictionary's first tick.
+                        if (!dict.valid()) { mutation.touch(); }
+                        return;
+                    }
                     const bool string_key =
                         plan.key_meta == scalar_descriptor<Str>::value_meta();
                     while (true)
@@ -1039,7 +1043,11 @@ namespace hgraph::stdlib
                         // only way to remove.
                         static_cast<void>(json_fragment::consume(cursor, '['));
                         auto additions = set.begin_mutation(set.evaluation_time());
-                        if (json_fragment::consume(cursor, ']')) { return; }
+                        if (json_fragment::consume(cursor, ']'))
+                        {
+                            if (!set.valid()) { additions.touch(); }
+                            return;
+                        }
                         while (true)
                         {
                             const Value value =
@@ -1057,7 +1065,12 @@ namespace hgraph::stdlib
                     }
                     auto        mutation = set.begin_mutation(set.evaluation_time());
                     const auto &element  = plan.element;
-                    if (json_fragment::consume(cursor, '}')) { return; }
+                    if (json_fragment::consume(cursor, '}'))
+                    {
+                        // The writer's form of an empty set's first tick.
+                        if (!set.valid()) { mutation.touch(); }
+                        return;
+                    }
                     while (true)
                     {
                         const std::string part = json_fragment::parse_string(cursor);
@@ -1163,6 +1176,40 @@ namespace hgraph::stdlib
                         }
                     }
                     apply_delta(list.base(), parsed.view());
+                },
+                [&](TSBOutputView bundle) {
+                    if (!json_fragment::consume(cursor, '{'))
+                    {
+                        json_fragment::fail(cursor, "expected '{' for a TSB");
+                    }
+                    if (json_fragment::consume(cursor, '}')) { return; }
+                    const auto *fields = bundle.schema()->fields();
+                    while (true)
+                    {
+                        const std::string name = json_fragment::parse_string(cursor);
+                        if (!json_fragment::consume(cursor, ':'))
+                        {
+                            json_fragment::fail(cursor, "expected ':' after a TSB field name");
+                        }
+                        std::size_t index = 0;
+                        while (index < plan.children.size() && name != fields[index].name) { ++index; }
+                        if (index == plan.children.size()) { json_fragment::skip_value(cursor); }
+                        else
+                        {
+                            // A null field is unchanged. A TS[Optional[T]] field
+                            // reads its own null: the unset state is its value
+                            // (RFC 0050).
+                            const auto &field     = *fields[index].type;
+                            const bool  owns_null = field.kind == TSTypeKind::TS && field.value_schema->is_optional();
+                            if (owns_null || !json_fragment::consume_null(cursor))
+                            {
+                                read_friendly(bundle.at(index), *plan.children[index], cursor);
+                            }
+                        }
+                        if (json_fragment::consume(cursor, ',')) { continue; }
+                        if (json_fragment::consume(cursor, '}')) { break; }
+                        json_fragment::fail(cursor, "expected ',' or '}' in a TSB object");
+                    }
                 },
                 [&](TSWOutputView window) {
                     // The old JSON writer emitted its held list on each recorded

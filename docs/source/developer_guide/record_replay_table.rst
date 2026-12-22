@@ -272,6 +272,10 @@ Wire-format decisions (vs Python, recorded):
   Python tests require byte-identical delta JSON).
 - ``from_json`` applies the parsed value as the tick's delta — the Python
   support surface (``TS`` over scalars/compounds).
+- ``from_json`` reads each field of a ``TSB`` as a delta of its own shape, so
+  text from ``to_json(delta=True)`` reproduces the tick, removals included. An
+  empty ``TSD`` or ``TSS`` makes an output with no value yet valid and empty,
+  because that is how the writer records such a tick.
 - Not yet serialisable (throw at converter synthesis): ``bytes`` (no Python
   JSON form either), enum names (needs the runtime enum name table),
   ``Any``/CyclicBuffer/Queue.

@@ -158,6 +158,10 @@ namespace hgraph::stdlib
         A window recording publishes only at its recorded rows. Versioned events
         retain sample timestamps. Historical held arrays use the row time, and
         untagged scalar arrivals prune the window when the next arrival is read.
+
+        Each field of a ``TSB`` is read as a delta of its own type. A field that
+        is absent or ``null`` is unchanged, and an unknown field is skipped.
+        ``null`` for a ``TS[Optional[T]]`` field is that field's unset value.
         @param ts JSON text.
         @return Parsed values in the selected output schema.
         @par Python example

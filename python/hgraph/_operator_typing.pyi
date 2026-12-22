@@ -2278,6 +2278,8 @@ class _from_json_Operator(_Protocol):
 
     Being a delta, an absent member is UNCHANGED rather than removed: a bare ``[..]`` for a ``TSS`` adds its members, and removal needs the explicit ``{"added": [..], "removed": [..]}`` form. A ``null`` element of a ``TSL`` array means that element does not tick. A growing list takes its length from the array. Both kinds accept a delta object with a ``modified`` index map and ``removed`` indices. Supply ``size_modified`` to resize a growing list. A window recording publishes only at its recorded rows. Versioned events retain sample timestamps. Historical held arrays use the row time, and untagged scalar arrivals prune the window when the next arrival is read.
 
+    Each field of a ``TSB`` is read as a delta of its own type. A field that is absent or ``null`` is unchanged, and an unknown field is skipped. ``null`` for a ``TS[Optional[T]]`` field is that field's unset value.
+
     Parameters
     ~~~~~~~~~~
 
