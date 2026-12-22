@@ -2312,6 +2312,19 @@ def _scalar_pattern(scalar):
         return e.pattern
 
 
+def _observed_annotation(annotation):
+    """The annotation of what a value consumer observes where ``annotation``
+    declares references, ``None`` where it declares none. A bundle of ``REF``
+    fields has none either: its observed schema has a name of its own."""
+    annotation = resolve_type_alias(annotation)
+    if isinstance(annotation, _GenericTsExpr) and annotation.is_ref:
+        return annotation.inner
+    if (isinstance(annotation, _TsExpr) and not annotation.handle.is_tsb
+            and _hgraph.contains_ref(annotation.handle)):
+        return _TsExpr(_hgraph.value_ts(annotation.handle), repr(annotation))
+    return None
+
+
 def _type_pattern(ts):
     if isinstance(ts, (_TypeVarSentinel, _typing.TypeVar)):
         if _type_var_is_scalar(ts):

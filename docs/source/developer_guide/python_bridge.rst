@@ -954,7 +954,10 @@ port may fill; a wired port picks its member in the same way.
 or not a node in the body would. Type variables bind across the parameters, so
 ``x: TS[SCALAR], y: TS[SCALAR]`` takes two ports of one type. A bundle that
 travels as references, whole or field by field, is compared by the field types
-a value consumer observes; a direct one also by its schema's name.
+a value consumer observes; a direct one also by its schema's name. A graph only
+passes a port on, so its ``REF`` parameter accepts what the referenced type
+accepts: ``REF[TS[object]]`` takes any ``TS`` on a graph, where a node that
+declares it takes ``TS[object]`` alone.
 
 **Wiring a Python node executes a per-definition plan.** ``_PyNode.__call__``
 runs once per wired node, and in a 3,000-node Python graph its own bytecode

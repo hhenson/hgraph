@@ -15,6 +15,7 @@ from .._types import (AUTO_RESOLVE, SIGNAL, TS,
                       wiring_signature_of as _wiring_signature_of,
                       _ContextExpr, _GenericTsExpr, _Required, _TsExpr,
                       _TypeVarSentinel, _evaluated_annotations,
+                      _observed_annotation,
                       _is_ts_annotation, _pattern_of, _ts_union_members,
                       _type_var_name, _value_type)
 from ._core import (IncorrectTypeBinding, RequirementsNotMetWiringError,
@@ -176,6 +177,16 @@ def _check_port_binding(owner, name, annotation, port, scope):
     elif not binding_matches(annotation, port_tp, scope):
         raise IncorrectTypeBinding(
             f"{owner}: '{name}' expects {annotation!r}, got {port_tp!r}")
+
+
+def _check_graph_port_binding(owner, name, annotation, port, scope):
+    """``_check_port_binding`` for a graph parameter. A graph only passes the
+    port on, so a parameter declared with ``REF`` accepts what the type a value
+    consumer observes there accepts; the node in the body that takes the
+    reference is held to its own declaration."""
+    observed = _observed_annotation(annotation)
+    if observed is None or not binding_matches(observed, _unwrap(port).ts_type, scope):
+        _check_port_binding(owner, name, annotation, port, scope)
 
 
 def _signature_registry_generation(signature):

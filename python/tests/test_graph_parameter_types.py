@@ -10,8 +10,8 @@ import pytest
 
 from hgraph import (CompoundScalar, IncorrectTypeBinding, REF, SCALAR, SIGNAL,
                     SIZE, Size, TIME_SERIES_TYPE, TS, TSB, TSD, TSL, TSS,
-                    TimeSeriesSchema, WiringError, component, compute_node,
-                    const, graph, map_, switch_)
+                    TSW, TimeSeriesSchema, WindowSize, WiringError, component,
+                    compute_node, const, graph, map_, switch_, to_window)
 from hgraph.test import eval_node
 
 
@@ -231,3 +231,55 @@ def test_bundle_of_references_is_taken_for_the_bundle_of_their_values(target):
     assert eval_node(accepted, [{"a": 1, "b": 2}, {"a": 3}]) == ["1,2", "3,2"]
     with pytest.raises(IncorrectTypeBinding, match="'x' expects"):
         eval_node(refused, [{"b": 2}], [{"a": 1.5}])
+
+
+@compute_node
+def pass_reference(x: REF[TIME_SERIES_TYPE]) -> REF[TIME_SERIES_TYPE]:
+    return x.value
+
+
+@pytest.mark.parametrize("by_reference", [False, True], ids=["direct", "reference"])
+@pytest.mark.parametrize("declared, source, value, expected", [
+    (REF[TS[object]], lambda x: x, 1, "1"),
+    (REF[TS[SCALAR]], lambda x: x, 1, "1"),
+    (REF[TSW[int, WindowSize[3], WindowSize[2]]], lambda x: to_window(x, 3, 1), 1, "[1]"),
+], ids=["object", "variable", "window"])
+def test_reference_parameter_of_a_graph_accepts_what_its_target_does(
+        declared, source, value, expected, by_reference):
+    @compute_node
+    def read(x: TIME_SERIES_TYPE) -> TS[str]:
+        return repr(x.value.tolist() if hasattr(x.value, "tolist") else x.value)
+
+    @graph
+    def inner(x: declared) -> TS[str]:
+        return read(x)
+
+    @graph
+    def g(x: TS[int]) -> TS[str]:
+        port = source(x)
+        return inner(pass_reference(port) if by_reference else port)
+
+    assert eval_node(g, [value]) == [expected]
+
+
+@pytest.mark.parametrize("declared, supplied, value", [
+    (REF[TS[object]], TSS[int], {1}),
+    (TSD[str, REF[TS[int]]], TSD[str, TS[float]], {"a": 1.5}),
+    (REF[TSB[ValuePair]], TSB[SamePair], {"left": 1, "right": 2}),
+], ids=str)
+def test_reference_parameter_of_a_graph_refuses_another_type(declared, supplied, value):
+    with pytest.raises(IncorrectTypeBinding, match="inner: 'x' expects"):
+        _call(declared, supplied, value)
+
+
+def test_reference_parameter_binds_type_variables_across_a_graph():
+    @graph
+    def pair(x: REF[TS[SCALAR]], y: TS[SCALAR]) -> TS[str]:
+        return show(y)
+
+    @graph
+    def g(x: TS[int], y: TS[str]) -> TS[str]:
+        return pair(x, y)
+
+    with pytest.raises(IncorrectTypeBinding, match="pair: 'y' expects"):
+        eval_node(g, [1], ["a"])

@@ -15,7 +15,7 @@ from ._core import (IncorrectTypeBinding, ParseError,
 from ._markers import (LOGGER, _INJECTABLE_MARKERS, _RecordableStateExpr,
                        _StateExpr, _annotation_ts_kind, _is_object_vt)
 from ._node import (_PyNode, _is_time_series_annotation,
-                    _bind_partial, _check_port_binding, _ensure_current_signature,
+                    _bind_partial, _check_graph_port_binding, _ensure_current_signature,
                     _lift_time_series_argument, _partial_binding_plan,
                     _rewrite_variadic_callable,
                     _signature_registry_generation, _warn_deprecated,
@@ -932,7 +932,7 @@ class _GraphFn:
             value = bound.arguments.get(name)
             if (isinstance(value, WiringPort)
                     and _is_time_series_annotation(param.annotation)):
-                _check_port_binding(
+                _check_graph_port_binding(
                     self.__name__, name, param.annotation, value, binding_scope)
             declared = (param.annotation.handle if isinstance(param.annotation, _TsExpr)
                         else declared_port_types.get(name))
