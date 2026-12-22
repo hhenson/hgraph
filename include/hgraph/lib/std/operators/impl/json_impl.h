@@ -84,8 +84,9 @@ namespace hgraph::stdlib
         [[nodiscard]] bool has_lost_members(const TSInputView &ts);
 
         /** The inverse: parse ``cursor`` per the OUTPUT's TS shape and apply
-            it as that shape's tick delta. The whole message is parsed before
-            the output changes, so one that raises changes nothing. */
+            it as that shape's tick delta. The whole message is parsed, and
+            checked against what the output holds, before the output changes,
+            so one that raises changes nothing. */
         void apply_ts_json(const TSOutputView &out, const TsJsonPlan &plan,
                            json_fragment::Cursor &cursor);
     }  // namespace json_ts_detail

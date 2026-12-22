@@ -2809,6 +2809,16 @@ void ServerConnection::read_next() {
  * error or an idle peer's hang-up leaves no request. */
 void ServerConnection::reject_unreadable(beast::error_code ec) {
   release_admission();
+  if (!answers_head_ && parser_.has_value()) {
+    // The header may have failed after its method, or, with a start line that
+    // is itself refused, only the unread bytes name one.
+    const auto unread = buffer_.data();
+    answers_head_ =
+        parser_->get().method() == http::verb::head ||
+        std::string_view{static_cast<const char *>(unread.data()),
+                         unread.size()}
+            .starts_with("HEAD ");
+  }
   const beast::error_code parse_error = http::error::bad_method;
   if (shutting_down_ || ec.category() != parse_error.category() ||
       ec == http::error::end_of_stream) {

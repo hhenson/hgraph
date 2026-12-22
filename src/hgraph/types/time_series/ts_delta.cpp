@@ -2699,24 +2699,93 @@ namespace hgraph
             throw std::invalid_argument("window replacement exceeds configured duration");
     }
 
-    void validate_delta(const TSValueTypeMetaData &schema, const ValueView &delta)
+    namespace
+    {
+        /** The state-dependent half of ``validate_window_delta``: the counts
+            and times the window storage refuses. */
+        void validate_window_target(const TSValueTypeMetaData &schema, const ValueView &delta, const DeltaTarget &target)
+        {
+            if (target.changed) { throw std::invalid_argument("a window delta cannot follow another change to its window"); }
+            const auto fields      = delta.as_bundle();
+            const auto replacement = fields.at(tsw_delta_replacement);
+            if (replacement.has_value())
+            {
+                const auto samples = replacement.as_indexed_view();
+                // Chronological already, so the last is the latest.
+                if (samples.size() != 0 &&
+                    samples.at(samples.size() - 1).as_bundle().at(tsw_sample_time).checked_as<DateTime>() > target.now)
+                {
+                    throw std::invalid_argument("window sample timestamps cannot be in the future");
+                }
+                return;
+            }
+            const auto  added   = fields.at(tsw_delta_added).as_indexed_view().size();
+            const auto  removed = fields.at(tsw_delta_removed).as_indexed_view().size();
+            std::size_t held = 0, expired = 0;
+            if (target.out != nullptr)
+            {
+                const auto window_out = target.out->as_window();
+                const auto window     = window_out.data_view();
+                held                  = window.size();
+                expired               = window.removed_values(target.now).limit;
+            }
+            const auto drop = fields.at(tsw_delta_cleared).checked_as<bool>() ? held : removed - std::min(expired, removed);
+            if (drop > held || (!schema.is_duration_based() && held - drop + added > schema.period()))
+            {
+                throw std::invalid_argument("window delta does not match the number of samples the window holds");
+            }
+        }
+    }  // namespace
+
+    void validate_delta(const TSValueTypeMetaData &schema, const ValueView &delta, const DeltaTarget &target)
     {
         if (!delta.has_value()) { return; }  // an unchanged or withdrawn child
-        const auto validate_children = [&](const ValueView &modified) {
-            if (!modified.has_value()) { return; }
-            for (const auto &[key, child] : modified.as_map()) { validate_delta(*schema.element_ts(), child); }
+        // Only a window's own state decides, so nothing else looks its child up.
+        const bool stateful = target.out != nullptr && schema.contains_window();
+        const auto validate_child = [&](const TSValueTypeMetaData &child_schema, const ValueView &child,
+                                        const std::optional<TSOutputView> &held, bool changed) {
+            validate_delta(child_schema, child,
+                           {.out = held ? &*held : nullptr, .now = target.now, .changed = target.changed || changed});
         };
         switch (schema.kind)
         {
             case TSTypeKind::TSW:
-                if (delta.schema() != schema.authored_delta_schema) { validate_window_delta(schema, delta); }
+                if (delta.schema() != schema.authored_delta_schema)
+                {
+                    validate_window_delta(schema, delta);
+                    validate_window_target(schema, delta, target);
+                }
                 return;
-            case TSTypeKind::TSD: validate_children(delta.as_bundle().at(tsd_delta_modified)); return;
+            case TSTypeKind::TSD: {
+                const auto fields   = delta.as_bundle();
+                const auto modified = fields.at(tsd_delta_modified);
+                if (!modified.has_value()) { return; }
+                const auto removed = fields.at(tsd_delta_removed);
+                for (const auto &[key, child] : modified.as_map())
+                {
+                    std::optional<TSOutputView> held;
+                    if (stateful)
+                    {
+                        const auto dict = target.out->as_dict();
+                        if (dict.contains(key)) { held.emplace(dict.at_slot(dict.find_slot(key))); }
+                    }
+                    validate_child(*schema.element_ts(), child, held,
+                                   removed.has_value() && removed.as_set().contains(key));
+                }
+                return;
+            }
             case TSTypeKind::TSB: {
                 const auto fields = delta.as_bundle();
                 for (std::size_t index = 0; index < fields.size(); ++index)
                 {
-                    if (fields.element_valid(index)) { validate_delta(*schema.fields()[index].type, fields.at(index)); }
+                    if (!fields.element_valid(index)) { continue; }
+                    std::optional<TSOutputView> held;
+                    if (stateful)
+                    {
+                        const auto bundle = target.out->as_bundle();
+                        held.emplace(bundle.at(index));
+                    }
+                    validate_child(*schema.fields()[index].type, fields.at(index), held, false);
                 }
                 return;
             }
@@ -2761,9 +2830,50 @@ namespace hgraph
                         {
                             throw std::invalid_argument("a TSL position cannot be modified and removed together");
                         }
+                        std::optional<TSOutputView> held;
+                        const auto                  index = static_cast<std::size_t>(position.checked_as<Int>());
+                        if (stateful)
+                        {
+                            const auto list = target.out->as_list();
+                            if (index < list.size()) { held.emplace(list.at(index)); }
+                        }
+                        validate_child(*schema.element_ts(), child, held, false);
                     }
                 }
-                validate_children(modified);
+                return;
+            }
+            default: return;
+        }
+    }
+
+    void validate_current_value(const TSValueTypeMetaData &schema, const ValueView &value)
+    {
+        if (!value.has_value() || !schema.contains_window()) { return; }
+        switch (schema.kind)
+        {
+            case TSTypeKind::TSW: {
+                const auto samples = value.as_indexed_view();
+                if (!schema.is_duration_based() && samples.size() > schema.period())
+                {
+                    throw std::length_error("a window's value is longer than its period");
+                }
+                for (std::size_t index = 0; index < samples.size(); ++index)
+                {
+                    if (!samples.at(index).has_value()) { throw std::invalid_argument("a window's value has an unset sample"); }
+                }
+                return;
+            }
+            case TSTypeKind::TSD:
+                for (const auto &[key, child] : value.as_map()) { validate_current_value(*schema.element_ts(), child); }
+                return;
+            case TSTypeKind::TSL:
+            case TSTypeKind::TSB: {
+                const auto children = value.as_indexed_view();
+                for (std::size_t index = 0; index < children.size(); ++index)
+                {
+                    const auto &child = schema.kind == TSTypeKind::TSB ? *schema.fields()[index].type : *schema.element_ts();
+                    validate_current_value(child, children.at(index));
+                }
                 return;
             }
             default: return;

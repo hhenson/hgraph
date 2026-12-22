@@ -93,9 +93,15 @@ namespace hgraph::python_bridge
                         {
                             // The elements of a fixed tuple need not share a
                             // type to be objects.
-                            return ScalarPattern::unknown_tuple();
+                            open             = ScalarPattern::unknown_tuple();
+                            open.tuples_only = true;
+                            return open;
                         }
-                        else { open = ScalarPattern::homogeneous_tuple(child(meta->element_type)); }
+                        else
+                        {
+                            open             = ScalarPattern::homogeneous_tuple(child(meta->element_type));
+                            open.tuples_only = true;
+                        }
                         break;
                     case ValueTypeKind::Tuple: {
                         std::vector<ScalarPattern> elements;
@@ -127,6 +133,14 @@ namespace hgraph::python_bridge
                 }
             }
             return found ? std::optional{std::move(open)} : std::nullopt;
+        }
+
+        /** Whether an input declared ``pattern`` can be handed a reference. */
+        bool observes_reference(const TypePattern &pattern)
+        {
+            return pattern.kind == TypePattern::Kind::REF ||
+                   (pattern.kind == TypePattern::Kind::Concrete && TypeRegistry::contains_ref(pattern.meta)) ||
+                   std::ranges::any_of(pattern.children, observes_reference);
         }
 
         /** A Python pattern as the carried pattern of a ``TypeArg`` parameter:
@@ -1763,6 +1777,9 @@ namespace hgraph::python_bridge
     });
     m.def("type_pattern_ref", [](PyTypePattern target) {
         return PyTypePattern{TypePattern::ref(std::move(target.pattern))};
+    });
+    m.def("type_pattern_observes_reference", [](const PyTypePattern &pattern) {
+        return observes_reference(pattern.pattern);
     });
     m.def("type_pattern_signal", [] {
         return PyTypePattern{TypePattern::signal()};

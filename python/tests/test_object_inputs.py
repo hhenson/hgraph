@@ -8,9 +8,10 @@ a direct source.
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+import numpy as np
 import pytest
 
-from hgraph import (CompoundScalar, IncorrectTypeBinding, K, REF, REMOVE, Removed,
+from hgraph import (Array, CompoundScalar, IncorrectTypeBinding, K, REF, REMOVE, Removed,
                     SCALAR, SIZE, Size, TIME_SERIES_TYPE, TS, TSB, TSD, TSL, TSS,
                     TSW, TimeSeriesSchema, WindowSize, WiringError,
                     compute_node, graph, map_, mesh_, sink_node, switch_,
@@ -251,6 +252,21 @@ def test_object_below_the_outer_type_keeps_the_rest_of_the_declaration(
         eval_node(g, [ticked(value)])
 
 
+@pytest.mark.parametrize("route", ROUTES, ids=lambda route: route.__name__[1:])
+@pytest.mark.parametrize("supplied, value", [
+    (TS[Array[int, Size[2]]], np.array([1, 2])),
+    (TSD[str, TS[Array[int, Size[2]]]], {"a": np.array([1, 2])}),
+], ids=str)
+def test_a_tuple_of_objects_is_not_an_array(route, supplied, value):
+    # The two share a value kind, but a tuple input reads tuples.
+    declared = TS[tuple[object, ...]]
+    if value.__class__ is dict:
+        declared = TSD[K, declared]
+    g, ticked = route(declared, supplied)
+    with pytest.raises(WiringError):
+        eval_node(g, [ticked(value)])
+
+
 def test_set_of_objects_takes_a_set_of_integers():
     @compute_node
     def read(x: TSS[object]) -> TS[str]:
@@ -279,7 +295,8 @@ def test_an_input_that_observes_references_is_not_widened(route, declared, suppl
 
 
 @pytest.mark.parametrize("declared", [
-    REF[TSD[str, TS[object]]], TSD[str, REF[TS[object]]]], ids=str)
+    REF[TSD[str, TS[object]]], TSD[str, REF[TS[object]]], TSD[K, REF[TS[object]]],
+], ids=str)
 def test_graph_parameter_passes_references_to_objects_on(declared):
     # A graph hands nothing on under its declared type but to a node, which is
     # held to its own declaration.

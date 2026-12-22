@@ -11,7 +11,7 @@ import pytest
 
 from hgraph import (Array, CompoundScalar, IncorrectTypeBinding,
                     KEYABLE_SCALAR, REF, SCALAR, SIGNAL, SIZE, Size,
-                    TIME_SERIES_TYPE, TS, TSB, TSD, TSL, TSS, TSW,
+                    TIME_SERIES_TYPE, TS, TSB, TSD, TSL, TSS, TSW, TS_SCHEMA,
                     TimeSeriesSchema, WINDOW_SIZE, WINDOW_SIZE_MIN, WindowSize,
                     WiringError, component,
                     compute_node, const, graph, map_, switch_, to_window)
@@ -111,6 +111,9 @@ def test_graph_parameter_refuses_another_type(declared, supplied, value):
     (TS[dict[str, tuple[object, int]]], TS[dict[str, tuple[str, int]]],
      {"a": ("b", 1)}, "{'a': ('b', 1)}"),
     (TS[Array[object, Size[2]]], TS[Array[int, Size[2]]], np.array([1, 2]), "[1 2]"),
+    # A bundle of any schema is open, but reads values, not references.
+    (TSD[object, TSB[TS_SCHEMA]], TSD[str, TSB[ValuePair]],
+     {"a": {"left": 1, "right": 2}}, "{'a': {'left': 1, 'right': 2}}"),
     # A ``REF`` in a union is held to the rule of a ``REF`` parameter.
     (REF[TS[object]] | TSS[int], TS[int], 1, "1"),
     (REF[TS[object]] | TSS[int], TSS[int], {1}, "{1}"),
