@@ -2410,6 +2410,33 @@ def _generic_ts_alias_pattern(annotation):
     return pattern
 
 
+def _ts_union_members(annotation, *, mixed=False):
+    """The time-series alternatives of a union input annotation, or ``()``.
+
+    ``TS[int] | TS[str]`` declares one time-series input that accepts either
+    type. ``None`` as a member only says the input is optional. A union that
+    also has a scalar member is not a time-series input, because the call
+    decides whether the parameter is wired: it has no alternatives here
+    unless ``mixed`` asks which ones a wired port can take.
+    """
+    import types
+    import typing
+
+    if typing.get_origin(annotation) not in (typing.Union, types.UnionType):
+        return ()
+    members = tuple(resolve_type_alias(member) for member in typing.get_args(annotation)
+                    if member is not type(None))
+    alternatives = tuple(filter(_is_ts_annotation, members))
+    return alternatives if mixed or alternatives == members else ()
+
+
+def _is_ts_annotation(annotation):
+    """Whether one annotation, not a union, names a time-series type."""
+    return isinstance(annotation, (_TsExpr, _GenericTsExpr)) or (
+        isinstance(annotation, (_TypeVarSentinel, _typing.TypeVar))
+        and not _type_var_is_scalar(annotation))
+
+
 def _pattern_of(annotation):
     """The C++ TypePattern for ANY time-series annotation - concrete
     (_TsExpr), generic (_GenericTsExpr carries its pattern) or a bare

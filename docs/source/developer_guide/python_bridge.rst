@@ -923,6 +923,16 @@ Semantics are unchanged: a type attribute still wins, and a missing bundle
 field or any unknown attribute on a non-bundle view raises the generic
 ``AttributeError``.
 
+**A union input is one time-series input.** ``x: TS[int] | TS[str]`` on a
+Python node, a ``None`` member aside, is validated, lifted and dereferenced as
+any other time-series input. ``_union_member_shape`` picks the member that
+accepts the port: the port's exact type, then the type a value consumer
+observes there, then the first member ``binding_matches`` accepts. Its schema
+is the packed input's shape, so a union that names no ``REF`` never observes
+one (TS-18), and a port no member accepts is an ``IncorrectTypeBinding``. A
+union with a scalar member (``TS[int] | int``) stays a scalar parameter that a
+port may fill; a wired port picks its member in the same way.
+
 **Wiring a Python node executes a per-definition plan.** ``_PyNode.__call__``
 runs once per wired node, and in a 3,000-node Python graph its own bytecode
 was the largest single cost of construction (about 11 µs per node of the
