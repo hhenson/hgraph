@@ -6684,3 +6684,60 @@ TEST_CASE("std operators: TSL-to-tuple conversion requires matching fixed aritie
     CHECK_OUTPUT(eval_node<LenientFixedTslToVariadicTuple>(values<Value>(triple_tick)),
                  values<Value>(expected_variadic));
 }
+
+namespace
+{
+    using CollectTarget = TSD<Str, TS<Int>>;
+
+    struct CollectZipWithReset
+    {
+        static Port<CollectTarget> compose(Wiring &w, Port<TS<HomogeneousTuple<Str>>> keys,
+                                           Port<TS<HomogeneousTuple<Int>>> items, Port<TS<Bool>> reset)
+        {
+            return wire<stdlib::collect, CollectTarget>(w, keys, items, arg<"reset">(reset));
+        }
+    };
+
+    struct SingleEntryMap
+    {
+        static constexpr auto name = "single_entry_map";
+
+        static void eval(In<"key", TS<Str>> key, In<"value", TS<Int>> value, Out<TS<Map<Str, Int>>> out)
+        {
+            const Value entry = stdlib::make_map<Str, Int>({{key.value(), value.value()}});
+            static_cast<void>(out.begin_mutation(out.evaluation_time()).copy_value_from(entry.view()));
+        }
+    };
+
+    struct CollectMapWithReset
+    {
+        static Port<CollectTarget> compose(Wiring &w, Port<TS<Str>> key, Port<TS<Int>> value, Port<TS<Bool>> reset)
+        {
+            return wire<stdlib::collect, CollectTarget>(w, wire<SingleEntryMap>(w, key, value), arg<"reset">(reset));
+        }
+    };
+}  // namespace
+
+TEST_CASE("std operators: a reset on its own clears collect[TSD] (hgraph#2351)")
+{
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    const auto put    = [](Str key, Int value) { return dict_delta<Str, TS<Int>>({{key, value}}); };
+    const auto strs   = [](Str key) { return stdlib::make_list<Str>({key}); };
+    const auto ints   = [](Int value) { return stdlib::make_list<Int>({value}); };
+    const Str  a{"a"}, b{"b"};
+
+    CHECK_OUTPUT(eval_node<CollectZipWithReset>(values<Value>(strs(a), none), values<Value>(ints(1), none),
+                                                values<Bool>(none, true)),
+                 values<Value>(put(a, 1), dict_delta<Str, TS<Int>>({}, {a})));
+    CHECK_OUTPUT(eval_node<CollectZipWithReset>(values<Value>(strs(a), strs(b), none, strs(b)),
+                                                values<Value>(ints(1), ints(2), none, ints(3)),
+                                                values<Bool>(none, none, true, true)),
+                 values<Value>(put(a, 1), put(b, 2), dict_delta<Str, TS<Int>>({}, {a, b}), put(b, 3)));
+
+    CHECK_OUTPUT(eval_node<CollectMapWithReset>(values<Str>(a, none), values<Int>(1, none), values<Bool>(none, true)),
+                 values<Value>(put(a, 1), dict_delta<Str, TS<Int>>({}, {a})));
+    CHECK_OUTPUT(eval_node<CollectMapWithReset>(values<Str>(a, b, none, b), values<Int>(1, 2, none, 3),
+                                                values<Bool>(none, none, true, true)),
+                 values<Value>(put(a, 1), put(b, 2), dict_delta<Str, TS<Int>>({}, {a, b}), put(b, 3)));
+}

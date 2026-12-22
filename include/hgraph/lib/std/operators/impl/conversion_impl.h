@@ -2864,6 +2864,15 @@ namespace hgraph::stdlib
             const auto &erased  = static_cast<const TSOutputView &>(out);
             auto        dict    = erased.as_dict();
             auto        mutation = dict.begin_mutation(erased.evaluation_time());
+            if (!ticked)
+            {
+                // Only an input that ticks with the reset survives it.
+                std::vector<Value> stale;
+                const auto mutation_view = mutation.view();
+                for (const ValueView &existing : mutation_view.keys()) { stale.emplace_back(existing); }
+                for (const Value &existing : stale) { static_cast<void>(mutation.erase(existing.view())); }
+                return;
+            }
             auto        keys    = key.base().value().as_indexed_view();
             auto        values  = ts.base().value().as_indexed_view();
             const std::size_t count = std::min(keys.size(), values.size());
@@ -2881,7 +2890,6 @@ namespace hgraph::stdlib
                 }
                 for (const Value &existing : stale) { static_cast<void>(mutation.erase(existing.view())); }
             }
-            if (!ticked) { return; }
             for (std::size_t index = 0; index < count; ++index)
             {
                 auto element = mutation.at(keys.at(index));
@@ -2931,7 +2939,8 @@ namespace hgraph::stdlib
             const auto &erased  = static_cast<const TSOutputView &>(out);
             auto        dict    = erased.as_dict();
             auto        mutation = dict.begin_mutation(erased.evaluation_time());
-            auto        map     = ts.valid() ? std::optional{ts.base().value().as_map()} : std::nullopt;
+            // Only an input that ticks with the reset survives it.
+            auto        map     = ts.modified() && ts.valid() ? std::optional{ts.base().value().as_map()} : std::nullopt;
 
             if (fresh)
             {
@@ -2943,7 +2952,7 @@ namespace hgraph::stdlib
                 }
                 for (const Value &existing : stale) { static_cast<void>(mutation.erase(existing.view())); }
             }
-            if (!ts.modified() || !map.has_value()) { return; }
+            if (!map.has_value()) { return; }
             for (const auto [k, v] : *map)
             {
                 auto element = mutation.at(k);
