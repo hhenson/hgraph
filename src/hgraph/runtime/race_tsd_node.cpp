@@ -83,7 +83,74 @@ namespace hgraph
 
             // Entries are observers, so each keeps its address.
             ankerl::unordered_dense::map<Value, std::unique_ptr<RaceTsdEntry>, ValueHash, ValueEqual> entries{};
-            Value winner{};
+            // A key unequal to itself (NaN, or a composite holding one) is
+            // never found by key, so its entry is known by its slot.
+            ankerl::unordered_dense::map<std::size_t, std::unique_ptr<RaceTsdEntry>> slot_entries{};
+            RaceTsdEntry *winner{nullptr};   // in one of the two maps
+
+            /** The entry for the live ``key`` at ``slot``, made if missing. */
+            [[nodiscard]] RaceTsdEntry &entry_for(RaceTsdStorage &storage, std::size_t field, const ValueView &key,
+                                                  std::size_t slot)
+            {
+                if (const auto it = entries.find(key); it != entries.end()) { return *it->second; }
+                Value owned{key};
+                auto &entry = owned.equals(key) ? entries[std::move(owned)] : slot_entries[slot];
+                if (entry == nullptr) { entry = std::make_unique<RaceTsdEntry>(storage, field); }
+                return *entry;
+            }
+
+            template <typename Visitor> void for_each_entry(Visitor &&visitor)
+            {
+                for (auto &[key, entry] : entries) { visitor(*entry); }
+                for (auto &[slot, entry] : slot_entries) { visitor(*entry); }
+            }
+
+            void erase_unseen()
+            {
+                const auto erase_from = [this](auto &map) {
+                    for (auto it = map.begin(); it != map.end();)
+                    {
+                        if (it->second->seen) { ++it; continue; }
+                        if (winner == it->second.get()) { winner = nullptr; }
+                        it = map.erase(it);
+                    }
+                };
+                erase_from(entries);
+                erase_from(slot_entries);
+            }
+
+            /** The entry that became valid first of those still valid. On a
+                tie the smallest key, then the lowest slot of the keys that
+                have no order. */
+            [[nodiscard]] RaceTsdEntry *first_valid_entry() const
+            {
+                RaceTsdEntry *best     = nullptr;
+                const Value  *best_key = nullptr;
+                for (const auto &[key, entry] : entries)
+                {
+                    if (entry->first_valid == MAX_DT) { continue; }
+                    if (best == nullptr || entry->first_valid < best->first_valid ||
+                        (entry->first_valid == best->first_valid &&
+                         key.view().compare(best_key->view()) == std::partial_ordering::less))
+                    {
+                        best     = entry.get();
+                        best_key = &key;
+                    }
+                }
+                std::size_t best_slot = 0;   // of ``best``, once it is a slot entry
+                for (const auto &[slot, entry] : slot_entries)
+                {
+                    if (entry->first_valid == MAX_DT) { continue; }
+                    if (best == nullptr || entry->first_valid < best->first_valid ||
+                        (entry->first_valid == best->first_valid && best_key == nullptr && slot < best_slot))
+                    {
+                        best      = entry.get();
+                        best_key  = nullptr;
+                        best_slot = slot;
+                    }
+                }
+                return best;
+            }
         };
 
         struct RaceTsdStorage
@@ -116,7 +183,7 @@ namespace hgraph
             {
                 for (auto &field : fields)
                 {
-                    for (auto &[key, entry] : field.entries) { entry->unsubscribe(); }
+                    field.for_each_entry([](RaceTsdEntry &entry) { entry.unsubscribe(); });
                 }
                 scanned = false;
             }
@@ -314,31 +381,25 @@ namespace hgraph
         {
             for (auto &field : storage.fields)
             {
-                for (auto &[key, entry] : field.entries) { entry->seen = false; }
+                field.for_each_entry([](RaceTsdEntry &entry) { entry.seen = false; });
             }
 
-            for (auto &&[key, child] : tsd.items())
+            const auto items = tsd.items();
+            for (auto it = items.begin(); it != items.end(); ++it)
             {
+                const auto [key, child] = *it;
                 const TimeSeriesReference reference =
                     child.valid() ? child.value().checked_as<TimeSeriesReference>() : TimeSeriesReference{};
                 for (std::size_t f = 0; f < storage.fields.size(); ++f)
                 {
-                    auto &entry = storage.fields[f].entries[Value{key}];
-                    if (entry == nullptr) { entry = std::make_unique<RaceTsdEntry>(storage, f); }
-                    entry->seen   = true;
-                    entry->source = reference;
-                    refresh_entry(storage, *entry, evaluation_time, bundle);
+                    RaceTsdEntry &entry = storage.fields[f].entry_for(storage, f, key, it.index);
+                    entry.seen   = true;
+                    entry.source = reference;
+                    refresh_entry(storage, entry, evaluation_time, bundle);
                 }
             }
 
-            for (auto &field : storage.fields)
-            {
-                for (auto it = field.entries.begin(); it != field.entries.end();)
-                {
-                    if (!it->second->seen) { it = field.entries.erase(it); }
-                    else { ++it; }
-                }
-            }
+            for (auto &field : storage.fields) { field.erase_unseen(); }
             storage.scanned = true;
         }
 
@@ -374,23 +435,8 @@ namespace hgraph
             // became valid first of those still valid (smallest key on ties).
             for (auto &field : storage.fields)
             {
-                const auto winner_it = field.winner.has_value() ? field.entries.find(field.winner)
-                                                                : field.entries.end();
-                if (winner_it != field.entries.end() && winner_it->second->first_valid != MAX_DT) { continue; }
-
-                const Value *best      = nullptr;
-                DateTime     best_time = MAX_DT;
-                for (const auto &[key, entry] : field.entries)
-                {
-                    if (entry->first_valid < best_time ||
-                        (entry->first_valid == best_time && best != nullptr &&
-                         key.view().compare(best->view()) == std::partial_ordering::less))
-                    {
-                        best_time = entry->first_valid;
-                        best      = &key;
-                    }
-                }
-                field.winner = best != nullptr ? Value{best->view()} : Value{};
+                if (field.winner != nullptr && field.winner->first_valid != MAX_DT) { continue; }
+                field.winner = field.first_valid_entry();
             }
 
             // Assemble + publish (same-reference dedup: an unchanged assembly
@@ -399,7 +445,7 @@ namespace hgraph
             if (!context.bundle)
             {
                 auto &field = storage.fields[0];
-                if (field.winner.has_value()) { assembled = field.entries.find(field.winner)->second->item; }
+                if (field.winner != nullptr) { assembled = field.winner->item; }
             }
             else
             {
@@ -408,9 +454,9 @@ namespace hgraph
                 bool any = false;
                 for (auto &field : storage.fields)
                 {
-                    if (field.winner.has_value())
+                    if (field.winner != nullptr)
                     {
-                        items.push_back(field.entries.find(field.winner)->second->item);
+                        items.push_back(field.winner->item);
                         any = true;
                     }
                     else { items.push_back(TimeSeriesReference{}); }

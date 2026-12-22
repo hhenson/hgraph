@@ -575,6 +575,12 @@ Two supporting rules from the same work:
   when its target goes invalid. The winner is always the candidate that
   became valid first of those still valid; argument order, or the lowest
   key, breaks a tie.
+  The race holds the winning candidate itself and never looks it up again
+  by key. A key unequal to itself (a NaN, or a composite holding one) is
+  never found by key, so its candidate is known by its dictionary slot, as
+  its path is (see :doc:`forwarding_chains`), and keeps its place when the
+  dictionary is read again. Such a key has no order: on a tie it comes after
+  the ordered keys, and the lowest slot goes first (hgraph#2508).
 - ``getitem_`` over a TSL holds its container input ACTIVE and dedupes
   same-reference re-publishes: element REBINDS must re-emit the item
   reference; plain value ticks must not.
