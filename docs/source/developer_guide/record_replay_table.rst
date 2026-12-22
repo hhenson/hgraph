@@ -304,8 +304,13 @@ Wire-format decisions (vs Python, recorded):
   Text after the value is an error.
   ``ParsedDelta`` holds the parsed message; ``validate_delta`` and
   ``validate_current_value`` then ask, without writing, whether the output would
-  refuse any of it: a list position, a length, more samples than a window has
-  room for, or a window event that does not fit the samples the window holds.
+  refuse any of it: a list position, a length, a set or dictionary delta with a
+  missing field, more samples than a window has room for, or a window event that
+  does not fit the samples the window holds.
+  An object for a ``TSL`` holds canonical deltas: below it a set needs both
+  ``added`` and ``removed``, and a dictionary both ``removed`` and ``modified``.
+  An empty array or object stands for no change; an omitted or null field is an
+  error. A set that is not below such an object may leave either field out.
   A window event cannot follow another change to the same window in one message.
 - Not yet serialisable (throw at converter synthesis): ``bytes`` (no Python
   JSON form either), enum names (needs the runtime enum name table),

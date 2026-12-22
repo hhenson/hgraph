@@ -430,6 +430,37 @@ def test_request_json_publishes_nothing_of_a_body_it_refuses():
         (400, b"invalid JSON body"), (200, b'"{1: 2}"'), (200, b'"{0: 3}"')]
 
 
+class _Marked(hg.TimeSeriesSchema):
+    n: hg.TS[int]
+    xs: hg.TSL[hg.TSS[int], hg.Size[1]]
+
+
+@hg.compute_node
+def _held(value: hg.TSB[_Marked]) -> hg.TS[str]:
+    n = value.n.value if value.n.valid else None
+    return f"{n} {sorted(value.xs[0].value)}"
+
+
+def test_request_json_publishes_nothing_before_an_incomplete_set_delta():
+    def serve():
+        @web.http_endpoint(web.WebRoute(web.HttpMethod.POST, "/marked"), path="site")
+        @hg.graph
+        def marked(request: hg.TS[web.HttpServerRequest]) -> hg.TS[web.HttpResponse]:
+            return web.json_response(_held(web.request_json(request, hg.TSB[_Marked])))
+
+        web.register_web_server(_config(), path="site")
+        marked()
+
+    def client(port):
+        return [_exchange(port, _request(b"POST", b"/marked", body))
+                for body in (b'{"n": 7, "xs": {"modified": {"0": {"added": [9]}}}}',
+                             b'{"xs": [[10]]}')]
+
+    # The object for the list holds a canonical set delta without "removed".
+    assert _run(serve, "site", client) == [
+        (400, b"invalid JSON body"), (200, b'"None [10]"')]
+
+
 def test_ws_json_publishes_nothing_of_a_message_it_refuses():
     def serve():
         @hg.compute_node

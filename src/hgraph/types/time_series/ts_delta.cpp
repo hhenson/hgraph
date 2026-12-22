@@ -2729,6 +2729,17 @@ namespace hgraph
                 throw std::invalid_argument("window delta does not match the number of samples the window holds");
             }
         }
+
+        /** Applying a set or dictionary delta reads every field, while a
+            decoder leaves a field the text omits, or gives as null, unset. */
+        void require_all_fields(const ValueView &delta, const char *message)
+        {
+            const auto fields = delta.as_bundle();
+            for (std::size_t index = 0; index < fields.size(); ++index)
+            {
+                if (!fields.element_valid(index)) { throw std::invalid_argument(message); }
+            }
+        }
     }  // namespace
 
     void validate_delta(const TSValueTypeMetaData &schema, const ValueView &delta, const DeltaTarget &target)
@@ -2750,12 +2761,15 @@ namespace hgraph
                     validate_window_target(schema, delta, target);
                 }
                 return;
+            case TSTypeKind::TSS:
+                require_all_fields(delta, "a set delta requires its added and removed fields");
+                return;
             case TSTypeKind::TSD: {
+                require_all_fields(delta, "a dictionary delta requires its removed and modified fields");
                 const auto fields   = delta.as_bundle();
-                const auto modified = fields.at(tsd_delta_modified);
-                if (!modified.has_value()) { return; }
-                const auto removed = fields.at(tsd_delta_removed);
-                for (const auto &[key, child] : modified.as_map())
+                const auto removed  = fields.at(tsd_delta_removed).as_set();
+                const auto modified = fields.at(tsd_delta_modified).as_map();
+                for (const auto &[key, child] : modified)
                 {
                     std::optional<TSOutputView> held;
                     if (stateful)
@@ -2763,8 +2777,7 @@ namespace hgraph
                         const auto dict = target.out->as_dict();
                         if (dict.contains(key)) { held.emplace(dict.at_slot(dict.find_slot(key))); }
                     }
-                    validate_child(*schema.element_ts(), child, held,
-                                   removed.has_value() && removed.as_set().contains(key));
+                    validate_child(*schema.element_ts(), child, held, removed.contains(key));
                 }
                 return;
             }

@@ -101,10 +101,11 @@ namespace hgraph
     };
 
     /** Raise for a canonical delta of ``schema`` that ``apply_delta`` would
-        refuse at ``target``: a list position outside the declared size, or a
-        window delta that is malformed or does not fit what the window holds,
-        at any depth. A caller that must change nothing on failure asks before
-        it applies the first change. */
+        refuse at ``target``: a set or dictionary delta with an unset field, a
+        list position outside the declared size, or a window delta that is
+        malformed or does not fit what the window holds, at any depth. A caller
+        that must change nothing on failure asks before it applies the first
+        change. */
     HGRAPH_EXPORT void validate_delta(const TSValueTypeMetaData &schema, const ValueView &delta,
                                       const DeltaTarget &target);
 
