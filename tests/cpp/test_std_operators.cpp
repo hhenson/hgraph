@@ -195,6 +195,49 @@ namespace hgraph::testing
     };
 }
 
+// A set member that counts how often it is read: every lookup hashes it, and
+// every key kept for later is a copy.
+struct CountedMember
+{
+    static inline std::size_t reads{0};
+
+    std::int64_t value{0};
+
+    CountedMember() = default;
+    explicit CountedMember(std::int64_t v) noexcept : value(v) {}
+    CountedMember(const CountedMember &other) noexcept : value(other.value) { ++reads; }
+    CountedMember(CountedMember &&) noexcept            = default;
+    CountedMember &operator=(CountedMember &&) noexcept = default;
+    CountedMember &operator=(const CountedMember &other) noexcept
+    {
+        value = other.value;
+        ++reads;
+        return *this;
+    }
+
+    bool operator==(const CountedMember &) const = default;
+    auto operator<=>(const CountedMember &) const = default;
+};
+
+template <>
+struct std::hash<CountedMember>
+{
+    std::size_t operator()(const CountedMember &member) const noexcept
+    {
+        ++CountedMember::reads;
+        return std::hash<std::int64_t>{}(member.value);
+    }
+};
+
+namespace hgraph::static_schema_detail
+{
+    template <>
+    struct scalar_name<CountedMember>
+    {
+        static constexpr std::string_view value{"tests.CountedMember"};
+    };
+}  // namespace hgraph::static_schema_detail
+
 namespace
 {
     using namespace hgraph;
@@ -2125,6 +2168,19 @@ namespace
         static Port<TSS<Int>> compose(Wiring &w, Port<IntTsd> tsd, Port<TS<Bool>> condition, Port<TSS<Int>> other)
         {
             return wire<stdlib::merge>(w, wire<IfTrueTsdKeySetGraph>(w, tsd, condition), other).as<TSS<Int>>();
+        }
+    };
+
+    // The first source is ``a`` or ``b``.
+    struct UnionSelectedSetGraph
+    {
+        static constexpr auto name = "union_selected_set_graph";
+
+        static Port<TSS<Int>> compose(Wiring &w, Port<TS<Bool>> first, Port<TSS<Int>> a, Port<TSS<Int>> b,
+                                      Port<TSS<Int>> other)
+        {
+            auto selected = wire<stdlib::if_then_else>(w, first, a, b).as<TSS<Int>>();
+            return wire<stdlib::union_>(w, selected, other).as<TSS<Int>>();
         }
     };
 
@@ -5823,6 +5879,76 @@ TEST_CASE("std operators: merge publishes the union of its set sources")
                                    tsb_delta<Bundle>(Value{set({6})}, std::nullopt)))),
                  values<Value>(tsb_delta<Bundle>(Value{set({1, 5})}, 1), tsb_delta<Bundle>(std::nullopt, 2),
                                tsb_delta<Bundle>(Value{set({6})}, std::nullopt)));
+}
+
+// hgraph#2457: every tick read both sets in full. The work is counted, not
+// timed: the same change must read as many members in a large set as in a small
+// one.
+TEST_CASE("std operators: a set union and merge read only the members that changed")
+{
+    stdlib::register_standard_operators();
+    static_cast<void>(TypeRegistry::instance().register_scalar<CountedMember>("tests.CountedMember"));
+    using Set = TSS<CountedMember>;
+
+    const auto range = [](std::int64_t from, std::int64_t to) {
+        std::vector<CountedMember> members;
+        for (std::int64_t value = from; value < to; ++value) { members.emplace_back(value); }
+        return set_delta<CountedMember>(std::move(members), {});
+    };
+    const auto one = [](std::int64_t value) { return std::vector<CountedMember>{CountedMember{value}}; };
+
+    // The members read by a last cycle that applies ``change`` to the first
+    // set: a run with that cycle, less a run in which nothing ticks.
+    const auto cost = [&](auto evaluate, std::int64_t size, Value change) {
+        const auto y     = values<Value>(range(size / 2, size + size / 2), none);
+        const auto reads = [&](const auto &x) {
+            CountedMember::reads = 0;
+            static_cast<void>(evaluate(x, y));
+            return CountedMember::reads;
+        };
+        return reads(values<Value>(range(0, size), std::move(change))) - reads(values<Value>(range(0, size), none));
+    };
+
+    const auto check = [&](auto evaluate) {
+        const auto compare = [&](auto change) {
+            const std::size_t small = cost(evaluate, 1'000, change(1'000));
+            CHECK(small > 0);
+            CHECK(cost(evaluate, 100'000, change(100'000)) == small);
+        };
+        compare([&](std::int64_t) { return set_delta<CountedMember>(one(-1), {}); });
+        // One that no other set holds, and one that another set still holds.
+        compare([&](std::int64_t) { return set_delta<CountedMember>({}, one(0)); });
+        compare([&](std::int64_t size) { return set_delta<CountedMember>({}, one(size - 1)); });
+    };
+    check([](const auto &x, const auto &y) { return eval_node<stdlib::union_, Set, Set>(x, y); });
+    check([](const auto &x, const auto &y) { return eval_node<stdlib::merge, Set, Set>(x, y); });
+    // Chained in pairs: the later pair reads only what the earlier one changed.
+    check([](const auto &x, const auto &y) { return eval_node<stdlib::union_, Set, Set, Set>(x, y, y); });
+}
+
+// A source that was re-pointed is read in full, and its later changes alone.
+TEST_CASE("std operators: a set union follows a re-pointed source and then its changes")
+{
+    stdlib::register_standard_operators();
+    const auto set = [](std::vector<Int> added, std::vector<Int> removed = {}) {
+        return set_delta<Int>(std::move(added), std::move(removed));
+    };
+    // The third cycle moves to b, which changes in the same cycle; b then
+    // changes twice; a changes unseen; the last two cycles move back to a.
+    CHECK_OUTPUT(eval_node<UnionSelectedSetGraph>(
+                     values<Bool>(true, none, false, none, none, none, true, none),
+                     values<Value>(set({1, 2}), set({3}), none, none, none, set({4}, {1}), none, set({}, {2})),
+                     values<Value>(set({2, 7}), none, set({8}), set({9}, {7}), set({}, {8}), none, none, set({5})),
+                     values<Value>(set({3, 9}), none, none, none, set({}, {9}), none, none, set({6}))),
+                 values<Value>(set({1, 2, 3, 9}), none, set({7, 8}, {1}), set({}, {7}), set({}, {8}), none,
+                               set({4}, {9}), set({6}, {2})));
+
+    // The first source goes away, comes back, and changes after each move.
+    const auto keys = values<Value>(dict_delta<Int, TS<Int>>({{1, 1}, {2, 2}}), none, dict_delta<Int, TS<Int>>({{4, 4}}),
+                                    none, dict_delta<Int, TS<Int>>({{5, 5}}, {1}));
+    CHECK_OUTPUT(eval_node<MergeRoutedSetGraph>(keys, values<Bool>(true, false, none, true, none),
+                                                values<Value>(set({2, 3}), none, set({6}), none, set({}, {2}))),
+                 values<Value>(set({1, 2, 3}), set({}, {1}), set({6}), set({1, 4}), set({5}, {1})));
 }
 
 TEST_CASE("std operators: fixed TSL REF composition flips through an empty reference")

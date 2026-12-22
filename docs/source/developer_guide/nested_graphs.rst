@@ -1301,12 +1301,16 @@ input(s) — an operator like the rest of the family
   it carries its own modified tracking AND its own observer set, recorded and
   notified only by membership changes in the dict slot storage — subscribers
   to the key set are never woken by the dictionary's value ticks, with no
-  consumer- or link-side special-casing. The ``union`` node reconciles
-  removals against the full
-  current membership, so an input going invalid (a switched-away source)
-  drops its exclusive members. An explicit set is validated as a ``TSS`` of
-  the mapped key type, split from the kwargs before ``func``-parameter
-  binding (it is ``map_``'s argument, not ``func``'s), and rejected on TSL
+  consumer- or link-side special-casing. The ``union`` node reads only the
+  members its inputs added and removed in the cycle, so a tick costs the size
+  of the change and not of the sets. It reconciles against the full current
+  membership on its first evaluation and when an input is re-pointed, loses
+  its value or gains one, so an input going invalid (a switched-away source)
+  drops its exclusive members. Which storage each input last read is derived
+  node state: a restored node reconciles in full once. An explicit set is
+  validated as a ``TSS`` of the mapped key type, split from the kwargs
+  before ``func``-parameter binding (it is ``map_``'s argument, not
+  ``func``'s), and rejected on TSL
   maps. Children for keys absent from a dict keep phantom/invalid element
   inputs, as before.
 - **Argument tags — Python's ``pass_through`` / ``no_key`` wrappers.**

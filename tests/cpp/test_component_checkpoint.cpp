@@ -383,6 +383,20 @@ namespace
             return stdlib::component<UnpartitionStrategy>(w, "strategy", input);
         }
     };
+    struct UnionStrategy
+    {
+        static Port<TSS<Int>> compose(Wiring &w, NamedPort<"lhs", TSS<Int>> lhs, NamedPort<"rhs", TSS<Int>> rhs)
+        {
+            return wire<stdlib::union_>(w, lhs, rhs).as<TSS<Int>>();
+        }
+    };
+    struct UnionComponent
+    {
+        static Port<TSS<Int>> compose(Wiring &w, Port<TSS<Int>> lhs, Port<TSS<Int>> rhs)
+        {
+            return stdlib::component<UnionStrategy>(w, "strategy", lhs, rhs);
+        }
+    };
 }  // namespace
 
 TEST_CASE("component checkpoint restores unpartition's partition ownership", "[checkpoint][component]")
@@ -405,6 +419,27 @@ TEST_CASE("component checkpoint restores unpartition's partition ownership", "[c
                      values<Value>(dict_delta<Str, TSD<Int, TS<Int>>>({{"y"s, dict_delta<Int, TS<Int>>({{3, 3}})}}),
                                    dict_delta<Str, TSD<Int, TS<Int>>>({}, {"y"s}))),
                  values<Value>(set_delta<Int>({3}, {}), set_delta<Int>({}, {2, 3})));
+}
+
+// Which sets union last read is derived state (hgraph#2457): a restored union
+// is still a component member and knows what each source holds.
+TEST_CASE("component checkpoint restores a set union", "[checkpoint][component]")
+{
+    stdlib::register_standard_operators();
+    GlobalContext context;
+    std::optional<ComponentCheckpoint> completed;
+    configure_component_recovery(context.state().view(), {
+        .component_id = "strategy", .load = [&] { return completed; },
+        .commit = [&](const auto &image) { completed = image; }});
+    CHECK_OUTPUT(eval_node_with_options<UnionComponent>(interval(0, 1), values<Value>(set_delta<Int>({1, 2}, {})),
+                                                        values<Value>(set_delta<Int>({2, 3}, {}))),
+                 values<Value>(set_delta<Int>({1, 2, 3}, {})));
+    REQUIRE(completed);
+    // Resumed: 2 leaves with its last holder, after the first full read.
+    CHECK_OUTPUT(eval_node_with_options<UnionComponent>(
+                     interval(1, 4), values<Value>(set_delta<Int>({}, {1}), set_delta<Int>({4}, {2}), none),
+                     values<Value>(none, none, set_delta<Int>({}, {2}))),
+                 values<Value>(set_delta<Int>({}, {1}), set_delta<Int>({4}, {}), set_delta<Int>({}, {2})));
 }
 
 TEST_CASE("component checkpoint preserves until_true passivation across completed days", "[checkpoint][component]")

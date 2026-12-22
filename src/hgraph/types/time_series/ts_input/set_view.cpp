@@ -41,6 +41,7 @@ namespace hgraph
     bool TSSInputView::contains(const ValueView &key) const { return data_view().contains(key); }
     std::size_t TSSInputView::find_slot(const ValueView &key) const { return data_view().find_slot(key); }
     Range<ValueView> TSSInputView::values() const { return data_view().values(); }
+    bool TSSInputView::sampled() const noexcept { return view_.sampled_structural_transition(); }
     Range<ValueView> TSSInputView::added() const
     {
         if (!modified()) { return detail::empty_input_range<ValueView>(); }

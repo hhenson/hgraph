@@ -69,6 +69,16 @@ namespace hgraph::stdlib
             std::vector<std::size_t> targets{};
         };
 
+        /** The storage each input of ``union_tss_binary`` read at its last
+            evaluation; null while that input had no value. */
+        struct UnionSources
+        {
+            const void *lhs{nullptr};
+            const void *rhs{nullptr};
+
+            bool operator==(const UnionSources &) const = default;
+        };
+
         /**
          * Inner map builders grouped by label, in order of first appearance.
          * The label index is what keeps grouping n items linear: finding the
@@ -105,6 +115,12 @@ namespace hgraph::static_schema_detail
     struct scalar_name<stdlib::collection_impl_detail::CombineCsBindings>
     {
         static constexpr std::string_view value{"stdlib.combine_cs_bindings"};
+    };
+
+    template <>
+    struct scalar_name<stdlib::collection_impl_detail::UnionSources>
+    {
+        static constexpr std::string_view value{"stdlib.union_sources"};
     };
 }  // namespace hgraph::static_schema_detail
 
@@ -847,35 +863,70 @@ namespace hgraph::stdlib
          * Binary TSS union — the fold step. Removal semantics mirror Python's
          * ``union_multiple_tss``: an element leaves the union only when no
          * input still holds it.
+         *
+         * A tick reads only the members its inputs added and removed. The
+         * whole membership is reconciled when those changes do not tell the
+         * whole story: on the first evaluation, and when an input was
+         * re-pointed, lost its value or gained one.
          */
         struct union_tss_binary
         {
             static constexpr auto name = "union_tss";
 
+            // The state is derived: a restored node starts without it and
+            // reconciles in full once.
+            static const NodeCheckpointOps &checkpoint_ops() noexcept
+            {
+                static const NodeCheckpointOps ops{.supported = true};
+                return ops;
+            }
+
+            static void start(State<UnionSources> sources) { sources.set(UnionSources{}); }
+
             static void eval(In<"lhs", TSS<ScalarVar<"K">>, InputValidity::Unchecked> lhs,
                              In<"rhs", TSS<ScalarVar<"K">>, InputValidity::Unchecked> rhs,
-                             Out<TSS<ScalarVar<"K">>> out)
+                             State<UnionSources> sources, Out<TSS<ScalarVar<"K">>> out)
             {
-                auto lhs_set = lhs.data_view();
-                auto rhs_set = rhs.data_view();
+                const TSSInputView &lhs_in = lhs;
+                const TSSInputView &rhs_in = rhs;
+                auto lhs_set = lhs_in.data_view();
+                auto rhs_set = rhs_in.data_view();
+
+                const UnionSources current{lhs_in.valid() ? lhs_set.base().data() : nullptr,
+                                           rhs_in.valid() ? rhs_set.base().data() : nullptr};
+                // Cleared until the output is written: a failed evaluation
+                // must not leave the next one trusting the changes alone.
+                const UnionSources previous = std::exchange(sources.modify(), UnionSources{});
+                const bool incremental = out.valid() && current == previous && !lhs_in.sampled() && !rhs_in.sampled();
 
                 std::vector<Value> removed;
-                for (const ValueView &key : out.values())
-                {
-                    if (!lhs_set.contains(key) && !rhs_set.contains(key)) { removed.emplace_back(key); }
-                }
-
                 std::vector<Value> added;
-                for (const ValueView &key : lhs_set.values())
-                {
+                const auto drop = [&](const ValueView &key) {
+                    if (!lhs_set.contains(key) && !rhs_set.contains(key)) { removed.emplace_back(key); }
+                };
+                const auto add_lhs = [&](const ValueView &key) {
                     if (!out.contains(key)) { added.emplace_back(key); }
-                }
-                for (const ValueView &key : rhs_set.values())
-                {
+                };
+                const auto add_rhs = [&](const ValueView &key) {
                     if (!lhs_set.contains(key) && !out.contains(key)) { added.emplace_back(key); }
+                };
+
+                if (incremental)
+                {
+                    for (const ValueView &key : lhs_in.removed()) { drop(key); }
+                    for (const ValueView &key : rhs_in.removed()) { drop(key); }
+                    for (const ValueView &key : lhs_in.added()) { add_lhs(key); }
+                    for (const ValueView &key : rhs_in.added()) { add_rhs(key); }
+                }
+                else
+                {
+                    for (const ValueView &key : out.values()) { drop(key); }
+                    for (const ValueView &key : lhs_set.values()) { add_lhs(key); }
+                    for (const ValueView &key : rhs_set.values()) { add_rhs(key); }
                 }
 
                 apply_tss_delta(out, removed, added);
+                sources.set(current);
             }
         };
 
