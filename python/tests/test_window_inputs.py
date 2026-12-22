@@ -61,7 +61,6 @@ REFUSED = [
     (int, bool, True),
     (int, object, 1),
     (WindowDerived, WindowBase, WindowBase(1)),
-    (Payload, int, 1),
 ]
 
 
@@ -71,6 +70,13 @@ REFUSED = [
 def test_window_of_another_element_type_is_refused(declared, supplied, value, target, by_reference):
     with pytest.raises(IncorrectTypeBinding, match="'x' expects TSW"):
         _run(target(declared), supplied, [value], by_reference=by_reference)
+
+
+@pytest.mark.parametrize("target", [_reader, _graph_reader], ids=["node", "graph"])
+def test_window_of_a_python_class_refuses_a_reference_to_another_type(target):
+    # As for a ``TS`` of such a class, only a direct source is taken unchecked.
+    with pytest.raises(IncorrectTypeBinding, match="'x' expects TSW"):
+        _run(target(Payload), int, [1], by_reference=True)
 
 
 @pytest.mark.parametrize("by_reference", [False, True], ids=["direct", "reference"])
