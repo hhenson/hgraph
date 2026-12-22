@@ -1,4 +1,5 @@
 import logging
+import string
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Mapping
@@ -156,6 +157,39 @@ def sql_adaptor_batch_impl(
     )
 
 
+def _format_names(field: str, spec: str) -> set[str]:
+    """The options one replacement field reads, those of a nested format
+    specification such as ``{value:{width}}`` among them."""
+    names = {field.partition(".")[0].partition("[")[0]}
+    for _, nested, nested_spec, _ in string.Formatter().parse(spec or ""):
+        if nested is not None:
+            names |= _format_names(nested, nested_spec)
+    return names
+
+
+def _fixed_text(source: BatchSqlDataSource, fixed: dict[str, object]) -> tuple[str, ...] | None:
+    """The text ``source.render`` puts in the query for the options outside
+    ``filters``, or ``None`` when that cannot be told from these options alone.
+
+    Equal values are not enough to share a query, nor is equal ``str``: the
+    query decides what is read, as ``{asof:%Z}`` does.
+    """
+    if type(source).render is not BatchSqlDataSource.render:
+        return None
+    text = []
+    for _, field, spec, conversion in string.Formatter().parse(source.query):
+        if field is None:
+            continue
+        names = _format_names(field, spec)
+        if names.isdisjoint(source.filters):
+            text.append("".join((
+                "{", field, f"!{conversion}" if conversion else "",
+                f":{spec}" if spec else "", "}")).format(**fixed))
+        elif not names.issubset(source.filters):
+            return None
+    return tuple(text)
+
+
 @compute_node(active=("scopes", "options"))
 def render_batch_query(
     ds: TS[BatchSqlDataSource],
@@ -165,7 +199,8 @@ def render_batch_query(
     """Render one query for each group of changed requests that can share it.
 
     Only the columns in ``filters`` can separate the rows again afterwards, so
-    requests share a query only if every other value in it is the same.
+    requests share a query only if every other option puts the same text in it.
+    A request whose text cannot be compared gets a query of its own.
     """
     source = ds.value
     # A request can get its scope after its options: the two are throttled apart.
@@ -191,10 +226,11 @@ def render_batch_query(
             for name, item in scope.items()
             if name not in source.filters
         }
-        # The type and text of a value are what ``str.format`` renders.
+        # A missing value is reported for its own request, never rendered.
+        text = (None if any(value is None for value in fixed.values())
+                else _fixed_text(source, fixed))
         group = (
-            frozenset((name, type(value), str(value))
-                      for name, value in fixed.items()),
+            request_id if text is None else text,
             frozenset((name, id(item)) for name, item in scope.items()
                       if name in source.filters),
         )

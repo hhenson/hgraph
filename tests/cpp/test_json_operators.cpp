@@ -509,6 +509,53 @@ TEST_CASE("json operators: a dynamic TSL delta round-trips its removals")
                       dynamic_list_delta<TS<Int>>({{0, 7}}, {1}, 1)));
 }
 
+namespace
+{
+    // The parser's own output after each message: a message that raises must
+    // leave it as it was, so the next one starts from the last good value.
+    template <typename Out>
+    struct GuardedFromJsonGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "guarded_from_json_graph";
+
+        static Port<Out> compose(Wiring &w, Port<TS<Str>> text)
+        {
+            auto parsed = wire<stdlib::from_json, Out>(w, text).template as<Out>();
+            static_cast<void>(exception_time_series(parsed));
+            return parsed;
+        }
+    };
+}  // namespace
+
+TEST_CASE("json operators: a message that raises changes nothing")
+{
+    stdlib::register_standard_operators();
+    using Pair = TSL<TS<Int>, 2>;
+    using List = TSL<TS<Int>>;
+    using Dict = TSD<Str, Pair>;
+    CHECK_OUTPUT(
+        eval_node<GuardedFromJsonGraph<Pair>>(
+            values<Str>(Str{R"([7, "bad"])"}, Str{"[null, 2]"}, Str{"[3, 4, 5]"}, Str{"[8, null]"})),
+        values<Value>(none, list_delta<TS<Int>>({{1, 2}}), none, list_delta<TS<Int>>({{0, 8}})));
+    CHECK_OUTPUT(
+        eval_node<GuardedFromJsonGraph<List>>(
+            values<Str>(Str{"[1, 2, 3]"}, Str{R"([9, "bad"])"}, Str{R"({"removed": [0], "1": "bad"})"},
+                        Str{"[null, 5]"})),
+        values<Value>(dynamic_list_delta<TS<Int>>({{0, 1}, {1, 2}, {2, 3}}, {}, 3), none, none,
+                      dynamic_list_delta<TS<Int>>({{1, 5}}, {2}, 2)));
+    CHECK_OUTPUT(
+        eval_node<GuardedFromJsonGraph<TSS<Int>>>(
+            values<Str>(Str{"[1]"}, Str{R"([2, "bad"])"}, Str{R"({"added": [3], "removed": ["bad"]})"}, Str{"[4]"})),
+        values<Value>(set_delta<Int>({1}, {}), none, none, set_delta<Int>({4}, {})));
+    // The first entry is good and the failure is inside the second.
+    const auto recorded = eval_node<GuardedFromJsonGraph<Dict>>(
+        values<Str>(Str{R"({"a": [1, 2]})"}, Str{R"({"a": null, "b": [1, "bad"]})"}, Str{R"({"a": [null, 3]})"}));
+    CHECK_OUTPUT(recorded,
+                 values<Value>(dict_delta<Str, Pair>({{Str{"a"}, list_delta<TS<Int>>({{0, 1}, {1, 2}})}}),
+                               none,
+                               dict_delta<Str, Pair>({{Str{"a"}, list_delta<TS<Int>>({{1, 3}})}})));
+}
+
 TEST_CASE("json operators: write a list length or clear one position")
 {
     stdlib::register_standard_operators();

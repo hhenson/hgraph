@@ -291,6 +291,11 @@ Wire-format decisions (vs Python, recorded):
   text from ``to_json(delta=True)`` reproduces the tick, removals included. An
   empty ``TSD`` or ``TSS`` makes an output with no value yet valid and empty,
   because that is how the writer records such a tick.
+- ``from_json`` reads a message to its end before it writes any of it. A message
+  that raises changes nothing, so under error capture the output still holds
+  what the last good message left, and the next message starts from there.
+  ``ParsedDelta`` holds the parsed message; ``validate_delta`` checks what only
+  the output's schema can refuse (a list position, a length).
 - Not yet serialisable (throw at converter synthesis): ``bytes`` (no Python
   JSON form either), enum names (needs the runtime enum name table),
   ``Any``/CyclicBuffer/Queue.

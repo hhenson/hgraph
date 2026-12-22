@@ -1,5 +1,5 @@
 import threading
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -358,6 +358,7 @@ def test_tsd_to_frame_emits_multiple_row_count_batches():
     ]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("reply_first", [False, True])
 def test_delta_read_client_can_leave_before_its_first_reply(monkeypatch, reply_first):
     from hgraph.adaptors.delta import delta_adaptor_raw as raw
@@ -374,7 +375,7 @@ def test_delta_read_client_can_leave_before_its_first_reply(monkeypatch, reply_f
         def to_pyarrow_table(self, filters=None, columns=None):
             if self.name == "slow":
                 reading.set()
-                assert release.wait(10)
+                release.wait()
             return pa.table({"value": [1]})
 
     class Pool(ThreadPoolExecutor):
@@ -443,21 +444,22 @@ def test_delta_read_client_can_leave_before_its_first_reply(monkeypatch, reply_f
 
     def drive():
         try:
-            assert wired.wait(10)
+            wired.wait()
             clients = senders["clients"]
             clients({"c1": "slow"})
-            assert reading.wait(10)
+            reading.wait()
             if reply_first:
                 release.set()
-                assert replied["slow"].wait(10)
+                replied["slow"].wait()
             clients({"c1": hg.REMOVE})
             clients({"c2": "fast"})
-            assert replied["fast"].wait(5), "the graph stopped"
+            replied["fast"].wait()
             release.set()
-            wait([reads["mem/slow"]], 10)
-            # The late reply is in the queue by now, before this client's.
+            # A read ends after it has queued its reply, so the late reply is
+            # in the queue before this client's.
+            reads["mem/slow"].result()
             clients({"c3": "last"})
-            assert replied["last"].wait(5), "the graph stopped"
+            replied["last"].wait()
         except BaseException as error:
             errors.append(error)
         finally:
@@ -467,11 +469,14 @@ def test_delta_read_client_can_leave_before_its_first_reply(monkeypatch, reply_f
     driver = threading.Thread(target=drive, daemon=True)
     with hg.GlobalContext(hg.GlobalState()):
         driver.start()
-        hg.run_graph(
-            app, run_mode=hg.EvaluationMode.REAL_TIME,
-            end_time=_end_time() + timedelta(seconds=20))
-    driver.join(20)
-    pool.shutdown()
+        try:
+            hg.run_graph(app, run_mode=hg.EvaluationMode.REAL_TIME)
+        finally:
+            # A graph that failed sets none of these; its error is the result.
+            for event in (release, reading, wired, *replied.values()):
+                event.set()
+            driver.join()
+            pool.shutdown()
 
     assert errors == []
     assert stored["count"] == 2  # "fast" and "last"

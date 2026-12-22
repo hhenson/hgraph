@@ -2652,6 +2652,77 @@ namespace hgraph
             throw std::invalid_argument("window replacement exceeds configured duration");
     }
 
+    void validate_delta(const TSValueTypeMetaData &schema, const ValueView &delta)
+    {
+        if (!delta.has_value()) { return; }  // an unchanged or withdrawn child
+        const auto validate_children = [&](const ValueView &modified) {
+            if (!modified.has_value()) { return; }
+            for (const auto &[key, child] : modified.as_map()) { validate_delta(*schema.element_ts(), child); }
+        };
+        switch (schema.kind)
+        {
+            case TSTypeKind::TSW:
+                if (delta.schema() != schema.authored_delta_schema) { validate_window_delta(schema, delta); }
+                return;
+            case TSTypeKind::TSD: validate_children(delta.as_bundle().at(tsd_delta_modified)); return;
+            case TSTypeKind::TSB: {
+                const auto fields = delta.as_bundle();
+                for (std::size_t index = 0; index < fields.size(); ++index)
+                {
+                    if (fields.element_valid(index)) { validate_delta(*schema.fields()[index].type, fields.at(index)); }
+                }
+                return;
+            }
+            case TSTypeKind::TSL: {
+                // A retained pre-1815 fixed-list recording holds only the index map.
+                const bool bare = delta.schema()->value_kind() == ValueTypeKind::Map;
+                const auto part = [&](std::size_t field) {
+                    if (bare) { return field == tsl_delta_modified ? ValueView{delta.binding(), delta.data()} : ValueView{}; }
+                    const auto fields = delta.as_bundle();
+                    return field < fields.size() && fields.element_valid(field) ? fields.at(field) : ValueView{};
+                };
+                const auto modified = part(tsl_delta_modified);
+                const auto removed  = part(tsl_delta_removed);
+                const auto size     = part(tsl_delta_size);
+                auto       limit    = schema.fixed_size();
+                const auto check    = [](const ValueView &position, std::size_t end, const char *message) {
+                    const auto index = position.checked_as<Int>();
+                    if (index < 0 || static_cast<std::size_t>(index) >= end) { throw std::out_of_range(message); }
+                };
+                if (removed.has_value())
+                {
+                    for (const auto position : removed.as_set())
+                    {
+                        check(position, limit, "TSL removal outside the declared size");
+                    }
+                }
+                if (size.has_value())
+                {
+                    const auto length = size.checked_as<Int>();
+                    if (length < 0 || !schema.is_unbounded_tsl()) { throw std::invalid_argument("invalid TSL resize"); }
+                    limit = static_cast<std::size_t>(length);
+                }
+                if (modified.has_value())
+                {
+                    // A two-field patch, the earlier dynamic form, truncates by
+                    // its removals and may write the same positions again.
+                    const bool exclusive = removed.has_value() && delta.as_bundle().size() != 2;
+                    for (const auto &[position, child] : modified.as_map())
+                    {
+                        check(position, limit, "TSL update outside the declared size");
+                        if (exclusive && removed.as_set().contains(position))
+                        {
+                            throw std::invalid_argument("a TSL position cannot be modified and removed together");
+                        }
+                    }
+                }
+                validate_children(modified);
+                return;
+            }
+            default: return;
+        }
+    }
+
     void apply_delta(const TSOutputView &out, const ValueView &delta)
     {
         // Trusted ops access: out.type_ref() replayed the full intern-time
