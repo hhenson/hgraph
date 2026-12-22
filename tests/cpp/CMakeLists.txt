@@ -518,6 +518,10 @@ endif()
 # HGRAPH_TEST_OBJECT_LIBS, so no unit-test executable runs these cases. CTest
 # labels them: ``ctest -L integration`` selects them, ``-LE integration`` leaves
 # them out.
+#
+# Hang guard only: these cases wait on events, so a regression would otherwise
+# block the run. Far above any real duration; no test depends on the value.
+set(HGRAPH_TEST_HANG_TIMEOUT 300)
 hgraph_add_test_objects(hgraph_integration_test_objects
     test_push_source_stop.cpp
     test_spawn_process_failures.cpp
@@ -569,6 +573,7 @@ if(NOT (WIN32 AND HGRAPH_BUILD_SHARED))
     endif()
     add_test(NAME hgraph.push_source_stop_allocation COMMAND hgraph_push_source_stop_allocation)
     hgraph_configure_test_runtime_paths(hgraph.push_source_stop_allocation)
+    set_tests_properties(hgraph.push_source_stop_allocation PROPERTIES TIMEOUT ${HGRAPH_TEST_HANG_TIMEOUT})
 endif()
 
 # Manual sparse/dense dictionary-reference proxy benchmark with value checks.
@@ -618,10 +623,10 @@ if(WIN32 AND HGRAPH_USE_PYARROW_ARROW)
         DL_PATHS ${HGRAPH_PYARROW_RUNTIME_DIRS}
     )
     catch_discover_tests(hgraph_integration_tests
-        PROPERTIES LABELS integration
+        PROPERTIES LABELS integration TIMEOUT ${HGRAPH_TEST_HANG_TIMEOUT}
         DL_PATHS ${HGRAPH_PYARROW_RUNTIME_DIRS}
     )
 else()
     catch_discover_tests(hgraph_unit_tests)
-    catch_discover_tests(hgraph_integration_tests PROPERTIES LABELS integration)
+    catch_discover_tests(hgraph_integration_tests PROPERTIES LABELS integration TIMEOUT ${HGRAPH_TEST_HANG_TIMEOUT})
 endif()

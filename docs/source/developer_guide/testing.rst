@@ -45,6 +45,11 @@ them; ``ctest -LE integration`` leaves them out, and ``ctest -L integration``
 runs them alone, which is required for a change to ``spawn_``, the distributed
 transport or the worker host.
 
+Each of these cases, and ``hgraph.push_source_stop_allocation``, has a CTest
+``TIMEOUT`` (``HGRAPH_TEST_HANG_TIMEOUT`` in ``tests/cpp/CMakeLists.txt``). It is
+a hang guard: a case that blocks fails instead of holding the run. No case may
+rely on its value.
+
 ``SpawnConfig::worker_timeout`` covers worker startup as well as each cycle. A
 case must therefore not set it below the suite's process deadline, and must
 start any elapsed-time limit at an event the worker records, not at launch.
