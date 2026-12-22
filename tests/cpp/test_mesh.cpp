@@ -611,6 +611,65 @@ struct KeyedExprG {
   }
 };
 
+// ``ExprFn`` accumulated by its terminal node, which reads its own output.
+struct RunningSumExprFn {
+  static constexpr auto name = "mesh_running_sum_expr_fn";
+  static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> val,
+                               Port<TS<Int>> link) {
+    return wire<stdlib::sum_>(w, ExprFn::compose(w, val, link)).as<TS<Int>>();
+  }
+};
+
+// ``ExprFn`` that publishes nothing while its result is negative.
+struct PositiveExprFn {
+  static constexpr auto name = "mesh_positive_expr_fn";
+  static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> val,
+                               Port<TS<Int>> link) {
+    using namespace hgraph::stdlib::syntax;
+    auto result = ExprFn::compose(w, val, link);
+    auto positive = (result > Int{0}).as<TS<Bool>>();
+    return wire<stdlib::filter_>(w, positive, result).as<TS<Int>>();
+  }
+};
+
+template <typename Child> struct KeyedG {
+  static constexpr auto name = "mesh_keyed_g";
+  static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> val,
+                                         Port<TSD<Int, TS<Int>>> link,
+                                         Port<TSS<Int>> keys) {
+    return wire<stdlib::mesh_>(w, fn<Child>(), val, link, arg<"__keys__">(keys))
+        .template as<TSD<Int, TS<Int>>>();
+  }
+};
+
+// Each instance publishes a dictionary: its own ``group``, and the number of
+// entries in the instance it links to.
+struct GroupSizeFn {
+  static constexpr auto name = "mesh_group_size_fn";
+  static Port<TSD<Str, TS<Int>>> compose(Wiring &w,
+                                         Port<TSD<Str, TS<Int>>> group,
+                                         Port<TS<Int>> link) {
+    auto peer = stdlib::mesh_ref<TSD<Str, TS<Int>>>(w, link);
+    auto size = wire<stdlib::default_>(w, wire<stdlib::len_>(w, peer),
+                                       wire<stdlib::const_, TS<Int>>(w, Int{0}))
+                    .as<TS<Int>>();
+    return wire<stdlib::map_>(w, fn<stdlib::add_>(), group,
+                              size)
+        .as<TSD<Str, TS<Int>>>();
+  }
+};
+
+struct KeyedGroupSizeG {
+  static constexpr auto name = "mesh_keyed_group_size_g";
+  static Port<TSD<Int, TSD<Str, TS<Int>>>>
+  compose(Wiring &w, Port<TSD<Int, TSD<Str, TS<Int>>>> group,
+          Port<TSD<Int, TS<Int>>> link, Port<TSS<Int>> keys) {
+    return wire<stdlib::mesh_>(w, fn<GroupSizeFn>(), group, link,
+                               arg<"__keys__">(keys))
+        .as<TSD<Int, TSD<Str, TS<Int>>>>();
+  }
+};
+
 // Only ``keys`` are requested; every other link of the chain is created on
 // demand by the instance above it.
 struct TopDownChainG {
@@ -1537,6 +1596,63 @@ TEST_CASE("mesh_: an instance removed and requested again in one cycle is "
         values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 1}}),
                       dict_delta<Int, TS<Int>>({{1, 10}, {2, 11}}),
                       dict_delta<Int, TS<Int>>({{1, 20}, {2, 21}})));
+  }
+}
+
+TEST_CASE("mesh_: a rebuilt instance does not inherit its predecessor's output",
+          "[hgraph#2373]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+
+  // As above: reader 2 leaves and reader 3 arrives, so key 1 is removed and
+  // requested again in cycle 2.
+  const auto link =
+      values<Value>(dict_delta<Int, TS<Int>>({{2, 1}, {3, 1}}), none, none);
+  const auto keys = values<Value>(set_delta<Int>({2}, {}),
+                                  set_delta<Int>({3}, {2}), none);
+  SECTION("a terminal that reads its own output starts again") {
+    CHECK_OUTPUT(
+        (eval_node<KeyedG<RunningSumExprFn>>(
+            values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 1}, {3, 1}}),
+                          none, dict_delta<Int, TS<Int>>({{1, 20}})),
+            link, keys)),
+        values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 11}}),
+                      dict_delta<Int, TS<Int>>({{1, 10}, {3, 11}}, {2}),
+                      dict_delta<Int, TS<Int>>({{1, 30}, {3, 42}})));
+  }
+  SECTION("a replacement that publishes nothing withdraws the old value") {
+    CHECK_OUTPUT(
+        (eval_node<KeyedG<PositiveExprFn>>(
+            values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 1}, {3, 1}}),
+                          dict_delta<Int, TS<Int>>({{1, -5}}),
+                          dict_delta<Int, TS<Int>>({{1, 20}})),
+            link, keys)),
+        values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 11}}),
+                      dict_delta<Int, TS<Int>>({{3, 1}}, {1, 2}),
+                      dict_delta<Int, TS<Int>>({{1, 20}, {3, 21}})));
+  }
+  SECTION("a dictionary drops the entries only the old instance published") {
+    using Group = TSD<Str, TS<Int>>;
+    CHECK_OUTPUT(
+        (eval_node<KeyedGroupSizeG>(
+            values<Value>(
+                dict_delta<Int, Group>(
+                    {{1, dict_delta<Str, TS<Int>>({{"p"s, 1}, {"q"s, 2}})},
+                     {2, dict_delta<Str, TS<Int>>({{"x"s, 10}})},
+                     {3, dict_delta<Str, TS<Int>>({{"y"s, 20}})}}),
+                dict_delta<Int, Group>(
+                    {{1, dict_delta<Str, TS<Int>>({}, {"p"s})}}),
+                none),
+            link, keys)),
+        values<Value>(
+            dict_delta<Int, Group>(
+                {{1, dict_delta<Str, TS<Int>>({{"p"s, 1}, {"q"s, 2}})},
+                 {2, dict_delta<Str, TS<Int>>({{"x"s, 12}})}}),
+            dict_delta<Int, Group>(
+                {{1, dict_delta<Str, TS<Int>>({{"q"s, 2}}, {"p"s})},
+                 {3, dict_delta<Str, TS<Int>>({{"y"s, 21}})}},
+                {2}),
+            none));
   }
 }
 

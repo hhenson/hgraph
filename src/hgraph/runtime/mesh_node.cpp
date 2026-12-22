@@ -18,6 +18,7 @@
 #include "mapped_child_bindings.h"
 #include "mapped_key_source.h"
 #include "failed_child_graph.h"
+#include "../types/time_series/ts_data/ownership.h"
 
 #include <ankerl/unordered_dense.h>
 
@@ -893,6 +894,34 @@ void clear_instance_output_binding(const NodeView &view,
       context.spec.output_binding_mode);
 }
 
+/**
+ * Discard what a removed instance published under ``key``, before the key
+ * returns to the output in the same cycle.
+ *
+ * The output dictionary keeps a removed element until the next cycle, and the
+ * returning key gets it back. The new instance's terminal writes into that
+ * element, so without this it would start from the stopped instance's result,
+ * or leave that in place by publishing nothing. Discarding it while the key is
+ * still removed keeps the removal in the cycle's delta until the new instance
+ * publishes. An element that forwards to the child's own terminal was unbound
+ * when the instance was removed, and holds nothing.
+ */
+void discard_retired_output(const MeshNodeContext &context,
+                            const TSDOutputView &output, const ValueView &key,
+                            DateTime evaluation_time) {
+  if (context.spec.output_binding_mode !=
+      MapOutputBindingMode::ChildTerminalWritesElement) {
+    return;
+  }
+  const std::size_t slot = output.data_view().find_stored_slot(key);
+  if (slot == TS_DATA_NO_CHILD_ID || output.slot_live(slot)) {
+    return;
+  }
+  detail::invalidate_replaced_value(output.at_slot(slot).data_view(),
+                                    evaluation_time,
+                                    /*publish_replacement=*/true);
+}
+
 void stop_and_clear_all_instances(const NodeView &view,
                                   const MeshNodeContext &context,
                                   MeshNodeStorage &storage,
@@ -942,6 +971,8 @@ MeshEntry &create_instance(const NodeView &view, const MeshNodeContext &context,
   // A key removed earlier in this cycle still holds its slot, with its stopped
   // graph readable until the slot is erased. A stopped graph is terminal, so
   // the key gets a new slot and a new graph rather than the old ones back.
+  const bool replaces_retired =
+      storage.instance_keys->find_stored_slot(key_view) != KeySlotStore::npos;
   const auto inserted = storage.instance_keys->insert_fresh(key_view);
   const std::size_t slot = inserted.slot;
   if (!inserted.inserted) {
@@ -980,6 +1011,9 @@ MeshEntry &create_instance(const NodeView &view, const MeshNodeContext &context,
     entry.key_source.bind(*spec.key_output_schema, entry.key, evaluation_time);
   }
 
+  if (replaces_retired) {
+    discard_retired_output(context, output_dict, key_view, evaluation_time);
+  }
   (void)output_mutation[key_view];
 
   bind_instance_inputs(view, context, entry, evaluation_time, true);

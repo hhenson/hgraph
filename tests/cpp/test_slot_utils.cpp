@@ -1628,6 +1628,39 @@ TEST_CASE("key slot store can give a removed key a fresh slot while the old one 
     CHECK(store.size() == 1);
 }
 
+TEST_CASE("key slot store keeps a removed key findable when a fresh insert fails",
+          "[v2 slot utils][hgraph#2373]") {
+    using namespace hgraph;
+    TypeRegistry::instance().register_scalar<CheckpointCopyKey>("CheckpointCopyKey");
+    const Value  key{CheckpointCopyKey{3}};
+    KeySlotStore store{key.binding()};
+
+    const auto old = store.insert(key.view());
+    REQUIRE(store.remove_slot(old.slot));
+    {
+        CheckpointCopyKey::fail_copy = true;
+        auto reset = make_scope_exit([] { CheckpointCopyKey::fail_copy = false; });
+        CHECK_THROWS_WITH(store.insert_fresh(key.view()), "checkpoint key copy failed");
+    }
+    CHECK(store.find_stored_slot(key.view()) == old.slot);
+    CHECK(store.slot_pending_erase(old.slot));
+    CHECK(store.size() == 0);
+
+    SECTION("an ordinary insert still resurrects its slot") {
+        const auto again = store.insert(key.view());
+        CHECK(again.slot == old.slot);
+        CHECK(again.inserted);
+        CHECK_FALSE(again.constructed);
+    }
+    SECTION("a fresh insert can be tried again") {
+        const auto fresh = store.insert_fresh(key.view());
+        CHECK(fresh.slot != old.slot);
+        CHECK(store.find_slot(key.view()) == fresh.slot);
+        store.erase_pending();
+        CHECK(store.find_slot(key.view()) == fresh.slot);
+    }
+}
+
 TEST_CASE("key slot store bracket accessor reads constructed slots and throws after erase", "[v2 slot utils]") {
     KeySlotStore store(MemoryUtils::plan_for<std::int32_t>(), key_slot_store_ops_for<std::int32_t>());
 

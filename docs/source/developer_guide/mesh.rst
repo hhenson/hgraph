@@ -95,8 +95,9 @@ removed from the key set whose only remaining users are internal dependents
 stays alive; once those dependents drop it, it is removed.
 
 A key that is removed and then requested again in the same cycle gets a **new**
-instance: any state the old one held starts again, and the new one publishes its
-value in that cycle. This happens when an on-demand key's last reader leaves as
+instance: any state the old one held starts again, including what its output
+held, and the new one publishes its value in that cycle. If the new one publishes
+nothing, the old value is withdrawn. This happens when an on-demand key's last reader leaves as
 another arrives, or when a key leaves the requested set as an instance starts to
 read it.
 
@@ -319,7 +320,10 @@ REF-input dereferencing and no data-object back-pointer.
 destroy waits for a later cycle, so the stopped child stays readable. A key
 requested again before then is created in a slot of its own
 (``KeySlotStore::insert_fresh``): the stopped graph is terminal, and it keeps the
-old slot until the ordinary erase (hgraph#2373). On node
+old slot until the ordinary erase (hgraph#2373). The output dictionary does give
+the key its old element back, so ``create_instance`` discards what that element
+holds before the key returns. The removal then stays in the cycle's delta unless
+the new instance publishes. On node
 stop: stop all instances, clear the output and dependency state.
 
 Implementation status

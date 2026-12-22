@@ -498,25 +498,7 @@ namespace hgraph
             if (const size_t existing = find_stored_slot(key); existing != npos) {
                 return reuse_existing_slot(existing);
             }
-
-            const size_t slot = acquire_free_slot();
-            void *destination = key_storage.slot_memory(slot);
-            auto rollback_free = ::hgraph::make_scope_exit([&]() noexcept { m_free_slots.push_back(slot); });
-            m_value_binding.default_construct_at(destination);
-            auto rollback_value = ::hgraph::make_scope_exit([&]() noexcept { m_value_binding.destroy_at(destination); });
-            m_value_binding.ops_ref().copy_assign_from(
-                m_value_binding, destination, key.binding(), key.data());
-
-            key_storage.mark_staged(slot);
-            auto rollback = rollback_new_slot(slot);
-            rollback_value.release();
-            rollback_free.release();
-            m_index->insert(slot);
-            static_cast<void>(key_storage.mark_live(slot));
-            ++m_size;
-            rollback.release();
-            observers.notify_insert(slot);
-            return {.slot = slot, .inserted = true, .constructed = true};
+            return insert_into_new_slot(key, npos);
         }
 
         /**
@@ -526,15 +508,15 @@ namespace hgraph
          * owner whose per-slot payload cannot be resurrected (a stopped nested
          * graph is terminal) uses this instead: the removed key keeps its slot,
          * constructed and pending, until the ordinary flush erases it, and the
-         * lookups by key find the new slot from here on.
+         * lookups by key find the new slot from here on. If the insert throws,
+         * they still find the old one.
          */
         [[nodiscard]] InsertResult insert_fresh(const ValueView &key) {
             require_value_binding();
             if (!key.has_value()) { throw std::invalid_argument("KeySlotStore insert requires a live key"); }
-            if (const size_t existing = find_stored_slot(key); existing != npos && !slot_live(existing)) {
-                m_index->erase(existing);
-            }
-            return insert(key);
+            const size_t existing = find_stored_slot(key);
+            if (existing != npos && slot_live(existing)) { return reuse_existing_slot(existing); }
+            return insert_into_new_slot(key, existing);
         }
 
         /** Plan a complete fresh checkpoint import in O(capacity) time.
@@ -939,6 +921,31 @@ namespace hgraph
             if (!m_value_binding) {
                 throw std::logic_error("KeySlotStore ValueView API requires a value binding");
             }
+        }
+
+        /** Insert ``key`` into a new slot, taking its index entry from ``replaced`` if that is a slot. */
+        [[nodiscard]] InsertResult insert_into_new_slot(const ValueView &key, size_t replaced) {
+            const size_t slot = acquire_free_slot();
+            void *destination = key_storage.slot_memory(slot);
+            auto rollback_free = ::hgraph::make_scope_exit([&]() noexcept { m_free_slots.push_back(slot); });
+            m_value_binding.default_construct_at(destination);
+            auto rollback_value = ::hgraph::make_scope_exit([&]() noexcept { m_value_binding.destroy_at(destination); });
+            m_value_binding.ops_ref().copy_assign_from(
+                m_value_binding, destination, key.binding(), key.data());
+
+            key_storage.mark_staged(slot);
+            auto rollback = rollback_new_slot(slot);
+            rollback_value.release();
+            rollback_free.release();
+            // The index holds one slot per key, so the old entry has to go
+            // first. By now the new key is built and the index has room for it.
+            if (replaced != npos) { m_index->erase(replaced); }
+            m_index->insert(slot);
+            static_cast<void>(key_storage.mark_live(slot));
+            ++m_size;
+            rollback.release();
+            observers.notify_insert(slot);
+            return {.slot = slot, .inserted = true, .constructed = true};
         }
 
         [[nodiscard]] InsertResult reuse_existing_slot(size_t slot) {
