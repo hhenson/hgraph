@@ -15,6 +15,7 @@
 #include <arrow/api.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <cstdint>
 #include <type_traits>
@@ -572,6 +573,8 @@ namespace
     using PolymorphicTableEvent = polymorphic_table_repro::Event;
     using PolymorphicTableDict = TSD<Str, TS<PolymorphicTableEvent>>;
 
+    using TableFrameRow = Bundle<"tests.table::FrameRow", Field<"a", Int>>;
+
     template <typename Schema>
     struct NestedExtensionTableRoundTripGraph
     {
@@ -766,6 +769,52 @@ TEST_CASE("table operators: to_table -> from_table round-trips through a graph")
     stdlib::register_standard_operators();
     CHECK_OUTPUT(eval_node<TableRoundTripGraph>(values<Float>(1.5, none, -0.25)),
                  values<Float>(1.5, none, -0.25));
+}
+
+TEST_CASE("table operators: a frame with no rows round-trips, and is refused under a TSD (hgraph#2364)")
+{
+    stdlib::register_standard_operators();
+    const auto frame = [](std::vector<std::int64_t> cells) {
+        arrow::Int64Builder           builder;
+        std::shared_ptr<arrow::Array> column;
+        REQUIRE(builder.AppendValues(cells).ok());
+        REQUIRE(builder.Finish(&column).ok());
+        return Frame{arrow::Table::Make(arrow::schema({arrow::field("a", arrow::int64())}), {column})};
+    };
+    const Frame full = frame({1, 2});
+    const Frame empty = frame({});
+    const Frame no_table{};
+    using Catch::Matchers::ContainsSubstring;
+
+    using Plain = TS<FrameOf<TableFrameRow>>;
+    const auto out = eval_node<NestedExtensionTableRoundTripGraph<Plain>>(
+        values<Frame>(full, empty, none, empty, full));
+    REQUIRE(out.size() == 5);
+    CHECK_FALSE(out[2].has_value());
+    for (const std::size_t index : {0, 1, 3, 4})
+    {
+        CAPTURE(index);
+        REQUIRE(out[index].has_value());
+        const Frame &result = *out[index];
+        REQUIRE(result.has_value());
+        CHECK(result.table->Equals(*(index % 4 == 0 ? full : empty).table));
+    }
+    CHECK_THROWS_WITH(eval_node<NestedExtensionTableRoundTripGraph<Plain>>(values<Frame>(full, no_table)),
+                      ContainsSubstring("to_table: the Frame holds no table"));
+
+    using Keyed = TSD<Str, Plain>;
+    CHECK_THROWS_WITH(eval_node<NestedExtensionTableRoundTripGraph<Keyed>>(values<Value>(
+                          dict_delta<Str, Plain>({{Str{"p"}, full}}),
+                          dict_delta<Str, Plain>({{Str{"p"}, empty}, {Str{"q"}, full}}))),
+                      ContainsSubstring("to_table: the Frame under key 'p' has no rows"));
+    CHECK_THROWS_WITH(eval_node<NestedExtensionTableRoundTripGraph<Keyed>>(
+                          values<Value>(dict_delta<Str, Plain>({{Str{"p"}, no_table}}))),
+                      ContainsSubstring("to_table: the Frame under key 'p' holds no table"));
+
+    using Nested = TSD<Str, TSD<Int, Plain>>;
+    CHECK_THROWS_WITH(eval_node<NestedExtensionTableRoundTripGraph<Nested>>(values<Value>(
+                          dict_delta<Str, TSD<Int, Plain>>({{Str{"p"}, dict_delta<Int, Plain>({{Int{7}, empty}})}}))),
+                      ContainsSubstring("under key 'p' / 7 has no rows"));
 }
 
 TEST_CASE("table operators materialise polymorphic row lists through the active realization")

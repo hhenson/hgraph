@@ -600,6 +600,9 @@ TEST_CASE("partitioned record/replay: zero-row frame ticks are rejected explicit
     CHECK_THROWS_WITH(
         (void)eval_node<RecordGraph<TS<FrameOf<Row>>>>(values<Frame>(empty)),
         Catch::Matchers::ContainsSubstring("zero-row Frame ticks cannot be recorded"));
+    CHECK_THROWS_WITH(
+        (void)eval_node<RecordGraph<TS<FrameOf<Row>>>>(values<Frame>(Frame{})),
+        Catch::Matchers::ContainsSubstring("record: the Frame holds no table"));
     CHECK_FALSE(test_detail::store_contains("book.ticks"));
 }
 

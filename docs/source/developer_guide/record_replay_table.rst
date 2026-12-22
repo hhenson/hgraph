@@ -754,7 +754,10 @@ reachable through ``TS[Frame[...]]`` payloads below). Python-parity rules:
   (``zone_id``, ``instant_range``), ``list<element>`` for a sequence.
 - **``Frame``-valued ``TS``** payloads are multi-row: ``to_table`` explodes
   the tick's frame into one row per frame row (shared bitemporal cells);
-  ``from_table`` rebuilds the frame. The typed wiring marker
+  ``from_table`` rebuilds the frame. A frame with no rows is an empty tuple
+  of rows; under a ``TSD``, and in ``record``, it is an error, because no row
+  can say that it is empty. A ``Frame`` that holds no table is an error in
+  all of them. The typed wiring marker
   ``Frame[Schema]`` maps to an interned typed frame meta
   (``TypeRegistry::frame(bundle)`` — the ``series(element)`` pattern:
   shared storage plan + ops, distinct meta carrying the column schema).

@@ -7685,6 +7685,8 @@ Accepted native overloads
 
 Table serialization operators (design record: *Record/replay, tables and const_fn*, P4 + step 6). ``to_table`` is the Python-parity TUPLE-ROW protocol: each tick converts to bitemporal row values ``[date, as_of, {removed, *keys}(per TSD level), *value columns]`` — ``TS<tuple[...]>`` for single-row types, ``TS<tuple[tuple[...], ...]>`` for partitioned (TSD) or multi-row (``Frame``-valued) types; unset cells are tuple field validity (Python ``None``). The output schema is computed from the resolved input at wiring. ``mode`` is a ``ToTableMode`` enum time-series (Tick/Sample/Snap) defaulting to Tick.
 
+A ``Frame`` with no rows is an empty tuple of rows. Under a TSD it is an error, because no row can say that a key's frame is empty. A ``Frame`` that holds no table is always an error.
+
 ``from_table`` reverses it, applying each row as the tick's delta at the resolved output (supplied at the wiring site: ``wire<from_table, TS<MySchema>>(w, ts)``); removed flags map to TSD key removals. The record/replay backends bypass tuple materialisation and drive the selected ``TableTypeOps`` into Arrow builders directly.
 
 Python exposure: lazy native operator proxy.
