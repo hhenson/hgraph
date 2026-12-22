@@ -1388,6 +1388,8 @@ another instance requested it.
   Its own ``KeySlotStore`` assigns stable slots to both requested and on-demand
   keys and drives an ``InPlaceGraphSlotStore`` observer: ``on_remove`` stops
   the child, and the later ``on_erase`` destroys the entry and in-place graph.
+  A key requested again between the two takes a new slot
+  (``KeySlotStore::insert_fresh``), because a stopped graph is terminal.
   A separate observer on the external ``__keys__`` source pre-reserves capacity;
   source replacement performs a full membership reconciliation so shared keys
   survive even when the replacement uses a different slot layout.

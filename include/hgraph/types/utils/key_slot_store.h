@@ -498,25 +498,27 @@ namespace hgraph
             if (const size_t existing = find_stored_slot(key); existing != npos) {
                 return reuse_existing_slot(existing);
             }
+            return insert_into_new_slot(key, npos);
+        }
 
-            const size_t slot = acquire_free_slot();
-            void *destination = key_storage.slot_memory(slot);
-            auto rollback_free = ::hgraph::make_scope_exit([&]() noexcept { m_free_slots.push_back(slot); });
-            m_value_binding.default_construct_at(destination);
-            auto rollback_value = ::hgraph::make_scope_exit([&]() noexcept { m_value_binding.destroy_at(destination); });
-            m_value_binding.ops_ref().copy_assign_from(
-                m_value_binding, destination, key.binding(), key.data());
-
-            key_storage.mark_staged(slot);
-            auto rollback = rollback_new_slot(slot);
-            rollback_value.release();
-            rollback_free.release();
-            m_index->insert(slot);
-            static_cast<void>(key_storage.mark_live(slot));
-            ++m_size;
-            rollback.release();
-            observers.notify_insert(slot);
-            return {.slot = slot, .inserted = true, .constructed = true};
+        /**
+         * Insert a key that is not live into a slot of its own.
+         *
+         * ``insert`` resurrects the slot of a key that is pending erase. An
+         * owner whose per-slot payload cannot be resurrected (a stopped nested
+         * graph is terminal) uses this instead: the removed key keeps its slot,
+         * constructed and pending, until the ordinary flush erases it, and the
+         * lookups by key find the new slot from here on. If the new slot cannot
+         * be built, nothing changes and they still find the old one. An
+         * observer that throws from ``on_insert`` does so once the insert is
+         * complete, as for ``insert``.
+         */
+        [[nodiscard]] InsertResult insert_fresh(const ValueView &key) {
+            require_value_binding();
+            if (!key.has_value()) { throw std::invalid_argument("KeySlotStore insert requires a live key"); }
+            const size_t existing = find_stored_slot(key);
+            if (existing != npos && slot_live(existing)) { return reuse_existing_slot(existing); }
+            return insert_into_new_slot(key, existing);
         }
 
         /** Plan a complete fresh checkpoint import in O(capacity) time.
@@ -715,8 +717,9 @@ namespace hgraph
             void *memory = key_storage.non_live_slot_memory(slot);
             if (memory == nullptr) { return; }
 
+            const bool every_slot_indexed = all_constructed_slots_indexed();
             observers.notify_erase(slot);
-            m_index->erase(slot);
+            unindex_slot(slot, every_slot_indexed);
             m_key_plan->destroy(memory);
             key_storage.mark_free(slot);
             m_free_slots.push_back(slot);
@@ -736,12 +739,13 @@ namespace hgraph
         void erase_pending() noexcept {
             if (m_key_plan == nullptr || m_pending_erase_count == 0) { return; }
 
+            const bool every_slot_indexed = all_constructed_slots_indexed();
             for (const size_t slot : m_pending_erase_slots) {
                 void *memory = key_storage.non_live_slot_memory(slot);
                 if (memory == nullptr) { continue; }
 
                 observers.notify_erase(slot);
-                m_index->erase(slot);
+                unindex_slot(slot, every_slot_indexed);
                 m_key_plan->destroy(memory);
                 key_storage.mark_free(slot);
                 m_free_slots.push_back(slot);
@@ -921,6 +925,32 @@ namespace hgraph
             }
         }
 
+        /** Insert ``key`` into a new slot, taking its index entry from ``replaced`` if that is a slot. */
+        [[nodiscard]] InsertResult insert_into_new_slot(const ValueView &key, size_t replaced) {
+            const size_t slot = acquire_free_slot();
+            void *destination = key_storage.slot_memory(slot);
+            auto rollback_free = ::hgraph::make_scope_exit([&]() noexcept { m_free_slots.push_back(slot); });
+            m_value_binding.default_construct_at(destination);
+            auto rollback_value = ::hgraph::make_scope_exit([&]() noexcept { m_value_binding.destroy_at(destination); });
+            m_value_binding.ops_ref().copy_assign_from(
+                m_value_binding, destination, key.binding(), key.data());
+
+            key_storage.mark_staged(slot);
+            auto rollback = rollback_new_slot(slot);
+            rollback_value.release();
+            rollback_free.release();
+            if (replaced == npos) {
+                m_index->insert(slot);
+            } else {
+                reindex_slot(replaced, slot);
+            }
+            static_cast<void>(key_storage.mark_live(slot));
+            ++m_size;
+            rollback.release();
+            observers.notify_insert(slot);
+            return {.slot = slot, .inserted = true, .constructed = true};
+        }
+
         [[nodiscard]] InsertResult reuse_existing_slot(size_t slot) {
             if (!key_storage.mark_live(slot)) { return {.slot = slot, .inserted = false, .constructed = false}; }
             --m_pending_erase_count;
@@ -928,6 +958,36 @@ namespace hgraph
             ++m_size;
             observers.notify_insert(slot);
             return {.slot = slot, .inserted = true, .constructed = false};
+        }
+
+        /** False once ``insert_fresh`` has left a pending slot out of the index. */
+        [[nodiscard]] bool all_constructed_slots_indexed() const noexcept {
+            return m_index->size() == m_size + m_pending_erase_count;
+        }
+
+        /**
+         * Hand the index entry of ``from`` to ``to``, which holds an equal key.
+         *
+         * Equal keys hash alike, so the entry is already where ``to`` belongs
+         * and only the slot it names changes. An erase and an insert would hash
+         * the new key in between, and a hash that throws there would leave the
+         * key with no entry. Only the lookup can throw, before any change.
+         */
+        void reindex_slot(size_t from, size_t to) {
+            const auto it = m_index->find(from);
+            if (it == m_index->end()) { throw std::logic_error("KeySlotStore slot is not indexed"); }
+            // The set exposes its entries as const because a change of key would
+            // break it. The entry itself is not a const object.
+            const_cast<size_t &>(*it) = to;
+        }
+
+        /** Drop ``slot`` from the index, unless its key now belongs to a newer slot. */
+        void unindex_slot(size_t slot, bool every_slot_indexed) {
+            if (every_slot_indexed) {
+                m_index->erase(slot);
+                return;
+            }
+            if (const auto it = m_index->find(slot); it != m_index->end() && *it == slot) { m_index->erase(it); }
         }
 
         [[nodiscard]] size_t acquire_free_slot() {
