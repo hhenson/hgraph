@@ -24,7 +24,6 @@ from hgraph import (
     map_,
     null_sink,
     partition,
-    rekey,
     service_adaptor,
     service_adaptor_impl,
     throttle,
@@ -126,11 +125,11 @@ def sql_adaptor_batch_impl(
 
     request_ids = flip(ds_batch, unique=False)
     partitioned_options = partition(options_batch, ds_batch)
-    rekeyed_scope = rekey(scope_batch, ds_batch)
+    partitioned_scopes = partition(scope_batch, ds_batch)
     grouped_queries = map_(
         lambda key, scoped, opts: render_batch_query(
-            ds=key, scope=scoped, options=opts),
-        scoped=rekeyed_scope,
+            ds=key, scopes=scoped, options=opts),
+        scoped=partitioned_scopes,
         opts=partitioned_options,
         __keys__=request_ids.key_set,
     )
@@ -157,37 +156,67 @@ def sql_adaptor_batch_impl(
     )
 
 
-@compute_node(active=("options",))
+@compute_node(active=("scopes", "options"))
 def render_batch_query(
     ds: TS[BatchSqlDataSource],
-    scope: TS[Mapping[str, Scope]],
+    scopes: TSD[int, TS[Mapping[str, Scope]]],
     options: TSD[int, TS[dict[str, object]]],
 ) -> TSD[tuple[int, ...], TS[str]]:
+    """Render one query for each group of changed requests that can share it.
+
+    Only the columns in ``filters`` can separate the rows again afterwards, so
+    requests share a query only if every other value in it is the same.
+    """
     source = ds.value
-    collected = {}
-    for _, changed_options in options.modified_items():
-        for name, value in changed_options.value.items():
-            if name in source.filters:
-                collected.setdefault(name, []).append(value)
-            else:
-                collected[name] = value
-
-    if not collected:
-        return
-
-    adjusted = {
-        name: item.adjust(collected[name]) if name in collected else item.default()
-        for name, item in scope.value.items()
+    # A request can get its scope after its options: the two are throttled apart.
+    changed = dict.fromkeys((*options.modified_keys(), *scopes.added_keys()))
+    requests = {
+        request_id: (scopes[request_id].value, options[request_id].value)
+        for request_id in changed
+        if request_id in scopes and request_id in options
     }
-    if any(value is None for value in adjusted.values()):
-        logger.error(
-            "Collected None values for a batch query: %s, incoming options: %s",
-            adjusted,
-            options.delta_value,
-        )
-        return
 
-    return {tuple(options.modified_keys()): source.render(**adjusted)}
+    # Read each default once: one such as "now" differs on every call.
+    defaults = {}
+
+    def default(item):
+        if id(item) not in defaults:
+            defaults[id(item)] = item.default()
+        return defaults[id(item)]
+
+    groups = {}
+    for request_id, (scope, request) in requests.items():
+        fixed = {
+            name: item.adjust(request[name]) if name in request else default(item)
+            for name, item in scope.items()
+            if name not in source.filters
+        }
+        # The type and text of a value are what ``str.format`` renders.
+        group = (
+            frozenset((name, type(value), str(value))
+                      for name, value in fixed.items()),
+            frozenset((name, id(item)) for name, item in scope.items()
+                      if name in source.filters),
+        )
+        groups.setdefault(group, (scope, fixed, []))[2].append(request_id)
+
+    queries = {}
+    for scope, adjusted, request_ids in groups.values():
+        for name, item in scope.items():
+            if name in source.filters:
+                values = [requests[request_id][1][name]
+                          for request_id in request_ids
+                          if name in requests[request_id][1]]
+                adjusted[name] = item.adjust(values) if values else default(item)
+        if any(value is None for value in adjusted.values()):
+            logger.error(
+                "Collected None values for a batch query: %s, incoming options: %s",
+                adjusted,
+                {request_id: requests[request_id][1] for request_id in request_ids},
+            )
+            continue
+        queries[tuple(request_ids)] = source.render(**adjusted)
+    return queries or None
 
 
 @graph
