@@ -400,8 +400,15 @@ TEST_CASE("buffered duration windows release the surviving source observations a
     SECTION("throttle") { check_release(eval_node<ThrottledWindow>(inputs), 5); }
     SECTION("variable time lag")
     {
+        // Lag loses no change, so it does not fold them into one snapshot. The
+        // period shrinks to 3 at t3 and to 2 at t4: 3 comes out at t3, its
+        // departure at t5, 7 at t6 and the departure of 7 at t9.
         const auto delay = values<TimeDelta>(6 * MIN_TD, none, none, 3 * MIN_TD, 2 * MIN_TD);
-        check_release(eval_node<VariableLagWindow>(inputs, delay), 6);
+        CHECK_OUTPUT(eval_node<VariableLagWindow>(inputs, delay),
+                     values<Value>(none, none, none, window_delta<Int>(3),
+                                   none, window_delta<Int>(std::nullopt, {{3, MIN_ST}}),
+                                   window_delta<Int>(7), none, none,
+                                   window_delta<Int>(std::nullopt, {{7, MIN_ST + 4 * MIN_TD}})));
     }
     SECTION("proxy lag")
     {

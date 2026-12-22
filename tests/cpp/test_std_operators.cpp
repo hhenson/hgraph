@@ -5074,6 +5074,13 @@ TEST_CASE("std operators: stream operators cover sampling filtering slicing and 
     // schedules. Real-time executors still supply an explicit wall clock.
     CHECK_OUTPUT(eval_node<stdlib::lag>(values<Int>(1), MIN_TD, Bool{true}),
                  values<Int>(none, 1));
+    // A shorter period applies to the values already waiting. Overdue values
+    // come out one in each cycle, in arrival order.
+    CHECK_OUTPUT(eval_node<stdlib::lag>(values<Int>(1, 2), values<TimeDelta>(10 * MIN_TD, 2 * MIN_TD)),
+                 values<Int>(none, none, 1, 2));
+    CHECK_OUTPUT(eval_node<stdlib::lag>(values<Int>(1, 2, 3),
+                                        values<TimeDelta>(10 * MIN_TD, none, none, none, none, MIN_TD)),
+                 values<Int>(none, none, none, none, none, 1, 2, 3));
     CHECK_OUTPUT(eval_node<stdlib::schedule>(MIN_TD, Bool{true}, Int{1}, Bool{true}),
                  values<Bool>(none, true));
     CHECK_OUTPUT(eval_node<stdlib::schedule>(values<TimeDelta>(MIN_TD),

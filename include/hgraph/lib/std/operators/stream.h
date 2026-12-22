@@ -34,7 +34,10 @@ namespace hgraph::stdlib
 
     /** Delay every input tick by a tick count or elapsed duration.
         Tick-count lag replays the value after that many later source ticks; duration lag
-        schedules it for ``input_time + period``.
+        schedules it for ``input_time + period``. Duration lag loses no value and keeps
+        arrival order: at most one value comes out in each cycle, and overdue values follow
+        in the next cycles. When a ``TS[timedelta]`` period changes, waiting values take the
+        new period.
         @param ts Stream to delay.
         @param period Positive tick count or duration fixed at wiring time, or a
                       ``TS[timedelta]`` duration that may change.

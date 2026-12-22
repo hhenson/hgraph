@@ -724,15 +724,29 @@ namespace hgraph::stdlib
 
         struct TimedDeltaQueueState
         {
-            std::deque<std::pair<DateTime, BufferedDelta>> buffer{};
-            BufferedWindowHistory history{};
+            static constexpr const char *alarm = "lag";
 
-            void publish_due(const TSOutputView &out, DateTime now)
+            // Arrival time and change, in arrival order.
+            std::deque<std::pair<DateTime, Value>> buffer{};
+
+            /** Release the oldest change once it has waited ``period``, and wake
+                for the next. One change per cycle: two in one cycle would leave
+                only the last visible, so overdue changes follow one by one. */
+            void release_next(const TSOutputView &out, const NodeScheduler &scheduler, TimeDelta period)
             {
-                auto end = buffer.begin();
-                while (end != buffer.end() && end->first <= now) { ++end; }
-                history.publish_group(out, buffer.begin(), end, [](const auto &entry) -> const auto & { return entry.second; });
-                buffer.erase(buffer.begin(), end);
+                const DateTime now = scheduler.now();
+                if (!buffer.empty() && buffer.front().first + period <= now)
+                {
+                    apply_delta(out, buffer.front().second.view());
+                    buffer.pop_front();
+                }
+                if (buffer.empty())
+                {
+                    scheduler.un_schedule(alarm);
+                    return;
+                }
+                const DateTime wake = std::max(buffer.front().first + period, now + MIN_TD);
+                if (scheduler.tag_time(alarm) != wake) { scheduler.schedule(wake, alarm); }
             }
         };
 
@@ -1086,35 +1100,27 @@ namespace hgraph::stdlib
         }
     };
 
-    /** lag(ts, delay: TS[timedelta]) — the TIME lag with a live delay port
-        (each tick defers by the CURRENT delay value). */
+    /** lag(ts, period: TS[timedelta]) — the TIME lag with a live period. A
+        change is due at its arrival plus the CURRENT period, so a new period
+        also applies to the changes already waiting. Changes that arrive before
+        the first period wait for it. */
     struct lag_time_ts_impl
     {
         static constexpr bool replays_output_events = true;
         static constexpr auto name = "lag_time_ts";
-        static void start(State<stream_impl_detail::TimedDeltaQueueState> state, Out<TsVar<"S">> out)
-        {
-            state.modify().history.prepare(out);
-        }
 
         static void eval(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts,
-                         In<"period", TS<TimeDelta>> period,
+                         In<"period", TS<TimeDelta>, InputValidity::Unchecked> period,
                          NodeScheduler scheduler,
                          State<stream_impl_detail::TimedDeltaQueueState> state,
                          Out<TsVar<"S">> out)
         {
-            const auto now     = static_cast<const TSOutputView &>(out).evaluation_time();
-            auto       &current = state.modify();
+            auto &current = state.modify();
+            if (ts.modified() && ts.valid()) { current.buffer.emplace_back(scheduler.now(), capture_delta(ts.base())); }
+            if (current.buffer.empty() || !period.valid()) { return; }
 
-            if (ts.modified() && ts.valid())
-            {
-                stream_impl_detail::require_positive(period.value(), "period");
-                current.buffer.emplace_back(now + period.value(), ts.base());
-                scheduler.schedule(period.value());
-            }
-
-            current.publish_due(out, now);
-
+            stream_impl_detail::require_positive(period.value(), "period");
+            current.release_next(out, scheduler, period.value());
         }
     };
 
@@ -1320,10 +1326,8 @@ namespace hgraph::stdlib
         static constexpr bool replays_output_events = true;
         static constexpr auto name = "lag_time";
 
-        static void start(Scalar<"period", TimeDelta> period, State<stream_impl_detail::TimedDeltaQueueState> state,
-                          Out<TsVar<"S">> out)
+        static void start(Scalar<"period", TimeDelta> period)
         {
-            state.modify().history.prepare(out);
             stream_impl_detail::require_positive(period.value(), "period");
         }
 
@@ -1334,17 +1338,14 @@ namespace hgraph::stdlib
                          State<stream_impl_detail::TimedDeltaQueueState> state,
                          Out<TsVar<"S">> out)
         {
-            const auto now     = static_cast<const TSOutputView &>(out).evaluation_time();
-            auto       &current = state.modify();
-
+            auto &current = state.modify();
             if (ts.modified() && ts.valid())
             {
-                current.buffer.emplace_back(now + period.value(), ts.base());
-                scheduler.schedule(period.value(), std::nullopt, on_wall_clock.value());
+                // The wait is measured on the requested clock. A late real-time
+                // graph can find several changes due in one cycle.
+                current.buffer.emplace_back(scheduler.scheduling_time(on_wall_clock.value()), capture_delta(ts.base()));
             }
-
-            current.publish_due(out, now);
-
+            current.release_next(out, scheduler, period.value());
         }
 
         static auto defaults() { return std::tuple{arg<"on_wall_clock">(false)}; }

@@ -3676,7 +3676,7 @@ Accepted native overloads
 ``lag``
 -------
 
-Delay every input tick by a tick count or elapsed duration. Tick-count lag replays the value after that many later source ticks; duration lag schedules it for ``input_time + period``. @note Cost: O(delta) per tick; retains up to ``period`` pending deltas.
+Delay every input tick by a tick count or elapsed duration. Tick-count lag replays the value after that many later source ticks; duration lag schedules it for ``input_time + period``. Duration lag loses no value and keeps arrival order: at most one value comes out in each cycle, and overdue values follow in the next cycles. When a ``TS[timedelta]`` period changes, waiting values take the new period. @note Cost: O(delta) per tick; retains up to ``period`` pending deltas.
 
 Python exposure: lazy native operator proxy.
 
