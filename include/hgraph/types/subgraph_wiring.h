@@ -41,6 +41,11 @@ namespace hgraph
                 w.register_service_client_rank(
                     std::move(rank.path), rank.kind, source.peered_node(), rank.receive);
             }
+            if (!input.source_path.empty())
+            {
+                source = WiringPortRef::peered_source(
+                    source.peered_node(), std::move(input.source_path), input.source_schema);
+            }
             source.arg_tag = input.arg_tag;
             return source;
         }

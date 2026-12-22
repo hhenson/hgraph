@@ -345,6 +345,12 @@ foreign source as an error - captures only make sense across a sub-graph boundar
 Captured producers contribute no rank edge inside the child (they rank
 in the OUTER graph; the child sees them as boundary inputs).
 
+A service implemented by an enclosing graph follows the same rule. Its endpoint
+in the child is reported in ``CompiledSubGraph::external_service_inputs``, and
+each projection of it that the child reads (one field of a bundle, a key set)
+is a further entry with its own ``source_path`` and boundary index. The caller
+projects it with an ordinary edge, which follows the endpoint's ``REF``.
+
 **Structural boundary args.** An outer structural initializer
 (``nested_<G>(w, {a, b})``, or named TSB form) is mirrored into the child
 compile as a structural source whose **leaves are boundary refs**. The child

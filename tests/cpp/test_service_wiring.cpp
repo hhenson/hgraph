@@ -1,4 +1,5 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <hgraph/lib/std/std_operators.h>
@@ -18,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace
@@ -1115,6 +1117,113 @@ namespace
             service::register_reference_service<ReferencePricesService, ReferencePricesImpl>(w);
             auto prices = wire<ReferencePricesService>(w);
             return wire<stdlib::getitem_>(w, prices, instrument).as<TS<Int>>();
+        }
+    };
+
+    // A nested child that uses one field of a service's bundle (hgraph#2341).
+    struct QuoteService
+    {
+        static constexpr std::string_view name{"field_quote"};
+        using output_schema = StructuredPrice;
+    };
+
+    template <std::size_t Index>
+    Port<TS<Int>> quote_field(Wiring &w)
+    {
+        return Port<TS<Int>>{w, subgraph_wiring_detail::tsb_field_ref(
+                                    wire<QuoteService>(w).erased(), Index, ts_type<TS<Int>>())};
+    }
+
+    /** Ticks both fields in the first cycle and only ``offset`` in the second. */
+    struct QuoteNode
+    {
+        static constexpr auto name              = "quote_node";
+        static constexpr bool schedule_on_start = true;
+
+        static void eval(NodeScheduler scheduler, Out<QuoteService::output_schema> out)
+        {
+            if (!out.valid())
+            {
+                out.field<"base">().set(Int{10});
+                out.field<"offset">().set(Int{100});
+                scheduler.schedule(MIN_TD);
+                return;
+            }
+            out.field<"offset">().set(Int{101});
+        }
+    };
+
+    struct CountSignalNode
+    {
+        static constexpr auto name = "count_signal_node";
+
+        static void start(State<Int> count) { count.set(Int{0}); }
+        static void eval(In<"signal", SIGNAL>, State<Int> count, Out<TS<Int>> out)
+        {
+            count.set(count.get() + 1);
+            out.set(count.get());
+        }
+    };
+
+    struct AddQuoteBaseGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "add_quote_base_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> value)
+        {
+            using namespace hgraph::stdlib::syntax;
+            return (value + quote_field<0>(w)).as<TS<Int>>();
+        }
+    };
+
+    struct ReturnQuoteOffsetGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "return_quote_offset_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>)
+        {
+            return quote_field<1>(w);
+        }
+    };
+
+    struct CountQuoteBaseGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "count_quote_base_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>)
+        {
+            return wire<CountSignalNode>(w, quote_field<0>(w));
+        }
+    };
+
+    template <typename Child>
+    struct MapQuoteFieldGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "map_quote_field_graph";
+        static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> values)
+        {
+            service::register_reference_service<QuoteService, QuoteNode>(w);
+            return wire<stdlib::map_>(w, fn<Child>(), values).template as<TSD<Int, TS<Int>>>();
+        }
+    };
+
+    template <typename Child>
+    struct SwitchQuoteFieldGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "switch_quote_field_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> value)
+        {
+            service::register_reference_service<QuoteService, QuoteNode>(w);
+            return wire<stdlib::switch_>(w, key, stdlib::switch_cases({{Value{Int{1}}, fn<Child>()}}), value)
+                .template as<TS<Int>>();
+        }
+    };
+
+    template <typename Child>
+    struct NestedQuoteFieldGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "nested_quote_field_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> value)
+        {
+            service::register_reference_service<QuoteService, QuoteNode>(w);
+            return nested_<Child>(w, value);
         }
     };
 
@@ -2926,6 +3035,25 @@ TEST_CASE("service wiring: reference service client reads implementation output 
 
     CHECK_OUTPUT(eval_node<ReferencePriceClientGraph>(values<Int>(7, none, 8)),
                  values<Int>(70, none, 80));
+}
+
+TEMPLATE_TEST_CASE("service wiring: a nested child uses one field of a service bundle", "[service]",
+                   AddQuoteBaseGraph, ReturnQuoteOffsetGraph, CountQuoteBaseGraph)
+{
+    hgraph::stdlib::register_standard_operators();
+
+    // ``base`` ticks once, ``offset`` twice: a child of ``base`` stays quiet in
+    // the second cycle, also when it reads it as a SIGNAL.
+    constexpr bool returns_offset = std::is_same_v<TestType, ReturnQuoteOffsetGraph>;
+    const Int first = std::is_same_v<TestType, AddQuoteBaseGraph> ? 11 : returns_offset ? 100 : 1;
+    const auto expected = returns_offset ? values<Int>(first, 101) : values<Int>(first);
+
+    CHECK_OUTPUT(eval_node<NestedQuoteFieldGraph<TestType>>(values<Int>(1)), expected);
+    CHECK_OUTPUT(eval_node<SwitchQuoteFieldGraph<TestType>>(values<Int>(1), values<Int>(1)), expected);
+    CHECK_OUTPUT(eval_node<MapQuoteFieldGraph<TestType>>(values<Value>(dict_delta<Int, TS<Int>>({{1, 1}}))),
+                 returns_offset ? values<Value>(dict_delta<Int, TS<Int>>({{1, first}}),
+                                                dict_delta<Int, TS<Int>>({{1, 101}}))
+                                : values<Value>(dict_delta<Int, TS<Int>>({{1, first}})));
 }
 
 TEST_CASE("service wiring: reference service paths keep shared outputs separate")

@@ -17,7 +17,10 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <map>
+#include <optional>
 #include <stdexcept>
+#include <tuple>
 #include <typeindex>
 #include <unordered_map>
 #include <unordered_set>
@@ -658,6 +661,53 @@ struct OuterCaptureCollector {
   return ordinal;
 }
 
+/**
+ * The external service endpoints of a sub-graph and the projections of them
+ * that it reads. Each projection is a boundary argument of its own, as for an
+ * outer capture: the enclosing wiring projects it with an ordinary edge, which
+ * follows a REF endpoint. A path below the endpoint's own argument cannot.
+ */
+struct ExternalSources {
+  using Key = std::tuple<const WiringInstance *, std::vector<std::size_t>,
+                         const TSValueTypeMetaData *>;
+
+  std::unordered_map<const WiringInstance *, std::size_t> endpoints{};
+  std::map<Key, std::size_t> projections{};
+
+  [[nodiscard]] static Key key_of(const WiringPortRef &source) {
+    return {source.peered_node(), source.peered_path(), source.schema};
+  }
+
+  [[nodiscard]] std::optional<std::size_t>
+  ordinal_of(const WiringPortRef &source) const {
+    const auto endpoint = endpoints.find(source.peered_node());
+    if (endpoint == endpoints.end()) {
+      return std::nullopt;
+    }
+    return source.peered_path().empty() ? endpoint->second
+                                        : projections.at(key_of(source));
+  }
+};
+
+template <typename Visit>
+void visit_external_projections(
+    const WiringPortRef &source,
+    const std::unordered_set<const WiringInstance *> &external,
+    const Visit &visit) {
+  if (source.is_delayed_source()) {
+    visit_external_projections(resolve_delayed_source(source), external, visit);
+  } else if (source.is_peered_source()) {
+    if (!source.peered_path().empty() &&
+        external.contains(source.peered_node())) {
+      visit(source);
+    }
+  } else if (source.is_structural_source()) {
+    for (const WiringPortRef &child : source.structural_children()) {
+      visit_external_projections(child, external, visit);
+    }
+  }
+}
+
 void collect_outer_captures(
     const WiringPortRef &source,
     const std::unordered_set<const WiringInstance *> &owned,
@@ -705,8 +755,7 @@ void collect_child_captures(
 void emit_edges(
     const WiringPortRef &source, const std::vector<std::size_t> &target_path,
     const std::unordered_map<const WiringInstance *, std::size_t> &index_of,
-    const std::unordered_map<const WiringInstance *, std::size_t>
-        *external_sources,
+    const ExternalSources *external_sources,
     GraphBuilder &graph_builder, std::size_t target_node,
     std::vector<NestedGraphInputBinding> *boundary_bindings,
     OuterCaptureCollector *captures) {
@@ -722,10 +771,10 @@ void emit_edges(
   }
   if (source.is_peered_source()) {
     if (external_sources != nullptr) {
-      const auto external = external_sources->find(source.peered_node());
-      if (external != external_sources->end()) {
+      const auto external = external_sources->ordinal_of(source);
+      if (external.has_value()) {
         boundary_bindings->push_back(NestedGraphInputBinding{
-            .source_path = {external->second},
+            .source_path = {*external},
             .target =
                 NestedGraphEndpoint{.node = target_node, .path = target_path},
             .source_view_schema = view_schema,
@@ -1012,8 +1061,7 @@ build_ranked_graph(std::deque<WiringInstance> &instances,
                    const std::vector<const WiringInstance *> &all,
                    std::vector<NestedGraphInputBinding> *boundary_bindings,
                    OuterCaptureCollector *captures = nullptr,
-                   const std::unordered_map<const WiringInstance *, std::size_t>
-                       *external_sources = nullptr,
+                   const ExternalSources *external_sources = nullptr,
                    const std::unordered_set<const WiringInstance *>
                        *escaped_outputs = nullptr,
                    const std::unordered_map<const WiringInstance *, std::size_t>
@@ -1175,7 +1223,7 @@ void bind_ranked_output(
     CompiledSubGraph &compiled, const std::optional<WiringPortRef> &output,
     const TSValueTypeMetaData *logical_output_schema,
     const std::unordered_map<const WiringInstance *, std::size_t> &index_of,
-    const std::unordered_map<const WiringInstance *, std::size_t> &external_sources,
+    const ExternalSources &external_sources,
     OuterCaptureCollector &captures) {
   if (output.has_value()) {
     compiled.output_schema = logical_output_schema;
@@ -1197,11 +1245,11 @@ void bind_ranked_output(
       binding.kind = NestedGraphOutputBinding::Kind::ParentInput;
       binding.parent_source_path = std::move(parent_path);
     } else if (output->is_peered_source()) {
-      const auto external = external_sources.find(output->peered_node());
-      if (external != external_sources.end()) {
+      const auto external = external_sources.ordinal_of(*output);
+      if (external.has_value()) {
         auto &binding = compiled.output_binding.emplace();
         binding.kind = NestedGraphOutputBinding::Kind::ParentInput;
-        binding.parent_source_path = {external->second};
+        binding.parent_source_path = {*external};
       } else {
         if (output->peered_output_kind() != GraphEdgeSourceKind::Output) {
           throw std::invalid_argument(
@@ -3879,7 +3927,6 @@ CompiledSubGraph Wiring::finish_subgraph(
     }
   }
 
-  std::unordered_map<const WiringInstance *, std::size_t> external_sources;
   std::unordered_set<const WiringInstance *> owned_instances;
   owned_instances.reserve(impl_->instances.size());
   for (const WiringInstance &instance : impl_->instances) {
@@ -3898,10 +3945,37 @@ CompiledSubGraph Wiring::finish_subgraph(
                                        &external_instance_set);
   prune_outer_captures(captures, all, output);
   collect_child_captures(all, output, owned_instances, external_instance_set, captures);
+  ExternalSources external_sources;
+  const std::size_t external_base =
+      captures.base_index + captures.captured.size();
   for (std::size_t index = 0; index < external_instances.size(); ++index) {
-    external_sources.emplace(external_instances[index],
-                             captures.base_index + captures.captured.size() +
-                                 index);
+    external_sources.endpoints.emplace(external_instances[index],
+                                       external_base + index);
+  }
+  const auto add_projection = [&](const WiringPortRef &source) {
+    auto &inputs = compiled.external_service_inputs;
+    if (!external_sources.projections
+             .try_emplace(ExternalSources::key_of(source),
+                          external_base + inputs.size())
+             .second) {
+      return;
+    }
+    NestedServiceInput input =
+        inputs[external_sources.endpoints.at(source.peered_node()) -
+               external_base];
+    input.ranks.clear(); // the endpoint's own entry registers them
+    input.source_path = source.peered_path();
+    input.source_schema = source.schema;
+    inputs.push_back(std::move(input));
+  };
+  for (const WiringInstance *instance : all) {
+    for (const WiringInputRef &input : instance->inputs) {
+      visit_external_projections(input.source, external_instance_set,
+                                 add_projection);
+    }
+  }
+  if (output.has_value()) {
+    visit_external_projections(*output, external_instance_set, add_projection);
   }
 
   RankedGraphBuild build = build_ranked_graph(

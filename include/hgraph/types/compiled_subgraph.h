@@ -21,7 +21,9 @@ namespace hgraph
      * an enclosing graph. The exact wiring identity and builder are retained
      * so the owner can intern the same endpoint in its wiring; child inputs
      * then bind directly to that outer source through the normal nested-graph
-     * boundary protocol.
+     * boundary protocol. A projection of the source (one field of a service
+     * bundle) is an input of its own: ``source_path`` is its path below the
+     * endpoint and ``source_schema`` its schema.
      */
     struct NestedServiceInput
     {
@@ -34,6 +36,7 @@ namespace hgraph
         const TSValueTypeMetaData         *source_schema{nullptr};
         WiringPortRef::ArgTag              arg_tag{WiringPortRef::ArgTag::None};
         std::vector<NestedServiceRank>      ranks{};
+        std::vector<std::size_t>            source_path{};
     };
 
     /**
