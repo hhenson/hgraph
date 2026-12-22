@@ -809,6 +809,16 @@ namespace hgraph::stdlib
             if (value <= TimeDelta{}) { throw std::invalid_argument(std::string{name} + " must be positive"); }
         }
 
+        /** Forward the source's current tick. A tick that directly follows the
+            last forwarded one is a delta. After skipped ticks, or with nothing
+            published yet (first tick, or a restore without the output), the
+            whole state is due. */
+        inline void forward_tick(const TSOutputView &out, const TSInputView &in, bool consecutive)
+        {
+            if (consecutive && out.valid()) { forward_delta(out, in); }
+            else { reconcile_current_state(out, in, {TSCurrentReconcileScope::Sample}); }
+        }
+
         /** Net a queue of canonical set deltas ({added, removed} bundles) into
             the change they make to ``out``. The last change to an element
             wins, and counts only if ``out`` does not already agree with it.
@@ -2228,7 +2238,7 @@ namespace hgraph::stdlib
             }
             seen.set(index);
             if (index >= limit) { ts.make_passive(); }
-            reconcile_current_state(out, ts.base(), {TSCurrentReconcileScope::Sample});
+            stream_impl_detail::forward_tick(out, ts.base(), index > 1);
         }
     };
 
@@ -2260,7 +2270,9 @@ namespace hgraph::stdlib
             const auto opened_at = first.value().checked_as<DateTime>();
             if (now - opened_at > period.value())
             {
-                reconcile_current_state(out, ts.base(), {TSCurrentReconcileScope::Sample});
+                // Nothing is published while the gate is closed, so the first
+                // publication is the sample that opens it.
+                stream_impl_detail::forward_tick(out, ts.base(), true);
                 return;
             }
             // The gate is still closed, so make sure we wake at the boundary
@@ -2284,7 +2296,10 @@ namespace hgraph::stdlib
                          RecordableState<TS<Int>> seen, Out<TsVar<"S">> out)
         {
             const Int index = stream_impl_detail::recorded_index(seen);
-            if (index % step_size.value() == 0) { reconcile_current_state(out, ts.base(), {TSCurrentReconcileScope::Sample}); }
+            if (index % step_size.value() == 0)
+            {
+                stream_impl_detail::forward_tick(out, ts.base(), step_size.value() == 1);
+            }
             seen.set(index + 1);
         }
     };
@@ -2307,7 +2322,10 @@ namespace hgraph::stdlib
             if (start.value() < 0) { return; }
             if (index < start.value()) { return; }
             if (stop.value() >= 0 && index >= stop.value()) { return; }
-            if ((index - start.value()) % step_size.value() == 0) { reconcile_current_state(out, ts.base(), {TSCurrentReconcileScope::Sample}); }
+            if ((index - start.value()) % step_size.value() == 0)
+            {
+                stream_impl_detail::forward_tick(out, ts.base(), step_size.value() == 1);
+            }
         }
     };
 
