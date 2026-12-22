@@ -319,36 +319,36 @@ namespace hgraph::python_bridge
         .def("__eq__", [](const CivilDateTime &self,
                           const CivilDateTime &other) {
             return self == other;
-        })
+        }, nb::is_operator())
         .def("__lt__", [](const CivilDateTime &self,
                           const CivilDateTime &other) {
             return self < other;
-        })
+        }, nb::is_operator())
         .def("__le__", [](const CivilDateTime &self,
                           const CivilDateTime &other) {
             return self <= other;
-        })
+        }, nb::is_operator())
         .def("__add__", [](CivilDateTime self, Duration delta) {
             return checked_add(self, delta);
-        })
+        }, nb::is_operator())
         .def("__add__", [](CivilDateTime self, Period period) {
             return apply_period(self, period);
-        })
+        }, nb::is_operator())
         .def("__radd__", [](CivilDateTime self, Duration delta) {
             return checked_add(self, delta);
-        })
+        }, nb::is_operator())
         .def("__radd__", [](CivilDateTime self, Period period) {
             return apply_period(self, period);
-        })
+        }, nb::is_operator())
         .def("__sub__", [](CivilDateTime self, Duration delta) {
             return checked_subtract(self, delta);
-        })
+        }, nb::is_operator())
         .def("__sub__", [](CivilDateTime self, Period period) {
             return apply_period(self, checked_negate(period));
-        })
+        }, nb::is_operator())
         .def("__sub__", [](CivilDateTime self, CivilDateTime other) {
             return checked_subtract(self, other);
-        })
+        }, nb::is_operator())
         .def("__hash__", [](const CivilDateTime &self) {
             return std::hash<CivilDateTime>{}(self);
         })
@@ -356,6 +356,22 @@ namespace hgraph::python_bridge
             return "CivilDateTime('" +
                    format_civil_datetime(self) + "')";
         });
+
+    // The date a Period is applied to. A ``datetime`` is an Instant, which
+    // takes no Period; any other operand is left to its own operators.
+    static constexpr auto civil_date_operand = [](nb::handle value,
+                                                  const char *refusal) {
+        const nb::module_ types = nb::module_::import_("datetime");
+        if (nb::isinstance(value, types.attr("datetime")))
+        {
+            throw nb::type_error(refusal);
+        }
+        if (!nb::isinstance(value, types.attr("date")))
+        {
+            throw nb::next_overload();
+        }
+        return nb::cast<CivilDate>(value);
+    };
 
     nb::class_<Period>(
         m, "Period",
@@ -372,52 +388,43 @@ namespace hgraph::python_bridge
         .def_prop_ro("days", &Period::days)
         .def("__add__", [](Period self, Period other) {
             return checked_add(self, other);
-        })
+        }, nb::is_operator())
+        .def("__add__", [](Period self, nb::handle value) {
+            return apply_period(
+                civil_date_operand(value, "Period cannot be added to an Instant"),
+                self);
+        }, nb::is_operator())
         .def("__sub__", [](Period self, Period other) {
             return checked_subtract(self, other);
-        })
+        }, nb::is_operator())
         .def("__neg__", [](Period self) {
             return checked_negate(self);
         })
         .def("__mul__", [](Period self, std::int64_t factor) {
             return checked_multiply(self, factor);
-        })
+        }, nb::is_operator())
         .def("__rmul__", [](Period self, std::int64_t factor) {
             return checked_multiply(self, factor);
-        })
+        }, nb::is_operator())
         .def("__radd__", [](Period self, nb::handle value) {
-            const nb::object datetime_type =
-                nb::module_::import_("datetime").attr("datetime");
-            if (nb::isinstance(value, datetime_type))
-            {
-                throw nb::type_error(
-                    "Period cannot be added to an Instant");
-            }
             return apply_period(
-                nb::cast<CivilDate>(value),
+                civil_date_operand(value, "Period cannot be added to an Instant"),
                 self);
-        })
+        }, nb::is_operator())
         .def("__radd__", [](Period self, CivilDateTime value) {
             return apply_period(value, self);
-        })
+        }, nb::is_operator())
         .def("__rsub__", [](Period self, nb::handle value) {
-            const nb::object datetime_type =
-                nb::module_::import_("datetime").attr("datetime");
-            if (nb::isinstance(value, datetime_type))
-            {
-                throw nb::type_error(
-                    "Period cannot be subtracted from an Instant");
-            }
             return apply_period(
-                nb::cast<CivilDate>(value),
+                civil_date_operand(value, "Period cannot be subtracted from an Instant"),
                 checked_negate(self));
-        })
+        }, nb::is_operator())
         .def("__rsub__", [](Period self, CivilDateTime value) {
             return apply_period(value, checked_negate(self));
-        })
+        }, nb::is_operator())
         .def("__eq__", [](const Period &self, const Period &other) {
             return self == other;
-        })
+        }, nb::is_operator())
         .def("__hash__", [](const Period &self) {
             return std::hash<Period>{}(self);
         })
@@ -456,7 +463,7 @@ namespace hgraph::python_bridge
         })
         .def("__eq__", [](const ZoneId &self, const ZoneId &other) {
             return self == other;
-        })
+        }, nb::is_operator())
         .def("__hash__", [](const ZoneId &self) {
             return std::hash<ZoneId>{}(self);
         });
@@ -467,7 +474,7 @@ namespace hgraph::python_bridge
         }, nb::arg("time"), nb::arg("zone"))
         .def_prop_ro("time", [](const ZonedTime &self) { return python_conversion_traits<CivilTime>::to_python(self.time()); })
         .def_prop_ro("zone", &ZonedTime::zone)
-        .def("__eq__", [](const ZonedTime &self, const ZonedTime &other) { return self == other; })
+        .def("__eq__", [](const ZonedTime &self, const ZonedTime &other) { return self == other; }, nb::is_operator())
         .def("__hash__", [](const ZonedTime &self) { return std::hash<ZonedTime>{}(self); })
         .def("__repr__", [](const ZonedTime &self) { return "ZonedTime('" + format_zoned_time(self) + "')"; });
 
@@ -486,7 +493,7 @@ namespace hgraph::python_bridge
         .def("__eq__", [](const ZonedDateTime &self,
                           const ZonedDateTime &other) {
             return self == other;
-        })
+        }, nb::is_operator())
         .def("__hash__", [](const ZonedDateTime &self) {
             return std::hash<ZonedDateTime>{}(self);
         })
@@ -575,7 +582,7 @@ namespace hgraph::python_bridge
                  "Return the normalized union of both ranges.")
             .def("__eq__", [](const Range &self, const Range &other) {
                 return self == other;
-            })
+            }, nb::is_operator())
             .def("__hash__", [](const Range &self) {
                 return std::hash<Range>{}(self);
             })
@@ -640,7 +647,7 @@ namespace hgraph::python_bridge
             .def("__eq__", [](const RangeSet &self,
                               const RangeSet &other) {
                 return self == other;
-            })
+            }, nb::is_operator())
             .def("__hash__", [](const RangeSet &self) {
                 return std::hash<RangeSet>{}(self);
             });

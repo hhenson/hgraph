@@ -203,6 +203,8 @@ def test_zone_resolution_uses_the_global_state_provider():
         assert zoned.zone == zone
         assert zoned.offset_seconds == -5 * 60 * 60
         assert zoned.civil == hg.CivilDateTime(dt.date(2025, 1, 15), 7)
+        assert not zoned == None  # noqa: E711 - the operator is the subject
+        assert zoned in [None, zoned]
         with pytest.raises(TypeError):
             hg.ZonedDateTime(instant, zone, zoned.offset_seconds)
 
@@ -319,3 +321,57 @@ def test_tenor_forms_keep_full_counts_through_native_wiring():
 
     values = [calendar, calendar, None, business, hg.Tenor.business_days(0)]
     assert eval_node(identity, values) == values
+
+
+_DAY = dt.date(2026, 1, 2)
+_CIVIL = hg.CivilDateTime(_DAY, 3)
+_DAYS = hg.CivilDateRange(_DAY, dt.date(2026, 1, 5))
+_INSTANTS = hg.InstantRange(dt.datetime(2026, 1, 1), dt.datetime(2026, 1, 2))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        _CIVIL,
+        hg.Period(months=1),
+        hg.ZoneId("UTC"),
+        hg.ZonedTime(dt.time(3), hg.ZoneId("UTC")),
+        _INSTANTS,
+        _DAYS,
+        hg.InstantRangeSet([_INSTANTS]),
+        hg.CivilDateRangeSet([_DAYS]),
+    ],
+    ids=lambda value: type(value).__name__,
+)
+def test_temporal_values_are_unequal_to_other_types(value):
+    for other in (None, object(), "UTC", 1):
+        assert not value == other
+        assert not other == value
+        assert value != other
+    assert value in [None, value]
+    assert value not in [None]
+
+
+def test_civil_datetime_ordering_refuses_other_types():
+    with pytest.raises(TypeError):
+        _CIVIL < None
+    with pytest.raises(TypeError):
+        _CIVIL <= _DAY
+
+
+@pytest.mark.parametrize("civil", [_DAY, _CIVIL], ids=["date", "CivilDateTime"])
+def test_period_addition_takes_its_operands_in_either_order(civil):
+    period = hg.Period(months=1)
+    assert period + civil == civil + period
+    assert type(period + civil) is type(civil)
+
+
+@pytest.mark.parametrize("other", [dt.datetime(2026, 1, 2), dt.time(3), 1, None], ids=repr)
+def test_period_arithmetic_refuses_other_operands(other):
+    period = hg.Period(months=1)
+    with pytest.raises(TypeError):
+        period + other
+    with pytest.raises(TypeError):
+        other + period
+    with pytest.raises(TypeError):
+        other - period
