@@ -372,11 +372,11 @@ TEST_CASE("json operators: to_json writes a NaN dictionary key")
     const Float nan = std::numeric_limits<Float>::quiet_NaN();
     CHECK_OUTPUT((eval_node<stdlib::to_json, TSD<Float, TS<Int>>>(
                      values<Value>(dict_delta<Float, TS<Int>>({{nan, 1}})))),
-                 values<Str>(Str{"{\"nan\": 1}"}));
+                 values<Str>(Str{"{\"NaN\": 1}"}));
     // The delta form reads each modified child through the input.
     CHECK_OUTPUT((eval_node<stdlib::to_json, TSD<Float, TS<Int>>>(
                      values<Value>(dict_delta<Float, TS<Int>>({{nan, 1}})), true)),
-                 values<Str>(Str{"{\"nan\": 1}"}));
+                 values<Str>(Str{"{\"NaN\": 1}"}));
 }
 
 TEST_CASE("json operators: from_json parses into the resolved output type")
