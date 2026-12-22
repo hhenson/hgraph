@@ -16,7 +16,7 @@ supports:
 * the same FIFO queue with optional capacity and burst delivery, accepting
   individual scalar values and emitting the values currently pending as one
   homogeneous tuple; and
-* a conflating current-state accumulator.
+* a conflating queue that merges pending deltas into the output's current state.
 
 Replace the sender's ``void send(Value)`` with an explicit pair:
 
@@ -174,8 +174,9 @@ existing type-erased ``PushSourcePolicy`` operations:
    };
 
 ``Queue`` with ``max_pending == 0`` is unbounded.  ``Queue`` with a non-zero
-``max_pending`` is bounded.  ``Conflating`` retains one accumulated current
-state.  ``Burst`` selects the queue's alternative delivery operation: enqueue,
+``max_pending`` is bounded.  ``Conflating`` holds the deltas sent since the last
+evaluation and merges them into the source's output when it evaluates (see
+`Conflating contract`_).  ``Burst`` selects the queue's alternative delivery operation: enqueue,
 capacity checks, refusal, blocking, and producer wake-up remain those of
 ``Queue``, while evaluation emits a tuple containing a snapshot of all
 elements pending at its start.
@@ -264,6 +265,41 @@ longer belong to the sender queue.
    sender.send_blocking(Int{1});
    sender.send_blocking(Int{2});
 
+Conflating contract
+~~~~~~~~~~~~~~~~~~~
+
+A conflating source merges pending deltas into the state it has already
+emitted, and delivers the merged change.  Each delta changes what it names and
+nothing else: a ``TSD`` key or ``TSS`` member emitted earlier stays until a delta
+removes it.
+
+The merge happens when the source evaluates.  It applies the pending deltas to
+its own output, oldest first, until one conflicts with a change already made in
+that cycle.  That delta and those after it stay pending, in order, and the source
+evaluates again in the next cycle.  A later write to the same place is not a
+conflict: the last value wins.  A delta conflicts when the output cannot take it
+in that cycle.  The conflicts known today are:
+
+* a second sample for a ``TSW``, which takes one per cycle;
+* re-adding a ``TSD`` key removed in the same cycle, unless its child is a
+  ``TS``; and
+* growing an unbounded ``TSL`` truncated in the same cycle.
+
+The last two would bring back the removed child, with any field that the new
+delta leaves out still set.
+
+``delta_conflicts`` (``types/time_series/ts_delta.h``) decides this.  Three
+consequences are visible to a producer:
+
+* A strict ``REMOVE`` is checked against the output, on the graph thread.
+  Removing a key the output does not hold fails the graph run, as it does for
+  ``Queue``; it does not raise in the sender.
+* A send that changes nothing still wakes the graph.  The source evaluates, and
+  its output does not tick.
+* A ``TS`` source holds one pending value, because each value replaces the one
+  before it.  Any other source holds every delta sent since the last evaluation,
+  so its pending memory grows with the number of sends between two cycles.
+
 Protocol acknowledgements
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -348,8 +384,8 @@ stop hook requests shutdown and joins it:
        sender(1)  # sends int; graph receives tuple[int, ...]
 
 ``max_pending`` defaults to ``None`` (unbounded).  ``conflate=True`` rejects
-``max_pending``, since a conflating policy retains exactly one accumulated
-value.  ``conflate`` and ``burst`` are mutually exclusive.  ``burst=True``
+``max_pending``, since a conflating policy accepts every value and never waits
+for capacity.  ``conflate`` and ``burst`` are mutually exclusive.  ``burst=True``
 requires a ``TS[tuple[SCALAR, ...]]`` output and permits ``max_pending`` because
 its queue holds the individual scalar elements.
 
@@ -361,8 +397,8 @@ Runtime representation
 
 ``PushSourcePolicyOps`` replaces ``send_impl`` with two admission operations.
 The erased result separates successful admission from the need to wake the
-executor; these are distinct for a conflating delta that is accepted but makes
-no effective change:
+executor; these are distinct because only the first pending value has to wake
+it:
 
 .. code-block:: cpp
 
@@ -373,9 +409,9 @@ no effective change:
    };
 
    PushSourceSendResult (*try_send_impl)(
-       const void *context, void *storage, Value value);
+       const void *context, void *storage, Value &value);
    PushSourceSendResult (*send_blocking_impl)(
-       const void *context, void *storage, Value value);
+       const void *context, void *storage, Value &value);
 
 and ``QueuePolicyStorage`` gains ``max_pending`` and a
 ``std::condition_variable`` for the blocking wait.
@@ -393,7 +429,10 @@ Threading:
   the node's producer threads are joined, so a blocked ``send_blocking``
   cannot deadlock teardown; and
 * several producer threads may share one sender.  Both entry points are
-  safe under the queue mutex.
+  safe under the queue mutex; and
+* a policy only moves values while it holds its mutex.  It never copies,
+  compares or destroys one there, because a Python-owned payload takes the GIL
+  to do so, and the graph thread can hold the GIL while it waits for the mutex.
 
 ``send_blocking`` must never wait on the graph evaluation thread.  The queue
 captures its consumer thread at start and rejects a full-queue call from that
@@ -411,7 +450,7 @@ derived from its output tuple.  There is no per-send or per-evaluation registry
 lookup.
 
 The control block holds the sender's internal executor projection.  A policy
-first queues or applies the value under its own synchronization and returns
+first queues the value under its own synchronization and returns
 whether executor wake-up is required.  Only after successful admission does
 the sender mark push work pending and notify the real-time executor's condition
 variable.  The executor consults that pending state to decide whether to run
@@ -445,6 +484,11 @@ operations that have entered policy storage.  Stop proceeds in this order:
 4. run the node's stop callback; and
 5. detach the control from node and executor storage before either is
    destroyed.
+
+Step 3 can run while the graph thread holds the GIL, so an entered operation must
+not need the GIL to leave.  The sender keeps ownership of its value until the
+policy accepts it, and destroys a refused value only after the operation has
+left.
 
 After step 1, both sender operations return ``false`` without accessing node
 storage.  ``valid()`` means the control is attached to a running, accepting
@@ -709,8 +753,9 @@ Performance
      per-tick schema-registry lookup.
 
 Compatibility
-   * ``@push_queue(..., conflate=True)`` behaviour is unchanged and covered by
-     its existing tests.
+   * ``@push_queue(..., conflate=True)`` keeps the keys and members it has
+     already emitted, and follows the `Conflating contract`_.  Before this it
+     dropped any that were not sent again (hgraph#2338).
    * ``@push_queue(..., burst=True)`` is additive and mutually exclusive with
      ``conflate=True``; existing decorators retain queue semantics.
    * ``docs/source/user_guide/cpp/authoring_nodes.rst`` and the ``push_queue``

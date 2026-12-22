@@ -362,8 +362,10 @@ messages. Three wiring-time delivery policies exist:
 * **Burst** uses the same FIFO admission queue but drains every value pending
   at evaluation into one ``TS<HomogeneousTuple<T>>`` tick. Its sender accepts
   one ``T`` at a time; it introduces neither a timer nor a target batch size.
-* **Conflating** merges pending deltas into current state and delivers the
-  merged result.
+* **Conflating** merges pending deltas into the state already emitted and
+  delivers the merged change. Keys and members sent earlier stay until a delta
+  removes them. A delta that cannot share a cycle with an earlier one waits for
+  the next cycle: for example, a second sample for a ``TSW``.
 
 Ordinary asynchronous push sources require a **real-time root graph** (they
 are rejected in simulation mode and inside nested graphs):

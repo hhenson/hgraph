@@ -91,6 +91,22 @@ namespace hgraph
         value and original evaluation time, in oldest-first order. */
     HGRAPH_EXPORT void validate_window_delta(const TSValueTypeMetaData &schema, const ValueView &delta);
 
+    /**
+     * True when ``apply_delta`` cannot merge ``delta`` into the changes ``out``
+     * has already made this cycle, so the caller must apply it in a later one.
+     *
+     * A repeated write normally merges: a ``TS`` keeps the last value and
+     * collection edits are netted. These cannot be:
+     *
+     * - a second change to a ``TSW``, which takes one per cycle;
+     * - re-adding a ``TSD`` key removed this cycle, unless its child is a ``TS``;
+     * - growing a ``TSL`` truncated this cycle.
+     *
+     * The last two reuse the retained child, so anything the new delta leaves
+     * out would keep its value from before the removal. Reads only.
+     */
+    [[nodiscard]] HGRAPH_EXPORT bool delta_conflicts(const TSOutputView &out, const ValueView &delta);
+
     /** Apply a recorded publication. A present structural delta can publish without a
         change to any child. An omitted child has no publication of its own. */
     HGRAPH_EXPORT void apply_observed_delta(const TSOutputView &out, const ValueView &delta);

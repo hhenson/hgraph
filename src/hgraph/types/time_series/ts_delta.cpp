@@ -2625,6 +2625,72 @@ namespace hgraph
         ops.apply_delta_impl(out, delta);
     }
 
+    bool delta_conflicts(const TSOutputView &out, const ValueView &delta)
+    {
+        if (!delta.has_value()) { return false; }
+        const auto &schema = *out.schema();
+        switch (schema.kind)
+        {
+            case TSTypeKind::TSW:
+                return out.data_view().ops().delta_has_effect_impl(out, delta) &&
+                       !out.as_window().begin_mutation(out.evaluation_time()).can_push();
+
+            case TSTypeKind::TSD: {
+                // A TS child is written whole, so its retained slot cannot leak.
+                if (schema.element_ts()->kind == TSTypeKind::TS) { return false; }
+                const auto dict_out = out.as_dict();
+                const auto dict     = dict_out.data_view();
+                const auto modified = delta.as_bundle().at(tsd_delta_modified).as_map();
+                for (const auto &[key, child_delta] : modified)
+                {
+                    const auto slot = dict.find_stored_slot(key);
+                    if (slot == TS_DATA_NO_CHILD_ID) { continue; }
+                    if (!dict.slot_live(slot))
+                    {
+                        if (dict_out.slot_removed(slot)) { return true; }
+                    }
+                    else if (delta_conflicts(dict_out.at_slot(slot), child_delta)) { return true; }
+                }
+                return false;
+            }
+
+            case TSTypeKind::TSL: {
+                const auto                       list = out.as_list();
+                const ts_data_detail::ListPatch patch{delta, list};
+                if (patch.size && *patch.size > list.size())
+                {
+                    for ([[maybe_unused]] const auto index : list.removed_indices()) { return true; }
+                }
+                if (!patch.modified) { return false; }
+                for (auto [key, child_delta] : *patch.modified)
+                {
+                    const auto index = key.checked_as<Int>();
+                    if (index >= 0 && static_cast<std::size_t>(index) < list.size() &&
+                        delta_conflicts(list.at(static_cast<std::size_t>(index)), child_delta))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            case TSTypeKind::TSB: {
+                const auto bundle_out = out.as_bundle();
+                const auto bundle     = delta.as_bundle();
+                for (std::size_t index = 0; index < bundle.size(); ++index)
+                {
+                    if (bundle.element_valid(index) && delta_conflicts(bundle_out.at(index), bundle.at(index)))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            default: return false;
+        }
+    }
+
     void apply_observed_delta(const TSOutputView &out, const ValueView &delta)
     {
         const auto &data = out.data_view();

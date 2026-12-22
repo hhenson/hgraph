@@ -56,6 +56,12 @@ through a sender and wake the real-time evaluation clock, while the evaluator ma
 be sleeping on a condition variable. The implementation must avoid GIL/runtime
 lock inversion in both directions.
 
+A payload can be Python-owned (a plain ``@dataclass`` or an opaque ``object``), and
+copying, comparing or destroying one takes the GIL. A sender thread therefore only
+moves a payload while it holds the policy mutex or counts as an active sender call,
+because the graph thread waits for both with the GIL held. A refused payload is
+destroyed after the call has left.
+
 Topics To Specify
 -----------------
 

@@ -1395,7 +1395,7 @@ TEST_CASE("real-time conflating push source emits only the latest pending value"
     CHECK(observed_value == Int{2});
 }
 
-TEST_CASE("real-time conflating push source applies collection deltas before emitting")
+TEST_CASE("real-time conflating push source emits pending collection deltas as one change")
 {
     using namespace hgraph;
     using namespace std::string_literals;
