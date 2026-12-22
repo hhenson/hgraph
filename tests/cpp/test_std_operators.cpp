@@ -2756,6 +2756,80 @@ TEST_CASE("std operators: nested conversion preserves structure without key-only
                      dict_delta<Str, TSD<Str, TS<Int>>>({{"b", empty_inner}}, {Str{"a"}})));
 }
 
+namespace
+{
+    template <typename From, typename To>
+    struct CollectWithReset
+    {
+        static constexpr auto name = "collect_with_reset";
+
+        static Port<To> compose(Wiring &w, Port<From> ts, Port<TS<Bool>> reset)
+        {
+            return wire<stdlib::collect, To>(w, ts, arg<"reset">(reset));
+        }
+    };
+
+    struct CollectPairWithReset
+    {
+        static constexpr auto name = "collect_pair_with_reset";
+
+        static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TS<HomogeneousTuple<Int>>> keys,
+                                               Port<TS<HomogeneousTuple<Int>>> items, Port<TS<Bool>> reset)
+        {
+            return wire<stdlib::collect, TSD<Int, TS<Int>>>(w, keys, items, arg<"reset">(reset));
+        }
+    };
+
+    /** {size: size * 10}, or an empty map for size 0. */
+    struct SmallMap
+    {
+        static constexpr auto name = "small_map";
+
+        static void eval(In<"size", TS<Int>> size, Out<TS<Map<Int, Int>>> out)
+        {
+            const Int   key   = size.value();
+            const Value value = key == 0 ? int_map({}) : int_map({{key, key * 10}});
+            static_cast<void>(out.begin_mutation(out.evaluation_time()).copy_value_from(value.view()));
+        }
+    };
+
+    struct CollectSmallMapWithReset
+    {
+        static constexpr auto name = "collect_small_map_with_reset";
+
+        static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TS<Int>> size, Port<TS<Bool>> reset)
+        {
+            return wire<stdlib::collect, TSD<Int, TS<Int>>>(w, wire<SmallMap>(w, size), arg<"reset">(reset));
+        }
+    };
+}  // namespace
+
+TEST_CASE("std operators: collecting an empty first value publishes an empty collection once")
+{
+    stdlib::register_standard_operators();
+    using IntTuple = TS<HomogeneousTuple<Int>>;
+    using IntDict  = TSD<Int, TS<Int>>;
+
+    // The reset before the first value, and the one over a repeated empty
+    // value, publish nothing.
+    const auto reset  = values<Bool>(true, none, true, none);
+    const auto tuples = values<Value>(none, int_tuple({}), int_tuple({}), int_tuple({7}));
+    const auto sets   = values<Value>(none, set_delta<Int>({}, {}), none, set_delta<Int>({7}, {}));
+    const auto dicts  = values<Value>(none, dict_delta<Int, TS<Int>>({}), none, dict_delta<Int, TS<Int>>({{7, 70}}));
+
+    CHECK_OUTPUT((eval_node<CollectWithReset<IntTuple, TSS<Int>>>(tuples, reset)), sets);
+    CHECK_OUTPUT((eval_node<CollectWithReset<TS<Set<Int>>, TSS<Int>>>(
+                     values<Value>(none, int_set({}), int_set({}), int_set({7})), reset)),
+                 sets);
+    CHECK_OUTPUT((eval_node<CollectWithReset<TSS<Int>, TSS<Int>>>(sets, reset)), sets);
+    CHECK_OUTPUT((eval_node<CollectWithReset<IntDict, IntDict>>(dicts, reset)), dicts);
+    CHECK_OUTPUT(eval_node<CollectSmallMapWithReset>(values<Int>(none, 0, 0, 7), reset), dicts);
+    // One side alone is not an empty pair of tuples.
+    CHECK_OUTPUT(eval_node<CollectPairWithReset>(values<Value>(int_tuple({}), none, none, int_tuple({7})),
+                                                 values<Value>(none, int_tuple({}), none, int_tuple({70})), reset),
+                 dicts);
+}
+
 TEST_CASE("std operators: the named set spellings work over dictionaries")
 {
     stdlib::register_standard_operators();

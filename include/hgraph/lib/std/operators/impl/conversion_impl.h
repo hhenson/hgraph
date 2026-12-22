@@ -2766,6 +2766,7 @@ namespace hgraph::stdlib
                 const TSSInputView in_set{ts.base().borrowed_ref()};
                 auto data = in_set.data_view();
                 for (const ValueView &element : data.added()) { static_cast<void>(mutation.add(element)); }
+                if (!erased.valid()) { mutation.touch(); }  // an empty first value is still a value
                 return;
             }
             const auto value = ts.base().value();
@@ -2776,6 +2777,7 @@ namespace hgraph::stdlib
                 {
                     static_cast<void>(mutation.add(items.at(index)));
                 }
+                if (!erased.valid()) { mutation.touch(); }  // an empty first value is still a value
             }
             else { static_cast<void>(mutation.add(value)); }
         }
@@ -2908,6 +2910,7 @@ namespace hgraph::stdlib
                 auto element_mutation = element.begin_mutation(erased.evaluation_time());
                 static_cast<void>(element_mutation.copy_value_from(values.at(index)));
             }
+            if (!erased.valid()) { mutation.touch(); }  // an empty first value is still a value
         }
     };
 
@@ -2966,6 +2969,7 @@ namespace hgraph::stdlib
                 auto element_mutation = element.begin_mutation(erased.evaluation_time());
                 static_cast<void>(element_mutation.copy_value_from(v));
             }
+            if (!erased.valid()) { mutation.touch(); }  // an empty first value is still a value
         }
     };
 
@@ -3049,6 +3053,7 @@ namespace hgraph::stdlib
                     auto element_mutation = element.begin_mutation(erased.evaluation_time());
                     static_cast<void>(element_mutation.copy_value_from(child.value()));
                 }
+                if (!erased.valid()) { mutation.touch(); }  // an empty first value is still a value
             }
         }
     };
