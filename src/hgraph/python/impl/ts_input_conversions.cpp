@@ -2,6 +2,7 @@
 #include "list_delta_source.h"
 #include "python_ops_families.h"
 
+#include "../../types/time_series/detail/sampled_move.h"
 #include "../../types/time_series/detail/ts_input_seams.h"
 
 #include <hgraph/python/bridge_state.h>
@@ -223,7 +224,18 @@ namespace hgraph::python_bridge
             // (hgraph#2248). A directly bound input keeps its value; its
             // view decides that, not the link.
             if (!sampled) { return delta_value_to_python(target, evaluation_time); }
-            nb::object delta = value_as_delta_to_python(target);
+            // A bundle or list link that moved reports a set or dictionary
+            // below it against what the link showed before (TS-15).
+            nb::object delta;
+            if (seams::target_link_transition(context, memory, evaluation_time))
+            {
+                delta = sampled_move_delta_to_python(
+                    {.current = target.borrowed_ref(),
+                     .prior = seams::target_link_previous_target_view(context, memory),
+                     .time = evaluation_time});
+                if (!delta.is_valid()) { delta = nb::none(); }
+            }
+            else { delta = value_as_delta_to_python(target); }
             if (delta.is_none() && target.has_current_value()) { return delta_value_to_python(target, evaluation_time); }
             return delta;
         }
@@ -247,12 +259,16 @@ namespace hgraph::python_bridge
             {
                 const auto dict = target.as_dict();
                 const auto items = dict.items();
+                const detail::SampledMove move{
+                    .current = target.borrowed_ref(),
+                    .prior = seams::target_link_previous_target_view(context, memory),
+                    .time = evaluation_time};
                 for (const auto &[key, child] : items)
                 {
-                    if (!child.has_current_value()) { continue; }
                     // A sampled window child has no update (TYPE-11).
-                    auto sampled = value_as_delta_to_python(child);
-                    if (!sampled.is_none()) { modified[to_python(key)] = std::move(sampled); }
+                    auto sampled = sampled_move_delta_to_python(
+                        detail::keyed_child_move(move, key, child.borrowed_ref()));
+                    if (sampled.is_valid() && !sampled.is_none()) { modified[to_python(key)] = std::move(sampled); }
                 }
             }
             nb::dict result;
@@ -290,6 +306,74 @@ namespace hgraph::python_bridge
             return result;
         }
     }  // namespace
+
+    nb::object sampled_move_delta_to_python(const detail::SampledMove &move)
+    {
+        const auto &data = move.current;
+        if (!data.valid()) { return {}; }
+        if (!move.prior.valid() || !detail::contains_keyed(data.schema()))
+        {
+            return sampled_child_update_or_absent(data);
+        }
+        if (!data.has_current_value() && !detail::owes_removals(move)) { return {}; }
+        const auto keys = [](const Range<ValueView> &range) {
+            nb::set result;
+            for (const auto &key : range) { result.add(to_python(key)); }
+            return result;
+        };
+        nb::dict result;
+        switch (data.ops().kind)
+        {
+            case TSTypeKind::TSS:
+                result[nb::str{"added"}]   = keys(detail::moved_in(move));
+                result[nb::str{"removed"}] = keys(detail::moved_out(move));
+                return result;
+            case TSTypeKind::TSD:
+            {
+                nb::dict modified;
+                const auto dict = data.as_dict();
+                for (const auto &[key, child] : dict.items())
+                {
+                    auto change = sampled_move_delta_to_python(detail::keyed_child_move(move, key, child.borrowed_ref()));
+                    if (change.is_valid() && !change.is_none()) { modified[to_python(key)] = std::move(change); }
+                }
+                result[nb::str{"modified"}] = std::move(modified);
+                result[nb::str{"removed"}]  = keys(detail::withdrawn_keys(move));
+                return result;
+            }
+            case TSTypeKind::TSB:
+            {
+                const auto *schema = data.schema();
+                const auto  bundle = data.as_bundle();
+                for (std::size_t index = 0; index < bundle.size(); ++index)
+                {
+                    const char *name = schema->fields()[index].name;
+                    if (name == nullptr || *name == '\0') { continue; }
+                    auto child = bundle.at(index);
+                    const bool has_value = child.valid() && child.has_current_value();
+                    auto change = sampled_move_delta_to_python(detail::indexed_child_move(move, index, std::move(child)));
+                    // A field without a value reads None, so the bundle keeps
+                    // every field its scalar needs. A window is left out.
+                    if (!change.is_valid())
+                    {
+                        if (has_value) { continue; }
+                        change = nb::none();
+                    }
+                    result[nb::str{name}] = std::move(change);
+                }
+                return materialize_tsb_python_value(schema, std::move(result));
+            }
+            case TSTypeKind::TSL:
+            {
+                const auto list = data.as_list();
+                return python_list_snapshot(list.size(), data.schema()->is_unbounded_tsl(), [&](std::size_t index) {
+                    auto change = sampled_move_delta_to_python(detail::indexed_child_move(move, index, list.at(index)));
+                    return change.is_valid() ? change : nb::none();
+                });
+            }
+            default: return sampled_child_update_or_absent(data);
+        }
+    }
 
     void fill_ts_input_conversions(PythonOps::TSData &section) noexcept
     {

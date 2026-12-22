@@ -11,6 +11,7 @@
 #include <hgraph/lib/std/operators/higher_order.h>
 #include <hgraph/lib/std/operators/registration.h>
 #include <hgraph/lib/std/operators/stream.h>
+#include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/testing/record_replay.h>
 #include <hgraph/runtime/runtime.h>
 #include <hgraph/runtime/registry_snapshot.h>
@@ -29,9 +30,13 @@
 #include <hgraph/types/value/binary_codec.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <fmt/format.h>
+#include <fmt/ranges.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -2787,4 +2792,119 @@ TEST_CASE("fixed TSL of size zero: empty publication, quiet repeats, invalidatio
   CHECK_THROWS_AS(out.begin_mutation(MIN_ST).copy_value_from(one_elem_list.view()), std::invalid_argument);
   Value bad_copy{one_elem_list};
   CHECK_THROWS_AS(out.begin_mutation(MIN_ST).move_value_from(std::move(bad_copy)), std::invalid_argument);
+}
+
+namespace
+{
+    using hgraph::Int;
+    using SetByKey = hgraph::TSD<Int, hgraph::TSS<Int>>;
+    using DictByKey = hgraph::TSD<Int, hgraph::TSD<Int, hgraph::TS<Int>>>;
+
+    template <typename Range>
+    std::string sorted_ints(const Range &range)
+    {
+        std::vector<Int> members;
+        for (const auto &member : range) { members.push_back(member.template checked_as<Int>()); }
+        std::ranges::sort(members);
+        return fmt::format("[{}]", fmt::join(members, ","));
+    }
+
+    /** What a node reads on the set under each key, and what a capture of the whole input holds for it. */
+    struct ReadInnerSets
+    {
+        static constexpr auto name = "read_inner_sets";
+        static void eval(hgraph::In<"d", SetByKey> d, hgraph::Out<hgraph::TS<hgraph::Str>> out)
+        {
+            std::map<Int, std::string> entries;
+            const auto dict = d.base().as_dict();
+            const auto delta = hgraph::capture_delta(d.base());
+            const auto modified = delta.view().as_bundle().at("modified").as_map();
+            for (const auto [key, child] : dict.items())
+            {
+                if (!modified.contains(key)) { continue; }
+                const auto set = child.as_set();
+                std::size_t added_slots = 0, asked = 0;
+                for (std::size_t slot = 0; slot < set.slot_capacity(); ++slot)
+                {
+                    added_slots += set.slot_live(slot) && set.slot_added(slot);
+                    asked += set.slot_live(slot) && set.was_added(set.at_slot(slot));
+                }
+                const auto change = modified.at(key).as_bundle();
+                CHECK(sorted_ints(set.added()) == sorted_ints(change.at("added").as_set()));
+                CHECK(sorted_ints(set.removed()) == sorted_ints(change.at("removed").as_set()));
+                CHECK(sorted_ints(set.added_values()) == sorted_ints(set.added()));
+                CHECK(sorted_ints(set.removed_values()) == sorted_ints(set.removed()));
+                entries[key.template checked_as<Int>()] = fmt::format(
+                    "+{} -{} n{}{}", sorted_ints(set.added()), sorted_ints(set.removed()), added_slots, asked);
+            }
+            std::string text;
+            for (const auto &[key, entry] : entries) { text += fmt::format("{}:{} ", key, entry); }
+            out.set(text);
+        }
+    };
+
+    struct ReadInnerDicts
+    {
+        static constexpr auto name = "read_inner_dicts";
+        static void eval(hgraph::In<"d", DictByKey> d, hgraph::Out<hgraph::TS<hgraph::Str>> out)
+        {
+            const hgraph::Value seven{Int{7}};
+            const auto dict = d.base().as_dict();
+            const auto child = dict.at(seven.view());
+            const auto inner = child.as_dict();
+            std::string added, removed;
+            for (const auto [key, value] : inner.added_items())
+            {
+                added += fmt::format("{}={} ", key.template checked_as<Int>(), value.value().template checked_as<Int>());
+            }
+            for (const auto [key, value] : inner.removed_items())
+            {
+                removed += fmt::format("{}={} ", key.template checked_as<Int>(), value.value().template checked_as<Int>());
+            }
+            CHECK(std::ranges::distance(inner.removed_values().begin(), inner.removed_values().end()) ==
+                  std::ranges::distance(inner.removed_keys().begin(), inner.removed_keys().end()));
+            out.set(fmt::format("+{}{} -{}{} ~{}", sorted_ints(inner.added_keys()), added, sorted_ints(inner.removed_keys()),
+                                removed, sorted_ints(inner.modified_keys())));
+        }
+    };
+
+    template <typename Input, typename Reader>
+    struct ReadSelected
+    {
+        static constexpr auto name = "read_selected";
+        static hgraph::Port<hgraph::TS<hgraph::Str>> compose(hgraph::Wiring &w, hgraph::Port<hgraph::TS<hgraph::Bool>> first,
+                                                             hgraph::Port<Input> a, hgraph::Port<Input> b)
+        {
+            return hgraph::wire<Reader>(w, hgraph::wire<hgraph::stdlib::if_then_else>(w, first, a, b).template as<Input>());
+        }
+    };
+}  // namespace
+
+TEST_CASE("ts delta: a set or dictionary under a key reports its change when the outer source moves (hgraph_spec#195)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+
+    SECTION("sets, a key only the new source has, and an ordinary tick after the move")
+    {
+        const auto sets = [](std::initializer_list<std::pair<Int, Value>> changes) {
+            return dict_delta<Int, TSS<Int>>(changes);
+        };
+        const auto a = values<Value>(sets({{7, set_delta<Int>({1, 2}, {})}}));
+        const auto b = values<Value>(sets({{7, set_delta<Int>({2, 3}, {})}, {8, set_delta<Int>({1}, {})}}), none, none,
+                                     sets({{7, set_delta<Int>({4}, {3})}}));
+        CHECK_OUTPUT((eval_node<ReadSelected<SetByKey, ReadInnerSets>>(values<Bool>(true, none, false, none), a, b)),
+                     values<Str>(Str{"7:+[1,2] -[] n22 "}, none, Str{"7:+[3] -[1] n11 8:+[1] -[] n11 "},
+                                 Str{"7:+[4] -[3] n11 "}));
+    }
+
+    SECTION("dictionaries")
+    {
+        const auto inner = [](std::initializer_list<std::pair<Int, Int>> changes) { return dict_delta<Int, TS<Int>>(changes); };
+        const auto a = values<Value>(dict_delta<Int, TSD<Int, TS<Int>>>({{7, inner({{1, 10}, {2, 20}})}}));
+        const auto b = values<Value>(dict_delta<Int, TSD<Int, TS<Int>>>({{7, inner({{2, 20}, {3, 30}})}}));
+        CHECK_OUTPUT((eval_node<ReadSelected<DictByKey, ReadInnerDicts>>(values<Bool>(true, none, false), a, b)),
+                     values<Str>(Str{"+[1,2]1=10 2=20  -[] ~[1,2]"}, none, Str{"+[3]3=30  -[1]1=10  ~[2,3]"}));
+    }
 }

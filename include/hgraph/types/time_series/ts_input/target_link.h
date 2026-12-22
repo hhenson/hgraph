@@ -13,6 +13,7 @@
 #include <limits>
 #include <memory>
 #include <vector>
+#include <unordered_map>
 
 namespace hgraph::detail
 {
@@ -264,6 +265,16 @@ namespace hgraph::detail
         std::unique_ptr<TSInputTargetActiveNode> active_root_node{};
     };
 
+    /** A position's data after and before the cycle in which a link above it,
+        or its own, re-pointed (TS-15). ``prior`` is absent when the input did
+        not show the position before the cycle. */
+    struct SampledMove
+    {
+        TSDataView current{};
+        TSDataView prior{};
+        DateTime   time{MIN_DT};
+    };
+
     struct TSInputTargetLinkStorage
     {
         TSInputTargetLinkStorage() noexcept;
@@ -389,11 +400,21 @@ namespace hgraph::detail
         {
             DateTime time{MIN_DT};
             Value    delta{};
+            /** Moves of the positions read below this link in one sampled
+                cycle, by path node. The views' ranges read them, so each
+                entry keeps its address until a later sampled cycle. */
+            std::unordered_map<const TSInputTargetActiveNode *, SampledMove> moves{};
+            DateTime                                                         moves_time{MIN_DT};
         };
 
         mutable std::unique_ptr<SampledDeltaCache> sampled_delta_{};
 
-        void invalidate_sampled_delta() const noexcept { sampled_delta_.reset(); }
+        void invalidate_sampled_delta() const noexcept
+        {
+            if (sampled_delta_ == nullptr) { return; }
+            sampled_delta_->time = MIN_DT;
+            sampled_delta_->delta = {};
+        }
 
       private:
         friend struct TSInputTargetLinkStructuralStorage;

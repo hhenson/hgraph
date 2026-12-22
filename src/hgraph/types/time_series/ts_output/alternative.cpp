@@ -1,6 +1,7 @@
 #include "borrowed_empty_fixed.h"
 #include "from_ref_descriptor.h"
 #include "nullable.h"
+#include "../detail/sampled_move.h"
 #include "../ts_data/ownership.h"
 #include "../ts_input/target_link_ops.h"
 #include <hgraph/types/time_series/ts_output/alternative.h>
@@ -1598,7 +1599,46 @@ namespace hgraph::detail
                                     source.tracking().last_modified_time});
         }
 
-        void build_from_ref_proxy_value(TSDProxy &, std::size_t, const TSDataView &target,
+        /** Whether every position of ``target`` is a link that shows nothing yet. */
+        [[nodiscard]] bool fresh_link_projection(const FromRefInteriorPlan &plan, const TSDataView &target)
+        {
+            if (plan.endpoint.has_value()) { return plan.endpoint->ops->tree_unbound(*plan.endpoint, target); }
+            if (plan.children.empty() || plan.requested_schema->kind == TSTypeKind::TSD) { return false; }
+            for (std::size_t index = 0; index < plan.children.size(); ++index)
+            {
+                if (!fresh_link_projection(plan.children[index], endpoint_child_view(target, index))) { return false; }
+            }
+            return true;
+        }
+
+        /**
+         * A proxied link that moves drops the children of its old source. Point
+         * the new child at what the old source showed under the key, so that
+         * its own bind to the new source reports a set's or dictionary's change
+         * against it (TS-15, hgraph_spec#195).
+         */
+        void show_child_before_move(const TSDProxy &proxy, std::size_t slot, const FromRefInteriorPlan &plan,
+                                    const TSDataView &target, const TSDataView &source, const TSOutput *output,
+                                    DateTime modified_time)
+        {
+            const auto *link = target_link_storage(proxy.source_view());
+            if (link == nullptr || !link->structural_transition_active() ||
+                link->structural_transition_time() != modified_time || !contains_keyed(plan.requested_schema) ||
+                !fresh_link_projection(plan, target))
+            {
+                return;
+            }
+            const auto before = keyed_child_move(link_move(*link, modified_time),
+                                                 proxy.source_dict().key_at_slot(slot), source.borrowed_ref()).prior;
+            if (!before.valid() || !before.has_current_value()) { return; }
+            // Earlier than this cycle, so the bind that follows is the move.
+            const auto shown = std::min(before.last_modified_time(), modified_time - MIN_TD);
+            if (shown <= MIN_DT) { return; }
+            apply_from_ref_interior(plan, target.borrowed_ref(), TSOutputView{output, before.borrowed_ref(), shown},
+                                    shown);
+        }
+
+        void build_from_ref_proxy_value(TSDProxy &proxy, std::size_t slot, const TSDataView &target,
                                         const TSDataView &source, DateTime modified_time, const void *context)
         {
             const auto *plan = static_cast<const FromRefInteriorPlan *>(context);
@@ -1608,6 +1648,8 @@ namespace hgraph::detail
             }
             if (!source.valid()) { throw std::logic_error("TSOutput from-REF proxy source child is not live"); }
 
+            show_child_before_move(proxy, slot, plan->children.front(), target, source, plan->build_context->output,
+                                   modified_time);
             apply_from_ref_interior(
                 plan->children.front(), target.borrowed_ref(),
                 TSOutputView{plan->build_context->output, source.borrowed_ref(), modified_time},
