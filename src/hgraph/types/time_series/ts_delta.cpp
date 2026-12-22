@@ -2132,6 +2132,19 @@ namespace hgraph
             bool has_removals() const { return removed && !removed->empty(); }
         };
 
+        /** Whether growing the list at ``now`` brings back a child truncated in
+            the same cycle. The length can be back where the cycle started, so
+            ``removed_indices`` cannot tell. */
+        bool has_truncated_tail(const TSLOutputView &list, DateTime now) {
+            const auto data  = list.data_view();
+            const auto delta = data.structural_delta(now);
+            if (delta.time == MIN_DT) return false;
+            const auto  base = data.base();
+            const auto &ops  = static_cast<const IndexedTSDataOps &>(base.ops());
+            return ops.retained_element_memory_impl != nullptr &&
+                   ops.retained_element_memory_impl(ops.context, base.data(), delta.size) != nullptr;
+        }
+
         bool delta_has_effect_tsl(const TSOutputView &out, const ValueView &delta) {
             if (!delta.has_value()) return false;
             auto            list = out.as_list();
@@ -2181,6 +2194,18 @@ namespace hgraph
             // ops. A repeat apply in one cycle (e.g. a throttle release
             // merging with a same-cycle tick) is a benign overwrite.
             static_cast<void>(mutation.copy_value_from(delta));
+        }
+
+        /** Whether applying a window delta writes to the window. An authored
+            sample always does; a portable change can be empty. */
+        bool window_delta_writes(const TSValueTypeMetaData &schema, const ValueView &delta)
+        {
+            if (delta.schema() == schema.authored_delta_schema) { return true; }
+            validate_window_delta(schema, delta);
+            const auto fields = delta.as_bundle();
+            return fields.at(tsw_delta_replacement).has_value() || fields.at(tsw_delta_cleared).checked_as<bool>() ||
+                   fields.at(tsw_delta_added).as_indexed_view().size() != 0 ||
+                   fields.at(tsw_delta_removed).as_indexed_view().size() != 0;
         }
 
         template <bool Replicate>
@@ -2623,6 +2648,72 @@ namespace hgraph
         const auto &ops = data.ops();
         if (!ops.delta_has_effect_impl(out, delta)) { return; }
         ops.apply_delta_impl(out, delta);
+    }
+
+    bool delta_conflicts(const TSOutputView &out, const ValueView &delta)
+    {
+        if (!out.data_view().valid()) throw std::logic_error("delta_conflicts requires a canonical output type record");
+        if (!delta.has_value()) { return false; }
+        const auto &schema = *out.schema();
+        switch (schema.kind)
+        {
+            case TSTypeKind::TSW:
+                return ts_data_detail::window_delta_writes(schema, delta) &&
+                       !out.as_window().begin_mutation(out.evaluation_time()).can_push();
+
+            case TSTypeKind::TSD: {
+                // A TS child is written whole, so its retained slot cannot leak.
+                if (schema.element_ts()->kind == TSTypeKind::TS) { return false; }
+                const auto dict_out = out.as_dict();
+                const auto dict     = dict_out.data_view();
+                const auto modified = delta.as_bundle().at(tsd_delta_modified).as_map();
+                for (const auto &[key, child_delta] : modified)
+                {
+                    const auto slot = dict.find_stored_slot(key);
+                    if (slot == TS_DATA_NO_CHILD_ID) { continue; }
+                    if (!dict.slot_live(slot))
+                    {
+                        if (dict_out.slot_removed(slot)) { return true; }
+                    }
+                    else if (delta_conflicts(dict_out.at_slot(slot), child_delta)) { return true; }
+                }
+                return false;
+            }
+
+            case TSTypeKind::TSL: {
+                const auto                       list = out.as_list();
+                const ts_data_detail::ListPatch patch{delta, list};
+                const auto live = list.size();
+                // A list grows to a given size, or to reach a position it sets.
+                bool grows = patch.size && *patch.size > live;
+                if (patch.modified)
+                {
+                    for (auto [key, child_delta] : *patch.modified)
+                    {
+                        const auto index = key.checked_as<Int>();
+                        if (index < 0) { continue; }  // apply_delta reports it
+                        if (static_cast<std::size_t>(index) >= live) { grows = true; }
+                        else if (delta_conflicts(list.at(static_cast<std::size_t>(index)), child_delta)) { return true; }
+                    }
+                }
+                return grows && ts_data_detail::has_truncated_tail(list, out.evaluation_time());
+            }
+
+            case TSTypeKind::TSB: {
+                const auto bundle_out = out.as_bundle();
+                const auto bundle     = delta.as_bundle();
+                for (std::size_t index = 0; index < bundle.size(); ++index)
+                {
+                    if (bundle.element_valid(index) && delta_conflicts(bundle_out.at(index), bundle.at(index)))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            default: return false;
+        }
     }
 
     void apply_observed_delta(const TSOutputView &out, const ValueView &delta)

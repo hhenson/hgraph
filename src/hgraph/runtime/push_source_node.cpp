@@ -23,14 +23,18 @@ namespace hgraph
 {
     namespace detail
     {
-        const DateTime push_conflation_time{MIN_ST};
-
         struct PushSourceSendResult
         {
             bool accepted{false};
             bool wake_required{false};
         };
 
+        /**
+         * Both send operations take the value by reference. An accepted value is
+         * moved out; a refused one stays with the caller, which destroys it after
+         * the active call has ended. Copying or destroying a payload can enter
+         * Python, and graph stop waits for active calls while holding the GIL.
+         */
         struct PushSourcePolicyOps
         {
             const MemoryUtils::StoragePlan *storage_plan{nullptr};
@@ -42,9 +46,9 @@ namespace hgraph
                                const TSValueTypeMetaData &output_schema) = nullptr;
             void (*stop_impl)(const void *context, void *storage) = nullptr;
             PushSourceSendResult (*try_send_impl)(const void *context, void *storage,
-                                                  Value value) = nullptr;
+                                                  Value &value) = nullptr;
             PushSourceSendResult (*send_blocking_impl)(const void *context, void *storage,
-                                                       Value value) = nullptr;
+                                                       Value &value) = nullptr;
             bool (*emit_next_impl)(const void *context, void *storage,
                                    const TSOutputView &output) = nullptr;
             std::size_t (*pending_items_impl)(const void *context,
@@ -58,8 +62,8 @@ namespace hgraph
             bool (*valid_impl)(const void *control) noexcept = nullptr;
             const TypeRealizationSnapshot *(*type_realization_impl)(
                 const void *control) noexcept = nullptr;
-            bool (*try_send_impl)(void *control, Value value) = nullptr;
-            bool (*send_blocking_impl)(void *control, Value value) = nullptr;
+            bool (*try_send_impl)(void *control, Value &value) = nullptr;
+            bool (*send_blocking_impl)(void *control, Value &value) = nullptr;
         };
 
         struct PushSourceQueuePop
@@ -95,13 +99,26 @@ namespace hgraph
             return context.sender_schema == &value || context.authored_schema == &value;
         }
 
+        void validate_push_value(const PushSourcePolicyContext &context, const Value &value)
+        {
+            if (!value.has_value())
+            {
+                throw std::invalid_argument("PushSourceSender requires a live value payload");
+            }
+            if (context.sender_schema == nullptr ||
+                !push_value_schema_acceptable(context, *value.schema()))
+            {
+                throw std::invalid_argument("PushSourceSender value schema does not "
+                                            "match the push-source sender schema");
+            }
+        }
+
         struct QueuePolicyStorage
         {
             void start(const PushSourcePolicyContext &context,
                        const TSValueTypeMetaData *burst_output_schema = nullptr)
             {
                 std::lock_guard lock{mutex};
-                values.clear();
                 max_pending          = context.max_pending;
                 burst_element_binding = {};
                 burst_value_binding   = {};
@@ -121,23 +138,24 @@ namespace hgraph
                 {
                     std::lock_guard lock{mutex};
                     accepting = false;
-                    values.clear();
+                    discarded.swap(values);
                     burst_element_binding = {};
                     burst_value_binding = {};
                     consumer_thread = {};
                 }
                 capacity_available.notify_all();
+                discarded.clear();
             }
 
             [[nodiscard]] PushSourceSendResult try_send(
-                const PushSourcePolicyContext &context, Value value)
+                const PushSourcePolicyContext &context, Value &value)
             {
                 std::lock_guard lock{mutex};
                 if (!accepting)
                 {
                     return {};
                 }
-                validate(context, value);
+                validate_push_value(context, value);
                 if (full())
                 {
                     return {};
@@ -149,14 +167,14 @@ namespace hgraph
             }
 
             [[nodiscard]] PushSourceSendResult send_blocking(
-                const PushSourcePolicyContext &context, Value value)
+                const PushSourcePolicyContext &context, Value &value)
             {
                 std::unique_lock lock{mutex};
                 if (!accepting)
                 {
                     return {};
                 }
-                validate(context, value);
+                validate_push_value(context, value);
                 if (full() && consumer_thread == std::this_thread::get_id())
                 {
                     throw std::logic_error("PushSourceSender::send_blocking cannot wait on "
@@ -242,24 +260,13 @@ namespace hgraph
                 return max_pending != 0 && values.size() >= max_pending;
             }
 
-            static void validate(const PushSourcePolicyContext &context, const Value &value)
-            {
-                if (!value.has_value())
-                {
-                    throw std::invalid_argument("PushSourceSender requires a live value payload");
-                }
-                const auto &value_schema = *value.schema();
-                if (context.sender_schema == nullptr ||
-                    !push_value_schema_acceptable(context, value_schema))
-                {
-                    throw std::invalid_argument("PushSourceSender value schema does not "
-                                                "match the push-source sender schema");
-                }
-            }
-
             mutable std::mutex      mutex{};
             std::condition_variable capacity_available{};
             std::deque<Value>       values{};
+            // Values stop destroys after unlocking. A member, because making a
+            // deque can allocate, and stop must not throw before it has refused
+            // new sends and woken the blocked ones. Otherwise always empty.
+            std::deque<Value>       discarded{};
             ValueTypeRef            burst_element_binding{};
             ValueTypeRef            burst_value_binding{};
             std::size_t             max_pending{0};
@@ -267,92 +274,115 @@ namespace hgraph
             bool                    accepting{false};
         };
 
+        /**
+         * Deltas sent since the last cycle, merged when the graph evaluates.
+         *
+         * The merge target is the source's own output: it already holds every
+         * change emitted so far, and only the graph thread may read or write it.
+         * A sender therefore only moves its delta in here. The mutex never covers
+         * a payload copy, comparison or destruction, because those can enter
+         * Python while the graph thread holds the GIL and wants the mutex.
+         */
         struct ConflatingPolicyStorage
         {
             void start(const TSValueTypeMetaData &schema)
             {
                 std::lock_guard lock{mutex};
-                output_schema = &schema;
-                accumulator = TSOutput{schema};
-                accepting = true;
-                pending = false;
-                next_mutation_time = MIN_ST;
+                latest_only = schema.kind == TSTypeKind::TS;
+                accepting   = true;
             }
 
             void stop()
             {
-                std::lock_guard lock{mutex};
-                accepting = false;
-                pending = false;
-                accumulator = TSOutput{};
-                output_schema = nullptr;
-                next_mutation_time = MIN_ST;
+                {
+                    std::lock_guard lock{mutex};
+                    accepting = false;
+                    batch.swap(pending);
+                }
+                batch.clear();
             }
 
             [[nodiscard]] PushSourceSendResult try_send(
-                const PushSourcePolicyContext &context, Value value)
+                const PushSourcePolicyContext &context, Value &value)
             {
                 std::lock_guard lock{mutex};
                 if (!accepting)
                 {
                     return {};
                 }
-                if (!value.has_value())
-                {
-                    throw std::invalid_argument("PushSourceSender requires a live value payload");
-                }
-                const auto &value_schema = *value.schema();
-                if (context.sender_schema == nullptr ||
-                    !push_value_schema_acceptable(context, value_schema))
-                {
-                    throw std::invalid_argument("PushSourceSender value schema does not "
-                                                "match the push-source sender schema");
-                }
+                validate_push_value(context, value);
 
-                const DateTime mutation_time = next_mutation_time;
-                next_mutation_time += MIN_TD;
-                const bool was_pending = pending;
-                apply_delta(accumulator.view(mutation_time), value.view());
-                pending = pending || accumulator.view(mutation_time).modified();
-                return {
-                    .accepted = true,
-                    .wake_required = pending && !was_pending,
-                };
+                const bool was_empty = pending.empty();
+                if (latest_only && !was_empty)
+                {
+                    // A TS delta is its whole value. The one it replaces goes
+                    // back to the caller, which destroys it.
+                    std::swap(pending.front(), value);
+                }
+                else
+                {
+                    pending.push_back(std::move(value));
+                }
+                return {.accepted = true, .wake_required = was_empty};
             }
 
             [[nodiscard]] PushSourceSendResult send_blocking(
-                const PushSourcePolicyContext &context, Value value)
+                const PushSourcePolicyContext &context, Value &value)
             {
-                return try_send(context, std::move(value));
+                return try_send(context, value);
             }
 
-            [[nodiscard]] std::optional<TSOutput> take_accumulated()
+            /** Apply pending deltas in order until one conflicts with a change
+             * already made this cycle. Returns true when any are left. */
+            [[nodiscard]] bool emit_next(const TSOutputView &output)
             {
-                std::lock_guard lock{mutex};
-                if (!pending)
+                // Whatever a failed merge leaves here is dropped with the run.
+                auto drop_batch = UnwindCleanupGuard([this] { batch.clear(); });
                 {
-                    return std::nullopt;
+                    std::lock_guard lock{mutex};
+                    batch.swap(pending);
                 }
-
-                std::optional<TSOutput> result{std::move(accumulator)};
-                accumulator = TSOutput{*output_schema};
-                pending = false;
-                next_mutation_time = MIN_ST;
-                return result;
+                while (!batch.empty())
+                {
+                    if (delta_conflicts(output, batch.front().view()))
+                    {
+                        put_back();
+                        return true;
+                    }
+                    apply_delta(output, batch.front().view());
+                    batch.pop_front();
+                }
+                return false;
             }
 
             [[nodiscard]] std::size_t pending_items() const noexcept
             {
                 std::lock_guard lock{mutex};
-                return pending ? 1U : 0U;
+                return pending.size();
             }
 
-            mutable std::mutex          mutex{};
-            TSOutput                    accumulator{};
-            const TSValueTypeMetaData  *output_schema{nullptr};
-            DateTime                    next_mutation_time{MIN_ST};
-            bool                        accepting{false};
-            bool                        pending{false};
+          private:
+            /** Return unapplied deltas to the front, ahead of later arrivals.
+             * Moves only the arrivals, so draining n deltas stays linear. */
+            void put_back()
+            {
+                {
+                    std::lock_guard lock{mutex};
+                    for (Value &arrival : pending) { batch.push_back(std::move(arrival)); }
+                    pending.swap(batch);
+                }
+                batch.clear();  // only moved-from arrivals are left
+            }
+
+            mutable std::mutex mutex{};
+            std::deque<Value>  pending{};
+            // The deltas being merged or discarded, outside the lock. Used only
+            // by the graph thread and empty between its calls. A member, because
+            // making a deque can allocate, and stop must not throw before it has
+            // refused new sends.
+            std::deque<Value>  batch{};
+            bool               latest_only{false};
+            bool               accepting{false};
         };
 
         /** Shared lifetime boundary between retained producer handles and the
@@ -383,7 +413,7 @@ namespace hgraph
                 return !closing_ && storage_ != nullptr ? type_realization_ : nullptr;
             }
 
-            [[nodiscard]] bool try_send(Value value)
+            [[nodiscard]] bool try_send(Value &value)
             {
                 if (!enter())
                 {
@@ -396,7 +426,7 @@ namespace hgraph
                 }
 
                 const PushSourceSendResult result =
-                    policy_.ops_->try_send_impl(policy_.context_, storage_, std::move(value));
+                    policy_.ops_->try_send_impl(policy_.context_, storage_, value);
                 if (result.accepted && result.wake_required)
                 {
                     push_engine_.mark_push_update_pending();
@@ -404,7 +434,7 @@ namespace hgraph
                 return result.accepted;
             }
 
-            [[nodiscard]] bool send_blocking(Value value)
+            [[nodiscard]] bool send_blocking(Value &value)
             {
                 if (!enter())
                 {
@@ -417,7 +447,7 @@ namespace hgraph
                 }
 
                 const PushSourceSendResult result =
-                    policy_.ops_->send_blocking_impl(policy_.context_, storage_, std::move(value));
+                    policy_.ops_->send_blocking_impl(policy_.context_, storage_, value);
                 if (!result.accepted)
                 {
                     return false;
@@ -512,13 +542,13 @@ namespace hgraph
         }
 
         [[nodiscard]] detail::PushSourceSendResult default_policy_try_send(
-            const void *, void *, Value)
+            const void *, void *, Value &)
         {
             throw_unconfigured_policy();
         }
 
         [[nodiscard]] detail::PushSourceSendResult default_policy_send_blocking(
-            const void *, void *, Value)
+            const void *, void *, Value &)
         {
             throw_unconfigured_policy();
         }
@@ -561,7 +591,7 @@ namespace hgraph
             return nullptr;
         }
 
-        [[nodiscard]] bool stopped_sender_send(void *, Value)
+        [[nodiscard]] bool stopped_sender_send(void *, Value &)
         {
             return false;
         }
@@ -589,16 +619,16 @@ namespace hgraph
                 ->type_realization();
         }
 
-        [[nodiscard]] bool active_sender_try_send(void *control, Value value)
+        [[nodiscard]] bool active_sender_try_send(void *control, Value &value)
         {
             return static_cast<detail::PushSourceSenderControl *>(control)
-                ->try_send(std::move(value));
+                ->try_send(value);
         }
 
-        [[nodiscard]] bool active_sender_send_blocking(void *control, Value value)
+        [[nodiscard]] bool active_sender_send_blocking(void *control, Value &value)
         {
             return static_cast<detail::PushSourceSenderControl *>(control)
-                ->send_blocking(std::move(value));
+                ->send_blocking(value);
         }
 
         [[nodiscard]] const detail::PushSourceSenderOps &active_sender_ops() noexcept
@@ -678,17 +708,17 @@ namespace hgraph
         }
 
         [[nodiscard]] detail::PushSourceSendResult queue_policy_try_send(
-            const void *context, void *storage, Value value)
+            const void *context, void *storage, Value &value)
         {
             return MemoryUtils::cast<detail::QueuePolicyStorage>(storage)->try_send(
-                policy_context(context), std::move(value));
+                policy_context(context), value);
         }
 
         [[nodiscard]] detail::PushSourceSendResult queue_policy_send_blocking(
-            const void *context, void *storage, Value value)
+            const void *context, void *storage, Value &value)
         {
             return MemoryUtils::cast<detail::QueuePolicyStorage>(storage)->send_blocking(
-                policy_context(context), std::move(value));
+                policy_context(context), value);
         }
 
         [[nodiscard]] bool queue_policy_emit_next(
@@ -736,30 +766,23 @@ namespace hgraph
         }
 
         [[nodiscard]] detail::PushSourceSendResult conflating_policy_try_send(
-            const void *context, void *storage, Value value)
+            const void *context, void *storage, Value &value)
         {
             return MemoryUtils::cast<detail::ConflatingPolicyStorage>(storage)->try_send(
-                policy_context(context), std::move(value));
+                policy_context(context), value);
         }
 
         [[nodiscard]] detail::PushSourceSendResult conflating_policy_send_blocking(
-            const void *context, void *storage, Value value)
+            const void *context, void *storage, Value &value)
         {
             return MemoryUtils::cast<detail::ConflatingPolicyStorage>(storage)->send_blocking(
-                policy_context(context), std::move(value));
+                policy_context(context), value);
         }
 
         [[nodiscard]] bool conflating_policy_emit_next(
             const void *, void *storage, const TSOutputView &output)
         {
-            auto accumulated = MemoryUtils::cast<detail::ConflatingPolicyStorage>(storage)->take_accumulated();
-            if (!accumulated.has_value())
-            {
-                return false;
-            }
-
-            apply_current_value(output, accumulated->view(detail::push_conflation_time).value());
-            return false;
+            return MemoryUtils::cast<detail::ConflatingPolicyStorage>(storage)->emit_next(output);
         }
 
         [[nodiscard]] std::size_t conflating_policy_pending_items(
@@ -1061,12 +1084,12 @@ namespace hgraph
 
     bool PushSourceSender::try_send(Value value) const
     {
-        return ops_->try_send_impl(control_.get(), std::move(value));
+        return ops_->try_send_impl(control_.get(), value);
     }
 
     bool PushSourceSender::send_blocking(Value value) const
     {
-        return ops_->send_blocking_impl(control_.get(), std::move(value));
+        return ops_->send_blocking_impl(control_.get(), value);
     }
 
     PushSourcePolicy make_push_source_policy(PushSourcePolicyKind kind,

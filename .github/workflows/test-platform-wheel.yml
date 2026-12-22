@@ -13,6 +13,11 @@ on:
         type: string
         default: combined
 
+      run-integration:
+        description: Also run the integration tier of the core Python suite.
+        type: boolean
+        default: false
+
 permissions:
   actions: read
   contents: read
@@ -125,7 +130,10 @@ jobs:
       - name: Confirm installed distribution
         run: uv run --no-sync --no-build python -c "import importlib.metadata as m; import _hgraph; print(m.version('hgraph'), _hgraph.__file__)"
       - name: Run Python compatibility suite
-        run: uv run --no-sync --no-build python -m pytest python/tests -q -m "not wip"
+        run: uv run --no-sync --no-build python -m pytest python/tests -q -m "not wip and not integration"
+      - name: Run Python integration tier
+        if: inputs.run-integration && matrix.python-version == '3.12'
+        run: uv run --no-sync --no-build python -m pytest python/tests -q -m integration
       - name: Run extension suites together
         if: inputs.suite != 'core'
         run: >-

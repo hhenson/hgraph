@@ -1,6 +1,8 @@
 """Packaging contract checks for the optional Python bridge."""
 
 import re
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -350,7 +352,7 @@ def test_release_workflow_targets_supported_platforms():
     assert '- "3.14"' in test_workflow
     # All extension suites share one interpreter so duplicate test basenames
     # and cross-extension lifecycle contamination are exercised in CI.
-    assert test_workflow.count("uv run --no-sync --no-build") == 5
+    assert test_workflow.count("uv run --no-sync --no-build") == 6
 
 
 def test_platform_wheel_builds_use_stable_cacheable_paths():
@@ -372,6 +374,38 @@ def test_platform_wheel_builds_use_stable_cacheable_paths():
         assert platform_workflow.index(dependency) < platform_workflow.index(
             "Build stable ABI wheel"
         )
+
+
+def test_core_integration_tier_is_path_gated_and_excluded_from_the_wheel_matrix():
+    test_workflow = (
+        ROOT / ".github/workflows/test-platform-wheel.yml"
+    ).read_text()
+    release_workflow = (ROOT / ".github/workflows/release-wheels.yml").read_text()
+
+    assert (
+        'python -m pytest python/tests -q -m "not wip and not integration"\n'
+    ) in test_workflow
+    assert "python -m pytest python/tests -q -m integration\n" in test_workflow
+    assert "--tier core" in workflow_job(release_workflow, "validate-release")
+    for platform in ("windows", "macos", "linux"):
+        assert (
+            "run-integration: ${{ needs.validate-release.outputs."
+            "run-core-integration == 'true' }}"
+        ) in workflow_job(release_workflow, f"test-{platform}-wheel")
+
+    def runs(path):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/ci_path_gate.py"), "--tier", "core", "--stdin"],
+            input=path + "\n", capture_output=True, text=True, check=True,
+        )
+        return result.stdout.strip() == "true"
+
+    assert runs("src/hgraph/runtime/push_source_node.cpp")
+    assert runs("src/hgraph/python/bridge_state.cpp")
+    assert runs("python/value_conversion.cpp")
+    assert runs("python/tests/test_push_source_queues.py")
+    assert not runs("docs/source/index.rst")
+    assert not runs("extensions/web/src/client.cpp")
 
 
 def test_platform_wheel_tests_start_after_only_their_matching_build():

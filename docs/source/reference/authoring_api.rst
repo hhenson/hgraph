@@ -139,8 +139,10 @@ Authoring decorators
    :param label: Diagnostic label used in the wired graph.
    :param deprecated: ``True`` or a message string to emit a deprecation
        warning when the source is wired.
-   :param conflate: Merge pending deltas into one current-state update when
-       producers run ahead of graph evaluation.
+   :param conflate: Merge pending deltas into the state already emitted when
+       producers run ahead of graph evaluation. A delta that cannot share a
+       cycle with an earlier one, such as a second ``TSW`` sample, waits for
+       the next cycle.
    :param burst: Deliver all scalar values pending at evaluation as one
        homogeneous tuple. The output must be ``TS[tuple[SCALAR, ...]]``;
        sender calls accept one ``SCALAR`` at a time.

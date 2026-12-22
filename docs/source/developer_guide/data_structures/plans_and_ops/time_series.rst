@@ -1255,6 +1255,13 @@ delta bits, the collection remains modified at that evaluation time:
 touching a collection is enough to publish validity, including valid
 empty ``TSS`` / ``TSD`` values.
 
+Netting covers membership, not the state of a retained child. Re-adding a
+removed ``TSD`` key, or growing a ``TSL`` truncated in the same cycle, brings the
+old child back with its values, so a sparse delta would leave stale fields set.
+A caller that applies several deltas in one cycle asks ``delta_conflicts`` first
+and leaves such a delta, or a second ``TSW`` change, for the next cycle. The
+conflating push source does this (:doc:`../../../rfc/rfc_0027_bounded_push_source_queues`).
+
 Sequential netting is distinct from a single canonical set delta: a
 delta's ``added`` and ``removed`` lists MUST be disjoint (ruling
 2026-07-28) — an element listed in both is **incorrect data**, not a

@@ -1415,6 +1415,81 @@ TEST_CASE("ts_delta: reconciling held window history keeps source times") {
   CHECK(result.time_at(0) == next);
 }
 
+TEST_CASE("ts_delta: a growing list truncated this cycle cannot grow back until the next") {
+  using Growing = TSL<TS<Int>>;
+  TSOutput output{schema_descriptor<Growing>::ts_meta()};
+  apply_delta(output.view(MIN_ST), dynamic_list_delta<TS<Int>>({{0, 1}, {1, 2}, {2, 3}}, {}, 3).view());
+
+  const auto shrink = dynamic_list_delta<TS<Int>>({}, {}, 1);
+  const auto edit = dynamic_list_delta<TS<Int>>({{0, 7}});
+  const auto grow = dynamic_list_delta<TS<Int>>({{2, 9}}, {}, 3);
+  auto now = output.view(MIN_ST + MIN_TD);
+  CHECK_FALSE(delta_conflicts(now, shrink.view()));
+  apply_delta(now, shrink.view());
+  CHECK_FALSE(delta_conflicts(now, edit.view()));
+  CHECK(delta_conflicts(now, grow.view()));
+
+  auto next = output.view(MIN_ST + 2 * MIN_TD);
+  CHECK_FALSE(delta_conflicts(next, grow.view()));
+  apply_delta(next, grow.view());
+  const auto list = next.as_list();
+  REQUIRE(list.size() == 3);
+  CHECK_FALSE(list.at(1).valid());
+}
+
+TEST_CASE("ts_delta: any growth into a tail truncated this cycle conflicts") {
+  using Growing = TSL<TS<Int>>;
+  const auto shrink = dynamic_list_delta<TS<Int>>({}, {}, 1);
+  const auto now_time = MIN_ST + MIN_TD;
+  TSOutput output{schema_descriptor<Growing>::ts_meta()};
+
+  SECTION("a position past the end grows the list without a size") {
+    apply_delta(output.view(MIN_ST), dynamic_list_delta<TS<Int>>({{0, 1}, {1, 2}, {2, 3}}, {}, 3).view());
+    auto now = output.view(now_time);
+    apply_delta(now, shrink.view());
+    CHECK(delta_conflicts(now, dynamic_list_delta<TS<Int>>({{2, 9}}).view()));
+  }
+
+  SECTION("the list ends the truncation at the length it started the cycle with") {
+    apply_delta(output.view(MIN_ST), dynamic_list_delta<TS<Int>>({{0, 1}}, {}, 1).view());
+    auto now = output.view(now_time);
+    const auto grow = dynamic_list_delta<TS<Int>>({{1, 2}}, {}, 3);
+    CHECK_FALSE(delta_conflicts(now, grow.view()));
+    apply_delta(now, grow.view());
+    apply_delta(now, shrink.view());
+    CHECK(delta_conflicts(now, dynamic_list_delta<TS<Int>>({{2, 9}}, {}, 3).view()));
+    CHECK_FALSE(delta_conflicts(now, dynamic_list_delta<TS<Int>>({{0, 9}}).view()));
+  }
+
+  auto next = output.view(now_time + MIN_TD);
+  const auto regrow = dynamic_list_delta<TS<Int>>({{2, 9}});
+  CHECK_FALSE(delta_conflicts(next, regrow.view()));
+  apply_delta(next, regrow.view());
+  const auto list = next.as_list();
+  REQUIRE(list.size() == 3);
+  CHECK_FALSE(list.at(1).valid());
+}
+
+TEST_CASE("ts_delta: asking an unbound output about conflicts is reported") {
+  CHECK_THROWS_AS(delta_conflicts(TSOutputView{}, Value{Int{1}}.view()), std::logic_error);
+}
+
+TEST_CASE("ts_delta: a delta conflicts through nested keys only where a window already ticked") {
+  using Books = TSD<Int, TSD<Int, TSW<Int, 3, 1>>>;
+  const auto sample = [](Int outer, Int inner, Int value) {
+    using Inner = TSD<Int, TSW<Int, 3, 1>>;
+    return dict_delta<Int, Inner>({{outer, dict_delta<Int, TSW<Int, 3, 1>>({{inner, window_delta<Int>(value)}})}});
+  };
+  TSOutput output{schema_descriptor<Books>::ts_meta()};
+  auto now = output.view(MIN_ST);
+  CHECK_FALSE(delta_conflicts(now, sample(1, 1, 5).view()));
+  apply_delta(now, sample(1, 1, 5).view());
+  CHECK(delta_conflicts(now, sample(1, 1, 6).view()));
+  CHECK_FALSE(delta_conflicts(now, sample(1, 2, 6).view()));
+  CHECK_FALSE(delta_conflicts(now, sample(2, 1, 6).view()));
+  CHECK_FALSE(delta_conflicts(output.view(MIN_ST + MIN_TD), sample(1, 1, 6).view()));
+}
+
 TEST_CASE("ts_delta: capture/apply round-trip a SIGNAL tick delta") {
   (void)TypeRegistry::instance().register_scalar<bool>("bool");
   const std::vector<std::optional<Value>> deltas{Value{true}, Value{true},

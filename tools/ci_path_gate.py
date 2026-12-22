@@ -23,6 +23,23 @@ _REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 TIER_PATTERNS: dict[str, tuple[str, ...]] = {
+    # The integration-marked cases of the core Python suite.
+    "core": (
+        "include/hgraph/python/**",
+        "include/hgraph/runtime/**",
+        "include/hgraph/types/**",
+        "python/*.cpp",
+        "python/*.h",
+        "python/hgraph/_wiring/**",
+        "python/tests/test_push_source_queues.py",
+        "src/hgraph/python/**",
+        "src/hgraph/runtime/**",
+        "src/hgraph/types/**",
+        "pyproject.toml",
+        "tools/ci_path_gate.py",
+        ".github/workflows/release-wheels.yml",
+        ".github/workflows/test-platform-wheel.yml",
+    ),
     "kafka": (
         "extensions/kafka/**",
         "include/hgraph/runtime/**",
