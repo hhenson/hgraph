@@ -1557,6 +1557,7 @@ namespace hgraph::stdlib
             if (!start_modified && !delay.modified() && !scheduled) { return; }
             // The alarms are untagged: a new delay replaces the pending one too.
             if (start_modified || delay.modified()) { scheduler.reset(); }
+            require_positive(delay.value(), "delay");
 
             if (start != nullptr && start->valid())
             {

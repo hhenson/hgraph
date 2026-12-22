@@ -51,7 +51,8 @@ from hgraph import (
     WindowSize,
     Array,
     ts_schema,
-    WINDOW_SIZE, WINDOW_SIZE_MIN, set_delta, Frame
+    WINDOW_SIZE, WINDOW_SIZE_MIN, set_delta, Frame,
+    NodeError, exception_time_series,
 )
 from hgraph.stream import combine_status_messages
 from hgraph.stream.stream import register_status_message_pattern
@@ -595,6 +596,26 @@ def test_schedule_ts_with_start():
                None,
                True,
            ]
+
+
+@pytest.mark.parametrize("with_start", [False, True])
+@pytest.mark.parametrize(
+    "delays",
+    [[MIN_TD * 0], [MIN_TD * -5], [MIN_TD * 5, None, MIN_TD * 0]],
+    ids=["zero", "negative", "zero-with-a-pending-alarm"],
+)
+def test_schedule_rejects_a_delay_that_is_not_positive(delays, with_start):
+    @compute_node
+    def message(error: TS[NodeError]) -> TS[str]:
+        return error.value.error_msg
+
+    @graph
+    def g(delay: TS[timedelta], start: TS[datetime]) -> TS[str]:
+        ticks = schedule(delay, start=start, max_ticks=3) if with_start else schedule(delay, max_ticks=3)
+        return message(exception_time_series(ticks))
+
+    # One error, at the bad tick: it also replaces the pending alarm (#2292).
+    assert eval_node(g, delays, [MIN_ST]) == [None] * (len(delays) - 1) + ["delay must be positive"]
 
 
 @pytest.mark.parametrize(
