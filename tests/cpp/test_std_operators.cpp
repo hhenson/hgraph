@@ -5204,6 +5204,33 @@ TEST_CASE("std operators: stream operators cover sampling filtering slicing and 
                                set_delta<Int>({}, {1}), none));
 }
 
+// hgraph#2290: opposing changes to one element inside a throttle window.
+TEST_CASE("std operators: throttle keeps the last of several opposing set changes in one window")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    const auto throttled = [](std::vector<std::optional<Value>> ticks) {
+        return eval_node<stdlib::throttle, TSS<Int>>(ticks, values<TimeDelta>(MIN_TD * 5));
+    };
+    const auto first = set_delta<Int>({1, 2}, {});
+    const auto add   = set_delta<Int>({1}, {});
+    const auto drop  = set_delta<Int>({}, {1});
+
+    // 1 is published, then removed, added and removed again: the removal wins.
+    CHECK_OUTPUT(throttled(values<Value>(first, drop, add, drop, none, none)),
+                 values<Value>(first, none, none, none, none, drop));
+    CHECK_OUTPUT(throttled(values<Value>(first, drop, add, set_delta<Int>({3}, {1}), none, none)),
+                 values<Value>(first, none, none, none, none, set_delta<Int>({3}, {1})));
+    // The mirror case: 1 is not published, and the last change adds it.
+    CHECK_OUTPUT(throttled(values<Value>(set_delta<Int>({2}, {}), add, drop, add, none, none)),
+                 values<Value>(set_delta<Int>({2}, {}), none, none, none, none, add));
+    // A window that cancels out publishes nothing and opens no new window, so
+    // the next change is published at once.
+    CHECK_OUTPUT(throttled(values<Value>(first, drop, add, none, none, none, none, set_delta<Int>({9}, {}))),
+                 values<Value>(first, none, none, none, none, none, none, set_delta<Int>({9}, {})));
+}
+
 TEST_CASE("std operators: TSB proxy lag preserves sparse field deltas")
 {
     stdlib::register_standard_operators();
