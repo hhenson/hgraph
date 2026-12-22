@@ -42,6 +42,11 @@ class DataCatalogueEntry(CompoundScalar, Generic[DATA_STORE]):
     store: DATA_STORE
 
 
+def entry_key(dataset: str, store):
+    """The identity ``DataCatalogue.add_entry`` keeps unique."""
+    return dataset, type(store)
+
+
 class DataCatalogue(_published_in_global_state):
     _STATE_KEY = ":adaptors:data_catalogue:catalogue"
     _MISSING = object()
@@ -61,7 +66,7 @@ class DataCatalogue(_published_in_global_state):
         return catalogue
 
     def add_entry(self, entry: DataCatalogueEntry):
-        dataset_key = (entry.dataset, type(entry.store))
+        dataset_key = entry_key(entry.dataset, entry.store)
         previous = self.dataset_map.get(dataset_key)
         if previous is not None:
             raise ValueError(
@@ -106,7 +111,9 @@ class DataCatalogue(_published_in_global_state):
             if all(checks.values()):
                 matches.append((entry, frozendict(options)))
             else:
-                scope_checks[entry.store.source_path if isinstance(entry.store, DataSource) else entry.store.sink_path] = checks
+                path = entry.store.source_path if isinstance(entry.store, DataSource) else entry.store.sink_path
+                # Stores of different types can share a path.
+                scope_checks[path, type(entry.store)] = checks
         if matches:
             return matches
         raise ValueError(

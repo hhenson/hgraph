@@ -44,26 +44,31 @@ namespace hgraph::analytics::detail
                 const TSInputView &bundle = ts;
                 const std::size_t  count  = bundle.schema()->field_count();
 
-                Float total = 0.0;
+                Float       total       = 0.0;
+                std::size_t valid_count = 0;
                 for (std::size_t index = 0; index < count; ++index)
                 {
-                    total += static_cast<Float>(
-                        bundle.indexed_child_at(index).value().checked_as<T>());
+                    auto child = bundle.indexed_child_at(index);
+                    if (!child.valid()) { continue; }
+                    total += static_cast<Float>(child.value().checked_as<T>());
+                    ++valid_count;
                 }
+                if (valid_count == 0) { return; }
 
                 // A two-pass sample variance (ddof=1) matches the migrated
                 // collection contract and avoids a cancellation-prone sum of
-                // squares. Homogeneous TSB schemas cannot be empty.
-                const Float mean = total / static_cast<Float>(count);
+                // squares.
+                const Float mean = total / static_cast<Float>(valid_count);
                 Float       squared_deviation = 0.0;
                 for (std::size_t index = 0; index < count; ++index)
                 {
-                    const auto value =
-                        static_cast<Float>(bundle.indexed_child_at(index).value().checked_as<T>());
+                    auto child = bundle.indexed_child_at(index);
+                    if (!child.valid()) { continue; }
+                    const auto value = static_cast<Float>(child.value().checked_as<T>());
                     squared_deviation += (value - mean) * (value - mean);
                 }
                 const Float variance =
-                    count > 1 ? squared_deviation / static_cast<Float>(count - 1) : 0.0;
+                    valid_count > 1 ? squared_deviation / static_cast<Float>(valid_count - 1) : 0.0;
                 auto mutation = erased.data_view().begin_mutation(erased.evaluation_time());
                 static_cast<void>(mutation.move_value_from(Value{variance}));
             }

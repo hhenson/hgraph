@@ -160,6 +160,9 @@ namespace hgraph::ts_data_seams
     // The instantiations live in proxy.cpp (one per surface value).
     template <SetSurface Surface>
     [[nodiscard]] Range<ValueView> proxy_keys(const void *context, const void *memory);
+    /** The key set's own surfaces: keys that joined or left, with or without a value. */
+    template <SetSurface Surface>
+    [[nodiscard]] Range<ValueView> proxy_membership_keys(const void *context, const void *memory);
     template <SetSurface Surface>
     [[nodiscard]] bool proxy_slot_in_set_surface(const void *context, const void *memory, std::size_t slot);
     template <ProxyMapSurface Surface>

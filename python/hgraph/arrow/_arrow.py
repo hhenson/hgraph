@@ -29,6 +29,7 @@ from .._wiring import (WiringPort, _current_wiring, _GraphFn, _Generator,
                        _OperatorFunction, _PyNode, _infer_ts_type,
                        _simplify_delta, _unwrap, _wiring_stack, compute_node,
                        wire)
+from .._wiring._core import _TopLevelWiring
 
 __all__ = (
     "arrow",
@@ -431,9 +432,10 @@ class _EvalArrowInput:
         # otherwise TS[Base] is realized before client-defined leaf classes
         # are registered and replay silently reconstructs every leaf as Base.
         _finalize_compound_scalar_types()
-        w = _hgraph.Wiring()
-        _wiring_stack.append(w)
+        top_level = _TopLevelWiring()
         try:
+            w = _hgraph.Wiring()
+            top_level.push(w)
             global _REPLAY_COUNTER
             _REPLAY_COUNTER = 0
             values = _build_inputs(self.first, self.second, self.type_map)
@@ -446,9 +448,9 @@ class _EvalArrowInput:
                 w.wire("__harness_record", (_unwrap(out), "arrow::out"),
                        {"sparse": True})
             _finalize_compound_scalar_types()
-            run = w.run()
+            run = w.run(_on_prepared=top_level.end)
         finally:
-            _wiring_stack.pop()
+            top_level.end()
         if out is None:
             return []
         return [

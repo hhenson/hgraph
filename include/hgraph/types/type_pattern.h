@@ -96,6 +96,7 @@ namespace hgraph
         const ValueTypeMetaData *(*project_value)(const TSValueTypeMetaData *){nullptr};
         std::optional<std::size_t> list_size{}; ///< absent: dynamic list, present: exact extent (including zero).
         bool                       optional_metadata{false}; ///< ``Frame``: the metadata (``children[1]``) may be absent.
+        bool                       tuples_only{false}; ///< a tuple kind that takes no array or list, which share its value kind.
 
         [[nodiscard]] static ScalarPattern var(std::string name,
                                                std::vector<const ValueTypeMetaData *> constraints = {},
@@ -489,6 +490,14 @@ namespace hgraph
         TypePattern pattern,
         const std::unordered_map<std::string, DimensionPattern> &replacements);
 
+    /** Replace whole time-series variables, including those inside a projection. */
+    [[nodiscard]] HGRAPH_EXPORT ScalarPattern substitute_ts_patterns(
+        ScalarPattern pattern,
+        const std::unordered_map<std::string, TypePattern> &replacements);
+    [[nodiscard]] HGRAPH_EXPORT TypePattern substitute_ts_patterns(
+        TypePattern pattern,
+        const std::unordered_map<std::string, TypePattern> &replacements);
+
     /** Human-readable rendering, for error messages. */
     [[nodiscard]] HGRAPH_EXPORT std::string ts_pattern_to_string(const TypePattern &pattern);
     [[nodiscard]] HGRAPH_EXPORT std::string scalar_pattern_to_string(const ScalarPattern &pattern);
@@ -771,7 +780,7 @@ namespace hgraph
                 std::vector<ScalarPattern> arguments;
                 arguments.reserve(sizeof...(TArguments));
                 (arguments.push_back(to_scalar_pattern<TArguments>()), ...);
-                const std::string origin = std::string{Namespace.sv()} + "::" + std::string{LocalName.sv()};
+                const std::string origin = qualified_bundle_name(Namespace.sv(), LocalName.sv());
                 ScalarPattern pattern = ScalarPattern::bundle_generic("__bundle__" + origin, origin, std::move(arguments));
                 pattern.bundle_fields = {to_scalar_pattern<typename value_field_descriptor<TFields>::schema>()...};
                 pattern.bundle_parents = []<typename... Parents>(BundleParents<Parents...>) {

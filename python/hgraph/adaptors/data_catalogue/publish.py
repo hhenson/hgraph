@@ -15,7 +15,7 @@ from hgraph.stream import Data, Stream, StreamStatus
 from hgraph._wiring._core import _current_wiring
 from hgraph._wiring._services import _materialize_pending_registrations
 
-from .catalogue import DataCatalogue, DataCatalogueEntry, DataSink
+from .catalogue import DataCatalogue, DataCatalogueEntry, DataSink, entry_key
 
 __all__ = (
     "DataCatalogSinkResult",
@@ -47,6 +47,11 @@ def find_data_catalogue_entries(
         for entry, resolved in catalogue.matching_entries(
             schema, dataset.value, DataSink, options.value or {})
     )
+
+
+@compute_node
+def _entry_key(dataset: TS[str], sink: TS[DataSink]) -> TS[object]:
+    return entry_key(dataset.value, sink.value)
 
 
 @service_adaptor
@@ -87,26 +92,24 @@ def publish_adaptor_impl(
                 ):
                     publish_sink_from_graph[SCHEMA:_schema](
                         request_id,
+                        entry.dataset,
                         downcast_ref(sink_type, entry.store),
                         opts,
                         frame,
                     )
                 return call
 
-            cases[catalogue_entry.store.sink_path] = make_case(sink_type)
+            cases[entry_key(catalogue_entry.dataset, catalogue_entry.store)] = make_case(sink_type)
         if not cases:
             null_sink(key)
             return
-        return switch_(entry.store.sink_path, cases, entry, opts, frame, key)
+        return switch_(
+            _entry_key(entry.dataset, entry.store), cases, entry, opts, frame, key)
 
     map_(route_from, entry=dce, opts=options, frame=data)
 
-    @graph
-    def extract_sink(entry: TS[DataCatalogueEntry[DataSink]]) -> TS[DataSink]:
-        return entry.store
-
-    feedback_sink = feedback(TSD[int, TS[DataSink]])
-    feedback_sink(map_(extract_sink, entry=dce))
+    feedback_entry = feedback(TSD[int, TS[DataCatalogueEntry[DataSink]]])
+    feedback_entry(dce)
     feedback_options = feedback(TSD[int, TS[dict[str, object]]])
     feedback_options(options)
     feedback_data = feedback(TSD[int, TS[Frame[_schema]]])
@@ -114,7 +117,7 @@ def publish_adaptor_impl(
 
     @graph
     def route_to(
-        key: TS[int], sink: TS[DataSink],
+        key: TS[int], entry: TS[DataCatalogueEntry[DataSink]],
         opts: TS[dict[str, object]], frame: TS[Frame[_schema]],
     ) -> TSB[Stream[Data[datetime]]]:
         cases = {}
@@ -126,25 +129,27 @@ def publish_adaptor_impl(
             def make_case(sink_type):
                 @graph
                 def call(
-                    sink: TS[DataSink], opts: TS[dict[str, object]],
+                    entry: TS[DataCatalogueEntry[DataSink]], opts: TS[dict[str, object]],
                     frame: TS[Frame[_schema]], request_id: TS[int],
                 ) -> TSB[Stream[Data[datetime]]]:
                     return publish_sink_to_graph[SCHEMA:_schema](
                         request_id,
-                        downcast_ref(sink_type, sink),
+                        entry.dataset,
+                        downcast_ref(sink_type, entry.store),
                         opts,
                         frame,
                     )
                 return call
 
-            cases[catalogue_entry.store.sink_path] = make_case(sink_type)
+            cases[entry_key(catalogue_entry.dataset, catalogue_entry.store)] = make_case(sink_type)
         if not cases:
             return nothing[TSB[Stream[Data[datetime]]]]()
-        return switch_(sink.sink_path, cases, sink, opts, frame, key)
+        return switch_(
+            _entry_key(entry.dataset, entry.store), cases, entry, opts, frame, key)
 
     return map_(
         route_to,
-        sink=feedback_sink(),
+        entry=feedback_entry(),
         opts=feedback_options(),
         frame=feedback_data(),
     )
@@ -153,7 +158,7 @@ def publish_adaptor_impl(
 @dispatch
 @operator
 def publish_sink_from_graph(
-    request_id: TS[int], data_sink: TS[DataSink],
+    request_id: TS[int], dataset: TS[str], data_sink: TS[DataSink],
     options: TS[dict[str, object]], data: TS[Frame[SCHEMA]],
     _schema: type[SCHEMA] = AUTO_RESOLVE,
 ): ...
@@ -162,7 +167,7 @@ def publish_sink_from_graph(
 @dispatch
 @operator
 def publish_sink_to_graph(
-    request_id: TS[int], data_sink: TS[DataSink],
+    request_id: TS[int], dataset: TS[str], data_sink: TS[DataSink],
     options: TS[dict[str, object]], data: TS[Frame[SCHEMA]],
     _schema: type[SCHEMA] = AUTO_RESOLVE,
 ) -> TSB[Stream[Data[datetime]]]: ...
@@ -290,7 +295,7 @@ def publish_impl_from_graph(fn=None):
 
     @graph(overloads=publish_sink_from_graph)
     def wrapper(
-        request_id: TS[int], data_sink: TS[sink_type],
+        request_id: TS[int], dataset: TS[str], data_sink: TS[sink_type],
         options: TS[dict[str, object]], data: TS[Frame[SCHEMA]],
         _schema: type[SCHEMA] = AUTO_RESOLVE,
     ):
@@ -304,11 +309,12 @@ def publish_impl_from_graph(fn=None):
                         dce=entry, data_sink=ds, options=opts,
                         request_id=rid, data=frame)
                 return call
-            cases[entry.store.sink_path] = make_case(entry)
+            cases[entry_key(entry.dataset, entry.store)] = make_case(entry)
         if not cases:
             null_sink(request_id)
             return
-        return switch_(data_sink.sink_path, cases, data_sink, options, data, request_id)
+        return switch_(
+            _entry_key(dataset, data_sink), cases, data_sink, options, data, request_id)
     return fn
 
 
@@ -319,7 +325,7 @@ def publish_impl_to_graph(fn=None):
 
     @graph(overloads=publish_sink_to_graph)
     def wrapper(
-        request_id: TS[int], data_sink: TS[sink_type],
+        request_id: TS[int], dataset: TS[str], data_sink: TS[sink_type],
         options: TS[dict[str, object]], data: TS[Frame[SCHEMA]],
         _schema: type[SCHEMA] = AUTO_RESOLVE,
     ) -> TSB[Stream[Data[datetime]]]:
@@ -333,8 +339,9 @@ def publish_impl_to_graph(fn=None):
                         dce=entry, data_sink=ds, options=opts,
                         request_id=rid, data=frame)
                 return call
-            cases[entry.store.sink_path] = make_case(entry)
+            cases[entry_key(entry.dataset, entry.store)] = make_case(entry)
         if not cases:
             return nothing[TSB[Stream[Data[datetime]]]]()
-        return switch_(data_sink.sink_path, cases, data_sink, options, data, request_id)
+        return switch_(
+            _entry_key(dataset, data_sink), cases, data_sink, options, data, request_id)
     return fn

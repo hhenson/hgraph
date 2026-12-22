@@ -3,7 +3,7 @@ import sys
 
 import pytest
 
-from hgraph import add_, sub_, div_, exception_time_series, TS, graph, mod_, divmod_, pow_, eq_, const, DivideByZero, ln, sign
+from hgraph import add_, sub_, div_, exception_time_series, TS, graph, mod_, divmod_, floordiv_, pow_, eq_, const, DivideByZero, ln, sign
 # deviation: python-implementation internals - div_numbers adapts to the div_ OP
 from hgraph import div_ as div_numbers
 from hgraph.test import eval_node
@@ -109,6 +109,23 @@ def test_divmod_float_int():
 
 def test_divmod_int_float():
     assert eval_node(divmod_, [5], [2.0]) == [{0: 2.0, 1: 1.0}]
+
+
+@pytest.mark.parametrize("lhs,rhs", [
+    (1.0, 0.1), (0.5, 0.1), (1.0, 0.2), (-1.0, 0.1), (1.0, -0.1), (-1.0, -0.1), (-7.5, 2.0),
+    (5.0, math.inf), (-5.0, math.inf), (5.0, -math.inf), (0.0, -2.0), (-0.0, 2.0),
+    (math.inf, 2.0), (math.nan, 2.0), (2.0, math.nan),
+    (sys.float_info.max, sys.float_info.min), (-sys.float_info.min, sys.float_info.max),
+    (1, 0.1), (-1, 0.1), (-5.5, 2),
+])
+def test_float_floor_division_matches_python(lhs, rhs):
+    # repr tells -0.0 from 0.0 and makes nan equal to nan.
+    quotient, remainder = divmod(lhs, rhs)
+    assert repr(eval_node(floordiv_, [lhs], [rhs])) == repr([quotient])
+    assert repr(eval_node(floordiv_, [lhs], [rhs], divide_by_zero=DivideByZero.ERROR)) == repr([quotient])
+    assert repr(eval_node(mod_, [lhs], [rhs])) == repr([remainder])
+    result = eval_node(divmod_, [lhs], [rhs])[0]
+    assert repr((result[0], result[1])) == repr((quotient, remainder))
 
 
 @pytest.mark.parametrize(

@@ -146,6 +146,7 @@ bool py_wiring_input_is_active(const NodeBuilder &builder, std::span<const std::
   for (char marker : parse_py_call_shape(config).layout) {
     if (std::string_view{"tuaCTUAP"}.find(marker) == std::string_view::npos) { continue; }
     if (index++ == path[1]) {
+      if (in_passive_member(*builder.type().schema(), path)) { return false; }
       return std::string_view{"tuaC"}.find(marker) != std::string_view::npos;
     }
   }
@@ -272,7 +273,9 @@ void py_apply_input_activity(std::string_view layout,
     case 'u':
     case 'a':
     case 'C':
-      bundle[ts_index++].make_active();
+      // A marked member of a variadic group stays passive on its own.
+      activate_input_position(bundle[ts_index], *args.consumer_node().schema(), {0, ts_index});
+      ++ts_index;
       break;
     case 'T':
     case 'U':
@@ -618,7 +621,7 @@ struct PyFastComputeStateRef {
       call_args.append(nb::cast(PyEvalClock{engine.evaluation_clock(), lease}));
       break;
     case 'd':
-      call_args.append(nb::cast(PyScheduler{scheduler}));
+      call_args.append(nb::cast(PyScheduler{node.pointer(), lease}));
       break;
     case 'e':
       call_args.append(nb::cast(PyEvaluationEngineApi{engine, lease}));
@@ -796,7 +799,7 @@ void py_assemble_lifecycle_args(std::string_view layout,
       call_args.append(nb::cast(PyEvalClock{engine.evaluation_clock(), lease}));
       break;
     case 'd':
-      call_args.append(nb::cast(PyScheduler{scheduler}));
+      call_args.append(nb::cast(PyScheduler{node.pointer(), lease}));
       break;
     case 'e':
       call_args.append(nb::cast(PyEvaluationEngineApi{engine, lease}));
@@ -865,38 +868,72 @@ py_peel_kwargs(nb::list &call_args,
   }
 }
 
-/** Enter context-manager values (hgraph's context semantics), call, exit in
- * reverse. */
+/** Give the recorded error to one context's ``__exit__``, as the handled
+ *  exception (``sys.exc_info()``), so that an error raised there chains to it. */
+void py_exit_context(const nb::object &context, const FirstExceptionRecorder &outcome) {
+  if (!outcome.has_exception()) {
+    context.attr("__exit__")(nb::none(), nb::none(), nb::none());
+    return;
+  }
+  std::string message;
+  nb::object value = fallback_on_exception(
+      nb::object{},
+      [&]() -> nb::object {
+        try {
+          outcome.rethrow_if_any();
+        } catch (const nb::python_error &raised) {
+          return nb::borrow(raised.value());
+        }
+        return {};
+      },
+      [&](const char *what) { message = what; });
+  if (!value.is_valid()) {
+    value = make_runtime_error(message.c_str(), {});
+  }
+  if (!value.is_valid()) {
+    throw nb::python_error();
+  }
+  nb::object traceback = nb::steal(PyException_GetTraceback(value.ptr()));
+  if (!traceback.is_valid()) {
+    traceback = nb::none();
+  }
+  nb::object handled = nb::steal(PyErr_GetHandledException());
+  PyErr_SetHandledException(value.ptr());
+  auto restore = make_scope_exit(
+      [&]() noexcept { PyErr_SetHandledException(handled.ptr()); });
+  context.attr("__exit__")(value.type(), value, traceback);
+}
+
+/** Run ``body`` inside the context values from ``index`` on, as nested Python
+ *  ``with`` statements do: each ``__exit__`` receives the error in flight, and
+ *  an error it raises replaces that one for the contexts outside it. Unlike
+ *  ``with``, a true return does not suppress the error (hgraph#2331). */
+template <typename Body>
+void py_with_contexts(const std::optional<nb::list> &context_values,
+                      const Body &body, std::size_t index = 0) {
+  if (!context_values.has_value() || index == nb::len(*context_values)) {
+    body();
+    return;
+  }
+  nb::object context = (*context_values)[index];
+  if (!nb::hasattr(context, "__enter__")) {
+    py_with_contexts(context_values, body, index + 1);
+    return;
+  }
+  context.attr("__enter__")();
+  FirstExceptionRecorder outcome;
+  outcome.capture([&] { py_with_contexts(context_values, body, index + 1); });
+  py_exit_context(context, outcome);
+  outcome.rethrow_if_any();
+}
+
 [[nodiscard]] nb::object
 py_call_with_contexts(const nb::object &fn, nb::list &call_args,
                       const std::optional<nb::list> &context_values,
                       std::optional<nb::dict> call_kwargs = std::nullopt) {
-  if (!context_values.has_value()) {
-    return py_invoke(fn, call_args, call_kwargs);
-  }
-  std::vector<nb::object> entered;
-  entered.reserve(context_values.has_value() ? nb::len(*context_values) : 0);
-  auto unwind = UnwindCleanupGuard([&] {
-    for (auto it = entered.rbegin(); it != entered.rend(); ++it) {
-      (*it).attr("__exit__")(nb::none(), nb::none(), nb::none());
-    }
-  });
-  if (context_values.has_value()) {
-    for (nb::handle value : *context_values) {
-      if (nb::hasattr(value, "__enter__")) {
-        nb::object holder = nb::borrow(value);
-        holder.attr("__enter__")();
-        entered.push_back(std::move(holder));
-      }
-    }
-  }
-  nb::object result = py_invoke(fn, call_args, call_kwargs);
-  while (!entered.empty()) {
-    nb::object holder = std::move(entered.back());
-    entered.pop_back();
-    holder.attr("__exit__")(nb::none(), nb::none(), nb::none());
-  }
-  unwind.release();
+  nb::object result;
+  py_with_contexts(context_values,
+                   [&] { result = py_invoke(fn, call_args, call_kwargs); });
   return result;
 }
 
@@ -997,10 +1034,11 @@ struct py_compute_node {
         return;
       }
       auto call_kwargs = py_peel_kwargs(call_args, shape.kw_names);
-      apply_py_result(py_call_with_contexts(fn.value().record->fn, call_args,
-                                            context_values,
-                                            std::move(call_kwargs)),
-                      out);
+      // The result is applied inside the contexts: they must not see success
+      // when the output refuses it.
+      py_with_contexts(context_values, [&] {
+        apply_py_result(py_invoke(fn.value().record->fn, call_args, call_kwargs), out);
+      });
       invalid.release();
       lease.invalidate();
     });
@@ -1291,10 +1329,11 @@ struct py_compute_recordable_node {
         return;
       }
       auto call_kwargs = py_peel_kwargs(call_args, shape.kw_names);
-      apply_py_result(py_call_with_contexts(fn.value().record->fn, call_args,
-                                            context_values,
-                                            std::move(call_kwargs)),
-                      out);
+      // The result is applied inside the contexts: they must not see success
+      // when the output refuses it.
+      py_with_contexts(context_values, [&] {
+        apply_py_result(py_invoke(fn.value().record->fn, call_args, call_kwargs), out);
+      });
       invalid.release();
       lease.invalidate();
     });
@@ -1581,6 +1620,11 @@ struct py_generator_node {
     translate_python_error([&] {
       PyGenHandle *handle = state.get().handle;
       if (handle == nullptr || handle->exhausted) {
+        return;
+      }
+      // SCHEDULER and NODE arguments share this node's scheduler, so a wake
+      // may come before the pending value is due. Its own wake stays booked.
+      if (sched.now() < *handle->last_time) {
         return;
       }
       apply_py_result(handle->pending, out);

@@ -1501,6 +1501,75 @@ namespace
         static_cast<void>(w.add_node(std::type_index(typeid(MapActiveCountRecorderTag)), std::move(builder),
                                      std::span<const WiringPortRef>{inputs.data(), inputs.size()}, Value{}));
     }
+
+// ---- hgraph#2359: a reference published after its key appears ----
+inline std::vector<std::string> late_events;
+
+struct LateRef {
+  static constexpr auto name = "late_ref";
+  static void eval(In<"key", TS<Int>> key, In<"v", REF<TS<Int>>> v, In<"t", TS<Int>> t, Out<REF<TS<Int>>> out) {
+    if (key.value() == 2 || t.value() >= 3) { out.apply(v.base().value()); }
+  }
+};
+
+struct LateG {
+  static constexpr auto name = "late_g";
+  static Port<REF<TS<Int>>> compose(Wiring &w, NamedPort<"key", TS<Int>> key, NamedPort<"v", TS<Int>> v) {
+    return wire<LateRef>(w, key, v, v);
+  }
+};
+
+struct LateChild {
+  static constexpr auto name = "late_child";
+  static void eval(In<"key", TS<Int>> key, In<"v", TS<Int>, InputValidity::Unchecked> v, State<Int> k) {
+    k.set(key.value());
+    late_events.push_back(std::to_string(key.value()) + "=" + (v.valid() ? std::to_string(v.value()) : "unset"));
+  }
+  static void stop(State<Int> k) { late_events.push_back("stop " + std::to_string(k.get())); }
+};
+
+struct LateKeys {
+  static constexpr auto name = "late_keys";
+  static void eval(In<"k", TSS<Int>, InputValidity::Unchecked> k) {
+    std::string e = "keys";
+    for (Int a : k.added()) { e += " +" + std::to_string(a); }
+    for (Int r : k.removed()) { e += " -" + std::to_string(r); }
+    late_events.push_back(e);
+  }
+};
+
+struct LateInner {
+  static constexpr auto name = "late_inner";
+  static void compose(Wiring &w, Port<TSD<Int, TS<Int>>> d) {
+    wire<LateKeys>(w, Port<TSS<Int>>{w, subgraph_wiring_detail::tsd_key_set_ref(d.erased())});
+    wire<stdlib::map_sink_>(w, fn<LateChild>(), d);
+  }
+};
+
+struct LateMapG {
+  static constexpr auto name = "late_map_g";
+  static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> source) {
+    nested_<LateInner>(w, wire<stdlib::map_>(w, fn<LateG>(), source).as<TSD<Int, TS<Int>>>());
+    return source;
+  }
+};
+
+struct LateRefBranch {
+  static constexpr auto name = "late_ref_branch";
+  static Port<TSD<Int, REF<TS<Int>>>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> source) {
+    return wire<stdlib::map_>(w, fn<LateG>(), source).as<TSD<Int, REF<TS<Int>>>>();
+  }
+};
+
+struct LateSwitchG {
+  static constexpr auto name = "late_switch_g";
+  static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> source) {
+    nested_<LateInner>(w, wire<stdlib::switch_>(w, wire<stdlib::const_, TS<Int>>(w, Int{1}),
+                                                stdlib::switch_cases({{Value{Int{1}}, fn<LateRefBranch>()}}), source)
+                              .as<TSD<Int, TS<Int>>>());
+    return source;
+  }
+};
 }  // namespace
 
 TEST_CASE("map_: keys add, update, and remove drive per-key children and the TSD output")
@@ -5659,4 +5728,35 @@ TEST_CASE("map_ over dynamic TSL and TSD: structural child output with a fixed-e
             tsb_delta<FixedEmptyWithFlagTSB>(Value{empty}, Int{7}),
             none,
             tsb_delta<FixedEmptyWithFlagTSB>(Value{empty}, Int{2})));
+}
+
+TEST_CASE("map_: a nested map_ over a switch_ of references follows keys without a value", "[hgraph#2359]") {
+  // The switch_ output is a forwarding link, so the proxy's source is a link.
+  stdlib::register_standard_operators();
+  late_events.clear();
+  static_cast<void>(eval_node<LateSwitchG>(values<Value>(
+      dict_delta<Int, TS<Int>>({{2, 1}}), dict_delta<Int, TS<Int>>({{3, 2}}), dict_delta<Int, TS<Int>>({{3, 3}}),
+      dict_delta<Int, TS<Int>>({{4, 1}}, {3}), dict_delta<Int, TS<Int>>({}, {4}))));
+  CHECK(late_events == std::vector<std::string>{"keys +2", "2=1", "keys +3", "3=unset", "3=3", "keys +4 -3", "stop 3",
+                                                "4=unset", "keys -4", "stop 4", "stop 2"});
+}
+
+TEST_CASE("map_: a nested map_ creates a child for a key whose reference is published later", "[hgraph#2359]") {
+  stdlib::register_standard_operators();
+  late_events.clear();
+  static_cast<void>(eval_node<LateMapG>(values<Value>(
+      dict_delta<Int, TS<Int>>({{2, 1}}), dict_delta<Int, TS<Int>>({{3, 2}}), dict_delta<Int, TS<Int>>({{3, 3}}),
+      dict_delta<Int, TS<Int>>({{2, 4}}), dict_delta<Int, TS<Int>>({}, {3}))));
+  CHECK(late_events == std::vector<std::string>{"keys +2", "2=1", "keys +3", "3=unset", "3=3", "2=4", "keys -3",
+                                                "stop 3", "stop 2"});
+}
+
+TEST_CASE("map_: a nested map_ stops the child of a key removed before its reference is published", "[hgraph#2359]") {
+  stdlib::register_standard_operators();
+  late_events.clear();
+  static_cast<void>(eval_node<LateMapG>(values<Value>(
+      dict_delta<Int, TS<Int>>({{2, 1}}), dict_delta<Int, TS<Int>>({{3, 2}}), dict_delta<Int, TS<Int>>({}, {3}),
+      dict_delta<Int, TS<Int>>({{2, 4}}))));
+  CHECK(late_events == std::vector<std::string>{"keys +2", "2=1", "keys +3", "3=unset", "keys -3", "stop 3", "2=4",
+                                                "stop 2"});
 }

@@ -108,14 +108,14 @@ namespace hgraph
     TSOutputView TSDOutputView::operator[](const ValueView &key) const { return at(key); }
     Range<ValueView> TSDOutputView::keys() const { return data_view().keys(); }
 
-    Range<TSOutputView> TSDOutputView::values() const
+    Range<TSOutputView> TSDOutputView::values() const &
     {
         return Range<TSOutputView>{.context = this, .memory = nullptr, .limit = slot_capacity(),
                                    .predicate = &tsd_output_live_slot,
                                    .projector = &tsd_output_project_value};
     }
 
-    KeyValueRange<ValueView, TSOutputView> TSDOutputView::items() const
+    KeyValueRange<ValueView, TSOutputView> TSDOutputView::items() const &
     {
         return KeyValueRange<ValueView, TSOutputView>{.context = this,
                                                       .memory = nullptr,
@@ -126,14 +126,14 @@ namespace hgraph
 
     Range<ValueView> TSDOutputView::valid_keys() const { return data_view().valid_keys(); }
 
-    Range<TSOutputView> TSDOutputView::valid_values() const
+    Range<TSOutputView> TSDOutputView::valid_values() const &
     {
         return Range<TSOutputView>{.context = this, .memory = nullptr, .limit = slot_capacity(),
                                    .predicate = &tsd_output_valid_slot,
                                    .projector = &tsd_output_project_value};
     }
 
-    KeyValueRange<ValueView, TSOutputView> TSDOutputView::valid_items() const
+    KeyValueRange<ValueView, TSOutputView> TSDOutputView::valid_items() const &
     {
         return KeyValueRange<ValueView, TSOutputView>{.context = this,
                                                       .memory = nullptr,
@@ -144,7 +144,7 @@ namespace hgraph
 
     Range<ValueView> TSDOutputView::modified_keys() const { return data_view().modified_keys(view_.evaluation_time()); }
 
-    Range<TSOutputView> TSDOutputView::modified_values() const
+    Range<TSOutputView> TSDOutputView::modified_values() const &
     {
         if (!modified()) { return detail::empty_output_range<TSOutputView>(); }
         return Range<TSOutputView>{.context = this, .memory = nullptr, .limit = slot_capacity(),
@@ -152,7 +152,7 @@ namespace hgraph
                                    .projector = &tsd_output_project_value, .seek = &tsd_output_modified_seek};
     }
 
-    KeyValueRange<ValueView, TSOutputView> TSDOutputView::modified_items() const
+    KeyValueRange<ValueView, TSOutputView> TSDOutputView::modified_items() const &
     {
         if (!modified()) { return detail::empty_output_kv_range<ValueView, TSOutputView>(); }
         return KeyValueRange<ValueView, TSOutputView>{.context = this,
@@ -162,14 +162,14 @@ namespace hgraph
                                                       .projector = &tsd_output_project_item, .seek = &tsd_output_modified_seek};
     }
 
-    Range<ValueView> TSDOutputView::added_keys() const
+    Range<ValueView> TSDOutputView::added_keys() const &
     {
         if (!tsd_output_structure_modified(view_)) { return detail::empty_output_range<ValueView>(); }
         return Range<ValueView>{.context = this, .memory = nullptr, .limit = slot_capacity(),
             .predicate = &tsd_output_added_slot, .projector = &tsd_output_project_key, .seek = &tsd_output_added_seek};
     }
 
-    Range<TSOutputView> TSDOutputView::added_values() const
+    Range<TSOutputView> TSDOutputView::added_values() const &
     {
         if (!tsd_output_structure_modified(view_)) { return detail::empty_output_range<TSOutputView>(); }
         return Range<TSOutputView>{.context = this, .memory = nullptr, .limit = slot_capacity(),
@@ -177,7 +177,7 @@ namespace hgraph
                                    .projector = &tsd_output_project_value, .seek = &tsd_output_added_seek};
     }
 
-    KeyValueRange<ValueView, TSOutputView> TSDOutputView::added_items() const
+    KeyValueRange<ValueView, TSOutputView> TSDOutputView::added_items() const &
     {
         if (!tsd_output_structure_modified(view_))
         {
@@ -196,7 +196,7 @@ namespace hgraph
         return data_view().key_set().removed_values();
     }
 
-    Range<TSOutputView> TSDOutputView::removed_values() const
+    Range<TSOutputView> TSDOutputView::removed_values() const &
     {
         if (!tsd_output_structure_modified(view_)) { return detail::empty_output_range<TSOutputView>(); }
         const auto source = data_view().removed_values();
@@ -215,7 +215,7 @@ namespace hgraph
             }};
     }
 
-    KeyValueRange<ValueView, TSOutputView> TSDOutputView::removed_items() const
+    KeyValueRange<ValueView, TSOutputView> TSDOutputView::removed_items() const &
     {
         if (!tsd_output_structure_modified(view_))
         {

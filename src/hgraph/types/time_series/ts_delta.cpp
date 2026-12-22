@@ -1,5 +1,7 @@
 #include <hgraph/types/time_series/ts_delta.h>
 
+#include "../detail/field_pairing.h"
+#include "detail/sampled_move.h"
 #include "detail/ts_input_seams.h"
 #include "ts_data/collection_materialization.h"
 #include "../metadata/detail/window_change.h"
@@ -30,6 +32,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -291,16 +294,6 @@ namespace hgraph
             throw std::logic_error(fmt::format("{} requires a canonical input type record", fn));
         }
 
-        [[nodiscard]] bool field_name_equal(const TSFieldMetaData &ts_field,
-                                            const ValueFieldMetaData &value_field) noexcept
-        {
-            const std::string_view ts_name =
-                ts_field.name != nullptr ? std::string_view{ts_field.name} : std::string_view{};
-            const std::string_view value_name =
-                value_field.name != nullptr ? std::string_view{value_field.name} : std::string_view{};
-            return ts_name == value_name;
-        }
-
         [[nodiscard]] bool current_value_schema_compatible_atomic(
             const TSValueTypeMetaData &schema,
             const ValueTypeMetaData &value_schema) noexcept
@@ -375,24 +368,17 @@ namespace hgraph
             {
                 return false;
             }
-            for (std::size_t index = 0; index < schema.field_count(); ++index)
-            {
-                const auto &ts_field    = schema.fields()[index];
-                const auto &value_field = value_schema.fields[index];
-                if (!field_name_equal(ts_field, value_field) || ts_field.type == nullptr ||
-                    value_field.type == nullptr)
-                {
-                    return false;
-                }
-                const auto &child_ops = ts_current_state_detail::current_state_ops_for(
-                    ts_field.type->kind);
-                if (!child_ops.value_schema_compatible_impl(
-                        *ts_field.type, *value_field.type))
-                {
-                    return false;
-                }
-            }
-            return true;
+            // Fields pair by name, in any order (WIR-15).
+            return detail::pair_fields_by_name(
+                schema.field_count(), [&](std::size_t i) { return detail::tsb_field_name(schema, i); },
+                value_schema.field_count, [&](std::size_t i) { return detail::bundle_field_name(value_schema, i); },
+                [&](std::size_t i, std::size_t j) {
+                    const auto *child = schema.fields()[i].type;
+                    const auto *value = value_schema.fields[j].type;
+                    return child != nullptr && value != nullptr &&
+                           ts_current_state_detail::current_state_ops_for(child->kind)
+                               .value_schema_compatible_impl(*child, *value);
+                });
         }
 
         [[nodiscard]] bool current_ts_schema_compatible(
@@ -605,11 +591,20 @@ namespace hgraph
             }
 
             auto bundle_out = out.as_bundle();
-            for (std::size_t index = 0; index < source_values.size(); ++index)
+            // The value can carry the output's fields in another order: write
+            // each to the output field of its name (WIR-15).
+            const auto &value_schema = *value.schema();
+            if (!detail::pair_fields_by_name(
+                    schema->field_count(), [&](std::size_t i) { return detail::tsb_field_name(*schema, i); },
+                    value_schema.field_count, [&](std::size_t i) { return detail::bundle_field_name(value_schema, i); },
+                    [&](std::size_t i, std::size_t j) {
+                        auto source_child = source_values.at(j);
+                        if (source_child.valid()) { apply_boxed_current_value<Sample>(bundle_out.at(i), source_child); }
+                        else if constexpr (Sample) { invalidate_target(bundle_out.at(i)); }
+                        return true;
+                    }))
             {
-                auto source_child = source_values.at(index);
-                if (source_child.valid()) { apply_boxed_current_value<Sample>(bundle_out.at(index), source_child); }
-                else if constexpr (Sample) { invalidate_target(bundle_out.at(index)); }
+                throw std::invalid_argument("apply_current_value: TSB value fields do not match the output");
             }
         }
 
@@ -665,6 +660,10 @@ namespace hgraph
         [[nodiscard]] Value capture_current_data_delta(const TSDataView &data, DateTime evaluation_time,
                                                        bool sampled = false);
 
+        /** The same against what the position showed before the cycle: a set or
+            dictionary at any depth reports its change (TS-15). */
+        [[nodiscard]] Value capture_move(const detail::SampledMove &move, bool sampled);
+
         [[nodiscard]] Value build_set_delta_from_ranges(ValueTypeRef canonical, Range<ValueView> added_values,
                                                         Range<ValueView> removed_values, const char *fn)
         {
@@ -691,36 +690,41 @@ namespace hgraph
             return bundle.build();
         }
 
-        [[nodiscard]] Value capture_current_data_delta(const TSDataView &data, DateTime evaluation_time, bool sampled)
+        /** A child's part of a sampled collection's delta, or none: a window has
+            no delta there, and a child without a value has one only for the
+            members it no longer shows (hgraph#2462). */
+        [[nodiscard]] std::optional<Value> capture_child_move(const detail::SampledMove &move, bool sampled)
         {
+            const auto &child = move.current;
+            if (!child.valid()) { return std::nullopt; }
+            if (!child.has_current_value() && !detail::owes_removals(move)) { return std::nullopt; }
+            if (sampled && child.ops().kind == TSTypeKind::TSW) { return std::nullopt; }
+            return capture_move(move, sampled);
+        }
+
+        [[nodiscard]] Value capture_move(const detail::SampledMove &move, bool sampled)
+        {
+            const auto &data = move.current;
             const auto &schema = require_schema(data.schema(), "capture_current_delta");
-            const auto omitted = [sampled](const TSDataView &child) {
-                return sampled && child.ops().kind == TSTypeKind::TSW;
+            const auto canonical_delta = [&] {
+                return require_canonical_delta(data.layout().canonical_delta_binding, &schema, "capture_current_delta");
             };
             switch (schema.kind)
             {
                 case TSTypeKind::TS:
                 case TSTypeKind::REF:
-                    return capture_delta_ts_value(
-                        data.value(), &schema,
-                        require_canonical_delta(data.layout().canonical_delta_binding, &schema, "capture_current_delta"),
-                        "capture_current_delta");
+                    return capture_delta_ts_value(data.value(), &schema, canonical_delta(), "capture_current_delta");
                 case TSTypeKind::SIGNAL:
                     return Value{true};
                 case TSTypeKind::TSW:
-                    return build_window_delta(data.as_window(), evaluation_time, true);
+                    return build_window_delta(data.as_window(), move.time, true);
                 case TSTypeKind::TSS:
-                {
-                    const auto canonical = require_canonical_delta(
-                        data.layout().canonical_delta_binding, &schema, "capture_current_delta");
-                    return build_set_delta_from_ranges(canonical, data.as_set().values(), Range<ValueView>{},
-                                                       "capture_current_delta");
-                }
+                    return build_set_delta_from_ranges(
+                        canonical_delta(), move.prior.valid() ? detail::moved_in(move) : data.as_set().values(),
+                        detail::moved_out(move), "capture_current_delta");
                 case TSTypeKind::TSD:
                 {
-                    const auto canonical = require_canonical_delta(
-                        data.layout().canonical_delta_binding, &schema, "capture_current_delta");
-                    BundleBuilder bundle{canonical};
+                    BundleBuilder bundle{canonical_delta()};
                     const auto removed_type             = bundle.field_binding(tsd_delta_removed);
                     const auto modified_type            = bundle.field_binding(tsd_delta_modified);
                     const auto key_binding              = compact_element_binding(removed_type);
@@ -730,14 +734,20 @@ namespace hgraph
                         throw std::logic_error("capture_current_delta: TSD delta key bindings disagree");
                     }
                     SetBuilder removed{key_binding};
+                    for (const auto &key : detail::withdrawn_keys(move))
+                    {
+                        const BorrowedOperand borrowed{key_binding, key, "capture_current_delta"};
+                        static_cast<void>(removed.insert_copy(borrowed.data()));
+                    }
                     MapBuilder modified{key_binding, delta_binding};
                     const auto dict = data.as_dict();
-                    for (const auto &[key, child] : dict.valid_items())
+                    for (const auto &[key, child] : dict.items())
                     {
-                        if (!child.valid() || !child.has_current_value() || omitted(child)) { continue; }
-                        detail::set_projected_item(
-                            modified, key_binding, delta_binding, key,
-                            capture_current_data_delta(child, evaluation_time, sampled).view(), schema.element_ts());
+                        const auto change =
+                            capture_child_move(detail::keyed_child_move(move, key, child.borrowed_ref()), sampled);
+                        if (!change) { continue; }
+                        detail::set_projected_item(modified, key_binding, delta_binding, key, change->view(),
+                                                   schema.element_ts());
                     }
                     SetStorage removed_storage  = removed.build_storage();
                     MapStorage modified_storage = modified.build_storage();
@@ -747,20 +757,18 @@ namespace hgraph
                 }
                 case TSTypeKind::TSL:
                 {
-                    const auto canonical = require_canonical_delta(
-                        data.layout().canonical_delta_binding, &schema, "capture_current_delta");
-                    BundleBuilder bundle{canonical};
+                    BundleBuilder bundle{canonical_delta()};
                     set_empty_surface(bundle, tsl_delta_removed);
                     const auto map_type = bundle.field_binding(tsl_delta_modified);
                     const auto [key_binding, delta_binding] = compact_map_bindings(map_type);
                     MapBuilder builder{key_binding, delta_binding};
                     const auto list = data.as_list();
-                    for (const auto &[index, child] : list.valid_items())
+                    for (std::size_t index = 0; index < list.size(); ++index)
                     {
-                        if (!child.valid() || !child.has_current_value() || omitted(child)) { continue; }
+                        const auto change = capture_child_move(detail::indexed_child_move(move, index, list.at(index)), sampled);
+                        if (!change) { continue; }
                         const std::int64_t key = static_cast<std::int64_t>(index);
-                        Value child_delta = capture_current_data_delta(child, evaluation_time, sampled);
-                        builder.set_item(ValueView{key_binding, std::addressof(key)}, child_delta.view());
+                        builder.set_item(ValueView{key_binding, std::addressof(key)}, change->view());
                     }
                     MapStorage storage = builder.build_storage();
                     bundle.set(tsl_delta_modified, ValueView{map_type, &storage});
@@ -769,9 +777,7 @@ namespace hgraph
                 }
                 case TSTypeKind::TSB:
                 {
-                    const auto canonical = require_canonical_delta(
-                        data.layout().canonical_delta_binding, &schema, "capture_current_delta");
-                    BundleBuilder builder{canonical};
+                    BundleBuilder builder{canonical_delta()};
                     const auto bundle = data.as_bundle();
                     std::vector<std::optional<Value>> captured(bundle.size());
                     std::vector<ValueTypeRef> field_bindings;
@@ -780,9 +786,8 @@ namespace hgraph
                     for (std::size_t index = 0; index < bundle.size(); ++index)
                     {
                         field_bindings.push_back(builder.field_binding(index));
-                        auto child = bundle.at(index);
-                        if (!child.valid() || !child.has_current_value() || omitted(child)) { continue; }
-                        captured[index].emplace(capture_current_data_delta(child, evaluation_time, sampled));
+                        captured[index] = capture_child_move(detail::indexed_child_move(move, index, bundle.at(index)), sampled);
+                        if (!captured[index]) { continue; }
                         const auto child_binding = captured[index]->binding();
                         if (field_bindings[index] != child_binding)
                         {
@@ -807,6 +812,11 @@ namespace hgraph
                 }
             }
             throw std::logic_error("capture_current_delta: unsupported TSData kind");
+        }
+
+        [[nodiscard]] Value capture_current_data_delta(const TSDataView &data, DateTime evaluation_time, bool sampled)
+        {
+            return capture_move({.current = data.borrowed_ref(), .prior = {}, .time = evaluation_time}, sampled);
         }
 
         [[nodiscard]] Value capture_current_atomic(const TSInputView &input)
@@ -851,7 +861,8 @@ namespace hgraph
                 time_series_schema_equivalent(child.schema(), data.schema()))
             {
                 if (current || child.delta_is_sampled_rebind())
-                    return capture_current_data_delta(data, child.evaluation_time());
+                    return current ? capture_current_data_delta(data, child.evaluation_time())
+                                   : capture_move(child.sampled_move(), false);
                 return Value{detail::dictionary_child_view<false>(data)};
             }
             return current ? capture_current_delta(child) : capture_delta(child);
@@ -1085,6 +1096,21 @@ namespace hgraph
                    source_modified(source, target);
         }
 
+        /** An input that changed source this cycle samples the new source, so its
+            delta cannot name what only the old source held. Nothing short of
+            the whole state removes that from the target. */
+        template <typename Source>
+        void widen_for_new_source(const Source &source, TSCurrentReconcileOptions &options)
+        {
+            if constexpr (std::same_as<Source, TSInputView>)
+            {
+                if (options.scope == TSCurrentReconcileScope::Incremental && source.delta_is_sampled_rebind())
+                {
+                    options.scope = TSCurrentReconcileScope::Full;
+                }
+            }
+        }
+
         template <typename SourceChild>
         [[nodiscard]] bool source_child_live(const SourceChild &child)
         {
@@ -1163,6 +1189,7 @@ namespace hgraph
                                 TSCurrentReconcileOptions options)
         {
             if (!should_visit_source(source, target, options)) { return; }
+            widen_for_new_source(source, options);
             auto target_set = target.as_set();
 
             if (!source_live(source))
@@ -1212,6 +1239,7 @@ namespace hgraph
                                  TSCurrentReconcileOptions options)
         {
             if (!should_visit_source(source, target, options)) { return; }
+            widen_for_new_source(source, options);
             auto target_dict = target.as_dict();
 
             if (!source_live(source))
@@ -1320,11 +1348,19 @@ namespace hgraph
                     }
                     continue;
                 }
-                auto target_child = mutation.at(key);
-                reconcile_current(
-                    TSOutputView{target.output(), target_child, target.evaluation_time()},
-                    source_child,
-                    child_options);
+                const TSOutputView target_child{target.output(), mutation.at(key), target.evaluation_time()};
+                auto               visit = child_options;
+                if constexpr (std::same_as<Source, TSInputView>)
+                {
+                    // Republishing equal values (sample_all) must stop at what
+                    // ticked, so a child the target already holds is visited
+                    // incrementally too.
+                    if (options.sample_all && target_child.data_view().has_current_value())
+                    {
+                        visit.scope = TSCurrentReconcileScope::Incremental;
+                    }
+                }
+                reconcile_current(target_child, source_child, visit);
             }
             if ((options.membership || source_dict.size() == 0) &&
                 (!target.valid() || (options.sample_all && !target.modified())))
@@ -1338,6 +1374,7 @@ namespace hgraph
                                     TSCurrentReconcileOptions options)
         {
             if (!should_visit_source(source, target, options)) { return; }
+            widen_for_new_source(source, options);
             const std::size_t target_size = target.data_view().indexed_child_count();
             const bool full = options.scope != TSCurrentReconcileScope::Incremental;
 
@@ -1386,11 +1423,7 @@ namespace hgraph
                         return source.indexed_child_at(index);
                     }
                 }();
-                if (!full && !options.sample_all &&
-                    !source_modified(source_child, target))
-                {
-                    continue;
-                }
+                if (!full && !source_modified(source_child, target)) { continue; }
                 auto target_child = target.indexed_child_at(index);
                 if (options.scope == TSCurrentReconcileScope::Sample && !source_child_live(source_child))
                 {
@@ -1767,6 +1800,7 @@ namespace hgraph
         [[nodiscard]] bool child_delta_worth_capturing(const TSInputView &child)
         {
             if (child.valid() || has_list_edit(child)) { return true; }
+            if (child.inherited_sampled_transition() && detail::owes_removals(child.sampled_move())) { return true; }
             // Reaching the policy is itself conditional. A child with no
             // canonical type record cannot answer -- and an invalid child is
             // exactly the case where the data view has no ops to fall back on,
@@ -1867,7 +1901,13 @@ namespace hgraph
                 const BorrowedOperand borrowed{key_binding, key, "capture_delta"};
                 (void)removed.insert_copy(borrowed.data());
             }
-            const auto removed_keys = dict.structure_modified() ? data.removed_keys() : Range<ValueView>{};
+            // Below a link that moved in this cycle the removals are against what
+            // the input showed before, not the new source's own.
+            const bool inherited = in.inherited_sampled_transition();
+            const auto move = inherited ? in.sampled_move() : detail::SampledMove{};
+            const auto removed_keys = inherited                   ? detail::withdrawn_keys(move)
+                                      : dict.structure_modified() ? data.removed_keys()
+                                                                  : Range<ValueView>{};
             for (const auto &key : removed_keys)
             {
                 if (selects != nullptr && !selects(context, key)) { continue; }
@@ -2132,6 +2172,19 @@ namespace hgraph
             bool has_removals() const { return removed && !removed->empty(); }
         };
 
+        /** Whether growing the list at ``now`` brings back a child truncated in
+            the same cycle. The length can be back where the cycle started, so
+            ``removed_indices`` cannot tell. */
+        bool has_truncated_tail(const TSLOutputView &list, DateTime now) {
+            const auto data  = list.data_view();
+            const auto delta = data.structural_delta(now);
+            if (delta.time == MIN_DT) return false;
+            const auto  base = data.base();
+            const auto &ops  = static_cast<const IndexedTSDataOps &>(base.ops());
+            return ops.retained_element_memory_impl != nullptr &&
+                   ops.retained_element_memory_impl(ops.context, base.data(), delta.size) != nullptr;
+        }
+
         bool delta_has_effect_tsl(const TSOutputView &out, const ValueView &delta) {
             if (!delta.has_value()) return false;
             auto            list = out.as_list();
@@ -2183,12 +2236,25 @@ namespace hgraph
             static_cast<void>(mutation.copy_value_from(delta));
         }
 
+        /** Whether applying a window delta writes to the window. An authored
+            sample always does; a portable change can be empty. */
+        bool window_delta_writes(const TSValueTypeMetaData &schema, const ValueView &delta)
+        {
+            if (delta.schema() == schema.authored_delta_schema) { return true; }
+            validate_window_delta(schema, delta);
+            const auto fields = delta.as_bundle();
+            return fields.at(tsw_delta_replacement).has_value() || fields.at(tsw_delta_cleared).checked_as<bool>() ||
+                   fields.at(tsw_delta_added).as_indexed_view().size() != 0 ||
+                   fields.at(tsw_delta_removed).as_indexed_view().size() != 0;
+        }
+
         template <bool Replicate>
         void apply_tsw_delta(const TSOutputView &out, const ValueView &delta)
         {
             auto window = out.as_window();
             auto mutation = window.begin_mutation(out.evaluation_time());
-            if (delta.schema() == out.schema()->authored_delta_schema)
+            // An authored arrival is a bare element, so it can be a subclass of the element type.
+            if (TypeRegistry::instance().value_is_a(delta.schema(), out.schema()->authored_delta_schema))
             {
                 mutation.push(delta);
                 return;
@@ -2419,6 +2485,20 @@ namespace hgraph
                         invalidate_target(destination());
                     }
                 }
+                // An assembled bundle or list reads unmodified when its last
+                // child clears. The clear is recorded on the child.
+                else if (!in.valid() && in.schema()->kind == TSTypeKind::TSL) { forward_changes(destination(), in); }
+                else if (!in.valid() && in.schema()->kind == TSTypeKind::TSB)
+                {
+                    const auto dest = destination();
+                    forward_changes(dest, in);
+                    // It holds a value only through its fields; an owned bundle
+                    // stays valid without them.
+                    const auto fields = dest.as_bundle();
+                    bool       held   = false;
+                    for (std::size_t i = 0; i < fields.size() && !held; ++i) { held = fields.at(i).valid(); }
+                    if (!held) { invalidate_target(dest); }
+                }
                 return;
             }
             if (ts_data_detail::child_delta_worth_capturing(in)) { forward_changes(destination(), in); }
@@ -2506,7 +2586,9 @@ namespace hgraph
         {
             throw std::invalid_argument("forward_delta requires matching time-series endpoints and a bound output");
         }
-        forward_changes(out, in);
+        // A root that lost its value reads unmodified, as a child does.
+        if (!in.modified() && !in.valid()) { forward_child(in, [&] { return out.borrowed_ref(); }); }
+        else { forward_changes(out, in); }
     }
 
     Value capture_dict_delta_where(const TSInputView &in, DeltaKeySelector selects,
@@ -2611,6 +2693,187 @@ namespace hgraph
             throw std::invalid_argument("window replacement exceeds configured duration");
     }
 
+    namespace
+    {
+        /** The state-dependent half of ``validate_window_delta``: the counts
+            and times the window storage refuses. */
+        void validate_window_target(const TSValueTypeMetaData &schema, const ValueView &delta, const DeltaTarget &target)
+        {
+            if (target.changed) { throw std::invalid_argument("a window delta cannot follow another change to its window"); }
+            const auto fields      = delta.as_bundle();
+            const auto replacement = fields.at(tsw_delta_replacement);
+            if (replacement.has_value())
+            {
+                const auto samples = replacement.as_indexed_view();
+                // Chronological already, so the last is the latest.
+                if (samples.size() != 0 &&
+                    samples.at(samples.size() - 1).as_bundle().at(tsw_sample_time).checked_as<DateTime>() > target.now)
+                {
+                    throw std::invalid_argument("window sample timestamps cannot be in the future");
+                }
+                return;
+            }
+            const auto  added   = fields.at(tsw_delta_added).as_indexed_view().size();
+            const auto  removed = fields.at(tsw_delta_removed).as_indexed_view().size();
+            std::size_t held = 0, expired = 0;
+            if (target.out != nullptr)
+            {
+                const auto window_out = target.out->as_window();
+                const auto window     = window_out.data_view();
+                held                  = window.size();
+                expired               = window.removed_values(target.now).limit;
+            }
+            const auto drop = fields.at(tsw_delta_cleared).checked_as<bool>() ? held : removed - std::min(expired, removed);
+            if (drop > held || (!schema.is_duration_based() && held - drop + added > schema.period()))
+            {
+                throw std::invalid_argument("window delta does not match the number of samples the window holds");
+            }
+        }
+    }  // namespace
+
+    void validate_delta(const TSValueTypeMetaData &schema, const ValueView &delta, const DeltaTarget &target)
+    {
+        if (!delta.has_value()) { return; }  // an unchanged or withdrawn child
+        // Only a window's own state decides, so nothing else looks its child up.
+        const bool stateful = target.out != nullptr && schema.contains_window();
+        const auto validate_child = [&](const TSValueTypeMetaData &child_schema, const ValueView &child,
+                                        const std::optional<TSOutputView> &held, bool changed) {
+            validate_delta(child_schema, child,
+                           {.out = held ? &*held : nullptr, .now = target.now, .changed = target.changed || changed});
+        };
+        switch (schema.kind)
+        {
+            case TSTypeKind::TSW:
+                if (delta.schema() != schema.authored_delta_schema)
+                {
+                    validate_window_delta(schema, delta);
+                    validate_window_target(schema, delta, target);
+                }
+                return;
+            case TSTypeKind::TSD: {
+                const auto fields   = delta.as_bundle();
+                const auto modified = fields.at(tsd_delta_modified);
+                if (!modified.has_value()) { return; }
+                const auto removed = fields.at(tsd_delta_removed);
+                for (const auto &[key, child] : modified.as_map())
+                {
+                    std::optional<TSOutputView> held;
+                    if (stateful)
+                    {
+                        const auto dict = target.out->as_dict();
+                        if (dict.contains(key)) { held.emplace(dict.at_slot(dict.find_slot(key))); }
+                    }
+                    validate_child(*schema.element_ts(), child, held,
+                                   removed.has_value() && removed.as_set().contains(key));
+                }
+                return;
+            }
+            case TSTypeKind::TSB: {
+                const auto fields = delta.as_bundle();
+                for (std::size_t index = 0; index < fields.size(); ++index)
+                {
+                    if (!fields.element_valid(index)) { continue; }
+                    std::optional<TSOutputView> held;
+                    if (stateful)
+                    {
+                        const auto bundle = target.out->as_bundle();
+                        held.emplace(bundle.at(index));
+                    }
+                    validate_child(*schema.fields()[index].type, fields.at(index), held, false);
+                }
+                return;
+            }
+            case TSTypeKind::TSL: {
+                // A retained pre-1815 fixed-list recording holds only the index map.
+                const bool bare = delta.schema()->value_kind() == ValueTypeKind::Map;
+                const auto part = [&](std::size_t field) {
+                    if (bare) { return field == tsl_delta_modified ? ValueView{delta.binding(), delta.data()} : ValueView{}; }
+                    const auto fields = delta.as_bundle();
+                    return field < fields.size() && fields.element_valid(field) ? fields.at(field) : ValueView{};
+                };
+                const auto modified = part(tsl_delta_modified);
+                const auto removed  = part(tsl_delta_removed);
+                const auto size     = part(tsl_delta_size);
+                auto       limit    = schema.fixed_size();
+                const auto check    = [](const ValueView &position, std::size_t end, const char *message) {
+                    const auto index = position.checked_as<Int>();
+                    if (index < 0 || static_cast<std::size_t>(index) >= end) { throw std::out_of_range(message); }
+                };
+                if (removed.has_value())
+                {
+                    for (const auto position : removed.as_set())
+                    {
+                        check(position, limit, "TSL removal outside the declared size");
+                    }
+                }
+                if (size.has_value())
+                {
+                    const auto length = size.checked_as<Int>();
+                    if (length < 0 || !schema.is_unbounded_tsl()) { throw std::invalid_argument("invalid TSL resize"); }
+                    limit = static_cast<std::size_t>(length);
+                }
+                if (modified.has_value())
+                {
+                    // A two-field patch, the earlier dynamic form, truncates by
+                    // its removals and may write the same positions again.
+                    const bool exclusive = removed.has_value() && delta.as_bundle().size() != 2;
+                    for (const auto &[position, child] : modified.as_map())
+                    {
+                        check(position, limit, "TSL update outside the declared size");
+                        if (exclusive && removed.as_set().contains(position))
+                        {
+                            throw std::invalid_argument("a TSL position cannot be modified and removed together");
+                        }
+                        std::optional<TSOutputView> held;
+                        const auto                  index = static_cast<std::size_t>(position.checked_as<Int>());
+                        if (stateful)
+                        {
+                            const auto list = target.out->as_list();
+                            if (index < list.size()) { held.emplace(list.at(index)); }
+                        }
+                        validate_child(*schema.element_ts(), child, held, false);
+                    }
+                }
+                return;
+            }
+            default: return;
+        }
+    }
+
+    void validate_current_value(const TSValueTypeMetaData &schema, const ValueView &value)
+    {
+        if (!value.has_value() || !schema.contains_window()) { return; }
+        switch (schema.kind)
+        {
+            case TSTypeKind::TSW: {
+                const auto samples = value.as_indexed_view();
+                if (!schema.is_duration_based() && samples.size() > schema.period())
+                {
+                    throw std::length_error("a window's value is longer than its period");
+                }
+                for (std::size_t index = 0; index < samples.size(); ++index)
+                {
+                    if (!samples.at(index).has_value()) { throw std::invalid_argument("a window's value has an unset sample"); }
+                }
+                return;
+            }
+            case TSTypeKind::TSD:
+                for (const auto &[key, child] : value.as_map()) { validate_current_value(*schema.element_ts(), child); }
+                return;
+            case TSTypeKind::TSL:
+            case TSTypeKind::TSB: {
+                const auto children = value.as_indexed_view();
+                for (std::size_t index = 0; index < children.size(); ++index)
+                {
+                    const auto &child = schema.kind == TSTypeKind::TSB ? *schema.fields()[index].type : *schema.element_ts();
+                    validate_current_value(child, children.at(index));
+                }
+                return;
+            }
+            default: return;
+        }
+    }
+
     void apply_delta(const TSOutputView &out, const ValueView &delta)
     {
         // Trusted ops access: out.type_ref() replayed the full intern-time
@@ -2623,6 +2886,72 @@ namespace hgraph
         const auto &ops = data.ops();
         if (!ops.delta_has_effect_impl(out, delta)) { return; }
         ops.apply_delta_impl(out, delta);
+    }
+
+    bool delta_conflicts(const TSOutputView &out, const ValueView &delta)
+    {
+        if (!out.data_view().valid()) throw std::logic_error("delta_conflicts requires a canonical output type record");
+        if (!delta.has_value()) { return false; }
+        const auto &schema = *out.schema();
+        switch (schema.kind)
+        {
+            case TSTypeKind::TSW:
+                return ts_data_detail::window_delta_writes(schema, delta) &&
+                       !out.as_window().begin_mutation(out.evaluation_time()).can_push();
+
+            case TSTypeKind::TSD: {
+                // A TS child is written whole, so its retained slot cannot leak.
+                if (schema.element_ts()->kind == TSTypeKind::TS) { return false; }
+                const auto dict_out = out.as_dict();
+                const auto dict     = dict_out.data_view();
+                const auto modified = delta.as_bundle().at(tsd_delta_modified).as_map();
+                for (const auto &[key, child_delta] : modified)
+                {
+                    const auto slot = dict.find_stored_slot(key);
+                    if (slot == TS_DATA_NO_CHILD_ID) { continue; }
+                    if (!dict.slot_live(slot))
+                    {
+                        if (dict_out.slot_removed(slot)) { return true; }
+                    }
+                    else if (delta_conflicts(dict_out.at_slot(slot), child_delta)) { return true; }
+                }
+                return false;
+            }
+
+            case TSTypeKind::TSL: {
+                const auto                       list = out.as_list();
+                const ts_data_detail::ListPatch patch{delta, list};
+                const auto live = list.size();
+                // A list grows to a given size, or to reach a position it sets.
+                bool grows = patch.size && *patch.size > live;
+                if (patch.modified)
+                {
+                    for (auto [key, child_delta] : *patch.modified)
+                    {
+                        const auto index = key.checked_as<Int>();
+                        if (index < 0) { continue; }  // apply_delta reports it
+                        if (static_cast<std::size_t>(index) >= live) { grows = true; }
+                        else if (delta_conflicts(list.at(static_cast<std::size_t>(index)), child_delta)) { return true; }
+                    }
+                }
+                return grows && ts_data_detail::has_truncated_tail(list, out.evaluation_time());
+            }
+
+            case TSTypeKind::TSB: {
+                const auto bundle_out = out.as_bundle();
+                const auto bundle     = delta.as_bundle();
+                for (std::size_t index = 0; index < bundle.size(); ++index)
+                {
+                    if (bundle.element_valid(index) && delta_conflicts(bundle_out.at(index), bundle.at(index)))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            default: return false;
+        }
     }
 
     void apply_observed_delta(const TSOutputView &out, const ValueView &delta)
@@ -2759,6 +3088,8 @@ namespace hgraph
             return capture_current_data_delta(data, evaluation_time);
         }
 
+        Value capture_move_delta(const SampledMove &move) { return capture_move(move, false); }
+
         Value capture_target_link_keyed_delta(const TSDataView &link_view, DateTime evaluation_time, bool sampled)
         {
             const auto &schema = require_schema(link_view.schema(), "capture_target_link_keyed_delta");
@@ -2806,15 +3137,13 @@ namespace hgraph
                     // A sampled window has no delta, even for a value arriving
                     // in this cycle, so a sampled dictionary has no update for
                     // a window at any depth (TYPE-11, hgraph#2240).
-                    for (const auto &[key, child] : dict.valid_items())
+                    const auto move = link != nullptr ? link_move(*link, evaluation_time) : SampledMove{};
+                    for (const auto &[key, child] : dict.items())
                     {
-                        if (!child.valid() || !child.has_current_value() || child.ops().kind == TSTypeKind::TSW)
-                        {
-                            continue;
-                        }
-                        detail::set_projected_item(
-                            modified, key_binding, delta_binding, key,
-                            capture_current_data_delta(child, evaluation_time, true).view(), schema.element_ts());
+                        const auto change = capture_child_move(keyed_child_move(move, key, child.borrowed_ref()), true);
+                        if (!change) { continue; }
+                        detail::set_projected_item(modified, key_binding, delta_binding, key, change->view(),
+                                                   schema.element_ts());
                     }
                 }
                 else if (has_transition)

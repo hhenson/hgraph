@@ -15,6 +15,7 @@
 #include <hgraph/types/time_series/ts_output.h>         // TSOutput::binding_compatible
 #include <hgraph/types/type_resolution.h>               // ResolutionMap, ts_resolver, unifiers, ts_type
 #include <hgraph/types/value/value.h>                   // Value (scalar configuration)
+#include <hgraph/types/value/value_ops.h>               // float text for path arguments
 #include <hgraph/types/wiring_observer.h>
 #include <hgraph/util/scope.h>
 
@@ -25,7 +26,6 @@
 #include <initializer_list>
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <stdexcept>
 #include <span>
 #include <string>
@@ -219,9 +219,10 @@ namespace hgraph
             }
             else if constexpr (std::floating_point<V>)
             {
-                std::ostringstream stream;
-                stream << value;
-                append_escaped_path_component(out, stream.str());
+                // The value layer's float text, as ``str_`` writes it: full
+                // precision, and "1.0" rather than the "1" of an Int. Distinct
+                // arguments must give distinct paths.
+                append_escaped_path_component(out, value_ops_detail::to_string_thunk<V>(nullptr, &value));
             }
             else if constexpr (std::same_as<V, const TSValueTypeMetaData *>)
             {
@@ -315,6 +316,7 @@ namespace hgraph
         {
             for (const auto &[name, meta] : source.ts_vars) { target.bind_ts(name, meta); }
             for (const auto &[name, meta] : source.scalar_vars) { target.bind_scalar(name, meta); }
+            for (const auto &[name, meta] : source.scalar_storage) { target.record_scalar_storage(name, meta); }
             for (const auto &[name, size] : source.size_vars) { target.bind_size(name, size); }
         }
 
@@ -333,8 +335,10 @@ namespace hgraph
             for (const auto &[name, meta] : target.scalar_vars)
             {
                 if (already_in_path.find_scalar(name) != nullptr) { continue; }
+                // The storage names the path too: it decides the layouts the
+                // service resolves to.
                 std::string value;
-                append_escaped_path_component(value, metadata_name(meta));
+                append_escaped_path_component(value, metadata_name(target.find_stored_scalar(name)));
                 segments.emplace_back(name, std::move(value));
             }
             for (const auto &[name, size] : target.size_vars)
@@ -1124,47 +1128,6 @@ namespace hgraph
             }
         };
 
-        template <fixed_string Name, typename... Fields>
-        struct structural_arg_schema_infer<TSB<Name, Fields...>>
-        {
-            [[nodiscard]] static const TSValueTypeMetaData *infer(const WiringStructuralSourceArg &arg)
-            {
-                if (arg.children.size() != sizeof...(Fields)) { return nullptr; }
-                auto fields = structural_arg_detail::inferred_tsb_fields<Fields...>(
-                    arg, std::index_sequence_for<Fields...>{});
-                for (const auto &field : fields)
-                {
-                    if (field.second == nullptr) { return nullptr; }
-                }
-                return TypeRegistry::instance().tsb(Name.sv(), fields);
-            }
-            [[nodiscard]] static const TSValueTypeMetaData *infer(const WiringNamedStructuralSourceArg &arg)
-            {
-                auto fields = structural_arg_detail::inferred_named_tsb_fields(arg);
-                if (fields.empty()) { return nullptr; }
-                return TypeRegistry::instance().tsb(Name.sv(), fields);
-            }
-        };
-
-        template <typename ValueBundle, typename... Fields> struct structural_arg_schema_infer<NominalTSB<ValueBundle, Fields...>>
-        {
-            [[nodiscard]] static const TSValueTypeMetaData *infer(const WiringStructuralSourceArg &arg) {
-                if (arg.children.size() != sizeof...(Fields)) { return nullptr; }
-                auto fields = structural_arg_detail::inferred_tsb_fields<Fields...>(arg, std::index_sequence_for<Fields...>{});
-                for (const auto &field : fields) {
-                    if (field.second == nullptr) { return nullptr; }
-                }
-                const auto *value = value_schema_descriptor<ValueBundle>::value_meta();
-                return TypeRegistry::instance().tsb(value, fields);
-            }
-            [[nodiscard]] static const TSValueTypeMetaData *infer(const WiringNamedStructuralSourceArg &arg) {
-                auto fields = structural_arg_detail::inferred_named_tsb_fields(arg);
-                if (fields.empty()) { return nullptr; }
-                const auto *value = value_schema_descriptor<ValueBundle>::value_meta();
-                return TypeRegistry::instance().tsb(value, fields);
-            }
-        };
-
         template <fixed_string VarName, typename... TConstraints>
         struct structural_arg_schema_infer<UnNamedTSB<TsVar<VarName, TConstraints...>>>
         {
@@ -1212,6 +1175,41 @@ namespace hgraph
         {
         };
 
+
+        /** The pattern a structural initializer is inferred and unified against.
+            The initializer supplies fields, never a bundle: a declared named or
+            nominal bundle is matched field by field, and its name is resolved
+            only from the declaration (``ts_resolver``). Inferring it under the
+            declared name would register that name with the caller's order,
+            subset and ``REF`` fields (hgraph#2275). */
+        template <typename Expected>
+        struct structural_arg_pattern
+        {
+            using type = Expected;
+        };
+
+        template <fixed_string Name, typename... Fields>
+        struct structural_arg_pattern<TSB<Name, Fields...>>
+        {
+            using type = UnNamedTSB<Fields...>;
+        };
+
+        template <fixed_string Name, fixed_string VarName, typename... TConstraints>
+        struct structural_arg_pattern<TSB<Name, TsVar<VarName, TConstraints...>>>
+        {
+            using type = TSB<Name, TsVar<VarName, TConstraints...>>;
+        };
+
+        template <typename ValueBundle, typename... Fields>
+        struct structural_arg_pattern<NominalTSB<ValueBundle, Fields...>>
+        {
+            using type = UnNamedTSB<Fields...>;
+        };
+
+        template <typename Schema>
+        struct structural_arg_pattern<REF<Schema>> : structural_arg_pattern<Schema>
+        {
+        };
 
         /** The structural-REF node over ``source``: it publishes
             ``REF<value of schema>`` (``schema`` may itself be a ``REF``) for
@@ -2023,7 +2021,7 @@ namespace hgraph
                                 // unify from the published port's schema.
                                 ts_unifier<typename graph_wiring_detail::in_param_schema<P>::type>::unify(
                                     graph_wiring_detail::resolve_context_source(w, P::field_name.sv()).schema,
-                                    map);
+                                    map, MatchMode::Input);
                             }
                             else if constexpr (arg_index != call_args_detail::npos ||
                                                default_index != call_args_detail::npos)
@@ -2040,16 +2038,18 @@ namespace hgraph
                                                       "wire<T>: a time-series input expects a Port argument or structural initializer");
                                         if constexpr (graph_wiring_detail::is_structural_source_arg<A>::value)
                                         {
-                                            using Expected = typename graph_wiring_detail::in_param_schema<P>::type;
+                                            using Expected = typename graph_wiring_detail::structural_arg_pattern<
+                                                typename graph_wiring_detail::in_param_schema<P>::type>::type;
                                             const auto *inferred =
                                                 graph_wiring_detail::structural_arg_schema_infer<Expected>::infer(
                                                     call_args_detail::payload_at<arg_index>(arg_tuple));
-                                            if (inferred != nullptr) { ts_unifier<Expected>::unify(inferred, map); }
+                                            if (inferred != nullptr) { ts_unifier<Expected>::unify(inferred, map, MatchMode::Input); }
                                         }
                                         else
                                         {
                                             ts_unifier<typename graph_wiring_detail::in_param_schema<P>::type>::unify(
-                                                call_args_detail::payload_at<arg_index>(arg_tuple).erased().schema, map);
+                                                call_args_detail::payload_at<arg_index>(arg_tuple).erased().schema, map,
+                                                MatchMode::Input);
                                         }
                                     }
                                 }
@@ -2652,11 +2652,18 @@ namespace hgraph
                 });
         }
 
+        /**
+         * ``output_meta`` is the INTERFACE schema, the one the paired source
+         * publishes. The port is adapted to it like any node input, so a
+         * derived type is converted and a REF is read as its value.
+         */
         [[nodiscard]] inline const WiringInstance *shared_output_relay_capture(
             Wiring &w, std::type_index marker, const TSValueTypeMetaData *output_meta,
             const std::string &full_path, WiringPortRef output, WiringPortRef shared_output)
         {
-            std::array<WiringPortRef, 2> sources{output, shared_output};
+            std::array<WiringPortRef, 2> sources{
+                graph_wiring_detail::adapt_source_for_input(w, output_meta, std::move(output)),
+                std::move(shared_output)};
             std::array<WiringInputRef, 2> inputs{{
                 WiringInputRef{.source = sources[0]},
                 // Sanctioned backward link: the capture reads the source it
@@ -2673,7 +2680,7 @@ namespace hgraph
             // Shared-output relays are RANK-CORRECT and same-cycle: the rank
             // dependency places the paired source after this capture, so the
             // capture schedules the source for the CURRENT evaluation time.
-            w.add_same_cycle_pair(capture.peered_node(), shared_output.peered_node());
+            w.add_same_cycle_pair(capture.peered_node(), sources[1].peered_node());
             return capture.peered_node();
         }
     }

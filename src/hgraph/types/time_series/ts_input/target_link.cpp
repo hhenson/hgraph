@@ -12,10 +12,14 @@
 #include <hgraph/types/time_series/ts_data/proxy.h>
 #include <hgraph/types/time_series/ts_input/detail.h>
 
+#include <hgraph/types/value/value_hash.h>
 #include <hgraph/util/scope.h>
+
+#include <ankerl/unordered_dense.h>
 
 #include <algorithm>
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <stdexcept>
 #include <unordered_map>
@@ -190,22 +194,25 @@ namespace hgraph::detail
                 node.resolved = {};
             });
             if (!node.scheduling_subscribed) { return; }
+            Notifiable *const observer = node.own_observer != nullptr
+                                             ? static_cast<Notifiable *>(node.own_observer.get())
+                                             : &notifier;
             auto view = node.observed.data_view();
             if (node.observation_kind == TSInputObservationKind::Key)
             {
                 // The key bucket is gone once the source invalidated or the
                 // key was never registered: nothing to release then.
-                if (view.valid() && view.tracking().observers.contains_key(node.key.view(), &notifier))
+                if (view.valid() && view.tracking().observers.contains_key(node.key.view(), observer))
                 {
                     [[maybe_unused]] auto unsubscribe_observer =
-                        make_scope_exit<true>([&] { view.unsubscribe_key(node.key.view(), &notifier); });
+                        make_scope_exit<true>([&] { view.unsubscribe_key(node.key.view(), observer); });
                 }
                 return;
             }
-            if (view.valid() && view.tracking().observers.contains(&notifier))
+            if (view.valid() && view.tracking().observers.contains(observer))
             {
                 [[maybe_unused]] auto unsubscribe_observer =
-                    make_scope_exit<true>([&] { view.unsubscribe(&notifier); });
+                    make_scope_exit<true>([&] { view.unsubscribe(observer); });
             }
         }
 
@@ -229,6 +236,7 @@ namespace hgraph::detail
                               TSInputTargetLinkState::SchedulingNotifier &notifier) noexcept
         {
             unsubscribe_node(node, notifier);
+            node.key_watch.reset();
             node.awaiting_leaf = false;
             node.awaiting_position = false;
             node.awaiting_child_count = 0;
@@ -245,6 +253,7 @@ namespace hgraph::detail
             else { node.observed.reset(); }
             node.resolved = {};
             node.scheduling_subscribed = false;
+            node.key_watch.reset();
             node.awaiting_leaf = false;
             node.awaiting_position = false;
             node.awaiting_child_count = 0;
@@ -267,9 +276,13 @@ namespace hgraph::detail
 
         void replace_tree_observers(TSInputTargetActiveNode                    &node,
                                     TSInputTargetLinkState::SchedulingNotifier &previous,
-                                    TSInputTargetLinkState::SchedulingNotifier &replacement) noexcept
+                                    TSInputTargetLinkState::SchedulingNotifier &replacement,
+                                    TSInputTargetLinkState                     &state) noexcept
         {
-            if (node.scheduling_subscribed)
+            if (node.key_watch != nullptr) { node.key_watch->state = &state; }
+            // A path's own observer moves with its node; only its state changes.
+            if (node.own_observer != nullptr) { node.own_observer->state = &state; }
+            else if (node.scheduling_subscribed)
             {
                 if (node.observation_kind == TSInputObservationKind::Key)
                     node.observed.data_view().replace_key_observer(
@@ -277,7 +290,7 @@ namespace hgraph::detail
                 else { replace_observer(node.observed, &previous, &replacement); }
             }
             node.children.for_each([&](std::size_t, TSInputTargetActiveNode &child) {
-                replace_tree_observers(child, previous, replacement);
+                replace_tree_observers(child, previous, replacement, state);
             });
         }
 
@@ -501,6 +514,7 @@ namespace hgraph::detail
             // producer's own clocks predate it.
             owner.last_sample_time = transition->prior_sample_time;
             transition->clear();
+            if (owner.tracking.last_modified_time != time) { owner.tracking.parent.notify_child_cancelled(time); }
             return true;
         }
 
@@ -819,17 +833,26 @@ namespace hgraph::detail
                                                const TSValueTypeMetaData *&current_schema,
                                                const TSInputTargetActiveNode *node,
                                                bool *missing_position,
-                                               bool *missing_nested_position = nullptr)
+                                               bool *missing_nested_position = nullptr,
+                                               bool *crossed_link = nullptr)
         {
             if (node == nullptr || node->parent == nullptr) { return current.valid() && current_schema != nullptr; }
-            if (!project_target_path(current, current_schema, node->parent, missing_position, missing_nested_position))
+            if (!project_target_path(current, current_schema, node->parent, missing_position, missing_nested_position,
+                                     crossed_link))
             {
                 return false;
+            }
+            // The root link's own repoints resubscribe the trie; only a link
+            // below it can move unseen.
+            if (crossed_link != nullptr && node->parent->parent != nullptr && target_link_storage(current) != nullptr)
+            {
+                *crossed_link = true;
             }
 
             const auto &ops = input_endpoint_ops_for(current_schema);
             if (ops.target_child == nullptr || ops.child_schema == nullptr) { return false; }
-            current = ops.target_child(current, node->slot);
+            current = target_child_at_node(current_schema, current, *node);
+            // A dictionary's missing key is watched instead (sync_key_watch).
             if (!current.valid() && current_schema->is_unbounded_tsl())
             {
                 if (missing_position != nullptr) { *missing_position = true; }
@@ -855,15 +878,17 @@ namespace hgraph::detail
             });
         }
 
-        [[nodiscard]] bool path_has_unbounded_tsl(
+        [[nodiscard]] bool path_may_await_position(
             const TSValueTypeMetaData *root_schema,
             const TSInputTargetActiveNode *node) noexcept
         {
             if (root_schema == nullptr || node == nullptr || node->parent == nullptr) { return false; }
             const auto *parent_schema = target_schema_at_node(root_schema, node->parent);
             if (parent_schema != nullptr && parent_schema->is_unbounded_tsl()) { return true; }
-            return path_has_unbounded_tsl(root_schema, node->parent);
+            return path_may_await_position(root_schema, node->parent);
         }
+
+        void propagate_awaiting(TSInputTargetActiveNode &node) noexcept;
 
         void set_node_awaiting_leaf(TSInputTargetActiveNode &node, bool next_leaf) noexcept
         {
@@ -871,8 +896,12 @@ namespace hgraph::detail
             const bool was_awaiting = node.awaiting_position;
             node.awaiting_leaf = next_leaf;
             node.awaiting_position = node.awaiting_leaf || node.awaiting_child_count != 0;
-            if (node.awaiting_position == was_awaiting) { return; }
+            if (node.awaiting_position != was_awaiting) { propagate_awaiting(node); }
+        }
 
+        /** Carry a change of ``node.awaiting_position`` into its ancestors. */
+        void propagate_awaiting(TSInputTargetActiveNode &node) noexcept
+        {
             bool child_now_awaiting = node.awaiting_position;
             TSInputTargetActiveNode *root = &node;
             for (auto *parent = node.parent; parent != nullptr; parent = parent->parent)
@@ -908,9 +937,11 @@ namespace hgraph::detail
             const TSValueTypeMetaData &schema,
             const TSInputTargetActiveNode &node,
             bool &missing_position,
-            bool *missing_nested_position = nullptr)
+            bool *missing_nested_position = nullptr,
+            bool *crossed_link = nullptr)
         {
-            auto observed = link.target_output_at_path(schema, &node, &missing_position, missing_nested_position);
+            auto observed = link.target_output_at_path(schema, &node, &missing_position, missing_nested_position,
+                                                       crossed_link);
             if (!observed.bound() || node.observation_kind == TSInputObservationKind::Value)
             {
                 return observed;
@@ -939,17 +970,76 @@ namespace hgraph::detail
                 return;
             }
 
-            if (node.observation_kind == TSInputObservationKind::Key)
+            const bool keyed = node.observation_kind == TSInputObservationKind::Key;
+            // The root's key is observed through the state's own keyed
+            // tracking subscription, unless a non-peered parent keeps that
+            // subscription on the whole producer (hgraph#2061).
+            if (keyed && state.active_root() == &node && state.may_narrow_tracking()) { return; }
+
+            auto        view     = node.observed.data_view();
+            Notifiable *observer = &state.scheduling_notifier;
+            // Two paths can reach one element (TSInputTargetPathObserver). One
+            // registration would serve both and leave with the first of them.
+            if (node.own_observer == nullptr && view.valid() &&
+                (keyed ? view.tracking().observers.contains_key(node.key.view(), observer)
+                       : view.tracking().observers.contains(observer)))
             {
-                // The root's key is observed through the state's own keyed
-                // tracking subscription, unless a non-peered parent keeps
-                // that subscription on the whole producer (hgraph#2061).
-                if (state.active_root() == &node && state.may_narrow_tracking()) { return; }
-                node.observed.data_view().subscribe_key(
-                    node.key.view(), &state.scheduling_notifier);
+                node.own_observer = std::make_unique<TSInputTargetPathObserver>(state);
             }
-            else { node.observed.data_view().subscribe(&state.scheduling_notifier); }
+            if (node.own_observer != nullptr) { observer = node.own_observer.get(); }
+
+            if (keyed) { view.subscribe_key(node.key.view(), observer); }
+            else { view.subscribe(observer); }
             node.scheduling_subscribed = true;
+        }
+
+        [[nodiscard]] bool has_keyed_step(const TSInputTargetActiveNode &node) noexcept
+        {
+            for (const auto *step = &node; step != nullptr; step = step->parent)
+            {
+                if (step->entry_key.has_value()) { return true; }
+            }
+            return false;
+        }
+
+        /** The dictionary ``node`` reads on the producer in hand; unbound when
+            the path to it is. */
+        [[nodiscard]] TSOutputHandle dictionary_at_node(const TSInputTargetLinkStorage &link,
+                                                        const TSValueTypeMetaData &schema,
+                                                        const TSInputTargetActiveNode &node)
+        {
+            bool missing_position = false;
+            const auto handle = link.target_output_at_path(schema, &node, &missing_position);
+            if (!handle.bound()) { return {}; }
+            TSDataView dict = handle.data_view();
+            if (const auto *forwarding = target_link_storage(dict); forwarding != nullptr)
+            {
+                dict = forwarding->producer_view();
+            }
+            if (!dict.valid()) { return {}; }
+            return TSOutputHandle{handle.output(), dict.borrowed_ref()};
+        }
+
+        /** Hold a key watch on ``node``'s dictionary while ``node`` or a
+            descendant is active (``active``). */
+        void sync_key_watch(TSInputTargetLinkStorage &link, TSInputTargetLinkState &state,
+                            const TSValueTypeMetaData &schema, TSInputTargetActiveNode &node, bool active)
+        {
+            TSOutputHandle wanted{};
+            if (active && node.parent != nullptr && node.entry_key.has_value())
+            {
+                if (const auto dict = dictionary_at_node(link, schema, *node.parent); dict.bound())
+                {
+                    wanted = TSOutputHandle{dict.output(), structural_observation_for(dict.data_view())};
+                }
+            }
+            if (node.key_watch != nullptr && node.key_watch->key_set.same_as(wanted)) { return; }
+            node.key_watch.reset();
+            if (!wanted.bound()) { return; }
+            auto watch = std::make_unique<TSInputTargetKeyWatch>(state, node, Value{node.entry_key.view()});
+            wanted.data_view().subscribe_key(watch->key.view(), watch.get());
+            watch->key_set = wanted;
+            node.key_watch = std::move(watch);
         }
 
         bool resubscribe_tree(TSInputTargetLinkStorage &link,
@@ -963,15 +1053,18 @@ namespace hgraph::detail
             else if (!retry_missing || !node.observed.bound())
             {
                 node.awaiting_leaf = false;
-                const auto observed =
-                    observation_at_path(link, schema, node, node.awaiting_leaf, missing_nested_position);
+                bool crossed_link = false;
+                const auto observed = observation_at_path(link, schema, node, node.awaiting_leaf,
+                                                          missing_nested_position, &crossed_link);
+                node.reads_by_key = crossed_link && has_keyed_step(node);
                 if (!node.observed.same_as(observed))
                 {
                     unsubscribe_node(node, state.scheduling_notifier);
                     node.observed = observed;
                     node.refresh_resolved();
+                    state.note_observed(node);
                     subscribe_scheduling_notifier(state, node);
-                    appeared = retry_missing && observed.bound() && observed.data_view().has_current_value();
+                    appeared = observed.bound() && observed.data_view().has_current_value();
                 }
             }
 
@@ -983,6 +1076,10 @@ namespace hgraph::detail
             });
             node.awaiting_child_count = awaiting_children;
             node.awaiting_position = node.awaiting_leaf || awaiting_children != 0;
+            if (node.entry_key.has_value())
+            {
+                sync_key_watch(link, state, schema, node, node.has_any_active());
+            }
             return appeared;
         }
     }  // namespace
@@ -1103,6 +1200,110 @@ namespace hgraph::detail
         return children.find(slot_index);
     }
 
+    struct TSInputTargetObservedIndex
+    {
+        ankerl::unordered_dense::map<const TSDataTracking *, std::vector<TSInputTargetActiveNode *>> nodes;
+        std::size_t entries{0};
+        /** Entry count after the build; past twice that, stale entries
+            dominate and the index is dropped to be rebuilt. */
+        std::size_t built{0};
+
+        void add(TSInputTargetActiveNode &node)
+        {
+            nodes[node.resolved.tracking].push_back(&node);
+            ++entries;
+        }
+
+        void add_tree(TSInputTargetActiveNode &node)
+        {
+            if (node.resolved.tracking != nullptr) { add(node); }
+            node.children.for_each([&](std::size_t, TSInputTargetActiveNode &child) { add_tree(child); });
+        }
+
+        [[nodiscard]] DynamicStorageMetrics dynamic_storage_metrics() const noexcept
+        {
+            const std::size_t fixed = sizeof(TSInputTargetObservedIndex);
+            const std::size_t used = entries * sizeof(TSInputTargetActiveNode *) +
+                                     nodes.size() * sizeof(typename decltype(nodes)::value_type);
+            const std::size_t held = entries * sizeof(TSInputTargetActiveNode *) +
+                                     nodes.values().capacity() * sizeof(typename decltype(nodes)::value_type) +
+                                     nodes.bucket_count() * sizeof(typename decltype(nodes)::bucket_type);
+            return {fixed + used, fixed + held};
+        }
+    };
+
+    void TSInputTargetObservedIndexDelete::operator()(TSInputTargetObservedIndex *index) const noexcept
+    {
+        delete index;
+    }
+
+    void TSInputTargetLinkState::note_observed(TSInputTargetActiveNode &node) noexcept
+    {
+        if (observed_index == nullptr || node.resolved.tracking == nullptr) { return; }
+        const bool added = fallback_on_exception(false, [&] {
+            observed_index->add(node);
+            return true;
+        });
+        if (!added || observed_index->entries > 2 * observed_index->built + 8) { observed_index.reset(); }
+    }
+
+    /**
+     * Key index of a TSD node's keyed children (hgraph#2115): every child
+     * with an ``entry_key``, found by key in one hash
+     * probe. Non-owning; the children map owns the nodes, which are never
+     * destroyed before their parent (non-pruning invariant). An ``entry_key``
+     * changes only in ``label_keyed_child``, which unindexes the node first.
+     */
+    struct TSInputTargetEntryIndex
+    {
+        struct Hash
+        {
+            using is_transparent = void;
+            [[nodiscard]] std::size_t operator()(const TSInputTargetActiveNode *node) const
+            {
+                return ValueHash{}(node->entry_key);
+            }
+            [[nodiscard]] std::size_t operator()(const ValueView &key) const { return ValueHash{}(key); }
+        };
+        struct Equal
+        {
+            using is_transparent = void;
+            [[nodiscard]] bool operator()(const TSInputTargetActiveNode *left,
+                                          const TSInputTargetActiveNode *right) const
+            {
+                return left == right || ValueEqual{}(left->entry_key, right->entry_key);
+            }
+            [[nodiscard]] bool operator()(const TSInputTargetActiveNode *node, const ValueView &key) const
+            {
+                return ValueEqual{}(node->entry_key, key);
+            }
+            [[nodiscard]] bool operator()(const ValueView &key, const TSInputTargetActiveNode *node) const
+            {
+                return ValueEqual{}(node->entry_key, key);
+            }
+        };
+        ankerl::unordered_dense::set<TSInputTargetActiveNode *, Hash, Equal> nodes;
+        /** Nodes the last sweep found reusable; each is checked again on use. */
+        std::vector<TSInputTargetActiveNode *> spare{};
+        std::size_t sweep_at{8};
+
+        [[nodiscard]] DynamicStorageMetrics dynamic_storage_metrics() const noexcept
+        {
+            using bucket_type = typename decltype(nodes)::bucket_type;
+            return {
+                .live_bytes = sizeof(TSInputTargetEntryIndex) +
+                              nodes.size() * (sizeof(TSInputTargetActiveNode *) + sizeof(bucket_type)) +
+                              spare.size() * sizeof(TSInputTargetActiveNode *),
+                .reserved_bytes = sizeof(TSInputTargetEntryIndex) +
+                                  nodes.values().capacity() * sizeof(TSInputTargetActiveNode *) +
+                                  nodes.bucket_count() * sizeof(bucket_type) +
+                                  spare.capacity() * sizeof(TSInputTargetActiveNode *),
+            };
+        }
+    };
+
+    void TSInputTargetEntryIndexDelete::operator()(TSInputTargetEntryIndex *index) const noexcept { delete index; }
+
     bool TSInputTargetActiveNode::has_any_active() const noexcept
     {
         if (locally_active) { return true; }
@@ -1113,7 +1314,18 @@ namespace hgraph::detail
 
     DynamicStorageMetrics TSInputTargetActiveNode::dynamic_storage_metrics() const noexcept
     {
-        DynamicStorageMetrics result = children.dynamic_storage_metrics() + key.dynamic_storage_metrics();
+        DynamicStorageMetrics result = children.dynamic_storage_metrics() + key.dynamic_storage_metrics() +
+                                          entry_key.dynamic_storage_metrics();
+        if (entry_index != nullptr) { result += entry_index->dynamic_storage_metrics(); }
+        if (key_watch != nullptr)
+        {
+            result += DynamicStorageMetrics{sizeof(TSInputTargetKeyWatch), sizeof(TSInputTargetKeyWatch)};
+            result += key_watch->key.dynamic_storage_metrics();
+        }
+        if (own_observer != nullptr)
+        {
+            result += DynamicStorageMetrics{sizeof(TSInputTargetPathObserver), sizeof(TSInputTargetPathObserver)};
+        }
         children.for_each([&](std::size_t, const TSInputTargetActiveNode &child) {
             result.live_bytes += sizeof(TSInputTargetActiveNode);
             result.reserved_bytes += sizeof(TSInputTargetActiveNode);
@@ -1121,6 +1333,39 @@ namespace hgraph::detail
         });
         return result;
     }
+
+
+    namespace
+    {
+        [[nodiscard]] TSInputTargetActiveNode *find_keyed_child(const TSInputTargetActiveNode &parent,
+                                                                const ValueView &key)
+        {
+            if (parent.entry_index == nullptr) { return nullptr; }
+            const auto found = parent.entry_index->nodes.find(key);
+            return found != parent.entry_index->nodes.end() ? *found : nullptr;
+        }
+
+        /**
+         * Give ``child`` the key ``key`` (replacing any earlier one) and index
+         * it. Everything that can throw (the key copy, its hash, the index's
+         * growth) runs before the node or the index changes, so a failure
+         * leaves the node as it was and owned; no node is ever destroyed here.
+         */
+        void label_keyed_child(TSInputTargetActiveNode &parent, TSInputTargetActiveNode &child, const ValueView &key)
+        {
+            Value fresh{key};
+            static_cast<void>(ValueHash{}(fresh));
+            if (parent.entry_index == nullptr) { parent.entry_index.reset(new TSInputTargetEntryIndex{}); }
+            auto &nodes = parent.entry_index->nodes;
+            // Grow geometrically: a reserve of size + 1 would reallocate on
+            // every insert and make reading n keys quadratic.
+            if (nodes.size() >= nodes.values().capacity()) { nodes.reserve(std::max<std::size_t>(8, 2 * nodes.size())); }
+            child.key_watch.reset();
+            if (child.entry_key.has_value()) { nodes.erase(&child); }
+            child.entry_key = std::move(fresh);
+            nodes.insert(&child);
+        }
+    }  // namespace
 
     TSInputTargetActiveNode &TSInputTargetActiveNode::ensure_child(std::size_t slot_index)
     {
@@ -1132,6 +1377,27 @@ namespace hgraph::detail
         });
     }
 
+    TSDataView target_child_at_node(const TSValueTypeMetaData *parent_schema, const TSDataView &parent,
+                                    const TSInputTargetActiveNode &node)
+    {
+        const auto &ops = input_endpoint_ops_for(parent_schema);
+        if (ops.target_child == nullptr) { return {}; }
+        std::size_t slot = node.slot;
+        // A dictionary slot is an ordinal within one producer; the key is the
+        // identity of the path, so it is resolved against the producer in hand
+        // (hgraph#2115). A key that cannot be looked up has only its slot.
+        if (parent_schema != nullptr && parent_schema->kind == TSTypeKind::TSD)
+        {
+            if (node.entry_key.has_value())
+            {
+                if (!parent.valid()) { return {}; }
+                slot = parent.as_dict().find_stored_slot(node.entry_key.view());
+            }
+            else { slot &= ~TSInputTargetActiveNode::by_slot; }
+        }
+        return ops.target_child(parent, slot);
+    }
+
     void TSInputTargetActiveNode::clear_observed() noexcept
     {
         scheduling_subscribed = false;
@@ -1141,6 +1407,7 @@ namespace hgraph::detail
         awaiting_extent = no_awaiting_extent;
         observed.reset();
         resolved = {};
+        key_watch.reset();
         children.for_each([](std::size_t, TSInputTargetActiveNode &child) {
             child.clear_observed();
         });
@@ -1197,6 +1464,16 @@ namespace hgraph::detail
         resolved.set_walk_free(walk_free);
     }
 
+    void TSInputTargetPathObserver::notify(DateTime modified_time)
+    {
+        state->scheduling_notifier.notify(modified_time);
+    }
+
+    void TSInputTargetPathObserver::source_invalidated(const TSDataTracking *source) noexcept
+    {
+        state->scheduling_notifier.source_invalidated(source);
+    }
+
     void TSInputTargetLinkState::SchedulingNotifier::set_target(Notifiable *target) noexcept
     {
         target_ = target;
@@ -1244,6 +1521,7 @@ namespace hgraph::detail
         tracks_structure = std::exchange(other.tracks_structure, false);
         tracks_key = std::exchange(other.tracks_key, false);
         producer_notified = std::exchange(other.producer_notified, false);
+        observed_index = std::move(other.observed_index);
         if (producer().bound())
         {
             if (tracks_key)
@@ -1255,10 +1533,9 @@ namespace hgraph::detail
 
         if (other.active_root_node)
         {
-            if (scheduling_notifier.target() != nullptr)
-            {
-                replace_tree_observers(*other.active_root_node, other.scheduling_notifier, scheduling_notifier);
-            }
+            // Nothing is subscribed through the notifier without a target;
+            // key watches are repointed either way.
+            replace_tree_observers(*other.active_root_node, other.scheduling_notifier, scheduling_notifier, *this);
             active_root_node = std::move(other.active_root_node);
         }
     }
@@ -1286,7 +1563,7 @@ namespace hgraph::detail
             if (!fixed_extent)
             {
                 bool nested_missing = false;
-                appeared = resubscribe_tree(*owner, *target.schema(), *root, true, &nested_missing);
+                if (resubscribe_tree(*owner, *target.schema(), *root, true, &nested_missing)) { appeared = true; }
                 update_root_awaiting_extent(*this, nested_missing);
             }
         }
@@ -1301,6 +1578,65 @@ namespace hgraph::detail
                                 // every key (hgraph#2061).
                                 (root->observation_kind == TSInputObservationKind::Key && tracks_key));
         if (appeared || root_tick) { scheduling_notifier.notify(modified_time); }
+    }
+
+    void TSInputTargetLinkState::key_modified(TSInputTargetActiveNode &node, DateTime modified_time)
+    {
+        if (owner == nullptr || !target.bound()) { return; }
+        if (!detail::enclosing_slots_alive(owner->tracking.parent, modified_time)) { return; }
+        // Only this path is visited, so a cycle that changes many keys costs
+        // one path each. A handle may still be bound to the key's old slot, so
+        // every position on the path is projected again.
+        const bool was_awaiting = node.awaiting_position;
+        const bool appeared = resubscribe_tree(*owner, *target.schema(), node);
+        if (node.awaiting_position != was_awaiting) { propagate_awaiting(node); }
+        if (node.awaiting_position && active_root() != nullptr)
+        {
+            active_root()->awaiting_extent = TSInputTargetActiveNode::no_awaiting_extent;
+        }
+        if (appeared) { scheduling_notifier.notify(modified_time); }
+    }
+
+    void TSInputTargetLinkState::key_source_invalidated(TSInputTargetActiveNode &node) noexcept
+    {
+        if (owner == nullptr || !target.bound() || !producer().bound()) { return; }
+        // Only a growing list can bring the dictionary back without a rebind.
+        if (!path_may_await_position(target.schema(), &node)) { return; }
+        // The watch is gone with its dictionary, so the root's retry is what
+        // reaches these paths again.
+        const auto await = [&](auto &&self, TSInputTargetActiveNode &step) noexcept -> void {
+            if (step.locally_active)
+            {
+                set_node_awaiting_leaf(step, true);
+                active_root_node->awaiting_extent = TSInputTargetActiveNode::no_awaiting_extent;
+            }
+            step.children.for_each([&](std::size_t, TSInputTargetActiveNode &child) { self(self, child); });
+        };
+        await(await, node);
+    }
+
+    void TSInputTargetKeyWatch::source_invalidated(const TSDataTracking *) noexcept
+    {
+        key_set.reset();
+        state->key_source_invalidated(*node);
+    }
+
+    TSInputTargetKeyWatch::~TSInputTargetKeyWatch() noexcept
+    {
+        if (!key_set.bound()) { return; }
+        static_cast<void>(fallback_on_exception(false, [&] {
+            auto view = key_set.data_view();
+            if (view.valid() && view.tracking().observers.contains_key(key.view(), this))
+            {
+                view.unsubscribe_key(key.view(), this);
+            }
+            return true;
+        }));
+    }
+
+    void TSInputTargetKeyWatch::notify(DateTime modified_time)
+    {
+        state->key_modified(*node, modified_time);
     }
 
     TSOutputHandle TSInputTargetLinkState::tracking_source() const
@@ -1388,6 +1724,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkState::clear_active_observed() noexcept
     {
+        observed_index.reset();
         if (active_root_node) { active_root_node->clear_observed(); }
     }
 
@@ -1401,34 +1738,51 @@ namespace hgraph::detail
         // path passed through a growing list whose tail was flushed in place,
         // mark it awaiting so the next producer tick reattaches it (hgraph#2118).
         const auto *root_schema = target.bound() ? target.schema() : nullptr;
-        bool invalidated_awaiting = false;
-        const auto clear = [&](auto &&self, TSInputTargetActiveNode &node) noexcept -> bool {
-            if (node.resolved.tracking == source)
+        const auto clear = [&](TSInputTargetActiveNode &node) noexcept {
+            if (node.resolved.tracking != source) { return; }
+            node.scheduling_subscribed = false;
+            node.observed.reset();
+            node.resolved = {};
+            if (!node.locally_active || !producer().bound()) { return; }
+            if (path_may_await_position(root_schema, &node))
             {
-                node.scheduling_subscribed = false;
-                node.observed.reset();
-                node.resolved = {};
-                if (node.locally_active && producer().bound() &&
-                    path_has_unbounded_tsl(root_schema, &node))
-                {
-                    node.awaiting_leaf = true;
-                    invalidated_awaiting = true;
-                }
+                set_node_awaiting_leaf(node, true);
+                active_root_node->awaiting_extent = TSInputTargetActiveNode::no_awaiting_extent;
             }
-            std::size_t awaiting_children = 0;
-            node.children.for_each([&](std::size_t, TSInputTargetActiveNode &child) {
-                if (self(self, child)) { ++awaiting_children; }
-            });
-            node.awaiting_child_count = awaiting_children;
-            node.awaiting_position = node.awaiting_leaf || awaiting_children != 0;
-            return node.awaiting_position;
         };
-        clear(clear, *active_root_node);
-        if (invalidated_awaiting) { active_root_node->awaiting_extent = TSInputTargetActiveNode::no_awaiting_extent; }
+        // Erasing n observed keys reports n sources: look each one up rather
+        // than walk the trie for it.
+        const bool indexed = fallback_on_exception(false, [&] {
+            if (observed_index == nullptr)
+            {
+                std::unique_ptr<TSInputTargetObservedIndex, TSInputTargetObservedIndexDelete> index{
+                    new TSInputTargetObservedIndex{}};
+                index->add_tree(*active_root_node);
+                index->built = index->entries;
+                observed_index = std::move(index);
+            }
+            return true;
+        });
+        if (!indexed)
+        {
+            const auto walk = [&](auto &&self, TSInputTargetActiveNode &node) noexcept -> void {
+                clear(node);
+                node.children.for_each([&](std::size_t, TSInputTargetActiveNode &child) { self(self, child); });
+            };
+            walk(walk, *active_root_node);
+            return;
+        }
+        const auto found = observed_index->nodes.find(source);
+        if (found == observed_index->nodes.end()) { return; }
+        const auto matched = std::move(found->second);
+        observed_index->nodes.erase(found);
+        observed_index->entries -= matched.size();
+        for (auto *node : matched) { clear(*node); }
     }
 
     void TSInputTargetLinkState::unsubscribe_active_tree() noexcept
     {
+        observed_index.reset();
         if (active_root_node) { unsubscribe_tree(*active_root_node, scheduling_notifier); }
     }
 
@@ -2092,6 +2446,7 @@ namespace hgraph::detail
         clear_declared_source_view();
         last_sample_time = MIN_DT;
         structural_ops_->unbind_noexcept(*this);
+        state_.observed_index.reset();  // it points into the trie
         if (state_.active_root_node) { unsubscribe_tree_noexcept(*state_.active_root_node, state_.scheduling_notifier); }
         if (state_.tracks_key)
         {
@@ -2236,9 +2591,77 @@ namespace hgraph::detail
         return state_.ensure_active_root();
     }
 
-    TSInputTargetActiveNode &TSInputTargetLinkStorage::child_node(TSInputTargetActiveNode *parent, std::size_t slot)
+    TSInputTargetActiveNode *TSInputTargetLinkStorage::reusable_child(TSInputTargetActiveNode &owner,
+                                                                    std::size_t slot) const
     {
-        return (parent != nullptr ? *parent : root_node()).ensure_child(slot);
+        auto *candidate = owner.children.find(slot);
+        if (candidate == nullptr && owner.entry_index == nullptr) { return nullptr; }
+        if (!producer_output().bound()) { return nullptr; }
+        const auto dict = dictionary_at_node(*this, *producer_output().schema(), owner);
+        if (!dict.bound()) { return nullptr; }
+        const auto view = dict.data_view();
+        const auto dictionary = view.as_dict();
+        // A node may take another key only when nothing can still mean its old
+        // one: no activity, no prepared route, and the key gone from the
+        // producer, so no view read in this evaluation holds it.
+        const auto reusable = [&](const TSInputTargetActiveNode &node) {
+            return !node.held_by_route && !node.has_any_active() &&
+                   (!node.entry_key.has_value() ||
+                    dictionary.find_stored_slot(node.entry_key.view()) == TS_DATA_NO_CHILD_ID);
+        };
+        if (candidate != nullptr && reusable(*candidate)) { return candidate; }
+        if (owner.entry_index == nullptr) { return nullptr; }
+
+        // Other reusable nodes are collected by a sweep each time the index
+        // doubles past what survived the last one: amortised O(1) per key.
+        auto &index = *owner.entry_index;
+        for (;;)
+        {
+            while (!index.spare.empty())
+            {
+                auto *node = index.spare.back();
+                index.spare.pop_back();
+                if (reusable(*node)) { return node; }
+            }
+            if (index.nodes.size() < index.sweep_at) { return nullptr; }
+            for (auto *node : index.nodes)
+            {
+                if (reusable(*node)) { index.spare.push_back(node); }
+            }
+            index.sweep_at = std::max<std::size_t>(8, 2 * (index.nodes.size() - index.spare.size()));
+            if (index.spare.empty()) { return nullptr; }
+        }
+    }
+
+    TSInputTargetActiveNode &TSInputTargetLinkStorage::child_node(TSInputTargetActiveNode *parent, std::size_t slot,
+                                                                  const ValueView *entry_key)
+    {
+        auto &owner = parent != nullptr ? *parent : root_node();
+        if (entry_key == nullptr) { return owner.ensure_child(slot); }
+
+        // A dictionary child is identified by its key, never by the slot it
+        // holds on this producer (hgraph#2115): a node stays with its key
+        // while the producer moves. Ownership never moves, so a held view or
+        // route stays valid.
+        if (auto *by_key = find_keyed_child(owner, *entry_key); by_key != nullptr) { return *by_key; }
+
+        // A key unequal to itself (NaN) is found neither in the index nor on a
+        // producer, so its path keeps the slot, as a positional child does.
+        if (!Value{*entry_key}.equals(*entry_key))
+        {
+            return owner.ensure_child(TSInputTargetActiveNode::by_slot | slot);
+        }
+
+        if (auto *spare = reusable_child(owner, slot); spare != nullptr)
+        {
+            label_keyed_child(owner, *spare, *entry_key);
+            return *spare;
+        }
+        const auto map_key =
+            owner.children.find(slot) == nullptr ? slot : TS_DATA_NO_CHILD_ID - 1 - owner.extra_children++;
+        auto &created = owner.ensure_child(map_key);
+        label_keyed_child(owner, created, *entry_key);
+        return created;
     }
 
     void TSInputTargetLinkStorage::make_active(TSInputTargetActiveNode *node,
@@ -2267,11 +2690,31 @@ namespace hgraph::detail
         active_node.observation_kind = observation_kind;
         active_node.observed = observed_handle;
         active_node.refresh_resolved();
+        state.note_observed(active_node);
+        // The caller projected ``observed``; walk the path once to learn
+        // whether a keyed step of it goes through a forwarding link.
+        active_node.reads_by_key = false;
+        if (producer_output().bound() && has_keyed_step(active_node))
+        {
+            bool missing_position = false;
+            bool crossed_link = false;
+            static_cast<void>(target_output_at_path(*producer_output().schema(), &active_node, &missing_position,
+                                                    nullptr, &crossed_link));
+            active_node.reads_by_key = crossed_link;
+        }
         const auto *root_schema = state.target.bound() ? state.target.schema() : nullptr;
         const bool next_awaiting =
             !observed_handle.bound() && producer_output().bound() &&
-            path_has_unbounded_tsl(root_schema, &active_node);
+            path_may_await_position(root_schema, &active_node);
         set_node_awaiting_leaf(active_node, next_awaiting);
+        if (root_schema != nullptr)
+        {
+            for (auto *step = &active_node; step->parent != nullptr; step = step->parent)
+            {
+                // Every step of a path being activated has an active descendant.
+                sync_key_watch(*this, state, *root_schema, *step, true);
+            }
+        }
         if (next_awaiting && state.active_root() != nullptr)
         {
             state.active_root()->awaiting_extent = TSInputTargetActiveNode::no_awaiting_extent;
@@ -2311,6 +2754,9 @@ namespace hgraph::detail
         unsubscribe_node(*node, state_.scheduling_notifier);
         node->locally_active = false;
         set_node_awaiting_leaf(*node, false);
+        // An ancestor's watch is left until its next pass or relabel: finding
+        // out here whether it still has activity would scan its children.
+        if (node->key_watch != nullptr && !node->has_any_active()) { node->key_watch.reset(); }
         state_.refresh_tracking_subscription();
     }
 
@@ -2323,11 +2769,13 @@ namespace hgraph::detail
     TSOutputHandle TSInputTargetLinkStorage::target_output_at_path(const TSValueTypeMetaData &schema,
                                                                    const TSInputTargetActiveNode *node,
                                                                    bool *missing_position,
-                                                                   bool *missing_nested_position) const
+                                                                   bool *missing_nested_position,
+                                                                   bool *crossed_link) const
     {
         TSDataView current = producer_view();
         const auto *current_schema = &schema;
-        if (!project_target_path(current, current_schema, node, missing_position, missing_nested_position))
+        if (!project_target_path(current, current_schema, node, missing_position, missing_nested_position,
+                                 crossed_link))
         {
             return {};
         }
@@ -2339,9 +2787,7 @@ namespace hgraph::detail
         const TSInputTargetActiveNode *node) const
     {
         const auto *active_node = node != nullptr ? node : state_.active_root();
-        if (active_node != nullptr && active_node->locally_active &&
-            active_node->observation_kind == TSInputObservationKind::Value &&
-            active_node->observed.bound())
+        if (active_node != nullptr && active_node->trusts_observed())
         {
             return active_node->observed;
         }
@@ -2457,6 +2903,7 @@ namespace hgraph::detail
     DynamicStorageMetrics TSInputTargetLinkStorage::dynamic_storage_metrics() const noexcept
     {
         DynamicStorageMetrics result = structural_ops_->dynamic_storage_metrics(*this);
+        if (state_.observed_index != nullptr) { result += state_.observed_index->dynamic_storage_metrics(); }
         if (state_.active_root_node != nullptr)
         {
             result.live_bytes += sizeof(TSInputTargetActiveNode);
@@ -2500,13 +2947,26 @@ namespace hgraph::detail
         return target_schema_at_node(current, node);
     }
 
+    TSInputTargetActiveNode *target_link_find_child_node(const TSDataView &view,
+                                                         TSInputTargetActiveNode *parent,
+                                                         const ValueView &key) noexcept
+    {
+        auto *link = mutable_target_link_storage(view);
+        if (link == nullptr) { return nullptr; }
+        auto *owner = parent != nullptr ? parent : link->state_.active_root();
+        if (owner == nullptr) { return nullptr; }
+        return fallback_on_exception<TSInputTargetActiveNode *>(nullptr,
+                                                                [&] { return find_keyed_child(*owner, key); });
+    }
+
     TSInputTargetActiveNode *target_link_child_node(const TSDataView &view,
                                                     TSInputTargetActiveNode *parent,
-                                                    std::size_t slot)
+                                                    std::size_t slot,
+                                                    const ValueView *entry_key)
     {
         auto *link = mutable_target_link_storage(view);
         if (link == nullptr) { throw std::logic_error("TSInput target navigation requires TargetLink storage"); }
-        return &link->child_node(parent, slot);
+        return &link->child_node(parent, slot, entry_key);
     }
 
     void bind_target_link(const TSDataView &view, const TSOutputView &output)

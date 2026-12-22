@@ -169,6 +169,34 @@ TEST_CASE("civil datetime validates fields and supplies Python-compatible access
         (CivilDateTime{date(2026, 1, 1), 24}), std::invalid_argument);
 }
 
+TEST_CASE("civil dates reject a far out-of-range day instead of wrapping the year")
+{
+    const CivilDate start = date(2026, 1, 1);
+    // 23'936'532 days is 65'536 years: a 16-bit year wraps back to the start.
+    for (const std::int64_t days : {3'000'000, 23'936'532, 24'000'000})
+    {
+        INFO(days);
+        CHECK_THROWS_AS(checked_add_days(start, days), std::overflow_error);
+        CHECK_THROWS_AS(checked_add_days(start, -days), std::overflow_error);
+        CHECK_THROWS_AS(apply_period(start, Period{0, 0, days}, MonthEndPolicy::Reject),
+                        std::overflow_error);
+        CHECK_THROWS_AS(apply_period(start, Period{0, 0, -days}, MonthEndPolicy::Reject),
+                        std::overflow_error);
+    }
+
+    CHECK(checked_add_days(date(9999, 12, 30), 1) == date(9999, 12, 31));
+    CHECK_THROWS_AS(checked_add_days(date(9999, 12, 31), 1), std::overflow_error);
+    CHECK(checked_add_days(date(1, 1, 2), -1) == date(1, 1, 1));
+    CHECK_THROWS_AS(checked_add_days(date(1, 1, 1), -1), std::overflow_error);
+
+    CHECK(format_instant(Instant{Duration{253'402'300'799'999'999}}) ==
+          "9999-12-31T23:59:59.999999Z");
+    CHECK_THROWS_AS(format_instant(Instant{Duration{253'402'300'800'000'000}}),
+                    std::overflow_error);
+    CHECK_THROWS_AS(format_instant(Instant{Duration{2'069'883'590'400'000'000}}),
+                    std::overflow_error);
+}
+
 TEST_CASE("periods normalize months and apply explicit month-end policies")
 {
     CHECK(Period{1} == Period{0, 12});

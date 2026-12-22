@@ -50,6 +50,9 @@ struct TrackedKey
 struct CheckpointCopyKey
 {
     static inline bool fail_copy{false};
+    // Hashing the last key assigned to throws, and no other.
+    static inline bool                     fail_assigned_hash{false};
+    static inline const CheckpointCopyKey *assigned{nullptr};
     int value{0};
     CheckpointCopyKey() = default;
     explicit CheckpointCopyKey(int value_) : value{value_} {}
@@ -58,6 +61,7 @@ struct CheckpointCopyKey
     {
         if (fail_copy) { throw std::runtime_error("checkpoint key copy failed"); }
         value = other.value;
+        assigned = this;
         return *this;
     }
     bool operator==(const CheckpointCopyKey &) const = default;
@@ -67,7 +71,14 @@ namespace std
 {
     template <> struct hash<CheckpointCopyKey>
     {
-        size_t operator()(const CheckpointCopyKey &key) const noexcept { return hash<int>{}(key.value); }
+        size_t operator()(const CheckpointCopyKey &key) const
+        {
+            if (CheckpointCopyKey::fail_assigned_hash && CheckpointCopyKey::assigned == &key)
+            {
+                throw std::runtime_error("checkpoint key hash failed");
+            }
+            return hash<int>{}(key.value);
+        }
     };
     template <> struct hash<TrackedKey>
     {
@@ -1575,6 +1586,118 @@ TEST_CASE("key slot store resurrects removed keys before erase and reuses slots 
     REQUIRE(reused.slot == original.slot);
     REQUIRE(store.contains(9));
     REQUIRE(*store.try_key<std::int32_t>(reused.slot) == 9);
+}
+
+TEST_CASE("key slot store can give a removed key a fresh slot while the old one is pending",
+          "[v2 slot utils][hgraph#2373]") {
+    const Value       key{std::int64_t{3}};
+    const Value       other{std::int64_t{4}};
+    KeySlotStore      store{key.binding()};
+    RecordingObserver observer;
+    store.add_slot_observer(&observer);
+
+    const auto live = store.insert_fresh(key.view());
+    REQUIRE(live.constructed);
+    REQUIRE_FALSE(store.insert_fresh(key.view()).inserted);
+    const auto kept = store.insert(other.view());
+
+    REQUIRE(store.remove_slot(live.slot));
+    const auto fresh = store.insert_fresh(key.view());
+    CHECK(fresh.inserted);
+    CHECK(fresh.constructed);
+    REQUIRE(fresh.slot != live.slot);
+    CHECK(store.slot_pending_erase(live.slot));
+    CHECK(store.find_slot(key.view()) == fresh.slot);
+    CHECK(store.find_stored_slot(key.view()) == fresh.slot);
+
+    // Removed again in the same batch: two slots are now pending for one key.
+    REQUIRE(store.remove_slot(fresh.slot));
+    const auto last = store.insert_fresh(key.view());
+    CHECK(store.pending_erase_count() == 2);
+    CHECK(store.size() == 2);
+
+    SECTION("the flush erases the old slots and keeps the new one") {
+        observer.events.clear();
+        store.erase_pending();
+        CHECK(observer.events == std::vector<std::string>{"erase:" + std::to_string(live.slot),
+                                                          "erase:" + std::to_string(fresh.slot)});
+    }
+    SECTION("so does erasing them one at a time") {
+        store.erase_pending_slot(live.slot);
+        CHECK(store.find_slot(key.view()) == last.slot);
+        store.erase_pending_slot(fresh.slot);
+    }
+    CHECK_FALSE(store.slot_constructed(live.slot));
+    CHECK_FALSE(store.slot_constructed(fresh.slot));
+    CHECK_FALSE(store.has_pending_erase());
+    CHECK(store.find_slot(key.view()) == last.slot);
+    CHECK(store.find_slot(other.view()) == kept.slot);
+
+    REQUIRE(store.remove_slot(last.slot));
+    store.erase_pending();
+    CHECK(store.find_stored_slot(key.view()) == KeySlotStore::npos);
+    CHECK(store.size() == 1);
+}
+
+TEST_CASE("key slot store keeps a removed key findable when a fresh insert fails",
+          "[v2 slot utils][hgraph#2373]") {
+    using namespace hgraph;
+    TypeRegistry::instance().register_scalar<CheckpointCopyKey>("CheckpointCopyKey");
+    const Value  key{CheckpointCopyKey{3}};
+    KeySlotStore store{key.binding()};
+
+    const auto old = store.insert(key.view());
+    REQUIRE(store.remove_slot(old.slot));
+    {
+        CheckpointCopyKey::fail_copy = true;
+        auto reset = make_scope_exit([] { CheckpointCopyKey::fail_copy = false; });
+        CHECK_THROWS_WITH(store.insert_fresh(key.view()), "checkpoint key copy failed");
+    }
+    CHECK(store.find_stored_slot(key.view()) == old.slot);
+    CHECK(store.slot_pending_erase(old.slot));
+    CHECK(store.size() == 0);
+
+    SECTION("an ordinary insert still resurrects its slot") {
+        const auto again = store.insert(key.view());
+        CHECK(again.slot == old.slot);
+        CHECK(again.inserted);
+        CHECK_FALSE(again.constructed);
+    }
+    SECTION("a fresh insert can be tried again") {
+        const auto fresh = store.insert_fresh(key.view());
+        CHECK(fresh.slot != old.slot);
+        CHECK(store.find_slot(key.view()) == fresh.slot);
+        store.erase_pending();
+        CHECK(store.find_slot(key.view()) == fresh.slot);
+    }
+}
+
+TEST_CASE("key slot store does not lose a removed key to a hash that fails on the fresh slot",
+          "[v2 slot utils][hgraph#2373]") {
+    using namespace hgraph;
+    TypeRegistry::instance().register_scalar<CheckpointCopyKey>("CheckpointCopyKey");
+    const Value  key{CheckpointCopyKey{3}};
+    KeySlotStore store{key.binding()};
+
+    const auto old = store.insert(key.view());
+    REQUIRE(store.remove_slot(old.slot));
+    KeySlotStore::InsertResult fresh{};
+    {
+        // An equal key has the same hash, so the index entry changes hands
+        // without hashing the new one.
+        CheckpointCopyKey::fail_assigned_hash = true;
+        auto reset = make_scope_exit([] { CheckpointCopyKey::fail_assigned_hash = false; });
+        CHECK_NOTHROW(fresh = store.insert_fresh(key.view()));
+    }
+    CHECK(fresh.inserted);
+    CHECK(fresh.slot != old.slot);
+    CHECK(store.find_stored_slot(key.view()) == fresh.slot);
+    CHECK(store.slot_pending_erase(old.slot));
+    CHECK(store.size() == 1);
+
+    store.erase_pending();
+    CHECK_FALSE(store.slot_constructed(old.slot));
+    CHECK(store.find_slot(key.view()) == fresh.slot);
 }
 
 TEST_CASE("key slot store bracket accessor reads constructed slots and throws after erase", "[v2 slot utils]") {

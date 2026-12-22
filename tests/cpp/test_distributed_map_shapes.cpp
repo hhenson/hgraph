@@ -107,6 +107,26 @@ namespace
         static Port<Dict> compose(Wiring &w, Port<Dict> lhs, Port<TS<Int>> rhs)
         { return distribute(w, fn<Add>(), {lhs.erased(), rhs.erased()}).as<Dict>(); }
     };
+    struct PassiveBroadcast
+    {
+        static Port<Dict> compose(Wiring &w, Port<Dict> lhs, Port<TS<Int>> rhs)
+        { return distribute(w, fn<Add>(), {lhs.erased(), passive(rhs).erased()}).as<Dict>(); }
+    };
+    using Pair = TSL<TS<Int>, 2>;
+    struct AddPair
+    {
+        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", Pair> rhs, Out<TS<Int>> out)
+        { out.set(lhs.value() + rhs[0].value() + rhs[1].value()); }
+    };
+    struct PassiveMemberBroadcast
+    {
+        static Port<Dict> compose(Wiring &w, Port<Dict> lhs, Port<TS<Int>> first, Port<TS<Int>> second)
+        {
+            auto pair = WiringPortRef::structural_source(schema_descriptor<Pair>::ts_meta(),
+                                                         {first.erased(), passive(second).erased()});
+            return distribute(w, fn<AddPair>(), {lhs.erased(), std::move(pair)}).as<Dict>();
+        }
+    };
     struct NoKey
     {
         static Port<Dict> compose(Wiring &w, Port<Dict> lhs, Port<Dict> rhs)
@@ -218,6 +238,18 @@ TEST_CASE("dmap shapes: named multiple inputs and scalar broadcast")
         values<Value>(dict_delta<Str, TS<Int>>({{"a", 1}, {"b", 2}}), none), values<Int>(10, 20)),
         values<Value>(dict_delta<Str, TS<Int>>({{"a", 11}, {"b", 12}}),
                       dict_delta<Str, TS<Int>>({{"a", 21}, {"b", 22}})));
+}
+
+TEST_CASE("dmap shapes: a passive broadcast still reaches the workers")
+{
+    // As map_ does. The owner must see each tick, or the workers keep the
+    // value they had when the owner last woke (hgraph#2440).
+    stdlib::register_standard_operators();
+    const auto lhs = values<Value>(dict_delta<Str, TS<Int>>({{"a", 1}}), none, dict_delta<Str, TS<Int>>({{"a", 2}}));
+    const auto sums = values<Value>(dict_delta<Str, TS<Int>>({{"a", 11}}), dict_delta<Str, TS<Int>>({{"a", 21}}),
+                                    dict_delta<Str, TS<Int>>({{"a", 22}}));
+    CHECK_OUTPUT(eval_node<PassiveBroadcast>(lhs, values<Int>(10, 20, none)), sums);
+    CHECK_OUTPUT(eval_node<PassiveMemberBroadcast>(lhs, values<Int>(4, none, none), values<Int>(6, 16, none)), sums);
 }
 
 TEST_CASE("dmap shapes: no_key and pass_through preserve classification")

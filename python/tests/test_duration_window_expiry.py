@@ -661,7 +661,7 @@ def test_eval_node_window_input_replays_its_authored_quiet_interval():
     assert hg.eval_node(read, [7, None, None, None, None, 9]) == [7, None, None, None, None, 9]
 
 
-@pytest.mark.parametrize("operator, release", [("throttle", 5), ("time_lag", 6), ("proxy_lag", 5), ("gate", 5)])
+@pytest.mark.parametrize("operator, release", [("throttle", 5), ("proxy_lag", 5), ("gate", 5)])
 def test_buffered_window_releases_one_snapshot_with_the_last_surviving_sample(operator, release):
     samples = []
 
@@ -671,12 +671,10 @@ def test_buffered_window_releases_one_snapshot_with_the_last_surviving_sample(op
         return len(window)
 
     @hg.graph
-    def app(value: hg.TS[int], delay: hg.TS[timedelta], pulse: hg.TS[bool], opened: hg.TS[bool]) -> hg.TS[int]:
+    def app(value: hg.TS[int], pulse: hg.TS[bool], opened: hg.TS[bool]) -> hg.TS[int]:
         window = hg.to_window(value, 2 * hg.MIN_TD, timedelta(0))
         if operator == "throttle":
             return read(hg.throttle(window, 5 * hg.MIN_TD, delay_first_tick=True))
-        if operator == "time_lag":
-            return read(hg.lag(window, delay))
         if operator == "proxy_lag":
             return read(hg.lag(window, 1, pulse))
         return read(hg.gate(opened, window, -1))
@@ -684,7 +682,6 @@ def test_buffered_window_releases_one_snapshot_with_the_last_surviving_sample(op
     # 3 arrives at t0 and leaves at t3. 7 arrives at t4. The buffered
     # operator releases once after all three events, while 7 is still held.
     result = hg.eval_node(app, [3, None, None, None, 7],
-                          [6 * hg.MIN_TD, None, None, 3 * hg.MIN_TD, 2 * hg.MIN_TD],
                           [True, None, None, None, None, True, None, None, None, True],
                           [False, None, None, None, None, True])
     assert result[:release + 1] == [None] * release + [1]
@@ -692,6 +689,26 @@ def test_buffered_window_releases_one_snapshot_with_the_last_surviving_sample(op
     assert time == hg.MIN_ST + release * hg.MIN_TD
     assert first["replacement"] == [{"value": 7, "time": hg.MIN_ST + 4 * hg.MIN_TD}]
     assert [size for size in result if size is not None] == [1, 0]
+
+
+def test_a_lag_with_a_shrinking_period_releases_every_window_change():
+    samples = []
+
+    @hg.compute_node
+    def read(window: hg.TSW[int, hg.WINDOW_SIZE, hg.WINDOW_SIZE_MIN]) -> hg.TS[int]:
+        samples.append(list(window.value))
+        return len(window)
+
+    @hg.graph
+    def app(value: hg.TS[int], delay: hg.TS[timedelta]) -> hg.TS[int]:
+        return read(hg.lag(hg.to_window(value, 2 * hg.MIN_TD, timedelta(0)), delay))
+
+    # 3 arrives at t0 and leaves at t3; 7 arrives at t4 and leaves at t7. The
+    # period is 6, then 3 from t3 and 2 from t4.
+    result = hg.eval_node(app, [3, None, None, None, 7],
+                          [6 * hg.MIN_TD, None, None, 3 * hg.MIN_TD, 2 * hg.MIN_TD])
+    assert result == [None, None, None, 1, None, 0, 1, None, None, 0]
+    assert samples == [[3], [], [7], []]
 
 
 _TwoMicrosecondWindow = hg.TSW[int, hg.WindowSize[2 * hg.MIN_TD], hg.WindowSize[timedelta(0)]]

@@ -4316,6 +4316,22 @@ TEST_CASE("operators: TypePattern matches generic TSW and TSB structures")
             {{"T", ScalarPattern::concrete(scalar_type<Int>())}});
         CHECK(ts_pattern_resolve(specialized, ResolutionMap{}) == ts_type<ConcreteBundle>());
     }
+
+    {
+        // A partly specialised schema: the time-series argument is replaced
+        // while the key variable stays open.
+        const TypePattern open = to_pattern<TSD<ScalarVar<"K">, TsVar<"V">>>();
+        const TypePattern partly = substitute_ts_patterns(open, {{"V", to_pattern<TS<Int>>()}});
+        CHECK(ts_pattern_to_string(partly) == "TSD[~K, TS[int]]");
+        ResolutionMap match;
+        CHECK(ts_pattern_match(partly, ts_type<TSD<Str, TS<Int>>>(), match));
+        ResolutionMap mismatch;
+        CHECK_FALSE(ts_pattern_match(partly, ts_type<TSD<Str, TS<Str>>>(), mismatch));
+
+        // A bundle schema variable is replaced in the same way.
+        const TypePattern schema = substitute_ts_patterns(TypePattern::tsb_var("S"), {{"S", to_pattern<TS<Int>>()}});
+        CHECK(ts_pattern_to_string(schema) == "TS[int]");
+    }
 }
 
 TEST_CASE("operators: generic Bundle patterns retain nominal origin and bind arguments")
@@ -4658,4 +4674,67 @@ TEST_CASE("operators: a bound schema projection does not require an inverse")
     REQUIRE(output_ts_pattern_match(*pattern.projected, shape, known));
     CHECK(scalar_pattern_match(pattern, integer, known));
     CHECK_FALSE(scalar_pattern_match(pattern, scalar_type<Str>(), known));
+}
+
+namespace
+{
+    // A generic nominal bundle of the empty namespace, given a NAMED port of
+    // one instantiation: its registry name is ``Local2286[int]``.
+    template <typename A>
+    using Local2286 =
+        NominalBundle<"", "Local2286", false, BundleParents<>, BundleArguments<A>, Field<"a", A>>;
+    template <typename A>
+    using Local2286TS = NominalTSB<Local2286<A>, Field<"a", TS<A>>>;
+
+    struct start_2286
+    {
+        static constexpr auto name              = "start_2286";
+        static constexpr bool schedule_on_start = true;
+        static void           eval(Out<TS<Int>>) {}
+    };
+    template <typename S>
+    struct source_2286
+    {
+        static constexpr auto name = "source_2286";
+        static void           eval(In<"start", TS<Int>>, Out<S>) {}
+    };
+    template <typename S>
+    struct narrow_2286
+    {
+        static constexpr auto name = "narrow_2286";
+        static void           eval(In<"v", S>, Out<TS<ScalarVar<"T">>>) {}
+    };
+    struct wide_2286
+    {
+        static constexpr auto name = "wide_2286";
+        static void           eval(In<"v", TsVar<"S">>, Out<TS<Str>>) {}
+    };
+    template <fixed_string Name>
+    struct op_2286 : Operator<Name, In<"v", TsVar<"S">>, Out<TsVar<"O">>>
+    {
+    };
+
+    template <typename X, typename S>
+    const TSValueTypeMetaData *wired_schema_2286()
+    {
+        Wiring w;
+        auto   source = wire<source_2286<S>>(w, wire<start_2286>(w));
+        return wire<X>(w, Port<void>{w, source.erased()}).erased().schema;
+    }
+
+    template <fixed_string Name, typename Pattern, typename Concrete>
+    void check_2286()
+    {
+        CHECK(wired_schema_2286<narrow_2286<Pattern>, Concrete>() == ts_type<TS<Int>>());
+        register_overload<op_2286<Name>, narrow_2286<Pattern>>();
+        CHECK(wired_schema_2286<op_2286<Name>, Concrete>() == ts_type<TS<Int>>());
+        register_overload<op_2286<Name>, wide_2286>();
+        CHECK(wired_schema_2286<op_2286<Name>, Concrete>() == ts_type<TS<Int>>());
+    }
+}  // namespace
+
+TEST_CASE("operators: a generic nominal bundle in the empty namespace matches a named port", "[operators][hgraph#2286]")
+{
+    check_2286<"hgraph2286_ts", TS<Local2286<ScalarVar<"T">>>, TS<Local2286<Int>>>();
+    check_2286<"hgraph2286_tsb", Local2286TS<ScalarVar<"T">>, Local2286TS<Int>>();
 }

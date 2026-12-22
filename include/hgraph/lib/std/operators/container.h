@@ -20,7 +20,8 @@ namespace hgraph::stdlib
         Python's ``ts[key]`` syntax wires this operator; live keys retarget the output
         when they change.
         @param ts Collection, mapping, list, bundle, or other indexable input.
-        @param key Index, key, or slice selector supported by the chosen overload.
+        @param key Index, key, or slice selector supported by the chosen overload. A string's
+            index counts code points.
         @return The selected item as a time-series port.
         @par Python example
         @code{.py}
@@ -75,7 +76,8 @@ namespace hgraph::stdlib
     };
 
     /** Return the current number of elements in a collection-valued input.
-        @param ts Collection, mapping, string, or supported structural value.
+        @param ts Collection, mapping, string, or supported structural value. A string's
+            elements are its code points.
         @return An integer that updates when collection length changes.
         @par Python example
         @code{.py}

@@ -90,6 +90,10 @@ namespace hgraph
     [[nodiscard]] HGRAPH_EXPORT CivilDateTime checked_add(CivilDateTime value, Duration delta);
     [[nodiscard]] HGRAPH_EXPORT CivilDateTime checked_subtract(CivilDateTime value, Duration delta);
     [[nodiscard]] HGRAPH_EXPORT Duration checked_subtract(CivilDateTime lhs, CivilDateTime rhs);
+    /** The date ``days`` after 1970-01-01. Throws ``std::overflow_error`` outside
+        0001-01-01..9999-12-31. ``std::chrono::year`` holds 16 bits, so a date
+        built from an unchecked day number wraps into an ordinary year. */
+    [[nodiscard]] HGRAPH_EXPORT CivilDate civil_date_from_epoch_days(std::int64_t days);
     [[nodiscard]] HGRAPH_EXPORT CivilDate checked_add_days(CivilDate value, std::int64_t days);
     [[nodiscard]] HGRAPH_EXPORT Duration checked_subtract(CivilDate lhs, CivilDate rhs);
 

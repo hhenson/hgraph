@@ -24,7 +24,8 @@ from ._compat import (CmpResult, DivideByZero,
                       TryExceptResult, TryExceptTsdMapResult, NodeError,
                       OperatorWiringNodeClass, BoolResult, CompoundScalar, JSON, TimeSeriesReference,
                       NodeException, accumulate, average,
-                      to_json_builder, from_json_builder, register_json_datetime_format)
+                      to_json_builder, from_json_builder, register_json_datetime_format,
+                      json_depth_limit, set_json_depth_limit)
 from ._wiring import filter_by
 from ._wiring import convert
 from ._wiring import collect

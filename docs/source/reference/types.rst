@@ -257,6 +257,12 @@ cancel all events with ``reset()``. A tagged schedule replaces the previous
 event with that tag. Calling ``un_schedule()`` without a tag removes the
 earliest pending event.
 
+The scheduler is callback-scoped. Using it after its callback has returned,
+including from a later callback of the same node, raises ``RuntimeError``; inject
+it wherever it is needed instead of keeping it in ``STATE``. An evaluation
+notification registered by the callback may still use it. In a generator it stays
+usable across yields, and relative delays count from the current cycle.
+
 ``CLOCK`` provides ``evaluation_time``, ``now``, ``cycle_time`` and
 ``next_cycle_evaluation_time``. ``EvaluationEngineApi`` adds ``start_time``,
 ``end_time``, ``evaluation_mode``, ``evaluation_clock``, before/after-cycle

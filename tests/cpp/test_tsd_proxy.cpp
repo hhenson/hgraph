@@ -3990,3 +3990,56 @@ TEST_CASE("TSDProxy interrupted resume keeps the generation of a slot it already
     CHECK(dict.at(k0.view()).value().checked_as<std::int32_t>() == 10);
     proxy_view.as_dict().key_set().unsubscribe_slot_observer(&slots);
 }
+
+namespace
+{
+using namespace hgraph;
+void copy_if_valid(TSDProxy &, std::size_t, const TSDataView &target, const TSDataView &source, DateTime time, const void *) {
+    if (source.has_current_value()) { static_cast<void>(target.begin_mutation(time).copy_value_from(source.value())); }
+}
+const TSDProxyValueOps copy_if_valid_ops{&copy_if_valid, nullptr};
+using Keys = std::vector<std::int32_t>;
+template <class R> Keys keys_of(const R &range) {
+    Keys out;
+    for (const ValueView &key : range) { out.push_back(key.checked_as<std::int32_t>()); }
+    return out;
+}
+template <class R> Keys item_keys_of(const R &range) {
+    Keys out;
+    for (const auto &[key, child] : range) { out.push_back(key.template checked_as<std::int32_t>()); }
+    return out;
+}
+struct Surfaces {
+    Keys set_added{}, set_removed{}, added_keys{}, removed_keys{}, added_items{}, removed_items{}, valid_keys{}, valid_items{};
+    bool operator==(const Surfaces &) const = default;
+};
+Surfaces surfaces(const TSData &data) {
+    auto view = data.view();
+    auto dict = view.as_dict();
+    auto set = dict.key_set();
+    return {keys_of(set.added_values()), keys_of(set.removed_values()), keys_of(dict.added_keys()), keys_of(dict.removed_keys()),
+            item_keys_of(dict.added_items()), item_keys_of(dict.removed_items()), keys_of(dict.valid_keys()), item_keys_of(dict.valid_items())};
+}
+}  // namespace
+
+TEST_CASE("TSDProxy delta and valid surfaces match its source when a child is unset", "[proxy][hgraph#2359]") {
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts = registry.ts(integer);
+    const auto *schema = registry.tsd(integer, ts);
+    TSData source{TSDataPlanFactory::instance().data_type_for(schema)};
+    TSData proxy{tsd_proxy_data_type_for(*schema, TSDataPlanFactory::instance().data_type_for(ts).as_role(),
+                                         ValuePlanFactory::instance().type_for(integer))};
+    Value one{std::int32_t{1}}, two{std::int32_t{2}}, seven{std::int32_t{7}};
+    { auto root = source.view(); static_cast<void>(root.as_dict().begin_mutation(MIN_ST)); }
+    { auto root = proxy.view(); auto original = source.view();
+      bind_tsd_proxy(root, original.as_dict(), &copy_if_valid_ops, nullptr, MIN_ST); }
+    const auto t2 = MIN_ST + TimeDelta{1};
+    { auto root = source.view(); auto mutation = root.as_dict().begin_mutation(t2);
+      static_cast<void>(mutation.at(one.view())); mutation.set(two.view(), seven.view()); }
+    CHECK(surfaces(source) == Surfaces{.set_added = {1, 2}, .added_keys = {2}, .added_items = {1, 2}, .valid_keys = {2}, .valid_items = {2}});
+    CHECK(surfaces(proxy) == surfaces(source));
+    { auto root = source.view(); auto mutation = root.as_dict().begin_mutation(t2 + TimeDelta{1}); REQUIRE(mutation.erase(one.view())); }
+    CHECK(surfaces(source) == Surfaces{.set_removed = {1}, .removed_items = {1}, .valid_keys = {2}, .valid_items = {2}});
+    CHECK(surfaces(proxy) == surfaces(source));
+}

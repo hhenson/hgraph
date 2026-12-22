@@ -19,8 +19,12 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <ctime>
 #include <limits>
+#include <optional>
+
+#include <hgraph/types/primitive_types.h>
 
 #include <nanobind/stl/detail/chrono.h>
 
@@ -35,6 +39,36 @@
     return value >= min_value && value < max_value;
 }
 
+// A Python timedelta spans about ten times the range of 64-bit microseconds.
+// Returns nothing for one that does not fit.
+[[nodiscard]] constexpr std::optional<std::chrono::microseconds>
+python_timedelta_microseconds(int days, int seconds, int micros) noexcept {
+    constexpr std::int64_t scale = 1'000'000;
+    constexpr std::int64_t min_value = std::numeric_limits<std::int64_t>::min();
+    constexpr std::int64_t max_value = std::numeric_limits<std::int64_t>::max();
+
+    // A timedelta subclass can report fields that are not normalised, so carry
+    // the whole seconds first: ``part`` is then at least 0 and below a second.
+    std::int64_t whole = std::int64_t{days} * 86'400 + seconds + micros / scale;
+    std::int64_t part = micros % scale;
+    if (part < 0) {
+        --whole;
+        part += scale;
+    }
+    // Python floors the days, so give both parts one sign: the whole seconds
+    // of the smallest value that fits do not themselves fit.
+    if (whole < 0) {
+        ++whole;
+        part -= scale;
+    }
+    if (whole < min_value / scale || whole > max_value / scale)
+        return std::nullopt;
+    whole *= scale;
+    if (part < 0 ? part < min_value - whole : part > max_value - whole)
+        return std::nullopt;
+    return std::chrono::microseconds{whole + part};
+}
+
 // hgraph fast path for the stable-ABI datetime unpackers.
 //
 // nanobind's limited-API ``unpack_timedelta`` / ``unpack_datetime`` read each
@@ -44,9 +78,10 @@
 // about a fifth of the tick in the engine bake-off profiles. These helpers
 // keep the attribute names as interned ``str`` objects and look them up with
 // ``PyObject_GetAttr``, which hits the type's method cache. Type checks,
-// results and overflow errors are identical to nanobind's versions. Outside
-// the limited API nanobind already uses the ``datetime`` C API macros, so the
-// helpers simply forward.
+// results and overflow errors are identical to nanobind's versions, with one
+// exception: ``unpack_datetime`` refuses a ``time``, which nanobind reads as
+// that time on 1 January 1970. Outside the limited API nanobind already uses
+// the ``datetime`` C API macros, so the helpers forward to it.
 namespace hgraph_chrono_detail {
 
 #if defined(Py_LIMITED_API) || defined(PYPY_VERSION)
@@ -142,17 +177,6 @@ inline bool unpack_datetime(PyObject *o, int *year, int *month, int *day,
             raise_python_error();
         return true;
     }
-    if (PyType_IsSubtype(tp, (PyTypeObject *) datetime_types.time.ptr())) {
-        *day = 1;
-        *month = 1;
-        *year = 1970;
-        if (!int_attr(usec, o, keys.microsecond, "microsecond") ||
-            !int_attr(second, o, keys.second, "second") ||
-            !int_attr(minute, o, keys.minute, "minute") ||
-            !int_attr(hour, o, keys.hour, "hour"))
-            raise_python_error();
-        return true;
-    }
     return false;
 }
 
@@ -164,8 +188,10 @@ inline bool unpack_timedelta(PyObject *o, int *days, int *secs, int *usecs) {
 
 inline bool unpack_datetime(PyObject *o, int *year, int *month, int *day,
                             int *hour, int *minute, int *second, int *usec) {
+    // nanobind imports the datetime C API, which ``PyTime_Check`` needs.
     return ::nanobind::detail::unpack_datetime(o, year, month, day, hour,
-                                               minute, second, usec);
+                                               minute, second, usec) &&
+           !PyTime_Check(o);
 }
 
 #endif
@@ -186,15 +212,14 @@ public:
 
         if (!src) return false;
 
-        // support for signed 25 bits is required by the standard
-        using days = ch::duration<int_least32_t, std::ratio<86400> >;
-
         // If invoked with datetime.delta object, unpack it
         int dd, ss, uu;
         try {
             if (hgraph_chrono_detail::unpack_timedelta(src.ptr(), &dd, &ss, &uu)) {
-                value = type(ch::duration_cast<duration_t>(
-                    days(dd) + ch::seconds(ss) + ch::microseconds(uu)));
+                const auto total = python_timedelta_microseconds(dd, ss, uu);
+                if (!total)
+                    return false;
+                value = type(ch::duration_cast<duration_t>(*total));
                 return true;
             }
         } catch (python_error &e) {
@@ -210,8 +235,11 @@ public:
         is_float = PyFloat_Check(src.ptr());
 #endif
         if (is_float) {
-            value = type(ch::duration_cast<duration_t>(
-                ch::duration<double>(PyFloat_AsDouble(src.ptr()))));
+            const ch::duration<double, period> ticks =
+                ch::duration<double>(PyFloat_AsDouble(src.ptr()));
+            if (!hgraph::truncates_to_int(ticks.count()))
+                return false;
+            value = type(ch::duration_cast<duration_t>(ticks));
             return true;
         }
         return false;
@@ -260,7 +288,7 @@ public:
 };
 
 // Cast between times on the system clock and datetime.datetime instances
-// (also supports datetime.date and datetime.time for Python->C++ conversions)
+// (also supports datetime.date for Python->C++ conversions)
 template<typename Duration>
 class type_caster<std::chrono::time_point<std::chrono::system_clock, Duration> > {
 public:
@@ -346,6 +374,15 @@ public:
     static handle from_cpp(const type &src, rv_policy, cleanup_list *) noexcept {
         namespace ch = std::chrono;
 
+        // ``std::chrono::year`` holds 16 bits, so check before building the
+        // date: a far out-of-range year wraps into an ordinary one.
+        if (!python_datetime_representable(
+                ch::duration_cast<ch::microseconds>(src.time_since_epoch()))) {
+            PyErr_SetString(PyExc_OverflowError,
+                            "datetime is outside 0001-01-01 through 9999-12-31");
+            return {};
+        }
+
         auto current_day = std::chrono::floor<std::chrono::days>(src);
         std::chrono::year_month_day ymd{current_day};
         int year = static_cast<int>(ymd.year());
@@ -374,12 +411,12 @@ public:
                              microseconds);
     }
 #if PY_VERSION_HEX < 0x03090000
-    NB_TYPE_CASTER(type, io_name ("typing.Union[datetime.datetime, datetime.date, datetime.time]",
+    NB_TYPE_CASTER(type, io_name ("typing.Union[datetime.datetime, datetime.date]",
                                      "datetime.datetime")
 
     )
 #else
-    NB_TYPE_CASTER(type, io_name ("datetime.datetime | datetime.date | datetime.time",
+    NB_TYPE_CASTER(type, io_name ("datetime.datetime | datetime.date",
                                      "datetime.datetime"))
 #endif
 };
@@ -440,35 +477,28 @@ public:
         // Initialize PyDateTimeAPI if needed (required before using PyDate_FromDate)
         if (!PyDateTimeAPI) {
             PyDateTime_IMPORT;
-            if (!PyDateTimeAPI) {
-                return nanobind::none().release();
-            }
+            if (!PyDateTimeAPI)
+                return {};
         }
-        PyObject *result = PyDate_FromDate(year, month, day);
+        return PyDate_FromDate(year, month, day);
 #else
         // Use Python object creation for limited API
-        PyObject *result = nullptr;
         try {
             datetime_types.ensure_ready();
-            result = datetime_types.date(year, month, day).release().ptr();
+            return datetime_types.date(year, month, day).release();
         } catch (python_error &e) {
             e.restore();
-            return nanobind::none().release();
+            return {};
         }
 #endif
-        if (!result) {
-            PyErr_Clear();
-            return nanobind::none().release();
-        }
-        return result;
     }
 #if PY_VERSION_HEX < 0x03090000
-    NB_TYPE_CASTER(type, io_name ("typing.Union[datetime.datetime, datetime.date, datetime.time]",
+    NB_TYPE_CASTER(type, io_name ("typing.Union[datetime.datetime, datetime.date]",
                                      "datetime.datetime")
 
     )
 #else
-    NB_TYPE_CASTER(type, io_name ("datetime.datetime | datetime.date | datetime.time",
+    NB_TYPE_CASTER(type, io_name ("datetime.datetime | datetime.date",
                                      "datetime.datetime"))
 #endif
 };

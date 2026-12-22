@@ -7,7 +7,8 @@ from collections.abc import Mapping
 import _hgraph
 
 from .._types import (SIGNAL, _ContextExpr, _GenericTsExpr, _TsExpr,
-                      _TypeVarSentinel, _pattern_of, _type_var_name)
+                      _TypeVarSentinel, _accepted_pattern_of, _pattern_of,
+                      _type_var_name)
 from ._core import (IncorrectTypeBinding, ParseError,
                     RequirementsNotMetWiringError, WiringError, WiringPort,
                     _current_wiring, _graph_scope, _resolve_context, _unwrap,
@@ -15,7 +16,7 @@ from ._core import (IncorrectTypeBinding, ParseError,
 from ._markers import (LOGGER, _INJECTABLE_MARKERS, _RecordableStateExpr,
                        _StateExpr, _annotation_ts_kind, _is_object_vt)
 from ._node import (_PyNode, _is_time_series_annotation,
-                    _bind_partial, _ensure_current_signature,
+                    _bind_partial, _check_graph_port_binding, _ensure_current_signature,
                     _lift_time_series_argument, _partial_binding_plan,
                     _rewrite_variadic_callable,
                     _signature_registry_generation, _warn_deprecated,
@@ -224,11 +225,13 @@ def _graph_result_port(raw, declared_expr):
 
 
 def _wrap_graph_fn(gfn, *, input_names=None, scalar_bindings=None,
-                   signature=None):
+                   signature=None, declared_inputs=False):
     """Erase a Python @graph function into a WiredFn: the wrapper runs the
     function against whatever Wiring the C++ side supplies (inline OR a
     fresh child during sub-graph compilation), pushing it as the active
-    wiring context. Identity is the user function object."""
+    wiring context. Identity is the user function object.
+    ``declared_inputs`` states the declared input schemas even where the
+    function accepts more: ``lower`` builds its inputs from them."""
     if isinstance(gfn, (_GraphFn, _PyNode)):
         _ensure_current_signature(gfn)
     user_fn = gfn.fn if isinstance(gfn, _GraphFn) else gfn
@@ -307,10 +310,14 @@ def _wrap_graph_fn(gfn, *, input_names=None, scalar_bindings=None,
     input_patterns = []
     for name in names:
         annotation = sig.parameters[name].annotation
+        # Native callers bind to the declared schema where there is one. An
+        # input that accepts more states only the pattern of what it accepts;
+        # its shape is then that of the port it is given.
+        accepted = None if declared_inputs else _accepted_pattern_of(annotation)
         input_handles.append(
-            annotation.handle if isinstance(annotation, _TsExpr) else None)
+            annotation.handle if accepted is None and isinstance(annotation, _TsExpr) else None)
         try:
-            input_patterns.append(_pattern_of(annotation))
+            input_patterns.append(accepted or _pattern_of(annotation))
         except TypeError:
             input_patterns.append(None)
     identity = wrapper if input_names is not None or scalar_bindings else gfn
@@ -529,7 +536,7 @@ def _graph_auto_resolve(signature, arguments, resolvers=None, requires=None,
             try:
                 scope.match(_pattern_of(param.annotation), actual_type)
             except (RuntimeError, ValueError, TypeError):
-                pass   # inconsistent bindings surface at the consuming node
+                pass   # the call's binding check refuses inconsistent bindings
             continue
         annotation_args = typing.get_args(param.annotation)
         if typing.get_origin(param.annotation) is not type or not annotation_args:
@@ -925,8 +932,15 @@ class _GraphFn:
         # edge (manifests, nested bindings). It does not change what a
         # consumer observes: a SIGNAL or ordinary input dereferences a REF
         # either way (TS-18); only a REF-declared input observes designations.
+        # The view does not convert, so a port the declaration does not accept
+        # is refused here, by the rule a node's inputs use (#2472).
+        binding_scope = _hgraph.ResolutionScope()
         for name, param in self._signature.parameters.items():
             value = bound.arguments.get(name)
+            if (isinstance(value, WiringPort)
+                    and _is_time_series_annotation(param.annotation)):
+                _check_graph_port_binding(
+                    self.__name__, name, param.annotation, value, binding_scope)
             declared = (param.annotation.handle if isinstance(param.annotation, _TsExpr)
                         else declared_port_types.get(name))
             if (isinstance(value, WiringPort) and declared is not None

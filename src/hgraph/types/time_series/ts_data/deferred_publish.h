@@ -5,7 +5,7 @@
 
 #include <cstddef>
 #include <memory>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 namespace hgraph::detail
@@ -90,6 +90,13 @@ namespace hgraph::detail
         void               unlink() noexcept;
 
         static constexpr std::size_t inline_capacity = 4;
+        static constexpr std::size_t inline_position = static_cast<std::size_t>(-1);
+
+        /** Each recorded object and its position in the overflow list, or
+            ``inline_position``. Cancelling one entry looks it up here: it
+            never walks the list, which holds every collection the
+            evaluation has written (hgraph#2370). */
+        using RecordedPositions = std::unordered_map<const void *, std::size_t>;
 
         const void                   *owner_nodes_[inline_capacity]{};
         std::size_t                   owner_node_count_{0};
@@ -103,12 +110,12 @@ namespace hgraph::detail
         TSDataTracking               *inline_trackings_[inline_capacity]{};
         std::size_t                   inline_tracking_count_{0};
         std::vector<TSDataTracking *> overflow_trackings_{};
-        std::unique_ptr<std::unordered_set<const void *>> seen_trackings_{};
+        std::unique_ptr<RecordedPositions> seen_trackings_{};
 
         KeySetEntry              inline_key_sets_[inline_capacity]{};
         std::size_t              inline_key_set_count_{0};
         std::vector<KeySetEntry> overflow_key_sets_{};
-        std::unique_ptr<std::unordered_set<const void *>> seen_key_sets_{};
+        std::unique_ptr<RecordedPositions> seen_key_sets_{};
     };
 }  // namespace hgraph::detail
 

@@ -1,4 +1,5 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <hgraph/lib/std/std_operators.h>
@@ -18,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace
@@ -1057,6 +1059,43 @@ namespace
         }
     };
 
+    struct PassInt
+    {
+        static constexpr auto name = "boundary_pass_int";
+        static void eval(In<"in", TS<Int>> in, Out<TS<Int>> out) { out.set(in.value()); }
+    };
+
+    template <bool ClientMatches>
+    struct FloatPathGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "float_path_graph";
+        static Port<TSL<TS<Int>, std::size_t{2}>> compose(Wiring &w)
+        {
+            const auto at = [](Float k) { return service::path("float_path", arg<"k">(k)); };
+            service::register_reference_service<BaseValueService, PassInt>(
+                w, at(1234567.0), wire<stdlib::const_>(w, Int{7}).as<TS<Int>>());
+            if constexpr (ClientMatches)
+            {
+                service::register_reference_service<BaseValueService, PassInt>(
+                    w, at(1234568.0), wire<stdlib::const_>(w, Int{8}).as<TS<Int>>());
+            }
+            return stdlib::to_tsl<TSL<TS<Int>, std::size_t{2}>>(
+                w, wire<BaseValueService>(w, at(1234567.0)), wire<BaseValueService>(w, at(1234568.0)));
+        }
+    };
+
+    struct IntClientOfFloatPathGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "int_client_of_float_path_graph";
+        static Port<TS<Int>> compose(Wiring &w)
+        {
+            service::register_reference_service<BaseValueService, PassInt>(
+                w, service::path("typed_path", arg<"k">(Float{1.0})),
+                wire<stdlib::const_>(w, Int{7}).as<TS<Int>>());
+            return wire<BaseValueService>(w, service::path("typed_path", arg<"k">(Int{1})));
+        }
+    };
+
     struct DuplicateReferenceServiceGraph
     {
         [[maybe_unused]] static constexpr auto name = "duplicate_reference_service_graph";
@@ -1078,6 +1117,113 @@ namespace
             service::register_reference_service<ReferencePricesService, ReferencePricesImpl>(w);
             auto prices = wire<ReferencePricesService>(w);
             return wire<stdlib::getitem_>(w, prices, instrument).as<TS<Int>>();
+        }
+    };
+
+    // A nested child that uses one field of a service's bundle (hgraph#2341).
+    struct QuoteService
+    {
+        static constexpr std::string_view name{"field_quote"};
+        using output_schema = StructuredPrice;
+    };
+
+    template <std::size_t Index>
+    Port<TS<Int>> quote_field(Wiring &w)
+    {
+        return Port<TS<Int>>{w, subgraph_wiring_detail::tsb_field_ref(
+                                    wire<QuoteService>(w).erased(), Index, ts_type<TS<Int>>())};
+    }
+
+    /** Ticks both fields in the first cycle and only ``offset`` in the second. */
+    struct QuoteNode
+    {
+        static constexpr auto name              = "quote_node";
+        static constexpr bool schedule_on_start = true;
+
+        static void eval(NodeScheduler scheduler, Out<QuoteService::output_schema> out)
+        {
+            if (!out.valid())
+            {
+                out.field<"base">().set(Int{10});
+                out.field<"offset">().set(Int{100});
+                scheduler.schedule(MIN_TD);
+                return;
+            }
+            out.field<"offset">().set(Int{101});
+        }
+    };
+
+    struct CountSignalNode
+    {
+        static constexpr auto name = "count_signal_node";
+
+        static void start(State<Int> count) { count.set(Int{0}); }
+        static void eval(In<"signal", SIGNAL>, State<Int> count, Out<TS<Int>> out)
+        {
+            count.set(count.get() + 1);
+            out.set(count.get());
+        }
+    };
+
+    struct AddQuoteBaseGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "add_quote_base_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> value)
+        {
+            using namespace hgraph::stdlib::syntax;
+            return (value + quote_field<0>(w)).as<TS<Int>>();
+        }
+    };
+
+    struct ReturnQuoteOffsetGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "return_quote_offset_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>)
+        {
+            return quote_field<1>(w);
+        }
+    };
+
+    struct CountQuoteBaseGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "count_quote_base_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>)
+        {
+            return wire<CountSignalNode>(w, quote_field<0>(w));
+        }
+    };
+
+    template <typename Child>
+    struct MapQuoteFieldGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "map_quote_field_graph";
+        static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> values)
+        {
+            service::register_reference_service<QuoteService, QuoteNode>(w);
+            return wire<stdlib::map_>(w, fn<Child>(), values).template as<TSD<Int, TS<Int>>>();
+        }
+    };
+
+    template <typename Child>
+    struct SwitchQuoteFieldGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "switch_quote_field_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> value)
+        {
+            service::register_reference_service<QuoteService, QuoteNode>(w);
+            return wire<stdlib::switch_>(w, key, stdlib::switch_cases({{Value{Int{1}}, fn<Child>()}}), value)
+                .template as<TS<Int>>();
+        }
+    };
+
+    template <typename Child>
+    struct NestedQuoteFieldGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "nested_quote_field_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> value)
+        {
+            service::register_reference_service<QuoteService, QuoteNode>(w);
+            return nested_<Child>(w, value);
         }
     };
 
@@ -2669,6 +2815,218 @@ namespace
         }
     };
 
+    // Boundary ports that need adapting to the interface schema: a derived
+    // type (#2283) and a REF (#2307).
+    using BoundaryInstrument =
+        NominalBundle<"tests.boundary", "Instrument", false, BundleParents<>, BundleArguments<>,
+                      Field<"symbol", Str>>;
+    using BoundaryFuture =
+        NominalBundle<"tests.boundary", "Future", false, BundleParents<BoundaryInstrument>,
+                      BundleArguments<>, Field<"symbol", Str>, Field<"expiry", Int>>;
+
+    Value boundary_future(Int expiry)
+    {
+        BundleBuilder builder{
+            ValuePlanFactory::instance().type_for(scalar_descriptor<BoundaryFuture>::value_meta())};
+        builder.set("symbol", Value{Str{"F" + std::to_string(expiry)}});
+        builder.set("expiry", Value{expiry});
+        return builder.build();
+    }
+
+    struct MakeFuture
+    {
+        static constexpr auto name = "boundary_make_future";
+        static void eval(In<"expiry", TS<Int>> expiry, Out<TS<BoundaryFuture>> out)
+        {
+            out.apply(boundary_future(expiry.value()).view());
+        }
+    };
+
+    struct MakeFutures
+    {
+        static constexpr auto name = "boundary_make_futures";
+        static void eval(In<"requests", TSD<Int, TS<Int>>> requests, Out<TSD<Int, TS<BoundaryFuture>>> out)
+        {
+            auto mutation = out.begin_mutation(out.evaluation_time());
+            for (const auto &[id, request] : requests.modified_items())
+            {
+                mutation.set(id, boundary_future(request.value()).view());
+            }
+        }
+    };
+
+    Port<TS<Str>> symbol_of(Wiring &w, Port<TS<BoundaryInstrument>> instrument)
+    {
+        return wire<stdlib::getattr_>(w, instrument, Str{"symbol"}).as<TS<Str>>();
+    }
+
+    struct InstrumentReference
+    {
+        static constexpr std::string_view name{"instrument_reference"};
+        using output_schema = TS<BoundaryInstrument>;
+    };
+
+    struct InstrumentRequestReply
+    {
+        static constexpr std::string_view name{"instrument_request_reply"};
+        using request_schema  = TS<Int>;
+        using response_schema = TS<BoundaryInstrument>;
+    };
+
+    struct InstrumentAdaptor : adaptor::interface
+    {
+        static constexpr std::string_view name{"instrument_adaptor"};
+        using input_schema  = TS<BoundaryInstrument>;
+        using output_schema = TS<BoundaryInstrument>;
+    };
+
+    struct InstrumentSourceAdaptor : adaptor::interface
+    {
+        static constexpr std::string_view name{"instrument_source_adaptor"};
+        using output_schema = TS<BoundaryInstrument>;
+    };
+
+    struct InstrumentServiceAdaptor : service_adaptor::interface
+    {
+        static constexpr std::string_view name{"instrument_service_adaptor"};
+        using input_schema  = TS<Int>;
+        using output_schema = TS<BoundaryInstrument>;
+    };
+
+    struct InstrumentSinkAdaptor : service_adaptor::interface
+    {
+        static constexpr std::string_view name{"instrument_sink_adaptor"};
+        using input_schema  = TS<BoundaryInstrument>;
+        using output_schema = TS<BoundaryInstrument>;
+    };
+
+    struct PassInstrument
+    {
+        [[maybe_unused]] static constexpr auto name = "boundary_pass_instrument";
+        static Port<TS<BoundaryInstrument>> compose(Wiring &, Port<TS<BoundaryInstrument>> in) { return in; }
+    };
+
+    struct PassInstruments
+    {
+        [[maybe_unused]] static constexpr auto name = "boundary_pass_instruments";
+        static Port<TSD<Int, TS<BoundaryInstrument>>> compose(
+            Wiring &, Port<TSD<Int, TS<BoundaryInstrument>>> in) { return in; }
+    };
+
+    enum class BoundaryCase { Reference, RequestReply, AdaptorOutput, AdaptorInput, ServiceAdaptorOutput,
+                          ServiceAdaptorInput };
+
+    template <BoundaryCase B>
+    struct DerivedAtBoundaryGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "derived_at_boundary_graph";
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> expiry)
+        {
+            if constexpr (B == BoundaryCase::Reference)
+            {
+                service::register_reference_service<InstrumentReference, MakeFuture>(w, expiry);
+                return symbol_of(w, wire<InstrumentReference>(w));
+            }
+            else if constexpr (B == BoundaryCase::RequestReply)
+            {
+                service::register_request_reply_service<InstrumentRequestReply, MakeFutures>(w);
+                return symbol_of(w, wire<InstrumentRequestReply>(w, expiry));
+            }
+            else if constexpr (B == BoundaryCase::AdaptorOutput)
+            {
+                adaptor::register_automatic_adaptor<InstrumentSourceAdaptor, MakeFuture>(w, expiry);
+                return symbol_of(w, wire<InstrumentSourceAdaptor>(w));
+            }
+            else if constexpr (B == BoundaryCase::AdaptorInput)
+            {
+                adaptor::register_automatic_adaptor<InstrumentAdaptor, PassInstrument>(w);
+                return symbol_of(w, wire<InstrumentAdaptor>(w, wire<MakeFuture>(w, expiry)));
+            }
+            else if constexpr (B == BoundaryCase::ServiceAdaptorOutput)
+            {
+                service_adaptor::register_service_adaptor_impl<InstrumentServiceAdaptor, MakeFutures>(w);
+                return symbol_of(w, wire<InstrumentServiceAdaptor>(w, expiry));
+            }
+            else
+            {
+                service_adaptor::register_service_adaptor_impl<InstrumentSinkAdaptor, PassInstruments>(w);
+                return symbol_of(w, wire<InstrumentSinkAdaptor>(w, wire<MakeFuture>(w, expiry)));
+            }
+        }
+    };
+
+    inline std::vector<Str> observed_instruments;
+
+    struct InstrumentSinkService
+    {
+        static constexpr std::string_view name{"instrument_sink_service"};
+        using request_schema = TS<BoundaryInstrument>;
+    };
+
+    struct ObserveInstruments
+    {
+        static constexpr auto name = "observe_instruments";
+        static void eval(In<"requests", TSD<Int, TS<BoundaryInstrument>>> requests)
+        {
+            for (const auto &[id, request] : requests.modified_items())
+            {
+                (void)id;
+                observed_instruments.push_back(
+                    request.base().value().as_bundle().at("symbol").template checked_as<Str>());
+            }
+        }
+    };
+
+    struct DerivedToReplylessGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "derived_to_replyless_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> expiry)
+        {
+            service::register_request_reply_service<InstrumentSinkService, ObserveInstruments>(w);
+            wire<InstrumentSinkService>(w, wire<MakeFuture>(w, expiry));
+            return expiry;
+        }
+    };
+
+    // getitem_ hands back a REF-shaped port; Explicit names that shape.
+    template <typename Interface, bool Explicit>
+    struct RefToServiceAdaptorGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "ref_to_service_adaptor_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TSD<Str, TS<Int>>> values)
+        {
+            if constexpr (std::same_as<Interface, GenericServiceAdaptor>)
+            {
+                service_adaptor::register_service_adaptor_impl<Interface, GenericServiceAdaptorImpl>(
+                    w, service_adaptor::path("ref", arg<"T">(scalar_type<Int>())));
+            }
+            else
+            {
+                service_adaptor::register_service_adaptor_impl<Interface, AddTwentyServiceAdaptorImplNode>(
+                    w, service_adaptor::path("ref"));
+            }
+            auto item = wire<stdlib::getitem_>(w, values, Str{"a"});
+            const auto call = [&](auto port) {
+                return Port<TS<Int>>{
+                    w, wire<Interface>(w, service_adaptor::path("ref"), port).erased()};
+            };
+            if constexpr (Explicit) { return call(Port<REF<TS<Int>>>{w, item.erased()}); }
+            else { return call(item); }
+        }
+    };
+
+    struct RefToReplylessServiceGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "ref_to_replyless_service_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TSD<Str, TS<Int>>> values)
+        {
+            service::register_request_reply_service<ReplylessPublishService, ReplylessPublishImplGraph>(w);
+            auto item = wire<stdlib::getitem_>(w, values, Str{"a"});
+            wire<ReplylessPublishService>(w, item);
+            return item.template as<TS<Int>>();
+        }
+    };
+
 }  // namespace
 
 TEST_CASE("service wiring: reference service client reads implementation output by reference")
@@ -2677,6 +3035,25 @@ TEST_CASE("service wiring: reference service client reads implementation output 
 
     CHECK_OUTPUT(eval_node<ReferencePriceClientGraph>(values<Int>(7, none, 8)),
                  values<Int>(70, none, 80));
+}
+
+TEMPLATE_TEST_CASE("service wiring: a nested child uses one field of a service bundle", "[service]",
+                   AddQuoteBaseGraph, ReturnQuoteOffsetGraph, CountQuoteBaseGraph)
+{
+    hgraph::stdlib::register_standard_operators();
+
+    // ``base`` ticks once, ``offset`` twice: a child of ``base`` stays quiet in
+    // the second cycle, also when it reads it as a SIGNAL.
+    constexpr bool returns_offset = std::is_same_v<TestType, ReturnQuoteOffsetGraph>;
+    const Int first = std::is_same_v<TestType, AddQuoteBaseGraph> ? 11 : returns_offset ? 100 : 1;
+    const auto expected = returns_offset ? values<Int>(first, 101) : values<Int>(first);
+
+    CHECK_OUTPUT(eval_node<NestedQuoteFieldGraph<TestType>>(values<Int>(1)), expected);
+    CHECK_OUTPUT(eval_node<SwitchQuoteFieldGraph<TestType>>(values<Int>(1), values<Int>(1)), expected);
+    CHECK_OUTPUT(eval_node<MapQuoteFieldGraph<TestType>>(values<Value>(dict_delta<Int, TS<Int>>({{1, 1}}))),
+                 returns_offset ? values<Value>(dict_delta<Int, TS<Int>>({{1, first}}),
+                                                dict_delta<Int, TS<Int>>({{1, 101}}))
+                                : values<Value>(dict_delta<Int, TS<Int>>({{1, first}})));
 }
 
 TEST_CASE("service wiring: reference service paths keep shared outputs separate")
@@ -2718,6 +3095,31 @@ TEST_CASE("service wiring: scalar-qualified paths keep implementations separate"
     hgraph::stdlib::register_standard_operators();
 
     CHECK_OUTPUT(eval_node<TypedReferencePricePathGraph>(), values<Int>(777));
+}
+
+TEST_CASE("service wiring: float path arguments that differ after six digits name different instances")
+{
+    hgraph::stdlib::register_standard_operators();
+
+    CHECK_OUTPUT(eval_node<FloatPathGraph<true>>(),
+                 values<Value>(list_delta<TS<Int>>({{0, 7}, {1, 8}})));
+    CHECK_THROWS_WITH(eval_node<FloatPathGraph<false>>(),
+                      Catch::Matchers::ContainsSubstring("missing implementation"));
+    CHECK(adaptor::path("p", arg<"k">(Float{0.1234567})).value !=
+          adaptor::path("p", arg<"k">(Float{0.1234568})).value);
+    CHECK(service::path("p", arg<"k">(Float{0.1234567})).value == "p[k=0.1234567]");
+}
+
+TEST_CASE("service wiring: an Int and a Float path argument name different instances")
+{
+    CHECK(service::path("p", arg<"k">(Int{1})).value == "p[k=1]");
+    CHECK(service::path("p", arg<"k">(Float{1.0})).value == "p[k=1.0]");
+    CHECK(adaptor::path("p", arg<"k">(Float{1.0})).value == "p[k=1.0]");
+    CHECK(service::path("p", arg<"k">(Int{1234567})).value != service::path("p", arg<"k">(Float{1234567.0})).value);
+    CHECK(service::path("p", arg<"k">(Float{1e22})).value == "p[k=1e%2B22]");
+
+    hgraph::stdlib::register_standard_operators();
+    CHECK_THROWS_WITH(eval_node<IntClientOfFloatPathGraph>(), Catch::Matchers::ContainsSubstring("missing implementation"));
 }
 
 TEST_CASE("service wiring: duplicate implementation registrations are rejected")
@@ -3473,4 +3875,54 @@ TEST_CASE("service wiring: generic service descriptors resolve from client input
     CHECK_OUTPUT(eval_node<GenericServiceAdaptorClientGraph>(values<Int>(3)), values<Int>(23));
     CHECK_THROWS_AS((void)eval_node<GenericStringServiceClientGraph>(values<Str>("not numeric")),
                     std::invalid_argument);
+}
+
+TEST_CASE("service wiring: a derived type crosses every boundary as the interface type")
+{
+    hgraph::stdlib::register_standard_operators();
+
+    const auto same_cycle = []<BoundaryCase B>() {
+        CHECK_OUTPUT(eval_node<DerivedAtBoundaryGraph<B>>(values<Int>(1, 2)), values<Str>("F1", "F2"));
+    };
+    SECTION("reference service output") { same_cycle.operator()<BoundaryCase::Reference>(); }
+    SECTION("adaptor output") { same_cycle.operator()<BoundaryCase::AdaptorOutput>(); }
+    SECTION("adaptor input") { same_cycle.operator()<BoundaryCase::AdaptorInput>(); }
+    SECTION("service adaptor output") { same_cycle.operator()<BoundaryCase::ServiceAdaptorOutput>(); }
+    SECTION("service adaptor input") { same_cycle.operator()<BoundaryCase::ServiceAdaptorInput>(); }
+    SECTION("request/reply response")
+    {
+        CHECK_OUTPUT(eval_node<DerivedAtBoundaryGraph<BoundaryCase::RequestReply>>(values<Int>(1, none)),
+                     values<Str>(none, "F1"));
+    }
+    SECTION("reply-less request")
+    {
+        observed_instruments.clear();
+        CHECK_OUTPUT(eval_node<DerivedToReplylessGraph>(values<Int>(1, 2)), values<Int>(1, 2));
+        CHECK(observed_instruments == std::vector<Str>{"F1", "F2"});
+    }
+}
+
+TEST_CASE("service wiring: a service adaptor reads the value behind a REF-shaped request")
+{
+    hgraph::stdlib::register_standard_operators();
+
+    const auto run = []<typename Graph>() {
+        CHECK_OUTPUT(eval_node<Graph>(values<Value>(dict_delta<Str, TS<Int>>({{"a", 1}}),
+                                                    dict_delta<Str, TS<Int>>({{"a", 5}}))),
+                     values<Int>(21, 25));
+    };
+    SECTION("getitem_ result") { run.operator()<RefToServiceAdaptorGraph<AddTwentyServiceAdaptor, false>>(); }
+    SECTION("explicit REF port") { run.operator()<RefToServiceAdaptorGraph<AddTwentyServiceAdaptor, true>>(); }
+    SECTION("generic interface") { run.operator()<RefToServiceAdaptorGraph<GenericServiceAdaptor, false>>(); }
+}
+
+TEST_CASE("service wiring: a reply-less service reads the value behind a REF-shaped request")
+{
+    hgraph::stdlib::register_standard_operators();
+    observed_replyless_requests.clear();
+
+    CHECK_OUTPUT(eval_node<RefToReplylessServiceGraph>(values<Value>(dict_delta<Str, TS<Int>>({{"a", 1}}),
+                                                                     dict_delta<Str, TS<Int>>({{"a", 5}}))),
+                 values<Int>(1, 5));
+    CHECK(observed_replyless_requests == std::vector<std::pair<std::size_t, Int>>{{0, 1}, {1, 5}});
 }

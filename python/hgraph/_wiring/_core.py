@@ -20,6 +20,31 @@ _wiring_stack = []
 _wiring_lock = threading.RLock()
 
 
+class _TopLevelWiring:
+    """One top-level wiring's hold on the process-wide lock and stack.
+
+    ``end`` runs once the native executor exists (``Wiring.run`` calls it as
+    ``_on_prepared``) and again while unwinding; only the first call acts.
+    """
+
+    def __init__(self):
+        _wiring_lock.acquire()
+        self._held = True
+        self._pushed = False
+
+    def push(self, wiring):
+        _wiring_stack.append(wiring)
+        self._pushed = True
+
+    def end(self):
+        if self._pushed:
+            self._pushed = False
+            _wiring_stack.pop()
+        if self._held:
+            self._held = False
+            _wiring_lock.release()
+
+
 def _current_wiring():
     if not _wiring_stack:
         raise RuntimeError("no active wiring: wire inside a @graph run by run_graph/eval_node")

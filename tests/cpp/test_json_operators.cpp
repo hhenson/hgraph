@@ -10,12 +10,20 @@
 #include <hgraph/types/value/json_codec.h>
 #include <hgraph/types/value/value_builder.h>
 #include <hgraph/types/temporal.h>
+#include <hgraph/types/time_series/visitor.h>
 
+#include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <fmt/ranges.h>
+
+#include <algorithm>
 #include <chrono>
+#include <limits>
 #include <string>
+#include <string_view>
+#include <vector>
 
 // JSON serialization — step 1 of the record/replay/table design record: the
 // interned per-schema JsonConverter (serializer-ops pattern) plus the
@@ -92,6 +100,21 @@ namespace
         }
     };
 
+    using JsonFields = TSB<"JsonDeltaFields", Field<"d", TSD<Str, TS<Int>>>, Field<"s", TSS<Int>>,
+                           Field<"l", TSL<TS<Int>, 2>>, Field<"n", TS<Int>>>;
+    using JsonOuter  = TSB<"JsonDeltaOuter", Field<"inner", JsonFields>, Field<"n", TS<Int>>>;
+
+    /** Text -> ``S`` -> text: the tick's delta, or the whole value. */
+    template <typename S, bool Delta>
+    struct RereadJson
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Str>> ts)
+        {
+            auto read = wire<stdlib::from_json, S>(w, ts).template as<S>();
+            return wire<stdlib::to_json>(w, read, Delta).template as<TS<Str>>();
+        }
+    };
+
     struct FromJsonDateTimeGraph
     {
         [[maybe_unused]] static constexpr auto name =
@@ -137,6 +160,18 @@ namespace
         {
             auto text = wire<stdlib::to_json>(w, ts, true).as<TS<Str>>();
             return wire<stdlib::from_json, TSL<TS<Int>>>(w, text).as<TSL<TS<Int>>>();
+        }
+    };
+
+    /// Text to a dictionary and back to text, in either ``to_json`` mode.
+    template <typename Key, bool Delta>
+    struct DictJsonRoundTripGraph
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Str>> text)
+        {
+            using Dict = TSD<Key, TS<Int>>;
+            auto dict = wire<stdlib::from_json, Dict>(w, text).template as<Dict>();
+            return wire<stdlib::to_json>(w, dict, Delta).template as<TS<Str>>();
         }
     };
 
@@ -335,6 +370,63 @@ TEST_CASE("json operators: to_json serializes per tick")
     CHECK_OUTPUT(eval_node<stdlib::to_json>(values<Int>(7), true), values<Str>(Str{"7"}));
 }
 
+// A NaN key is unequal to itself, so it cannot identify a child (hgraph#2115).
+TEST_CASE("json operators: to_json writes a NaN dictionary key")
+{
+    stdlib::register_standard_operators();
+    const Float nan = std::numeric_limits<Float>::quiet_NaN();
+    CHECK_OUTPUT((eval_node<stdlib::to_json, TSD<Float, TS<Int>>>(
+                     values<Value>(dict_delta<Float, TS<Int>>({{nan, 1}})))),
+                 values<Str>(Str{"{\"NaN\": 1}"}));
+    // The delta form reads each modified child through the input.
+    CHECK_OUTPUT((eval_node<stdlib::to_json, TSD<Float, TS<Int>>>(
+                     values<Value>(dict_delta<Float, TS<Int>>({{nan, 1}})), true)),
+                 values<Str>(Str{"{\"NaN\": 1}"}));
+}
+
+namespace
+{
+    template <typename Element>
+    struct DeltaOfElement
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TSD<Int, Element>> d)
+        {
+            auto element = wire<stdlib::getitem_>(w, d, Int{0}).template as<Element>();
+            return wire<stdlib::to_json>(w, element, true).template as<TS<Str>>();
+        }
+    };
+
+    // Key 0 goes, and comes back with other contents.
+    template <typename Element>
+    auto element_gap(Value first, Value second)
+    {
+        return values<Value>(dict_delta<Int, Element>({{0, std::move(first)}}), none, dict_delta<Int, Element>({}, {0}),
+                             none, dict_delta<Int, Element>({{0, std::move(second)}}));
+    }
+}  // namespace
+
+TEST_CASE("json operators: a delta removes the members of a source that goes away")
+{
+    using Dict = TSD<Int, TS<Int>>;
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(eval_node<DeltaOfElement<TSS<Int>>>(
+                     element_gap<TSS<Int>>(set_delta<Int>({1, 2}, {}), set_delta<Int>({2, 3}, {}))),
+                 values<Str>(Str{R"({"added": [1, 2]})"}, none, Str{R"({"removed": [1, 2]})"}, none,
+                             Str{R"({"added": [2, 3]})"}));
+    CHECK_OUTPUT(eval_node<DeltaOfElement<Dict>>(element_gap<Dict>(dict_delta<Int, TS<Int>>({{1, 1}, {2, 2}}),
+                                                                   dict_delta<Int, TS<Int>>({{2, 2}, {3, 3}}))),
+                 values<Str>(Str{R"({"1": 1, "2": 2})"}, none, Str{R"({"1": null, "2": null})"}, none,
+                             Str{R"({"2": 2, "3": 3})"}));
+    // An empty set, and a scalar, have no member to remove.
+    CHECK_OUTPUT(eval_node<DeltaOfElement<TSS<Int>>>(
+                     element_gap<TSS<Int>>(set_delta<Int>({}, {}), set_delta<Int>({3}, {}))),
+                 values<Str>(Str{"{}"}, none, none, none, Str{R"({"added": [3]})"}));
+    CHECK_OUTPUT(eval_node<DeltaOfElement<TS<Int>>>(
+                     values<Value>(dict_delta<Int, TS<Int>>({{0, 1}}), none, dict_delta<Int, TS<Int>>({}, {0}), none,
+                                   dict_delta<Int, TS<Int>>({{0, 2}}))),
+                 values<Str>(Str{"1"}, none, none, none, Str{"2"}));
+}
+
 TEST_CASE("json operators: from_json parses into the resolved output type")
 {
     stdlib::register_standard_operators();
@@ -381,6 +473,64 @@ TEST_CASE("json operators: a null TSL element does not tick")
                       list_delta<TS<Int>>({{1, 9}})));
 }
 
+TEST_CASE("json operators: a TSB field is read as a delta of its own shape (hgraph#2360)")
+{
+    stdlib::register_standard_operators();
+    using Delta = RereadJson<JsonFields, true>;
+    using State = RereadJson<JsonFields, false>;
+    // An absent key stays, and null removes that key only.
+    CHECK_OUTPUT(eval_node<Delta>(values<Str>(R"({"d": {"a": 1}})", R"({"d": {"b": 2}})")),
+                 values<Str>(R"({"d": {"a": 1}})", R"({"d": {"b": 2}})"));
+    CHECK_OUTPUT(eval_node<State>(values<Str>(R"({"d": {"a": 1, "b": 2}})", R"({"d": {"a": null}})")),
+                 values<Str>(R"({"d": {"a": 1, "b": 2}})", R"({"d": {"b": 2}})"));
+    // A bare array adds. The object form adds and removes.
+    CHECK_OUTPUT(eval_node<Delta>(values<Str>(R"({"s": [1]})", R"({"s": [3]})",
+                                              R"({"s": {"added": [4], "removed": [1]}})")),
+                 values<Str>(R"({"s": {"added": [1]}})", R"({"s": {"added": [3]}})",
+                             R"({"s": {"added": [4], "removed": [1]}})"));
+    // A list position, and a null element that does not tick.
+    CHECK_OUTPUT(eval_node<State>(values<Str>(R"({"l": [1, 2]})", R"({"l": {"0": 5}})", R"({"l": [null, 9]})")),
+                 values<Str>(R"({"l": [1, 2]})", R"({"l": [5, 2]})", R"({"l": [5, 9]})"));
+    // A null field and an unknown field change nothing.
+    CHECK_OUTPUT(eval_node<Delta>(values<Str>(R"({"d": {"a": 1}, "n": 1})", R"({"d": null, "zz": [{"q": 1}], "n": 2})")),
+                 values<Str>(R"({"d": {"a": 1}, "n": 1})", R"({"n": 2})"));
+    // An empty collection is a first tick, and nothing after that.
+    CHECK_OUTPUT(eval_node<Delta>(values<Str>(R"({"d": {}, "s": {}})", R"({"d": {}, "s": []})")),
+                 values<Str>(R"({"d": {}, "s": {}})", none));
+}
+
+TEST_CASE("json operators: a TSB below another shape is read as a delta (hgraph#2360)")
+{
+    stdlib::register_standard_operators();
+    using Dict   = RereadJson<TSD<Str, JsonFields>, false>;
+    using List   = RereadJson<TSL<JsonFields, 2>, false>;
+    using Bundle = RereadJson<JsonOuter, false>;
+    CHECK_OUTPUT(eval_node<Dict>(
+                     values<Str>(R"({"k": {"d": {"a": 1}}})", R"({"k": {"d": {"b": 2}}})")),
+                 values<Str>(R"({"k": {"d": {"a": 1}}})", R"({"k": {"d": {"a": 1, "b": 2}}})"));
+    CHECK_OUTPUT(eval_node<List>(
+                     values<Str>(R"([{"n": 1, "s": [1]}, {"n": 2}])", R"([{"s": [2]}, null])")),
+                 values<Str>(R"([{"s": [1], "n": 1}, {"n": 2}])", R"([{"s": [1, 2], "n": 1}, {"n": 2}])"));
+    CHECK_OUTPUT(eval_node<Bundle>(
+                     values<Str>(R"({"inner": {"d": {"a": 1}}, "n": 1})", R"({"inner": {"d": {"b": 2}}})")),
+                 values<Str>(R"({"inner": {"d": {"a": 1}}, "n": 1})", R"({"inner": {"d": {"a": 1, "b": 2}}, "n": 1})"));
+}
+
+TEST_CASE("json operators: an element that has not ticked is written as null (hgraph#2314)")
+{
+    stdlib::register_standard_operators();
+    using List    = RereadJson<TSL<TS<Int>, 2>, false>;
+    using InDict  = RereadJson<TSD<Str, TSL<TS<Int>, 2>>, false>;
+    using InField = RereadJson<JsonFields, false>;
+    // The text read back is the text written, and its null does not tick.
+    CHECK_OUTPUT(eval_node<List>(values<Str>("[1, null]", "[null, 2]", "[3, null]")),
+                 values<Str>("[1, null]", "[1, 2]", "[3, 2]"));
+    CHECK_OUTPUT(eval_node<InDict>(values<Str>(R"({"k": [1, null]})", R"({"k": [null, 2]})")),
+                 values<Str>(R"({"k": [1, null]})", R"({"k": [1, 2]})"));
+    CHECK_OUTPUT(eval_node<InField>(values<Str>(R"({"l": [1, null]})", R"({"l": [null, 2]})")),
+                 values<Str>(R"({"l": [1, null]})", R"({"l": [1, 2]})"));
+}
+
 TEST_CASE("json operators: a dynamic TSL array sets the list length")
 {
     // RFC 0031: the array IS the list, so a shorter array truncates it and the
@@ -405,6 +555,231 @@ TEST_CASE("json operators: a dynamic TSL delta round-trips its removals")
                           dynamic_list_delta<TS<Int>>({{0, 7}}, {1}, 1))),
         values<Value>(dynamic_list_delta<TS<Int>>({{0, 1}, {1, 2}}, {}, 2),
                       dynamic_list_delta<TS<Int>>({{0, 7}}, {1}, 1)));
+}
+
+namespace
+{
+    // The parser's own output after each message: a message that raises must
+    // leave it as it was, so the next one starts from the last good value.
+    template <typename Out>
+    struct GuardedFromJsonGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "guarded_from_json_graph";
+
+        static Port<Out> compose(Wiring &w, Port<TS<Str>> text)
+        {
+            auto parsed = wire<stdlib::from_json, Out>(w, text).template as<Out>();
+            w.activate_error_capture(parsed.erased().peered_node(), node_error_ts_meta(), {});
+            return parsed;
+        }
+    };
+
+    struct FromJsonKeyedGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "from_json_keyed_graph";
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Str>> text)
+        {
+            return wire<stdlib::to_json>(w, wire<stdlib::from_json, TSD<Optional<Str>, TS<Int>>>(w, text), true)
+                .as<TS<Str>>();
+        }
+    };
+}  // namespace
+
+TEST_CASE("json operators: a message that raises changes nothing")
+{
+    stdlib::register_standard_operators();
+    using Pair = TSL<TS<Int>, 2>;
+    using List = TSL<TS<Int>>;
+    using Dict = TSD<Str, Pair>;
+    CHECK_OUTPUT(
+        eval_node<GuardedFromJsonGraph<Pair>>(
+            values<Str>(Str{R"([7, "bad"])"}, Str{"[null, 2]"}, Str{"[3, 4, 5]"}, Str{"[8, null]"})),
+        values<Value>(none, list_delta<TS<Int>>({{1, 2}}), none, list_delta<TS<Int>>({{0, 8}})));
+    CHECK_OUTPUT(
+        eval_node<GuardedFromJsonGraph<List>>(
+            values<Str>(Str{"[1, 2, 3]"}, Str{R"([9, "bad"])"}, Str{R"({"removed": [0], "modified": {"1": "bad"}})"},
+                        Str{"[null, 5]"})),
+        values<Value>(dynamic_list_delta<TS<Int>>({{0, 1}, {1, 2}, {2, 3}}, {}, 3), none, none,
+                      dynamic_list_delta<TS<Int>>({{1, 5}}, {2}, 2)));
+    CHECK_OUTPUT(
+        eval_node<GuardedFromJsonGraph<TSS<Int>>>(
+            values<Str>(Str{"[1]"}, Str{R"([2, "bad"])"}, Str{R"({"added": [3], "removed": ["bad"]})"}, Str{"[4]"})),
+        values<Value>(set_delta<Int>({1}, {}), none, none, set_delta<Int>({4}, {})));
+    // The first entry is good and the failure is inside the second.
+    const auto recorded = eval_node<GuardedFromJsonGraph<Dict>>(
+        values<Str>(Str{R"({"a": [1, 2]})"}, Str{R"({"a": null, "b": [1, "bad"]})"}, Str{R"({"a": [null, 3]})"}));
+    CHECK_OUTPUT(recorded,
+                 values<Value>(dict_delta<Str, Pair>({{Str{"a"}, list_delta<TS<Int>>({{0, 1}, {1, 2}})}}),
+                               none,
+                               dict_delta<Str, Pair>({{Str{"a"}, list_delta<TS<Int>>({{1, 3}})}})));
+}
+
+TEST_CASE("json operators: a bundle message that raises changes no field")
+{
+    stdlib::register_standard_operators();
+    using Pair   = TSB<"tests.JsonGuardedPair", Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
+    using Nested = TSB<"tests.JsonGuardedNested", Field<"s", TSS<Int>>, Field<"p", Pair>>;
+    const auto pair = [](std::optional<Int> a, std::optional<Int> b) {
+        std::string text = "{";
+        if (a) { text += "\"a\": " + std::to_string(*a); }
+        if (b) { text += std::string{a ? ", " : ""} + "\"b\": " + std::to_string(*b); }
+        return text + "}";
+    };
+    const auto deltas = [](const auto &recorded) {
+        std::vector<std::string> out;
+        for (const auto &tick : recorded) { out.push_back(tick.has_value() ? to_json_string(tick->view()) : ""); }
+        return out;
+    };
+    CHECK(deltas(eval_node<GuardedFromJsonGraph<Pair>>(
+              values<Str>(Str{R"({"a": 1, "b": 2})"}, Str{R"({"a": 9, "b": "bad"})"}, Str{R"({"b": 3})"}))) ==
+          std::vector<std::string>{pair(1, 2), "", pair(std::nullopt, 3)});
+    const auto nested = deltas(eval_node<GuardedFromJsonGraph<Nested>>(
+        values<Str>(Str{R"({"s": [1]})"}, Str{R"({"s": [2], "p": {"a": 1, "b": "bad"}})"}, Str{R"({"s": [3]})"})));
+    CHECK(nested[1].empty());
+    CHECK(nested[2].find('3') != std::string::npos);
+    CHECK(nested[2].find('2') == std::string::npos);
+}
+
+TEST_CASE("json operators: text after the value is refused and publishes nothing")
+{
+    stdlib::register_standard_operators();
+    for (const char *text : {"NaNx", "Infinity1", "-Infinity.", "NaN NaN", "1 2", "1junk", "1,"})
+    {
+        CAPTURE(text);
+        CHECK_OUTPUT(eval_node<GuardedFromJsonGraph<TS<Float>>>(values<Str>(Str{text}, Str{" 2.5 \n"})),
+                     values<Float>(none, 2.5));
+    }
+    using Pair = TSL<TS<Int>, 2>;
+    CHECK_OUTPUT(eval_node<GuardedFromJsonGraph<Pair>>(values<Str>(Str{"[1, 2] ]"}, Str{"[3, null]"})),
+                 values<Value>(none, list_delta<TS<Int>>({{0, 3}})));
+}
+
+TEST_CASE("json operators: the depth limit counts the levels the operator reads itself")
+{
+    stdlib::register_standard_operators();
+    using Counted = TSB<"tests.JsonDepthCounted", Field<"n", TS<Int>>>;
+    using Outer   = TSD<Str, Counted>;
+    const auto nested = [](std::size_t depth) {
+        return R"({"n": 1, "extra": )" + std::string(depth, '[') + std::string(depth, ']') + "}";
+    };
+    const auto ticks = [](const auto &recorded) {
+        return std::ranges::count_if(recorded, [](const auto &tick) { return tick.has_value(); });
+    };
+    // The bundle's own brace is one level, and the dictionary's another.
+    CHECK(ticks(eval_node<GuardedFromJsonGraph<Counted>>(values<Str>(Str{nested(511)}))) == 1);
+    CHECK(ticks(eval_node<GuardedFromJsonGraph<Counted>>(values<Str>(Str{nested(512)}))) == 0);
+    CHECK(ticks(eval_node<GuardedFromJsonGraph<Outer>>(values<Str>(Str{"{\"k\": " + nested(510) + "}"}))) == 1);
+    CHECK(ticks(eval_node<GuardedFromJsonGraph<Outer>>(values<Str>(Str{"{\"k\": " + nested(511) + "}"}))) == 0);
+    // Closed levels are not counted.
+    CHECK(ticks(eval_node<GuardedFromJsonGraph<Outer>>(
+              values<Str>(Str{"{\"k\": " + nested(510) + ", \"l\": " + nested(510) + "}"}))) == 1);
+}
+
+TEST_CASE("json operators: an unset optional key and the text null round-trip as two keys")
+{
+    stdlib::register_standard_operators();
+    const auto recorded = eval_node<FromJsonKeyedGraph>(
+        values<Str>(Str{R"({"null": 1, "\"null\"": 2, "x": 3})"}, Str{R"({"null": null})"}));
+    REQUIRE(recorded.size() == 2);
+    CHECK(*recorded[0] == R"({"null": 1, "\"null\"": 2, "x": 3})");
+    CHECK(*recorded[1] == R"({"null": null})");
+}
+
+namespace
+{
+    std::string held_text(const TSInputView &ts)
+    {
+        const auto listed = [](const char *brackets, const std::vector<std::string> &parts) {
+            return fmt::format("{}{}{}", brackets[0], fmt::join(parts, ", "), brackets[1]);
+        };
+        std::vector<std::string> parts;
+        return visit(
+            ts,
+            [&](TSWInputView window) {
+                for (const ValueView value : window.values()) { parts.push_back(to_json_string(value)); }
+                return listed("[]", parts);
+            },
+            [&](TSLInputView list) {
+                for (std::size_t index = 0; index < list.size(); ++index) { parts.push_back(held_text(list.at(index))); }
+                return listed("[]", parts);
+            },
+            [&](TSDInputView dict) {
+                for (auto &&[key, child] : dict.items()) { parts.push_back(to_json_string(key) + ": " + held_text(child)); }
+                std::ranges::sort(parts);
+                return listed("{}", parts);
+            },
+            [&](TSBInputView bundle) {
+                for (auto &&[key, child] : bundle.items()) { parts.push_back(std::string{key} + ": " + held_text(child)); }
+                return listed("{}", parts);
+            },
+            [&](TSInputView) -> std::string { return ts.valid() ? to_json_string(ts.value()) : "-"; });
+    }
+
+    struct HeldTextNode
+    {
+        [[maybe_unused]] static constexpr auto name = "held_text_node";
+
+        static void eval(In<"ts", TsVar<"S">> ts, Out<TS<Str>> out) { out.set(held_text(ts.base())); }
+    };
+
+    // The whole held value after each message that ticks, so a write that was
+    // left behind without a tick shows in the next one.
+    template <typename Out>
+    struct GuardedHeldGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "guarded_held_graph";
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Str>> text)
+        {
+            return wire<HeldTextNode>(w, wire<GuardedFromJsonGraph<Out>>(w, text)).template as<TS<Str>>();
+        }
+    };
+}  // namespace
+
+TEST_CASE("json operators: a message a window refuses changes nothing")
+{
+    stdlib::register_standard_operators();
+    using Window  = TSW<Int, 2, 1>;
+    using Windows = TSL<Window, 2>;
+    using ByKey   = TSD<Str, Window>;
+    // The first window has room, the second does not.
+    CHECK_OUTPUT(
+        eval_node<GuardedHeldGraph<Windows>>(
+            values<Str>(Str{"[[7], [1, 2, 3]]"}, Str{"[null, [2]]"}, Str{"[[1, 2, 3], [4]]"}, Str{"[[7], null]"})),
+        values<Str>(none, Str{"[[], [2]]"}, none, Str{"[[7], [2]]"}));
+    CHECK_OUTPUT(
+        eval_node<GuardedHeldGraph<ByKey>>(
+            values<Str>(Str{R"({"a": [1]})"}, Str{R"({"a": [5], "b": [1, 2, 3]})"}, Str{R"({"b": [9]})"})),
+        values<Str>(Str{R"({"a": [1]})"}, none, Str{R"({"a": [1], "b": [9]})"}));
+
+    using Fields = TSB<"tests.JsonGuardedWindows", Field<"n", TS<Int>>, Field<"w", Window>>;
+    CHECK_OUTPUT(
+        eval_node<GuardedHeldGraph<Fields>>(
+            values<Str>(Str{R"({"n": 7, "w": [1, 2, 3]})"}, Str{R"({"w": [2]})"}, Str{R"({"n": 7, "w": [1, 2, 3]})"},
+                        Str{R"({"w": 3})"})),
+        values<Str>(none, Str{"{n: -, w: [2]}"}, none, Str{"{n: -, w: [2, 3]}"}));
+    // The same below a dictionary, where the parent does not hold the field yet.
+    using Keyed = TSD<Str, Fields>;
+    CHECK_OUTPUT(
+        eval_node<GuardedHeldGraph<Keyed>>(
+            values<Str>(Str{R"({"a": {"n": 7}, "b": {"w": [1, 2, 3]}})"}, Str{R"({"b": {"n": 8}})"})),
+        values<Str>(none, Str{R"({"b": {n: 8, w: []}})"}));
+
+    // A recorded event names the samples it drops: this one drops one, and
+    // only a window that holds one takes it. The good entry comes first.
+    const auto event = [](const char *removed) {
+        return fmt::format(R"({{"$hgraph.window": 1, "event": {{"removed": [], "modified": {{"a": )"
+                           R"({{"cleared": false, "added": [5], "removed": [], "replacement": null}}, "b": )"
+                           R"({{"cleared": false, "added": [6], "removed": [{}], "replacement": null}}}}}}}})",
+                           removed);
+    };
+    const char *sample = R"({"value": 1, "time": "1970-01-01 00:00:00.000001"})";
+    CHECK_OUTPUT(eval_node<GuardedHeldGraph<ByKey>>(
+                     values<Str>(Str{event(sample)}, Str{R"({"b": [1]})"}, Str{event(sample)}, Str{event("")},
+                                 Str{event("")})),
+                 values<Str>(none, Str{R"({"b": [1]})"}, Str{R"({"a": [5], "b": [6]})"},
+                             Str{R"({"a": [5, 5], "b": [6, 6]})"}, none));
 }
 
 TEST_CASE("json operators: write a list length or clear one position")
@@ -608,4 +983,47 @@ TEST_CASE("historical fixed-list JSON replays indexed scalar window arrivals")
                  values<Value>(list_delta<RecordedWindow>({{0, window_delta<Int>(7)}, {1, window_delta<Int>(7)}}),
                                none, none, none,
                                list_delta<RecordedWindow>({{0, window_delta<Int>(8, {{7, MIN_ST}})}})));
+}
+
+TEMPLATE_TEST_CASE_SIG("json operators: a dictionary reads the object keys it writes", "", ((bool Delta), Delta), false, true)
+{
+    stdlib::register_standard_operators();
+    const auto check = [](auto key, std::string_view json) {
+        CAPTURE(json);
+        using Graph = DictJsonRoundTripGraph<decltype(key), Delta>;
+        CHECK_OUTPUT(eval_node<Graph>(values<Str>(Str{json})), values<Str>(Str{json}));
+    };
+    check(Str{}, R"({"a\"b\\c": 5})");
+    check(Int{}, R"({"42": 5})");
+    check(Date{}, R"({"2024-06-13": 5})");
+    check(DateTime{}, R"({"2024-06-13T10:15:30.000042Z": 5})");
+    check(Time{}, R"({"10:15:30": 5})");
+    check(TimeDelta{}, R"({"15000042us": 5})");
+    // A key whose own form is an object holds quotes, which must be escaped.
+    check(Period{}, R"({"{\"months\": 1, \"days\": 2}": 5})");
+}
+
+TEST_CASE("json operators: json_decode reads the NaN and infinity words json_encode writes")
+{
+    stdlib::register_standard_operators();
+    const auto same = [](std::string_view text) {
+        CAPTURE(text);
+        CHECK_OUTPUT(eval_node<JsonDynamicEncodeGraph>(values<Str>(Str{text})), values<Str>(Str{text}));
+    };
+    same("NaN");
+    same("Infinity");
+    same("-Infinity");
+    // A null keeps its own meaning beside a word, on either side of it.
+    same(R"([null, NaN, null, [Infinity, null], {"a": null, "b": -Infinity, "c": null}, 1, true])");
+    // The words inside strings and keys are text.
+    same(R"({"NaN": "NaN", "a\\\"": "\"Infinity, null", "null": NaN})");
+    same(R"(["NaN", "-Infinity", null])");
+
+    for (const std::string_view text : {"nan", "[inf]", "[-inf]", "[-NaN]", "[+Infinity]", "[--Infinity]", "[NaNx]",
+                                        "[NaN1]", "[1NaN]", "[NaNnull]", "[NaN NaN]", "{NaN: 1}", "NaN NaN", "[NaN",
+                                        "[NaN, \"open", "[NaN, \"open\\"})
+    {
+        CAPTURE(text);
+        CHECK_THROWS(eval_node<JsonDynamicEncodeGraph>(values<Str>(Str{text})));
+    }
 }

@@ -415,3 +415,29 @@ def test_mixed_storage_drops_the_cached_object_for_a_source_it_cannot_keep():
     assert eval_node(g, [0, 1, 2]) == [1, 3, 5]
     assert python_seen == [(1, 2), (3, 4), (5, 6)]
     assert python_seen[0] is sources[0] and python_seen[2] is sources[2]
+
+
+@pytest.mark.parametrize(("tp", "value", "doubled"), [
+    (TS[str], "1", "11"),
+    (TS[tuple[int, ...]], (1,), (1, 1)),
+])
+def test_a_native_reader_through_a_delayed_binding_gets_native_storage(tp, value, doubled):
+    """hgraph#2342: the Python reader alone must not select Python-only storage."""
+    @compute_node
+    def produce(t: TS[int]) -> tp:
+        return value
+
+    @hg.sink_node
+    def read_python(v: tp):
+        pass
+
+    @graph
+    def g(t: TS[int]) -> tp:
+        source = produce(t)
+        read_python(source)
+        delayed = hg.delayed_binding(tp)
+        out = delayed() + delayed()
+        delayed(source)
+        return out
+
+    assert eval_node(g, [1]) == [doubled]

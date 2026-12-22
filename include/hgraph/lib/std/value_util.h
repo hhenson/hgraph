@@ -213,6 +213,13 @@ namespace hgraph::stdlib
         return Value{bindings.result, &storage};
     }
 
+    /** Append a tuple element as it stands: an unset element stays unset. */
+    inline void push_back_or_unset(ListBuilder &builder, const ValueView &element)
+    {
+        if (element.has_value()) { builder.push_back(element); }
+        else { builder.push_back_unset(); }
+    }
+
     [[nodiscard]] inline Value finish_list(ListBuilder &builder, const ResolvedBindings &bindings)
     {
         ListStorage storage = builder.build_storage();

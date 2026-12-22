@@ -216,7 +216,7 @@ namespace hgraph::stdlib
                              const TSOutputView &out, FromFramePlan *&plan_out)
         {
             auto plan      = std::make_unique<FromFramePlan>();
-            plan->frame    = frame;
+            plan->frame    = contiguous_frame(frame);
             plan->dt_col   = std::string{dt_col};
             plan->offset   = offset;
 
@@ -258,17 +258,19 @@ namespace hgraph::stdlib
                     }
                     else if (child->kind == TSTypeKind::TS)
                     {
-                        // The value column is "the remaining column" (the
-                        // upstream k_v rule): first frame column that is
-                        // neither the date nor the key column.
+                        // The column ``value_col`` names. A frame without it
+                        // is read by the upstream k_v rule: the first column
+                        // that is neither the date nor the key. So is a frame
+                        // whose key column has that name: the default "value"
+                        // must not give the keys as values.
                         std::string column{value_col};
-                        for (const auto &name : frame_column_names(frame))
+                        const auto  names = frame_column_names(frame);
+                        if (column == plan->key_col || std::ranges::find(names, column) == names.end())
                         {
-                            if (name != plan->dt_col && name != plan->key_col)
-                            {
-                                column = name;
-                                break;
-                            }
+                            const auto remaining = std::ranges::find_if(names, [&](const auto &name) {
+                                return name != plan->dt_col && name != plan->key_col;
+                            });
+                            if (remaining != names.end()) { column = *remaining; }
                         }
                         plan->fields.push_back(FieldRead{std::move(column), child->value_schema, 0});
                     }
@@ -952,7 +954,7 @@ namespace hgraph::stdlib
         void eval_group_by(const GroupByPlan &plan, const TSInputView &ts, const TSOutputView &out)
         {
             const ValueView view  = ts.value();
-            const Frame    &frame = view.checked_as<Frame>();
+            const Frame     frame = contiguous_frame(view.checked_as<Frame>());
             const auto      rows  = frame.has_value() ? frame_rows(frame) : 0;
 
             RowBuckets buckets;
@@ -1144,7 +1146,13 @@ namespace hgraph::stdlib
             return Frame{arrow::Table::Make(frame.table->schema(), std::move(columns))};
         }
 
-        Frame concat_frames(const Frame &lhs, const Frame &rhs)
+        namespace
+        {
+            [[nodiscard]] Frame concatenate_rows(std::vector<std::shared_ptr<arrow::Table>> tables,
+                                                 const ValueTypeMetaData *row, std::string_view what);
+        }
+
+        Frame concat_frames(const Frame &lhs, const Frame &rhs, const ValueTypeMetaData *row)
         {
             if (!lhs.has_value()) { return rhs; }
             if (!rhs.has_value()) { return lhs; }
@@ -1153,13 +1161,7 @@ namespace hgraph::stdlib
                 throw std::invalid_argument("concat: frame metadata must be equal");
             }
 
-            auto result = arrow::ConcatenateTables({lhs.table, rhs.table});
-            if (!result.ok())
-            {
-                throw std::runtime_error("concat: arrow concatenate failed: " + result.status().ToString());
-            }
-            return Frame{(*result)->ReplaceSchemaMetadata(
-                lhs.table->schema()->metadata())};
+            return concatenate_rows({lhs.table, rhs.table}, row, "concat");
         }
 
         namespace
@@ -1208,6 +1210,47 @@ namespace hgraph::stdlib
                 if (how == "right semi") { return JoinType::RIGHT_SEMI; }
                 if (how == "right anti") { return JoinType::RIGHT_ANTI; }
                 throw std::invalid_argument("join: unsupported join type '" + std::string{how} + "'");
+            }
+
+            /** Give every row of a right or full join its key. ``joined`` holds
+                the left columns, then the right key columns in the order of
+                ``keys``, then the other right columns. The right keys move into
+                the left key columns: always for a right join, and where the left
+                key is null for a full join. Columns are taken by position,
+                because the suffix can give a right key the name of another
+                column. */
+            [[nodiscard]] std::shared_ptr<arrow::Table> restore_join_keys(
+                const std::shared_ptr<arrow::Table> &joined, const arrow::Schema &left,
+                const std::vector<std::string> &keys, bool full)
+            {
+                const auto left_count = static_cast<std::size_t>(left.num_fields());
+                auto       fields     = joined->schema()->fields();
+                auto       columns    = joined->columns();
+                for (std::size_t index = 0; index < left_count; ++index)
+                {
+                    const auto key = std::find(keys.begin(), keys.end(),
+                                               left.field(static_cast<int>(index))->name());
+                    if (key == keys.end()) { continue; }
+                    auto column = columns[left_count + static_cast<std::size_t>(key - keys.begin())];
+                    if (full)
+                    {
+                        auto merged = arrow::compute::CallFunction("coalesce", {columns[index], column});
+                        if (!merged.ok())
+                        {
+                            throw std::runtime_error("join: could not merge the key columns: " +
+                                                     merged.status().ToString());
+                        }
+                        column = merged->chunked_array();
+                    }
+                    fields[index]  = fields[index]->WithType(column->type());
+                    columns[index] = std::move(column);
+                }
+                const auto first = static_cast<std::ptrdiff_t>(left_count);
+                const auto last  = first + static_cast<std::ptrdiff_t>(keys.size());
+                fields.erase(fields.begin() + first, fields.begin() + last);
+                columns.erase(columns.begin() + first, columns.begin() + last);
+                return arrow::Table::Make(arrow::schema(std::move(fields), joined->schema()->metadata()),
+                                          std::move(columns), joined->num_rows());
             }
 
             [[nodiscard]] const ValueTypeMetaData *field_type(
@@ -1295,6 +1338,10 @@ namespace hgraph::stdlib
             }
 
             const auto type = join_type(how);
+            // These joins keep rows found only on the right. Arrow fills the
+            // left columns of such a row with nulls, keys included.
+            const bool restore_keys = type == arrow::acero::JoinType::RIGHT_OUTER ||
+                                      type == arrow::acero::JoinType::FULL_OUTER;
             if (type == arrow::acero::JoinType::RIGHT_SEMI ||
                 type == arrow::acero::JoinType::RIGHT_ANTI)
             {
@@ -1308,6 +1355,10 @@ namespace hgraph::stdlib
                 for (const auto &field : lhs.table->schema()->fields())
                 {
                     left_output.emplace_back(field->name());
+                }
+                if (restore_keys)
+                {
+                    right_output.assign(right_keys.begin(), right_keys.end());
                 }
                 if (type != arrow::acero::JoinType::LEFT_SEMI &&
                     type != arrow::acero::JoinType::LEFT_ANTI)
@@ -1341,7 +1392,9 @@ namespace hgraph::stdlib
                 throw std::runtime_error("join: Arrow hash join failed: " +
                                          result.status().ToString());
             }
-            return Frame{std::move(*result)};
+            if (!restore_keys) { return Frame{std::move(*result)}; }
+            return Frame{restore_join_keys(*result, *lhs.table->schema(), keys,
+                                           type == arrow::acero::JoinType::FULL_OUTER)};
         }
 
         namespace
@@ -1629,6 +1682,30 @@ namespace hgraph::stdlib
                 }
                 return std::move(*projected);
             }
+
+            /** The rows of ``tables`` in turn, as the columns of ``row``. Tables
+                that agree on their Arrow types keep them and share their
+                buffers; otherwise each column takes the codec's type. The
+                first table's schema metadata is kept. */
+            [[nodiscard]] Frame concatenate_rows(std::vector<std::shared_ptr<arrow::Table>> tables,
+                                                 const ValueTypeMetaData *row, std::string_view what)
+            {
+                for (auto &table : tables) { table = project_columns(table, row, what); }
+                const auto &first = *tables.front()->schema();
+                if (!std::ranges::all_of(tables, [&](const auto &table) {
+                        return table->schema()->Equals(first, /*check_metadata=*/false);
+                    }))
+                {
+                    for (auto &table : tables) { table = frame_in_codec_types(Frame{table}, row).table; }
+                }
+                auto result = arrow::ConcatenateTables(tables);
+                if (!result.ok())
+                {
+                    throw std::runtime_error(std::string{what} + ": Arrow concatenate failed: " +
+                                             result.status().ToString());
+                }
+                return Frame{std::move(*result)};
+            }
         }  // namespace
 
         const ValueTypeMetaData *resolve_ungroup_row(const TSValueTypeMetaData *ts,
@@ -1693,16 +1770,10 @@ namespace hgraph::stdlib
                     table = append_key_columns(std::move(table), key, ts.schema()->key_type(),
                                                names);
                 }
-                tables.push_back(project_columns(table, output_row, "ungroup"));
+                tables.push_back(std::move(table));
             }
             if (tables.empty()) { return {}; }
-            auto result = arrow::ConcatenateTables(tables);
-            if (!result.ok())
-            {
-                throw std::runtime_error(
-                    "ungroup: Arrow concatenate failed: " + result.status().ToString());
-            }
-            return Frame{std::move(*result)};
+            return concatenate_rows(std::move(tables), output_row, "ungroup");
         }
 
         Frame ungroup_items(TSInputView &ts, const ValueTypeMetaData *output_row)
@@ -1765,7 +1836,8 @@ namespace hgraph::stdlib
                                 "with_columns: Series column '" + name +
                                 "' must match the frame row count");
                         }
-                        column = std::make_shared<arrow::ChunkedArray>(series.array);
+                        column = std::make_shared<arrow::ChunkedArray>(series_column(
+                            series, out_field.type, *frame.table->schema()));
                     }
                     else
                     {

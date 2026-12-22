@@ -1,6 +1,7 @@
 #include <hgraph/types/time_series/endpoint_schema.h>
 
 #include <ankerl/unordered_dense.h>
+#include <algorithm>
 #include <optional>
 #include <string_view>
 
@@ -112,6 +113,83 @@ namespace hgraph
         return schema;
     }
 
+    bool value_schema_is_shared(const ValueTypeMetaData *schema) noexcept
+    {
+        for (; schema != nullptr && schema->is_indirect(); schema = schema->element_type)
+        {
+            if (schema->is_shared()) { return true; }
+        }
+        return false;
+    }
+
+    bool value_schemas_match_without_owners(const ValueTypeMetaData *lhs, const ValueTypeMetaData *rhs) noexcept
+    {
+        const auto strip_owners = [](const ValueTypeMetaData *schema) {
+            while (schema != nullptr && schema->is_owned() && schema->element_type != nullptr)
+            {
+                schema = schema->element_type;
+            }
+            return schema;
+        };
+        lhs = strip_owners(lhs);
+        rhs = strip_owners(rhs);
+        if (lhs == rhs) { return lhs != nullptr; }
+        if (lhs == nullptr || rhs == nullptr || lhs->is_shared() || rhs->is_shared()) { return false; }
+
+        // The flags that say which container it is. The others (hashable,
+        // trivially copyable, ...) follow from the elements.
+        constexpr ValueTypeFlags shape_flags[] = {
+            ValueTypeFlags::VariadicTuple, ValueTypeFlags::Mutable,    ValueTypeFlags::Nullable,
+            ValueTypeFlags::ShapedArray,   ValueTypeFlags::FixedEmpty, ValueTypeFlags::Frame,
+        };
+        const auto kind = lhs->try_value_kind();
+        if (kind != rhs->try_value_kind() || lhs->fixed_size != rhs->fixed_size ||
+            lhs->field_count != rhs->field_count ||
+            !std::ranges::all_of(shape_flags, [&](ValueTypeFlags flag) { return lhs->has(flag) == rhs->has(flag); }))
+        {
+            return false;
+        }
+
+        if (kind == ValueTypeKind::List || kind == ValueTypeKind::Set)
+        {
+            return value_schemas_match_without_owners(lhs->element_type, rhs->element_type);
+        }
+        if (kind == ValueTypeKind::Map)
+        {
+            return value_schemas_match_without_owners(lhs->key_type, rhs->key_type) &&
+                   value_schemas_match_without_owners(lhs->element_type, rhs->element_type);
+        }
+        if (kind == ValueTypeKind::Bundle && lhs->is_named_bundle() && rhs->is_named_bundle())
+        {
+            // Two instances of one generic bundle. The arguments decide the
+            // fields, and a recursive bundle's fields lead back to itself.
+            const auto origin = [](const ValueTypeMetaData *schema) {
+                const std::string_view name = schema->name();
+                return name.substr(0, name.find('['));
+            };
+            const auto &lhs_arguments = lhs->bundle_generic_arguments();
+            const auto &rhs_arguments = rhs->bundle_generic_arguments();
+            return !lhs_arguments.empty() && origin(lhs) == origin(rhs) &&
+                   lhs->bundle_hierarchy->ordinary_origin == nullptr &&
+                   rhs->bundle_hierarchy->ordinary_origin == nullptr &&
+                   std::ranges::equal(lhs_arguments, rhs_arguments, value_schemas_match_without_owners);
+        }
+        if (kind == ValueTypeKind::Tuple || (kind == ValueTypeKind::Bundle && lhs->is_un_named_bundle() &&
+                                             rhs->is_un_named_bundle()))
+        {
+            for (std::size_t index = 0; index < lhs->field_count; ++index)
+            {
+                const auto &l = lhs->fields[index];
+                const auto &r = rhs->fields[index];
+                const std::string_view lname = l.name != nullptr ? std::string_view{l.name} : std::string_view{};
+                const std::string_view rname = r.name != nullptr ? std::string_view{r.name} : std::string_view{};
+                if (lname != rname || !value_schemas_match_without_owners(l.type, r.type)) { return false; }
+            }
+            return true;
+        }
+        return false;
+    }
+
     bool time_series_value_equivalent(const TSValueTypeMetaData *lhs, const TSValueTypeMetaData *rhs)
     {
         auto &registry = TypeRegistry::instance();
@@ -182,6 +260,12 @@ namespace hgraph
         switch (lhs->kind)
         {
             case TSTypeKind::TS:
+                // One atomic payload, read through its own layout: an owner
+                // inside a container is as invisible as one around it.
+                return value_schema_without_storage(lhs->value_type) ==
+                           value_schema_without_storage(rhs->value_type) ||
+                       value_schemas_match_without_owners(lhs->value_type, rhs->value_type);
+
             case TSTypeKind::TSW:
             case TSTypeKind::SIGNAL:
                 return value_schema_without_storage(lhs->value_type) ==

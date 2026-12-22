@@ -144,6 +144,22 @@ namespace hgraph::python_bridge
             }
         }
 
+        /** Whether one logging argument supplies the ``%(name)s`` fields.
+
+            The rule of ``logging.LogRecord``: a non-empty
+            ``collections.abc.Mapping``. ``PyMapping_Check`` is not that test;
+            it accepts anything with ``__getitem__``, a tuple included. */
+        [[nodiscard]] bool is_logger_field_mapping(nb::handle argument)
+        {
+            const nb::object mapping = nb::module_::import_("collections.abc").attr("Mapping");
+            const int matches = PyObject_IsInstance(argument.ptr(), mapping.ptr());
+            if (matches < 0) { nb::raise_python_error(); }
+            if (matches == 0) { return false; }
+            const int non_empty = PyObject_IsTrue(argument.ptr());
+            if (non_empty < 0) { nb::raise_python_error(); }
+            return non_empty != 0;
+        }
+
         [[nodiscard]] nb::str format_logger_message(nb::handle message,
                                                      const nb::args &args)
         {
@@ -152,7 +168,7 @@ namespace hgraph::python_bridge
             if (args.empty()) { return text; }
 
             PyObject *operands = args.ptr();
-            if (args.size() == 1 && PyMapping_Check(args[0].ptr()) != 0)
+            if (args.size() == 1 && is_logger_field_mapping(args[0]))
             {
                 operands = args[0].ptr();
             }
@@ -160,6 +176,20 @@ namespace hgraph::python_bridge
                 PyUnicode_Format(text.ptr(), operands));
             if (!formatted.is_valid()) { nb::raise_python_error(); }
             return formatted;
+        }
+
+        /** Report a log call that cannot be formatted, and let the node go on.
+
+            ``logging`` prints such an error to ``sys.stderr`` and drops the
+            record (``Handler.handleError``). Its own handler formats the
+            record again here, so the report is the standard one, with the
+            node's call stack, and honours ``logging.raiseExceptions``. */
+        void report_logger_format_error(int native_level, nb::handle message, const nb::args &args)
+        {
+            const nb::object logging = nb::module_::import_("logging");
+            const nb::object record  = logging.attr("LogRecord")(
+                "hgraph", native_log_level_to_python(native_level), "", 0, message, args, nb::none());
+            logging.attr("StreamHandler")().attr("emit")(record);
         }
 
         [[nodiscard]] bool logger_kwarg_truthy(const nb::kwargs &kwargs,
@@ -242,7 +272,16 @@ namespace hgraph::python_bridge
             const LoggerView logger = self.checked();
             if (!logger.should_log(native_level)) { return; }
             validate_logger_kwargs(kwargs);
-            nb::str text = format_logger_message(message, args);
+            nb::str text;
+            try { text = format_logger_message(message, args); }
+            catch (const nb::python_error &error)
+            {
+                // The two that logging lets through as well.
+                if (!error.matches(PyExc_Exception) || error.matches(PyExc_RecursionError)) { throw; }
+                // The destination can have a higher threshold than the run logger.
+                if (logger.is_enabled_for(native_level)) { report_logger_format_error(native_level, message, args); }
+                return;
+            }
             append_logger_diagnostics(text, kwargs, exception_default);
             logger.log(native_level, nb::cast<std::string>(text));
         }
@@ -1973,39 +2012,41 @@ namespace hgraph::python_bridge
         // relative deltas; a non-empty tag replaces any prior event under it.
         .def("schedule",
              [](const PyScheduler &self, DateTime when, std::optional<std::string> tag, bool on_wall_clock) {
-                 self.scheduler.schedule(when, std::move(tag), on_wall_clock);
+                 self.checked().schedule(when, std::move(tag), on_wall_clock);
              },
              nb::arg("when"), nb::arg("tag") = nb::none(), nb::arg("on_wall_clock") = false,
              "Schedule at an absolute evaluation time.")
         .def("schedule",
              [](const PyScheduler &self, TimeDelta delta, std::optional<std::string> tag, bool on_wall_clock) {
-                 self.scheduler.schedule(delta, std::move(tag), on_wall_clock);
+                 self.checked().schedule(delta, std::move(tag), on_wall_clock);
              },
              nb::arg("when"), nb::arg("tag") = nb::none(), nb::arg("on_wall_clock") = false,
              "Schedule after a duration relative to the current evaluation time.")
         .def_prop_ro("next_scheduled_time",
-                     [](const PyScheduler &self) { return self.scheduler.next_scheduled_time(); },
+                     [](const PyScheduler &self) { return self.checked().next_scheduled_time(); },
                      "The earliest pending evaluation time, or MIN_DT when empty.")
-        .def("reset", [](const PyScheduler &self) { self.scheduler.reset(); },
+        .def("reset", [](const PyScheduler &self) { self.checked().reset(); },
              "Cancel every outstanding schedule for this node.")
-        .def("has_tag", [](const PyScheduler &self, const std::string &tag) { return self.scheduler.has_tag(tag); },
+        .def("has_tag", [](const PyScheduler &self, const std::string &tag) { return self.checked().has_tag(tag); },
              nb::arg("tag"),
              "Return whether an event is currently scheduled under the tag.")
         .def("pop_tag", [](const PyScheduler &self, const std::string &tag,
                            nb::object fallback) -> nb::object {
-            if (!self.scheduler.has_tag(tag)) { return fallback; }
-            return nb::cast(self.scheduler.pop_tag(tag));
+            const NodeScheduler scheduler = self.checked();
+            if (!scheduler.has_tag(tag)) { return fallback; }
+            return nb::cast(scheduler.pop_tag(tag));
         }, nb::arg("tag"), nb::arg("default") = nb::none(),
         "Remove a tagged event and return its time, or the default when absent.")
         .def("un_schedule", [](const PyScheduler &self,
                                std::optional<std::string> tag) {
-            if (tag.has_value()) { self.scheduler.un_schedule(*tag); }
-            else { self.scheduler.un_schedule(); }
+            const NodeScheduler scheduler = self.checked();
+            if (tag.has_value()) { scheduler.un_schedule(*tag); }
+            else { scheduler.un_schedule(); }
         }, nb::arg("tag") = nb::none(),
         "Cancel a tagged event, or the earliest pending event when tag is None.")
-        .def_prop_ro("is_scheduled", [](const PyScheduler &self) { return self.scheduler.is_scheduled(); },
+        .def_prop_ro("is_scheduled", [](const PyScheduler &self) { return self.checked().is_scheduled(); },
                      "Whether this node has any outstanding schedule.")
-        .def_prop_ro("is_scheduled_now", [](const PyScheduler &self) { return self.scheduler.is_scheduled_now(); },
+        .def_prop_ro("is_scheduled_now", [](const PyScheduler &self) { return self.checked().is_scheduled_now(); },
                      "Whether this node is scheduled for the current cycle.");
     }
 }  // namespace hgraph::python_bridge

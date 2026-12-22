@@ -5,6 +5,7 @@
 
 #include <hgraph/lib/testing/mock_runtime.h>
 #include <hgraph/runtime/nested_bindings.h>
+#include <hgraph/types/metadata/ts_data_plan_factory.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
@@ -22,7 +23,9 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <iostream>
 #include <optional>
 
 #include <functional>
@@ -3211,4 +3214,282 @@ TEST_CASE("Current delta self-comparison visits a nested NaN", "[current_delta]"
     CHECK_FALSE(delta.equals(captured.view()));
     CHECK(delta.compare(delta) == std::partial_ordering::unordered);
     CHECK(delta.compare(delta) == captured.view().compare(captured.view()));
+}
+
+namespace
+{
+    // hgraph#2370: a node that owns TSD<int, D>, each inner dictionary observed.
+    struct ObservedInnerDicts
+    {
+        struct Wakes final : hgraph::Notifiable
+        {
+            std::size_t count{0};
+            void notify(hgraph::DateTime) override { ++count; }
+        };
+
+        ObservedInnerDicts(const hgraph::TSValueTypeMetaData *inner, std::size_t size)
+            : graph(make_builder(inner)), node(graph.graph().node_at(0)), wakes(size)
+        {
+        }
+        ~ObservedInnerDicts()
+        {
+            for (std::size_t key = 0; key < observed; ++key) { child(key).unsubscribe(&wakes[key]); }
+        }
+
+        static hgraph::GraphBuilder make_builder(const hgraph::TSValueTypeMetaData *inner)
+        {
+            using namespace hgraph;
+            auto &registry = TypeRegistry::instance();
+            NodeTypeMetaData schema;
+            schema.display_name  = "observed_inner_dicts";
+            schema.output_schema = registry.tsd(registry.register_scalar<std::int32_t>("int32"), inner);
+            schema.node_kind     = NodeKind::PullSource;
+            GraphBuilder builder;
+            builder.add_node(NodeBuilder::native(std::move(schema)));
+            return builder;
+        }
+
+        [[nodiscard]] hgraph::TSDataView child(std::size_t key)
+        {
+            auto output = node.output(hgraph::MIN_DT);
+            const auto &data = output.data_view();
+            return data.as_dict().at(hgraph::Value{static_cast<std::int32_t>(key)}.view());
+        }
+        void observe()
+        {
+            for (; observed < wakes.size(); ++observed) { child(observed).subscribe(&wakes[observed]); }
+        }
+        /** Visit each inner dictionary's mutation at ``now``. */
+        template <typename Write>
+        void write(hgraph::DateTime now, const Write &visit)
+        {
+            auto output   = node.output(now);
+            const auto &data = output.data_view();
+            auto mutation = data.as_dict().begin_mutation(now);
+            for (std::size_t key = 0; key < wakes.size(); ++key)
+            {
+                auto inner = mutation.at(hgraph::Value{static_cast<std::int32_t>(key)}.view());
+                auto inner_mutation = inner.as_dict().begin_mutation(now);
+                visit(inner_mutation);
+            }
+        }
+
+        hgraph::testing::MockRootGraph graph;
+        hgraph::NodeView               node;
+        std::vector<Wakes>             wakes;
+        std::size_t                    observed{0};
+    };
+}  // namespace
+
+TEST_CASE("A cancelled deferred notification past the inline entries is not flushed", "[deferred]")
+{
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<std::int32_t>("int32");
+    // Below and above the size at which the scope indexes what it recorded.
+    const std::size_t size = GENERATE(std::size_t{8}, std::size_t{200});
+    ObservedInnerDicts dicts{registry.tsd(integer, registry.ts(integer)), size};
+    const Value key{std::int32_t{0}}, first{std::int32_t{1}}, second{std::int32_t{2}};
+    const auto t1 = MIN_ST, t2 = t1 + MIN_TD;
+    dicts.write(t1, [&](TSDDataMutationView &inner) { inner.set(key.view(), first.view()); });
+    dicts.observe();
+
+    const std::size_t cancelled = size - 2, again = size - 1;
+    {
+        detail::DeferredTSDNotificationScope evaluation{dicts.node.data(), t2};
+        dicts.write(t2, [&](TSDDataMutationView &inner) { inner.set(key.view(), second.view()); });
+        for (const std::size_t index : {std::size_t{0}, cancelled, again})
+        {
+            detail::DeferredTSDNotificationScope::cancel_tracking(&dicts.child(index).tracking());
+        }
+        // Recorded again after its cancellation: flushed once, from its new position.
+        auto &tracking = const_cast<TSDataTracking &>(dicts.child(again).tracking());
+        REQUIRE(detail::DeferredTSDNotificationScope::try_defer_tracking(tracking, t2));
+    }
+    for (std::size_t index = 0; index < size; ++index)
+    {
+        CAPTURE(index);
+        CHECK(dicts.wakes[index].count == (index == 0 || index == cancelled ? 0U : 1U));
+    }
+}
+
+// Guardrail (iv): the per-key figure must stay flat as n doubles.
+TEST_CASE("Replacing content in n observed inner dictionaries scales linearly", "[.][deferred-scaling]")
+{
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<std::int32_t>("int32");
+    const auto *leaf     = registry.tsd(integer, registry.ts(integer));
+    // Replace one value key, or one nested dictionary (which destroys its storage).
+    const bool nested = GENERATE(false, true);
+    for (const std::size_t size : {8000, 16000, 32000, 64000})
+    {
+        ObservedInnerDicts dicts{nested ? registry.tsd(integer, leaf) : leaf, size};
+        const Value one{std::int32_t{1}};
+        double      elapsed_us = 0;
+        for (std::int32_t cycle = 0; cycle < 4; ++cycle)
+        {
+            const auto now = MIN_ST + cycle * MIN_TD;
+            const Value old_key{cycle - 1}, new_key{cycle};
+            const auto start = std::chrono::steady_clock::now();
+            {
+                detail::DeferredTSDNotificationScope evaluation{dicts.node.data(), now};
+                dicts.write(now, [&](TSDDataMutationView &inner) {
+                    static_cast<void>(inner.erase(old_key.view()));
+                    if (!nested) { inner.set(new_key.view(), one.view()); return; }
+                    auto child = inner.at(new_key.view());
+                    child.as_dict().begin_mutation(now).set(one.view(), one.view());
+                });
+            }
+            if (cycle > 1)
+            {
+                elapsed_us +=
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+            }
+            dicts.observe();
+        }
+        std::cout << "deferred_replace nested=" << nested << " n=" << size
+                  << " us_per_key=" << elapsed_us / 2.0 / static_cast<double>(size) << '\n';
+    }
+}
+
+TEST_CASE("fixed TSL outputs reserve the realized storage of an embedded dictionary", "[hgraph#2322]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *base = registry.bundle("tests.fixed_tsl_output.embedded", "Base", {{"id", integer}});
+    registry.bundle("tests.fixed_tsl_output.embedded", "First", {{"id", integer}, {"value", integer}}, {base});
+    const auto *list = registry.tsl(registry.tsd(integer, registry.ts(base)), 2);
+
+    const auto snapshot = TypeRealizationSnapshot::capture(registry);
+    TypeRealizationScope scope{snapshot.get()};
+    TSOutput output{*list};
+
+    auto root = output.data_view();
+    auto elements = root.as_list();
+    auto dict = elements.at(0);
+    const auto &layout = static_cast<const TSDDataLayout &>(dict.layout());
+    CHECK(layout.element_layout->value_binding == snapshot->type_for(base));
+    // The bytes reserved for the dictionary are the ones its operations use.
+    const auto *aux = root.storage_type().plan()->find_component("aux");
+    REQUIRE(aux != nullptr);
+    const auto *slots = aux->plan->find_component("elements");
+    REQUIRE(slots != nullptr);
+    CHECK(&slots->plan->array_element_plan() == dict.storage_type().plan());
+}
+
+TEST_CASE("a fixed TSL plan resolved outside a realization does not serve a realized output", "[hgraph#2322]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    auto       &factory = TSDataPlanFactory::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *base = registry.bundle("tests.fixed_tsl_output.wiring", "Base", {{"id", integer}});
+    registry.bundle("tests.fixed_tsl_output.wiring", "First", {{"id", integer}, {"value", integer}}, {base});
+    const auto  value_plan = [](const MemoryUtils::StoragePlan *plan) { return plan->find_component("value")->plan; };
+    const auto  snapshot = TypeRealizationSnapshot::capture(registry);
+
+    // Two sizes give two schemas, so each order starts from an empty cache.
+    const auto *wiring_first = registry.tsl(registry.ts(base), 2);
+    CHECK(value_plan(factory.data_type_for(wiring_first).plan()) ==
+          ValuePlanFactory::instance().plan_for(wiring_first->value_schema));
+    {
+        TypeRealizationScope scope{snapshot.get()};
+        TSOutput output{*wiring_first};
+        CHECK(value_plan(output.data_view().storage_type().plan()) ==
+              snapshot->type_for(wiring_first->value_schema).plan());
+    }
+
+    const auto *graph_first = registry.tsl(registry.ts(base), 3);
+    {
+        TypeRealizationScope scope{snapshot.get()};
+        TSOutput output{*graph_first};
+        CHECK(value_plan(output.data_view().storage_type().plan()) ==
+              snapshot->type_for(graph_first->value_schema).plan());
+    }
+    CHECK(value_plan(factory.data_type_for(graph_first).plan()) ==
+          ValuePlanFactory::instance().plan_for(graph_first->value_schema));
+}
+
+TEST_CASE("fixed TSL outputs re-realize polymorphic elements for each graph", "[hgraph#2322]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *base = registry.bundle("tests.fixed_tsl_output.graphs", "Base", {{"id", integer}});
+    registry.bundle("tests.fixed_tsl_output.graphs", "First", {{"id", integer}, {"value", integer}}, {base});
+    const auto *list = registry.tsl(registry.ts(base), 2);
+    const auto *dict = registry.tsd(integer, list);
+
+    const auto list_element = [](const TSDataLayout &layout) {
+        return static_cast<const FixedTSLDataLayout &>(layout).element_layout->value_binding;
+    };
+    const auto check = [&](const TypeRealizationSnapshot &snapshot) {
+        TypeRealizationScope scope{&snapshot};
+        TSOutput list_output{*list};
+        TSOutput dict_output{*dict};
+        CHECK(list_element(list_output.data_view().layout()) == snapshot.type_for(base));
+        CHECK(list_element(*static_cast<const TSDDataLayout &>(dict_output.data_view().layout()).element_layout) ==
+              snapshot.type_for(base));
+    };
+
+    const auto first = TypeRealizationSnapshot::capture(registry);
+    check(*first);
+    registry.bundle("tests.fixed_tsl_output.graphs", "Second",
+                    {{"id", integer}, {"value", integer}, {"other", integer}}, {base});
+    const auto second = TypeRealizationSnapshot::capture(registry);
+    REQUIRE(second != first);
+    check(*second);
+    check(*first);
+}
+
+TEST_CASE("a schema that holds a fixed TSL resolves for each graph and outside one", "[hgraph#2322]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    auto       &factory = TSDataPlanFactory::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *base = registry.bundle("tests.fixed_tsl_output.holders", "Base", {{"id", integer}});
+    registry.bundle("tests.fixed_tsl_output.holders", "First", {{"id", integer}, {"value", integer}}, {base});
+    const auto *list = registry.tsl(registry.ts(base), 2);
+    const auto *dict = registry.tsd(integer, list);
+    const auto *growing = registry.tsl(list);
+    const auto *bundle = registry.un_named_tsb({{"item", registry.ts(base)}});
+    const auto  first = TypeRealizationSnapshot::capture(registry);
+    registry.bundle("tests.fixed_tsl_output.holders", "Second", {{"id", integer}, {"other", integer}}, {base});
+    const auto second = TypeRealizationSnapshot::capture(registry);
+    REQUIRE(second != first);
+
+    for (const auto *schema : {list, dict, growing, bundle})
+    {
+        CAPTURE(schema->name());
+        const auto in = [&](const TypeRealizationSnapshot *snapshot) {
+            TypeRealizationScope scope{snapshot};
+            return std::pair{factory.data_type_for(schema).as_role(), factory.output_type_for(schema).as_role()};
+        };
+        const auto graph_1 = in(first.get());
+        const auto outside = in(nullptr);
+        const auto graph_2 = in(second.get());
+        CHECK(graph_1.first != outside.first);
+        CHECK(graph_1.second != outside.second);
+        CHECK(graph_2.first != outside.first);
+        CHECK(graph_2.second != outside.second);
+        CHECK(graph_1.first != graph_2.first);
+        CHECK(graph_1.second != graph_2.second);
+        CHECK(in(first.get()) == graph_1);
+        CHECK(in(nullptr) == outside);
+        // A keyed plan embeds its element's plan, so it differs too.
+        if (schema != growing)
+        {
+            TypeRealizationScope scope{first.get()};
+            const auto *plan = factory.plan_for(schema);
+            TypeRealizationScope exact{nullptr};
+            CHECK(factory.plan_for(schema) != plan);
+        }
+    }
 }

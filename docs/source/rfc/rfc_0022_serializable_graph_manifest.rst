@@ -527,7 +527,10 @@ implementation:
   RFC 0002 types encode by semantic content — ``ZoneId`` by IANA name,
   never its process-local slot), enums, and tuple/bundle/list
   composites, with set and map content emitted in canonical
-  encoded-key order.  A ``WiredFn``
+  encoded-key order.  A tuple, bundle or list with an unset part writes a
+  reserved leading varint (2^64 - 1), then its size, RFC 0017's presence
+  bitmap and the present parts; one with every part set is its size and its
+  parts.  An unset map value is an empty field.  A ``WiredFn``
   scalar encodes as its REGISTERED identity — the lifted kernel's
   authored name or the operator marker's name — never a function
   address or RTTI name; an anonymous callable, and any value without a

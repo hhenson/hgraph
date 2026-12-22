@@ -351,8 +351,8 @@ Serialized wiring, concurrent execution
 ---------------------------------------
 
 Wiring state is a module-level stack (``_wiring/_core.py::_wiring_stack``),
-*not* a thread-local. Top-level ``run_graph`` / ``evaluate_graph`` authoring is
-serialized by ``_wiring_lock`` because both that stack and native operator
+*not* a thread-local. Top-level ``run_graph`` / ``evaluate_graph`` /
+``eval_node`` authoring is serialized by ``_wiring_lock`` because both that stack and native operator
 registration are process-wide. The lock remains held through
 ``Wiring::finish()`` and service materialization, where C++ can re-enter Python
 wiring, and is released as soon as the native executor has been constructed.
@@ -377,7 +377,8 @@ Private submodules (``hgraph._wiring``, ``hgraph._types``, ``hgraph._compat``,
 from the ``hgraph`` root (which re-exports the full supported surface) or the
 public subpackages. Test code that needs to intercept wiring uses the
 sanctioned seam ``hgraph.test.use_wiring(stub)`` rather than touching the
-stack. (The one recorded exception: the compound-scalar hierarchy tests read
+stack; it and ``hgraph.test.wiring_context()`` hold ``_wiring_lock`` until they
+close, as a top-level run does while it wires. (The one recorded exception: the compound-scalar hierarchy tests read
 the interned value-type metadata via ``hgraph._types._value_type`` — there is
 no public metadata-introspection surface, and adding one sits inside the
 shelved CompoundScalar design space.)
@@ -587,7 +588,9 @@ Value and reference crossings
   ``ToTableMode`` is answered with their native types. A class the bridge has
   not seen registers under ``module.qualname``. A bare class name is never
   looked up, so two classes of one name in two modules are two types, and a
-  user's ``CmpResult`` is not hgraph's.
+  user's ``CmpResult`` is not hgraph's. A class declared again under the same
+  name with the same members takes over the type, and values then read back as
+  its members.
 - **``Optional[T]`` is its payload, or ``Null``** (RFC 0050). Directly under
   ``TS[...]``, ``Optional[T]`` and ``T | None`` become the value type
   ``optional_vt(T)``; ``_TSMeta.__getitem__`` makes that choice, so
@@ -922,6 +925,65 @@ that exception, and the suppressing lookup is public only from 3.13).
 Semantics are unchanged: a type attribute still wins, and a missing bundle
 field or any unknown attribute on a non-bundle view raises the generic
 ``AttributeError``.
+
+**TS[object] accepts any payload, however it travels.** ``binding_matches``
+compares the outer shape a value consumer observes, so a ``TS[object]`` input
+takes ``REF[TS[float]]`` (``tsd[key]``, a pass-through ``switch_`` branch) as it
+takes ``TS[float]``, and receives the values. ``REF[TSS[int]]`` is refused, as
+``TSS[int]`` is. A class with no hgraph schema has the schema of ``object``, so
+only a node knows that it was declared: an input ``TS[Order]`` takes through a
+reference the class, a subclass or ``object``, and refuses ``REF[TS[int]]``.
+
+**object is any type at any depth.** An input declared ``TSD[str, TS[object]]``
+takes ``TSD[str, TS[int]]``; so do ``TSL``, ``TSS``, ``TSD`` keys and container
+payloads. ``_accepted_pattern_of`` states what such an input accepts
+as a native type pattern, with a variable of its own at each ``object``. The
+rest of the type is matched as declared: ``Array[object, Size[2]]`` takes an
+array of two of anything and no tuple, ``tuple[object, int]`` a pair that ends
+in an ``int``, and ``dict[K, object]`` binds ``K``.
+``binding_matches`` matches it for a direct call, and ``_wrap_graph_fn`` hands
+it to native callers (``map_``, ``mesh_``, ``switch_``), so both ask one
+question. It is a rule of the Python boundary, where the node reads whichever
+representation it is given, and not of the native matcher. A native caller gets
+no concrete schema for such an input, and builds the child's input from the
+port; ``lower()`` has no port and keeps the declared schema. Two declarations
+are not widened. A bundle is compared by its fields, so ``TSB[AnyFields]``
+refuses ``TSB[IntFields]``. An input that observes a ``REF`` may hand the
+reference on, and an output cannot bind a reference to another type, so
+``REF[TS[object]]`` refuses ``TS[int]``.
+
+**A window is compared by its element type.** ``TSW[int, ...]`` refuses a
+window of floats, and accepts a window of ints of any size, direct or through
+a reference: the producer sets the size, and ``min_size`` with it, and the
+input reads the window it is given. The element follows the rules of a ``TS``
+payload, so ``TSW[object, ...]`` takes any window and ``TSW[Base, ...]`` takes
+a window of a subclass.
+
+**A union input is one time-series input.** ``x: TS[int] | TS[str]`` on a
+Python node, a ``None`` member aside, is validated, lifted and dereferenced as
+any other time-series input. ``_union_member_shape`` picks the member that
+accepts the port: the port's exact type, then the type a value consumer
+observes there, then the first member ``binding_matches`` accepts. Its schema
+is the packed input's shape, so a union that names no ``REF`` never observes
+one (TS-18), and a port no member accepts is an ``IncorrectTypeBinding``. A
+member that accepts a port without naming one type, such as a window of any
+size, takes the port's observed shape. A
+union with a scalar member (``TS[int] | int``) stays a scalar parameter that a
+port may fill; a wired port picks its member in the same way.
+
+**A graph parameter is held to its declaration, as a node input is.**
+``_check_port_binding`` checks every port wired to a time-series parameter of a
+``@graph`` or ``@component`` by ``binding_matches``, before the graph body runs:
+``TS[int]`` refuses a ``TS[float]`` port with ``IncorrectTypeBinding``, whether
+or not a node in the body would. Type variables bind across the parameters, so
+``x: TS[SCALAR], y: TS[SCALAR]`` takes two ports of one type. A bundle that
+travels field by field as references is compared by the field types a value
+consumer observes, because that schema has a generated name; any other bundle,
+direct or through one reference, is also compared by its schema's name. A graph
+only passes a port on, so its ``REF`` parameter accepts what the referenced type
+accepts: ``REF[TS[object]]`` takes any ``TS`` on a graph, where a node that
+declares it takes ``TS[object]`` alone. The rule holds for each member of a
+union: ``REF[TS[object]] | TSS[int]`` takes the same ``TS``.
 
 **Wiring a Python node executes a per-definition plan.** ``_PyNode.__call__``
 runs once per wired node, and in a 3,000-node Python graph its own bytecode

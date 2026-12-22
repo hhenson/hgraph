@@ -4,6 +4,7 @@
 #include <fmt/format.h>
 
 #include <hgraph/lib/std/operators/impl/higher_order_impl.h>
+#include <hgraph/lib/std/operators/impl/text_index.h>
 #include <hgraph/lib/std/operators/string.h>
 #include <hgraph/lib/std/value_util.h>
 #include <hgraph/types/operator_dispatch.h>
@@ -575,11 +576,10 @@ namespace hgraph::stdlib
         static void eval(In<"s", TS<Str>> s, In<"start", TS<Int>> start, In<"end", TS<Int>> end, Out<TS<Str>> out)
         {
             const Str        value       = s.value();
-            const std::size_t begin      = string_impl_detail::normalize_slice_index(start.value(), value.size());
-            const std::size_t finish     = string_impl_detail::normalize_slice_index(end.value(), value.size());
-            const std::size_t safe_end   = std::max(begin, finish);
-            const std::size_t char_count = safe_end - begin;
-            out.set(value.substr(begin, char_count));
+            const std::size_t count      = text_index::code_point_count(value);
+            const std::size_t begin      = string_impl_detail::normalize_slice_index(start.value(), count);
+            const std::size_t finish     = string_impl_detail::normalize_slice_index(end.value(), count);
+            out.set(Str{text_index::code_point_slice(value, count, begin, std::max(begin, finish))});
         }
     };
 

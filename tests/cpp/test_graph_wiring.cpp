@@ -188,6 +188,19 @@ namespace
         }
     };
 
+    // hgraph#2342: the native reader is known only once the binding resolves.
+    struct DelayedMixedStorageGraph
+    {
+        static void compose(Wiring &w)
+        {
+            auto source  = wire<PythonValueSource>(w);
+            auto delayed = delayed_binding<TS<Int>>(w);
+            wire<PythonValueSink>(w, source);
+            wire<NativeValueSink>(w, delayed());
+            delayed(source);
+        }
+    };
+
     struct PythonTerminalSubGraph
     {
         static Port<TS<Int>> compose(Wiring &w)
@@ -1297,6 +1310,14 @@ TEST_CASE("graph wiring: Python output storage is selected from complete readers
               ValueStorageVariant::NativeWithPythonCache);
     }
 
+    SECTION("a native reader through a delayed binding prevents Python-only storage")
+    {
+        const GraphBuilder graph = build_graph<DelayedMixedStorageGraph>();
+        REQUIRE(graph.node_count() == 3);
+        CHECK(graph.nodes()[0].output_value_storage() ==
+              ValueStorageVariant::NativeWithPythonCache);
+    }
+
     SECTION("a subgraph return is an escaping native boundary")
     {
         const CompiledSubGraph compiled =
@@ -1350,6 +1371,26 @@ TEST_CASE("graph wiring: node interning keeps distinct input ports separate")
     GraphBuilder           graph_builder = std::move(w).finish();
     testing::MockRootGraph graph{graph_builder};
     CHECK(graph.graph().node_count() == 8);   // two sources + three sums + three sinks
+}
+
+TEST_CASE("graph wiring: a passive use of an input is part of node identity", "[hgraph#2339]")
+{
+    using namespace hgraph;
+
+    Wiring w;
+    auto   a = wire<ScaledSource>(w, Int{7});
+    auto   b = wire<ScaledSource>(w, Int{8});
+
+    auto active    = wire<Sum>(w, a, b);
+    auto weak_rhs  = wire<Sum>(w, a, passive(b));
+    auto weak_lhs  = wire<Sum>(w, passive(a), b);
+    auto same_weak = wire<Sum>(w, a, passive(b));
+
+    CHECK(weak_rhs.node() != active.node());
+    CHECK(weak_lhs.node() != active.node());
+    CHECK(weak_lhs.node() != weak_rhs.node());
+    CHECK(same_weak.node() == weak_rhs.node());
+    CHECK(wire<Sum>(w, a, b).node() == active.node());   // passive() tags a copy
 }
 
 TEST_CASE("graph wiring: push sources form the runtime prefix across implementations")
@@ -2981,4 +3022,123 @@ TEST_CASE("prepared child passes through a projected capture and reports invalid
     CHECK_THROWS_WITH(plan.finish_child(3), Catch::Matchers::ContainsSubstring("parent argument 3"));
     plan.nodes.push_back(plan.nodes.front());
     CHECK_THROWS_WITH(plan.finish(), Catch::Matchers::ContainsSubstring("duplicate prepared node 2"));
+}
+
+namespace
+{
+    // A structural initializer for a generic node: the declared bundle is
+    // matched field by field, and its name is never registered from the
+    // caller's fields (hgraph#2275). Each quote is a separate name, so every
+    // case below is the first use of its own.
+    template <fixed_string Name>
+    using Quote2275 = TSB<Name, Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
+    template <fixed_string Name>
+    using Nominal2275 = NominalTSB<NominalBundle<"tests.hgraph2275", Name, false, BundleParents<>, BundleArguments<>,
+                                                 Field<"a", Int>, Field<"b", Int>>,
+                                   Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
+
+    template <typename Bundle>
+    Int read_2275(const Bundle &q)
+    {
+        const auto a = q.template field<"a">();
+        const auto b = q.template field<"b">();
+        return (a.valid() ? a.value() : Int{0}) * 10 + (b.valid() ? b.value() : Int{0});
+    }
+
+    template <typename Quote>
+    struct PlainQuote
+    {
+        static constexpr auto name = "plain_quote_2275";
+        static void eval(In<"q", Quote, InputValidity::Unchecked> q, In<"x", TS<Int>>, Out<TS<Int>> out) { out.set(read_2275(q)); }
+    };
+    template <typename Quote>
+    struct GenericQuote
+    {
+        static constexpr auto name = "generic_quote_2275";
+        static void eval(In<"q", Quote, InputValidity::Unchecked> q, In<"x", TsVar<"S">>, Out<TS<Int>> out)
+        {
+            out.set(read_2275(q));
+        }
+    };
+    struct ToRef2275
+    {
+        static constexpr auto name = "to_ref_2275";
+        static void eval(In<"ts", REF<TS<Int>>> ts, Out<REF<TS<Int>>> out) { out.set(ts.value()); }
+    };
+    // The field's own variable is still bound from what the caller supplies.
+    template <typename Quote>
+    struct VariableQuote
+    {
+        static constexpr auto name = "variable_quote_2275";
+        static void eval(In<"q", Quote> q, Out<TS<Int>> out)
+        {
+            out.set(q.template field<"b">().base().value().template checked_as<Int>());
+        }
+    };
+
+    enum class Form2275 { Ordered, Reordered, Partial, Reference };
+
+    template <typename Quote, Form2275 Form>
+    struct QuoteGraph
+    {
+        static constexpr auto name = "quote_graph_2275";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b)
+        {
+            const auto call = [&] {
+                if constexpr (Form == Form2275::Ordered) { return wire<GenericQuote<Quote>>(w, {{"a", a}, {"b", b}}, a); }
+                else if constexpr (Form == Form2275::Reordered) { return wire<GenericQuote<Quote>>(w, {{"b", b}, {"a", a}}, a); }
+                else if constexpr (Form == Form2275::Partial) { return wire<GenericQuote<Quote>>(w, {{"a", a}}, a); }
+                else { return wire<GenericQuote<Quote>>(w, {wire<ToRef2275>(w, a), b}, a); }
+            };
+            const auto generic = call();
+            // A later, correct use of the name is unaffected by the call above.
+            static_cast<void>(wire<PlainQuote<Quote>>(w, {a, b}, a));
+            return generic.template as<TS<Int>>();
+        }
+    };
+}  // namespace
+
+TEST_CASE("graph wiring: a generic node takes a reordered, partial or REF initializer for a named TSB", "[hgraph#2275]")
+{
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT((eval_node<QuoteGraph<Quote2275<"Q2275Ordered">, Form2275::Ordered>>(values<Int>(1), values<Int>(2))), values<Int>(12));
+    CHECK_OUTPUT((eval_node<QuoteGraph<Quote2275<"Q2275Reordered">, Form2275::Reordered>>(values<Int>(1), values<Int>(2))), values<Int>(12));
+    CHECK_OUTPUT((eval_node<QuoteGraph<Quote2275<"Q2275Partial">, Form2275::Partial>>(values<Int>(1), values<Int>(2))), values<Int>(10));
+    CHECK_OUTPUT((eval_node<QuoteGraph<Quote2275<"Q2275Reference">, Form2275::Reference>>(values<Int>(1), values<Int>(2))), values<Int>(12));
+}
+
+TEST_CASE("graph wiring: a generic node takes a reordered, partial or REF initializer for a nominal TSB", "[hgraph#2275]")
+{
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT((eval_node<QuoteGraph<Nominal2275<"Ordered">, Form2275::Ordered>>(values<Int>(1), values<Int>(2))), values<Int>(12));
+    CHECK_OUTPUT((eval_node<QuoteGraph<Nominal2275<"Reordered">, Form2275::Reordered>>(values<Int>(1), values<Int>(2))), values<Int>(12));
+    CHECK_OUTPUT((eval_node<QuoteGraph<Nominal2275<"Partial">, Form2275::Partial>>(values<Int>(1), values<Int>(2))), values<Int>(10));
+    CHECK_OUTPUT((eval_node<QuoteGraph<Nominal2275<"Reference">, Form2275::Reference>>(values<Int>(1), values<Int>(2))), values<Int>(12));
+}
+
+namespace
+{
+    template <typename T>
+    using Box2275 = NominalBundle<"tests.hgraph2275", "Box", false, BundleParents<>, BundleArguments<T>, Field<"a", Int>, Field<"b", T>>;
+    using GenericNominal2275 = NominalTSB<Box2275<ScalarVar<"T">>, Field<"a", TS<Int>>, Field<"b", TS<ScalarVar<"T">>>>;
+    using GenericNamed2275 = TSB<"Q2275Variable", Field<"a", TS<Int>>, Field<"b", TS<ScalarVar<"T">>>>;
+    template <typename Quote>
+    struct VariableQuoteGraph
+    {
+        static constexpr auto name = "variable_quote_graph_2275";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b)
+        {
+            return wire<VariableQuote<Quote>>(w, {{"b", b}, {"a", a}}).template as<TS<Int>>();
+        }
+    };
+}  // namespace
+
+TEST_CASE("graph wiring: a structural initializer binds the variables of a bundle's fields", "[hgraph#2275]")
+{
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT((eval_node<VariableQuoteGraph<GenericNamed2275>>(values<Int>(1), values<Int>(2))), values<Int>(2));
+    CHECK_OUTPUT((eval_node<VariableQuoteGraph<GenericNominal2275>>(values<Int>(1), values<Int>(2))), values<Int>(2));
 }

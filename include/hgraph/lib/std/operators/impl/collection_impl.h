@@ -69,6 +69,16 @@ namespace hgraph::stdlib
             std::vector<std::size_t> targets{};
         };
 
+        /** The storage each input of a ``tss_binary`` operator read at its last
+            evaluation; null while that input had no value. */
+        struct SetSources
+        {
+            const void *lhs{nullptr};
+            const void *rhs{nullptr};
+
+            bool operator==(const SetSources &) const = default;
+        };
+
         /**
          * Inner map builders grouped by label, in order of first appearance.
          * The label index is what keeps grouping n items linear: finding the
@@ -105,6 +115,12 @@ namespace hgraph::static_schema_detail
     struct scalar_name<stdlib::collection_impl_detail::CombineCsBindings>
     {
         static constexpr std::string_view value{"stdlib.combine_cs_bindings"};
+    };
+
+    template <>
+    struct scalar_name<stdlib::collection_impl_detail::SetSources>
+    {
+        static constexpr std::string_view value{"stdlib.set_sources"};
     };
 }  // namespace hgraph::static_schema_detail
 
@@ -844,95 +860,137 @@ namespace hgraph::stdlib
         };
 
         /**
-         * Binary TSS union — the fold step. Removal semantics mirror Python's
-         * ``union_multiple_tss``: an element leaves the union only when no
-         * input still holds it.
+         * A binary TSS set operator — the fold step. The flags are the
+         * operator: whether a member that only ``lhs`` holds, only ``rhs``
+         * holds, or both hold is in the result.
+         *
+         * A tick reads only the members its inputs added and removed. Either
+         * change can add a member to the result or remove one, so each changed
+         * member is decided again from what the inputs hold now. The whole
+         * membership is reconciled when those changes do not tell the whole
+         * story: on the first evaluation, and when an input was re-pointed,
+         * lost its value or gained one.
          */
-        struct union_tss_binary
+        template <bool LhsOnly, bool RhsOnly, bool Both>
+        struct tss_binary
+        {
+            // The state is derived: a restored node starts without it and
+            // reconciles in full once.
+            static const NodeCheckpointOps &checkpoint_ops() noexcept
+            {
+                static const NodeCheckpointOps ops{.supported = true};
+                return ops;
+            }
+
+            static void start(State<SetSources> sources) { sources.set(SetSources{}); }
+
+            static void eval(In<"lhs", TSS<ScalarVar<"K">>, InputValidity::Unchecked> lhs,
+                             In<"rhs", TSS<ScalarVar<"K">>, InputValidity::Unchecked> rhs,
+                             State<SetSources> sources, Out<TSS<ScalarVar<"K">>> out)
+            {
+                reconcile(lhs, rhs, sources, out);
+            }
+
+          protected:
+            static void reconcile(const TSSInputView &lhs, const TSSInputView &rhs, State<SetSources> &sources,
+                                  TSSOutputView &out)
+            {
+                auto lhs_set = lhs.data_view();
+                auto rhs_set = rhs.data_view();
+
+                const SetSources current{lhs.valid() ? lhs_set.base().data() : nullptr,
+                                         rhs.valid() ? rhs_set.base().data() : nullptr};
+                // Cleared until the output is written: a failed evaluation
+                // must not leave the next one trusting the changes alone.
+                const SetSources previous = std::exchange(sources.modify(), SetSources{});
+                const bool incremental = out.valid() && current == previous && !lhs.sampled() && !rhs.sampled();
+
+                const auto holds_from_lhs = [&](const ValueView &key) {
+                    if constexpr (LhsOnly == Both) { return Both; }
+                    else { return rhs_set.contains(key) ? Both : LhsOnly; }
+                };
+                const auto holds = [&](const ValueView &key) {
+                    if (lhs_set.contains(key)) { return holds_from_lhs(key); }
+                    if constexpr (RhsOnly) { return rhs_set.contains(key); }
+                    else { return false; }
+                };
+
+                std::vector<Value> removed;
+                std::vector<Value> added;
+                if (incremental)
+                {
+                    const auto decide = [&](const Range<ValueView> &changed) {
+                        for (const ValueView &key : changed)
+                        {
+                            const bool held = holds(key);
+                            if (held != out.contains(key)) { (held ? added : removed).emplace_back(key); }
+                        }
+                    };
+                    decide(lhs.removed());
+                    decide(rhs.removed());
+                    decide(lhs.added());
+                    decide(rhs.added());
+                }
+                else
+                {
+                    for (const ValueView &key : out.values())
+                    {
+                        if (!holds(key)) { removed.emplace_back(key); }
+                    }
+                    for (const ValueView &key : lhs_set.values())
+                    {
+                        if (holds_from_lhs(key) && !out.contains(key)) { added.emplace_back(key); }
+                    }
+                    if constexpr (RhsOnly)
+                    {
+                        for (const ValueView &key : rhs_set.values())
+                        {
+                            if (!lhs_set.contains(key) && !out.contains(key)) { added.emplace_back(key); }
+                        }
+                    }
+                }
+
+                apply_tss_delta(out, removed, added);
+                sources.set(current);
+            }
+        };
+
+        /** Removal semantics mirror Python's ``union_multiple_tss``: an
+            element leaves the union only when no input still holds it. */
+        struct union_tss_binary : tss_binary<true, true, true>
         {
             static constexpr auto name = "union_tss";
-
-            static void eval(In<"lhs", TSS<ScalarVar<"K">>, InputValidity::Unchecked> lhs,
-                             In<"rhs", TSS<ScalarVar<"K">>, InputValidity::Unchecked> rhs,
-                             Out<TSS<ScalarVar<"K">>> out)
-            {
-                auto lhs_set = lhs.data_view();
-                auto rhs_set = rhs.data_view();
-
-                std::vector<Value> removed;
-                for (const ValueView &key : out.values())
-                {
-                    if (!lhs_set.contains(key) && !rhs_set.contains(key)) { removed.emplace_back(key); }
-                }
-
-                std::vector<Value> added;
-                for (const ValueView &key : lhs_set.values())
-                {
-                    if (!out.contains(key)) { added.emplace_back(key); }
-                }
-                for (const ValueView &key : rhs_set.values())
-                {
-                    if (!lhs_set.contains(key) && !out.contains(key)) { added.emplace_back(key); }
-                }
-
-                apply_tss_delta(out, removed, added);
-            }
         };
 
-        struct intersection_tss_binary
+        struct intersection_tss_binary : tss_binary<false, false, true>
         {
             static constexpr auto name = "intersection_tss";
-
-            static void eval(In<"lhs", TSS<ScalarVar<"K">>, InputValidity::Unchecked> lhs,
-                             In<"rhs", TSS<ScalarVar<"K">>, InputValidity::Unchecked> rhs,
-                             Out<TSS<ScalarVar<"K">>> out)
-            {
-                auto lhs_set = lhs.data_view();
-                auto rhs_set = rhs.data_view();
-
-                std::vector<Value> removed;
-                for (const ValueView &key : out.values())
-                {
-                    if (!lhs_set.contains(key) || !rhs_set.contains(key)) { removed.emplace_back(key); }
-                }
-
-                std::vector<Value> added;
-                for (const ValueView &key : lhs_set.values())
-                {
-                    if (rhs_set.contains(key) && !out.contains(key)) { added.emplace_back(key); }
-                }
-
-                apply_tss_delta(out, removed, added);
-            }
         };
 
-        struct difference_tss_binary
+        struct difference_tss_binary : tss_binary<true, false, false>
         {
             static constexpr auto name = "difference_tss";
 
             // hgraph gating: BOTH inputs must be valid (test: lhs valid
-            // before rhs emits NOTHING until rhs arrives).
-            static void eval(In<"lhs", TSS<ScalarVar<"K">>> lhs,
-                             In<"rhs", TSS<ScalarVar<"K">>> rhs,
-                             Out<TSS<ScalarVar<"K">>> out)
+            // before rhs emits NOTHING until rhs arrives). ``eval`` applies
+            // the gate itself: it has to see an input that lost its value,
+            // because the other one's changes go unread until it is back.
+            using signature_args =
+                std::tuple<In<"lhs", TSS<ScalarVar<"K">>>, In<"rhs", TSS<ScalarVar<"K">>>, State<SetSources>,
+                           Out<TSS<ScalarVar<"K">>>>;
+
+            static void eval(In<"lhs", TSS<ScalarVar<"K">>, InputValidity::Unchecked> lhs,
+                             In<"rhs", TSS<ScalarVar<"K">>, InputValidity::Unchecked> rhs,
+                             State<SetSources> sources, Out<TSS<ScalarVar<"K">>> out)
             {
-                auto lhs_set = lhs.data_view();
-                auto rhs_set = rhs.data_view();
-
-                std::vector<Value> removed;
-                for (const ValueView &key : out.values())
-                {
-                    if (!lhs_set.contains(key) || rhs_set.contains(key)) { removed.emplace_back(key); }
-                }
-
-                std::vector<Value> added;
-                for (const ValueView &key : lhs_set.values())
-                {
-                    if (!rhs_set.contains(key) && !out.contains(key)) { added.emplace_back(key); }
-                }
-
-                apply_tss_delta(out, removed, added);
+                if (lhs.valid() && rhs.valid()) { reconcile(lhs, rhs, sources, out); }
+                else { sources.set(SetSources{}); }
             }
+        };
+
+        struct symmetric_difference_tss_binary : tss_binary<true, true, false>
+        {
+            static constexpr auto name = "symmetric_difference_tss";
         };
 
         /** TSS +/- a SCALAR element (hgraph's add_tss_and_scalar /
@@ -949,12 +1007,14 @@ namespace hgraph::stdlib
                 // hgraph parity (add_tss_and_scalar / sub_tss_and_scalar):
                 // forward lhs's DELTA, adjusted for the scalar - elements
                 // added by PAST scalar ticks persist unless lhs removes them.
+                // The first result has no past: it starts from all of lhs,
+                // which may have ticked before the scalar did.
                 const auto          scalar = rhs.base().value();
                 const TSSInputView &set    = lhs;   // erased delta accessors
 
                 std::vector<Value> added;
                 std::vector<Value> removed;
-                for (const ValueView &key : set.added())
+                for (const ValueView &key : out.valid() ? set.added() : set.values())
                 {
                     // The scalar's membership is decided below, not by lhs.
                     if (key.equals(scalar)) { continue; }
@@ -964,6 +1024,17 @@ namespace hgraph::stdlib
                 {
                     if (Add && key.equals(scalar)) { continue; }   // the scalar keeps it alive
                     removed.emplace_back(key);
+                }
+                // An lhs that had no source removes nothing when it gets one,
+                // so the output is compared with it instead. Elements of past
+                // scalars cannot be told from the old source's, and go too
+                // (hgraph#2451).
+                if (removed.empty() && lhs.base().delta_is_sampled_rebind() && all_added(set))
+                {
+                    for (const ValueView &key : out.values())
+                    {
+                        if (!set.contains(key) && !key.equals(scalar)) { removed.emplace_back(key); }
+                    }
                 }
                 if (Add)
                 {
@@ -975,36 +1046,13 @@ namespace hgraph::stdlib
                 }
                 apply_tss_delta(out, removed, added);
             }
-        };
 
-        struct symmetric_difference_tss_binary
-        {
-            static constexpr auto name = "symmetric_difference_tss";
-
-            static void eval(In<"lhs", TSS<ScalarVar<"K">>, InputValidity::Unchecked> lhs,
-                             In<"rhs", TSS<ScalarVar<"K">>, InputValidity::Unchecked> rhs,
-                             Out<TSS<ScalarVar<"K">>> out)
+          private:
+            [[nodiscard]] static bool all_added(const TSSInputView &set)
             {
-                auto lhs_set = lhs.data_view();
-                auto rhs_set = rhs.data_view();
-
-                std::vector<Value> removed;
-                for (const ValueView &key : out.values())
-                {
-                    if (lhs_set.contains(key) == rhs_set.contains(key)) { removed.emplace_back(key); }
-                }
-
-                std::vector<Value> added;
-                for (const ValueView &key : lhs_set.values())
-                {
-                    if (!rhs_set.contains(key) && !out.contains(key)) { added.emplace_back(key); }
-                }
-                for (const ValueView &key : rhs_set.values())
-                {
-                    if (!lhs_set.contains(key) && !out.contains(key)) { added.emplace_back(key); }
-                }
-
-                apply_tss_delta(out, removed, added);
+                std::size_t count = 0;
+                for ([[maybe_unused]] const ValueView &key : set.added()) { ++count; }
+                return count == set.size();
             }
         };
 
@@ -1092,18 +1140,20 @@ namespace hgraph::stdlib
             mutation.set(key, value);
         }
 
-        inline void set_nested_tsd_child(TSDDataMutationView &outer_mutation, DateTime evaluation_time,
+        /** ``forward_tsd_child`` (the source ticked) or ``adopt_tsd_child`` (it
+            moved here without ticking), one dictionary level down. */
+        inline void set_nested_tsd_child(TSDDataMutationView &outer_mutation, const TSDOutputView &out,
                                          const ValueView &outer_key, const ValueView &inner_key,
-                                         const TSInputView &source)
+                                         const TSInputView &source, bool forwarded)
         {
             if (!source.valid()) { return; }
 
-            TSDataView       inner = outer_mutation.at(outer_key);
-            TSDDataView      inner_dict = inner.as_dict();
-            auto             inner_mutation = inner_dict.begin_mutation(evaluation_time);
-            TSDataView       current = inner_dict.at(inner_key);
-            if (current.valid() && current.value().equals(source.value())) { return; }
-            inner_mutation.set(inner_key, source.value());
+            const TSOutputView &outer = out.base();
+            TSOutputView        inner{outer.output(), outer_mutation.at(outer_key), outer.evaluation_time()};
+            const auto          inner_dict     = inner.as_dict();
+            auto                inner_mutation = inner_dict.begin_mutation(outer.evaluation_time());
+            if (forwarded) { forward_tsd_child(inner_mutation, inner_dict, inner_key, source); }
+            else { adopt_tsd_child(inner_mutation, inner_dict, inner_key, source); }
         }
 
         inline void erase_nested_tsd_child(TSDDataMutationView &outer_mutation, DateTime evaluation_time,
@@ -1141,6 +1191,17 @@ namespace hgraph::stdlib
             return previous;
         }
 
+        /** True when ``ts`` held ``source_key`` before this cycle and still
+            does, so the target ``rekey`` recorded for it is its own to remove.
+            A source outside ``ts`` keeps its mapping but has already given up
+            its target, which another source may own by now; one that joins in
+            this cycle has not written its target yet (hgraph#2460). */
+        inline bool rekey_source_owns_target(const TSDInputView &ts, const ValueView &source_key)
+        {
+            const std::size_t slot = ts.find_slot(source_key);
+            return slot != TS_DATA_NO_CHILD_ID && !ts.slot_added(slot);
+        }
+
         struct rekey_tsd_scalar
         {
             static constexpr auto name = "rekey_tsd_scalar";
@@ -1164,30 +1225,35 @@ namespace hgraph::stdlib
                 for (const ValueView &source_key : new_keys.removed_keys())
                 {
                     TSOutputView mapped_key = prev.at(source_key);
-                    if (mapped_key.valid()) { (void)out_mutation.erase(mapped_key.value()); }
+                    if (mapped_key.valid() && rekey_source_owns_target(ts, source_key))
+                    {
+                        (void)out_mutation.erase(mapped_key.value());
+                    }
                     (void)prev_mutation.erase(source_key);
+                }
+
+                // Every old target goes before any new one is written: a key
+                // one source leaves may be the key another source takes.
+                for (const auto [source_key, new_key] : new_keys.modified_items())
+                {
+                    TSOutputView mapped_key = prev.at(source_key);
+                    if (mapped_key.valid() &&
+                        (!new_key.valid() || !mapped_key.value().equals(new_key.base().value())) &&
+                        rekey_source_owns_target(ts, source_key))
+                    {
+                        (void)out_mutation.erase(mapped_key.value());
+                    }
+                    if (!new_key.valid()) { (void)prev_mutation.erase(source_key); }
                 }
 
                 for (const auto [source_key, new_key] : new_keys.modified_items())
                 {
-                    if (!new_key.valid())
-                    {
-                        TSOutputView mapped_key = prev.at(source_key);
-                        if (mapped_key.valid()) { (void)out_mutation.erase(mapped_key.value()); }
-                        (void)prev_mutation.erase(source_key);
-                        continue;
-                    }
+                    if (!new_key.valid()) { continue; }
 
                     const TSInputView &new_key_base = new_key.base();
-                    TSOutputView mapped_key = prev.at(source_key);
-                    if (mapped_key.valid() && !mapped_key.value().equals(new_key_base.value()))
-                    {
-                        (void)out_mutation.erase(mapped_key.value());
-                    }
-
                     prev_mutation.set(source_key, new_key_base.value());
                     TSInputView source = static_cast<const TSDInputView &>(ts).at(source_key);
-                    copy_tsd_child_if_changed(out_mutation, out_dict, new_key_base.value(), source);
+                    adopt_tsd_child(out_mutation, out_dict, new_key_base.value(), source);
                 }
 
                 for (const auto [source_key, source] : ts.modified_items())
@@ -1195,7 +1261,7 @@ namespace hgraph::stdlib
                     TSOutputView mapped_key = prev.at(source_key);
                     if (mapped_key.valid())
                     {
-                        copy_tsd_child_if_changed(out_mutation, out_dict, mapped_key.value(), source);
+                        forward_tsd_child(out_mutation, out_dict, mapped_key.value(), source);
                     }
                 }
             }
@@ -1329,9 +1395,14 @@ namespace hgraph::stdlib
                 };
                 ankerl::unordered_dense::set<Prefix, PrefixHash, PrefixEqual> removed_prefixes;
                 std::vector<std::uint8_t> removed_lengths(depth + 1, 0);   // not vector<bool>: GCC 14 array-bounds
+                // After the input moves to another source, a level below the
+                // root lists every key as added and none as removed. The sweep
+                // then looks each output key up in the input (hgraph#2452).
+                bool levels_resampled = false;
 
                 const std::function<void(const TSDInputView &, Prefix &)> collect_removed =
                     [&](const TSDInputView &level, Prefix &path) {
+                        levels_resampled = levels_resampled || level.base().sampled_through_ancestor();
                         for (const ValueView &removed : level.removed_keys())
                         {
                             path.emplace_back(removed);
@@ -1349,12 +1420,26 @@ namespace hgraph::stdlib
                         }
                     };
 
-                const auto erase_removed_prefixes = [&] {
-                    if (removed_prefixes.empty()) { return; }
+                const std::function<bool(const TSDInputView &, const IndexedValueView &, std::size_t)> has_leaf =
+                    [&](const TSDInputView &level, const IndexedValueView &components, std::size_t index) {
+                        const auto component = components.at(index);
+                        if (!level.contains(component)) { return false; }
+                        if (index + 1 == depth) { return true; }
+                        const TSInputView child = level.at(component);
+                        return child.valid() && has_leaf(TSDInputView{child.borrowed_ref()}, components, index + 1);
+                    };
+
+                const auto erase_removed_prefixes = [&](const TSDInputView &root) {
+                    if (removed_prefixes.empty() && !levels_resampled) { return; }
                     std::vector<Value> stale;
                     for (const auto [key, child] : dict_out.items())
                     {
                         const auto components = key.as_indexed_view();
+                        if (levels_resampled && !has_leaf(root, components, 0))
+                        {
+                            stale.emplace_back(key);
+                            continue;
+                        }
                         for (std::size_t length = 1; length <= depth; ++length)
                         {
                             if (removed_lengths[length] != 0 &&
@@ -1414,7 +1499,7 @@ namespace hgraph::stdlib
                 const TSDInputView &root = ts;
                 std::vector<Value>  path;
                 collect_removed(root, path);
-                erase_removed_prefixes();
+                erase_removed_prefixes(root);
                 walk(root, path);
             }
         };
@@ -1716,16 +1801,17 @@ namespace hgraph::stdlib
 
                 for (const ValueView &source_key : new_keys.removed_keys())
                 {
-                    erase_mapped(source_key);
+                    if (rekey_source_owns_target(ts, source_key)) { erase_mapped(source_key); }
                     (void)prev_mutation.erase(source_key);
                 }
 
-                const TSDInputView &source_dict = ts;
+                // Every key a mapping drops goes before any new one is written,
+                // as in rekey_tsd_scalar.
                 for (const auto [source_key, mapping] : new_keys.modified_items())
                 {
                     if (!mapping.valid())
                     {
-                        erase_mapped(source_key);
+                        if (rekey_source_owns_target(ts, source_key)) { erase_mapped(source_key); }
                         (void)prev_mutation.erase(source_key);
                         continue;
                     }
@@ -1734,9 +1820,8 @@ namespace hgraph::stdlib
                     const auto         new_set      = mapping_base.value();
                     auto               new_view     = new_set.as_set();
 
-                    // Output keys dropped from the mapping erase.
                     TSOutputView mapped = prev.at(source_key);
-                    if (mapped.valid())
+                    if (mapped.valid() && rekey_source_owns_target(ts, source_key))
                     {
                         auto mapped_set = mapped.data_view().as_set();
                         for (const ValueView &old_key : mapped_set.values())
@@ -1744,12 +1829,22 @@ namespace hgraph::stdlib
                             if (!new_view.contains(old_key)) { (void)out_mutation.erase(old_key); }
                         }
                     }
+                }
+
+                const TSDInputView &source_dict = ts;
+                for (const auto [source_key, mapping] : new_keys.modified_items())
+                {
+                    if (!mapping.valid()) { continue; }
+
+                    const TSInputView &mapping_base = mapping.base();
+                    const auto         new_set      = mapping_base.value();
+                    auto               new_view     = new_set.as_set();
 
                     prev_mutation.set(source_key, new_set);
                     TSInputView source = source_dict.at(source_key);
                     for (const ValueView &new_key : new_view.values())
                     {
-                        copy_tsd_child_if_changed(out_mutation, out_dict, new_key, source);
+                        adopt_tsd_child(out_mutation, out_dict, new_key, source);
                     }
                 }
 
@@ -1760,7 +1855,7 @@ namespace hgraph::stdlib
                     auto mapped_set = mapped.data_view().as_set();
                     for (const ValueView &new_key : mapped_set.values())
                     {
-                        copy_tsd_child_if_changed(out_mutation, out_dict, new_key, source);
+                        forward_tsd_child(out_mutation, out_dict, new_key, source);
                     }
                 }
             }
@@ -1792,22 +1887,23 @@ namespace hgraph::stdlib
                     if (old_value != previous.end()) { (void)out_mutation.erase(old_value->second.view()); }
                 }
 
+                // Every old value goes before any new one is written: a value
+                // one key leaves may be the value another key takes.
                 for (const auto [source_key, value] : ts.modified_items())
                 {
-                    if (!value.valid())
-                    {
-                        auto old_value = previous.find(Value{source_key});
-                        if (old_value != previous.end()) { (void)out_mutation.erase(old_value->second.view()); }
-                        continue;
-                    }
-
-                    const TSInputView &value_base = value.base();
                     auto old_value = previous.find(Value{source_key});
-                    if (old_value != previous.end() && !old_value->second.equals(value_base.value()))
+                    if (old_value != previous.end() &&
+                        (!value.valid() || !old_value->second.equals(value.base().value())))
                     {
                         (void)out_mutation.erase(old_value->second.view());
                     }
+                }
 
+                for (const auto [source_key, value] : ts.modified_items())
+                {
+                    if (!value.valid()) { continue; }
+
+                    const TSInputView &value_base = value.base();
                     copy_value_if_changed(out_mutation, out_dict, value_base.value(), source_key);
                 }
             }
@@ -1954,7 +2050,7 @@ namespace hgraph::stdlib
                     if (partition_changed)
                     {
                         TSInputView source = static_cast<const TSDInputView &>(ts).at(source_key);
-                        set_nested_tsd_child(out_mutation, evaluation_time, partition_base.value(), source_key, source);
+                        set_nested_tsd_child(out_mutation, out_dict, partition_base.value(), source_key, source, false);
                     }
                 }
 
@@ -1963,7 +2059,7 @@ namespace hgraph::stdlib
                     TSOutputView partition = prev.at(source_key);
                     if (partition.valid())
                     {
-                        set_nested_tsd_child(out_mutation, evaluation_time, partition.value(), source_key, source);
+                        set_nested_tsd_child(out_mutation, out_dict, partition.value(), source_key, source, true);
                     }
                 }
             }
@@ -2019,28 +2115,27 @@ namespace hgraph::stdlib
                     (void)members_mutation.remove(inner_key);
                 };
 
+                // The keys a partition owns, copied: the caller changes the set.
+                const auto owned_by = [&](const ValueView &outer_key) {
+                    std::vector<Value> owned;
+                    if (!member_dict.contains(outer_key)) { return owned; }
+                    TSOutputView members = member_dict.at(outer_key);
+                    if (!members.valid()) { return owned; }
+                    // Held in locals: the range must not outlive its views
+                    // (GCC 14 -Wdangling-reference).
+                    const auto &member_data = members.data_view();
+                    const auto  member_set  = member_data.as_set();
+                    for (const ValueView &inner_key : member_set.values()) { owned.emplace_back(inner_key); }
+                    return owned;
+                };
+
                 // The outer key is deliberately absent from the result, so a
                 // removed partition's flattened keys are found through its
                 // member set: the cost is the partition's own keys.
                 for (const ValueView &outer_key : ts.removed_keys())
                 {
                     if (!member_dict.contains(outer_key)) { continue; }
-                    std::vector<Value> removed;
-                    {
-                        TSOutputView members = member_dict.at(outer_key);
-                        if (members.valid())
-                        {
-                            // Held in locals: the range must not outlive its views
-                            // (GCC 14 -Wdangling-reference).
-                            const auto &member_data = members.data_view();
-                            const auto  member_set  = member_data.as_set();
-                            for (const ValueView &inner_key : member_set.values())
-                            {
-                                removed.emplace_back(inner_key);
-                            }
-                        }
-                    }
-                    for (const Value &inner_key : removed)
+                    for (const Value &inner_key : owned_by(outer_key))
                     {
                         const std::optional<Value> owner = owner_of(inner_key.view());
                         if (!owner || !owner->view().equals(outer_key)) { continue; }
@@ -2060,6 +2155,17 @@ namespace hgraph::stdlib
                         disown(inner_key);
                         (void)out_mutation.erase(inner_key);
                         (void)owner_mutation.erase(inner_key);
+                    }
+                    // After the input moves to another source, a partition in
+                    // both lists every key as added and none as removed
+                    // (hgraph#2452).
+                    if (!inner.base().sampled_through_ancestor()) { continue; }
+                    for (const Value &inner_key : owned_by(outer_key))
+                    {
+                        if (inner_dict.contains(inner_key.view())) { continue; }
+                        disown(inner_key.view());
+                        (void)out_mutation.erase(inner_key.view());
+                        (void)owner_mutation.erase(inner_key.view());
                     }
                 }
 
@@ -2126,13 +2232,15 @@ namespace hgraph::stdlib
                         adopt_tsd_child(mutation, out_dict, key, lhs_dict.at(key));
                     }
                 }
-                // Gated first cycles: lhs keys the output never saw (ticked
-                // while rhs was still invalid) backfill once, on admission.
-                if (first_admission)
+                // Gated cycles: what lhs did while rhs was invalid was never
+                // seen. Take it once, on the first admission and again when
+                // rhs gets a source: after a time without one it lists no
+                // removed key (hgraph#2451). A ticked child is forwarded above.
+                if (first_admission || rhs.base().delta_is_sampled_rebind())
                 {
                     for (const auto [key, child] : lhs.items())
                     {
-                        if (!rhs_dict.contains(key) && !out_dict.contains(key))
+                        if (!rhs_dict.contains(key) && !child.modified())
                         {
                             adopt_tsd_child(mutation, out_dict, key, child);
                         }
@@ -3420,7 +3528,7 @@ namespace hgraph::stdlib
                 {
                     for (std::size_t index = 0; index < items.size(); ++index)
                     {
-                        builder.push_back(items.at(index));
+                        push_back_or_unset(builder, items.at(index));
                     }
                 }
                 const auto &erased = static_cast<const TSOutputView &>(out);
@@ -3756,7 +3864,7 @@ namespace hgraph::stdlib
                     auto items = value.as_indexed_view();
                     for (std::size_t index = 0; index < items.size(); ++index)
                     {
-                        builder.push_back(items.at(index));
+                        push_back_or_unset(builder, items.at(index));
                     }
                 };
                 if (lhs.valid()) { push_all(lhs.base().value()); }
@@ -3801,7 +3909,7 @@ namespace hgraph::stdlib
                 ListBuilder builder{resolved.primary, *value.schema()};
                 for (std::size_t index = 0; index < items.size(); ++index)
                 {
-                    builder.push_back(items.at(index));
+                    push_back_or_unset(builder, items.at(index));
                 }
                 builder.push_back(rhs.base().value());
                 const auto &erased = static_cast<const TSOutputView &>(out);
@@ -3845,7 +3953,7 @@ namespace hgraph::stdlib
                 ListBuilder builder{resolved.primary, *value.schema()};
                 for (std::size_t index = 0; index < items.size(); ++index)
                 {
-                    if (!items.at(index).equals(needle)) { builder.push_back(items.at(index)); }
+                    if (!items.at(index).equals(needle)) { push_back_or_unset(builder, items.at(index)); }
                 }
                 const auto &erased = static_cast<const TSOutputView &>(out);
                 auto mutation = erased.data_view().begin_mutation(erased.evaluation_time());
@@ -4189,8 +4297,9 @@ namespace hgraph::stdlib
             Max,
         };
 
-        /** min_/max_ over a HOMOGENEOUS bundle: fully ERASED via
-            Value::compare - no numeric kernel needed. */
+        /** min_/max_ over the VALID fields of a HOMOGENEOUS bundle: fully
+            ERASED via Value::compare - no numeric kernel needed. A field that
+            has never ticked has no value and takes no part. */
         template <TsbAggregate Op>
         struct tsb_extremum_impl
         {
@@ -4220,21 +4329,25 @@ namespace hgraph::stdlib
                 std::optional<Value> best;
                 for (std::size_t index = 0; index < count; ++index)
                 {
-                    const auto value  = bundle.indexed_child_at(index).value();
-                    const bool better = !best.has_value() ||
-                                        (Op == TsbAggregate::Min
-                                             ? value.compare(best->view()) == std::partial_ordering::less
-                                             : value.compare(best->view()) == std::partial_ordering::greater);
+                    auto child = bundle.indexed_child_at(index);
+                    if (!child.valid()) { continue; }
+                    const ValueView value  = child.value();
+                    const bool      better = !best.has_value() ||
+                                             (Op == TsbAggregate::Min
+                                                  ? value.compare(best->view()) == std::partial_ordering::less
+                                                  : value.compare(best->view()) == std::partial_ordering::greater);
                     if (better) { best.emplace(value); }
                 }
+                if (!best.has_value()) { return; }
                 auto mutation = erased.data_view().begin_mutation(erased.evaluation_time());
                 static_cast<void>(mutation.move_value_from(std::move(*best)));
             }
         };
 
-        /** sum_/mean/std over a HOMOGENEOUS NUMERIC bundle. The element type
-            is a TEMPLATE parameter selected at node-selection time
-            (requires_ gates on the element meta) - the per-tick path never
+        /** sum_/mean/std over the VALID fields of a HOMOGENEOUS NUMERIC
+            bundle: a field that has never ticked is neither added nor counted.
+            The element type is a TEMPLATE parameter selected at node-selection
+            time (requires_ gates on the element meta) - the per-tick path never
             branches on type. */
         template <TsbAggregate Op, typename T>
         struct tsb_numeric_aggregate_impl
@@ -4276,28 +4389,34 @@ namespace hgraph::stdlib
                     static_cast<void>(mutation.move_value_from(std::move(value)));
                 };
 
-                T total{};
+                T           total{};
+                std::size_t valid_count = 0;
                 for (std::size_t index = 0; index < count; ++index)
                 {
-                    total += bundle.indexed_child_at(index).value().checked_as<T>();
+                    auto child = bundle.indexed_child_at(index);
+                    if (!child.valid()) { continue; }
+                    total += child.value().checked_as<T>();
+                    ++valid_count;
                 }
+                if (valid_count == 0) { return; }
                 if constexpr (Op == TsbAggregate::Sum) { publish(Value{total}); }
                 else if constexpr (Op == TsbAggregate::Mean)
                 {
-                    publish(Value{static_cast<Float>(total) / static_cast<Float>(count)});
+                    publish(Value{static_cast<Float>(total) / static_cast<Float>(valid_count)});
                 }
                 else
                 {
-                    const Float mean     = static_cast<Float>(total) / static_cast<Float>(count);
+                    const Float mean     = static_cast<Float>(total) / static_cast<Float>(valid_count);
                     Float       variance = 0.0;
                     for (std::size_t index = 0; index < count; ++index)
                     {
-                        const auto x =
-                            static_cast<Float>(bundle.indexed_child_at(index).value().checked_as<T>());
+                        auto child = bundle.indexed_child_at(index);
+                        if (!child.valid()) { continue; }
+                        const auto x = static_cast<Float>(child.value().checked_as<T>());
                         variance += (x - mean) * (x - mean);
                     }
                     // hgraph uses the SAMPLE standard deviation (ddof=1).
-                    publish(Value{count > 1 ? std::sqrt(variance / static_cast<Float>(count - 1)) : 0.0});
+                    publish(Value{valid_count > 1 ? std::sqrt(variance / static_cast<Float>(valid_count - 1)) : 0.0});
                 }
             }
         };

@@ -265,13 +265,48 @@ Wire-format decisions (vs Python, recorded):
 - Value forms match Python exactly for atomics (dates/times/timedeltas in the
   strftime shapes), bundles/tuples, lists/sets, and maps (non-string keys
   rendered then quoted).
+- An object key has one writer and one reader, ``JsonConverter::write_key`` and
+  ``read_key``, for ``Mapping`` values and for ``TSD`` in both modes. A key
+  whose own form is a JSON string is written as it stands; any other form is
+  escaped and quoted as a string. An unset optional key is ``"null"``. A set
+  optional string that is ``null``, or that starts with a quote, keeps its own
+  quotes inside the key (``"\"null\""``), so the two do not meet.
+- A float that is not finite is written as ``NaN``, ``Infinity`` or
+  ``-Infinity``, and exactly those three words are read back, by ``from_json``
+  and by ``json_decode``. Python's ``json`` module does the same. They are not
+  in RFC 8259, so a strict JSON reader refuses such a text; ``null`` would lose
+  the value, and an error would stop a running graph.
+  ``json_detail::append_float`` and ``non_finite_word_at`` are the one rule.
 - **Delta mode serialises the canonical delta value** (``capture_delta``) —
   for ``TS`` scalars/compounds this equals the value form; for set/dict
   time-series the canonical delta shape is the wire form rather than
   Python's per-TS-kind ad-hoc delta JSON (reconcile at bridge time if the
   Python tests require byte-identical delta JSON).
+- The reader accepts 512 open arrays and objects and refuses deeper text with a
+  parse error that names the limit, in typed values and in skipped fields.
+  Parsing recurses, so without the limit the text could exhaust the stack. A
+  stack of 1 MB, the default of a Windows program, holds 512 levels of a
+  recursive bundle with room to spare. ``set_json_depth_limit`` (Python:
+  ``hgraph.set_json_depth_limit``) sets a lower limit for the process, and
+  running graphs use it from the next message on. A value outside 1 to 512
+  raises and leaves the limit as it was. ``json_depth_limit`` shows it.
+  ``json_fragment::Cursor`` carries the open levels, so the levels that an
+  operator reads itself count too.
 - ``from_json`` applies the parsed value as the tick's delta — the Python
   support surface (``TS`` over scalars/compounds).
+- ``from_json`` reads each field of a ``TSB`` as a delta of its own shape, so
+  text from ``to_json(delta=True)`` reproduces the tick, removals included. An
+  empty ``TSD`` or ``TSS`` makes an output with no value yet valid and empty,
+  because that is how the writer records such a tick.
+- ``from_json`` reads a message to its end before it writes any of it. A message
+  that raises changes nothing, so under error capture the output still holds
+  what the last good message left, and the next message starts from there.
+  Text after the value is an error.
+  ``ParsedDelta`` holds the parsed message; ``validate_delta`` and
+  ``validate_current_value`` then ask, without writing, whether the output would
+  refuse any of it: a list position, a length, more samples than a window has
+  room for, or a window event that does not fit the samples the window holds.
+  A window event cannot follow another change to the same window in one message.
 - Not yet serialisable (throw at converter synthesis): ``bytes`` (no Python
   JSON form either), enum names (needs the runtime enum name table),
   ``Any``/CyclicBuffer/Queue.
@@ -512,7 +547,10 @@ wraps per its mode:
   start time from its own ``start`` (the P7 seed — Python's
   ``merge(ts, replay_const(...))`` fused into one node; **no graph-level
   seed state** — only recovering components pay, per Howard's review);
-  live ticks override thereafter. ``Recover | Record`` continues
+  live ticks override thereafter, and so does a clear of what the live
+  input published: the pass-through uses ``forward_delta``, so the body sees
+  the same withdrawal as without Recover. A part of the input that has not
+  ticked keeps its recorded value. ``Recover | Record`` continues
   recording; ``Recover`` combined with replay modes is rejected.
 - **Compare** — inputs are replaced by their recordings, the output is
   recomputed, and per-tick equality against the recorded ``__out__`` lands
@@ -735,7 +773,10 @@ reachable through ``TS[Frame[...]]`` payloads below). Python-parity rules:
   (``zone_id``, ``instant_range``), ``list<element>`` for a sequence.
 - **``Frame``-valued ``TS``** payloads are multi-row: ``to_table`` explodes
   the tick's frame into one row per frame row (shared bitemporal cells);
-  ``from_table`` rebuilds the frame. The typed wiring marker
+  ``from_table`` rebuilds the frame. A frame with no rows is an empty tuple
+  of rows; under a ``TSD``, and in ``record``, it is an error, because no row
+  can say that it is empty. A ``Frame`` that holds no table is an error in
+  all of them. The typed wiring marker
   ``Frame[Schema]`` maps to an interned typed frame meta
   (``TypeRegistry::frame(bundle)`` — the ``series(element)`` pattern:
   shared storage plan + ops, distinct meta carrying the column schema).

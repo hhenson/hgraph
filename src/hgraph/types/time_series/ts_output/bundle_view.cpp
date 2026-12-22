@@ -93,7 +93,7 @@ namespace hgraph
         return fallback_on_exception(false, [&] { return data_view().has_field(name); });
     }
 
-    Range<std::string_view> TSBOutputView::keys() const
+    Range<std::string_view> TSBOutputView::keys() const &
     {
         // The returned range retains its context.  Do not delegate through a
         // temporary TSBDataView here: that would leave the range pointing at a
@@ -105,27 +105,27 @@ namespace hgraph
                                        .projector = &tsb_output_project_key};
     }
 
-    Range<TSOutputView> TSBOutputView::values() const
+    Range<TSOutputView> TSBOutputView::values() const &
     {
         return Range<TSOutputView>{.context = this, .memory = nullptr, .limit = size(), .predicate = nullptr,
                                    .projector = &tsb_output_project_value};
     }
 
-    Range<TSOutputView> TSBOutputView::valid_values() const
+    Range<TSOutputView> TSBOutputView::valid_values() const &
     {
         return Range<TSOutputView>{.context = this, .memory = nullptr, .limit = size(),
                                    .predicate = &tsb_output_valid_child,
                                    .projector = &tsb_output_project_value};
     }
 
-    Range<TSOutputView> TSBOutputView::modified_values() const
+    Range<TSOutputView> TSBOutputView::modified_values() const &
     {
         return Range<TSOutputView>{.context = this, .memory = nullptr, .limit = size(),
                                    .predicate = &tsb_output_modified_child,
                                    .projector = &tsb_output_project_value};
     }
 
-    KeyValueRange<std::string_view, TSOutputView> TSBOutputView::items() const
+    KeyValueRange<std::string_view, TSOutputView> TSBOutputView::items() const &
     {
         return KeyValueRange<std::string_view, TSOutputView>{.context = this,
                                                              .memory = nullptr,
@@ -134,7 +134,7 @@ namespace hgraph
                                                              .projector = &tsb_output_project_item};
     }
 
-    KeyValueRange<std::string_view, TSOutputView> TSBOutputView::valid_items() const
+    KeyValueRange<std::string_view, TSOutputView> TSBOutputView::valid_items() const &
     {
         return KeyValueRange<std::string_view, TSOutputView>{.context = this,
                                                              .memory = nullptr,
@@ -143,7 +143,7 @@ namespace hgraph
                                                              .projector = &tsb_output_project_item};
     }
 
-    KeyValueRange<std::string_view, TSOutputView> TSBOutputView::modified_items() const
+    KeyValueRange<std::string_view, TSOutputView> TSBOutputView::modified_items() const &
     {
         return KeyValueRange<std::string_view, TSOutputView>{.context = this,
                                                              .memory = nullptr,

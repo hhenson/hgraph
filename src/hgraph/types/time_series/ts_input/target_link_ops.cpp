@@ -1,4 +1,5 @@
 #include "target_link_ops.h"
+#include "../detail/sampled_move.h"
 #include "../ts_data/ownership.h"
 #include "../../metadata/detail/list_delta_projection.h"
 #include "../../metadata/detail/ts_data_seams.h"
@@ -426,18 +427,19 @@ namespace hgraph::detail
             }
             else if (target.valid())
             {
-                captured = detail::capture_current_delta(target, evaluation_time);
+                captured = detail::capture_move_delta(detail::link_move(link, evaluation_time));
             }
             else
             {
                 return {};
             }
 
-            link.sampled_delta_ = std::make_unique<TSInputTargetLinkStorage::SampledDeltaCache>(
-                TSInputTargetLinkStorage::SampledDeltaCache{
-                    .time  = evaluation_time,
-                    .delta = std::move(captured),
-                });
+            if (link.sampled_delta_ == nullptr)
+            {
+                link.sampled_delta_ = std::make_unique<TSInputTargetLinkStorage::SampledDeltaCache>();
+            }
+            link.sampled_delta_->time  = evaluation_time;
+            link.sampled_delta_->delta = std::move(captured);
             return link.sampled_delta_->delta.view();
         }
 
@@ -1217,6 +1219,20 @@ namespace hgraph::detail
             return state->slot_access->find_stored_slot(target, key);
         }
 
+        /** ``target_link_set_removed_range`` by key. */
+        [[nodiscard]] bool target_link_set_key_removed(const void *context, const void *memory, const ValueView &key)
+        {
+            [[maybe_unused]] const auto *state = static_cast<const TSInputTargetLinkContext *>(context);
+            assert(state->slot_access != nullptr);
+            if (target_link_previous_view(context, memory).valid())
+            {
+                return target_link_previous_contains_member(context, memory, key) &&
+                       !target_link_set_contains(context, memory, key);
+            }
+            const auto slot = target_link_set_find_stored_slot(context, memory, key);
+            return slot != TS_DATA_NO_CHILD_ID && target_link_set_slot_removed(context, memory, slot);
+        }
+
         [[nodiscard]] ValueView target_link_set_key_projector(const void *context,
                                                               const void *memory,
                                                               std::size_t slot)
@@ -1362,6 +1378,13 @@ namespace hgraph::detail
             link->remove_slot_observer(observer);
         }
 
+        /** A moved dictionary shows every child it holds as modified, except a
+            bundle or list with no value, which has nothing to report (TS-17). */
+        [[nodiscard]] bool sampled_slot_modified(const TSDDataView &dict, std::size_t slot)
+        {
+            return dict.slot_live(slot) && !vacant_structure(dict.at_slot(slot));
+        }
+
         [[nodiscard]] bool target_link_dict_slot_modified(const void *context,
                                                           const void *memory,
                                                           std::size_t slot)
@@ -1370,7 +1393,7 @@ namespace hgraph::detail
             const auto *link = target_link_for(context, memory);
             if (link != nullptr && link->sampled_structural_transition())
             {
-                return target.as_dict().slot_live(slot);
+                return sampled_slot_modified(target.as_dict(), slot);
             }
             return target.as_dict().slot_modified(slot);
         }
@@ -1390,7 +1413,7 @@ namespace hgraph::detail
             for (std::size_t slot = previous == TS_DATA_NO_CHILD_ID ? 0 : previous + 1;
                  slot < std::min(limit, dict.slot_capacity()); ++slot)
             {
-                if (dict.slot_live(slot)) { return slot; }
+                if (sampled_slot_modified(dict, slot)) { return slot; }
             }
             return TS_DATA_NO_CHILD_ID;
         }
@@ -1410,6 +1433,16 @@ namespace hgraph::detail
             return link != nullptr && link->sampled_structural_transition()
                        ? target_link_set_next_delta_slot<true>(context, memory, previous)
                        : target.as_dict().next_membership_added_slot(previous);
+        }
+        // The slot predicate is target_link_set_slot_removed: the dictionary's
+        // slot access already asks its target for membership.
+        [[nodiscard]] std::size_t target_link_dict_next_membership_removed(const void *context, const void *memory, std::size_t previous)
+        {
+            const auto *link = target_link_for(context, memory);
+            const auto target = target_link_target_view(context, memory);
+            return link != nullptr && link->structural_transition_active()
+                       ? target_link_set_next_delta_slot<false>(context, memory, previous)
+                       : target.as_dict().next_membership_removed_slot(previous);
         }
         [[nodiscard]] const void *target_link_dict_child_at_slot(const void *context,
                                                                  const void *memory,
@@ -1462,7 +1495,7 @@ namespace hgraph::detail
             auto target = target_link_target_view(context, memory);
             // Sentinel slot_live answers false for unbound, short-circuiting
             // before the bounds-checked at_slot.
-            return target.as_dict().slot_live(slot) && target.as_dict().at_slot(slot).valid();
+            return target.as_dict().slot_live(slot) && target.as_dict().at_slot(slot).has_current_value();
         }
 
         [[nodiscard]] Range<TSDataView> target_link_dict_ts_range(
@@ -2030,6 +2063,7 @@ namespace hgraph::detail
             ops.contains_impl                  = &target_link_set_contains;
             ops.find_slot_impl                 = &target_link_set_find_slot;
             ops.find_stored_slot_impl          = &target_link_set_find_stored_slot;
+            ops.key_removed_impl               = &target_link_set_key_removed;
             ops.make_values_range_impl         = &target_link_set_live_range;
             ops.make_added_values_range_impl   = &target_link_set_added_range;
             ops.make_removed_values_range_impl = &target_link_set_removed_range;
@@ -2129,6 +2163,8 @@ namespace hgraph::detail
             context->dict_ops.next_modified_slot_impl = &target_link_dict_next_modified_slot;
             context->dict_ops.membership_slot_added_impl = &target_link_dict_membership_added;
             context->dict_ops.next_membership_added_slot_impl = &target_link_dict_next_membership_added;
+            context->dict_ops.membership_slot_removed_impl = &target_link_set_slot_removed;
+            context->dict_ops.next_membership_removed_slot_impl = &target_link_dict_next_membership_removed;
             context->dict_ops.make_ts_values_range_impl = &target_link_dict_values_range;
             context->dict_ops.make_valid_keys_range_impl = &target_link_dict_valid_keys_range;
             context->dict_ops.make_valid_ts_values_range_impl = &target_link_dict_valid_values_range;

@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace
@@ -1349,3 +1350,156 @@ TEST_CASE("static node: stop makes dynamically activated passive inputs passive 
         graph.stop(t2);
     }
 }
+
+namespace
+{
+    struct SetAnyValueTwice
+    {
+        static constexpr auto name = "set_any_value_twice";
+        static void eval(In<"x", TS<Int>> x, Out<TS<AnyValue>> out)
+        {
+            out.set(Value{x.value()});
+            out.set(Value{Int{x.value() + 1}});
+        }
+    };
+
+    struct SetAnyValueViewTwice
+    {
+        static constexpr auto name = "set_any_value_view_twice";
+        static void eval(In<"x", TS<Int>> x, Out<TS<AnyValue>> out)
+        {
+            const Value first{x.value()};
+            const Value second{Int{x.value() + 1}};
+            out.set(first.view());
+            out.set(second.view());
+        }
+    };
+
+    struct TickSignalTwice
+    {
+        static constexpr auto name = "tick_signal_twice";
+        static void eval(In<"x", TS<Int>>, Out<SIGNAL> out)
+        {
+            out.tick();
+            out.tick();
+        }
+    };
+
+    struct TickThenApplySignal
+    {
+        static constexpr auto name = "tick_then_apply_signal";
+        static void eval(In<"x", TS<Int>>, Out<SIGNAL> out)
+        {
+            const Value value{true};
+            out.tick();
+            out.apply(value.view());
+        }
+    };
+
+    /** Counts its own evaluations, so a second tick in a cycle would show. */
+    template <typename TSchema> struct CountTicks
+    {
+        static constexpr auto name = "count_ticks";
+        static void eval(In<"ts", TSchema>, State<Int> count, Out<TS<Int>> out)
+        {
+            count.set(count.get() + 1);
+            out.set(count.get());
+        }
+    };
+
+    template <typename TNode, typename TSchema> struct CountNodeTicks
+    {
+        static constexpr auto name = "count_node_ticks";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            return wire<CountTicks<TSchema>>(w, wire<TNode>(w, x));
+        }
+    };
+
+    Value boxed_int(Int value)
+    {
+        Value boxed{ValuePlanFactory::instance().type_for(TypeRegistry::instance().any())};
+        boxed.as_any().begin_mutation().set(Value{value});
+        return boxed;
+    }
+}  // namespace
+
+TEST_CASE("static node: a second write in one evaluation replaces the first and ticks once", "[static_node]")
+{
+    using hgraph::testing::eval_node;
+    using hgraph::testing::values;
+
+    CHECK_OUTPUT(eval_node<SetAnyValueTwice>(values<Int>(1, 5)), values<Value>(boxed_int(2), boxed_int(6)));
+    CHECK_OUTPUT(eval_node<SetAnyValueViewTwice>(values<Int>(1, 5)), values<Value>(boxed_int(2), boxed_int(6)));
+    CHECK_OUTPUT(eval_node<TickSignalTwice>(values<Int>(1, 5)), values<bool>(true, true));
+    CHECK_OUTPUT(eval_node<TickThenApplySignal>(values<Int>(1, 5)), values<bool>(true, true));
+
+    CHECK_OUTPUT((eval_node<CountNodeTicks<SetAnyValueTwice, TS<AnyValue>>>(values<Int>(1, 5))), values<Int>(1, 2));
+    CHECK_OUTPUT((eval_node<CountNodeTicks<SetAnyValueViewTwice, TS<AnyValue>>>(values<Int>(1, 5))), values<Int>(1, 2));
+    CHECK_OUTPUT((eval_node<CountNodeTicks<TickSignalTwice, SIGNAL>>(values<Int>(1, 5))), values<Int>(1, 2));
+    CHECK_OUTPUT((eval_node<CountNodeTicks<TickThenApplySignal, SIGNAL>>(values<Int>(1, 5))), values<Int>(1, 2));
+}
+
+// A range keeps a pointer to the view it came from, so it is taken from a named
+// view and refused on a temporary.
+namespace
+{
+    template <typename T> concept named_values = requires(const T &view) { view.values(); };
+    template <typename T> concept temporary_values = requires { std::declval<T>().values(); };
+    template <typename T> concept named_items = requires(const T &view) { view.items(); };
+    template <typename T> concept temporary_items = requires { std::declval<T>().items(); };
+    template <typename T> concept named_valid_values = requires(const T &view) { view.valid_values(); };
+    template <typename T> concept temporary_valid_values = requires { std::declval<T>().valid_values(); };
+    template <typename T> concept named_valid_items = requires(const T &view) { view.valid_items(); };
+    template <typename T> concept temporary_valid_items = requires { std::declval<T>().valid_items(); };
+    template <typename T> concept named_modified_values = requires(const T &view) { view.modified_values(); };
+    template <typename T> concept temporary_modified_values = requires { std::declval<T>().modified_values(); };
+    template <typename T> concept named_modified_items = requires(const T &view) { view.modified_items(); };
+    template <typename T> concept temporary_modified_items = requires { std::declval<T>().modified_items(); };
+    template <typename T> concept named_added_values = requires(const T &view) { view.added_values(); };
+    template <typename T> concept temporary_added_values = requires { std::declval<T>().added_values(); };
+    template <typename T> concept named_added_items = requires(const T &view) { view.added_items(); };
+    template <typename T> concept temporary_added_items = requires { std::declval<T>().added_items(); };
+    template <typename T> concept named_removed_values = requires(const T &view) { view.removed_values(); };
+    template <typename T> concept temporary_removed_values = requires { std::declval<T>().removed_values(); };
+    template <typename T> concept named_removed_items = requires(const T &view) { view.removed_items(); };
+    template <typename T> concept temporary_removed_items = requires { std::declval<T>().removed_items(); };
+    template <typename T> concept named_added_keys = requires(const T &view) { view.added_keys(); };
+    template <typename T> concept temporary_added_keys = requires { std::declval<T>().added_keys(); };
+    template <typename T> concept named_keys = requires(const T &view) { view.keys(); };
+    template <typename T> concept temporary_keys = requires { std::declval<T>().keys(); };
+
+    template <typename T> inline constexpr bool ranges_need_a_named_view =
+        named_values<T> && !temporary_values<T> &&
+        named_items<T> && !temporary_items<T> &&
+        named_valid_values<T> && !temporary_valid_values<T> &&
+        named_valid_items<T> && !temporary_valid_items<T> &&
+        named_modified_values<T> && !temporary_modified_values<T> &&
+        named_modified_items<T> && !temporary_modified_items<T> &&
+        named_added_values<T> && !temporary_added_values<T> &&
+        named_added_items<T> && !temporary_added_items<T> &&
+        named_removed_values<T> && !temporary_removed_values<T> &&
+        named_removed_items<T> && !temporary_removed_items<T>;
+    template <typename T> inline constexpr bool bundle_ranges_need_a_named_view =
+        named_keys<T> && !temporary_keys<T> &&
+        named_values<T> && !temporary_values<T> &&
+        named_items<T> && !temporary_items<T> &&
+        named_valid_values<T> && !temporary_valid_values<T> &&
+        named_valid_items<T> && !temporary_valid_items<T> &&
+        named_modified_values<T> && !temporary_modified_values<T> &&
+        named_modified_items<T> && !temporary_modified_items<T>;
+
+    static_assert(ranges_need_a_named_view<In<"d", TSD<Str, TS<Int>>>>);
+    static_assert(ranges_need_a_named_view<In<"d", TSD<Str, TSD<Str, TS<Int>>>>>);
+    static_assert(ranges_need_a_named_view<Out<TSD<Str, TS<Int>>>>);
+    static_assert(ranges_need_a_named_view<Out<TSD<Str, TSD<Str, TS<Int>>>>>);
+    static_assert(ranges_need_a_named_view<Out<TSL<TS<Int>, 2>>>);
+    static_assert(ranges_need_a_named_view<TSDInputView>);
+    static_assert(ranges_need_a_named_view<TSDOutputView>);
+    static_assert(ranges_need_a_named_view<TSLOutputView>);
+    static_assert(bundle_ranges_need_a_named_view<TSBOutputView>);
+    static_assert(named_added_keys<TSDOutputView> && !temporary_added_keys<TSDOutputView>);
+    static_assert(named_added_keys<Out<TSD<Str, TS<Int>>>> && !temporary_added_keys<Out<TSD<Str, TS<Int>>>>);
+    // These delegate to the storage and keep no pointer to the view.
+    static_assert(temporary_keys<TSDOutputView>);
+}  // namespace

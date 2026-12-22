@@ -47,7 +47,8 @@ namespace hgraph
 
     /** Forward this cycle's live changes between matching time-series endpoints.
         An explicitly withdrawn child is distinguishable from an omitted sparse
-        edit while the source endpoint is available. */
+        edit while the source endpoint is available. A root that lost its value
+        reads unmodified and is forwarded as a withdrawal too. */
     HGRAPH_EXPORT void forward_delta(const TSOutputView &out, const TSInputView &in);
 
     /** Capture the portable change directly from owned or bound window storage.
@@ -91,6 +92,43 @@ namespace hgraph
         value and original evaluation time, in oldest-first order. */
     HGRAPH_EXPORT void validate_window_delta(const TSValueTypeMetaData &schema, const ValueView &delta);
 
+    /** The position a change is checked against before any of it is written. */
+    struct DeltaTarget
+    {
+        const TSOutputView *out{nullptr};    ///< null where the change creates the position
+        DateTime            now{MIN_DT};     ///< the cycle the change is for
+        bool                changed{false};  ///< an earlier part of the same change writes it
+    };
+
+    /** Raise for a canonical delta of ``schema`` that ``apply_delta`` would
+        refuse at ``target``: a list position outside the declared size, or a
+        window delta that is malformed or does not fit what the window holds,
+        at any depth. A caller that must change nothing on failure asks before
+        it applies the first change. */
+    HGRAPH_EXPORT void validate_delta(const TSValueTypeMetaData &schema, const ValueView &delta,
+                                      const DeltaTarget &target);
+
+    /** The same question for a whole value of ``schema`` and
+        ``apply_current_value``: a window's value can be longer than the window. */
+    HGRAPH_EXPORT void validate_current_value(const TSValueTypeMetaData &schema, const ValueView &value);
+
+    /**
+     * True when ``apply_delta`` cannot merge ``delta`` into the changes ``out``
+     * has already made this cycle, so the caller must apply it in a later one.
+     *
+     * A repeated write normally merges: a ``TS`` keeps the last value and
+     * collection edits are netted. These cannot be:
+     *
+     * - a second change to a ``TSW``, which takes one per cycle;
+     * - re-adding a ``TSD`` key removed this cycle, unless its child is a ``TS``;
+     * - growing a ``TSL`` truncated this cycle.
+     *
+     * The last two reuse the retained child, so anything the new delta leaves
+     * out would keep its value from before the removal. Reads only. An unbound
+     * ``out`` is a logic error, as it is for ``apply_delta``.
+     */
+    [[nodiscard]] HGRAPH_EXPORT bool delta_conflicts(const TSOutputView &out, const ValueView &delta);
+
     /** Apply a recorded publication. A present structural delta can publish without a
         change to any child. An omitted child has no publication of its own. */
     HGRAPH_EXPORT void apply_observed_delta(const TSOutputView &out, const ValueView &delta);
@@ -118,6 +156,11 @@ namespace hgraph
     {
         /** Rebuild a canonical delta from a live TSDataView's current state. */
         [[nodiscard]] HGRAPH_EXPORT Value capture_current_delta(const TSDataView &data, DateTime evaluation_time);
+
+        struct SampledMove;
+        /** The delta of a position whose link re-pointed in this cycle, against
+            what it showed before. */
+        [[nodiscard]] Value capture_move_delta(const SampledMove &move);
 
         /** Rebuild a canonical delta for a keyed target link at ``evaluation_time``. */
         [[nodiscard]] Value capture_target_link_keyed_delta(const TSDataView &link_view, DateTime evaluation_time,

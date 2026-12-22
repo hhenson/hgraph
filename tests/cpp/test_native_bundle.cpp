@@ -20,6 +20,11 @@ namespace
         std::optional<Str> note;
         bool operator==(const Annotation &) const = default;
     };
+    struct Contract {
+        Str symbol;
+        Int expiry;
+        auto operator<=>(const Contract &) const = default;
+    };
     struct Book {
         Quote top;
         Str symbol;
@@ -37,6 +42,12 @@ template <> struct hgraph::native_bundle<Annotation> {
     using schema = NominalBundle<"test.native", "Annotation", false, BundleParents<>, BundleArguments<>,
                                  Field<"top", Optional<Quote>>, Field<"note", Optional<Str>>>;
     static constexpr auto members = std::tuple{&Annotation::top, &Annotation::note};
+};
+
+template <> struct hgraph::native_bundle<Contract> {
+    using schema = NominalBundle<"test.native", "Contract", false, BundleParents<>, BundleArguments<>,
+                                 Field<"expiry", Int>, Field<"symbol", Str>>;
+    static constexpr auto members = std::tuple{&Contract::expiry, &Contract::symbol};
 };
 
 template <> struct hgraph::native_bundle<Book> {
@@ -193,4 +204,22 @@ TEST_CASE("optional native members own their payload and keep an unset field dis
     BundleBuilder partial{binding};
     partial.set("note", Value{partial.field_binding("note")});
     CHECK_THROWS_AS(partial.build().view().checked_as<Annotation>(), std::logic_error);
+}
+
+TEST_CASE("delta builders convert a native bundle used as a value and as a key", "[native-bundle]")
+{
+    using namespace hgraph;
+    const Quote quote{12, 9};
+    const Contract march{"ABC", 202603}, june{"ABC", 202606};
+    const auto modified = [](const Value &delta) { return delta.view().as_bundle().at("modified").as_map(); };
+
+    const Value dict = dict_delta<Str, TS<Quote>>({{"a", quote}});
+    CHECK(modified(dict).at(Value{Str{"a"}}.view()).checked_as<Quote>() == quote);
+
+    const Value list = list_delta<TS<Quote>>({{0, quote}});
+    CHECK(modified(list).at(Value{Int{0}}.view()).checked_as<Quote>() == quote);
+
+    const Value keyed = dict_delta<Contract, TS<Int>>({{march, 7}}, {june});
+    CHECK(modified(keyed).at(Value{march}.view()).checked_as<Int>() == 7);
+    CHECK(keyed.view().as_bundle().at("removed").as_set().contains(Value{june}.view()));
 }

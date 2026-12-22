@@ -471,6 +471,43 @@ def test_to_table_frame():
         assert eval_node(g, [df])[-1] == ((MIN_ST, as_of, 1, 4), (MIN_ST, as_of, 2, 5), (MIN_ST, as_of, 3, 6))
 
 
+def test_to_table_carries_a_frame_with_no_rows():
+    """A drop would leave the old rows in place downstream (hgraph#2364)."""
+
+    @dataclass(frozen=True)
+    class MySchema(CompoundScalar):
+        a: int
+        b: int
+
+    @graph
+    def rows(ts: TS[Frame[MySchema]]) -> TS[TABLE]:
+        return to_table(ts)
+
+    @graph
+    def round_trip(ts: TS[Frame[MySchema]]) -> TS[Frame[MySchema]]:
+        return from_table[TS[Frame[MySchema]]](to_table(ts))
+
+    full = pa.table({"a": [1, 2], "b": [3, 4]})
+    empty = full.slice(0, 0)
+    assert eval_node(rows, [full, empty])[1] == ()
+    assert [out.num_rows for out in eval_node(round_trip, [full, empty])] == [2, 0]
+
+
+def test_to_table_names_the_key_of_a_frame_with_no_rows():
+    @dataclass(frozen=True)
+    class MySchema(CompoundScalar):
+        a: int
+        b: int
+
+    @graph
+    def g(ts: TSD[str, TS[Frame[MySchema]]]) -> TS[TABLE]:
+        return to_table(ts)
+
+    full = pa.table({"a": [1, 2], "b": [3, 4]})
+    with pytest.raises(Exception, match="to_table: the Frame under key 'p' has no rows"):
+        eval_node(g, [fd(p=full), fd(p=full.slice(0, 0), q=full)])
+
+
 def test_to_table_schema_frame():
     @dataclass(frozen=True)
     class MySchema(CompoundScalar):

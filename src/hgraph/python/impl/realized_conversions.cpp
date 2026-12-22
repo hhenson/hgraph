@@ -44,7 +44,10 @@ namespace hgraph::python_bridge
             if (source.is_none()) { throw std::invalid_argument(std::string{what} + " requires a non-None value"); }
         }
 
-        [[nodiscard]] bool is_python_sequence(nb::handle source) { return PySequence_Check(source.ptr()) != 0; }
+        [[nodiscard]] bool is_python_sequence(nb::handle source)
+        {
+            return PySequence_Check(source.ptr()) != 0 && !is_python_text_or_bytes(source);
+        }
 
         void assign_child_from_python(const ValueTypeRef &binding, void *memory, nb::handle source, const char *what)
         {
@@ -264,7 +267,9 @@ namespace hgraph::python_bridge
                 return;
             }
 
-            if (!exact_bundle_class && is_python_sequence(source))
+            // Text and bytes are refused there; the attribute form below would
+            // read them as a bundle with every field unset.
+            if (!exact_bundle_class && (is_python_sequence(source) || is_python_text_or_bytes(source)))
             {
                 fill_composite_from_sequence(state, memory, source, "Bundle value");
                 return;

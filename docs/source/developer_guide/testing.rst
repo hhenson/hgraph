@@ -30,14 +30,25 @@ python-user-nodes" job of ``native-cpp.yml`` is the leg that builds it.
 C++ integration tier
 ~~~~~~~~~~~~~~~~~~~~
 
-Cases that start real worker processes and judge them against wall-clock
-deadlines build into ``hgraph_integration_tests``, not ``hgraph_unit_tests``.
-At present these are the ``spawn_`` process failures in
-``test_spawn_process_failures.cpp``: crash, hang, start and stop failure, and
-idle exit. CTest labels them ``integration``. An unfiltered ``ctest`` still runs
+Cases that start real worker processes, or reproduce a thread hang, and judge
+them against wall-clock deadlines build into ``hgraph_integration_tests``, not
+``hgraph_unit_tests``. At present these are:
+
+- the ``spawn_`` process failures in ``test_spawn_process_failures.cpp``: crash,
+  hang, start and stop failure, and idle exit; and
+- ``test_push_source_stop.cpp``: a push source stopped while a producer is
+  destroying a refused payload. Run it for a change to the push-source policies
+  or sender.
+
+CTest labels them ``integration``. An unfiltered ``ctest`` still runs
 them; ``ctest -LE integration`` leaves them out, and ``ctest -L integration``
 runs them alone, which is required for a change to ``spawn_``, the distributed
 transport or the worker host.
+
+Each of these cases, and ``hgraph.push_source_stop_allocation``, has a CTest
+``TIMEOUT`` (``HGRAPH_TEST_HANG_TIMEOUT`` in ``tests/cpp/CMakeLists.txt``). It is
+a hang guard: a case that blocks fails instead of holding the run. No case may
+rely on its value.
 
 ``SpawnConfig::worker_timeout`` covers worker startup as well as each cycle. A
 case must therefore not set it below the suite's process deadline, and must
@@ -60,6 +71,27 @@ scalar type when a test needs to exercise unregistered-type behaviour.
    ``reset_all_registries()`` in ``hgraph/types/registry_reset.h`` — and the
    listener only delegates to it. Any new pointer-keyed registry must be added
    **there**, never as a second teardown sequence.
+
+Python integration tier
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Python cases that run real-time graphs in a subprocess under a deadline, or
+against real threads, files and sockets, carry ``@pytest.mark.integration``. In
+``python/tests`` these are the push-source hang cases of
+``test_push_source_queues.py`` and one or more cases of each of the ``delta``,
+``perspective``, ``sql`` and ``tornado`` adaptor suites. A case waits for the
+event it needs and sets no time limit: when its graph fails, ``run_graph``
+raises and the test releases every waiter. A failed request or a wrong result
+must end the graph too: the test signals that the work is done, not that it gave
+the expected answer, and asserts the answer afterwards. The wheel matrix leaves
+these cases out. ``release-wheels.yml`` runs them once per platform when
+``tools/ci_path_gate.py`` selects the ``core`` tier for the changed paths, and
+always for a release. The full local gate (``-m "not wip"``) includes them, and
+``-m integration`` runs them alone.
+
+The web extension's ``test_bad_input.py`` serves on a real socket and carries the
+same mark. Its tier is ``web``: ``test-platform-wheel.yml`` runs it with the
+extension's wheel installed when ``run-web-integration`` is set.
 
 The graph unit-testing toolkit (design record)
 ----------------------------------------------

@@ -2181,6 +2181,16 @@ namespace hgraph::ts_data_plan_factory_detail
                 return ValueView{ctx(context)->set_layout.key_binding, storage<Storage>(memory).key_at_slot(slot)};
             }
 
+            /** The first added / removed slot at or after ``first``: a change
+                range reads the changed slots, not the whole slot bank. */
+            template <SlotSetSurface Surface>
+            [[nodiscard]] static std::size_t set_delta_seek(const void *, const void *memory, std::size_t first)
+            {
+                const std::size_t previous = first == 0 ? TS_DATA_NO_CHILD_ID : first - 1;
+                return Surface == SlotSetSurface::Added ? tss_next_added_slot(nullptr, memory, previous)
+                                                        : tss_next_removed_slot(nullptr, memory, previous);
+            }
+
             template <SlotSetSurface Surface>
             [[nodiscard]] static Range<ValueView> set_make_range(const void *context, const void *memory)
             {
@@ -2190,6 +2200,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     .limit     = storage<Storage>(memory).slot_capacity(),
                     .predicate = &set_range_predicate<Surface>,
                     .projector = &set_range_projector<Surface>,
+                    .seek      = Surface == SlotSetSurface::Live ? nullptr : &set_delta_seek<Surface>,
                 };
             }
 
@@ -3330,14 +3341,10 @@ namespace hgraph::ts_data_plan_factory_detail
                 return storage<TSDSlotStorage>(memory).slot_live(slot);
             }
 
-            [[nodiscard]] static bool valid_slot_predicate(const void *context, const void *memory, std::size_t slot)
+            [[nodiscard]] static bool valid_slot_predicate(const void *, const void *memory, std::size_t slot)
             {
-                const auto *state = ctxd(context);
                 const auto &store = storage<TSDSlotStorage>(memory);
-                if (!store.slot_live(slot)) { return false; }
-                const auto &child_ops = state->dict_layout.element_type.ops_ref();
-                const auto *child_memory = store.child_at_slot(slot);
-                return child_ops.tracking_impl(child_ops.context, child_memory)->last_modified_time != MIN_DT;
+                return store.slot_live(slot) && store.child_has_current_value(slot);
             }
 
             [[nodiscard]] static bool modified_slot_predicate(const void *, const void *memory, std::size_t slot)
@@ -4088,36 +4095,35 @@ namespace hgraph::ts_data_plan_factory_detail
             throw std::logic_error("TSDataPlanFactory: slot key binding has the wrong schema");
         }
 
+        // The element can follow the active graph, so it is part of the key.
+        if (schema.kind == TSTypeKind::TSD)
+        {
+            return synthesise_slot_tsd_plan(schema, key_binding, element_type_for(schema, TypeRole::Data));
+        }
+
         std::lock_guard lock(slot_plan_mutex());
         auto &entries = custom_tsd_slot_plan_entries();
         const TSDSlotPlanKey key{&schema, key_binding, {}};
         if (const auto it = entries.find(key); it != entries.end()) { return it->second->root_plan; }
 
         auto entry = std::make_unique<SlotPlanEntry>();
-        if (schema.kind == TSTypeKind::TSS)
-        {
-            entry->tss_context = TSSStoragePlanContext{.key_binding = key_binding};
-            // Deliberately no copy/move lifecycle hooks: TSS slots are stable
-            // path targets for observers and key-set projections.
-            entry->storage_plan = std::make_unique<MemoryUtils::StoragePlan>(MemoryUtils::StoragePlan{
-                .layout                       = MemoryUtils::layout_for<TSSSlotStorage>(),
-                .lifecycle                    = {.construct      = &tss_storage_construct,
-                                                 .destroy        = &slot_storage_destroy<TSSSlotStorage>,
-                                                 .copy_construct = nullptr,
-                                                 .move_construct = nullptr,
-                                                 .copy_assign    = nullptr,
-                                                 .move_assign    = nullptr},
-                .lifecycle_context            = &entry->tss_context,
-                .composite_kind_tag           = MemoryUtils::CompositeKind::None,
-                .trivially_destructible       = false,
-                .trivially_copyable           = false,
-                .trivially_move_constructible = false,
-            });
-        }
-        else
-        {
-            entry = make_tsd_slot_plan_entry(key_binding, element_type_for(schema, TypeRole::Data));
-        }
+        entry->tss_context = TSSStoragePlanContext{.key_binding = key_binding};
+        // Deliberately no copy/move lifecycle hooks: TSS slots are stable
+        // path targets for observers and key-set projections.
+        entry->storage_plan = std::make_unique<MemoryUtils::StoragePlan>(MemoryUtils::StoragePlan{
+            .layout                       = MemoryUtils::layout_for<TSSSlotStorage>(),
+            .lifecycle                    = {.construct      = &tss_storage_construct,
+                                             .destroy        = &slot_storage_destroy<TSSSlotStorage>,
+                                             .copy_construct = nullptr,
+                                             .move_construct = nullptr,
+                                             .copy_assign    = nullptr,
+                                             .move_assign    = nullptr},
+            .lifecycle_context            = &entry->tss_context,
+            .composite_kind_tag           = MemoryUtils::CompositeKind::None,
+            .trivially_destructible       = false,
+            .trivially_copyable           = false,
+            .trivially_move_constructible = false,
+        });
 
         entry->root_plan = entry->storage_plan.get();
         const auto *result = entry->root_plan;

@@ -1,7 +1,9 @@
 from dataclasses import dataclass
-from typing import Tuple, Set
+from typing import Mapping, Tuple, Set
 
-from hgraph import CompoundScalar, graph, TS, TSS, convert, Removed, collect, emit, combine
+import pytest
+
+from hgraph import CompoundScalar, graph, TS, TSD, TSS, convert, Removed, collect, emit, combine, len_
 from hgraph.test import eval_node
 
 
@@ -140,3 +142,26 @@ def test_emit_tss():
         return emit[TS[int]](m)
 
     assert eval_node(typed, [{1, 2, 3}, None, {4}]) == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize(("source", "target", "empty", "value"), [
+    (TS[frozenset[int]], TSS[int], frozenset(), frozenset({1})),
+    (TS[tuple[int, ...]], TSS[int], (), (1,)),
+    (TS[Mapping[str, int]], TSD[str, TS[int]], {}, {"a": 1}),
+    (TS[tuple[int, ...]], TSD[int, TS[int]], (), (1,)),
+])
+def test_convert_empty_first_value_is_an_empty_collection(source, target, empty, value):
+    @graph
+    def g(ts: source) -> TS[int]:
+        return len_(convert[target](ts))
+
+    assert eval_node(g, [empty, empty, value]) == [0, None, 1]
+
+
+def test_convert_empty_first_pair_is_an_empty_dictionary():
+    @graph
+    def g(keys: TS[tuple[str, ...]], values: TS[tuple[int, ...]]) -> TS[int]:
+        return len_(convert[TSD[str, TS[int]]](keys, values))
+
+    assert eval_node(g, [(), None, ("a",)], [(), None, (1,)]) == [0, None, 1]
+    assert eval_node(g, [("a",), None], [None, (1,)]) == [None, 1]

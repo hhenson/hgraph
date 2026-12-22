@@ -408,6 +408,67 @@ method_from_token(std::string_view token) noexcept {
   return std::nullopt;
 }
 
+/** Whether ``text`` is well-formed UTF-8.  Graph text must be: a node that
+ * reads a ``Str`` holding anything else raises, and that stops the graph, so
+ * no peer may put such bytes into one. */
+[[nodiscard]] bool is_utf8(std::string_view text) noexcept {
+  const auto byte = [&](std::size_t index) {
+    return static_cast<unsigned char>(text[index]);
+  };
+  std::size_t index = 0;
+  while (index != text.size()) {
+    const unsigned char lead = byte(index);
+    if (lead < 0x80) {
+      ++index;
+      continue;
+    }
+    const std::size_t length = lead >= 0xC2 && lead <= 0xDF   ? 2
+                               : lead >= 0xE0 && lead <= 0xEF ? 3
+                               : lead >= 0xF0 && lead <= 0xF4 ? 4
+                                                              : 0;
+    if (length == 0 || text.size() - index < length) {
+      return false;
+    }
+    // The second byte excludes overlong forms, surrogates, and values past
+    // U+10FFFF; every later byte is a plain continuation.
+    const unsigned char low = lead == 0xE0 ? 0xA0 : lead == 0xF0 ? 0x90 : 0x80;
+    const unsigned char high = lead == 0xED ? 0x9F : lead == 0xF4 ? 0x8F : 0xBF;
+    if (byte(index + 1) < low || byte(index + 1) > high) {
+      return false;
+    }
+    for (std::size_t next = 2; next != length; ++next) {
+      if ((byte(index + next) & 0xC0) != 0x80) {
+        return false;
+      }
+    }
+    index += length;
+  }
+  return true;
+}
+
+/** A header value (or SNI name) as graph text.  HTTP gives bytes outside
+ * ASCII no encoding; UTF-8 is kept, and anything else is read as Latin-1,
+ * its historical meaning. */
+[[nodiscard]] std::string header_text(std::string_view value) {
+  if (is_utf8(value)) {
+    return std::string{value};
+  }
+  std::string text;
+  text.reserve(2 * value.size());
+  for (const char item : value) {
+    const auto code = static_cast<unsigned char>(item);
+    if (code < 0x80) {
+      text.push_back(item);
+    } else {
+      text.push_back(static_cast<char>(0xC0 | (code >> 6)));
+      text.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+    }
+  }
+  return text;
+}
+
+constexpr std::string_view target_not_utf8 = "the request target is not UTF-8";
+
 // Query strings stay raw: decoding is a codec-tier decision (RFC 0024).
 [[nodiscard]] NamedPairs parse_query(std::string_view query) {
   NamedPairs result;
@@ -1290,6 +1351,9 @@ private:
 
   void read_next();
   void on_headers();
+  void reject_unreadable(beast::error_code ec);
+  void drain_and_close();
+  void drain_next();
   void respond_after_headers(http::status status, std::string_view body);
   void serve_static_after_headers(const MatchedStaticFile &file,
                                   bool suppress_body);
@@ -1352,7 +1416,7 @@ private:
   bool shutting_down_{};
   bool read_parked_{};
   bool request_keep_alive_{};
-  bool pending_is_head_{};
+  bool answers_head_{};  // the request being answered is a HEAD
   std::string decoded_path_{};
   std::size_t admitted_bytes_{};
   std::shared_ptr<WebServerRuntime> admitted_runtime_{};
@@ -2706,6 +2770,7 @@ void ServerConnection::read_next() {
     return;
   }
   serving_runtime_ = nullptr;  // a fresh request cycle owns nothing yet
+  answers_head_ = false;
   if (listener_->reads_paused(WebListener::ReadTier::Http)) {
     read_parked_ = true;
     listener_->park_for_resume(
@@ -2727,7 +2792,7 @@ void ServerConnection::read_next() {
   const auto on_headers = asio::bind_executor(
       strand_, [self = shared_from_this()](beast::error_code ec, std::size_t) {
         if (ec) {
-          self->close();
+          self->reject_unreadable(ec);
           return;
         }
         self->on_headers();
@@ -2739,8 +2804,80 @@ void ServerConnection::read_next() {
   }
 }
 
+/** Answer a request that cannot be read to its end.  Only a parse failure has
+ * someone to answer: a timeout has already closed the socket, and a transport
+ * error or an idle peer's hang-up leaves no request. */
+void ServerConnection::reject_unreadable(beast::error_code ec) {
+  release_admission();
+  if (!answers_head_ && parser_.has_value()) {
+    // The header may have failed after its method, or, with a start line that
+    // is itself refused, only the unread bytes name one.
+    const auto unread = buffer_.data();
+    answers_head_ =
+        parser_->get().method() == http::verb::head ||
+        std::string_view{static_cast<const char *>(unread.data()),
+                         unread.size()}
+            .starts_with("HEAD ");
+  }
+  const beast::error_code parse_error = http::error::bad_method;
+  if (shutting_down_ || ec.category() != parse_error.category() ||
+      ec == http::error::end_of_stream) {
+    close();
+  } else if (ec == http::error::body_limit) {
+    send_simple_response(http::status::payload_too_large,
+                         "body exceeds max_body_bytes", false);
+  } else if (ec == http::error::header_limit) {
+    send_simple_response(http::status::request_header_fields_too_large,
+                         "headers exceed max_header_bytes", false);
+  } else if (ec == http::error::partial_message) {
+    send_simple_response(http::status::bad_request, "incomplete request",
+                         false);
+  } else {
+    send_simple_response(http::status::bad_request, "malformed request",
+                         false);
+  }
+}
+
+/** Close after answering a request whose body was not read.  Closing a socket
+ * with unread input resets the connection, which can discard the answer
+ * before the peer reads it; so send FIN, then discard input until the peer
+ * hangs up. ``keep_alive_timeout_ms`` bounds the wait, as it is the time an
+ * answered connection may stay open. */
+void ServerConnection::drain_and_close() {
+  auto &stream = tls_stream_.has_value()
+                     ? beast::get_lowest_layer(*tls_stream_)
+                     : *plain_stream_;
+  beast::error_code ec;
+  static_cast<void>(stream.socket().shutdown(tcp::socket::shutdown_send, ec));
+  if (ec) {
+    close();
+    return;
+  }
+  buffer_.clear();
+  stream.expires_after(config_->keep_alive_timeout);
+  drain_next();
+}
+
+void ServerConnection::drain_next() {
+  auto &stream = tls_stream_.has_value()
+                     ? beast::get_lowest_layer(*tls_stream_)
+                     : *plain_stream_;
+  // The request was read into this buffer, so it already has room.
+  stream.async_read_some(
+      buffer_.prepare(buffer_.capacity()),
+      asio::bind_executor(strand_, [self = shared_from_this()](
+                                       beast::error_code ec, std::size_t) {
+        if (ec || self->shutting_down_) {
+          self->close();
+          return;
+        }
+        self->drain_next();
+      }));
+}
+
 void ServerConnection::on_headers() {
   const auto &header = parser_->get();
+  answers_head_ = header.method() == http::verb::head;
   const auto method = method_from(header.method());
   if (!method.has_value()) {
     send_simple_response(http::status::not_implemented,
@@ -2768,6 +2905,10 @@ void ServerConnection::on_headers() {
     auto matched = listener_->match(*method, path, true);
     if (!matched.has_value()) {
       send_simple_response(http::status::not_found, "no such route", false);
+      return;
+    }
+    if (!is_utf8(target) || !is_utf8(decoded_path_)) {
+      send_simple_response(http::status::bad_request, target_not_utf8, false);
       return;
     }
     accept_ws(std::move(*matched));
@@ -2869,9 +3010,14 @@ void ServerConnection::admit_and_read_body(MatchedRoute matched) {
     return;
   }
   const auto &header = parser_->get();
+  if (!is_utf8({header.target().data(), header.target().size()}) ||
+      !is_utf8(decoded_path_)) {
+    respond_after_headers(http::status::bad_request, target_not_utf8);
+    return;
+  }
   std::size_t header_bytes = 0;
   for (const auto &field : header) {
-    header_bytes += field.name_string().size() + field.value().size();
+    header_bytes += field.name_string().size() + header_text(field.value()).size();
   }
   // Projection mirrors build_server_request's retained estimate.  A
   // header-complete message (a bodyless GET/HEAD) projects zero body
@@ -2960,8 +3106,7 @@ void ServerConnection::read_body(MatchedRoute matched) {
       strand_,
       [self = shared_from_this(), held](beast::error_code ec, std::size_t) {
         if (ec || self->shutting_down_) {
-          self->release_admission();
-          self->close();
+          self->reject_unreadable(ec);
           return;
         }
         self->request_ = self->parser_->release();
@@ -3003,7 +3148,7 @@ Value ServerConnection::peer_value(const WebBindings &b) {
     }
     if (const char *name =
             SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name)) {
-      sni = Str{name};
+      sni = Str{header_text(name)};
     }
     if (X509 *cert = SSL_get_peer_certificate(ssl)) {
       char buffer[512];
@@ -3042,7 +3187,7 @@ Value ServerConnection::build_server_request(const MatchedRoute &matched,
   std::size_t header_bytes = 0;
   for (const auto &field : request_) {
     headers.emplace_back(std::string{field.name_string()},
-                         std::string{field.value()});
+                         header_text(field.value()));
     header_bytes += headers.back().first.size() + headers.back().second.size();
   }
   // The admission budget accounts for real payload memory, so byte limits and
@@ -3115,7 +3260,6 @@ void ServerConnection::dispatch_http(MatchedRoute matched, bool keep_alive) {
   }
   pending_request_id_ = *request_id;
   request_keep_alive_ = keep_alive;
-  pending_is_head_ = request_.method() == http::verb::head;
   // The graph value owns its copies; drop the transport's source message
   // so the retained estimate single-counts everything (review P1).
   request_ = http::request<http::string_body>{};
@@ -3144,7 +3288,7 @@ void ServerConnection::write_response(
   }
   chunk_trailers_.clear();
   const auto trailers = fields.at("trailers");
-  const bool suppress_body = pending_is_head_;
+  const bool suppress_body = answers_head_;
   if (!suppress_body && trailers.data() != nullptr) {
     for (const auto trailer : trailers.as_list()) {
       const auto pair = trailer.as_bundle();
@@ -3300,8 +3444,9 @@ void ServerConnection::finish_response(
 void ServerConnection::send_simple_response(http::status status,
                                             std::string_view body,
                                             bool keep_alive) {
-  send_buffer_response(status, std::string{body}, keep_alive, "text/plain", "",
-                       std::nullopt);
+  // A body after a HEAD response would be read as the start of the next one.
+  send_buffer_response(status, answers_head_ ? std::string{} : std::string{body},
+                       keep_alive, "text/plain", "", body.size());
 }
 
 void ServerConnection::send_buffer_response(http::status status, std::string body,
@@ -3335,10 +3480,13 @@ void ServerConnection::send_buffer_response(http::status status, std::string bod
         self->outgoing_.reset();
         self->outgoing_file_serializer_.reset();
         self->outgoing_file_.reset();
-        if (ec || !continue_reading) {
-          self->close();
-        } else {
+        if (!ec && continue_reading) {
           self->read_next();
+        } else if (!ec && !self->shutting_down_ && self->parser_.has_value() &&
+                   !self->parser_->is_done()) {
+          self->drain_and_close();
+        } else {
+          self->close();
         }
       });
   if (tls_stream_.has_value()) {
@@ -4152,7 +4300,8 @@ void H2Driver::on_request_headers(std::int32_t stream_id, std::string method,
   stream.target = std::move(target);
   stream.headers = std::move(headers);
   stream.end_stream_seen = end_stream;
-  for (const auto &[name, value] : stream.headers) {
+  for (auto &[name, value] : stream.headers) {
+    value = header_text(value);
     stream.header_bytes += name.size() + value.size();
   }
   // The connection metadata bound is HARD inside a single receive(): one
@@ -4259,6 +4408,10 @@ void H2Driver::admit_stream(std::int32_t stream_id) {
     return;
   }
   stream.admission_in_flight = false;
+  if (!is_utf8(stream.target) || !is_utf8(stream.decoded_path)) {
+    respond_transport(stream_id, 400, target_not_utf8);
+    return;
+  }
   const std::shared_ptr<WebServerRuntime> runtime = stream.matched.runtime;
   // Header admission mirrors h1: the header block plus envelope overhead
   // reserves before any DATA window is released; the body then grows the
@@ -4373,7 +4526,8 @@ void H2Driver::on_request_trailers(std::int32_t stream_id,
     return;
   }
   std::size_t bytes = 0;
-  for (const auto &[name, value] : trailers) {
+  for (auto &[name, value] : trailers) {
+    value = header_text(value);
     bytes += name.size() + value.size();
   }
   // The hard per-receive metadata bound applies to trailer blocks exactly
@@ -4582,6 +4736,9 @@ void H2Driver::respond_transport(std::int32_t stream_id, int status,
   // Transport answers obey the same outbound budgets as graph responses:
   // a slow peer accumulating error responses is reset instead of growing
   // buffered metadata past the configured bounds (review P1).
+  if (found != streams_.end() && found->second.method == HttpMethod::Head) {
+    body = {};
+  }
   const std::size_t weight = body.size() + 256;
   if (outstanding_response_bytes_ + weight >
           static_cast<std::size_t>(config_->outbound_byte_limit) ||
@@ -4852,7 +5009,7 @@ Value H2Driver::peer_value(const WebBindings &b) {
   Str subject{};
   SSL *ssl = stream_.native_handle();
   if (const char *name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name)) {
-    sni = Str{name};
+    sni = Str{header_text(name)};
   }
   if (X509 *cert = SSL_get_peer_certificate(ssl)) {
     char buffer[512];

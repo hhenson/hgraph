@@ -261,7 +261,10 @@ argument** to every slot. Groups of slots:
    parity: a field that holds no value is written ``<null>`` by the borrowed
    formatter and ``<unset>`` by the value-layer one, so a partly populated
    bundle can read differently after detachment. A *named* bundle scalar keeps
-   its type name, ``Pair(a=1, b='x')``.
+   its type name, ``Pair(a=1, b='x')``. A closed-union value, inline or pooled,
+   is written as its active leaf writes itself, so a ``Leaf`` held in a
+   ``tuple[Base, ...]`` reads ``Leaf(x=1)`` as it does on its own
+   (hgraph#2288).
 
 .. admonition:: Recorded exceptions (audit 2026-08-16, accepted)
 

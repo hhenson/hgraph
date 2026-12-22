@@ -60,6 +60,14 @@ namespace hgraph
         std::vector<Entry> entries{};
     };
 
+    /**
+     * The registry name of a Bundle: ``namespace::local``, or the bare local
+     * name in the empty namespace. Every C++ layer that writes or compares a
+     * Bundle name or generic origin takes it from here (hgraph#2286).
+     */
+    [[nodiscard]] HGRAPH_EXPORT std::string qualified_bundle_name(std::string_view bundle_namespace,
+                                                                  std::string_view local_name);
+
     struct RecursiveBundleFieldDefinition
     {
         std::string name{};

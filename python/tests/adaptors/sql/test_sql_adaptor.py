@@ -1,8 +1,9 @@
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
 import pyarrow as pa
+import pytest
 from frozendict import frozendict
 
 import hgraph as hg
@@ -10,6 +11,7 @@ from hgraph.adaptors.data_catalogue import (
     DataCatalogue, DataCatalogueEntry, DataEnvironment, DataEnvironmentEntry,
     Scope, subscribe, subscribe_adaptor_impl,
 )
+from hgraph.adaptors.data_catalogue.data_scopes import StringScope
 from hgraph.adaptors.data_catalogue.publish import publish, publish_adaptor_impl
 from hgraph.adaptors.sql import (
     BatchSqlDataSource,
@@ -23,6 +25,7 @@ from hgraph.adaptors.sql import (
     sql_write_adaptor,
     sql_write_adaptor_impl,
 )
+from hgraph.adaptors.sql.sql_adaptor_batch import render_batch_query
 from hgraph.adaptors.sql.sql_connection import parse_connection_params
 from hgraph.adaptors.sql.sql_publisher import SqlDataSink
 from hgraph.adaptors.sql.sql_subscriber import SqlDataSource
@@ -294,6 +297,64 @@ def test_catalogue_publish_routes_to_sql_write_adaptor(tmp_path):
         assert connection.execute("select name, value from rows").fetchall() == [("a", 1)]
 
 
+@dataclass(frozen=True)
+class _Region(StringScope):
+    value: str = ""
+
+    def default(self):
+        return self.value
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("order", [("trades", "quotes"), ("quotes", "trades")])
+def test_catalogue_publish_writes_each_dataset_with_its_own_scope(
+    monkeypatch, tmp_path, order,
+):
+    database = tmp_path / "catalogue.sqlite"
+    frame = pa.table({"name": ["n"], "value": [1]})
+    get_entries = DataCatalogue.get_entries_for_store_type
+    # The catalogue returns a set: fix the order the cases are built in.
+    monkeypatch.setattr(
+        DataCatalogue, "get_entries_for_store_type",
+        lambda self, schema, store_type: sorted(
+            get_entries(self, schema, store_type),
+            key=lambda entry: order.index(entry.dataset)))
+    replied = set()
+
+    @hg.sink_node
+    def stop(dataset: str, response: hg.TSB[hg.stream.Stream[hg.stream.Data[datetime]]],
+             engine: hg.EvaluationEngineApi = None):
+        # A failed write is final: report it rather than wait for its reply.
+        if response.status.value in (StreamStatus.ERROR, StreamStatus.FATAL):
+            raise RuntimeError(f"{dataset}: {response.status_msg.value}")
+        if response.status.value is StreamStatus.OK:
+            replied.add(dataset)
+            if len(replied) == 2:
+                engine.request_engine_stop()
+
+    @hg.graph
+    def app():
+        hg.register_adaptor("data-catalogue-publish", publish_adaptor_impl)
+        hg.register_adaptor("database", sql_write_adaptor_impl)
+        hg.register_adaptor(f"sqlite:///{database}", sql_write_adaptor_raw_impl)
+        data = hg.const(frame, tp=hg.TS[hg.Frame[_Row]])
+        for dataset in ("trades", "quotes"):
+            stop(dataset, publish[_Row](dataset, data))
+
+    with hg.GlobalContext(hg.GlobalState()):
+        with DataCatalogue() as catalogue, _environment(database):
+            for dataset in ("trades", "quotes"):
+                catalogue.add_entry(DataCatalogueEntry[SqlDataSink](
+                    _Row, dataset, frozendict(region=_Region(dataset)),
+                    SqlDataSink("database", dataset, mode=SQLWriteMode.OVERWRITE)))
+            hg.run_graph(app, run_mode=hg.EvaluationMode.REAL_TIME)
+
+    with sqlite3.connect(database) as connection:
+        for dataset in ("trades", "quotes"):
+            assert connection.execute(f"select * from {dataset}").fetchall() == [
+                ("n", 1, dataset)]
+
+
 def test_sql_batch_adaptor_coalesces_and_filters_requests(tmp_path):
     database = tmp_path / "batch.sqlite"
     with sqlite3.connect(database) as connection:
@@ -343,6 +404,209 @@ def test_sql_batch_adaptor_coalesces_and_filters_requests(tmp_path):
         "A": [{"symbol": "A", "value": 1}],
         "B": [{"symbol": "B", "value": 2}],
     }
+
+
+class _MinimumScope(Scope):
+    def __init__(self, default=0, factor=1):
+        self._default = default
+        self._factor = factor
+
+    def in_scope(self, value):
+        return isinstance(value, int)
+
+    def adjust(self, value):
+        return value if self._factor == 1 else value * self._factor
+
+    def default(self):
+        return self._default
+
+
+_SYMBOL = _SymbolSequenceScope()
+_MINIMUM_SCOPE = frozendict({"symbol": _SYMBOL, "minimum": _MinimumScope()})
+_MINIMUM_SOURCE = BatchSqlDataSource(
+    source_path="database",
+    name="rows",
+    query="select symbol, value from rows "
+          "where symbol in ({symbol}) and value >= {minimum} order by value",
+    filters={"symbol": "symbol = '{0}'"},
+)
+
+
+@pytest.mark.integration
+def test_sql_batch_adaptor_keeps_unfiltered_options_apart(tmp_path):
+    """Only a filter can split a shared query, so other values must agree."""
+    database = tmp_path / "batch-options.sqlite"
+    with sqlite3.connect(database) as connection:
+        connection.execute("create table rows (symbol text, value integer)")
+        connection.executemany(
+            "insert into rows values (?, ?)",
+            [("A", 1), ("A", 100), ("B", 2), ("B", 200)])
+
+    default_100 = frozendict({"symbol": _SYMBOL, "minimum": _MinimumScope(100)})
+    hundreds = frozendict({"symbol": _SYMBOL, "minimum": _MinimumScope(factor=100)})
+    # Each pair has its own data source; its two requests arrive together.
+    requests = {
+        ("values", "A"): (_MINIMUM_SCOPE, {"symbol": "A", "minimum": 100}),
+        ("values", "B"): (_MINIMUM_SCOPE, {"symbol": "B", "minimum": 0}),
+        ("default", "A"): (_MINIMUM_SCOPE, {"symbol": "A"}),
+        ("default", "B"): (_MINIMUM_SCOPE, {"symbol": "B", "minimum": 100}),
+        ("scope default", "A"): (_MINIMUM_SCOPE, {"symbol": "A"}),
+        ("scope default", "B"): (default_100, {"symbol": "B"}),
+        ("scope adjust", "A"): (_MINIMUM_SCOPE, {"symbol": "A", "minimum": 1}),
+        ("scope adjust", "B"): (hundreds, {"symbol": "B", "minimum": 1}),
+    }
+    captured = {}
+
+    @hg.sink_node
+    def capture(
+        name: tuple[str, ...],
+        response: hg.TSB[hg.stream.Stream[hg.stream.Data[hg.Frame[_BatchRow]]]],
+        engine: hg.EvaluationEngineApi = None,
+    ):
+        # A failed query is final: report it rather than wait for its rows.
+        if response.status.value in (StreamStatus.ERROR, StreamStatus.FATAL):
+            raise RuntimeError(f"{name}: {response.status_msg.value}")
+        if response.status.value is StreamStatus.OK:
+            captured[name] = [
+                row["value"] for row in response["values"].value.to_pylist()]
+            if len(captured) == len(requests):
+                engine.request_engine_stop()
+
+    @hg.graph
+    def app():
+        hg.register_adaptor(
+            "database", sql_adaptor_batch_impl,
+            batch_period=timedelta(milliseconds=10))
+        hg.register_adaptor(
+            f"sqlite:///{database}", sql_read_adaptor_raw_impl)
+        for name, (scope, options) in requests.items():
+            source = replace(_MINIMUM_SOURCE, name=name[0])
+            capture(name, sql_adaptor_batch[_BatchRow](
+                source, scope, options, path="database"))
+
+    with hg.GlobalContext(hg.GlobalState()):
+        with _environment(database):
+            hg.run_graph(app, run_mode=hg.EvaluationMode.REAL_TIME)
+
+    assert captured == {
+        ("values", "A"): [100],
+        ("values", "B"): [2, 200],
+        ("default", "A"): [1, 100],
+        ("default", "B"): [200],
+        ("scope default", "A"): [1, 100],
+        ("scope default", "B"): [200],
+        ("scope adjust", "A"): [1, 100],
+        ("scope adjust", "B"): [200],
+    }
+
+
+def _render_batch(scopes, options):
+    return hg.eval_node(render_batch_query, [_MINIMUM_SOURCE], scopes, options)
+
+
+def _batch_query(symbols, minimum):
+    return _MINIMUM_SOURCE.render(symbol=symbols, minimum=minimum)
+
+
+@pytest.mark.parametrize("requests, queries", [
+    # Equal values still share one query, whoever supplies them.
+    ({1: {"symbol": "A", "minimum": 5}, 2: {"symbol": "B", "minimum": 5}},
+     {(1, 2): ("'A', 'B'", 5)}),
+    ({1: {"symbol": "A"}, 2: {"symbol": "B"}, 3: {"symbol": "C", "minimum": 0}},
+     {(1, 2, 3): ("'A', 'B', 'C'", 0)}),
+    ({1: {"symbol": "A", "minimum": 5}, 2: {"symbol": "B", "minimum": 6},
+      3: {"symbol": "C", "minimum": 5}},
+     {(1, 3): ("'A', 'C'", 5), (2,): ("'B'", 6)}),
+    # Equal in Python, but not in the text of the query.
+    ({1: {"symbol": "A", "minimum": 1}, 2: {"symbol": "B", "minimum": True}},
+     {(1,): ("'A'", 1), (2,): ("'B'", True)}),
+])
+def test_batch_sql_requests_share_a_query_only_with_equal_values(requests, queries):
+    out = _render_batch(
+        [frozendict({key: _MINIMUM_SCOPE for key in requests})],
+        [frozendict({key: frozendict(value) for key, value in requests.items()})])
+
+    assert dict(out[0]) == {
+        keys: _batch_query(*values) for keys, values in queries.items()}
+
+
+def _render_with_asof(query, *values, source_type=BatchSqlDataSource):
+    """The query of each group of requests that differ in ``asof`` alone."""
+    source = source_type(
+        source_path="database", name="rows", query=query,
+        filters={"symbol": "symbol = '{0}'"})
+    scopes = {
+        key: frozendict({"symbol": _SYMBOL, "asof": _MinimumScope(value)})
+        for key, value in enumerate(values, 1)}
+    out = hg.eval_node(
+        render_batch_query, [source], [frozendict(scopes)],
+        [frozendict({key: frozendict({"symbol": "A"}) for key in scopes})])
+    return dict(out[0])
+
+
+def test_batch_sql_requests_share_a_query_only_with_equal_text():
+    """The query, not ``str``, decides what of a value the database sees."""
+    a, b = (datetime(2026, 1, 1, tzinfo=timezone(timedelta(0), name))
+            for name in ("A", "B"))
+    assert (a, str(a)) == (b, str(b))
+
+    assert _render_with_asof("select '{asof:%Z}' where {symbol}", a, b) == {
+        (1,): "select 'A' where 'A'", (2,): "select 'B' where 'A'"}
+    assert _render_with_asof("select '{asof.tzinfo!s}' where {symbol}", a, b) == {
+        (1,): "select 'A' where 'A'", (2,): "select 'B' where 'A'"}
+    # What the query leaves out cannot tell the requests apart.
+    later = a + timedelta(hours=1)
+    assert _render_with_asof("select '{asof:%Y}' where {symbol}", a, later) == {
+        (1, 2): "select '2026' where 'A', 'A'"}
+
+
+def test_batch_sql_requests_that_cannot_be_compared_have_their_own_query():
+    class Custom(BatchSqlDataSource):
+        def render(self, **options):
+            return "custom " + super().render(**options)
+
+    assert _render_with_asof("select {asof} {symbol}", 1, 1, source_type=Custom) == {
+        (1,): "custom select 1 'A'", (2,): "custom select 1 'A'"}
+    # The format comes from an option in ``filters``, the value from another.
+    day = datetime(2026, 1, 1)
+    assert _render_with_asof("select {asof:{symbol}}", day, day).keys() == {(1,), (2,)}
+
+
+def test_batch_sql_query_is_the_text_the_requests_were_compared_by():
+    """A value whose text changes is formatted once, as ``render`` would."""
+    class Named:
+        def __init__(self, *names):
+            self.names = iter(names)
+
+        def __format__(self, spec):
+            return next(self.names)
+
+        @property
+        def next(self):
+            return next(self.names)
+
+    for field in ("{asof}", "{asof.next}"):
+        query = f"select '{field}' {{{{x}}}} where {{symbol}}"
+        assert _render_with_asof(query, Named("A", "B")) == {
+            (1,): "select 'A' {x} where 'A'"}
+        assert _render_with_asof(query, Named("A", "B"), Named("A", "C")) == {
+            (1, 2): "select 'A' {x} where 'A', 'A'"}
+        assert _render_with_asof(query, Named("A", "B"), Named("B", "A")) == {
+            (1,): "select 'A' {x} where 'A'", (2,): "select 'B' {x} where 'A'"}
+
+
+def test_batch_sql_request_waits_for_its_own_scope():
+    options = frozendict({1: frozendict({"symbol": "A", "minimum": 5}),
+                          2: frozendict({"symbol": "B", "minimum": 5})})
+
+    out = _render_batch(
+        [frozendict({1: _MINIMUM_SCOPE}), frozendict({2: _MINIMUM_SCOPE})],
+        [options, None])
+
+    assert [dict(tick) for tick in out] == [
+        {(1,): _batch_query("'A'", 5)},
+        {(2,): _batch_query("'B'", 5)},
+    ]
 
 
 def test_catalogue_subscribe_routes_batch_sql_source(tmp_path):

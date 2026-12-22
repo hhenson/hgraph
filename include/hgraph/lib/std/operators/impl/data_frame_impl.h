@@ -138,7 +138,7 @@ namespace hgraph::stdlib
         void eval_group_by(const GroupByPlan &plan, const TSInputView &ts, const TSOutputView &out);
 
         [[nodiscard]] Frame sort_frame(const Frame &frame, std::string_view by, bool descending);
-        [[nodiscard]] Frame concat_frames(const Frame &lhs, const Frame &rhs);
+        [[nodiscard]] Frame concat_frames(const Frame &lhs, const Frame &rhs, const ValueTypeMetaData *row);
         [[nodiscard]] const ValueTypeMetaData *resolve_join_row(
             const TSValueTypeMetaData *lhs, const TSValueTypeMetaData *rhs,
             const ValueView &on, std::string_view how, std::string_view suffix);
@@ -328,17 +328,19 @@ namespace hgraph::stdlib
                         "from_data_frame_batches: a new batch arrived before "
                         "the previous batch was consumed");
                 }
-                delete active;
-                active = nullptr;
             }
 
+            // Loading throws on a bad batch. State keeps owning the consumed
+            // plan until its replacement exists, so stop frees it only once.
             const Frame &frame = frames.value();
+            data_frame_detail::FromFramePlan *next = nullptr;
             data_frame_detail::load_from_frame(
                 frame, dt_col.value(), key_col.value(), value_col.value(),
-                offset.value(), now, static_cast<const TSOutputView &>(out), active);
-            state.set(FromDataFrameBatchesState{active});
+                offset.value(), now, static_cast<const TSOutputView &>(out), next);
+            state.set(FromDataFrameBatchesState{next});
+            delete active;
             data_frame_detail::eval_from_frame(
-                *active, now, sched, static_cast<const TSOutputView &>(out));
+                *next, now, sched, static_cast<const TSOutputView &>(out));
         }
 
         static void stop(State<FromDataFrameBatchesState> state)
@@ -533,7 +535,7 @@ namespace hgraph::stdlib
         }
     };
 
-    /** Arrow-native zero-copy row concatenation for schema-identical frames. */
+    /** Arrow-native row concatenation; zero-copy when the Arrow types agree. */
     struct concat_frame_impl
     {
         static constexpr auto name = "concat_frame";
@@ -542,7 +544,8 @@ namespace hgraph::stdlib
                          In<"ts2", TS<FrameOf<ScalarVar<"R">>>> ts2,
                          Out<TS<FrameOf<ScalarVar<"R">>>> out)
         {
-            out.set(data_frame_detail::concat_frames(ts1.value(), ts2.value()));
+            out.set(data_frame_detail::concat_frames(
+                ts1.value(), ts2.value(), ts1.base().schema()->value_schema->element_type));
         }
     };
 
@@ -758,7 +761,7 @@ namespace hgraph::stdlib
         }
 
         static void eval(In<"ts", TS<FrameOf<ScalarVar<"R">>>> ts,
-                         In<"columns", TsVar<"C">> columns,
+                         In<"columns", TsVar<"C">, InputValidity::AllValid> columns,
                          Out<TS<FrameOf<ScalarVar<"O">>>> out)
         {
             auto &erased = const_cast<TSInputView &>(columns.base());
@@ -788,7 +791,8 @@ namespace hgraph::stdlib
                          In<"ts2", TS<FrameOf<ScalarVar<"R">, ScalarVar<"M">>>> ts2,
                          Out<TS<FrameOf<ScalarVar<"R">, ScalarVar<"M">>>> out)
         {
-            out.set(data_frame_detail::concat_frames(ts1.value(), ts2.value()));
+            out.set(data_frame_detail::concat_frames(
+                ts1.value(), ts2.value(), ts1.base().schema()->value_schema->element_type));
         }
     };
 
@@ -856,7 +860,7 @@ namespace hgraph::stdlib
                    columns->kind == TSTypeKind::TSB;
         }
         static void eval(In<"ts", TS<FrameOf<ScalarVar<"R">, ScalarVar<"M">>>> ts,
-                         In<"columns", TsVar<"C">> columns,
+                         In<"columns", TsVar<"C">, InputValidity::AllValid> columns,
                          Out<TS<FrameOf<ScalarVar<"O">, ScalarVar<"M">>>> out)
         {
             auto &erased = const_cast<TSInputView &>(columns.base());

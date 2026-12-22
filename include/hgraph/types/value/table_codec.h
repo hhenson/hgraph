@@ -195,6 +195,13 @@ namespace hgraph
                                                      const arrow::Array &array,
                                                      const arrow::Schema &schema, std::int64_t row);
 
+    /**
+     * The time at ``row`` of a recording's time column, found by name. A null
+     * is an error: a row with no time has no place in a recording.
+     */
+    [[nodiscard]] HGRAPH_EXPORT DateTime frame_time(const Frame &frame, std::string_view column,
+                                                    std::int64_t row);
+
     /** The ``date_key`` (value-time) column entry for ``row``. */
     [[nodiscard]] HGRAPH_EXPORT DateTime frame_value_time(const TableConverter &converter, const Frame &frame,
                                                           std::int64_t row);
@@ -241,6 +248,15 @@ namespace hgraph
                                                     const ValueTypeMetaData *element);
 
     /**
+     * The inverse of ``frame_column``: a Series' array as a column of a frame
+     * with ``schema``. A version-2 frame stores an Instant as UTC, so a
+     * timezone-free Instant Series (the form Python presents) gains the
+     * timezone it denotes. Every other array is returned unchanged.
+     */
+    [[nodiscard]] HGRAPH_EXPORT std::shared_ptr<arrow::Array> series_column(
+        const Series &series, const ValueTypeMetaData *element, const arrow::Schema &schema);
+
+    /**
      * Read one typed scalar from an Arrow array. An Arrow null yields an
      * empty ``Value``. The array's physical type is validated against
      * ``leaf`` before the value is decoded.
@@ -261,6 +277,14 @@ namespace hgraph
         const ValueView &value, const ValueTypeMetaData *leaf,
         const std::shared_ptr<arrow::DataType> &physical_type,
         const arrow::Schema *schema = nullptr);
+
+    /**
+     * ``frame`` with each column's chunks joined, or ``frame`` itself when
+     * no column has more than one. A loop over rows calls this once first:
+     * the cell readers below walk a column's chunks to find a row, so a frame
+     * of many chunks would otherwise cost rows times chunks.
+     */
+    [[nodiscard]] HGRAPH_EXPORT Frame contiguous_frame(const Frame &frame);
 
     /**
      * Read one cell by column NAME at ``row``, typed by ``leaf`` (an atomic
@@ -287,6 +311,15 @@ namespace hgraph
     /** Rename columns per (from, to) pairs (convert frame->frame mapping). */
     [[nodiscard]] HGRAPH_EXPORT Frame frame_rename_columns(
         const Frame &frame, std::span<const std::pair<std::string, std::string>> renames);
+
+    /**
+     * ``frame`` as the fields of ``row``, in order, each in the Arrow type
+     * this codec writes for it. It accepts the types the cell readers accept
+     * and throws for any other, for a missing column, and for a value that
+     * does not fit. A column already in that type is not copied.
+     */
+    [[nodiscard]] HGRAPH_EXPORT Frame frame_in_codec_types(const Frame &frame,
+                                                           const ValueTypeMetaData *row);
 }  // namespace hgraph
 
 #endif  // HGRAPH_TYPES_VALUE_TABLE_CODEC_H

@@ -36,6 +36,113 @@ namespace hgraph::python_bridge
             return size == unbounded_tsl_size ? -1 : static_cast<std::int64_t>(size);
         }
 
+        /** Whether the bundle ``meta`` is, or refers to, is observed under a
+            generated name. ``dereference`` names the values of ``X`` ``X_deref``
+            when ``X`` has reference fields; a port can carry either schema. */
+        bool loses_bundle_name(const TSValueTypeMetaData *meta)
+        {
+            while (meta != nullptr && meta->kind == TSTypeKind::REF) { meta = meta->referenced_ts(); }
+            if (meta == nullptr || meta->kind != TSTypeKind::TSB) { return false; }
+            if (TypeRegistry::contains_ref(meta)) { return true; }
+            constexpr std::string_view suffix{"_deref"};
+            const std::string_view     name = meta->is_named_tsb() ? meta->bundle_name() : "";
+            if (!name.ends_with(suffix)) { return false; }
+            auto       &registry = TypeRegistry::instance();
+            const auto *source   = registry.named_tsb(name.substr(0, name.size() - suffix.size()));
+            return source != nullptr && source != meta && registry.dereference(source) == meta;
+        }
+
+        /** ``pattern`` with a variable of its own at each ``object``, at any
+            depth, or nothing when it has none. Everything else about the type
+            stays: the length of a fixed tuple, the shape of an array, and the
+            variables the annotation declares. */
+        std::optional<ScalarPattern> accept_object(const ScalarPattern &pattern, const std::string &prefix,
+                                                   std::size_t &sites)
+        {
+            const auto child = [&](const ValueTypeMetaData *meta) {
+                return ScalarPattern::concrete(value_schema_without_storage(meta));
+            };
+            ScalarPattern open = pattern;
+            if (pattern.kind == ScalarPattern::Kind::Concrete)
+            {
+                const auto *meta = value_schema_without_storage(pattern.meta);
+                if (meta == nullptr) { return std::nullopt; }
+                if (meta == TypeRegistry::instance().any())
+                {
+                    return ScalarPattern::var(prefix + '_' + std::to_string(sites++));
+                }
+                switch (meta->value_kind())
+                {
+                    case ValueTypeKind::List:
+                        if (TypeRegistry::is_array(meta))
+                        {
+                            std::vector<DimensionPattern> shape;
+                            for (const auto size : TypeRegistry::array_dimensions(meta))
+                            {
+                                shape.push_back(DimensionPattern::fixed(size));
+                            }
+                            open = ScalarPattern::array(child(TypeRegistry::array_element(meta)), std::move(shape));
+                        }
+                        else if (!meta->is_variadic_tuple())
+                        {
+                            open = ScalarPattern::list(child(meta->element_type),
+                                                       meta->is_fixed_size() ? std::optional{meta->fixed_size}
+                                                                             : std::nullopt);
+                        }
+                        else if (value_schema_without_storage(meta->element_type) == TypeRegistry::instance().any())
+                        {
+                            // The elements of a fixed tuple need not share a
+                            // type to be objects.
+                            open             = ScalarPattern::unknown_tuple();
+                            open.tuples_only = true;
+                            return open;
+                        }
+                        else
+                        {
+                            open             = ScalarPattern::homogeneous_tuple(child(meta->element_type));
+                            open.tuples_only = true;
+                        }
+                        break;
+                    case ValueTypeKind::Tuple: {
+                        std::vector<ScalarPattern> elements;
+                        for (std::size_t index = 0; index < meta->field_count; ++index)
+                        {
+                            elements.push_back(child(meta->fields[index].type));
+                        }
+                        open = ScalarPattern::fixed_tuple(std::move(elements));
+                        break;
+                    }
+                    case ValueTypeKind::Set: open = ScalarPattern::set(child(meta->element_type)); break;
+                    case ValueTypeKind::Map:
+                        open = ScalarPattern::map(child(meta->key_type), child(meta->element_type));
+                        break;
+                    default: return std::nullopt;
+                }
+            }
+            else if (pattern.kind == ScalarPattern::Kind::Bundle || pattern.kind == ScalarPattern::Kind::Frame)
+            {
+                return std::nullopt;  // compared by its declared fields
+            }
+            bool found = false;
+            for (auto &element : open.children)
+            {
+                if (auto accepted = accept_object(element, prefix, sites))
+                {
+                    element = std::move(*accepted);
+                    found   = true;
+                }
+            }
+            return found ? std::optional{std::move(open)} : std::nullopt;
+        }
+
+        /** Whether an input declared ``pattern`` can be handed a reference. */
+        bool observes_reference(const TypePattern &pattern)
+        {
+            return pattern.kind == TypePattern::Kind::REF ||
+                   (pattern.kind == TypePattern::Kind::Concrete && TypeRegistry::contains_ref(pattern.meta)) ||
+                   std::ranges::any_of(pattern.children, observes_reference);
+        }
+
         /** A Python pattern as the carried pattern of a ``TypeArg`` parameter:
             a ``TypePattern`` (time-series form), a ``ScalarPattern`` (scalar
             form) or a ``SizePattern`` (size form). */
@@ -319,36 +426,36 @@ namespace hgraph::python_bridge
         .def("__eq__", [](const CivilDateTime &self,
                           const CivilDateTime &other) {
             return self == other;
-        })
+        }, nb::is_operator())
         .def("__lt__", [](const CivilDateTime &self,
                           const CivilDateTime &other) {
             return self < other;
-        })
+        }, nb::is_operator())
         .def("__le__", [](const CivilDateTime &self,
                           const CivilDateTime &other) {
             return self <= other;
-        })
+        }, nb::is_operator())
         .def("__add__", [](CivilDateTime self, Duration delta) {
             return checked_add(self, delta);
-        })
+        }, nb::is_operator())
         .def("__add__", [](CivilDateTime self, Period period) {
             return apply_period(self, period);
-        })
+        }, nb::is_operator())
         .def("__radd__", [](CivilDateTime self, Duration delta) {
             return checked_add(self, delta);
-        })
+        }, nb::is_operator())
         .def("__radd__", [](CivilDateTime self, Period period) {
             return apply_period(self, period);
-        })
+        }, nb::is_operator())
         .def("__sub__", [](CivilDateTime self, Duration delta) {
             return checked_subtract(self, delta);
-        })
+        }, nb::is_operator())
         .def("__sub__", [](CivilDateTime self, Period period) {
             return apply_period(self, checked_negate(period));
-        })
+        }, nb::is_operator())
         .def("__sub__", [](CivilDateTime self, CivilDateTime other) {
             return checked_subtract(self, other);
-        })
+        }, nb::is_operator())
         .def("__hash__", [](const CivilDateTime &self) {
             return std::hash<CivilDateTime>{}(self);
         })
@@ -356,6 +463,22 @@ namespace hgraph::python_bridge
             return "CivilDateTime('" +
                    format_civil_datetime(self) + "')";
         });
+
+    // The date a Period is applied to. A ``datetime`` is an Instant, which
+    // takes no Period; any other operand is left to its own operators.
+    static constexpr auto civil_date_operand = [](nb::handle value,
+                                                  const char *refusal) {
+        const nb::module_ types = nb::module_::import_("datetime");
+        if (nb::isinstance(value, types.attr("datetime")))
+        {
+            throw nb::type_error(refusal);
+        }
+        if (!nb::isinstance(value, types.attr("date")))
+        {
+            throw nb::next_overload();
+        }
+        return nb::cast<CivilDate>(value);
+    };
 
     nb::class_<Period>(
         m, "Period",
@@ -372,52 +495,43 @@ namespace hgraph::python_bridge
         .def_prop_ro("days", &Period::days)
         .def("__add__", [](Period self, Period other) {
             return checked_add(self, other);
-        })
+        }, nb::is_operator())
+        .def("__add__", [](Period self, nb::handle value) {
+            return apply_period(
+                civil_date_operand(value, "Period cannot be added to an Instant"),
+                self);
+        }, nb::is_operator())
         .def("__sub__", [](Period self, Period other) {
             return checked_subtract(self, other);
-        })
+        }, nb::is_operator())
         .def("__neg__", [](Period self) {
             return checked_negate(self);
         })
         .def("__mul__", [](Period self, std::int64_t factor) {
             return checked_multiply(self, factor);
-        })
+        }, nb::is_operator())
         .def("__rmul__", [](Period self, std::int64_t factor) {
             return checked_multiply(self, factor);
-        })
+        }, nb::is_operator())
         .def("__radd__", [](Period self, nb::handle value) {
-            const nb::object datetime_type =
-                nb::module_::import_("datetime").attr("datetime");
-            if (nb::isinstance(value, datetime_type))
-            {
-                throw nb::type_error(
-                    "Period cannot be added to an Instant");
-            }
             return apply_period(
-                nb::cast<CivilDate>(value),
+                civil_date_operand(value, "Period cannot be added to an Instant"),
                 self);
-        })
+        }, nb::is_operator())
         .def("__radd__", [](Period self, CivilDateTime value) {
             return apply_period(value, self);
-        })
+        }, nb::is_operator())
         .def("__rsub__", [](Period self, nb::handle value) {
-            const nb::object datetime_type =
-                nb::module_::import_("datetime").attr("datetime");
-            if (nb::isinstance(value, datetime_type))
-            {
-                throw nb::type_error(
-                    "Period cannot be subtracted from an Instant");
-            }
             return apply_period(
-                nb::cast<CivilDate>(value),
+                civil_date_operand(value, "Period cannot be subtracted from an Instant"),
                 checked_negate(self));
-        })
+        }, nb::is_operator())
         .def("__rsub__", [](Period self, CivilDateTime value) {
             return apply_period(value, checked_negate(self));
-        })
+        }, nb::is_operator())
         .def("__eq__", [](const Period &self, const Period &other) {
             return self == other;
-        })
+        }, nb::is_operator())
         .def("__hash__", [](const Period &self) {
             return std::hash<Period>{}(self);
         })
@@ -456,7 +570,7 @@ namespace hgraph::python_bridge
         })
         .def("__eq__", [](const ZoneId &self, const ZoneId &other) {
             return self == other;
-        })
+        }, nb::is_operator())
         .def("__hash__", [](const ZoneId &self) {
             return std::hash<ZoneId>{}(self);
         });
@@ -467,7 +581,7 @@ namespace hgraph::python_bridge
         }, nb::arg("time"), nb::arg("zone"))
         .def_prop_ro("time", [](const ZonedTime &self) { return python_conversion_traits<CivilTime>::to_python(self.time()); })
         .def_prop_ro("zone", &ZonedTime::zone)
-        .def("__eq__", [](const ZonedTime &self, const ZonedTime &other) { return self == other; })
+        .def("__eq__", [](const ZonedTime &self, const ZonedTime &other) { return self == other; }, nb::is_operator())
         .def("__hash__", [](const ZonedTime &self) { return std::hash<ZonedTime>{}(self); })
         .def("__repr__", [](const ZonedTime &self) { return "ZonedTime('" + format_zoned_time(self) + "')"; });
 
@@ -486,7 +600,7 @@ namespace hgraph::python_bridge
         .def("__eq__", [](const ZonedDateTime &self,
                           const ZonedDateTime &other) {
             return self == other;
-        })
+        }, nb::is_operator())
         .def("__hash__", [](const ZonedDateTime &self) {
             return std::hash<ZonedDateTime>{}(self);
         })
@@ -575,7 +689,7 @@ namespace hgraph::python_bridge
                  "Return the normalized union of both ranges.")
             .def("__eq__", [](const Range &self, const Range &other) {
                 return self == other;
-            })
+            }, nb::is_operator())
             .def("__hash__", [](const Range &self) {
                 return std::hash<Range>{}(self);
             })
@@ -640,7 +754,7 @@ namespace hgraph::python_bridge
             .def("__eq__", [](const RangeSet &self,
                               const RangeSet &other) {
                 return self == other;
-            })
+            }, nb::is_operator())
             .def("__hash__", [](const RangeSet &self) {
                 return std::hash<RangeSet>{}(self);
             });
@@ -1099,6 +1213,10 @@ namespace hgraph::python_bridge
         "True when a time-series type declares a reference at any level: the declaration asks for "
         "references, so its ports are bound as supplied (RFC 0036).");
     m.def(
+        "loses_bundle_name", [](PyTsType ts) { return loses_bundle_name(ts.meta); },
+        "True when a type is, or refers to, a bundle with reference fields: the schema a value consumer "
+        "observes there has a generated name, so only its fields can be compared.");
+    m.def(
         "value_ts", [](PyTsType ts) { return PyTsType{TypeRegistry::instance().dereference(ts.meta)}; },
         "The schema a value consumer observes for a time-series type: every reference followed (RFC 0036). "
         "ref_target is the same lookup asked of a reference explicitly.");
@@ -1239,6 +1357,8 @@ namespace hgraph::python_bridge
         const Value parsed = from_json_string(meta.meta, text);
         return python_bridge::value_to_py(parsed.view());
     });
+    m.def("json_depth_limit", &json_depth_limit);
+    m.def("set_json_depth_limit", &set_json_depth_limit, nb::arg("limit"));
     m.def("register_json_datetime_format", &register_json_datetime_format,
           nb::arg("format"), nb::arg("time_only") = false);
     // The value type a Python ``Enum`` class is known by: the one registered
@@ -1290,7 +1410,8 @@ namespace hgraph::python_bridge
         {
             nb::object member = nb::borrow<nb::object>(
                 python_members[nb::str(member_name.c_str())]);
-            to_python.emplace(value, std::move(member));
+            // A class declared again takes over the type, its members with it.
+            to_python.insert_or_assign(value, std::move(member));
             from_python.emplace(member_name, value);
         }
         python_bridge::enum_type_registry()[
@@ -1375,6 +1496,9 @@ namespace hgraph::python_bridge
     m.def("scalar_pattern_frame", [](PyScalarPattern schema) {
         return PyScalarPattern{ScalarPattern::frame(std::move(schema.pattern))};
     });
+    m.def("scalar_pattern_frame", [](PyScalarPattern schema, PyScalarPattern metadata) {
+        return PyScalarPattern{ScalarPattern::frame(std::move(schema.pattern), std::move(metadata.pattern))};
+    });
     m.def("scalar_pattern_array", [](PyScalarPattern element, nb::list dimensions) {
         std::vector<DimensionPattern> shape;
         shape.reserve(nb::len(dimensions));
@@ -1386,6 +1510,12 @@ namespace hgraph::python_bridge
         }
         return PyScalarPattern{ScalarPattern::array(std::move(element.pattern), std::move(shape))};
     });
+    m.def("scalar_pattern_accepting_object", [](PyScalarPattern pattern, const std::string &prefix) -> nb::object {
+        std::size_t sites = 0;
+        auto accepted = accept_object(pattern.pattern, prefix, sites);
+        return accepted ? nb::cast(PyScalarPattern{std::move(*accepted)}) : nb::none();
+    }, nb::arg("pattern"), nb::arg("prefix"),
+       "The pattern with a variable of its own, prefix_N, at each object; None when it has none.");
     m.def("scalar_pattern_bundle", [] {
         return PyScalarPattern{ScalarPattern::bundle()};
     });
@@ -1656,8 +1786,21 @@ namespace hgraph::python_bridge
         }
         return PyTypePattern{substitute_size_patterns(std::move(pattern.pattern), values)};
     });
+    m.def("type_pattern_substitute_ts", [](PyTypePattern pattern, nb::dict replacements) {
+        std::unordered_map<std::string, TypePattern> values;
+        values.reserve(nb::len(replacements));
+        for (auto [name, replacement] : replacements)
+        {
+            values.emplace(nb::cast<std::string>(name),
+                           nb::cast<PyTypePattern &>(replacement).pattern);
+        }
+        return PyTypePattern{substitute_ts_patterns(std::move(pattern.pattern), values)};
+    });
     m.def("type_pattern_ref", [](PyTypePattern target) {
         return PyTypePattern{TypePattern::ref(std::move(target.pattern))};
+    });
+    m.def("type_pattern_observes_reference", [](const PyTypePattern &pattern) {
+        return observes_reference(pattern.pattern);
     });
     m.def("type_pattern_signal", [] {
         return PyTypePattern{TypePattern::signal()};

@@ -5,7 +5,7 @@ from pathlib import Path
 
 EXTENSION_ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY_ROOT = EXTENSION_ROOT.parents[1]
-CORE_SDK_REQUIREMENT = "hgraph>=0.8.39"
+CORE_SDK_REQUIREMENT = "hgraph>=0.9.38"
 
 AUDIT_SPEC = importlib.util.spec_from_file_location(
     "hgraph_persistence_audit_distribution",

@@ -231,8 +231,11 @@ is ASSEMBLED or APPLIED honours the filter):
   direct children read UNSET when invalid.
 - ``apply_current_value`` over TSB and TSL: UNSET source children are
   skipped (the dense whole-plan fast path is gone for TSB).
-- Fixed-structured TSData whole-value copy/move: UNSET source fields
-  skip (with region-bitset marking on child writes).
+- TSB and TSL (fixed and growing) TSData whole-value copy/move: UNSET
+  source children skip, so the target keeps its value (with
+  region-bitset marking on fixed child writes).
+- ``TSDDataMutationView::copy_value_from``: an UNSET source entry keeps
+  its key, and the target child is invalidated (TS-19).
 - ``switch_`` mixed value/REF branches: value terminals forward into a
   dedicated value backing; the switch output publishes a peered
   reference to it; branch teardown publishes EMPTY and destroys the

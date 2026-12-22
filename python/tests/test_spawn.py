@@ -1,10 +1,12 @@
 """Process isolation and behavioral parity through the public spawn_ API."""
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import os
 from pathlib import Path
 import pickle
 import time
 import threading
+from typing import Optional
 
 import hgraph as hg
 import numpy as np
@@ -186,6 +188,16 @@ def test_pipeline_clears_held_scalar_before_combining_with_a_side_input(tmp_path
     # Only another publication on the cleared input permits the sum again.
     hg.eval_node(app, [10, -1, None, 20], [1, 2, 3, 4])
     assert trace.values() == [(hg.MIN_ST, 11, 11), (hg.MIN_ST + 3 * hg.MIN_TD, 24, 24)]
+
+
+def test_a_passive_input_still_reaches_the_stages(tmp_path):
+    # The owner forwards every tick; one it slept through would be lost (hgraph#2440).
+    trace = Trace(tmp_path / "trace")
+    @hg.graph
+    def app(value: hg.TS[int], side: hg.TS[int]) -> None:
+        hg.spawn_(hg.pipeline_([identity, hg.bind_(combine, side=hg.passive(side)), trace.stage()]), value)
+    hg.eval_node(app, [1, None, 3], [10, 20, None])
+    assert [v for _, v, _ in trace.values()] == [11, 21, 23]
 
 
 def test_external_binding_uses_historical_value_and_is_active(tmp_path):
@@ -501,3 +513,21 @@ def test_decode_budget_reaches_the_stage_process(tmp_path):
         hg.spawn_(trace.stage(), value, __max_decode_work__=1)
     with pytest.raises(RuntimeError, match="decode work limit exceeded"):
         hg.eval_node(app, [1])
+
+
+@dataclass
+class Linked(hg.CompoundScalar, namespace="tests.spawn"):
+    value: int
+    next: Optional["Linked"] = None
+
+
+def test_recursive_compound_scalar_reaches_the_stage(tmp_path):
+    trace = Trace(tmp_path / "trace")
+
+    @hg.graph
+    def app(value: hg.TS[Linked]) -> None:
+        hg.spawn_(trace.stage(), value)
+
+    source = Linked(1, Linked(2, Linked(3)))
+    hg.eval_node(app, [source])
+    assert [value for _, value, _ in trace.values()] == [source]

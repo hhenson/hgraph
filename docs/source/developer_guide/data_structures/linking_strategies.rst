@@ -209,19 +209,24 @@ unbind cleanup, and replay of active subscriptions after a rebind.
 The subscriber also observes every live forwarding output the current
 reference names, peered or inside a non-peered item, so a forwarding
 output that retargets re-applies the link without a new ``REF`` tick.
+Each position of the reference that names such an output has its own
+observer, so a notification re-applies that position only, from the
+current reference, and leaves the other observers alone. One tick of one
+output therefore costs the same however many outputs the reference names
+(hgraph#2357).
 Those outputs are owned elsewhere: a ``switch_`` branch, for example,
 invalidates its outputs when it retires the branch. Invalidation
 detaches the observer set before it calls ``source_invalidated``, so the
-subscriber drops the handle whose tracking record is invalidating then
+position's observer drops the handle whose record is invalidating then
 and never unsubscribes through it again. Without that, a later ``REF``
 tick unsubscribes through a stale handle, which is a use-after-free once
 the branch slot is reused. Dropping the handle is not enough when the
 peer is a fixed ``TSL`` or ``TSB``: an expanded endpoint binds its child
 links past the forwarding peer, to the forwarded container's children,
 so the peer's own follower expiry never reaches them. The subscriber
-therefore walks the endpoint plan against the current reference and
-tears down each expanded subtree the reference routes through the
-invalidated peer. The walk reads the peer as already expired or as still
+therefore follows the observer's own path through the endpoint plan and
+the current reference, and tears down the expanded subtree the reference
+routes through the invalidated peer. It reads the peer as already expired or as still
 naming the invalidating record, because the saved reference's lifetime
 guard and the subscriber observe the same record in no fixed order. A
 peered endpoint bound to the peer itself is left to the follower expiry.
@@ -564,6 +569,12 @@ Two supporting rules from the same work:
   invalid. ``race_ref_impl`` is deliberately NOT registered as a direct
   overload — its two-input shape would shadow the variadic graph
   overload.
+- The keyed race (``race_tsd_node``) follows the same rule by hand, since
+  its candidates are dynamic: it subscribes to every candidate's target,
+  also while another key wins, and drops a candidate's place in the order
+  when its target goes invalid. The winner is always the candidate that
+  became valid first of those still valid; argument order, or the lowest
+  key, breaks a tie.
 - ``getitem_`` over a TSL holds its container input ACTIVE and dedupes
   same-reference re-publishes: element REBINDS must re-emit the item
   reference; plain value ticks must not.

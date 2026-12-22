@@ -9,11 +9,17 @@ namespace hgraph
     /**
      * The keyed race node (hgraph's ``reduce_tsd_with_race``): over a
      * ``TSD<K, REF<OUT>>`` the output forwards the reference of the key whose
-     * TARGET was valid first; a winner whose target goes invalid (or whose
-     * key is removed) triggers a re-race. Candidates with a valid reference
-     * but an invalid target are PENDING: the node subscribes to their targets
-     * directly (the from-REF alternative machinery is fixed-tree only, so the
-     * dynamic keyed values input is managed by hand - hgraph's ``_values``).
+     * TARGET was valid first. When the winner's target goes invalid, or its
+     * key is removed, the winner is the key that became valid first of those
+     * still valid (the smallest key on a tie). A key keeps its place while it
+     * stays valid, also when its reference moves to another valid target.
+     *
+     * A reference does not tick with its target, so the node subscribes to
+     * the target of EVERY candidate, won or not: a change that nobody saw
+     * could only be dated at the next evaluation (hgraph#2343). A target tick
+     * re-reads the candidates it belongs to; a tick of the dictionary re-reads
+     * all of them. (The from-REF alternative machinery is fixed-tree only, so
+     * the dynamic keyed values are observed by hand - hgraph's ``_values``.)
      *
      * ``tsd_schema`` is the resolved ``TSD<K, REF<OUT>>``; the node output is
      * ``REF<OUT>``.

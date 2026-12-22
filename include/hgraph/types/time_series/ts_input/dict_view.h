@@ -29,12 +29,23 @@ namespace hgraph
         [[nodiscard]] bool slot_modified(std::size_t slot) const;
         /** True when membership changed, including a sampled target rebind. */
         [[nodiscard]] bool structure_modified() const;
+        /** True when a link above this dictionary sampled in this cycle: the
+            key set is modified now, and ``added_keys()`` and
+            ``removed_keys()`` give its change against what the input showed
+            before, whatever the producer's own key-set clock says. */
+        [[nodiscard]] bool key_set_sampled() const;
+        /** When this input last saw its key set change, including by a move to
+            another source. */
+        [[nodiscard]] DateTime key_set_last_modified_time() const;
         [[nodiscard]] ValueView key_at_slot(std::size_t slot) const;
         [[nodiscard]] TSInputView at_slot(std::size_t slot) const;
         [[nodiscard]] bool contains(const ValueView &key) const;
         [[nodiscard]] std::size_t find_slot(const ValueView &key) const;
         [[nodiscard]] TSInputView at(const ValueView &key) const;
         [[nodiscard]] TSInputView operator[](const ValueView &key) const;
+        /** Make the child for ``key`` passive, also once the producer has lost
+            the key and ``at`` no longer reaches it. */
+        void make_passive_at(const ValueView &key) const;
         [[nodiscard]] Range<ValueView> keys() const &;
         Range<ValueView> keys() && = delete;
         [[nodiscard]] Range<TSInputView> values() const &;
@@ -61,6 +72,8 @@ namespace hgraph
         KeyValueRange<ValueView, TSInputView> added_items() && = delete;
         [[nodiscard]] Range<ValueView> removed_keys() const &;
         Range<ValueView> removed_keys() && = delete;
+        /** Whether ``key`` is in ``removed_keys()``, by one lookup. */
+        [[nodiscard]] bool key_was_removed(const ValueView &key) const;
         [[nodiscard]] Range<TSInputView> removed_values() const &;
         Range<TSInputView> removed_values() && = delete;
         [[nodiscard]] KeyValueRange<ValueView, TSInputView> removed_items() const &;

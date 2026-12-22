@@ -48,6 +48,10 @@ namespace hgraph::stdlib
      * computed from the resolved input at wiring. ``mode`` is a ``ToTableMode``
      * enum time-series (Tick/Sample/Snap) defaulting to Tick.
      *
+     * A ``Frame`` with no rows is an empty tuple of rows. Under a TSD it is an
+     * error, because no row can say that a key's frame is empty. A ``Frame``
+     * that holds no table is always an error.
+     *
      * ``from_table`` reverses it, applying each row as the tick's delta at
      * the resolved output (supplied at the wiring site:
      * ``wire<from_table, TS<MySchema>>(w, ts)``); removed flags map to TSD

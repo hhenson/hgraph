@@ -6,6 +6,8 @@ namespace hgraph::stdlib
     {
         register_graph_overload<merge, merge_graph_impl>();
         register_graph_overload<merge, merge_tsd_graph_impl>();
+        register_graph_overload<merge, merge_items_graph_impl>();
+        register_graph_overload<merge, merge_tss_graph_impl>();
         register_graph_overload<merge, merge_tsd_disjoint_graph_impl>();
         register_overload<merge_tsd_disjoint_marker, control_impl_detail::merge_tsd_disjoint_node>();
         register_graph_overload<merge, merge_tsl_graph_impl>();

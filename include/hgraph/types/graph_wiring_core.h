@@ -124,7 +124,9 @@ namespace hgraph
             NoKey       = 2,   ///< demultiplex, but exclude from key inference
             /** The consuming node's input becomes PASSIVE (removed from its
                 active list; Python's ``passive(ts)`` marker). Applies to the
-                tagged USAGE only — tag a copy, the original port is untouched. */
+                tagged USAGE only — tag a copy, the original port is untouched.
+                On a member of an assembled input (a variadic argument) it
+                covers that member (``NodeTypeMetaData::passive_members``). */
             Passive     = 3,
         };
 
@@ -135,6 +137,19 @@ namespace hgraph
             WiringPortRef tagged{*this};
             tagged.arg_tag = tag;
             return tagged;
+        }
+
+        /** True when this usage must not schedule its receiver: the port is
+            tagged ``Passive``, or is assembled only from usages that are. */
+        [[nodiscard]] bool is_passive_usage() const
+        {
+            if (arg_tag == ArgTag::Passive) { return true; }
+            if (!is_structural_source() || structural_children().empty()) { return false; }
+            for (const WiringPortRef &child : structural_children())
+            {
+                if (!child.is_passive_usage()) { return false; }
+            }
+            return true;
         }
 
         [[nodiscard]] static WiringPortRef structural_source(const TSValueTypeMetaData *schema,

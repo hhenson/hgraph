@@ -109,6 +109,45 @@ template<bool Bundle> struct AggregateBody {
         return wire<ObserveAggregate<S>>(w, wire<SelectAggregate<S>>(w, pick, combine(left, right), combine(right, left)));
     }
 };
+// Each branch returns field 0 of a node's larger output, so its terminal has to be
+// preserved and the switch_ forwards to it instead of owning its output.
+template<typename S, Int K> struct MakeNested {
+    static void eval(In<"left", TS<Int>, InputValidity::Unchecked> left,
+                     In<"right", TS<Int>, InputValidity::Unchecked> right,
+                     Out<TSL<S, 1>> out) {
+        auto pair = out.base().indexed_child_at(0);
+        const auto put = [&](std::size_t index, Int value) {
+            auto child = pair.indexed_child_at(index);
+            static_cast<void>(child.begin_mutation(out.evaluation_time()).move_value_from(Value{value}));
+        };
+        if (left.modified()) { put(0, left.value() + K); }
+        if (right.modified()) { put(1, right.value() + K); }
+    }
+};
+template<typename S, Int K> struct ForwardingBranch {
+    static Port<S> compose(Wiring &w, Port<TS<Int>> left, Port<TS<Int>> right) {
+        auto nested = wire<MakeNested<S, K>>(w, left, right);
+        return Port<S>{w, nested.node(), {0}};
+    }
+};
+using ReferenceFields = UnNamedTSB<Field<"a", REF<TS<Int>>>, Field<"b", REF<TS<Int>>>>;
+template<typename S> struct TakeFirst {
+    static void eval(In<"items", S> items, Out<REF<TS<Int>>> out) {
+        out.set(items.base().indexed_child_at(0).value().template checked_as<TimeSeriesReference>());
+    }
+};
+template<bool Bundle> struct ForwardingSwitchBody {
+    using S = std::conditional_t<Bundle, ReferencePair, ReferenceList>;
+    using Refs = std::conditional_t<Bundle, ReferenceFields, TSL<REF<TS<Int>>, 2>>;
+    static Port<TS<Int>> compose(Wiring &w, NamedPort<"pick", TS<Int>> pick,
+                                NamedPort<"left", TS<Int>> left, NamedPort<"right", TS<Int>> right) {
+        auto selected = wire<stdlib::switch_, S>(
+            w, pick, stdlib::switch_cases({{Value{Int{0}}, fn<ForwardingBranch<S, 100>>()},
+                                           {Value{Int{1}}, fn<ForwardingBranch<S, 200>>()}}),
+            left, right);
+        return wire<CopyValue>(w, wire<TakeFirst<Refs>>(w, Port<void>{w, selected.erased()}));
+    }
+};
 template<typename Body> struct ReferenceComponent {
     static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pick, Port<TS<Int>> left, Port<TS<Int>> right) {
         return stdlib::component<Body>(w, "references", pick, left, right);
@@ -187,6 +226,17 @@ TEST_CASE("component reference recovery preserves composite child clocks and val
     }
     SECTION("non-peered bundle") {
         compare_restarts<AggregateBody<true>>(values<Int>(1, none, 0, none, 1, none, 0, none));
+    }
+}
+
+TEST_CASE("component reference recovery follows a forwarding switch through reference elements", "[checkpoint][reference][switch]") {
+    stdlib::register_standard_operators();
+    // The branch changes on both sides of most cuts, and is quiet around others.
+    SECTION("fixed list") {
+        compare_restarts<ForwardingSwitchBody<false>>(values<Int>(1, none, 0, none, 1, none, 0, none));
+    }
+    SECTION("bundle") {
+        compare_restarts<ForwardingSwitchBody<true>>(values<Int>(1, none, 0, none, 1, none, 0, none));
     }
 }
 

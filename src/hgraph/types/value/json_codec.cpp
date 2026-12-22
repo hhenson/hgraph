@@ -21,10 +21,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cctype>
+#include <cmath>
 #include <iterator>
+#include <limits>
 #include <locale>
 #include <memory>
 #include <mutex>
@@ -326,6 +329,37 @@ namespace hgraph
             out.push_back('"');
         }
 
+        namespace
+        {
+            constexpr NonFiniteWord not_a_number{"NaN", std::numeric_limits<double>::quiet_NaN()};
+            constexpr NonFiniteWord infinity{"Infinity", std::numeric_limits<double>::infinity()};
+            constexpr NonFiniteWord minus_infinity{"-Infinity", -std::numeric_limits<double>::infinity()};
+
+            /** Whether a word can end before ``rest``. */
+            [[nodiscard]] constexpr bool ends_token(std::string_view rest) noexcept
+            {
+                return rest.empty() || std::string_view{" \t\n\r,:]}"}.contains(rest.front());
+            }
+
+            std::atomic<std::size_t> g_depth_limit{json_depth_ceiling};
+        }  // namespace
+
+        const NonFiniteWord *non_finite_word_at(std::string_view text) noexcept
+        {
+            for (const NonFiniteWord *word : {&not_a_number, &infinity, &minus_infinity})
+            {
+                if (text.starts_with(word->text) && ends_token(text.substr(word->text.size()))) { return word; }
+            }
+            return nullptr;
+        }
+
+        void append_float(double value, std::string &out)
+        {
+            if (std::isfinite(value)) { fmt::format_to(std::back_inserter(out), "{}", value); }
+            else if (std::isnan(value)) { out += not_a_number.text; }
+            else { out += (value > 0 ? infinity : minus_infinity).text; }
+        }
+
         void append_date(Date value, std::string &out)
         {
             fmt::format_to(std::back_inserter(out), "{:04}-{:02}-{:02}",
@@ -353,6 +387,27 @@ namespace hgraph
         {
             std::string_view text;
             std::size_t      pos{0};
+            std::size_t      depth{0};
+
+            /** Open one more array or object. Each one is a C++ frame of this
+             *  reader, so the text must not choose how many. */
+            void open()
+            {
+                const std::size_t limit = g_depth_limit.load(std::memory_order_relaxed);
+                if (depth >= limit) { fail(fmt::format("nesting depth limit of {} exceeded", limit)); }
+                ++depth;
+            }
+
+            /** One open array or object; closes it on scope exit. */
+            struct Nesting
+            {
+                explicit Nesting(Reader &owner) : reader{owner} { reader.open(); }
+                Nesting(const Nesting &)            = delete;
+                Nesting &operator=(const Nesting &) = delete;
+                ~Nesting() { --reader.depth; }
+
+                Reader &reader;
+            };
 
             [[noreturn]] void fail(std::string_view message) const
             {
@@ -403,6 +458,23 @@ namespace hgraph
                 return false;
             }
 
+            /** The four hex digits of a ``\\u`` escape. */
+            [[nodiscard]] unsigned parse_hex4()
+            {
+                if (pos + 4 > text.size()) { fail("truncated \\u escape"); }
+                unsigned code = 0;
+                for (int i = 0; i < 4; ++i)
+                {
+                    const char h = text[pos++];
+                    code <<= 4;
+                    if (h >= '0' && h <= '9') { code += static_cast<unsigned>(h - '0'); }
+                    else if (h >= 'a' && h <= 'f') { code += static_cast<unsigned>(h - 'a' + 10); }
+                    else if (h >= 'A' && h <= 'F') { code += static_cast<unsigned>(h - 'A' + 10); }
+                    else { fail("bad \\u escape"); }
+                }
+                return code;
+            }
+
             [[nodiscard]] std::string parse_string()
             {
                 expect('"');
@@ -430,22 +502,31 @@ namespace hgraph
                         case 'r': result.push_back('\r'); break;
                         case 't': result.push_back('\t'); break;
                         case 'u': {
-                            if (pos + 4 > text.size()) { fail("truncated \\u escape"); }
-                            unsigned code = 0;
-                            for (int i = 0; i < 4; ++i)
+                            unsigned code = parse_hex4();
+                            // A character above U+FFFF is a high and a low
+                            // surrogate escape (RFC 8259, section 7). Half a
+                            // pair is no character and has no UTF-8 form.
+                            if (code >= 0xDC00 && code <= 0xDFFF) { fail("unpaired surrogate escape"); }
+                            if (code >= 0xD800 && code <= 0xDBFF)
                             {
-                                const char h = text[pos++];
-                                code <<= 4;
-                                if (h >= '0' && h <= '9') { code += static_cast<unsigned>(h - '0'); }
-                                else if (h >= 'a' && h <= 'f') { code += static_cast<unsigned>(h - 'a' + 10); }
-                                else if (h >= 'A' && h <= 'F') { code += static_cast<unsigned>(h - 'A' + 10); }
-                                else { fail("bad \\u escape"); }
+                                if (text.substr(pos, 2) != "\\u") { fail("unpaired surrogate escape"); }
+                                pos += 2;
+                                const unsigned low = parse_hex4();
+                                if (low < 0xDC00 || low > 0xDFFF) { fail("unpaired surrogate escape"); }
+                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
                             }
-                            // UTF-8 encode (BMP only; surrogate pairs are not combined).
+                            // UTF-8 encode.
                             if (code < 0x80) { result.push_back(static_cast<char>(code)); }
                             else if (code < 0x800)
                             {
                                 result.push_back(static_cast<char>(0xC0 | (code >> 6)));
+                                result.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                            }
+                            else if (code >= 0x10000)
+                            {
+                                result.push_back(static_cast<char>(0xF0 | (code >> 18)));
+                                result.push_back(static_cast<char>(0x80 | ((code >> 12) & 0x3F)));
+                                result.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
                                 result.push_back(static_cast<char>(0x80 | (code & 0x3F)));
                             }
                             else
@@ -478,6 +559,16 @@ namespace hgraph
                 return text.substr(start, pos - start);
             }
 
+            /** The float a NaN or infinity word stands for, if one is next. */
+            [[nodiscard]] std::optional<double> consume_non_finite()
+            {
+                skip_ws();
+                const NonFiniteWord *word = non_finite_word_at(text.substr(pos));
+                if (word == nullptr) { return std::nullopt; }
+                pos += word->text.size();
+                return word->value;
+            }
+
             /** Skip one complete JSON value (for unknown bundle fields). */
             void skip_value()
             {
@@ -485,6 +576,7 @@ namespace hgraph
                 switch (c)
                 {
                     case '{': {
+                        const Nesting nesting{*this};
                         ++pos;
                         if (consume_if('}')) { return; }
                         while (true)
@@ -498,6 +590,7 @@ namespace hgraph
                         return;
                     }
                     case '[': {
+                        const Nesting nesting{*this};
                         ++pos;
                         if (consume_if(']')) { return; }
                         while (true)
@@ -518,7 +611,9 @@ namespace hgraph
                     case 'n':
                         if (!consume_keyword("null")) { fail("bad literal"); }
                         return;
-                    default: (void)parse_number_token(); return;
+                    default:
+                        if (!consume_non_finite()) { (void)parse_number_token(); }
+                        return;
                 }
             }
         };
@@ -997,7 +1092,7 @@ namespace hgraph
                     text));
             }
             const auto day = std::chrono::floor<std::chrono::days>(*value);
-            return CivilDate{std::chrono::sys_days{day.time_since_epoch()}};
+            return civil_date_from_epoch_days(day.time_since_epoch().count());
         }
 
         [[nodiscard]] CivilTime json_time(
@@ -1037,8 +1132,9 @@ namespace hgraph
             const auto m = parse_fixed_int(s, i, reader);
             expect_char(s, i, '-', reader);
             const auto d = parse_fixed_int(s, i, reader);
-            return Date{std::chrono::year{static_cast<int>(y)}, std::chrono::month{static_cast<unsigned>(m)},
-                        std::chrono::day{static_cast<unsigned>(d)}};
+            const std::optional<Date> date = date_from_fields(y, m, d);
+            if (!date) { reader.fail("invalid date fields"); }
+            return *date;
         }
 
         [[nodiscard]] std::int64_t parse_time_body_micros(std::string_view s, std::size_t &i, Reader &reader)
@@ -1378,19 +1474,29 @@ namespace hgraph
             return *provider;
         }
 
-        [[nodiscard]] bool structured_map_key(AtomicTag tag) noexcept
+        /// Whether the converter's own form is a JSON string, so that an
+        /// object key carries it without its quotes.
+        [[nodiscard]] bool has_string_form(const JsonConverter &converter) noexcept
         {
-            switch (tag)
+            if (converter.meta->is_indirect() || converter.meta->is_optional())
             {
+                return has_string_form(*converter.children[0]);
+            }
+            if (converter.meta->value_kind() != ValueTypeKind::Atomic) { return false; }
+            switch (converter.atomic_tag)
+            {
+            case AtomicTag::Bool:
+            case AtomicTag::Int:
+            case AtomicTag::Float:
             case AtomicTag::Tenor:
             case AtomicTag::Period:
             case AtomicTag::InstantRange:
             case AtomicTag::CivilDateRange:
             case AtomicTag::InstantRangeSet:
             case AtomicTag::CivilDateRangeSet:
-                return true;
-            default:
                 return false;
+            default:
+                return true;  // an enum has no tag: it is its member's name
             }
         }
 
@@ -1432,7 +1538,7 @@ namespace hgraph
                     fmt::format_to(std::back_inserter(out), "{}", view.checked_as<Int>());
                     return;
                 case AtomicTag::Float:
-                    fmt::format_to(std::back_inserter(out), "{}", view.checked_as<Float>());
+                    json_detail::append_float(view.checked_as<Float>(), out);
                     return;
                 case AtomicTag::Str: json_detail::append_escaped(view.checked_as<Str>(), out); return;
                 case AtomicTag::Date: {
@@ -1667,7 +1773,11 @@ namespace hgraph
                 for (std::size_t i = 0; i < list.size(); ++i)
                 {
                     if (!std::exchange(first, false)) { out += ", "; }
-                    self.children[0]->write(list.at(i), out);
+                    // An UNSET element (a TSL position that has not ticked, a
+                    // None in a nullable tuple) is JSON null.
+                    const auto element = list.at(i);
+                    if (!element.has_value()) { out += "null"; }
+                    else { self.children[0]->write(element, out); }
                 }
             }
             else
@@ -1690,12 +1800,7 @@ namespace hgraph
             for (const auto [key, value] : map)
             {
                 if (!std::exchange(first, false)) { out += ", "; }
-                // A string-rendered key is used directly; other keys render
-                // their token and are wrapped in quotes (the Python rule).
-                std::string key_text;
-                self.children[0]->write(key, key_text);
-                if (!key_text.empty() && key_text.front() == '"') { out += key_text; }
-                else { json_detail::append_escaped(key_text, out); }
+                self.children[0]->write_key(key, out);
                 out += ": ";
                 // An UNSET entry (a None-valued mapping value) is JSON null.
                 if (!value.has_value()) { out += "null"; }
@@ -1748,6 +1853,10 @@ namespace hgraph
                         self, json_detail::parse_int_token(
                                   reader.parse_number_token(), reader));
                 case AtomicTag::Float:
+                    if (const auto value = reader.consume_non_finite())
+                    {
+                        return read_bound_atomic(self, Float{*value});
+                    }
                     return read_bound_atomic(
                         self, json_detail::parse_float_token(
                                   reader.parse_number_token(), reader));
@@ -2016,7 +2125,8 @@ namespace hgraph
                 return converter.read_(converter, reader);
             }
 
-            Reader probe = reader;
+            Reader                probe = reader;
+            const Reader::Nesting nesting{probe};
             probe.expect('{');
             const std::string discriminator{converter.meta->bundle_discriminator()};
             std::string       requested;
@@ -2111,6 +2221,7 @@ namespace hgraph
                     binding = snapshot->type_for(self.meta);
                 }
             }
+            const Reader::Nesting nesting{reader};
             BundleBuilder builder{binding};
             if (self.names.empty())
             {
@@ -2204,11 +2315,21 @@ namespace hgraph
             const auto element_binding =
                 realized_read_binding(*self.children[0]);
             ListBuilder builder{element_binding, *self.meta};
+            // Only a nullable list can hold an unset element. An Optional
+            // element reads its own ``null`` instead, as in a composite.
+            const bool null_is_unset = self.meta->is_nullable() && !self.children[0]->meta->is_optional();
+            const Reader::Nesting nesting{reader};
             reader.expect('[');
             if (!reader.consume_if(']'))
             {
                 while (true)
                 {
+                    if (null_is_unset && reader.consume_keyword("null"))
+                    {
+                        builder.push_back_unset();
+                        if (!reader.consume_if(',')) { break; }
+                        continue;
+                    }
                     Value element = self.children[0]->read(reader);
                     builder.push_back(element.view());
                     if (!reader.consume_if(',')) { break; }
@@ -2228,6 +2349,7 @@ namespace hgraph
             const auto element_binding =
                 realized_read_binding(*self.children[0]);
             SetBuilder builder{element_binding};
+            const Reader::Nesting nesting{reader};
             reader.expect('[');
             if (!reader.consume_if(']'))
             {
@@ -2253,38 +2375,13 @@ namespace hgraph
             const auto value_binding =
                 realized_read_binding(*self.children[1]);
             MapBuilder builder{key_binding, value_binding};
+            const Reader::Nesting nesting{reader};
             reader.expect('{');
             if (!reader.consume_if('}'))
             {
                 while (true)
                 {
-                    // The key arrives as a JSON string; string-tagged keys use
-                    // its content, other keys parse the content as their token.
-                    const std::string key_text = reader.parse_string();
-                    Value             key;
-                    if (self.children[0]->atomic_tag == AtomicTag::Str)
-                    {
-                        key = read_bound_atomic(
-                            *self.children[0], Str{key_text});
-                    }
-                    else
-                    {
-                        Reader key_reader{std::string_view{key_text}};
-                        // Quoted forms (dates etc.) arrive without their quotes;
-                        // re-wrap so the atomic reader sees its expected shape.
-                        std::string requoted;
-                        if (!structured_map_key(
-                                self.children[0]->atomic_tag) &&
-                            self.children[0]->atomic_tag != AtomicTag::Int &&
-                            self.children[0]->atomic_tag != AtomicTag::Float &&
-                            self.children[0]->atomic_tag != AtomicTag::Bool)
-                        {
-                            requoted   = fmt::format("\"{}\"", key_text);
-                            key_reader = Reader{std::string_view{requoted}};
-                            key        = self.children[0]->read(key_reader);
-                        }
-                        else { key = self.children[0]->read(key_reader); }
-                    }
+                    const Value key = self.children[0]->read_key(reader);
                     reader.expect(':');
                     if (!self.children[1]->meta->is_optional() && reader.consume_keyword("null"))
                     {
@@ -2576,6 +2673,47 @@ namespace hgraph
 
     Value JsonConverter::read(json_detail::Reader &reader) const { return read_realized(*this, reader); }
 
+    namespace
+    {
+        [[nodiscard]] bool is_optional_key(const JsonConverter &converter) noexcept
+        {
+            const auto *key = &converter;
+            while (key->meta->is_indirect()) { key = key->children[0]; }
+            return key->meta->is_optional();
+        }
+    }  // namespace
+
+    void JsonConverter::write_key(const ValueView &view, std::string &out) const
+    {
+        std::string text;
+        write(view, text);
+        const bool is_string = !text.empty() && text.front() == '"';
+        // ``null`` is the unset key, and a quote starts a key that kept its own.
+        const bool keeps_quotes =
+            is_string && is_optional_key(*this) && (text == "\"null\"" || text.starts_with("\"\\\""));
+        if (is_string && !keeps_quotes) { out += text; }
+        else { json_detail::append_escaped(text, out); }
+    }
+
+    Value JsonConverter::read_key(json_detail::Reader &reader) const
+    {
+        std::string text = reader.parse_string();
+        if (atomic_tag == AtomicTag::Str) { return read_bound_atomic(*this, Str{std::move(text)}); }
+        const bool is_own_form = is_optional_key(*this) && (text == "null" || text.starts_with('"'));
+        if (has_string_form(*this) && !is_own_form)
+        {
+            // The key type's reader expects the quotes the key lost.
+            std::string quoted;
+            json_detail::append_escaped(text, quoted);
+            text = std::move(quoted);
+        }
+        json_detail::Reader key_reader{text, 0, reader.depth};
+        Value               key = read(key_reader);
+        key_reader.skip_ws();
+        if (key_reader.pos != text.size()) { key_reader.fail("trailing content in an object key"); }
+        return key;
+    }
+
     BoundJsonConverter::BoundJsonConverter(
         std::shared_ptr<const Impl> impl) noexcept
         : impl_{std::move(impl)}
@@ -2610,6 +2748,17 @@ namespace hgraph
     Value BoundJsonConverter::read(json_detail::Reader &reader) const
     {
         return converter().read(reader);
+    }
+
+    void BoundJsonConverter::write_key(const ValueView &view,
+                                       std::string &out) const
+    {
+        converter().write_key(view, out);
+    }
+
+    Value BoundJsonConverter::read_key(json_detail::Reader &reader) const
+    {
+        return converter().read_key(reader);
     }
 
     BoundJsonConverter bind_json_converter(const ValueTypeMetaData *meta)
@@ -2678,14 +2827,32 @@ namespace hgraph
         return from_json_string(json_converter(meta), text);
     }
 
+    std::size_t json_depth_limit() noexcept
+    {
+        return json_detail::g_depth_limit.load(std::memory_order_relaxed);
+    }
+
+    void set_json_depth_limit(std::size_t limit)
+    {
+        if (limit == 0 || limit > json_depth_ceiling)
+        {
+            throw std::invalid_argument(fmt::format("the JSON depth limit must be from 1 to {}, not {}; it stays {}",
+                                                    json_depth_ceiling, limit, json_depth_limit()));
+        }
+        json_detail::g_depth_limit.store(limit, std::memory_order_relaxed);
+    }
+
     namespace json_fragment
     {
         bool consume(Cursor &cursor, char token)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             reader.skip_ws();
             if (reader.pos < cursor.text.size() && cursor.text[reader.pos] == token)
             {
+                if (token == '{' || token == '[') { reader.open(); }
+                else if ((token == '}' || token == ']') && reader.depth > 0) { --reader.depth; }
+                cursor.depth  = reader.depth;
                 cursor.offset = reader.pos + 1;
                 return true;
             }
@@ -2695,7 +2862,7 @@ namespace hgraph
 
         bool consume_null(Cursor &cursor)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             reader.skip_ws();
             if (cursor.text.substr(reader.pos, 4) == "null")
             {
@@ -2708,7 +2875,7 @@ namespace hgraph
 
         char peek(Cursor &cursor)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             reader.skip_ws();
             cursor.offset = reader.pos;
             return reader.pos < cursor.text.size() ? cursor.text[reader.pos] : '\0';
@@ -2716,7 +2883,7 @@ namespace hgraph
 
         std::string parse_string(Cursor &cursor)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             std::string         result = reader.parse_string();
             cursor.offset              = reader.pos;
             return result;
@@ -2724,14 +2891,14 @@ namespace hgraph
 
         void skip_value(Cursor &cursor)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             reader.skip_value();
             cursor.offset = reader.pos;
         }
 
         Value parse_value(const JsonConverter &converter, Cursor &cursor)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             Value               result = converter.read(reader);
             cursor.offset              = reader.pos;
             return result;
@@ -2739,15 +2906,23 @@ namespace hgraph
 
         Value parse_value(const BoundJsonConverter &converter, Cursor &cursor)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             Value               result = converter.read(reader);
+            cursor.offset              = reader.pos;
+            return result;
+        }
+
+        Value parse_key(const BoundJsonConverter &converter, Cursor &cursor)
+        {
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
+            Value               result = converter.read_key(reader);
             cursor.offset              = reader.pos;
             return result;
         }
 
         void fail(Cursor &cursor, std::string_view message)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             reader.fail(message);
         }
     }  // namespace json_fragment

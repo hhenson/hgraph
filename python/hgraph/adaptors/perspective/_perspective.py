@@ -386,13 +386,20 @@ class PerspectiveTablesManager:
             return 2
         return len(positional)
 
-    def publish_edits(self, name, updates=(), removals=(), *, raw=None):
-        """Deliver an edit batch; injected clients may call this directly."""
+    def publish_edits(
+            self, name, updates=(), removals=(), *, raw=None, self_update=False):
+        """Deliver an edit batch; injected clients may call this directly.
+
+        A ``self_update`` is one the graph made itself. It goes only to
+        subscribers that asked for ``self_updates``.
+        """
         rows = list(updates)
         removed = list(removals)
         with self._lock:
             subscribers = tuple(self._subscribers.get(name, {}).values())
-        for callback, _self_updates in subscribers:
+        for callback, self_updates in subscribers:
+            if self_update and not self_updates:
+                continue
             if self._callback_arity(callback) <= 1:
                 callback(raw if raw is not None else rows)
             else:
@@ -410,10 +417,20 @@ class PerspectiveTablesManager:
         if not callable(on_update):
             return
 
-        def updated(*args):
-            delta = args[-1] if args else None
+        def updated(port_id, delta, *_):
+            # Port 0 is the table's own; an editor writes on a port from
+            # ``make_port``. Later releases pass more arguments.
+            self_update = port_id == 0
+            if self_update:
+                with self._lock:
+                    wanted = any(
+                        self_updates for _, self_updates
+                        in self._subscribers.get(name, {}).values())
+                if not wanted:
+                    return
             self.publish_edits(
-                name, _decode_update(delta), (), raw=delta)
+                name, _decode_update(delta), (), raw=delta,
+                self_update=self_update)
 
         on_update(updated, mode="row")
         self._subscription_views[name] = view

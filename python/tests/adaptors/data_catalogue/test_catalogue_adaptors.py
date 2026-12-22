@@ -13,6 +13,8 @@ from hgraph.adaptors.data_catalogue import (
     DataSource,
     publish,
     publish_adaptor_impl,
+    publish_impl_from_graph,
+    publish_impl_to_graph,
     subscriber_impl_from_graph,
     subscriber_impl_to_graph,
     subscribe,
@@ -206,6 +208,132 @@ def test_catalogue_publish_routes_all_matching_sinks():
          write[0].column("value")[0].as_py(), write[1]["partition"])
         for write in writes
     ) == [("a", 1, "dict"), ("a", 1, "frame"), ("b", 2, "row")]
+
+
+@dataclass(frozen=True)
+class _SinkA(DataSink):
+    table: str
+
+
+@dataclass(frozen=True)
+class _SinkB(DataSink):
+    table: str
+
+
+@dataclass(frozen=True)
+class _SubSinkA(_SinkA):
+    """Has no publisher of its own, so ``_SinkA``'s serves it."""
+
+
+def _routing_publisher(sink_type, routed):
+    """Record ``(handler, table, region of the entry each handler was given)``."""
+
+    def region(dce):
+        return dce.scope["region"].default()
+
+    @hg.sink_node
+    def sent(sink: hg.TS[sink_type], region: str):
+        routed.append(("from_graph", sink_type.__name__, sink.value.table, region))
+
+    @hg.compute_node
+    def written(sink: hg.TS[sink_type], region: str) -> hg.TS[datetime]:
+        routed.append(("to_graph", sink_type.__name__, sink.value.table, region))
+        return hg.MIN_DT
+
+    @publish_impl_from_graph
+    def from_graph(
+        dce: DataCatalogueEntry, data_sink: hg.TS[sink_type],
+        options: hg.TS[dict[str, object]], request_id: hg.TS[int],
+        data: hg.TS[hg.Frame[hg.SCHEMA]],
+        _schema: type[hg.SCHEMA] = hg.AUTO_RESOLVE,
+    ):
+        sent(data_sink, region(dce))
+
+    @publish_impl_to_graph
+    def to_graph(
+        dce: DataCatalogueEntry, data_sink: hg.TS[sink_type],
+        options: hg.TS[dict[str, object]], request_id: hg.TS[int],
+        data: hg.TS[hg.Frame[hg.SCHEMA]],
+        _schema: type[hg.SCHEMA] = hg.AUTO_RESOLVE,
+    ) -> hg.TSB[hg.stream.Stream[hg.stream.Data[datetime]]]:
+        return hg.combine[hg.TSB[hg.stream.Stream[hg.stream.Data[datetime]]]](
+            status=StreamStatus.OK,
+            status_msg="",
+            values=written(data_sink, region(dce)),
+            timestamp=hg.MIN_DT,
+        )
+
+
+@dataclass(frozen=True)
+class _Region(StringScope):
+    value: str = ""
+
+    def default(self):
+        return self.value
+
+
+_ROUTED_WRITES = []
+_routing_publisher(_SinkA, _ROUTED_WRITES)
+_routing_publisher(_SinkB, _ROUTED_WRITES)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("entries", "handlers"),
+    [
+        ([("trades", _SinkA("db", "t")), ("quotes", _SinkA("db", "q"))], ("_SinkA", "_SinkA")),
+        ([("trades", _SinkA("db", "t")), ("quotes", _SinkB("db", "q"))], ("_SinkA", "_SinkB")),
+        ([("trades", _SinkA("db", "t")), ("trades", _SinkB("db", "q"))], ("_SinkA", "_SinkB")),
+        ([("trades", _SinkA("db", "t")), ("trades", _SubSinkA("db", "q"))], ("_SinkA", "_SinkA")),
+    ],
+    ids=["one_type", "two_types", "one_dataset_two_types", "one_dataset_subclass"],
+)
+def test_catalogue_publish_keeps_entries_with_one_sink_path_apart(
+    monkeypatch, entries, handlers, reverse,
+):
+    _ROUTED_WRITES.clear()
+    entries = [
+        DataCatalogueEntry[type(sink)](
+            _Row, dataset, frozendict(region=_Region(f"region-{sink.table}")), sink)
+        for dataset, sink in entries
+    ]
+    # The catalogue returns a set. Fix the order the cases are built in, so that
+    # the test does not depend on PYTHONHASHSEED.
+    wiring_order = entries[::-1] if reverse else entries
+    get_entries = DataCatalogue.get_entries_for_store_type
+    monkeypatch.setattr(
+        DataCatalogue, "get_entries_for_store_type",
+        lambda self, schema, store_type: sorted(
+            get_entries(self, schema, store_type), key=wiring_order.index))
+
+    @hg.graph
+    def app():
+        hg.register_adaptor("data-catalogue-publish", publish_adaptor_impl)
+        data = hg.const(_ROUTED_FRAME, tp=hg.TS[hg.Frame[_Row]])
+        for dataset in sorted({entry.dataset for entry in entries}):
+            hg.null_sink(publish(dataset, data))
+
+    with hg.GlobalContext(hg.GlobalState()):
+        with DataCatalogue() as catalogue:
+            for entry in entries:
+                catalogue.add_entry(entry)
+            hg.run_graph(app)
+
+    assert sorted(_ROUTED_WRITES) == sorted(
+        (direction, handler, entry.store.table, f"region-{entry.store.table}")
+        for direction in ("from_graph", "to_graph")
+        for handler, entry in zip(handlers, entries)
+    )
+
+
+def test_catalogue_scope_error_names_every_store_on_one_path():
+    catalogue = DataCatalogue()
+    for sink in (_SinkA("db", "t"), _SinkB("db", "q")):
+        catalogue.add_entry(DataCatalogueEntry[type(sink)](
+            _Row, "trades", frozendict(region=StringScope()), sink))
+    with pytest.raises(ValueError, match="no data catalogue entry") as error:
+        catalogue.matching_entries(_Row, "trades", DataSink, {"region": 1})
+    assert "_SinkA" in str(error.value) and "_SinkB" in str(error.value)
 
 
 def test_catalogue_publish_without_matching_sink_completes_as_noop():

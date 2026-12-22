@@ -219,8 +219,9 @@ TSW intentionally uses ``all_valid`` for minimum-window readiness instead.
     ``Output`` roles. Data and Output select mutable role-specific ops; an
     owned Input selects the corresponding physical plan under a read-only
     role, while peered positions select target-link storage and ops.
-    ``TS_DATA_OPS_ABI_VERSION`` is 32. Rebuild native extensions against TS
-    ABI 32 and value ABI 13. ABI 32 adds ``sample_has_delta``: false for a
+    ``TS_DATA_OPS_ABI_VERSION`` is 33. Rebuild native extensions against TS
+    ABI 33 and value ABI 13. ABI 33 adds ``key_removed_impl`` to the set ops
+    (see "TSS Storage" below). ABI 32 adds ``sample_has_delta``: false for a
     window, whose sample has no delta (TYPE-11, hgraph#2240), so a caller
     chooses a window's sampled read without exporting its value. ABI 31
     added ``current_delta_view_impl``, which supports
@@ -889,7 +890,11 @@ current value, followed by an auxiliary tracking tree. This keeps all
 current value bytes collected together under the same recursive layout
 that the value layer uses. For example ``TSL[TS[int], Size[2]]`` stores
 its current values as the exact fixed ``List[int, 2]`` value plan, so
-the value region is suitable for buffer-oriented access.
+the value region is suitable for buffer-oriented access. Inside a graph the
+value and auxiliary regions use the plans realized for that graph, so an element
+with a closed Bundle union has room for every alternative. The factory caches
+these plans and types by schema and realized binding: one resolved at wiring, or
+for another graph, never serves this one.
 
 .. code-block:: text
 
@@ -1255,6 +1260,13 @@ delta bits, the collection remains modified at that evaluation time:
 touching a collection is enough to publish validity, including valid
 empty ``TSS`` / ``TSD`` values.
 
+Netting covers membership, not the state of a retained child. Re-adding a
+removed ``TSD`` key, or growing a ``TSL`` truncated in the same cycle, brings the
+old child back with its values, so a sparse delta would leave stale fields set.
+A caller that applies several deltas in one cycle asks ``delta_conflicts`` first
+and leaves such a delta, or a second ``TSW`` change, for the next cycle. The
+conflating push source does this (:doc:`../../../rfc/rfc_0027_bounded_push_source_queues`).
+
 Sequential netting is distinct from a single canonical set delta: a
 delta's ``added`` and ``removed`` lists MUST be disjoint (ruling
 2026-07-28) — an element listed in both is **incorrect data**, not a
@@ -1532,6 +1544,16 @@ do not use the slot stores.
     slot's last value during the tick of its removal without making the
     utility store track mutation epochs.
 
+    ``insert()`` of a key that is pending erase resurrects its slot and
+    payload. ``insert_fresh()`` is for an owner whose per-slot payload cannot
+    be resurrected, such as a stopped nested graph: the key takes a new slot,
+    lookups by key find that one, and the old slot stays constructed and
+    pending until the same ``erase_pending()``. The key's index entry changes
+    hands in place, without hashing the new key, so if the new slot cannot be
+    built lookups still find the old one. An observer that throws from
+    ``on_insert`` does so after the insert is complete, as for ``insert()``.
+    ``mesh_`` uses it.
+
     Free slots are handed out last-in first-out, and keys iterate in slot
     order, so the free order decides what every later consumer observes.
     Two rules keep it a function of the key history alone. ``erase_pending()``
@@ -1675,6 +1697,13 @@ by walking the removed slots. Both are O(1). ``TSDDataView`` exposes the same
 pair, and a key-set projection or target link forwards them to the collection
 it reads. Adding the op moved ``TS_DATA_OPS_ABI_VERSION`` (20 → 21); compiled
 extensions must be rebuilt.
+
+``was_removed(key)`` answers membership of ``removed()`` by one lookup. It
+composes ``find_stored_slot()`` with ``slot_removed()`` unless the table sets
+``key_removed_impl`` (ABI 33). A target link sets it: after a change of source
+the removed keys are those only the previous source held, which have no slot in
+the current one. The Python ``was_added`` / ``was_removed`` use these lookups,
+so a loop over the delta stays linear.
 
 TSD Storage
 -----------

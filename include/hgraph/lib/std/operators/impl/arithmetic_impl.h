@@ -126,7 +126,7 @@ namespace hgraph::stdlib
 
     [[nodiscard]] inline std::optional<Float> floor_divide_with_policy(Float lhs, Float rhs, DivideByZero on_zero)
     {
-        if (rhs != Float{0}) { return std::floor(lhs / rhs); }
+        if (rhs != Float{0}) { return lifted_kernel_detail::floor_divide_float(lhs, rhs); }
         switch (on_zero)
         {
             case DivideByZero::Nan: return std::numeric_limits<Float>::quiet_NaN();
@@ -190,9 +190,7 @@ namespace hgraph::stdlib
     [[nodiscard]] inline std::pair<Float, Float> divmod_float(Float lhs, Float rhs)
     {
         if (rhs == Float{0}) { throw std::domain_error("divmod_: division by zero"); }
-        const Float quotient  = std::floor(lhs / rhs);
-        const Float remainder = lhs - quotient * rhs;
-        return {quotient, remainder};
+        return lifted_kernel_detail::floor_divmod_float(lhs, rhs);
     }
 
     [[nodiscard]] inline std::optional<Int> floor_divide_int_with_policy(Int lhs, Int rhs, DivideByZero on_zero)
@@ -347,10 +345,20 @@ namespace hgraph::stdlib
     /** ``TimeDelta / TimeDelta -> Float`` — the ratio of two durations. */
     struct div_timedeltas
     {
-        static void eval(In<"lhs", TS<TimeDelta>> lhs, In<"rhs", TS<TimeDelta>> rhs,
-                         Out<TS<Float>> out)
+        static auto defaults()
         {
-            out.set(static_cast<Float>(lhs.value().count()) / static_cast<Float>(rhs.value().count()));
+            return std::tuple{arg<"divide_by_zero">(DivideByZero::Error)};
+        }
+
+        static void eval(In<"lhs", TS<TimeDelta>> lhs, In<"rhs", TS<TimeDelta>> rhs,
+                         Scalar<"divide_by_zero", DivideByZero> on_zero, Out<TS<Float>> out)
+        {
+            if (const std::optional<Float> result =
+                    divide_with_policy(static_cast<Float>(lhs.value().count()),
+                                       static_cast<Float>(rhs.value().count()), on_zero.value()))
+            {
+                out.set(*result);
+            }
         }
     };
 
@@ -602,8 +610,8 @@ namespace hgraph::stdlib
                 ListBuilder builder{resolved.primary, *container_out_schema(out)};
                 const auto lhs_values = lhs.base().value().as_list();
                 const auto rhs_values = rhs.base().value().as_list();
-                for (const ValueView &element : lhs_values) { builder.push_back(element); }
-                for (const ValueView &element : rhs_values) { builder.push_back(element); }
+                for (const ValueView &element : lhs_values) { push_back_or_unset(builder, element); }
+                for (const ValueView &element : rhs_values) { push_back_or_unset(builder, element); }
                 out.apply(finish_list(builder, resolved).view());
             }
         };
@@ -664,7 +672,7 @@ namespace hgraph::stdlib
                         matches = result.view().checked_as<Bool>();
                     }
                     else { matches = element.equals(rhs_value); }
-                    if (!matches) { builder.push_back(element); }
+                    if (!matches) { push_back_or_unset(builder, element); }
                 }
                 out.apply(finish_list(builder, resolved).view());
             }
@@ -858,6 +866,18 @@ namespace hgraph::stdlib
             }
         };
 
+        /** Number of members of a container scalar (tuple / list / set / map). */
+        [[nodiscard]] inline std::size_t container_size(const ValueView &container)
+        {
+            return visit(
+                container,
+                [](ListView selected) -> std::size_t { return selected.size(); },
+                [](TupleView selected) -> std::size_t { return selected.size(); },
+                [](SetView selected) -> std::size_t { return selected.size(); },
+                [](MapView selected) -> std::size_t { return selected.size(); },
+                [](ValueView) -> std::size_t { throw std::logic_error("not a sized container"); });
+        }
+
         /** Container truthiness (and_ / or_ over container scalars -> Bool). */
         template <bool IsAnd>
         struct container_truthy_impl
@@ -878,21 +898,11 @@ namespace hgraph::stdlib
                 }
             }
 
-            [[nodiscard]] static bool truthy(const ValueView &container)
-            {
-                switch (container.schema()->value_kind())
-                {
-                    case ValueTypeKind::Map: return container.as_map().size() != 0;
-                    case ValueTypeKind::Set: return container.as_set().size() != 0;
-                    default: return container.as_list().size() != 0;
-                }
-            }
-
             static void eval(In<"lhs", TS<ScalarVar<"T">>> lhs, In<"rhs", TS<ScalarVar<"T">>> rhs,
                              Out<TS<Bool>> out)
             {
-                const bool a = truthy(lhs.base().value());
-                const bool b = truthy(rhs.base().value());
+                const bool a = container_size(lhs.base().value()) != 0;
+                const bool b = container_size(rhs.base().value()) != 0;
                 out.set(IsAnd ? (a && b) : (a || b));
             }
         };
@@ -998,15 +1008,7 @@ namespace hgraph::stdlib
 
             static void eval(In<"ts", TS<ScalarVar<"T">>> ts, Out<TS<Int>> out)
             {
-                const ValueView value = ts.base().value();
-                const auto size = visit(
-                    value,
-                    [](ListView selected) { return static_cast<Int>(selected.size()); },
-                    [](TupleView selected) { return static_cast<Int>(selected.size()); },
-                    [](SetView selected) { return static_cast<Int>(selected.size()); },
-                    [](MapView selected) { return static_cast<Int>(selected.size()); },
-                    [](ValueView) -> Int { throw std::logic_error("len_: not a sized container"); });
-                out.set(size);
+                out.set(static_cast<Int>(container_size(ts.base().value())));
             }
         };
     }  // namespace arithmetic_impl_detail

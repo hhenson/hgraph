@@ -29,6 +29,10 @@ def needs(job):
 
 def test_core_tests_and_extensions_start_after_only_the_matching_core():
     jobs = workflow("release-wheels.yml")["jobs"]
+    # The combined tests read the integration gate from validate-release, which
+    # only a direct dependency exposes. reuse-build already waits for that job,
+    # so naming it does not delay them.
+    assert needs(jobs["reuse-build"]) == {"validate-release"}
     for platform in ("windows", "macos", "linux"):
         core = f"build-{platform}-wheel"
         early = jobs[f"test-{platform}-core-wheel"]
@@ -37,7 +41,7 @@ def test_core_tests_and_extensions_start_after_only_the_matching_core():
         assert early["with"]["suite"] == "core"
         assert needs(extensions) == {"reuse-build", core}
         assert needs(jobs[f"test-{platform}-wheel"]) == {
-            "reuse-build", core, f"build-{platform}-extensions",
+            "validate-release", "reuse-build", core, f"build-{platform}-extensions",
         }
 
 

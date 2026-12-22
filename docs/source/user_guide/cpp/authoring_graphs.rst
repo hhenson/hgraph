@@ -346,8 +346,7 @@ Arithmetic
      - ``Int / Int``; ``Float / Float``; ``Int / Float``; ``Float / Int``;
        ``TimeDelta / TimeDelta``
      - ``Float``
-     - Numeric overloads have an optional ``DivideByZero`` scalar policy. Duration
-       division does not currently take that policy.
+     - Optional ``DivideByZero`` scalar policy.
    * - ``floordiv_`` / ``floordiv(lhs, rhs)``
      - ``Int // Int``; ``Float // Float``; ``Int // Float``; ``Float // Int``
      - ``Int`` for ``Int // Int``; otherwise ``Float``
@@ -385,7 +384,7 @@ Arithmetic
 
 ``DivideByZero`` policies are wiring-time scalar arguments. The two-argument form of
 ``div_`` / ``floordiv_`` / ``mod_`` / ``pow_`` defaults to ``DivideByZero::Error``; the
-three-argument form accepts a policy value. Numeric ``div_`` accepts all policies
+three-argument form accepts a policy value. ``div_`` accepts all policies
 (``Error``, ``Nan``, ``Inf``, ``NoTick``, ``Zero``, ``One``). ``floordiv_`` accepts the
 same policies for float/mixed numeric overloads; ``Int // Int`` accepts ``Error``,
 ``NoTick``, ``Zero`` and ``One``. ``mod_`` accepts ``Nan`` / ``Inf`` / ``NoTick`` for
@@ -471,6 +470,8 @@ Flow control
      - same as inputs
      - Forwards the first input to tick in input order; if the selected input
        invalidates, falls back to the most recent still-valid input.
+       Dictionaries apply this per key, bundles per field and fixed lists per
+       position. Sets publish the union of the inputs.
    * - ``all_``
      - variadic ``*args: TS<Bool>``; ``TSD<K, TS<Bool>>``
      - ``TS<Bool>``
@@ -1145,7 +1146,8 @@ application registers.
 Paths may be **qualified with scalar arguments** —
 ``service::path("prices", arg<"tier">(Str{"premium"}))`` — and each distinct
 argument set is an independent service instance (the implementation's
-``Scalar<"path", Str>`` receives the full qualified string). A descriptor may
+``Scalar<"path", Str>`` receives the full qualified string). ``Int{1}`` and
+``Float{1.0}`` are different arguments and name different instances. A descriptor may
 set ``static constexpr std::string_view default_path`` to change its default.
 Registering two implementations on the **same** path is rejected at build time
 (``std::invalid_argument``). Service descriptors may also be **templates** —
@@ -1306,8 +1308,10 @@ install: ``lower`` is core stdlib over the core ``Frame`` value kind.
 Input frames follow the graph's time-series ``Port`` parameter order. Scalar
 ``TS<T>`` uses ``date`` and ``value`` columns by default; ``TSD<K, TS<T>>``
 also uses ``key``; a ``TSB`` uses its field names. The same structural rules
-are used for the output. Standard operators must be registered before wiring,
-as for any other stdlib graph:
+are used for the output. Where a ``TSD<K, TS<T>>`` input frame has no column of
+the value name, or that name is the key column's, its first column that is
+neither the date nor the key is read. Standard operators must be registered
+before wiring, as for any other stdlib graph:
 
 .. code-block:: cpp
 

@@ -66,6 +66,29 @@ def test_data_frame_tsd_k_v():
     ]
 
 
+@pytest.mark.parametrize(
+    ("columns", "kwargs", "expected"),
+    [
+        (("bid", "ask"), {"value_col": "ask"}, "ask"),
+        (("bid", "ask"), {"value_col": "bid"}, "bid"),
+        (("bid", "ask"), {"value_col": "mid"}, "bid"),
+        (("bid", "ask"), {}, "bid"),
+        (("bid", "value"), {}, "value"),
+    ],
+)
+def test_data_frame_tsd_k_v_reads_the_named_column(columns, kwargs, expected):
+    """The named column, else the first that is neither date nor key (hgraph#2453)."""
+    prices = {"bid": 1.0, "ask": 2.0, "value": 3.0}
+    df = pa.table({"date": [MIN_ST], "key": ["a"], **{name: [prices[name]] for name in columns}})
+    assert eval_node(from_data_frame[TSD[str, TS[float]]], df=df, **kwargs) == [fd({"a": prices[expected]})]
+
+
+def test_data_frame_tsd_k_v_with_a_key_column_called_value():
+    """The default ``value_col`` must not give the keys as values (hgraph#2453)."""
+    df = pa.table({"date": [MIN_ST], "value": ["a"], "bid": ["b"]})
+    assert eval_node(from_data_frame[TSD[str, TS[str]]], df=df, key_col="value") == [fd({"a": "b"})]
+
+
 def test_to_data_frame_ts():
     @graph
     def g(ts: TS[int]) -> TS[Frame[compound_scalar(date=datetime, value=int)]]:

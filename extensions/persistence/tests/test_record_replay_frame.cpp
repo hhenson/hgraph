@@ -12,6 +12,7 @@
 #include <arrow/api.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 namespace test_detail
 {
@@ -807,6 +808,59 @@ TEST_CASE("frame backend: replay_const_value reads the last row at or before tm"
             .has_value());
     // Unknown key: empty.
     CHECK_FALSE(persistence::replay_const_value(state, "missing.key", int_meta).has_value());
+}
+
+TEST_CASE("frame backend: replay_const_value reads a recording of several chunks (hgraph#2310)")
+{
+    stdlib::register_standard_operators();
+    GlobalContext context;
+    const auto    state = context.state().view();
+    const auto    at = [](int offset) { return MIN_ST + TimeDelta{offset}; };
+    // Chunk lengths 0, 2, 1 and 2. scalar_segment stamps as-of = value time.
+    auto joined = arrow::ConcatenateTables(
+        {scalar_segment({}).table, scalar_segment({{at(0), Int{10}}, {at(2), Int{20}}}).table,
+         scalar_segment({{at(4), Int{30}}}).table,
+         scalar_segment({{at(6), Int{40}}, {at(8), Int{50}}}).table});
+    require_arrow(joined.status());
+    REQUIRE((*joined)->column(0)->num_chunks() > 1);
+    test_detail::store_write(state, "book.prices", Frame{*joined});
+
+    const auto *meta = scalar_descriptor<Int>::value_meta();
+    const auto  read = [&](DateTime tm, DateTime as_of) {
+        return persistence::replay_const_value(state, "book.prices", meta, tm, as_of);
+    };
+    CHECK_FALSE(read(at(-1), MAX_DT).has_value());
+    CHECK_FALSE(read(MAX_DT, at(-1)).has_value());
+    for (int offset = 0; offset < 10; ++offset)
+    {
+        CAPTURE(offset);
+        const Int expected = 10 * (offset / 2 + 1);
+        CHECK(read(at(offset), MAX_DT) == Value{expected});
+        CHECK(read(MAX_DT, at(offset)) == Value{expected});
+    }
+}
+
+TEST_CASE("frame backend: replay_const_value refuses a null time (hgraph#2310)")
+{
+    stdlib::register_standard_operators();
+    GlobalContext     context;
+    const auto        state = context.state().view();
+    const std::string column = GENERATE("__date_time__", "__as_of__");
+    CAPTURE(column);
+    const auto second = scalar_segment({{MIN_ST + TimeDelta{1}, Int{20}}}).table;
+    const int  index = second->schema()->GetFieldIndex(column);
+    auto       null = arrow::MakeArrayOfNull(second->field(index)->type(), 1);
+    require_arrow(null.status());
+    auto broken = second->SetColumn(index, second->field(index),
+                                    std::make_shared<arrow::ChunkedArray>(*null));
+    require_arrow(broken.status());
+    auto joined = arrow::ConcatenateTables({scalar_segment({{MIN_ST, Int{10}}}).table, *broken});
+    require_arrow(joined.status());
+    test_detail::store_write(state, "book.prices", Frame{*joined});
+
+    CHECK_THROWS_WITH(
+        persistence::replay_const_value(state, "book.prices", scalar_descriptor<Int>::value_meta()),
+        Catch::Matchers::ContainsSubstring("time column '" + column + "' is null at row 1"));
 }
 
 TEST_CASE("raw frame replay selects revisions independently of input row order")

@@ -94,6 +94,13 @@ depended upon by at least one live instance. It is destroyed
 removed from the key set whose only remaining users are internal dependents
 stays alive; once those dependents drop it, it is removed.
 
+A key that is removed and then requested again in the same cycle gets a **new**
+instance: any state the old one held starts again, including what its output
+held, and the new one publishes its value in that cycle. If the new one publishes
+nothing, the old value is withdrawn. This happens when an on-demand key's last reader leaves as
+another arrives, or when a key leaves the requested set as an instance starts to
+read it.
+
 Cycle detection
 ~~~~~~~~~~~~~~~~
 
@@ -253,16 +260,22 @@ pause, and the mesh node is the pause *boundary* that resolves it). The model:
   yielding ``mesh_subscribe`` node, which now reads the available result and
   produces its output, after which the downstream portion runs. The committed
   prefix is never re-entered. A dependency whose result was already available
-  causes no pause. "Already available" is precise: the dependency settled
-  *this* cycle, **or** it exists, is not itself paused, and has nothing
-  scheduled at or before the current time — a **quiescent** instance's current
-  output *is* its settled result and is read directly. Pausing on a quiescent
-  dependency would deadlock: the resolver only evaluates due-or-paused
-  instances, so the requester would re-pause on every pass until the settle
-  guard threw (regression 2026-07-15, exposed by the comparative bench's churn
-  scenario — a dependent re-registering against an instance that has no work
-  this cycle). Rank order keeps the quiescence test sound: a due dependency is
-  ranked below its requester and therefore ran earlier in the same pass.
+  causes no pause. "Already available" is precise: this cycle has **resolved**
+  the dependency. Either it settled *this* cycle, or the settle loop offered it
+  *this* cycle, after resolving its own dependencies, and it had nothing to do.
+  Such a **quiescent** instance's current output *is* its settled result and is
+  read directly.
+- Having nothing scheduled is **not** enough to be quiescent. An instance that is
+  itself parked, or that nothing has selected this cycle, is not due either, yet
+  a dependency further down its chain may still tick and change its result.
+  Reading it then publishes last cycle's value, and the settled reader is not
+  offered again (hgraph#2372). A requester therefore parks on every unresolved
+  dependency. Parking adds the dependency to the worklist, which offers it and,
+  by the same rule, its own dependencies first. An instance found quiescent wakes
+  its waiters exactly as a settled one does, so parking on one cannot deadlock
+  (regression 2026-07-15: a requester that paused on a quiescent instance was
+  retried until the settle guard threw). Once an instance is resolved, its other
+  readers use its output without waiting.
 - The orchestration is an **iterative worklist with a waiting stack** (not deep
   recursion): a parked instance is set aside, its dependency is run, then it is
   resumed. This bounds the C++ call stack regardless of dependency depth — the
@@ -303,7 +316,14 @@ REF-input dereferencing and no data-object back-pointer.
 
 **Lifecycle.** Create: build child, bind the key source, instantiate
 ``output[key]``, bind inputs + the forwarding output, start. Remove (refcount per
-*Removal* above): stop child, erase element, drop edges, destroy entry. On node
+*Removal* above): stop child, erase element, drop edges, destroy entry. The
+destroy waits for a later cycle, so the stopped child stays readable. A key
+requested again before then is created in a slot of its own
+(``KeySlotStore::insert_fresh``): the stopped graph is terminal, and it keeps the
+old slot until the ordinary erase (hgraph#2373). The output dictionary does give
+the key its old element back, so ``create_instance`` discards what that element
+holds before the key returns. The removal then stays in the cycle's delta unless
+the new instance publishes. On node
 stop: stop all instances, clear the output and dependency state.
 
 Implementation status
@@ -336,10 +356,10 @@ multi-cycle-settle ordering:
 
   The loop is **dependency-aware** (2026-09-18). An instance that pauses on a
   dependency which will settle this cycle is *parked* on it: it leaves the
-  candidate set and is offered again only when that dependency settles or is
-  removed. Rank order is therefore a heuristic that avoids needless pauses,
-  not what correctness rests on -- an instance evaluated ahead of its
-  dependency merely parks and is woken in its turn. Three things follow, each
+  candidate set and is offered again only when that dependency settles, is found
+  quiescent, or is removed. Rank order is therefore a heuristic that avoids
+  needless pauses, not what correctness rests on -- an instance evaluated ahead
+  of its dependency merely parks and is woken in its turn. Three things follow, each
   of which was separately quadratic in the depth of a chain discovered within
   one cycle:
 
@@ -354,6 +374,30 @@ multi-cycle-settle ordering:
     non-negative, as the checkpoint image requires, and the cascade remains for
     the real case of an existing dependency ranked at or above its requester.
 
+  A requester is offered again each time something it waits for resolves, so an
+  instance that reads N others can be woken N times. ``MeshDependencies`` keeps
+  its keys in insertion order with a count of the leading ones already found
+  resolved in this cycle, and each check resumes there. Checking all of them on
+  every wake was quadratic in N.
+
+  An instance found quiescent can become due later in the same cycle, for example
+  when it reads the mesh's key set and another instance is created. It is then
+  **reopened**, and so is every instance above it that was found quiescent on the
+  strength of it: none of them is resolved any more, so a reader that asks for
+  one parks until it is offered again. Marking only the instance that became due
+  let a reader that moved onto one further up publish its old value
+  (hgraph#2372). Each reader of a reopened instance checks that one dependency
+  again and keeps the rest of its count. A reader that drops a dependency keeps
+  its count too: the last key takes the place of the dropped one, and only that
+  key is checked again.
+
+  Each pass expands its candidates through the dependencies they read. It leaves
+  out an instance already resolved in this cycle, settled or quiescent, and does
+  not look below it; an instance leaves the candidate set once it is resolved. A
+  chain that ticks from its base settles one instance per pass, so offering the
+  resolved instances again in each pass was quadratic. Leaving out a quiescent
+  one is safe because it is reopened if anything below it becomes due.
+
   An instance still parked when the loop runs dry is waiting for a dependency
   that never settled; that raises the same ``mesh_ failed to settle within the
   cycle`` error the pass guard reports. The forward edges (requester → its
@@ -363,7 +407,8 @@ multi-cycle-settle ordering:
 
   ``tests/cpp/test_mesh.cpp`` ``[mesh-scaling]`` creates a chain on demand from
   its top: 1,000 deep went from 277 ms to 7.9 ms, flat at about 8 µs per
-  instance.
+  instance. The same tag covers one instance that reads up to 2,000 others, alone
+  and beside a chain as deep.
 - **Wiring**: the ``mesh_`` operator (``wire_mesh``, peer instantiation = ``map_``),
   the wiring-time **mesh-context stack** (pushed around the child compile), and
   ``mesh_(func)[k]`` access via ``mesh_ref<OUT>(w, key)`` (resolves the scope, wires a

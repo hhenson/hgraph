@@ -66,6 +66,15 @@ namespace hgraph::python_bridge
             return nb::isinstance<nb::dict>(object) || nb::hasattr(object, "items");
         }
 
+        /** An ``items`` attribute alone makes no mapping: the class of a
+            ``CompoundScalar`` may name a field or a method so. */
+        [[nodiscard]] bool python_is_mapping(nb::handle source)
+        {
+            return nb::isinstance<nb::dict>(source) ||
+                   (nb::hasattr(source, "items") &&
+                    nb::isinstance(source, nb::module_::import_("collections.abc").attr("Mapping")));
+        }
+
         template <typename Visitor>
         void for_each_python_mapping_item(nb::handle source, const char *what, Visitor visitor)
         {
@@ -320,7 +329,7 @@ namespace hgraph::python_bridge
                                                     DateTime modified_time)
         {
             nb::object object = nb::borrow<nb::object>(source);
-            if (python_has_items(source))
+            if (python_is_mapping(source))
             {
                 bool touched = false;
                 for_each_python_mapping_item(source, "TSB from_python", [&](nb::handle key, nb::handle value) {
@@ -757,15 +766,17 @@ namespace hgraph::python_bridge
             return to_python(Value{ValueView{seams::proxy_layout(context).delta_binding, memory}});
         }
 
+        [[nodiscard]] nb::object proxy_frozenset(const Range<ValueView> &keys)
+        {
+            nb::list items;
+            for (const auto key : keys) { items.append(to_python(key.binding(), key.data())); }
+            return nb::steal(PyFrozenSet_New(items.ptr()));
+        }
+
         template <seams::SetSurface Surface>
         [[nodiscard]] nb::object proxy_set_to_python(const void *context, const void *memory)
         {
-            nb::list items;
-            for (const auto key : seams::proxy_keys<Surface>(context, memory))
-            {
-                items.append(to_python(key.binding(), key.data()));
-            }
-            return nb::steal(PyFrozenSet_New(items.ptr()));
+            return proxy_frozenset(seams::proxy_keys<Surface>(context, memory));
         }
 
         [[nodiscard]] nb::object proxy_key_set_to_python(const void *context, const void *memory)
@@ -788,8 +799,8 @@ namespace hgraph::python_bridge
         {
             if (seams::proxy_key_set_tracking(memory).last_modified_time != evaluation_time) { return nb::none(); }
             nb::dict result;
-            result[nb::str{"added"}]   = proxy_set_to_python<seams::SetSurface::added>(context, memory);
-            result[nb::str{"removed"}] = proxy_set_to_python<seams::SetSurface::removed>(context, memory);
+            result[nb::str{"added"}]   = proxy_frozenset(seams::proxy_membership_keys<seams::SetSurface::added>(context, memory));
+            result[nb::str{"removed"}] = proxy_frozenset(seams::proxy_membership_keys<seams::SetSurface::removed>(context, memory));
             return result;
         }
 

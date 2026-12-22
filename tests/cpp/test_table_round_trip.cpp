@@ -180,6 +180,38 @@ TEST_CASE("table codec: the round trip covers every supported leaf type")
     CHECK(covered.size() == supported.size());
 }
 
+TEST_CASE("table codec: a date32 day outside years 1 to 9999 is refused, not wrapped")
+{
+    // Day 23'956'986 is in year 67562, which a 16-bit year reads as 2026.
+    const auto *date_meta = scalar_descriptor<Date>::value_meta();
+    const auto *range_meta = scalar_descriptor<CivilDateRange>::value_meta();
+    const auto range_type = table_converter(range_meta).columns.front().type;
+    for (const std::int32_t day : {2'932'897, 23'956'986, -719'163})
+    {
+        INFO(day);
+        arrow::Date32Builder dates;
+        REQUIRE(dates.Append(day).ok());
+        std::shared_ptr<arrow::Array> cells;
+        REQUIRE(dates.Finish(&cells).ok());
+        CHECK_THROWS_AS(read_table_cell(date_meta, *cells, *arrow::schema({arrow::field("value", arrow::date32())}), 0),
+                        std::overflow_error);
+
+        std::unique_ptr<arrow::ArrayBuilder> builder;
+        REQUIRE(arrow::MakeBuilder(arrow::default_memory_pool(), range_type, &builder).ok());
+        auto &range = static_cast<arrow::StructBuilder &>(*builder);
+        REQUIRE(range.Append().ok());
+        REQUIRE(static_cast<arrow::Date32Builder &>(*range.field_builder(0)).Append(day).ok());
+        REQUIRE(range.field_builder(1)->AppendNull().ok());
+        REQUIRE(static_cast<arrow::BooleanBuilder &>(*range.field_builder(2)).Append(true).ok());
+        REQUIRE(static_cast<arrow::BooleanBuilder &>(*range.field_builder(3)).Append(false).ok());
+        REQUIRE(static_cast<arrow::BooleanBuilder &>(*range.field_builder(4)).Append(false).ok());
+        std::shared_ptr<arrow::Array> ranges;
+        REQUIRE(builder->Finish(&ranges).ok());
+        CHECK_THROWS_AS(read_table_cell(range_meta, *ranges, *arrow::schema({arrow::field("value", range_type)}), 0),
+                        std::overflow_error);
+    }
+}
+
 TEST_CASE("table codec: tenor preserves its form and refuses ambiguous counts")
 {
     const auto business = sample_of<Tenor>("business days", Tenor::business_days(std::numeric_limits<std::int64_t>::max()));

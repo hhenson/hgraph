@@ -9,10 +9,12 @@
 #include <hgraph/types/time_series/ts_output/forwarding.h>
 #include <hgraph/util/scope.h>
 
+#include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <iostream>
@@ -254,6 +256,64 @@ namespace
             return DirectBookSwitch::compose(w, fixed, second, b);
         }
     };
+
+    template <typename Parent> struct ReadParentClock
+    {
+        static void eval(In<"items", Parent> items, Out<TS<Str>> out) {
+            const auto view  = items.base().borrowed_ref();
+            const auto child = [&](std::size_t index) {
+                if (view.schema()->kind == TSTypeKind::TSL) {
+                    const auto list = view.as_list();
+                    return list.at(index);
+                }
+                const auto bundle = view.as_bundle();
+                return bundle.at(index);
+            };
+            const auto first  = child(0);
+            const auto second = child(1);
+            CHECK(view.last_modified_time() == std::max(first.last_modified_time(), second.last_modified_time()));
+            const auto mark = [](const TSInputView &position) { return position.modified() ? Str{"M"} : Str{"-"}; };
+            out.set(mark(view) + mark(first) + mark(second));
+        }
+    };
+
+    template <typename T, bool Bundle> struct ReturningChild
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<N> choice, Port<T> a, Port<T> b, Port<T> other) {
+            const auto inner = ForwardingMux<T>::compose(w, choice, a, b);
+            const auto child = ForwardingMux<T>::compose(w, choice, inner, a);
+            if constexpr (Bundle) {
+                using Pair = UnNamedTSB<Field<"child", T>, Field<"other", T>>;
+                return wire<ReadParentClock<Pair>>(w, stdlib::to_tsb<Pair>(w, child, other));
+            } else {
+                using Pair = TSL<T, 2>;
+                return wire<ReadParentClock<Pair>>(w, stdlib::to_tsl<Pair>(w, child, other));
+            }
+        }
+    };
+
+    template <typename T, typename V> void check_returning_child(const V &a, const V &b, const V &x, const V &tick) {
+        const auto check = [&](const auto &a_ticks, const auto &x_ticks, Str second) {
+            const auto choice   = values<Int>(0, 1);
+            const auto expected = values<Str>(Str{"MMM"}, std::move(second));
+            CHECK_OUTPUT((eval_node<ReturningChild<T, true>>(choice, a_ticks, values<V>(b), x_ticks)), expected);
+            CHECK_OUTPUT((eval_node<ReturningChild<T, false>>(choice, a_ticks, values<V>(b), x_ticks)), expected);
+        };
+        check(values<V>(a), values<V>(x), "---");
+        // A real tick in the cycle is kept: the sibling's, or the producer's own.
+        check(values<V>(a), values<V>(x, tick), "M-M");
+        check(values<V>(a, tick), values<V>(x), "MM-");
+    }
+
+    TEST_CASE("A keyed child that returns to its producer leaves its assembled parent unmodified",
+              "[keyed-forwarding][hgraph#2355]") {
+        stdlib::register_standard_operators();
+        check_returning_child<Book, Value>(dict_delta<Int, N>({{1, 10}}), dict_delta<Int, N>({{9, 90}}),
+                                    dict_delta<Int, N>({{5, 50}}), dict_delta<Int, N>({{7, 70}}));
+        check_returning_child<TSS<Int>, Value>(set_delta<Int>({1}, {}), set_delta<Int>({9}, {}), set_delta<Int>({5}, {}),
+                                        set_delta<Int>({7}, {}));
+        check_returning_child<N, Int>(10, 90, 50, 70);
+    }
 
     TEST_CASE("An idle retarget samples overlap through three keyed switches", "[keyed-forwarding]") {
         stdlib::register_standard_operators();
@@ -1043,8 +1103,9 @@ namespace
         const auto out = restored_outer.view(later);
         CHECK(out.forwarding_target().same_as(restored_inner.view(later).handle()));
         CHECK(resolve_forwarding_source(out.borrowed_ref()).handle().same_as(b.view(later).handle()));
-        CHECK(set_keys(out.as_dict().removed_keys()) == std::set<Int>{1});
-        CHECK(set_keys(out.as_dict().added_keys()) == std::set<Int>{2});
+        const auto out_dict = out.as_dict();
+        CHECK(set_keys(out_dict.removed_keys()) == std::set<Int>{1});
+        CHECK(set_keys(out_dict.added_keys()) == std::set<Int>{2});
     }
 
     TEST_CASE("Producer destruction clears the value while followers retain live endpoints", "[keyed-forwarding][lifetime]") {
@@ -1172,8 +1233,9 @@ namespace
         const auto after = outer.view(move);
         CHECK(after.modified() == ticked);
         CHECK(after.as_dict().key_set().modified() == ticked);
-        CHECK(set_keys(after.as_dict().removed_keys()).empty());
-        CHECK(set_keys(after.as_dict().added_keys()) == (ticked ? std::set<Int>{5} : std::set<Int>{}));
+        const auto after_dict = after.as_dict();
+        CHECK(set_keys(after_dict.removed_keys()).empty());
+        CHECK(set_keys(after_dict.added_keys()) == (ticked ? std::set<Int>{5} : std::set<Int>{}));
         const auto insertions = observer.insertions;
         set_book(b, move + MIN_TD, 3, 30);
         CHECK(observer.insertions == insertions);
@@ -1328,6 +1390,168 @@ namespace
                       << " move_ns_per_link=" << (moves - growth) / (iterations * n)
                       << " signal_read_ns=" << read_ns << '\n';
         }
+    }
+
+    // Key 2 is a member from step 1 and has a value from step 2.
+    struct HoldUnsetKey
+    {
+        static void eval(In<"step", N> step, Out<Book> out) {
+            if (step.value() == 1) {
+                static_cast<void>(out.at(Int{2}));
+                out.at(Int{1}).set(Int{10});
+            } else {
+                out.at(Int{2}).set(Int{20});
+            }
+        }
+    };
+
+    template <typename Dict> Str valid_surfaces(const Dict &dict) {
+        std::string result;
+        const auto  add = [&](const ValueView &key) { result += std::to_string(key.checked_as<Int>()); };
+        for (const auto key : dict.keys()) { add(key); }
+        result += "|";
+        for (const auto key : dict.valid_keys()) { add(key); }
+        result += "|";
+        for (const auto &[key, child] : dict.valid_items()) { add(key); }
+        result += "|";
+        for (const auto &child : dict.valid_values()) { result += std::to_string(child.value().template checked_as<Int>()) + ","; }
+        return result;
+    }
+
+    struct ReadValidSurfaces
+    {
+        static void eval(In<"clock", N>, In<"dict", Book, InputActivity::Passive, InputValidity::Unchecked> dict,
+                         Out<TS<Str>> out) {
+            const auto view = dict.base().as_dict();
+            out.set(valid_surfaces(view));
+        }
+    };
+
+    struct ReadSwitchedValidSurfaces
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<N> clock, Port<N> choice, Port<Book> a, Port<N> step) {
+            return wire<ReadValidSurfaces>(w, clock, ForwardingMux<Book>::compose(w, choice, a, wire<HoldUnsetKey>(w, step)));
+        }
+    };
+
+    TEST_CASE("A switched dictionary's valid ranges leave out a key without a value", "[keyed-forwarding][hgraph#2356]") {
+        stdlib::register_standard_operators();
+        CHECK_OUTPUT(eval_node<ReadSwitchedValidSurfaces>(values<Int>(0, 1, 2, 3), values<Int>(0, 1),
+                                                          values<Value>(dict_delta<Int, N>({{1, 5}})),
+                                                          values<Int>(1, none, none, 2)),
+                     values<Str>("1|1|1|5,", "21|1|1|10,", "21|1|1|10,", "21|21|21|20,10,"));
+    }
+
+    TEST_CASE("A forwarding dictionary output's valid ranges leave out a key without a value",
+              "[keyed-forwarding][hgraph#2356]") {
+        TSOutput source{ts_type<Book>()};
+        TSOutput forwarding{TSEndpointSchema::peered(ts_type<Book>())};
+        const Value one{Int{1}}, two{Int{2}}, ten{Int{10}};
+        {
+            const auto view     = source.view(MIN_ST);
+            const auto dict     = view.as_dict();
+            auto       mutation = dict.begin_mutation(MIN_ST);
+            static_cast<void>(mutation.at(two.view()));
+            mutation.set(one.view(), ten.view());
+        }
+        forwarding.view(MIN_ST).bind_forwarding_target_sampled(source.view(MIN_ST));
+        for (const auto time : {MIN_ST, MIN_ST + MIN_TD}) {
+            const auto view = forwarding.view(time);
+            const auto dict = view.as_dict();
+            CHECK(valid_surfaces(dict) == "21|1|1|10,");
+            const auto data = dict.data_view();
+            CHECK(valid_surfaces(data) == "21|1|1|10,");
+        }
+    }
+
+    using Refs = TSD<Int, REF<N>>;
+
+    // Key 1 never has a value. Step 4 adds and removes key 5 in one evaluation.
+    template <typename Dict> struct ChurnUnsetKeys
+    {
+        static void eval(In<"step", N> step, In<"value", REF<N>, InputActivity::Passive> value, Out<Dict> out) {
+            switch (step.value()) {
+                case 1:
+                    static_cast<void>(out.at(Int{1}));
+                    if constexpr (std::is_same_v<Dict, Refs>) {
+                        out.at(Int{2}).set(value.value());
+                    } else {
+                        out.at(Int{2}).set(Int{20});
+                    }
+                    break;
+                case 2: REQUIRE(out.erase(Int{1})); break;
+                case 3: static_cast<void>(out.at(Int{3})); break;
+                default:
+                    static_cast<void>(out.at(Int{5}));
+                    REQUIRE(out.erase(Int{5}));
+                    break;
+            }
+        }
+    };
+
+    template <typename Dict> struct ReadMembership
+    {
+        static void eval(In<"dict", Dict> dict, Out<TS<Str>> out) {
+            const auto  view = dict.base().as_dict();
+            std::string result;
+            for (const auto key : view.added_keys()) { result += "+" + std::to_string(key.template checked_as<Int>()); }
+            for (const auto key : view.removed_keys()) { result += "-" + std::to_string(key.template checked_as<Int>()); }
+            out.set(result);
+        }
+    };
+
+    template <typename Source, typename Read, bool Forwarded> struct ReadChurn
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<N> step, Port<N> value) {
+            Port<Source> dict = wire<ChurnUnsetKeys<Source>>(w, step, value);
+            if constexpr (Forwarded) {
+                dict = ForwardingMux<Source>::compose(w, wire<stdlib::const_, N>(w, Int{0}), dict, dict);
+            }
+            return wire<ReadMembership<Read>>(w, dict);
+        }
+    };
+
+    TEMPLATE_TEST_CASE("A reference reader is told that a key without a value was removed",
+                       "[keyed-forwarding][hgraph#2368]", (ReadChurn<Book, Book, false>), (ReadChurn<Book, Refs, false>),
+                       (ReadChurn<Refs, Book, false>), (ReadChurn<Refs, Book, true>)) {
+        stdlib::register_standard_operators();
+        CHECK_OUTPUT(eval_node<TestType>(values<Int>(1, 2, 3, 4), values<Int>(20)),
+                     values<Str>("+1+2", "-1", "+3", none));
+    }
+
+    TEST_CASE("Removing a key without a reference from a linked source wakes its proxy", "[keyed-forwarding][hgraph#2368]") {
+        // A link has no slot-level removals of its own to offer (P8), so this
+        // erase must not throw out of the source.
+        TSOutput    child{ts_type<N>()}, source{ts_type<Refs>()}, link{TSEndpointSchema::peered(ts_type<Refs>())};
+        const Value one{Int{1}}, two{Int{2}}, reference{TimeSeriesReference::peered(child.view(MIN_ST))};
+        {
+            const auto view     = source.view(MIN_ST);
+            const auto dict     = view.as_dict();
+            auto       mutation = dict.begin_mutation(MIN_ST);
+            static_cast<void>(mutation.at(one.view()));
+            mutation.set(two.view(), reference.view());
+        }
+        link.view(MIN_ST).bind_forwarding_target_sampled(source.view(MIN_ST));
+        const auto handle = link.view(MIN_ST).binding_for(*ts_type<Book>());
+
+        struct Wake : Notifiable
+        {
+            int  count{0};
+            void notify(DateTime) override { ++count; }
+        } wake;
+        const auto first = handle.view(MIN_ST);
+        first.data_view().subscribe(&wake);
+        const auto unsubscribe = make_scope_exit([&] { first.data_view().unsubscribe(&wake); });
+
+        const auto later = MIN_ST + MIN_TD;
+        {
+            const auto view     = source.view(later);
+            const auto dict     = view.as_dict();
+            auto       mutation = dict.begin_mutation(later);
+            CHECK(mutation.erase(one.view()));
+        }
+        CHECK(wake.count == 1);
+        CHECK(handle.view(later).modified());
     }
 
 }  // namespace

@@ -465,7 +465,9 @@ Configuration reference
 * request shape: ``max_header_bytes`` (64 KiB), ``max_body_bytes``
   (16 MiB);
 * time: ``request_timeout_ms`` (30 s — the transport-503 deadline),
-  ``idle_timeout_ms`` (60 s), ``keep_alive_timeout_ms`` (15 s),
+  ``idle_timeout_ms`` (60 s), ``keep_alive_timeout_ms`` (15 s — how long the
+  server waits for the client to hang up after it answers a request that it did
+  not read to the end),
   ``shutdown_drain_timeout_ms`` (5 s);
 * ingress bounds: ``ingress_record_limit`` / ``ingress_byte_limit``
   (10 000 / 64 MiB) and the WS pair, ``watermark_high_pct`` /

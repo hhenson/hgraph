@@ -100,7 +100,9 @@ Authoring decorators
    pairs and must declare a ``TS[...]`` return annotation. A delay is relative
    to the current evaluation time. Resolved times must increase strictly,
    including times already past. The source skips past items in the current
-   evaluation and publishes each remaining value at its resolved time.
+   evaluation and publishes each remaining value at its resolved time. An
+   extra wake requested through an injected ``SCHEDULER`` or ``NODE`` neither
+   publishes the pending value early nor resumes the callable.
    Wiring-time arguments are captured per call. A stop hook may be registered
    with ``@source.stop``.
 
@@ -139,8 +141,10 @@ Authoring decorators
    :param label: Diagnostic label used in the wired graph.
    :param deprecated: ``True`` or a message string to emit a deprecation
        warning when the source is wired.
-   :param conflate: Merge pending deltas into one current-state update when
-       producers run ahead of graph evaluation.
+   :param conflate: Merge pending deltas into the state already emitted when
+       producers run ahead of graph evaluation. A delta that cannot share a
+       cycle with an earlier one, such as a second ``TSW`` sample, waits for
+       the next cycle.
    :param burst: Deliver all scalar values pending at evaluation as one
        homogeneous tuple. The output must be ``TS[tuple[SCALAR, ...]]``;
        sender calls accept one ``SCALAR`` at a time.

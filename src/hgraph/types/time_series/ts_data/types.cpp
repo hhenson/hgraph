@@ -675,7 +675,7 @@ namespace hgraph
         {
             if (seen_trackings_)
             {
-                if (!seen_trackings_->insert(tracking).second) { return; }
+                if (!seen_trackings_->try_emplace(tracking, overflow_trackings_.size()).second) { return; }
                 overflow_trackings_.push_back(tracking);
                 return;
             }
@@ -695,15 +695,15 @@ namespace hgraph
             overflow_trackings_.push_back(tracking);
             if (overflow_trackings_.size() >= deferred_set_threshold)
             {
-                seen_trackings_ = std::make_unique<std::unordered_set<const void *>>();
+                seen_trackings_ = std::make_unique<RecordedPositions>();
                 seen_trackings_->reserve(inline_tracking_count_ + overflow_trackings_.size() * 2);
                 for (std::size_t i = 0; i < inline_tracking_count_; ++i)
                 {
-                    if (inline_trackings_[i] != nullptr) { seen_trackings_->insert(inline_trackings_[i]); }
+                    if (inline_trackings_[i] != nullptr) { seen_trackings_->emplace(inline_trackings_[i], inline_position); }
                 }
-                for (const auto *existing : overflow_trackings_)
+                for (std::size_t i = 0; i < overflow_trackings_.size(); ++i)
                 {
-                    if (existing != nullptr) { seen_trackings_->insert(existing); }
+                    if (overflow_trackings_[i] != nullptr) { seen_trackings_->emplace(overflow_trackings_[i], i); }
                 }
             }
         }
@@ -712,7 +712,7 @@ namespace hgraph
         {
             if (seen_key_sets_)
             {
-                if (!seen_key_sets_->insert(storage).second) { return; }
+                if (!seen_key_sets_->try_emplace(storage, overflow_key_sets_.size()).second) { return; }
                 overflow_key_sets_.push_back({storage, flush_fn});
                 return;
             }
@@ -732,15 +732,15 @@ namespace hgraph
             overflow_key_sets_.push_back({storage, flush_fn});
             if (overflow_key_sets_.size() >= deferred_set_threshold)
             {
-                seen_key_sets_ = std::make_unique<std::unordered_set<const void *>>();
+                seen_key_sets_ = std::make_unique<RecordedPositions>();
                 seen_key_sets_->reserve(inline_key_set_count_ + overflow_key_sets_.size() * 2);
                 for (std::size_t i = 0; i < inline_key_set_count_; ++i)
                 {
-                    if (inline_key_sets_[i].storage != nullptr) { seen_key_sets_->insert(inline_key_sets_[i].storage); }
+                    if (inline_key_sets_[i].storage != nullptr) { seen_key_sets_->emplace(inline_key_sets_[i].storage, inline_position); }
                 }
-                for (const auto &existing : overflow_key_sets_)
+                for (std::size_t i = 0; i < overflow_key_sets_.size(); ++i)
                 {
-                    if (existing.storage != nullptr) { seen_key_sets_->insert(existing.storage); }
+                    if (overflow_key_sets_[i].storage != nullptr) { seen_key_sets_->emplace(overflow_key_sets_[i].storage, i); }
                 }
             }
         }
@@ -844,11 +844,18 @@ namespace hgraph
                 {
                     if (scope->inline_trackings_[i] == tracking) { scope->inline_trackings_[i] = nullptr; }
                 }
+                if (scope->seen_trackings_)
+                {
+                    const auto recorded = scope->seen_trackings_->find(tracking);
+                    if (recorded == scope->seen_trackings_->end()) { continue; }
+                    if (recorded->second != inline_position) { scope->overflow_trackings_[recorded->second] = nullptr; }
+                    scope->seen_trackings_->erase(recorded);
+                    continue;
+                }
                 for (auto *&entry : scope->overflow_trackings_)
                 {
                     if (entry == tracking) { entry = nullptr; }
                 }
-                if (scope->seen_trackings_) { scope->seen_trackings_->erase(tracking); }
             }
         }
 
@@ -861,11 +868,18 @@ namespace hgraph
                 {
                     if (scope->inline_key_sets_[i].storage == storage) { scope->inline_key_sets_[i] = {}; }
                 }
+                if (scope->seen_key_sets_)
+                {
+                    const auto recorded = scope->seen_key_sets_->find(storage);
+                    if (recorded == scope->seen_key_sets_->end()) { continue; }
+                    if (recorded->second != inline_position) { scope->overflow_key_sets_[recorded->second] = {}; }
+                    scope->seen_key_sets_->erase(recorded);
+                    continue;
+                }
                 for (auto &entry : scope->overflow_key_sets_)
                 {
                     if (entry.storage == storage) { entry = {}; }
                 }
-                if (scope->seen_key_sets_) { scope->seen_key_sets_->erase(storage); }
             }
         }
     }  // namespace detail

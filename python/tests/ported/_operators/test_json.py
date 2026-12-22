@@ -1,3 +1,4 @@
+import json
 from dataclasses import dataclass
 
 import pytest
@@ -162,3 +163,24 @@ def test_combine_json_dereferences_reference_arguments():
     result = eval_node(g, [True], [8], [-6])[0]
     assert isinstance(result, JSON)
     assert result.to_python() == {"v": 8}
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_json_encode_and_decode_non_finite_floats_as_python_does(value):
+    @graph
+    def encode(x: TS[float]) -> TS[str]:
+        return json_encode[str](combine[TS[JSON]](a=x, b="NaN"))
+
+    @graph
+    def decode(text: TS[str]) -> TS[JSON]:
+        return json_decode(text)
+
+    @graph
+    def leaf(text: TS[bytes]) -> TS[float]:
+        return json_decode(text)["a"].float
+
+    expected = {"a": value, "b": [value, None], "c": "NaN"}
+    text = json.dumps(expected)
+    assert repr(eval_node(decode, [text])[0].to_python()) == repr(expected)
+    assert repr(eval_node(leaf, [text.encode()])) == repr([value])
+    assert eval_node(encode, [value]) == [json.dumps({"a": value, "b": "NaN"})]

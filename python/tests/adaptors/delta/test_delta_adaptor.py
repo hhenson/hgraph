@@ -1,7 +1,10 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import pyarrow as pa
+import pytest
 
 import hgraph as hg
 from hgraph.adaptors.delta import (
@@ -353,3 +356,127 @@ def test_tsd_to_frame_emits_multiple_row_count_batches():
             (hg.MIN_ST + 3 * hg.MIN_TD, "c", "c", 4),
         ], as_of),
     ]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("reply_first", [False, True])
+def test_delta_read_client_can_leave_before_its_first_reply(monkeypatch, reply_first):
+    from hgraph.adaptors.delta import delta_adaptor_raw as raw
+
+    stream_type = hg.TSB[hg.stream.Stream[hg.stream.Data[hg.Frame]]]
+    release, reading, wired = (threading.Event() for _ in range(3))
+    replied = {name: threading.Event() for name in ("slow", "fast", "last")}
+    reads, senders, stored, errors = {}, {}, {}, []
+
+    class Table:
+        def __init__(self, path, storage_options=None):
+            self.name = path.rsplit("/", 1)[1]
+
+        def to_pyarrow_table(self, filters=None, columns=None):
+            if self.name == "slow":
+                reading.set()
+                release.wait()
+            return pa.table({"value": [1]})
+
+    class Pool(ThreadPoolExecutor):
+        def submit(self, fn, *args):
+            future = super().submit(fn, *args)
+            reads[next(a for a in args if str(a).startswith("mem/"))] = future
+            return future
+
+    pool = Pool(4)
+    monkeypatch.setattr(raw, "_require_delta_lake", lambda: (Table, None, None))
+    monkeypatch.setattr(
+        raw, "adaptor_executor", lambda: hg.const(pool, tp=hg.TS[raw.Executor]))
+
+    real_push_queue = raw.push_queue
+
+    def observed_push_queue(tp):
+        """Record the keys of the adaptor's reply store."""
+        def decorate(fn):
+            node = real_push_queue(tp)(fn)
+
+            def call():
+                output = node()
+
+                @hg.sink_node
+                def observe(replies: tp):
+                    stored["count"] = len(replies)
+
+                observe(output)
+                return output
+            return call
+        return decorate
+
+    monkeypatch.setattr(raw, "push_queue", observed_push_queue)
+
+    @hg.push_queue(hg.TSD[str, hg.TS[str]])
+    def clients(sender):
+        senders["clients"] = sender
+
+    @hg.push_queue(hg.TS[bool])
+    def finished(sender):
+        senders["finished"] = sender
+
+    @hg.sink_node
+    def stop(done: hg.TS[bool], engine: hg.EvaluationEngineApi = None):
+        engine.request_engine_stop()
+
+    @hg.sink_node
+    def started(ready: hg.TS[bool]):
+        wired.set()
+
+    @hg.sink_node
+    def capture(table: hg.TS[str], response: stream_type):
+        if response.status.valid:
+            replied[table.value].set()
+
+    @hg.graph
+    def client(table: hg.TS[str]):
+        capture(table, raw.delta_read_adaptor_raw(path="mem/", table=table))
+
+    @hg.graph
+    def app():
+        hg.register_adaptor("mem/", raw.delta_read_adaptor_raw_impl)
+        hg.map_(client, table=clients())
+        started(hg.const(True))
+        stop(finished())
+
+    def drive():
+        try:
+            wired.wait()
+            clients = senders["clients"]
+            clients({"c1": "slow"})
+            reading.wait()
+            if reply_first:
+                release.set()
+                replied["slow"].wait()
+            clients({"c1": hg.REMOVE})
+            clients({"c2": "fast"})
+            replied["fast"].wait()
+            release.set()
+            # A read ends after it has queued its reply, so the late reply is
+            # in the queue before this client's.
+            reads["mem/slow"].result()
+            clients({"c3": "last"})
+            replied["last"].wait()
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            release.set()
+            senders["finished"](True)
+
+    driver = threading.Thread(target=drive, daemon=True)
+    with hg.GlobalContext(hg.GlobalState()):
+        driver.start()
+        try:
+            hg.run_graph(app, run_mode=hg.EvaluationMode.REAL_TIME)
+        finally:
+            # A graph that failed sets none of these; its error is the result.
+            for event in (release, reading, wired, *replied.values()):
+                event.set()
+            driver.join()
+            pool.shutdown()
+
+    assert errors == []
+    assert stored["count"] == 2  # "fast" and "last"

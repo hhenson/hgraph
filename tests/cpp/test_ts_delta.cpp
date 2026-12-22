@@ -11,6 +11,7 @@
 #include <hgraph/lib/std/operators/higher_order.h>
 #include <hgraph/lib/std/operators/registration.h>
 #include <hgraph/lib/std/operators/stream.h>
+#include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/testing/record_replay.h>
 #include <hgraph/runtime/runtime.h>
 #include <hgraph/runtime/registry_snapshot.h>
@@ -29,9 +30,15 @@
 #include <hgraph/types/value/binary_codec.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <fmt/format.h>
+#include <fmt/ranges.h>
 
+#include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstdint>
+#include <map>
+#include <set>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -1415,6 +1422,81 @@ TEST_CASE("ts_delta: reconciling held window history keeps source times") {
   CHECK(result.time_at(0) == next);
 }
 
+TEST_CASE("ts_delta: a growing list truncated this cycle cannot grow back until the next") {
+  using Growing = TSL<TS<Int>>;
+  TSOutput output{schema_descriptor<Growing>::ts_meta()};
+  apply_delta(output.view(MIN_ST), dynamic_list_delta<TS<Int>>({{0, 1}, {1, 2}, {2, 3}}, {}, 3).view());
+
+  const auto shrink = dynamic_list_delta<TS<Int>>({}, {}, 1);
+  const auto edit = dynamic_list_delta<TS<Int>>({{0, 7}});
+  const auto grow = dynamic_list_delta<TS<Int>>({{2, 9}}, {}, 3);
+  auto now = output.view(MIN_ST + MIN_TD);
+  CHECK_FALSE(delta_conflicts(now, shrink.view()));
+  apply_delta(now, shrink.view());
+  CHECK_FALSE(delta_conflicts(now, edit.view()));
+  CHECK(delta_conflicts(now, grow.view()));
+
+  auto next = output.view(MIN_ST + 2 * MIN_TD);
+  CHECK_FALSE(delta_conflicts(next, grow.view()));
+  apply_delta(next, grow.view());
+  const auto list = next.as_list();
+  REQUIRE(list.size() == 3);
+  CHECK_FALSE(list.at(1).valid());
+}
+
+TEST_CASE("ts_delta: any growth into a tail truncated this cycle conflicts") {
+  using Growing = TSL<TS<Int>>;
+  const auto shrink = dynamic_list_delta<TS<Int>>({}, {}, 1);
+  const auto now_time = MIN_ST + MIN_TD;
+  TSOutput output{schema_descriptor<Growing>::ts_meta()};
+
+  SECTION("a position past the end grows the list without a size") {
+    apply_delta(output.view(MIN_ST), dynamic_list_delta<TS<Int>>({{0, 1}, {1, 2}, {2, 3}}, {}, 3).view());
+    auto now = output.view(now_time);
+    apply_delta(now, shrink.view());
+    CHECK(delta_conflicts(now, dynamic_list_delta<TS<Int>>({{2, 9}}).view()));
+  }
+
+  SECTION("the list ends the truncation at the length it started the cycle with") {
+    apply_delta(output.view(MIN_ST), dynamic_list_delta<TS<Int>>({{0, 1}}, {}, 1).view());
+    auto now = output.view(now_time);
+    const auto grow = dynamic_list_delta<TS<Int>>({{1, 2}}, {}, 3);
+    CHECK_FALSE(delta_conflicts(now, grow.view()));
+    apply_delta(now, grow.view());
+    apply_delta(now, shrink.view());
+    CHECK(delta_conflicts(now, dynamic_list_delta<TS<Int>>({{2, 9}}, {}, 3).view()));
+    CHECK_FALSE(delta_conflicts(now, dynamic_list_delta<TS<Int>>({{0, 9}}).view()));
+  }
+
+  auto next = output.view(now_time + MIN_TD);
+  const auto regrow = dynamic_list_delta<TS<Int>>({{2, 9}});
+  CHECK_FALSE(delta_conflicts(next, regrow.view()));
+  apply_delta(next, regrow.view());
+  const auto list = next.as_list();
+  REQUIRE(list.size() == 3);
+  CHECK_FALSE(list.at(1).valid());
+}
+
+TEST_CASE("ts_delta: asking an unbound output about conflicts is reported") {
+  CHECK_THROWS_AS(delta_conflicts(TSOutputView{}, Value{Int{1}}.view()), std::logic_error);
+}
+
+TEST_CASE("ts_delta: a delta conflicts through nested keys only where a window already ticked") {
+  using Books = TSD<Int, TSD<Int, TSW<Int, 3, 1>>>;
+  const auto sample = [](Int outer, Int inner, Int value) {
+    using Inner = TSD<Int, TSW<Int, 3, 1>>;
+    return dict_delta<Int, Inner>({{outer, dict_delta<Int, TSW<Int, 3, 1>>({{inner, window_delta<Int>(value)}})}});
+  };
+  TSOutput output{schema_descriptor<Books>::ts_meta()};
+  auto now = output.view(MIN_ST);
+  CHECK_FALSE(delta_conflicts(now, sample(1, 1, 5).view()));
+  apply_delta(now, sample(1, 1, 5).view());
+  CHECK(delta_conflicts(now, sample(1, 1, 6).view()));
+  CHECK_FALSE(delta_conflicts(now, sample(1, 2, 6).view()));
+  CHECK_FALSE(delta_conflicts(now, sample(2, 1, 6).view()));
+  CHECK_FALSE(delta_conflicts(output.view(MIN_ST + MIN_TD), sample(1, 1, 6).view()));
+}
+
 TEST_CASE("ts_delta: capture/apply round-trip a SIGNAL tick delta") {
   (void)TypeRegistry::instance().register_scalar<bool>("bool");
   const std::vector<std::optional<Value>> deltas{Value{true}, Value{true},
@@ -2712,4 +2794,347 @@ TEST_CASE("fixed TSL of size zero: empty publication, quiet repeats, invalidatio
   CHECK_THROWS_AS(out.begin_mutation(MIN_ST).copy_value_from(one_elem_list.view()), std::invalid_argument);
   Value bad_copy{one_elem_list};
   CHECK_THROWS_AS(out.begin_mutation(MIN_ST).move_value_from(std::move(bad_copy)), std::invalid_argument);
+}
+
+namespace {
+using CopyInner = TSD<Int, TS<Int>>;
+using CopyRow = TSB<"CopyRow", Field<"a", TS<Int>>, Field<"d", CopyInner>>;
+
+TSDataView copy_entry(const TSDataView &dict, Int key, DateTime now) {
+  auto view = dict.as_dict();
+  auto mutation = view.begin_mutation(now);
+  return mutation.at(Value{key}.view());
+}
+
+void copy_put(const TSDataView &dict, Int key, Int value, DateTime now) {
+  static_cast<void>(copy_entry(dict, key, now).begin_mutation(now).copy_value_from(Value{value}.view()));
+}
+} // namespace
+
+TEST_CASE("whole dictionary copy keeps a key whose value is unset (hgraph#2369)") {
+  const auto *schema = schema_descriptor<CopyInner>::ts_meta();
+  TSOutput source{schema}, target{schema};
+  const auto from = source.data_view(), to = target.data_view();
+  const auto copy = [&](DateTime now) { return to.begin_mutation(now).copy_value_from(from.value()); };
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD, t4 = t3 + MIN_TD, t5 = t4 + MIN_TD;
+
+  copy_put(from, 7, 1, t1);
+  CHECK(copy(t1));
+
+  copy_put(from, 7, 2, t2);
+  static_cast<void>(copy_entry(from, 8, t2));
+  CHECK(copy(t2));
+  CHECK(to.value().equals(from.value()));
+  CHECK(to.as_dict().contains(Value{Int{8}}.view()));
+  CHECK_FALSE(copy_entry(to, 8, t2).has_current_value());
+
+  copy_put(from, 8, 5, t3);
+  CHECK(copy(t3));
+  CHECK(copy_entry(to, 8, t3).value().checked_as<Int>() == 5);
+
+  CHECK(copy_entry(from, 8, t4).begin_mutation(t4).invalidate());
+  CHECK(copy(t4));
+  CHECK(to.as_dict().contains(Value{Int{8}}.view()));
+  CHECK_FALSE(copy_entry(to, 8, t4).has_current_value());
+
+  // A key that is held and unset on both sides publishes nothing.
+  TSOutput hole{schema}, held{schema};
+  static_cast<void>(copy_entry(hole.data_view(), 8, t4));
+  CHECK(held.data_view().begin_mutation(t4).copy_value_from(hole.data_view().value()));
+  CHECK_FALSE(held.data_view().begin_mutation(t5).copy_value_from(hole.data_view().value()));
+  CHECK_FALSE(held.data_view().modified(t5));
+}
+
+TEST_CASE("whole bundle and list copies replace a nested dictionary (hgraph#2325)") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
+  auto &registry = TypeRegistry::instance();
+  const auto *inner = schema_descriptor<CopyInner>::ts_meta();
+  for (const auto *schema : {schema_descriptor<CopyRow>::ts_meta(), registry.tsl(inner, 2), registry.tsl(inner)}) {
+    CAPTURE(schema->name());
+    TSData source{TSDataPlanFactory::instance().data_type_for(schema)};
+    TSData target{TSDataPlanFactory::instance().data_type_for(schema)};
+    const auto from = source.view(), to = target.view();
+    if (schema->is_unbounded_tsl()) { from.as_list().resize(2, t1); }
+    copy_put(from.indexed_child_at(1), 7, 1, t1);
+    copy_put(from.indexed_child_at(1), 9, 9, t1);
+
+    CHECK(to.begin_mutation(t1).copy_value_from(from.value()));
+    CHECK(to.modified(t1));
+    CHECK(to.indexed_child_at(1).modified(t1));
+    CHECK(to.value().equals(from.value()));
+
+    copy_put(from.indexed_child_at(1), 7, 2, t2);
+    {
+      const auto child = from.indexed_child_at(1);
+      auto dict = child.as_dict();
+      CHECK(dict.begin_mutation(t2).erase(Value{Int{9}}.view()));
+    }
+    CHECK(to.begin_mutation(t2).copy_value_from(from.value()));
+    CHECK(to.value().equals(from.value()));
+    const auto copied = to.indexed_child_at(1);
+    CHECK_FALSE(copied.as_dict().contains(Value{Int{9}}.view()));
+  }
+}
+
+TEST_CASE("whole list and bundle writes skip a position that is unset in the source (hgraph#2325)") {
+  using Pair = TSB<"CopyPair", Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD;
+  auto &registry = TypeRegistry::instance();
+  const auto *element = schema_descriptor<TS<Int>>::ts_meta();
+  for (const auto *schema : {schema_descriptor<Pair>::ts_meta(), registry.tsl(element, 2), registry.tsl(element)}) {
+    for (const bool move : {false, true}) {
+      CAPTURE(schema->name(), move);
+      TSData source{TSDataPlanFactory::instance().data_type_for(schema)};
+      TSData target{TSDataPlanFactory::instance().data_type_for(schema)};
+      const auto from = source.view(), to = target.view();
+      const auto put = [&](std::size_t index, Int value, DateTime now) {
+        static_cast<void>(from.indexed_child_at(index).begin_mutation(now).copy_value_from(Value{value}.view()));
+      };
+      const auto write = [&](DateTime now) {
+        if (!move) { return to.begin_mutation(now).copy_value_from(from.value()); }
+        return to.begin_mutation(now).move_value_from(Value{from.value()});
+      };
+      if (schema->is_unbounded_tsl()) { from.as_list().resize(2, t1); }
+
+      // A position that neither side has set stays unset.
+      put(1, 1, t1);
+      CHECK(write(t1));
+      CHECK_FALSE(to.indexed_child_at(0).has_current_value());
+      CHECK(to.value().equals(from.value()));
+
+      put(0, 2, t2);
+      CHECK(write(t2));
+      CHECK(to.value().equals(from.value()));
+
+      // A position that the source has lost keeps its value and does not tick.
+      CHECK(from.indexed_child_at(0).begin_mutation(t3).invalidate());
+      put(1, 3, t3);
+      CHECK(write(t3));
+      CHECK(to.indexed_child_at(0).value().checked_as<Int>() == 2);
+      CHECK_FALSE(to.indexed_child_at(0).modified(t3));
+      CHECK(to.indexed_child_at(1).value().checked_as<Int>() == 3);
+      CHECK(to.indexed_child_at(1).modified(t3));
+    }
+  }
+}
+
+namespace {
+// Keys named by the live, then by each ``valid_*`` range of a dictionary, on
+// the input and on the data view beneath it, as digits.
+template <typename List> struct ObserveValidRanges {
+  static constexpr auto name = "observe_valid_ranges";
+  static void eval(In<"d", TSD<Int, List>, InputValidity::Unchecked> d,
+                   Out<TS<Str>> out) {
+    const auto dict = d.base().as_dict();
+    const auto &data = dict.data_view();
+    std::string text;
+    const auto close = [&](std::vector<Int> keys) {
+      std::ranges::sort(keys);
+      for (const Int key : keys) { text += std::to_string(key); }
+      text += '|';
+    };
+    const auto keys = [&](auto range) {
+      std::vector<Int> found;
+      for (const auto &key : range) { found.push_back(key.template checked_as<Int>()); }
+      close(std::move(found));
+    };
+    const auto items = [&](auto range) {
+      std::vector<Int> found;
+      for (const auto &[key, child] : range) { found.push_back(key.template checked_as<Int>()); }
+      close(std::move(found));
+    };
+    const auto count = [&](auto range) {
+      Int found = 0;
+      for ([[maybe_unused]] const auto &child : range) { ++found; }
+      close({found});
+    };
+    keys(dict.keys());
+    keys(dict.valid_keys());
+    items(dict.valid_items());
+    count(dict.valid_values());
+    keys(data.valid_keys());
+    items(data.valid_items());
+    count(data.valid_values());
+    out.set(text);
+  }
+};
+
+template <typename List> void check_valid_ranges() {
+  // Two list children; child 1 loses every element, then regains one.
+  std::optional<std::size_t> size;
+  if constexpr (std::same_as<List, TSL<TS<Int>>>) { size = 2; }
+  CHECK_OUTPUT((eval_node<ObserveValidRanges<List>>(
+                   testing::values<Value>(
+                       dict_delta<Int, List>({{1, list_delta<TS<Int>>({{0, 10}, {1, 20}}, {}, size)},
+                                              {2, list_delta<TS<Int>>({{0, 1}, {1, 2}}, {}, size)}}),
+                       dict_delta<Int, List>({{1, list_delta<TS<Int>>({}, {0, 1})}}),
+                       dict_delta<Int, List>({{1, list_delta<TS<Int>>({{1, 5}})}})))),
+               testing::values<Str>(Str{"12|12|12|2|12|12|2|"}, Str{"12|2|2|1|2|2|1|"},
+                                    Str{"12|12|12|2|12|12|2|"}));
+}
+} // namespace
+
+TEST_CASE("ts_data: a dictionary's valid ranges agree once a list child loses every element (hgraph#2324)") {
+  check_valid_ranges<TSL<TS<Int>, 2>>();
+  check_valid_ranges<TSL<TS<Int>>>();
+}
+
+namespace
+{
+    using hgraph::Int;
+    using SetByKey = hgraph::TSD<Int, hgraph::TSS<Int>>;
+    using DictByKey = hgraph::TSD<Int, hgraph::TSD<Int, hgraph::TS<Int>>>;
+
+    template <typename Range>
+    std::string sorted_ints(const Range &range)
+    {
+        std::vector<Int> members;
+        for (const auto &member : range) { members.push_back(member.template checked_as<Int>()); }
+        std::ranges::sort(members);
+        return fmt::format("[{}]", fmt::join(members, ","));
+    }
+
+    /** What a node reads on the set under each key, and what a capture of the whole input holds for it. */
+    struct ReadInnerSets
+    {
+        static constexpr auto name = "read_inner_sets";
+        static void eval(hgraph::In<"d", SetByKey> d, hgraph::Out<hgraph::TS<hgraph::Str>> out)
+        {
+            std::map<Int, std::string> entries;
+            const auto dict = d.base().as_dict();
+            const auto delta = hgraph::capture_delta(d.base());
+            const auto modified = delta.view().as_bundle().at("modified").as_map();
+            for (const auto [key, child] : dict.items())
+            {
+                if (!modified.contains(key)) { continue; }
+                const auto set = child.as_set();
+                std::size_t added_slots = 0, asked = 0;
+                for (std::size_t slot = 0; slot < set.slot_capacity(); ++slot)
+                {
+                    added_slots += set.slot_live(slot) && set.slot_added(slot);
+                    asked += set.slot_live(slot) && set.was_added(set.at_slot(slot));
+                }
+                const auto change = modified.at(key).as_bundle();
+                CHECK(sorted_ints(set.added()) == sorted_ints(change.at("added").as_set()));
+                CHECK(sorted_ints(set.removed()) == sorted_ints(change.at("removed").as_set()));
+                CHECK(sorted_ints(set.added_values()) == sorted_ints(set.added()));
+                CHECK(sorted_ints(set.removed_values()) == sorted_ints(set.removed()));
+                entries[key.template checked_as<Int>()] = fmt::format(
+                    "+{} -{} n{}{}", sorted_ints(set.added()), sorted_ints(set.removed()), added_slots, asked);
+            }
+            std::string text;
+            for (const auto &[key, entry] : entries) { text += fmt::format("{}:{} ", key, entry); }
+            out.set(text);
+        }
+    };
+
+    /** The members under each key of a copy built from each tick's captured change. */
+    struct ShowCopiedSets
+    {
+        static constexpr auto name = "show_copied_sets";
+        static void eval(hgraph::In<"d", SetByKey> d, hgraph::State<std::map<Int, std::set<Int>>> copy,
+                         hgraph::Out<hgraph::TS<hgraph::Str>> out)
+        {
+            auto held = copy.get();
+            const auto delta = hgraph::capture_delta(d.base());
+            const auto fields = delta.view().as_bundle();
+            const auto gone = fields.at("removed").as_set();
+            const auto changes = fields.at("modified").as_map();
+            for (const auto &key : gone) { held.erase(key.template checked_as<Int>()); }
+            for (const auto &[key, change] : changes)
+            {
+                auto &members = held[key.template checked_as<Int>()];
+                const auto change_fields = change.as_bundle();
+                const auto added = change_fields.at("added").as_set();
+                const auto removed = change_fields.at("removed").as_set();
+                for (const auto &value : added) { members.insert(value.template checked_as<Int>()); }
+                for (const auto &value : removed) { members.erase(value.template checked_as<Int>()); }
+            }
+            std::string text;
+            for (const auto &[key, members] : held) { text += fmt::format("{}:[{}] ", key, fmt::join(members, ",")); }
+            copy.set(std::move(held));
+            out.set(text);
+        }
+    };
+
+    struct ReadInnerDicts
+    {
+        static constexpr auto name = "read_inner_dicts";
+        static void eval(hgraph::In<"d", DictByKey> d, hgraph::Out<hgraph::TS<hgraph::Str>> out)
+        {
+            const hgraph::Value seven{Int{7}};
+            const auto dict = d.base().as_dict();
+            const auto child = dict.at(seven.view());
+            const auto inner = child.as_dict();
+            std::string added, removed;
+            for (const auto [key, value] : inner.added_items())
+            {
+                added += fmt::format("{}={} ", key.template checked_as<Int>(), value.value().template checked_as<Int>());
+            }
+            for (const auto [key, value] : inner.removed_items())
+            {
+                removed += fmt::format("{}={} ", key.template checked_as<Int>(), value.value().template checked_as<Int>());
+            }
+            CHECK(std::ranges::distance(inner.removed_values().begin(), inner.removed_values().end()) ==
+                  std::ranges::distance(inner.removed_keys().begin(), inner.removed_keys().end()));
+            out.set(fmt::format("+{}{} -{}{} ~{}", sorted_ints(inner.added_keys()), added, sorted_ints(inner.removed_keys()),
+                                removed, sorted_ints(inner.modified_keys())));
+        }
+    };
+
+    template <typename Input, typename Reader>
+    struct ReadSelected
+    {
+        static constexpr auto name = "read_selected";
+        static hgraph::Port<hgraph::TS<hgraph::Str>> compose(hgraph::Wiring &w, hgraph::Port<hgraph::TS<hgraph::Bool>> first,
+                                                             hgraph::Port<Input> a, hgraph::Port<Input> b)
+        {
+            return hgraph::wire<Reader>(w, hgraph::wire<hgraph::stdlib::if_then_else>(w, first, a, b).template as<Input>());
+        }
+    };
+}  // namespace
+
+TEST_CASE("ts delta: a set or dictionary under a key reports its change when the outer source moves (hgraph_spec#195)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+
+    SECTION("sets, a key only the new source has, and an ordinary tick after the move")
+    {
+        const auto sets = [](std::initializer_list<std::pair<Int, Value>> changes) {
+            return dict_delta<Int, TSS<Int>>(changes);
+        };
+        const auto a = values<Value>(sets({{7, set_delta<Int>({1, 2}, {})}}));
+        const auto b = values<Value>(sets({{7, set_delta<Int>({2, 3}, {})}, {8, set_delta<Int>({1}, {})}}), none, none,
+                                     sets({{7, set_delta<Int>({4}, {3})}}));
+        CHECK_OUTPUT((eval_node<ReadSelected<SetByKey, ReadInnerSets>>(values<Bool>(true, none, false, none), a, b)),
+                     values<Str>(Str{"7:+[1,2] -[] n22 "}, none, Str{"7:+[3] -[1] n11 8:+[1] -[] n11 "},
+                                 Str{"7:+[4] -[3] n11 "}));
+    }
+
+    SECTION("sets, the new source holds the keys in the other order")
+    {
+        using Change = std::pair<Int, Value>;
+        const auto tick = [](std::initializer_list<Change> changes) { return dict_delta<Int, TSS<Int>>(changes); };
+        const auto one = set_delta<Int>({1}, {}), both = set_delta<Int>({1, 2}, {});
+        // One key a tick, so each source gives its slots in the order written.
+        const auto a = values<Value>(tick({{7, one}}), tick({{8, both}}));
+        const auto b = values<Value>(tick({{8, both}}), tick({{7, both}}));
+        const auto first = values<Bool>(true, none, none, false);
+        CHECK_OUTPUT((eval_node<ReadSelected<SetByKey, ReadInnerSets>>(first, a, b)),
+                     values<Str>(Str{"7:+[1] -[] n11 "}, Str{"8:+[1,2] -[] n22 "}, none,
+                                 Str{"7:+[2] -[] n11 8:+[] -[] n00 "}));
+        CHECK_OUTPUT((eval_node<ReadSelected<SetByKey, ShowCopiedSets>>(first, a, b)),
+                     values<Str>(Str{"7:[1] "}, Str{"7:[1] 8:[1,2] "}, none, Str{"7:[1,2] 8:[1,2] "}));
+    }
+
+    SECTION("dictionaries")
+    {
+        const auto inner = [](std::initializer_list<std::pair<Int, Int>> changes) { return dict_delta<Int, TS<Int>>(changes); };
+        const auto a = values<Value>(dict_delta<Int, TSD<Int, TS<Int>>>({{7, inner({{1, 10}, {2, 20}})}}));
+        const auto b = values<Value>(dict_delta<Int, TSD<Int, TS<Int>>>({{7, inner({{2, 20}, {3, 30}})}}));
+        CHECK_OUTPUT((eval_node<ReadSelected<DictByKey, ReadInnerDicts>>(values<Bool>(true, none, false), a, b)),
+                     values<Str>(Str{"+[1,2]1=10 2=20  -[] ~[1,2]"}, none, Str{"+[3]3=30  -[1]1=10  ~[2,3]"}));
+    }
 }

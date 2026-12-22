@@ -21,6 +21,7 @@ namespace hgraph
 
     namespace detail
     {
+        struct SampledMove;
         struct TSInputChildProjection;
         struct TSInputTargetActiveNode;
         struct TSInputTargetLinkStorage;
@@ -165,6 +166,17 @@ namespace hgraph
          * directly bound endpoint answers false.
          */
         [[nodiscard]] bool sampled_through_ancestor() const noexcept;
+
+        /** True when a link above this position re-pointed in this cycle. */
+        [[nodiscard]] bool inherited_sampled_transition() const noexcept;
+
+        /**
+         * This position's data now and what the input showed there before the
+         * cycle, when a link above it or its own re-pointed in the cycle.
+         * Without such a move there is no prior data. Implementation detail
+         * of the delta captures; not a stable extension API.
+         */
+        [[nodiscard]] detail::SampledMove sampled_move() const;
 
         /**
          * True when this view is a position inside a target-bound
@@ -361,7 +373,8 @@ namespace hgraph
             [[nodiscard]] bool modified(DateTime evaluation_time) const;
             [[nodiscard]] bool invalidated(const TSDataView &source, DateTime evaluation_time) const;
             [[nodiscard]] TSDataView &checked_value_data(const char *what) const;
-            [[nodiscard]] InputDataCursor target_child(TSDataView child, std::size_t index) const;
+            [[nodiscard]] InputDataCursor target_child(TSDataView child, std::size_t index,
+                                                       const ValueView *entry_key = nullptr) const;
             void bind_target(const TSOutputView &output);
             bool bind_target_sampled(const TSOutputView &output, DateTime modified_time);
             void unbind_target(DateTime evaluation_time);
@@ -404,14 +417,22 @@ namespace hgraph
 
         [[nodiscard]] bool is_target_position() const noexcept;
         [[nodiscard]] bool is_retained_position() const noexcept { return !data_.raw_data.valid() && data_.value_data.valid(); }
-        [[nodiscard]] bool inherited_sampled_transition() const noexcept;
         [[nodiscard]] bool sampled_structural_transition() const noexcept;
+        /** Latest cycle in which a link at or above this position sampled. */
+        [[nodiscard]] DateTime last_sample_time() const noexcept;
+        /** ``sampled_move`` in the link's own storage, for ranges that outlive the view. */
+        [[nodiscard]] const detail::SampledMove &retained_sampled_move() const;
+        /** A bundle or list that a link above moved to no value, or a position in one (TS-17). */
+        [[nodiscard]] bool moved_to_vacant_structure() const;
         [[nodiscard]] const TSValueTypeMetaData *target_path_schema() const noexcept;
 
         [[nodiscard]] TSDataView resolve_target_data_view() const noexcept;
         [[nodiscard]] bool target_view_live() const noexcept;
         [[nodiscard]] TSDataView &checked_target_data_view(const char *what) const;
-        [[nodiscard]] TSInputView child_from_target(TSDataView child, std::size_t index) const;
+        /** ``entry_key`` names the dictionary key of a TSD child, so its path survives a
+         *  retarget to a producer that places the key in another slot (hgraph#2115). */
+        [[nodiscard]] TSInputView child_from_target(TSDataView child, std::size_t index,
+                                                    const ValueView *entry_key = nullptr) const;
         /**
          * Detached read view over a child that is being torn down.
          *
@@ -460,8 +481,8 @@ namespace hgraph
         read_fn read_{&read_empty};
         const TSValueTypeMetaData *schema_{nullptr};
         struct TargetStep {
-            TSDataView (*project)(const TSDataView &, std::size_t){nullptr};
-            std::size_t index{0};
+            const detail::TSInputTargetActiveNode *node{nullptr};
+            const TSValueTypeMetaData *parent_schema{nullptr};
         };
         TSDataStorageRef<> value_{};
         const detail::TSInputTargetLinkStorage *link_{nullptr};

@@ -1,14 +1,19 @@
 from dataclasses import dataclass
 from datetime import datetime
+from typing import TypeVar
 
 import pyarrow as pa
 import pytest
 
 from hgraph import (
+    AUTO_RESOLVE,
     CompoundScalar,
     Frame,
     TS,
+    WiringError,
+    compute_node,
     frame_metadata,
+    graph,
     has_frame_metadata,
     len_,
     pass_through,
@@ -155,3 +160,51 @@ def test_typed_frame_metadata_contract_is_enforced_at_python_boundary():
             [markerless],
             resolution_dict={"tsd": TS[Frame[PriceRow]]},
         )
+
+
+ROW = TypeVar("ROW", bound=CompoundScalar)
+METADATA = TypeVar("METADATA", bound=CompoundScalar)
+
+
+def _match_count(annotation, frame_type):
+    @compute_node
+    def count(ts: annotation) -> TS[int]:
+        return 1
+
+    @graph
+    def app(ts: frame_type) -> TS[int]:
+        return count(ts)
+
+    return eval_node(app, [None])
+
+
+@pytest.mark.parametrize("annotation", [
+    TS[Frame[ROW, SnapshotMetadata]],
+    TS[Frame[PriceRow, METADATA]],
+    TS[Frame[ROW, METADATA]],
+    TS[Frame[PriceRow, SnapshotMetadata]],
+], ids=["row", "metadata", "both", "concrete"])
+def test_frame_metadata_pattern_matches_only_frames_with_metadata(annotation):
+    _match_count(annotation, TS[Frame[PriceRow, SnapshotMetadata]])
+    for frame_type in (TS[Frame[PriceRow]], TS[Frame[SnapshotContext]]):
+        with pytest.raises(WiringError):
+            _match_count(annotation, frame_type)
+
+
+def test_frame_pattern_binds_row_and_metadata():
+    @compute_node
+    def relay(ts: TS[Frame[ROW, METADATA]], row: type[ROW] = AUTO_RESOLVE,
+              metadata: type[METADATA] = AUTO_RESOLVE) -> TS[Frame[ROW, METADATA]]:
+        assert (row, metadata) == (PriceRow, SnapshotMetadata)
+        return ts.value
+
+    @graph
+    def app(ts: TS[Frame[PriceRow, SnapshotMetadata]]) -> TS[Frame[PriceRow, SnapshotMetadata]]:
+        return relay(ts)
+
+    value = with_frame_metadata(
+        pa.table({"instrument": ["A"], "value": [101.5]}),
+        SnapshotMetadata(as_of=datetime(2026, 1, 1), source="fixture",
+                         context=SnapshotContext(desk="systematic", sequence=3)),
+    )
+    assert eval_node(app, [value])[0].equals(value)

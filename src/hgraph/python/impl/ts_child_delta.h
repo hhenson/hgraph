@@ -1,6 +1,7 @@
 #pragma once
 
 #include <hgraph/python/conversion.h>
+#include <hgraph/types/time_series/ts_input/target_link.h>
 
 namespace hgraph::python_bridge
 {
@@ -26,6 +27,19 @@ namespace hgraph::python_bridge
         auto result = current_value_to_python(ops, child, ValueForm::Delta);
         if (result.is_none()) { return {}; }
         return result;
+    }
+
+    /** The delta of a position whose link, or a link above it, re-pointed in
+        this cycle: a set or dictionary at any depth reports its change against
+        what the input showed there before (TS-15). An absent handle means no
+        update. */
+    [[nodiscard]] nb::object sampled_move_delta_to_python(const hgraph::detail::SampledMove &move);
+
+    /** ``sampled_child_update`` for data that may hold no value. */
+    inline nb::object sampled_child_update_or_absent(const TSDataView &data)
+    {
+        if (!data.has_current_value()) { return {}; }
+        return sampled_child_update(data.ops(), data.data());
     }
 
     /** An absent handle means the child has no public update. A valid child

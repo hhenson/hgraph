@@ -227,6 +227,23 @@ change to one side is made to the other in the same change:
      - matches the schema as supplied, a top-level ``REF`` included, or
        dereferenced; constraints and the ``TSB`` kind are still checked
      - the same: only the dereference is skipped
+   * - The payload of a ``TS``, the element of a ``TSS`` or ``TSW``, or the
+       key of a ``TSD`` is stored as ``Owned`` or ``Shared``
+     - the storage category is stripped before anything is compared, bound or
+       ranked, on both sides: ``TS<ScalarVar<"T">>`` given ``TS[Owned[B]]``
+       binds ``B``, and ``TS<B>`` accepts it
+     - the same; if every use of the variable is ``Shared``, the node's
+       ``TS<T>`` output is ``TS[Shared[B]]``
+   * - A variable inside a container payload or key is given ``Owned`` or
+       ``Shared`` elements (``TS<Tuple<T>>`` given ``TS[tuple[Owned[B], ...]]``)
+     - the variable binds ``B``; the container keeps the elements as supplied,
+       so the input is the port's own type and nothing is copied
+     - the same (``ResolutionMap::scalar_storage``)
+   * - A concrete container input is given the same container with ``Owned``
+       elements (``TS<Tuple<B>>`` given ``TS[tuple[Owned[B], ...]]``)
+     - accepted in place. ``Shared`` elements are refused, because the plain
+       container would need a copy
+     - the same (``value_schemas_match_without_owners``)
    * - A requested output whose top-level pattern is a variable (bare or
        ``TSB`` schema variable)
      - binds the requested schema verbatim, a ``REF`` at any depth kept; an
@@ -237,6 +254,35 @@ change to one side is made to the other in the same change:
    * - A variable nested in a structural requested output
      - binds dereferenced, as an input's does
      - the same (``ts_output_unifier`` falls back to ``ts_unifier``)
+   * - An input's payload derives from the declared bundle, from the variable's
+       earlier binding or from one of its constraints
+     - accepted; a constrained variable binds the nearest constraint
+       (``bind_input_scalar_variable``). Wiring then adds a ``convert`` to the
+       base type, for a ``REF`` input too, and however the value is stored. A
+       key, a set or window element, a type argument and a requested output
+       are matched exactly
+     - the same function, in ``MatchMode::Input``, or ``InputElement`` inside a
+       container; every other use is ``MatchMode::Strict``
+   * - A container's ``Owned`` or ``Shared`` element derives from the variable's
+       binding or constraint, without being that type
+     - refused: no conversion reaches inside a container
+     - the same (``bind_input_scalar_variable``)
+
+A variable has one value type but may be supplied in more than one storage
+category. ``ResolutionMap`` binds the plain type and records how the uses were
+supplied. If they agree, a container, key, set element or nested time-series
+output built from the variable resolves to that storage; if they differ, it
+resolves to the plain type. The node's own ``TS<T>`` never keeps an ``Owned``.
+Among overloads of equal rank, the one that needs the fewest storage changes is
+selected, so ``TS<Owned<B>>`` and ``TS<B>`` can both be registered.
+
+A ``Shared`` output does not by itself avoid a copy. ``value()`` on a ``TS`` input
+looks through the handle, so a node that writes it to its output copies the
+payload on each tick, into a ``TS<Shared<B>>`` output as well. A node that only
+passes a value on should take and return the reference, which copies nothing:
+``In<"a", REF<TS<T>>> a, Out<REF<TS<T>>> out`` with ``out.set(a.value())``.
+``tests/cpp/test_nested_storage_resolution.cpp`` covers these rows on both
+sides.
 
 An earlier binding is compared as the runtime matcher compares it: a bare
 variable by identity, a ``TSB`` schema variable and a requested output

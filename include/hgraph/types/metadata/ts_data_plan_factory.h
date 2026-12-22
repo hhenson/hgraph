@@ -75,7 +75,7 @@ namespace hgraph
         [[nodiscard]] TSOutputTypeRef output_type_for(
             const TSValueTypeMetaData *schema,
             ValueStorageVariant requested);
-        /** Atomic or fixed-TSB output role using an explicitly realized value
+        /** Atomic or fixed-structured output role using an explicitly realized value
             binding. Answered from the front cache keyed on (schema, binding,
             requested variant) before the storage selection runs: the
             realized construction path (every graph is constructed under its
@@ -114,20 +114,16 @@ namespace hgraph
         const MemoryUtils::StoragePlan *synthesise(const TSValueTypeMetaData *schema);
 
         mutable TypeSystemMutex                                                           mutex_;
-        std::unordered_map<const TSValueTypeMetaData *, const MemoryUtils::StoragePlan *> cache_;
-        std::unordered_map<const TSValueTypeMetaData *, TSDataTypeRef>                     data_type_cache_;
-        std::unordered_map<const TSValueTypeMetaData *, TSOutputTypeRef>                   output_type_cache_;
-
-        struct RealizedOutputKey
+        struct RealizedKey
         {
             const TSValueTypeMetaData *schema{nullptr};
             ValueTypeRef value{};
             ValueStorageVariant storage{ValueStorageVariant::Native};
-            bool operator==(const RealizedOutputKey &) const noexcept = default;
+            bool operator==(const RealizedKey &) const noexcept = default;
         };
-        struct RealizedOutputKeyHash
+        struct RealizedKeyHash
         {
-            std::size_t operator()(const RealizedOutputKey &key) const noexcept
+            std::size_t operator()(const RealizedKey &key) const noexcept
             {
                 auto seed = std::hash<const TSValueTypeMetaData *>{}(key.schema);
                 seed ^= std::hash<ValueTypeRef>{}(key.value) + 0x9e3779b9U +
@@ -138,7 +134,14 @@ namespace hgraph
                         0x9e3779b9U + (seed << 6U) + (seed >> 2U));
             }
         };
-        std::unordered_map<RealizedOutputKey, TSOutputTypeRef, RealizedOutputKeyHash>
+        /** The canonical caches. ``value`` is the ``canonical_realization``: a fixed
+            root's plan and type follow the active graph, so each graph and the
+            wiring outside one have their own entry. */
+        [[nodiscard]] static RealizedKey canonical_key(const TSValueTypeMetaData &schema);
+        std::unordered_map<RealizedKey, const MemoryUtils::StoragePlan *, RealizedKeyHash> cache_;
+        std::unordered_map<RealizedKey, TSDataTypeRef, RealizedKeyHash>                    data_type_cache_;
+        std::unordered_map<RealizedKey, TSOutputTypeRef, RealizedKeyHash>                  output_type_cache_;
+        std::unordered_map<RealizedKey, TSOutputTypeRef, RealizedKeyHash>
             realized_output_type_cache_;
         /** Front cache for ``output_type_for(schema, requested)`` keyed on the
             REQUESTED storage variant (the ``value`` member is the schema's
@@ -146,7 +149,7 @@ namespace hgraph
             is keyed on the effective selection, which cost a value-plan lookup
             and a storage selection per call before the lookup could happen,
             once per constructed Python-storage output. */
-        std::unordered_map<RealizedOutputKey, TSOutputTypeRef, RealizedOutputKeyHash>
+        std::unordered_map<RealizedKey, TSOutputTypeRef, RealizedKeyHash>
             requested_output_type_cache_;
     };
 }  // namespace hgraph

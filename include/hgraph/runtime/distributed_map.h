@@ -806,8 +806,13 @@ namespace hgraph::distributed
          * input has to be a direct source output -- and the usual remedy: wrap
          * the owner, and whatever computes its inputs, in a component.
          *
-         * Constructed with no component, it does nothing and ``input`` is the
-         * identity, so an owner wires the same way whether it hosts or not.
+         * Constructed with no component, it wires no boundary, so an owner
+         * wires the same way whether it hosts or not.
+         *
+         * Either way ``input`` drops ``passive()``. An owner forwards each
+         * tick to its workers when it happens: one that did not wake the owner
+         * would never reach them. Passivity belongs to the node that reads the
+         * value, inside the worker.
          */
         class HGRAPH_CLASS_EXPORT HostedComponentScope
         {

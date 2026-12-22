@@ -564,7 +564,7 @@ whose curated signatures remain authoritative.
      - 18 native overloads; lazy operator
    * - :ref:`merge <python-operator-merge>`
      - ``2 overload groups``
-     - 5 native overloads across 2 groups; lazy operator
+     - 6 native overloads across 2 groups; lazy operator
    * - :ref:`mesh_ <python-operator-mesh_>`
      - ``mesh_(func: fn, *args: TIME_SERIES_TYPE, __key_arg__: str = ..., __name__: str = ..., **kwargs: time-series) -> OUT``
      - 1 native overload; explicit helper

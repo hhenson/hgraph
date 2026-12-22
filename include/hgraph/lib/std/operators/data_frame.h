@@ -29,7 +29,10 @@ namespace hgraph::stdlib
         @param df Frame containing replay rows.
         @param dt_col Timestamp column controlling tick times.
         @param key_col Key column used by keyed output schemas.
-        @param value_col Value column used by scalar output schemas.
+        @param value_col Value column used by scalar output schemas, and by keyed output with
+            one scalar per key. If the frame has no column of this name, or it is the
+            key column, that keyed output reads the first column that is neither
+            ``dt_col`` nor ``key_col``.
         @param offset Duration added to every replay timestamp.
         @return A source of the explicitly selected time-series schema.
         @par Python example
@@ -48,7 +51,10 @@ namespace hgraph::stdlib
         @param frames Stream of frame batches.
         @param dt_col Timestamp column controlling tick times.
         @param key_col Key column used by keyed output schemas.
-        @param value_col Value column used by scalar output schemas.
+        @param value_col Value column used by scalar output schemas, and by keyed output with
+            one scalar per key. If the frame has no column of this name, or it is the
+            key column, that keyed output reads the first column that is neither
+            ``dt_col`` nor ``key_col``.
         @param offset Duration added to every replay timestamp.
         @return A source of the explicitly selected time-series schema.
         @par Python example
@@ -148,6 +154,8 @@ namespace hgraph::stdlib
             @param rhs Right frame.
             @param on Wiring-time join column or columns.
             @param how Join policy such as inner, left, right, or full where supported.
+                Each key is one column that holds the key of every row, also of a row
+                found in one frame only.
             @param suffix Suffix applied to colliding right-hand column names.
             @return A frame with the explicitly resolved joined row schema.
             @par Python example

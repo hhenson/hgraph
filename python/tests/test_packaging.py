@@ -1,6 +1,8 @@
 """Packaging contract checks for the optional Python bridge."""
 
 import re
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -50,8 +52,12 @@ def test_pyarrow_build_and_runtime_requirements_share_the_supported_abi():
 
 
 def test_extension_builds_share_the_core_arrow_abi_and_sdk_floor():
+    # The first core release that an extension can load with, and the one before
+    # it. Persistence calls table codec functions that are new in 0.9.38.
+    floors = {"persistence": ("0.9.38", "0.9.37")}
     for path in sorted((ROOT / "extensions").glob("*/pyproject.toml")):
         project = tomllib.loads(path.read_text())
+        floor, too_old = floors.get(path.parent.name, ("0.8.39", "0.8.38"))
         assert PYARROW_REQUIREMENT in project["build-system"]["requires"], path
         for requirements in (
             project["build-system"]["requires"],
@@ -59,8 +65,8 @@ def test_extension_builds_share_the_core_arrow_abi_and_sdk_floor():
         ):
             core = next(Requirement(item) for item in requirements
                         if Requirement(item).name == "hgraph")
-            assert "0.8.39" in core.specifier, path
-            assert "0.8.38" not in core.specifier, path
+            assert floor in core.specifier, path
+            assert too_old not in core.specifier, path
 
 
 def test_conan_sdk_propagates_public_native_dependency_usage_requirements():
@@ -350,7 +356,7 @@ def test_release_workflow_targets_supported_platforms():
     assert '- "3.14"' in test_workflow
     # All extension suites share one interpreter so duplicate test basenames
     # and cross-extension lifecycle contamination are exercised in CI.
-    assert test_workflow.count("uv run --no-sync --no-build") == 5
+    assert test_workflow.count("uv run --no-sync --no-build") == 7
 
 
 def test_platform_wheel_builds_use_stable_cacheable_paths():
@@ -372,6 +378,53 @@ def test_platform_wheel_builds_use_stable_cacheable_paths():
         assert platform_workflow.index(dependency) < platform_workflow.index(
             "Build stable ABI wheel"
         )
+
+
+def test_core_integration_tier_is_path_gated_and_excluded_from_the_wheel_matrix():
+    test_workflow = (
+        ROOT / ".github/workflows/test-platform-wheel.yml"
+    ).read_text()
+    release_workflow = (ROOT / ".github/workflows/release-wheels.yml").read_text()
+
+    assert (
+        'python -m pytest python/tests -q -m "not wip and not integration"\n'
+    ) in test_workflow
+    assert "python -m pytest python/tests -q -m integration\n" in test_workflow
+    assert (
+        "python -m pytest extensions/web/python/tests -q -m integration\n"
+    ) in test_workflow
+    for tier in ("core", "web"):
+        assert f"--tier {tier}" in workflow_job(release_workflow, "validate-release")
+    for platform in ("windows", "macos", "linux"):
+        assert (
+            "run-integration: ${{ needs.validate-release.outputs."
+            "run-core-integration == 'true' }}"
+        ) in workflow_job(release_workflow, f"test-{platform}-wheel")
+        assert (
+            "run-web-integration: ${{ needs.validate-release.outputs."
+            "run-web-integration == 'true' }}"
+        ) in workflow_job(release_workflow, f"test-{platform}-wheel")
+
+    def runs(path, tier="core"):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/ci_path_gate.py"), "--tier", tier, "--stdin"],
+            input=path + "\n", capture_output=True, text=True, check=True,
+        )
+        return result.stdout.strip() == "true"
+
+    assert runs("src/hgraph/runtime/push_source_node.cpp")
+    assert runs("src/hgraph/python/bridge_state.cpp")
+    assert runs("python/value_conversion.cpp")
+    assert runs("python/tests/test_push_source_queues.py")
+    assert runs("python/hgraph/adaptors/_async.py")
+    assert runs("python/hgraph/adaptors/data_catalogue/catalogue.py")
+    assert not runs("docs/source/index.rst")
+    assert not runs("extensions/web/src/client.cpp")
+    assert runs("extensions/web/src/asio_server.cpp", "web")
+    assert runs("extensions/web/python/tests/test_bad_input.py", "web")
+    assert runs("src/hgraph/lib/std/operators/json_impl.cpp", "web")
+    assert not runs("extensions/kafka/src/librdkafka_service.cpp", "web")
+    assert not runs("docs/source/index.rst", "web")
 
 
 def test_platform_wheel_tests_start_after_only_their_matching_build():

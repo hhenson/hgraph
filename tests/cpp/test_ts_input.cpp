@@ -15,6 +15,7 @@
 #include <hgraph/types/value/value.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
@@ -24,6 +25,7 @@
 #include <limits>
 #include <optional>
 #include <ostream>
+#include <iostream>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -2326,6 +2328,832 @@ TEST_CASE("A keyed withdrawal wakes an active dictionary child and retains remov
     CHECK_FALSE(root.valid());
     CHECK(root.modified());
     CHECK(range_size(items.removed_keys()) == 2);
+}
+
+TEST_CASE("An active dictionary key keeps its identity across a retarget to a reversed slot order",
+          "[forwarding-withdrawal][dict-key-identity]") {
+    // hgraph#2115: a dictionary slot is an ordinal within one producer. Two
+    // same-layout producers holding the same keys in reversed slot order must
+    // not swap which key an active child observes when the input is retargeted.
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    const auto  next     = MIN_ST + MIN_TD;
+    Value       seven{7}, eight{8};
+    TSOutput    a{dict}, b{dict}, relay{endpoint};
+    const auto  put = [](TSOutput &out, DateTime time, const Value &key, int value) {
+        Value stored{value};
+        auto  view = out.view(time);
+        view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+    // A = [7, 8], B = [8, 7].
+    put(a, MIN_ST, seven, 70);
+    put(a, MIN_ST, eight, 80);
+    put(b, MIN_ST, eight, 81);
+    put(b, MIN_ST, seven, 71);
+    relay.view().bind_forwarding_target(a.view());
+
+    RecordingNotifiable rec7, rec8;
+    TSInput             in7{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+    TSInput             in8{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+    in7.view().bind_output(relay.view());
+    in8.view().bind_output(relay.view());
+    auto root7 = in7.view(&rec7, next);
+    auto root8 = in8.view(&rec8, next);
+    auto at7   = root7.as_dict().at(seven.view());
+    auto at8   = root8.as_dict().at(eight.view());
+    at7.make_active();
+    at8.make_active();
+    REQUIRE_FALSE(root7.active());
+    REQUIRE(root7.as_dict().find_slot(seven.view()) == 0);
+    REQUIRE(at7.value().checked_as<int>() == 70);
+
+    // The switch cycle: the sample shows B's value for each key.
+    relay.view(next).bind_forwarding_target_sampled(b.view(next));
+    REQUIRE(root7.as_dict().find_slot(seven.view()) == 1);  // the premise: reversed slots
+    CHECK(rec7.notified == std::vector<DateTime>{next});
+    CHECK(rec8.notified == std::vector<DateTime>{next});
+    CHECK(root7.as_dict().at(seven.view()).value().checked_as<int>() == 71);
+    CHECK(root8.as_dict().at(eight.view()).value().checked_as<int>() == 81);
+    CHECK(at7.value().checked_as<int>() == 71);
+    CHECK(at8.value().checked_as<int>() == 81);
+
+    SECTION("a later tick of key 7 wakes only the key 7 input") {
+        const auto tick = next + MIN_TD;
+        put(b, tick, seven, 72);
+        CHECK(rec7.notified == std::vector<DateTime>{next, tick});
+        CHECK(rec8.notified == std::vector<DateTime>{next});
+        CHECK(at7.value().checked_as<int>() == 72);
+    }
+    SECTION("a later tick of key 8 wakes only the key 8 input") {
+        const auto tick = next + MIN_TD;
+        put(b, tick, eight, 82);
+        CHECK(rec7.notified == std::vector<DateTime>{next});
+        CHECK(rec8.notified == std::vector<DateTime>{next, tick});
+        CHECK(at8.value().checked_as<int>() == 82);
+    }
+    SECTION("the abandoned producer no longer wakes either input") {
+        const auto tick = next + MIN_TD;
+        put(a, tick, seven, 73);
+        CHECK(rec7.notified == std::vector<DateTime>{next});
+        CHECK(rec8.notified == std::vector<DateTime>{next});
+    }
+    SECTION("returning to the first order keeps each key on its own value") {
+        const auto back = next + MIN_TD;
+        relay.view(back).bind_forwarding_target_sampled(a.view(back));
+        CHECK(root7.as_dict().find_slot(seven.view()) == 0);
+        CHECK(at7.value().checked_as<int>() == 70);
+        CHECK(at8.value().checked_as<int>() == 80);
+        const auto tick = back + MIN_TD;
+        put(a, tick, seven, 74);
+        CHECK(rec7.notified == std::vector<DateTime>{next, back, tick});
+        CHECK(rec8.notified == std::vector<DateTime>{next, back});
+    }
+}
+
+TEST_CASE("Active dictionary keys missing from a retarget stay distinct and resume on return",
+          "[forwarding-withdrawal][dict-key-identity]") {
+    // hgraph#2115: several keys can be absent from the new producer at once;
+    // each keeps its own node and resumes at its own slot, also when the
+    // producer that lacked them gains them later.
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    const auto  next     = MIN_ST + MIN_TD;
+    Value       seven{7}, eight{8}, nine{9};
+    TSOutput    a{dict}, sparse{dict}, relay{endpoint};
+    const auto  put = [](TSOutput &out, DateTime time, const Value &key, int value) {
+        Value stored{value};
+        auto  view = out.view(time);
+        view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+    put(a, MIN_ST, seven, 70);
+    put(a, MIN_ST, eight, 80);
+    put(a, MIN_ST, nine, 90);
+    put(sparse, MIN_ST, nine, 91);  // lacks 7 and 8; holds 9 in slot 0
+    relay.view().bind_forwarding_target(a.view());
+
+    RecordingNotifiable rec;
+    TSInput             in{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+    in.view().bind_output(relay.view());
+    auto root  = in.view(&rec, next);
+    auto at7   = root.as_dict().at(seven.view());
+    auto at8   = root.as_dict().at(eight.view());
+    auto at9   = root.as_dict().at(nine.view());
+    at7.make_active();
+    at8.make_active();
+    at9.make_active();
+
+    relay.view(next).bind_forwarding_target_sampled(sparse.view(next));
+    CHECK(at7.active());
+    CHECK(at8.active());
+    CHECK_FALSE(at7.valid());
+    CHECK_FALSE(at8.valid());
+    CHECK(at9.value().checked_as<int>() == 91);
+
+    // Key 8 arrives on the sparse producer: a new lookup resumes its node
+    // rather than adding a second one for the same key.
+    const auto grow = next + MIN_TD;
+    put(sparse, grow, eight, 81);
+    auto again = root.as_dict().at(eight.view());
+    CHECK(again.value().checked_as<int>() == 81);
+    CHECK(again.active());
+
+    const auto back = grow + MIN_TD;
+    relay.view(back).bind_forwarding_target_sampled(a.view(back));
+    CHECK(at7.value().checked_as<int>() == 70);
+    CHECK(at8.value().checked_as<int>() == 80);
+    CHECK(at9.value().checked_as<int>() == 90);
+    const auto tick = back + MIN_TD;
+    put(a, tick, seven, 71);
+    CHECK(rec.notified.back() == tick);
+    CHECK(at7.value().checked_as<int>() == 71);
+}
+
+TEST_CASE("An active dictionary key survives slot reuse and re-adding before a retarget",
+          "[forwarding-withdrawal][dict-key-identity]") {
+    // hgraph#2115 review (r32): the same key can come back on another slot of
+    // one producer, and another key can take its old slot. Each key keeps one
+    // node, nothing is destroyed on a retarget, and wake-ups follow the key.
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    Value       seven{7}, eight{8}, nine{9};
+    TSOutput    a{dict}, b{dict}, relay{endpoint};
+    const auto  put = [](TSOutput &out, DateTime time, const Value &key, int value) {
+        Value stored{value};
+        auto  view = out.view(time);
+        view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+    const auto erase = [](TSOutput &out, DateTime time, const Value &key) {
+        auto view = out.view(time);
+        REQUIRE(view.as_dict().begin_mutation(time).erase(key.view()));
+    };
+    put(a, at(0), seven, 70);
+    put(a, at(0), eight, 80);
+    relay.view().bind_forwarding_target(a.view());
+
+    RecordingNotifiable rec;
+    TSInput             in{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+    in.view().bind_output(relay.view());
+    auto root = in.view(&rec, at(0));
+    auto at7  = root.as_dict().at(seven.view());
+    at7.make_active();
+    REQUIRE(root.as_dict().find_slot(seven.view()) == 0);
+
+    erase(a, at(1), seven);
+    put(a, at(2), nine, 90);  // takes the slot key 7 held
+    REQUIRE(root.as_dict().find_slot(nine.view()) == 0);
+    // The retained view of key 7 must not read key 9 off the slot it left,
+    // before any fresh lookup repairs anything.
+    CHECK_FALSE(at7.valid());
+    auto at9 = root.as_dict().at(nine.view());
+    at9.make_active();
+    CHECK(at9.value().checked_as<int>() == 90);
+    CHECK_FALSE(at7.valid());
+
+    put(a, at(3), seven, 71);  // key 7 returns on a different slot
+    REQUIRE(root.as_dict().find_slot(seven.view()) != 0);
+    auto again7 = root.as_dict().at(seven.view());
+    CHECK(again7.active());
+    CHECK(at7.active());  // the retained view and the new one name the same path
+    CHECK(at7.value().checked_as<int>() == 71);
+    CHECK(again7.value().checked_as<int>() == 71);
+    CHECK(at9.value().checked_as<int>() == 90);
+
+    // A resumed node is subscribed again: later ticks wake the consumer.
+    const auto before = rec.notified.size();
+    put(a, at(4), seven, 72);
+    REQUIRE(rec.notified.size() == before + 1);
+    CHECK(rec.notified.back() == at(4));
+    put(a, at(5), nine, 92);
+    REQUIRE(rec.notified.size() == before + 2);
+    CHECK(rec.notified.back() == at(5));
+    put(a, at(6), eight, 82);  // never activated: silent
+    CHECK(rec.notified.size() == before + 2);
+
+    // Retarget to a producer holding the keys in another order: no node is lost.
+    put(b, at(0), nine, 91);
+    put(b, at(0), seven, 73);
+    put(b, at(0), eight, 83);
+    relay.view(at(7)).bind_forwarding_target_sampled(b.view(at(7)));
+    CHECK(rec.notified.size() == before + 3);
+    CHECK(at7.value().checked_as<int>() == 73);
+    CHECK(again7.value().checked_as<int>() == 73);
+    CHECK(at9.value().checked_as<int>() == 91);
+    put(b, at(8), nine, 92);
+    CHECK(rec.notified.size() == before + 4);
+    put(b, at(9), eight, 84);
+    CHECK(rec.notified.size() == before + 4);
+    put(b, at(10), seven, 74);
+    CHECK(rec.notified.size() == before + 5);
+    CHECK(at7.value().checked_as<int>() == 74);
+    // The abandoned producer is no longer observed.
+    put(a, at(11), seven, 75);
+    put(a, at(12), nine, 93);
+    CHECK(rec.notified.size() == before + 5);
+}
+
+TEST_CASE("A waiting dictionary key attaches when it arrives, before any lookup",
+          "[forwarding-withdrawal][dict-key-identity]") {
+    // hgraph#2115 review (r15): a held path whose key the producer lacks waits
+    // for it; arrival and later ticks reach the consumer with no fresh lookup.
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    Value       seven{7}, eight{8};
+    TSOutput    a{dict}, b{dict}, relay{endpoint};
+    const auto  put = [](TSOutput &out, DateTime time, const Value &key, int value) {
+        Value stored{value};
+        auto  view = out.view(time);
+        view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+    const auto erase = [](TSOutput &out, DateTime time, const Value &key) {
+        auto view = out.view(time);
+        REQUIRE(view.as_dict().begin_mutation(time).erase(key.view()));
+    };
+    put(a, at(0), seven, 70);
+    put(a, at(0), eight, 80);
+    put(b, at(0), eight, 81);
+    put(b, at(0), seven, 71);
+    relay.view().bind_forwarding_target(a.view());
+
+    RecordingNotifiable rec;
+    TSInput             in{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+    in.view().bind_output(relay.view());
+    auto root = in.view(&rec, at(0));
+    auto at7  = root.as_dict().at(seven.view());
+    at7.make_active();
+
+    SECTION("a key removed on the producer and re-added on a new slot") {
+        erase(a, at(1), seven);
+        CHECK(at7.active());
+        CHECK_FALSE(at7.valid());
+        put(a, at(2), seven, 72);  // arrives: reaches the consumer once
+        CHECK(rec.notified.back() == at(2));
+        CHECK(at7.value().checked_as<int>() == 72);
+        const auto before = rec.notified.size();
+        put(a, at(3), seven, 73);
+        REQUIRE(rec.notified.size() == before + 1);
+        CHECK(rec.notified.back() == at(3));
+        put(a, at(4), eight, 82);
+        CHECK(rec.notified.size() == before + 1);
+    }
+    SECTION("a key missing from the replacement producer is reported removed on the switch") {
+        erase(b, at(1), seven);
+        relay.view(at(1)).bind_forwarding_target_sampled(b.view(at(1)));
+        CHECK(at7.active());
+        CHECK_FALSE(at7.valid());
+        auto now       = in.view(&rec, at(1));
+        auto now_items = now.as_dict();
+        REQUIRE(range_size(now_items.removed_keys()) == 1);
+        CHECK(*now_items.removed_keys().begin() == seven.view());
+        // The path projects the replacement's removed slot, not a live-only
+        // lookup: it still reads the value that slot held.
+        auto removed = at7.borrowed_ref(at(1));
+        REQUIRE(removed.valid());
+        CHECK(removed.value().checked_as<int>() == 71);
+        put(b, at(2), seven, 72);
+        CHECK(at7.value().checked_as<int>() == 72);  // held view, no lookup
+        const auto before = rec.notified.size();
+        put(b, at(3), seven, 73);
+        REQUIRE(rec.notified.size() == before + 1);
+        CHECK(rec.notified.back() == at(3));
+        put(b, at(4), eight, 82);
+        CHECK(rec.notified.size() == before + 1);
+    }
+    SECTION("a sparse producer that gains the key later") {
+        put(b, at(0), eight, 81);
+        erase(b, at(1), seven);
+        relay.view(at(2)).bind_forwarding_target_sampled(b.view(at(2)));
+        CHECK_FALSE(at7.valid());
+        put(b, at(3), seven, 74);
+        CHECK(at7.value().checked_as<int>() == 74);
+        const auto before = rec.notified.size();
+        put(b, at(4), seven, 75);
+        REQUIRE(rec.notified.size() == before + 1);
+        CHECK(rec.notified.back() == at(4));
+    }
+}
+
+TEST_CASE("An active descendant of a passive dictionary entry follows its key and re-attaches",
+          "[forwarding-withdrawal][dict-key-identity]") {
+    // hgraph#2115 review (r15): only items.at(7).at(1) is active; the entry
+    // for 7 is passive. The entry leaves and returns, and moves between
+    // producers placing 7 in another slot.
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *inner    = registry.tsd(integer, registry.ts(integer));
+    const auto *outer    = registry.tsd(integer, inner);
+    const auto  endpoint = TSEndpointSchema::peered(outer);
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    Value       seven{7}, eight{8}, one{1}, two{2};
+    TSOutput    a{outer}, b{outer}, relay{endpoint};
+    const auto  put = [](TSOutput &out, DateTime time, const Value &key, const Value &inner_key, int value) {
+        Value stored{value};
+        auto  view = out.view(time);
+        {
+            auto mutation = view.as_dict().begin_mutation(time);
+            static_cast<void>(mutation.at(key.view()));
+        }
+        auto entry = view.as_dict().at(key.view());
+        entry.as_dict().begin_mutation(time).set(inner_key.view(), stored.view());
+    };
+    const auto erase = [](TSOutput &out, DateTime time, const Value &key) {
+        auto view = out.view(time);
+        REQUIRE(view.as_dict().begin_mutation(time).erase(key.view()));
+    };
+    put(a, at(0), seven, one, 70);
+    put(a, at(0), eight, one, 80);
+    put(b, at(0), eight, one, 81);
+    put(b, at(0), seven, one, 71);
+    relay.view().bind_forwarding_target(a.view());
+
+    RecordingNotifiable rec;
+    TSInput             in{TSInputBuilderFactory::checked_builder_for(*outer, endpoint)};
+    in.view().bind_output(relay.view());
+    auto root  = in.view(&rec, at(0));
+    auto entry = root.as_dict().at(seven.view());
+    auto leaf  = entry.as_dict().at(one.view());
+    leaf.make_active();
+    REQUIRE_FALSE(entry.active());
+    CHECK(leaf.value().checked_as<int>() == 70);
+
+    SECTION("erased and re-added on the same producer") {
+        erase(a, at(1), seven);
+        CHECK_FALSE(leaf.valid());
+        put(a, at(3), seven, one, 72);  // after the physical erase
+        CHECK(leaf.value().checked_as<int>() == 72);
+        const auto before = rec.notified.size();
+        put(a, at(4), seven, one, 73);
+        REQUIRE(rec.notified.size() == before + 1);
+        CHECK(rec.notified.back() == at(4));
+        put(a, at(5), eight, one, 82);
+        put(a, at(6), seven, two, 74);  // another inner key of the same entry
+        CHECK(rec.notified.size() == before + 1);
+    }
+    SECTION("moved to a producer that places the entry in another slot") {
+        relay.view(at(1)).bind_forwarding_target_sampled(b.view(at(1)));
+        CHECK(leaf.value().checked_as<int>() == 71);
+        const auto before = rec.notified.size();
+        put(b, at(2), eight, one, 82);
+        CHECK(rec.notified.size() == before);
+        put(b, at(3), seven, one, 72);
+        REQUIRE(rec.notified.size() == before + 1);
+        CHECK(rec.notified.back() == at(3));
+    }
+}
+
+TEST_CASE("A dictionary in a growing list that first becomes reachable on a retry resolves its key",
+          "[forwarding-withdrawal][dict-key-identity]") {
+    // hgraph#2115 review (r15): only list[1].at(7) is active. The first
+    // producer holds [7, 8] there; the replacement is shorter, then grows
+    // position 1 with [8, 7]. The retry projects the dictionary for the first
+    // time and must pick key 7 off its new slot.
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto *list     = registry.tsl(dict);
+    const auto  endpoint = TSEndpointSchema::peered(list);
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    Value       seven{7}, eight{8};
+    TSOutput    wide{list}, narrow{list}, relay{endpoint};
+    const auto  put = [](TSOutput &out, DateTime time, std::size_t position, const Value &key, int value) {
+        Value stored{value};
+        auto  view = out.view(time);
+        auto items = view.as_list();
+        items.resize(std::max<std::size_t>(position + 1, items.size()));
+        auto element = items[position];
+        auto entries = element.as_dict();
+        entries.begin_mutation(time).set(key.view(), stored.view());
+    };
+    put(wide, at(0), 1, seven, 70);
+    put(wide, at(0), 1, eight, 80);
+    put(narrow, at(0), 0, eight, 30);
+    relay.view().bind_forwarding_target(wide.view());
+
+    RecordingNotifiable rec;
+    TSInput             in{TSInputBuilderFactory::checked_builder_for(*list, endpoint)};
+    in.view().bind_output(relay.view());
+    auto root = in.view(&rec, at(0));
+    auto items   = root.as_list();
+    auto element = items[1];
+    auto entries = element.as_dict();
+    auto at7     = entries.at(seven.view());
+    at7.make_active();
+    CHECK(at7.value().checked_as<int>() == 70);
+
+    relay.view(at(1)).bind_forwarding_target_sampled(narrow.view(at(1)));
+    CHECK_FALSE(at7.valid());
+    const auto before = rec.notified.size();
+    // Position 1 appears holding [8]: the dictionary is reachable for the
+    // first time, on a retry, and key 8 sits in the slot key 7 held before.
+    put(narrow, at(2), 1, eight, 81);
+    CHECK(rec.notified.size() == before);
+    CHECK_FALSE(at7.valid());
+    put(narrow, at(3), 1, seven, 71);  // key 7 arrives, in slot 1
+    CHECK(at7.value().checked_as<int>() == 71);
+    REQUIRE(rec.notified.size() == before + 1);
+    CHECK(rec.notified.back() == at(3));
+    put(narrow, at(4), 1, eight, 82);  // not the selected key
+    CHECK(rec.notified.size() == before + 1);
+    put(narrow, at(5), 1, seven, 72);
+    REQUIRE(rec.notified.size() == before + 2);
+    CHECK(rec.notified.back() == at(5));
+}
+
+TEST_CASE("A prepared reference route follows a dictionary key across a retarget",
+          "[forwarding-withdrawal][dict-key-identity]") {
+    // hgraph#2115 review (r15): a route prepared on A must select the same key
+    // on B as the retained view, through reversal, absence and return.
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    Value       seven{7}, eight{8};
+    TSOutput    a{dict}, b{dict}, sparse{dict}, relay{endpoint};
+    const auto  put = [](TSOutput &out, DateTime time, const Value &key, int value) {
+        Value stored{value};
+        auto  view = out.view(time);
+        view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+    put(a, at(0), seven, 70);
+    put(a, at(0), eight, 80);
+    put(b, at(0), eight, 81);
+    put(b, at(0), seven, 71);
+    put(sparse, at(0), eight, 82);
+    relay.view().bind_forwarding_target(a.view());
+
+    TSInput in{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+    in.view().bind_output(relay.view());
+    auto root  = in.view(nullptr, at(0));
+    auto at7   = root.as_dict().at(seven.view());
+    const auto route = at7.prepare_reference_route();
+    const auto expect = [&](TSOutput &producer, int step) {
+        auto view = producer.view(at(step));
+        const TimeSeriesReference selected{view.as_dict().at(seven.view())};
+        CHECK(route.read(at(step)) == selected);
+        CHECK(at7.reference() == selected);
+    };
+    expect(a, 0);
+    relay.view(at(1)).bind_forwarding_target_sampled(b.view(at(1)));
+    expect(b, 1);  // reversed slot order
+    relay.view(at(2)).bind_forwarding_target_sampled(sparse.view(at(2)));
+    CHECK(route.read(at(2)).is_empty());  // absence
+    CHECK(at7.reference().is_empty());
+    relay.view(at(3)).bind_forwarding_target_sampled(a.view(at(3)));
+    expect(a, 3);  // return
+}
+
+TEST_CASE("Reading a fresh dictionary key per retarget retains one node per slot",
+          "[forwarding-withdrawal][dict-key-identity][memory]") {
+    // hgraph#2115 review (r15): alternate two one-entry producers, each move
+    // reading a key never read before and discarding the view. Retention must
+    // follow the live width, not the number of keys ever read.
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    TSOutput    origin{dict}, first{dict}, second{dict}, relay{endpoint};
+    const Value absent{-1};
+    {
+        const Value stored{-1};
+        auto        view = origin.view(MIN_ST);
+        view.as_dict().begin_mutation(MIN_ST).set(absent.view(), stored.view());
+    }
+    relay.view().bind_forwarding_target(origin.view());
+    RecordingNotifiable notifier;
+    TSInput in{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+    in.view().bind_output(relay.view());
+    // An active path on the slot the fresh keys take must not stop their
+    // nodes being reused.
+    if (GENERATE(false, true))
+    {
+        auto root  = in.view(&notifier, MIN_ST);
+        auto items = root.as_dict();
+        items.at(absent.view()).make_active();
+    }
+
+    const auto move_and_read = [&](int step) {
+        TSOutput &target = (step % 2 == 0) ? first : second;
+        const auto time  = MIN_ST + (step + 1) * MIN_TD;
+        const Value key{step};
+        {
+            auto view     = target.view(time);
+            auto mutation = view.as_dict().begin_mutation(time);
+            // One live entry: drop the previous key, add the new one.
+            if (step >= 2) {
+                const Value previous{step - 2};
+                REQUIRE(mutation.erase(previous.view()));
+            }
+            Value stored{step};
+            mutation.set(key.view(), stored.view());
+        }
+        relay.view(time).bind_forwarding_target_sampled(target.view(time));
+        auto root  = in.view(nullptr, time);
+        auto items = root.as_dict();
+        auto child = items.at(key.view());
+        REQUIRE(child.valid());
+        return in.dynamic_storage_metrics();
+    };
+    // Retention rises and falls with the sweep, so compare the peaks.
+    const auto peak = [&](int first_step, int last_step) {
+        DynamicStorageMetrics result{};
+        for (int step = first_step; step < last_step; ++step) {
+            const auto metrics    = move_and_read(step);
+            result.live_bytes     = std::max(result.live_bytes, metrics.live_bytes);
+            result.reserved_bytes = std::max(result.reserved_bytes, metrics.reserved_bytes);
+        }
+        return result;
+    };
+    const auto warm  = peak(0, 64);
+    const auto later = peak(64, 640);
+    CHECK(later.live_bytes <= warm.live_bytes);
+    CHECK(later.reserved_bytes <= warm.reserved_bytes);
+}
+
+TEST_CASE("The dictionary key index of an input is counted in its dynamic storage metrics",
+          "[memory][dict-key-identity]") {
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    TSOutput    producer{dict};
+    for (int key = 0; key < 200; ++key) {
+        Value k{key}, v{key};
+        auto  view = producer.view(MIN_ST);
+        view.as_dict().begin_mutation(MIN_ST).set(k.view(), v.view());
+    }
+    RecordingNotifiable notifier;
+    TSInput             in{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+    in.view().bind_output(producer.view());
+    auto root  = in.view(&notifier, MIN_ST);
+    auto items = root.as_dict();
+    {
+        const Value k{0};
+        items.at(k.view()).make_active();
+    }
+    const auto one = in.dynamic_storage_metrics();
+    for (int key = 1; key < 200; ++key) {
+        const Value k{key};
+        items.at(k.view()).make_active();
+    }
+    const auto many = in.dynamic_storage_metrics();
+    // Per extra key: the node, its entry in the children map (value + bucket)
+    // and its entry in the key index (pointer + bucket).
+    const std::size_t bucket  = 2 * sizeof(std::uint32_t);
+    const std::size_t per_key = sizeof(detail::TSInputTargetActiveNode) +
+                                (sizeof(std::size_t) + sizeof(void *) + bucket) +  // children map
+                                (sizeof(void *) + bucket);                         // key index
+    CHECK(many.live_bytes - one.live_bytes >= 199 * per_key);
+    CHECK(many.reserved_bytes >= many.live_bytes);
+}
+
+// Explicitly selected; normal correctness gates do not run timing work.
+//   hgraph_unit_tests '[dict-key-scaling]'
+// hgraph#2115 (CLAUDE.md section 3 (iv)): the per-element cost of keyed
+// navigation and of a retarget must stay flat as n doubles, also once one
+// active key is detached on the current producer.
+TEST_CASE("Active dictionary keys scale linearly across retargets and navigation", "[.][dict-key-scaling]") {
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    const auto  ns_per   = [](auto start, std::size_t count) {
+        return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() /
+               static_cast<double>(count);
+    };
+    for (const int count : {2000, 4000, 8000, 16000, 32000, 64000, 128000}) {
+        TSOutput forward{dict}, reverse{dict}, fresh{dict}, relay{endpoint};
+        const auto fill = [&](TSOutput &out, bool descending, int first, int last) {
+            auto view     = out.view(MIN_ST);
+            auto mutation = view.as_dict().begin_mutation(MIN_ST);
+            for (int step = 0; step < last - first; ++step) {
+                const int key = descending ? last - 1 - step : first + step;
+                Value k{key}, v{key};
+                mutation.set(k.view(), v.view());
+            }
+        };
+        fill(forward, false, 0, count);
+        fill(reverse, true, 0, count);
+        fill(fresh, false, count, 2 * count);  // none of the keys read so far
+        relay.view().bind_forwarding_target(forward.view());
+        RecordingNotifiable rec;
+        TSInput             in{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+        in.view().bind_output(relay.view());
+        auto root  = in.view(&rec, MIN_ST);
+        auto items = root.as_dict();
+
+        auto start = std::chrono::steady_clock::now();
+        std::vector<TSInputView> children;
+        children.reserve(static_cast<std::size_t>(count));
+        for (int key = 0; key < count; ++key) {
+            Value k{key};
+            children.push_back(items.at(k.view()));
+            children.back().make_active();
+        }
+        const double activate = ns_per(start, static_cast<std::size_t>(count));
+
+        auto tick = MIN_ST + MIN_TD;
+        start     = std::chrono::steady_clock::now();
+        relay.view(tick).bind_forwarding_target_sampled(reverse.view(tick));
+        const double retarget = ns_per(start, static_cast<std::size_t>(count));
+        for (int key = 0; key < count; key += count / 8) {
+            REQUIRE(children[static_cast<std::size_t>(key)].value().checked_as<int>() == key);
+        }
+
+        tick = tick + MIN_TD;
+        start = std::chrono::steady_clock::now();
+        relay.view(tick).bind_forwarding_target_sampled(forward.view(tick));
+        const double retarget_back = ns_per(start, static_cast<std::size_t>(count));
+
+        // Every active key is now missing; the replacement producer holds n
+        // keys never read before. Time their first navigation.
+        tick = tick + MIN_TD;
+        relay.view(tick).bind_forwarding_target_sampled(fresh.view(tick));
+        REQUIRE_FALSE(children[0].valid());
+        start = std::chrono::steady_clock::now();
+        std::size_t seen = 0;
+        for (int key = count; key < 2 * count; ++key) {
+            Value k{key};
+            seen += items.at(k.view()).valid() ? 1 : 0;
+        }
+        const double first_navigation = ns_per(start, static_cast<std::size_t>(count));
+        REQUIRE(seen == static_cast<std::size_t>(count));
+        // Every active key is awaited here; all arrive in one later cycle,
+        // where each must retry its own path only.
+        TSOutput arriving{dict};
+        fill(arriving, false, 2 * count, 2 * count + 1);
+        tick = tick + MIN_TD;
+        relay.view(tick).bind_forwarding_target_sampled(arriving.view(tick));
+        tick = tick + MIN_TD;
+        start = std::chrono::steady_clock::now();
+        {
+            auto view     = arriving.view(tick);
+            auto mutation = view.as_dict().begin_mutation(tick);
+            for (int key = 0; key < count; ++key) {
+                Value k{key}, v{key};
+                mutation.set(k.view(), v.view());
+            }
+        }
+        const double arrival = ns_per(start, static_cast<std::size_t>(count));
+        for (int key = 0; key < count; key += count / 8) {
+            REQUIRE(children[static_cast<std::size_t>(key)].borrowed_ref(tick).value().checked_as<int>() == key);
+        }
+        std::cout << "dict_key_identity count=" << count << " activate_ns=" << activate
+                  << " retarget_ns=" << retarget << " retarget_back_ns=" << retarget_back
+                  << " first_navigation_ns=" << first_navigation << " arrival_ns=" << arrival << '\n';
+    }
+}
+
+// One active key stays absent while the others tick one at a time: a tick must
+// cost the same however many paths are active.
+TEST_CASE("Ticks while a dictionary key is awaited cost a flat amount", "[.][dict-key-scaling]") {
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    for (const int count : {2000, 4000, 8000, 16000, 32000}) {
+        TSOutput producer{dict}, sparse{dict}, relay{endpoint};
+        const auto fill = [&](TSOutput &out, int last) {
+            auto view     = out.view(MIN_ST);
+            auto mutation = view.as_dict().begin_mutation(MIN_ST);
+            for (int key = 0; key < last; ++key) {
+                Value k{key}, v{key};
+                mutation.set(k.view(), v.view());
+            }
+        };
+        fill(producer, count);
+        fill(sparse, count - 1);  // lacks the last key
+        relay.view().bind_forwarding_target(producer.view());
+        RecordingNotifiable rec;
+        TSInput             in{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+        in.view().bind_output(relay.view());
+        auto root  = in.view(&rec, MIN_ST);
+        auto items = root.as_dict();
+        for (int key = 0; key < count; ++key) {
+            Value k{key};
+            items.at(k.view()).make_active();
+        }
+        relay.view(MIN_ST + MIN_TD).bind_forwarding_target_sampled(sparse.view(MIN_ST + MIN_TD));
+
+        constexpr int ticks = 2000;
+        const auto    start = std::chrono::steady_clock::now();
+        for (int step = 0; step < ticks; ++step) {
+            const auto time = MIN_ST + (step + 2) * MIN_TD;
+            Value      k{step % 100}, v{step};
+            auto       view = sparse.view(time);
+            view.as_dict().begin_mutation(time).set(k.view(), v.view());
+        }
+        const double per_tick =
+            std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / ticks;
+        std::cout << "dict_key_awaited_tick count=" << count << " per_tick_ns=" << per_tick << '\n';
+    }
+}
+
+// Every active key is awaited and they arrive one per cycle: an arrival must
+// cost the same however many are still waiting.
+TEST_CASE("Awaited dictionary keys arriving one per cycle cost a flat amount", "[.][dict-key-scaling]") {
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    for (const int count : {2000, 4000, 8000, 16000, 32000}) {
+        TSOutput producer{dict}, empty{dict}, relay{endpoint};
+        {
+            auto view     = producer.view(MIN_ST);
+            auto mutation = view.as_dict().begin_mutation(MIN_ST);
+            for (int key = 0; key < count; ++key) {
+                Value k{key}, v{key};
+                mutation.set(k.view(), v.view());
+            }
+        }
+        relay.view().bind_forwarding_target(producer.view());
+        RecordingNotifiable rec;
+        TSInput             in{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+        in.view().bind_output(relay.view());
+        auto root  = in.view(&rec, MIN_ST);
+        auto items = root.as_dict();
+        for (int key = 0; key < count; ++key) {
+            Value k{key};
+            items.at(k.view()).make_active();
+        }
+        relay.view(MIN_ST + MIN_TD).bind_forwarding_target_sampled(empty.view(MIN_ST + MIN_TD));
+        rec.notified.clear();
+
+        const auto start = std::chrono::steady_clock::now();
+        for (int key = 0; key < count; ++key) {
+            const auto time = MIN_ST + (key + 2) * MIN_TD;
+            Value      k{key}, v{key};
+            auto       view = empty.view(time);
+            view.as_dict().begin_mutation(time).set(k.view(), v.view());
+        }
+        const double per_arrival =
+            std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / count;
+        REQUIRE(rec.notified.size() == static_cast<std::size_t>(count));
+        std::cout << "dict_key_arrival_per_cycle count=" << count << " per_arrival_ns=" << per_arrival << '\n';
+    }
+}
+
+// Alternate two one-entry producers, reading a fresh key after each move and
+// discarding the view: per-move cost and retained storage must stay flat.
+TEST_CASE("Fresh dictionary keys per retarget cost a flat amount and retain a flat amount", "[.][dict-key-scaling]") {
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    for (const int moves : {2000, 4000, 8000, 16000, 32000}) {
+        TSOutput first{dict}, second{dict}, relay{endpoint};
+        relay.view().bind_forwarding_target(first.view());
+        TSInput in{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+        in.view().bind_output(relay.view());
+        const auto start = std::chrono::steady_clock::now();
+        for (int step = 0; step < moves; ++step) {
+            TSOutput &target = (step % 2 == 0) ? first : second;
+            const auto time  = MIN_ST + (step + 1) * MIN_TD;
+            const Value key{step};
+            {
+                auto view     = target.view(time);
+                auto mutation = view.as_dict().begin_mutation(time);
+                if (step >= 2) {
+                    const Value previous{step - 2};
+                    REQUIRE(mutation.erase(previous.view()));
+                }
+                Value stored{step};
+                mutation.set(key.view(), stored.view());
+            }
+            relay.view(time).bind_forwarding_target_sampled(target.view(time));
+            auto root  = in.view(nullptr, time);
+            auto items = root.as_dict();
+            REQUIRE(items.at(key.view()).valid());
+        }
+        const double per_move = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() /
+                                static_cast<double>(moves);
+        const auto metrics = in.dynamic_storage_metrics();
+        std::cout << "dict_key_churn moves=" << moves << " per_move_ns=" << per_move
+                  << " retained_live_bytes=" << metrics.live_bytes << " reserved_bytes=" << metrics.reserved_bytes
+                  << '\n';
+    }
 }
 
 TEST_CASE("Plain child bind keeps timestamp replay quiet for an active assembled list", "[forwarding-withdrawal]") {
@@ -5541,4 +6369,780 @@ TEST_CASE("Mixed-topology fixed TSL direct delta lookup reads each slot through 
                 return pair_of(modified.at(k0.view()), modified.at(k1.view()));
             });
     }
+}
+
+TEST_CASE("an active dictionary key reads the producer an interior forwarding link now follows",
+          "[ts][input][dict-key-identity]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto *holder   = registry.tsb("InteriorBookHolder", {{"book", dict}});
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    const Value seven{7}, eight{8};
+
+    TSOutput   first{dict}, reversed{dict}, lacking{dict};
+    TSOutput   assembled{TSEndpointSchema::non_peered(holder, {TSEndpointSchema::peered(dict)})};
+    const auto put = [](TSOutput &out, DateTime time, const Value &key, int value) {
+        const Value stored{value};
+        auto        view = out.view(time);
+        view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+    put(first, at(0), seven, 70);
+    put(first, at(0), eight, 80);
+    put(reversed, at(0), eight, 81);
+    put(reversed, at(0), seven, 71);
+    put(lacking, at(0), eight, 85);
+
+    const auto repoint = [&](TSOutput &target, int step, bool initial) {
+        auto view   = assembled.view(at(step));
+        auto bundle = view.as_bundle();
+        auto book   = bundle.field("book");
+        if (initial) { book.bind_forwarding_target(target.view(at(step))); }
+        else { book.bind_forwarding_target_sampled(target.view(at(step))); }
+    };
+    repoint(first, 0, true);
+
+    RecordingNotifiable recorder;
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*holder, TSEndpointSchema::peered(holder))};
+    input.view().bind_output(assembled.view());
+
+    auto root   = input.view(&recorder, at(0));
+    auto fields = root.as_bundle();
+    auto book   = fields.field("book");
+    auto items  = book.as_dict();
+    auto held   = items.at(seven.view());
+    held.make_active();
+
+    // A held view and a fresh lookup must agree on what the bound producer
+    // holds; nothing resubscribes the outer trie for this link (hgraph#2264).
+    const auto require_value = [&](int step, std::optional<int> expected) {
+        auto current        = input.view(&recorder, at(step));
+        auto current_fields = current.as_bundle();
+        auto current_book   = current_fields.field("book");
+        auto current_items  = current_book.as_dict();
+        auto fresh          = current_items.at(seven.view());
+        auto retained       = held.borrowed_ref(at(step));
+        if (!expected.has_value())
+        {
+            CHECK_FALSE(retained.valid());
+            CHECK_FALSE(fresh.valid());
+            return;
+        }
+        REQUIRE(retained.valid());
+        REQUIRE(fresh.valid());
+        CHECK(retained.value().checked_as<int>() == *expected);
+        CHECK(fresh.value().checked_as<int>() == *expected);
+    };
+
+    require_value(0, 70);
+    repoint(reversed, 1, false);
+    require_value(1, 71);
+    put(reversed, at(2), seven, 72);
+    require_value(2, 72);
+    // Activating again keeps reading by key.
+    held.make_passive();
+    held.make_active();
+    require_value(2, 72);
+    repoint(lacking, 3, false);
+    require_value(3, std::nullopt);
+    repoint(first, 4, false);
+    require_value(4, 70);
+}
+
+TEST_CASE("an awaited dictionary key is delivered when another key is written first in its cycle",
+          "[ts][input][dict-key-identity]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    const Value seven{7}, eight{8}, nine{9}, ten{10};
+    const auto  put = [](TSOutput &out, DateTime time, const Value &key, int value) {
+        const Value stored{value};
+        auto        view = out.view(time);
+        view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+    const auto erase = [](TSOutput &out, DateTime time, const Value &key) {
+        auto view = out.view(time);
+        REQUIRE(view.as_dict().begin_mutation(time).erase(key.view()));
+    };
+
+    TSOutput                first{dict};
+    std::optional<TSOutput> owned_sparse{std::in_place, dict};
+    TSOutput               &sparse = *owned_sparse;
+    put(first, at(0), seven, 70);
+    put(sparse, at(0), eight, 81);
+
+    RecordingNotifiable recorder;
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*dict, TSEndpointSchema::peered(dict))};
+    input.view().bind_output(first.view(at(0)));
+    auto root  = input.view(&recorder, at(0));
+    auto items = root.as_dict();
+    auto held  = items.at(seven.view());
+    held.make_active();
+
+    input.view(&recorder, at(1)).bind_output(sparse.view(at(1)));
+    recorder.notified.clear();
+
+    // Key 7 is written once, after another key, and never again.
+    put(sparse, at(2), nine, 91);
+    put(sparse, at(2), seven, 71);
+    REQUIRE(recorder.notified == std::vector<DateTime>{at(2)});
+    auto arrived = held.borrowed_ref(at(2));
+    REQUIRE(arrived.valid());
+    CHECK(arrived.modified());
+    CHECK(arrived.value().checked_as<int>() == 71);
+
+    // The same after the key is removed and its slot released.
+    erase(sparse, at(3), seven);
+    recorder.notified.clear();
+    put(sparse, at(5), ten, 101);
+    put(sparse, at(5), seven, 72);
+    REQUIRE(recorder.notified == std::vector<DateTime>{at(5)});
+    CHECK(held.borrowed_ref(at(5)).value().checked_as<int>() == 72);
+
+    // A path made passive while it waits releases its watch.
+    erase(sparse, at(6), seven);
+    put(sparse, at(7), nine, 93);
+    held.make_passive();
+    recorder.notified.clear();
+    put(sparse, at(8), ten, 102);
+    put(sparse, at(8), seven, 73);
+    CHECK(recorder.notified.empty());
+
+    // A watch outstanding at unbind and at destruction is released too.
+    erase(sparse, at(9), seven);
+    put(sparse, at(10), nine, 94);
+    held.make_active();
+    input.view(&recorder, at(11)).bind_output(first.view(at(11)));
+    input.view(&recorder, at(12)).bind_output(sparse.view(at(12)));
+    // So is one whose producer is destroyed first.
+    owned_sparse.reset();
+}
+
+TEST_CASE("a passive dictionary view or route keeps its key while another key is read",
+          "[ts][input][dict-key-identity]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    const Value seven{7}, eight{8}, nine{9};
+    const auto  put = [](TSOutput &out, DateTime time, const Value &key, int value) {
+        const Value stored{value};
+        auto        view = out.view(time);
+        view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+
+    TSOutput forward{dict}, reversed{dict}, lacking{dict}, relay{endpoint};
+    put(forward, at(0), seven, 70);
+    put(forward, at(0), eight, 80);
+    put(reversed, at(0), eight, 81);
+    put(reversed, at(0), seven, 71);
+    put(lacking, at(0), nine, 90);
+    relay.view().bind_forwarding_target(forward.view());
+
+    RecordingNotifiable recorder;
+    TSInput             input{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+    input.view().bind_output(relay.view());
+
+    auto root  = input.view(&recorder, at(0));
+    auto items = root.as_dict();
+    CHECK(items.at(seven.view()).value().checked_as<int>() == 70);
+
+    SECTION("two passive views after a move to a reordered producer")
+    {
+        relay.view(at(1)).bind_forwarding_target_sampled(reversed.view(at(1)));
+        auto now        = input.view(&recorder, at(1));
+        auto now_items  = now.as_dict();
+        auto seventh    = now_items.at(seven.view());
+        auto eighth     = now_items.at(eight.view());
+        CHECK(seventh.value().checked_as<int>() == 71);
+        CHECK(eighth.value().checked_as<int>() == 81);
+        seventh.make_active();
+        recorder.notified.clear();
+        put(reversed, at(2), eight, 82);
+        CHECK(recorder.notified.empty());
+        put(reversed, at(3), seven, 72);
+        CHECK(recorder.notified == std::vector<DateTime>{at(3)});
+    }
+    SECTION("two passive views after a slot is reused on one producer")
+    {
+        {
+            auto view = forward.view(at(1));
+            REQUIRE(view.as_dict().begin_mutation(at(1)).erase(seven.view()));
+        }
+        put(forward, at(2), nine, 92);
+        put(forward, at(3), seven, 73);
+        auto now       = input.view(&recorder, at(3));
+        auto now_items = now.as_dict();
+        auto seventh   = now_items.at(seven.view());
+        auto ninth     = now_items.at(nine.view());
+        CHECK(seventh.value().checked_as<int>() == 73);
+        CHECK(ninth.value().checked_as<int>() == 92);
+    }
+    SECTION("a prepared route across a read of another key on its slot")
+    {
+        const auto route = items.at(seven.view()).prepare_reference_route();
+        relay.view(at(1)).bind_forwarding_target_sampled(lacking.view(at(1)));
+        auto away       = input.view(&recorder, at(1));
+        auto away_items = away.as_dict();
+        CHECK(away_items.at(nine.view()).value().checked_as<int>() == 90);
+        relay.view(at(2)).bind_forwarding_target_sampled(forward.view(at(2)));
+        auto source = forward.view(at(2));
+        const TimeSeriesReference selected{source.as_dict().at(seven.view())};
+        CHECK(route.read(at(2)) == selected);
+    }
+}
+
+TEST_CASE("a dictionary child is released by key after the producer lost the key",
+          "[ts][input][dict-key-identity]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    const Value seven{7}, eight{8};
+    const auto  put = [](TSOutput &out, DateTime time, const Value &key, int value) {
+        const Value stored{value};
+        auto        view = out.view(time);
+        view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+
+    TSOutput first{dict}, sparse{dict}, relay{endpoint};
+    put(first, at(0), seven, 70);
+    put(sparse, at(0), eight, 81);
+    relay.view().bind_forwarding_target(first.view());
+
+    RecordingNotifiable recorder;
+    TSInput             input{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+    input.view().bind_output(relay.view());
+    auto root  = input.view(&recorder, at(0));
+    auto items = root.as_dict();
+    auto held  = items.at(seven.view());
+    held.make_active();
+
+    relay.view(at(1)).bind_forwarding_target_sampled(sparse.view(at(1)));
+    auto away       = input.view(&recorder, at(1));
+    auto away_items = away.as_dict();
+    away_items.make_passive_at(seven.view());
+    CHECK_FALSE(held.active());
+
+    recorder.notified.clear();
+    put(sparse, at(2), seven, 72);
+    relay.view(at(3)).bind_forwarding_target_sampled(first.view(at(3)));
+    put(first, at(4), seven, 74);
+    CHECK(recorder.notified.empty());
+}
+
+TEST_CASE("a retry for a growing list leaves a removed dictionary key readable",
+          "[ts][input][dict-key-identity]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto *list     = registry.tsl(dict);
+    const auto  endpoint = TSEndpointSchema::peered(list);
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    const Value seven{7};
+    const auto  put = [](TSOutput &out, DateTime time, std::size_t position, const Value &key, int value) {
+        const Value stored{value};
+        auto        view  = out.view(time);
+        auto        items = view.as_list();
+        items.resize(std::max<std::size_t>(position + 1, items.size()));
+        auto element = items[position];
+        auto entries = element.as_dict();
+        entries.begin_mutation(time).set(key.view(), stored.view());
+    };
+
+    TSOutput wide{list}, narrow{list}, relay{endpoint};
+    put(wide, at(0), 0, seven, 70);
+    put(wide, at(0), 1, seven, 80);
+    put(narrow, at(0), 0, seven, 30);
+    relay.view().bind_forwarding_target(wide.view());
+
+    RecordingNotifiable recorder;
+    TSInput             input{TSInputBuilderFactory::checked_builder_for(*list, endpoint)};
+    input.view().bind_output(relay.view());
+    auto root           = input.view(&recorder, at(0));
+    auto items          = root.as_list();
+    auto first_element  = items[0];
+    auto second_element = items[1];
+    auto first_entries  = first_element.as_dict();
+    auto second_entries = second_element.as_dict();
+    auto first          = first_entries.at(seven.view());
+    auto second         = second_entries.at(seven.view());
+    first.make_active();
+    second.make_active();
+    relay.view(at(1)).bind_forwarding_target_sampled(narrow.view(at(1)));
+
+    // In one cycle the first key is removed and the second position appears,
+    // so the retry runs while the removal is current.
+    {
+        auto view    = narrow.view(at(2));
+        auto entries = view.as_list();
+        auto element = entries[0];
+        auto keyed   = element.as_dict();
+        REQUIRE(keyed.begin_mutation(at(2)).erase(seven.view()));
+    }
+    put(narrow, at(2), 1, seven, 81);
+
+    auto removed = first.borrowed_ref(at(2));
+    REQUIRE(removed.valid());
+    CHECK(removed.value().checked_as<int>() == 30);
+    auto appeared = second.borrowed_ref(at(2));
+    REQUIRE(appeared.valid());
+    CHECK(appeared.value().checked_as<int>() == 81);
+}
+
+TEST_CASE("an active dictionary key survives its dictionary's release from a growing list",
+          "[ts][input][dict-key-identity]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto *list     = registry.tsl(dict);
+    const auto  endpoint = TSEndpointSchema::peered(list);
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    const Value seven{7}, eight{8};
+    const auto  put = [](TSOutput &out, DateTime time, std::size_t position, const Value &key, int value) {
+        const Value stored{value};
+        auto        view  = out.view(time);
+        auto        items = view.as_list();
+        items.resize(std::max<std::size_t>(position + 1, items.size()));
+        auto element = items[position];
+        auto entries = element.as_dict();
+        entries.begin_mutation(time).set(key.view(), stored.view());
+    };
+    // The tail is flushed either by a separate later write or by the write that
+    // grows the list again.
+    const bool flush_separately = GENERATE(true, false);
+    CAPTURE(flush_separately);
+
+    TSOutput producer{list};
+    put(producer, at(0), 0, seven, 70);
+    put(producer, at(0), 1, seven, 80);
+
+    RecordingNotifiable recorder;
+    TSInput             input{TSInputBuilderFactory::checked_builder_for(*list, endpoint)};
+    input.view().bind_output(producer.view());
+    const auto with_key = [&](int step, auto &&use) {
+        auto root    = input.view(&recorder, at(step));
+        auto items   = root.as_list();
+        auto element = items[1];
+        auto entries = element.as_dict();
+        auto keyed   = entries.at(seven.view());
+        use(keyed);
+    };
+    with_key(0, [](auto &keyed) { keyed.make_active(); });
+
+    {
+        auto view    = producer.view(at(1));
+        auto items   = view.as_list();
+        auto element = items[1];
+        auto entries = element.as_dict();
+        REQUIRE(entries.begin_mutation(at(1)).erase(seven.view()));
+    }
+    put(producer, at(2), 1, eight, 90);  // releases the erased slot
+    {
+        auto view = producer.view(at(3));
+        view.as_list().resize(1);
+    }
+    if (flush_separately) { put(producer, at(4), 0, seven, 71); }
+
+    recorder.notified.clear();
+    put(producer, at(5), 1, seven, 81);
+    CHECK_FALSE(recorder.notified.empty());
+    with_key(5, [](auto &keyed) {
+        REQUIRE(keyed.valid());
+        CHECK(keyed.value().template checked_as<int>() == 81);
+    });
+
+    recorder.notified.clear();
+    put(producer, at(6), 1, seven, 82);
+    CHECK_FALSE(recorder.notified.empty());
+}
+
+TEST_CASE("a NaN dictionary key that cannot be found again keeps its path by slot",
+          "[ts][input][dict-key-identity]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *real     = registry.register_scalar<double>("double");
+    const auto *dict     = registry.tsd(real, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    const Value nan{std::numeric_limits<double>::quiet_NaN()};
+    const Value seven{7.0};
+    const auto  put = [](TSOutput &out, DateTime time, const Value &key, int value) {
+        const Value stored{value};
+        auto        view = out.view(time);
+        view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+    // A NaN entry cannot be written by key twice, so tick its element.
+    const auto tick = [](TSOutput &out, DateTime time, int value) {
+        auto view     = out.view(time);
+        auto entries  = view.as_dict();
+        auto element  = entries.at_slot(0);
+        auto mutation = element.begin_mutation(time);
+        REQUIRE(mutation.copy_value_from(Value{value}.view()));
+    };
+
+    SECTION("a child is one path however often it is navigated")
+    {
+        TSOutput producer{dict};
+        put(producer, at(0), nan, 1);
+        RecordingNotifiable recorder;
+        TSInput             input{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+        input.view().bind_output(producer.view());
+        const auto child = [&](int step) {
+            auto root    = input.view(&recorder, at(step));
+            auto entries = root.as_dict();
+            return entries.at_slot(0);
+        };
+        child(0).make_active();
+        CHECK(child(0).active());
+        CHECK(child(0).value().checked_as<int>() == 1);
+
+        recorder.notified.clear();
+        tick(producer, at(1), 2);
+        CHECK(recorder.notified == std::vector<DateTime>{at(1)});
+        CHECK(child(1).value().checked_as<int>() == 2);
+
+        child(1).make_passive();
+        CHECK_FALSE(child(1).active());
+        recorder.notified.clear();
+        tick(producer, at(2), 3);
+        CHECK(recorder.notified.empty());
+    }
+
+    SECTION("a retarget keeps the slot, as for a positional child")
+    {
+        TSOutput first{dict}, second{dict}, relay{endpoint};
+        put(first, at(0), nan, 1);
+        put(second, at(0), nan, 2);
+        relay.view().bind_forwarding_target(first.view());
+        RecordingNotifiable recorder;
+        TSInput             input{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+        input.view().bind_output(relay.view());
+        auto root    = input.view(&recorder, at(0));
+        auto entries = root.as_dict();
+        auto held    = entries.at_slot(0);
+        held.make_active();
+        relay.view(at(1)).bind_forwarding_target_sampled(second.view(at(1)));
+        CHECK(held.borrowed_ref(at(1)).value().checked_as<int>() == 2);
+        recorder.notified.clear();
+        tick(second, at(2), 3);
+        CHECK(recorder.notified == std::vector<DateTime>{at(2)});
+    }
+
+    SECTION("it is not taken for the key that held its slot before")
+    {
+        TSOutput first{dict}, second{dict}, relay{endpoint};
+        put(first, at(0), seven, 70);
+        put(second, at(0), nan, 5);
+        relay.view().bind_forwarding_target(first.view());
+        RecordingNotifiable recorder;
+        TSInput             input{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+        input.view().bind_output(relay.view());
+        auto root    = input.view(&recorder, at(0));
+        auto entries = root.as_dict();
+        entries.at(seven.view()).make_active();
+        relay.view(at(1)).bind_forwarding_target_sampled(second.view(at(1)));
+        auto later       = input.view(&recorder, at(1));
+        auto now_entries = later.as_dict();
+        auto child       = now_entries.at_slot(0);
+        REQUIRE(child.valid());
+        CHECK(child.value().checked_as<int>() == 5);
+        CHECK_FALSE(child.active());
+    }
+}
+
+TEST_CASE("dictionary paths that meet on one element after a retarget each keep observing it",
+          "[ts][input][dict-key-identity]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *real     = registry.register_scalar<double>("double");
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    // A NaN key is followed by slot, any other key by key, so the retarget
+    // brings both paths to slot 0. Only the views held from before it reach
+    // both: navigating to slot 0 afterwards finds the path of the key there.
+    const Value nan{std::numeric_limits<double>::quiet_NaN()};
+    const Value seven{7.0}, eight{8.0};
+    const bool  release_keyed_first = GENERATE(true, false);
+    CAPTURE(release_keyed_first);
+    RecordingNotifiable recorder;
+
+    SECTION("value observation")
+    {
+        const auto *dict = registry.tsd(real, registry.ts(integer));
+        const auto  put  = [](TSOutput &out, DateTime time, const Value &key, int value) {
+            const Value stored{value};
+            auto        view = out.view(time);
+            view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+        };
+        const auto tick = [](TSOutput &out, DateTime time, int value) {
+            auto view     = out.view(time);
+            auto entries  = view.as_dict();
+            auto element  = entries.at_slot(0);
+            auto mutation = element.begin_mutation(time);
+            REQUIRE(mutation.copy_value_from(Value{value}.view()));
+        };
+        TSOutput first{dict}, second{dict};
+        put(first, at(0), nan, 1);
+        put(first, at(0), seven, 70);
+        put(second, at(0), seven, 71);
+        put(second, at(0), eight, 80);
+        TSInput input{TSInputBuilderFactory::checked_builder_for(*dict, TSEndpointSchema::peered(dict))};
+        input.view().bind_output(first.view());
+        auto root       = input.view(&recorder, at(0));
+        auto entries    = root.as_dict();
+        auto positional = entries.at_slot(0);
+        auto keyed      = entries.at(seven.view());
+        positional.make_active();
+        keyed.make_active();
+        input.view(&recorder, at(1)).bind_output(second.view(at(1)));
+        CHECK(positional.borrowed_ref(at(1)).value().checked_as<int>() == 71);
+        CHECK(keyed.borrowed_ref(at(1)).value().checked_as<int>() == 71);
+
+        auto &released  = release_keyed_first ? keyed : positional;
+        auto &remaining = release_keyed_first ? positional : keyed;
+        released.make_passive();
+        CHECK_FALSE(released.active());
+        CHECK(remaining.active());
+        recorder.notified.clear();
+        tick(second, at(2), 72);
+        CHECK(recorder.notified == std::vector<DateTime>{at(2)});
+
+        remaining.make_passive();
+        recorder.notified.clear();
+        tick(second, at(3), 73);
+        CHECK(recorder.notified.empty());
+    }
+
+    SECTION("key observation")
+    {
+        const auto *inner = registry.tsd(integer, registry.ts(integer));
+        const auto *dict  = registry.tsd(real, inner);
+        const Value one{1}, two{2};
+        const auto  put = [](TSOutput &out, DateTime time, const Value &outer, const Value &key) {
+            const Value stored{1};
+            auto        view     = out.view(time);
+            auto        mutation = view.as_dict().begin_mutation(time);
+            auto        element  = mutation.at(outer.view());
+            element.as_dict().begin_mutation(time).set(key.view(), stored.view());
+        };
+        TSOutput first{dict}, second{dict};
+        put(first, at(0), nan, two);
+        put(first, at(0), seven, two);
+        put(second, at(0), seven, two);
+        put(second, at(0), eight, two);
+        TSInput input{TSInputBuilderFactory::checked_builder_for(*dict, TSEndpointSchema::peered(dict))};
+        input.view().bind_output(first.view());
+        auto root       = input.view(&recorder, at(0));
+        auto entries    = root.as_dict();
+        auto positional = entries.at_slot(0);
+        auto keyed      = entries.at(seven.view());
+        positional.make_key_active(one.view());
+        keyed.make_key_active(one.view());
+        input.view(&recorder, at(1)).bind_output(second.view(at(1)));
+
+        auto &released  = release_keyed_first ? keyed : positional;
+        auto &remaining = release_keyed_first ? positional : keyed;
+        released.make_passive();
+        CHECK_FALSE(released.active());
+        CHECK(remaining.active());
+        recorder.notified.clear();
+        put(second, at(2), seven, one);
+        CHECK(recorder.notified == std::vector<DateTime>{at(2)});
+
+        remaining.make_passive();
+        recorder.notified.clear();
+        {
+            auto view     = second.view(at(3));
+            auto mutation = view.as_dict().begin_mutation(at(3));
+            auto element  = mutation.at(seven.view());
+            REQUIRE(element.as_dict().begin_mutation(at(3)).erase(one.view()));
+        }
+        CHECK(recorder.notified.empty());
+    }
+}
+
+TEST_CASE("Erasing active dictionary keys costs a flat amount per key", "[.][dict-key-scaling]")
+{
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    for (const int count : {1000, 2000, 4000, 8000, 16000, 32000}) {
+        TSOutput producer{dict};
+        {
+            auto view     = producer.view(MIN_ST);
+            auto mutation = view.as_dict().begin_mutation(MIN_ST);
+            for (int key = 0; key <= count; ++key) {
+                Value k{key}, v{key};
+                mutation.set(k.view(), v.view());
+            }
+        }
+        RecordingNotifiable rec;
+        TSInput             in{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+        in.view().bind_output(producer.view());
+        auto root  = in.view(&rec, MIN_ST);
+        auto items = root.as_dict();
+        for (int key = 0; key < count; ++key) {
+            Value k{key};
+            items.at(k.view()).make_active();
+        }
+        const auto start = std::chrono::steady_clock::now();
+        {
+            const auto time     = MIN_ST + MIN_TD;
+            auto       view     = producer.view(time);
+            auto       mutation = view.as_dict().begin_mutation(time);
+            for (int key = 0; key < count; ++key) {
+                Value k{key};
+                REQUIRE(mutation.erase(k.view()));
+            }
+        }
+        {
+            const auto  time = MIN_ST + 2 * MIN_TD;  // releases the erased slots
+            const Value k{count}, v{1};
+            auto        view = producer.view(time);
+            view.as_dict().begin_mutation(time).set(k.view(), v.view());
+        }
+        std::cout << "dict_key_erase count=" << count << " per_key_ns="
+                  << std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / count
+                  << '\n';
+    }
+}
+
+TEST_CASE("an active dictionary key subscribed after an erase is reattached when erased itself",
+          "[ts][input][dict-key-identity]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    const auto  put = [](TSOutput &out, DateTime time, int key, int value) {
+        const Value k{key}, v{value};
+        auto        view = out.view(time);
+        view.as_dict().begin_mutation(time).set(k.view(), v.view());
+    };
+    const auto erase = [](TSOutput &out, DateTime time, int key) {
+        const Value k{key};
+        auto        view = out.view(time);
+        REQUIRE(view.as_dict().begin_mutation(time).erase(k.view()));
+    };
+
+    TSOutput producer{dict};
+    put(producer, at(0), 0, 0);
+    put(producer, at(0), 1, 1);
+    RecordingNotifiable recorder;
+    TSInput             input{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+    input.view().bind_output(producer.view());
+    const auto activate = [&](int key, int step) {
+        auto        root  = input.view(&recorder, at(step));
+        auto        items = root.as_dict();
+        const Value k{key};
+        items.at(k.view()).make_active();
+    };
+    activate(1, 0);
+    erase(producer, at(1), 1);
+    put(producer, at(2), 0, 2);  // releases the slot: the first invalidation
+
+    // Each later round subscribes a new key, erases it and brings it back;
+    // enough rounds that the invalidation record is rebuilt along the way.
+    int step = 3;
+    for (int key = 10; key < 50; ++key)
+    {
+        CAPTURE(key);
+        put(producer, at(step), key, key);
+        activate(key, step);
+        erase(producer, at(step + 1), key);
+        put(producer, at(step + 2), 0, step);
+        recorder.notified.clear();
+        put(producer, at(step + 3), key, key + 100);
+        REQUIRE(recorder.notified == std::vector<DateTime>{at(step + 3)});
+        step += 4;
+    }
+}
+
+TEST_CASE("an awaited key is delivered when its element is released after the producer notified",
+          "[ts][input][dict-key-identity]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *inner    = registry.tsd(integer, registry.ts(integer));
+    const auto *outer    = registry.tsd(integer, inner);
+    const auto  endpoint = TSEndpointSchema::peered(outer);
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    const Value one{1}, two{2}, seven{7}, eight{8};
+    const auto  put = [](TSOutput &out, DateTime time, const Value &entry, const Value &key, int value) {
+        const Value stored{value};
+        auto        view     = out.view(time);
+        auto        entries  = view.as_dict();
+        auto        mutation = entries.begin_mutation(time);
+        auto        element  = mutation.at(entry.view());
+        element.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+
+    TSOutput producer{outer};
+    put(producer, at(0), one, seven, 70);
+    put(producer, at(0), one, eight, 80);
+    RecordingNotifiable recorder;
+    TSInput             input{TSInputBuilderFactory::checked_builder_for(*outer, endpoint)};
+    input.view().bind_output(producer.view());
+    auto root    = input.view(&recorder, at(0));
+    auto entries = root.as_dict();
+    auto first   = entries.at(one.view());
+    auto keyed   = first.as_dict();
+    auto held    = keyed.at(seven.view());
+    held.make_active();
+
+    {
+        auto view     = producer.view(at(1));
+        auto elements = view.as_dict();
+        auto mutation = elements.begin_mutation(at(1));
+        auto element  = mutation.at(one.view());
+        REQUIRE(element.as_dict().begin_mutation(at(1)).erase(seven.view()));
+    }
+    recorder.notified.clear();
+    // A sibling entry is written first, so the outer dictionary has already
+    // notified when entry 1 releases the old slot and takes key 7 again.
+    put(producer, at(2), two, eight, 82);
+    put(producer, at(2), one, seven, 72);
+    REQUIRE(recorder.notified == std::vector<DateTime>{at(2)});
+    auto arrived = held.borrowed_ref(at(2));
+    REQUIRE(arrived.valid());
+    CHECK(arrived.value().checked_as<int>() == 72);
+
+    // Activating a position no producer is bound to is allowed.
+    held.make_passive();
+    input.view(&recorder, at(3)).unbind_output();
+    held.make_active();
 }

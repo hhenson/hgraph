@@ -30,14 +30,27 @@ namespace hgraph
         [[nodiscard]] bool contains(const ValueView &key) const;
         [[nodiscard]] std::size_t find_slot(const ValueView &key) const;
         [[nodiscard]] Range<ValueView> values() const;
+        /** Whether this input, or a collection that holds it, was re-pointed
+         * to another source this cycle. ``added()`` and ``removed()`` then
+         * describe the move, and ``removed()`` can be empty although the
+         * earlier source held other members: read ``values()`` instead.
+         */
+        [[nodiscard]] bool sampled() const noexcept;
         [[nodiscard]] Range<ValueView> added() const;
         [[nodiscard]] Range<ValueView> removed() const;
         /** Whether ``key`` is in ``added()``, in constant time. It follows the
-         * same rules: nothing is added when the input is unmodified, and every
-         * live key is when the input was sampled this cycle. Ask this rather
+         * same rules: nothing is added when the input is unmodified, and when
+         * the input was sampled this cycle a live key is added unless the
+         * input showed it before (TS-15). Ask this rather
          * than searching ``added()``, which walks the whole slot bank.
          */
         [[nodiscard]] bool was_added(const ValueView &key) const;
+        /** Whether ``key`` is in ``removed()``, in constant time and by the
+         * same rules: nothing is removed when the input is unmodified, and a
+         * member of the source shown before a move is removed unless the new
+         * source holds it (TS-15).
+         */
+        [[nodiscard]] bool was_removed(const ValueView &key) const;
         [[nodiscard]] Range<ValueView> added_values() const;
         [[nodiscard]] Range<ValueView> removed_values() const;
         [[nodiscard]] Range<ValueView>::iterator begin() const;

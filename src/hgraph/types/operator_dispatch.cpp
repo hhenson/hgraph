@@ -2,6 +2,8 @@
 #include <hgraph/types/record_replay.h>
 #include <hgraph/util/scope.h>
 
+#include "detail/field_pairing.h"
+
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
@@ -296,13 +298,14 @@ namespace hgraph
                     {
                         return false;
                     }
-                    for (std::size_t i = 0; i < pattern.children.size(); ++i)
-                    {
-                        const ValueFieldMetaData &field = value_schema->fields[i];
-                        if (field.name == nullptr || pattern.field_names[i] != field.name) { return false; }
-                        if (!value_schema_matches_ts_pattern(pattern.children[i], field.type, map)) { return false; }
-                    }
-                    return true;
+                    // Fields pair by name, in any order (WIR-15).
+                    return detail::pair_fields_by_name(
+                        pattern.children.size(), [&](std::size_t i) { return std::string_view{pattern.field_names[i]}; },
+                        value_schema->field_count,
+                        [&](std::size_t i) { return detail::bundle_field_name(*value_schema, i); },
+                        [&](std::size_t i, std::size_t j) {
+                            return value_schema_matches_ts_pattern(pattern.children[i], value_schema->fields[j].type, map);
+                        });
                 case TypePattern::Kind::REF:
                     return false;
                 case TypePattern::Kind::Signal:
@@ -364,7 +367,14 @@ namespace hgraph
                     return scalar_value_matches_ts_schema(target, value, rank_adjustment);
                 }
             }
-            return value_schema_matches_ts_pattern(pattern, value.schema(), map);
+            // A plain value lifts to a const of the resolved type. It is no
+            // port whose layout an input keeps, so how it is stored is not
+            // recorded: ``TS<Token<X>>`` still steps aside for a
+            // ``Token[Owned[B]]`` value (hgraph#2242).
+            auto       storage = map.scalar_storage;
+            const bool matched = value_schema_matches_ts_pattern(pattern, value.schema(), map);
+            map.scalar_storage = std::move(storage);
+            return matched;
         }
 
         [[nodiscard]] bool ts_pattern_constructible(const TypePattern &pattern, const ResolutionMap &map);
@@ -768,15 +778,17 @@ namespace hgraph
                     {
                         return false;
                     }
-                    for (std::size_t i = 0; i < pattern.children.size(); ++i)
+                    // As current_value_schema_compatible_bundle: fields pair
+                    // by name, in any order (WIR-15).
+                    if (!detail::pair_fields_by_name(
+                            pattern.children.size(), [&](std::size_t i) { return std::string_view{pattern.field_names[i]}; },
+                            value.field_count, [&](std::size_t i) { return detail::bundle_field_name(value, i); },
+                            [&](std::size_t i, std::size_t j) {
+                                return value.fields[j].type != nullptr &&
+                                       scalar_lifts_into_pattern(pattern.children[i], *value.fields[j].type, map, false);
+                            }))
                     {
-                        const ValueFieldMetaData &field = value.fields[i];
-                        if (field.name == nullptr || field.type == nullptr ||
-                            pattern.field_names[i] != field.name ||
-                            !scalar_lifts_into_pattern(pattern.children[i], *field.type, map, false))
-                        {
-                            return false;
-                        }
+                        return false;
                     }
                     // The generated wiring must be able to construct the
                     // nominal origin of a generic or projected TSB from the
@@ -831,9 +843,15 @@ namespace hgraph
 
         constexpr int variadic_pack_fixed_input_penalty = 100'000'000;
 
+        /** The rank an input adds for how far its port is from the resolved
+            type. ``storage_adaptations`` counts the ports that differ from it
+            only in how they are stored: never a rank, but it separates
+            overloads that rank the same, so ``TS<Owned<B>>`` still beats
+            ``TS<B>`` for a ``TS[Owned[B]]`` port. */
         [[nodiscard]] int input_adaptation_rank(const TypePattern &pattern,
                                                 const TSValueTypeMetaData *concrete,
-                                                const ResolutionMap &map)
+                                                const ResolutionMap &map,
+                                                int &storage_adaptations)
         {
             if (concrete == nullptr)
             {
@@ -862,6 +880,7 @@ namespace hgraph
             {
                 return 0;
             }
+            if (equivalent && expected != actual) { ++storage_adaptations; }
             if (expected == nullptr || actual == nullptr || equivalent ||
                 expected->kind != TSTypeKind::TS || actual->kind != TSTypeKind::TS)
             {
@@ -872,7 +891,7 @@ namespace hgraph
             if (graph_wiring_detail::binding_adapts_to_optional(expected, actual)) { return 1; }
 
             const auto distance = registry.value_inheritance_distance(
-                actual->value_schema, expected->value_schema);
+                value_schema_without_storage(actual->value_schema), value_schema_without_storage(expected->value_schema));
             return distance.has_value() ? static_cast<int>(*distance) : 0;
         }
 
@@ -1143,6 +1162,7 @@ namespace hgraph
                        const TSValueTypeMetaData *expected_output,
                        ResolutionMap &map,
                        int &rank_adjustment,
+                       int &storage_adaptations,
                        std::string *why,
                        GlobalStateView global_state,
                        Wiring *wiring,
@@ -1338,7 +1358,8 @@ namespace hgraph
                     }
                     if (arg.kind == WiringArg::Kind::TimeSeries)
                     {
-                        rank_adjustment += input_adaptation_rank(param.ts, arg.port.schema, map);
+                        rank_adjustment += input_adaptation_rank(param.ts, arg.port.schema, map,
+                                                                 storage_adaptations);
                     }
                     else if (native && impl.variadic_scalars_lift_at_declared_schema)
                     {
@@ -1368,7 +1389,8 @@ namespace hgraph
                             }
                             return false;
                         }
-                        rank_adjustment += input_adaptation_rank(param.ts, arg.port.schema, map);
+                        rank_adjustment += input_adaptation_rank(param.ts, arg.port.schema, map,
+                                                                 storage_adaptations);
                     }
                     else
                     {
@@ -2445,6 +2467,7 @@ namespace hgraph
             ResolutionMap       map;
             NormalizedCall      call;
             int                 rank{0};
+            int                 storage_adaptations{0};
         };
 
         std::vector<Survivor>    survivors;
@@ -2482,11 +2505,13 @@ namespace hgraph
             // Each default an overload falls back on makes it a little less
             // specific than one whose parameters were all supplied.
             int rank_adjustment = call.defaults_used;
-            if (try_match(impl, call.args, call.kwargs, output_required, expected_output, map, rank_adjustment, why,
+            int storage_adaptations = 0;
+            if (try_match(impl, call.args, call.kwargs, output_required, expected_output, map, rank_adjustment,
+                          storage_adaptations, why,
                           global_state, wiring, any_requires_rejected))
             {
                 effective_rank = impl.rank + rank_adjustment;
-                return Survivor{&impl, std::move(map), std::move(call), effective_rank};
+                return Survivor{&impl, std::move(map), std::move(call), effective_rank, storage_adaptations};
             }
             effective_rank = impl.rank + rank_adjustment;
             return std::nullopt;
@@ -2558,16 +2583,21 @@ namespace hgraph
             throw OperatorResolutionError(std::move(message));
         }
 
-        // Lowest rank wins; a stable sort preserves registration order on ties.
-        std::stable_sort(survivors.begin(), survivors.end(),
-                         [](const Survivor &a, const Survivor &b) { return a.rank < b.rank; });
+        // Lowest rank wins, then the fewest storage differences; a stable sort
+        // preserves registration order on ties.
+        const auto precedence = [](const Survivor &survivor) {
+            return std::pair{survivor.rank, survivor.storage_adaptations};
+        };
+        std::stable_sort(survivors.begin(), survivors.end(), [&](const Survivor &a, const Survivor &b) {
+            return precedence(a) < precedence(b);
+        });
 
-        if (survivors.size() > 1 && survivors[0].rank == survivors[1].rank)
+        if (survivors.size() > 1 && precedence(survivors[0]) == precedence(survivors[1]))
         {
             std::vector<std::string> tied;
             for (const Survivor &s : survivors)
             {
-                if (s.rank == survivors[0].rank)
+                if (precedence(s) == precedence(survivors[0]))
                 {
                     tied.push_back(fmt::format("  {} [rank {}]", s.impl->label, s.rank));
                     if (diagnostics_enabled)

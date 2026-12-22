@@ -369,6 +369,33 @@ def test_node_notify_is_excluded_but_next_cycle_notification_remains():
     assert evaluations == [hg.MIN_ST, hg.MIN_ST + hg.MIN_TD]
 
 
+def test_node_notify_in_a_generator_counts_from_the_current_cycle():
+    booked = []
+
+    @hg.generator
+    def ticks(clock: hg.CLOCK = None, node: hg.NODE = None) -> hg.TS[int]:
+        for value in range(3):
+            node.notify_next_cycle()
+            booked.append(node.scheduler.next_scheduled_time - clock.evaluation_time)
+            yield 3 * hg.MIN_TD, value
+
+    assert hg.eval_node(ticks) == [None, None, None, 0, None, None, 1, None, None, 2]
+    assert booked == [hg.MIN_TD] * 3
+
+
+def test_a_view_of_another_node_still_cannot_book_a_wake():
+    @hg.compute_node
+    def poke(ts: hg.TS[int], node: hg.NODE = None) -> hg.TS[int]:
+        others = [n for n in node.graph.nodes if n.node_ndx != node.node_ndx]
+        assert others
+        for other in others:
+            with pytest.raises(RuntimeError, match="requires live scheduler state"):
+                other.notify_next_cycle()
+        return ts.value
+
+    assert hg.eval_node(poke, [1]) == [1]
+
+
 def test_recordable_state_exposes_the_0_5_schema_and_value_api():
     observations = []
 
@@ -472,3 +499,64 @@ def test_native_stub_declares_runtime_api_with_user_facing_signatures():
     for name in ("schedule", "reset", "pop_tag", "un_schedule"):
         assert f"def {name}(" not in scheduler_state
     assert "def schedule_delta(" not in scheduler
+
+
+def test_a_retained_scheduler_raises_outside_its_callback():
+    kept = []
+    uses = [
+        lambda s: s.schedule(hg.MIN_TD),
+        lambda s: s.schedule(hg.MIN_ST + 9 * hg.MIN_TD),
+        lambda s: s.next_scheduled_time,
+        lambda s: s.is_scheduled,
+        lambda s: s.is_scheduled_now,
+        lambda s: s.has_tag("t"),
+        lambda s: s.pop_tag("t"),
+        lambda s: s.un_schedule(),
+        lambda s: s.reset(),
+    ]
+
+    def check_expired():
+        for use in uses:
+            with pytest.raises(RuntimeError, match="Scheduler view was accessed outside its node's evaluation"):
+                use(kept[0])
+
+    @hg.compute_node
+    def keep(ts: hg.TS[int], scheduler: hg.SCHEDULER = None) -> hg.TS[int]:
+        kept.append(scheduler)
+        if ts.value == 2:
+            check_expired()
+        return ts.value
+
+    @keep.start
+    def keep_start(scheduler: hg.SCHEDULER = None):
+        kept.append(scheduler)
+
+    assert hg.eval_node(keep, [1, 2]) == [1, 2]
+    assert len(kept) == 3
+    for scheduler in tuple(kept):
+        kept[0] = scheduler
+        check_expired()
+
+
+def test_a_generator_scheduler_follows_the_current_cycle():
+    seen = []
+
+    @hg.generator
+    def ticks(scheduler: hg.SCHEDULER = None, clock: hg.CLOCK = None) -> hg.TS[int]:
+        for i in range(3):
+            scheduler.schedule(5 * hg.MIN_TD, "probe")
+            seen.append(scheduler.pop_tag("probe") - clock.evaluation_time)
+            yield 3 * hg.MIN_TD, i
+
+    assert hg.eval_node(ticks) == [None, None, None, 0, None, None, 1, None, None, 2]
+    assert seen == [5 * hg.MIN_TD] * 3
+
+
+def test_a_scheduler_is_usable_in_an_evaluation_notification():
+    @hg.compute_node
+    def later(ts: hg.TS[int], scheduler: hg.SCHEDULER = None, engine: hg.EvaluationEngineApi = None) -> hg.TS[int]:
+        if ts.modified:
+            engine.add_after_evaluation_notification(lambda: scheduler.schedule(4 * hg.MIN_TD))
+        return ts.value
+
+    assert hg.eval_node(later, [1]) == [1, None, None, None, 1]

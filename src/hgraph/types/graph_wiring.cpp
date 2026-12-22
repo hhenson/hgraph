@@ -1,4 +1,5 @@
 #include "../runtime/checkpoint_signature.h"
+#include "detail/field_pairing.h"
 #include "wiring_scalar_comparison.h"
 #include <hgraph/runtime/map_node.h>
 #include <hgraph/runtime/component_checkpoint.h>
@@ -17,7 +18,10 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <map>
+#include <optional>
 #include <stdexcept>
+#include <tuple>
 #include <typeindex>
 #include <unordered_map>
 #include <unordered_set>
@@ -58,6 +62,7 @@ struct SourceKey {
   std::size_t boundary_arg{static_cast<std::size_t>(-1)};
   std::vector<std::size_t> boundary_path{};
   bool captured_boundary{false};
+  bool passive_member{false}; // a structural child tagged by passive()
   const WiringDelayedBindingState *delayed_state{nullptr};
   std::vector<std::size_t> delayed_path{};
 
@@ -68,6 +73,9 @@ struct InputKey {
   SourceKey source{};
   std::vector<std::size_t> target_path{};
   bool rank_dependency{true};
+  // ``passive(ts)`` changes when the node runs, not its schema, so the key
+  // records it per input.
+  bool passive{false};
 
   bool operator==(const InputKey &) const noexcept = default;
 };
@@ -115,6 +123,7 @@ struct InstanceKeyHash {
         combine(h, std::hash<std::size_t>{}(p));
       }
       combine(h, std::hash<bool>{}(input.rank_dependency));
+      combine(h, std::hash<bool>{}(input.passive));
       combine(h, 0xA7A7A7A7ULL); // target-path separator
     }
     combine(h, key.scalars.has_value() ? key.scalars.hash() : std::size_t{0});
@@ -151,6 +160,7 @@ private:
       combine(h, std::hash<std::size_t>{}(p));
     }
     combine(h, 0xD3D3D3D3ULL); // delayed-path separator
+    combine(h, std::hash<bool>{}(source.passive_member));
   }
 };
 
@@ -166,6 +176,8 @@ private:
     key.structural_children.reserve(children.size());
     for (const WiringPortRef &child : children) {
       key.structural_children.push_back(source_key_for(child));
+      key.structural_children.back().passive_member =
+          child.arg_tag == WiringPortRef::ArgTag::Passive;
     }
   } else if (source.is_boundary_source()) {
     key.boundary_arg = source.is_captured_boundary_source()
@@ -178,6 +190,21 @@ private:
     key.delayed_path = source.delayed_path();
   }
   return key;
+}
+
+void collect_passive_members(const WiringPortRef &source,
+                             std::vector<std::size_t> path,
+                             std::vector<std::vector<std::size_t>> &members) {
+  if (source.is_passive_usage()) {
+    members.push_back(std::move(path));
+    return;
+  }
+  if (!source.is_structural_source()) { return; }
+  path.push_back(0);
+  for (const WiringPortRef &child : source.structural_children()) {
+    collect_passive_members(child, path, members);
+    ++path.back();
+  }
 }
 
 [[nodiscard]] InstanceKey make_key(std::type_index def, WiringNodeSchema schema,
@@ -193,6 +220,7 @@ private:
                            ? std::vector<std::size_t>{index}
                            : input.target_path,
         .rank_dependency = input.rank_dependency,
+        .passive = input.source.arg_tag == WiringPortRef::ArgTag::Passive,
     });
   }
   return key;
@@ -658,6 +686,53 @@ struct OuterCaptureCollector {
   return ordinal;
 }
 
+/**
+ * The external service endpoints of a sub-graph and the projections of them
+ * that it reads. Each projection is a boundary argument of its own, as for an
+ * outer capture: the enclosing wiring projects it with an ordinary edge, which
+ * follows a REF endpoint. A path below the endpoint's own argument cannot.
+ */
+struct ExternalSources {
+  using Key = std::tuple<const WiringInstance *, std::vector<std::size_t>,
+                         const TSValueTypeMetaData *>;
+
+  std::unordered_map<const WiringInstance *, std::size_t> endpoints{};
+  std::map<Key, std::size_t> projections{};
+
+  [[nodiscard]] static Key key_of(const WiringPortRef &source) {
+    return {source.peered_node(), source.peered_path(), source.schema};
+  }
+
+  [[nodiscard]] std::optional<std::size_t>
+  ordinal_of(const WiringPortRef &source) const {
+    const auto endpoint = endpoints.find(source.peered_node());
+    if (endpoint == endpoints.end()) {
+      return std::nullopt;
+    }
+    return source.peered_path().empty() ? endpoint->second
+                                        : projections.at(key_of(source));
+  }
+};
+
+template <typename Visit>
+void visit_external_projections(
+    const WiringPortRef &source,
+    const std::unordered_set<const WiringInstance *> &external,
+    const Visit &visit) {
+  if (source.is_delayed_source()) {
+    visit_external_projections(resolve_delayed_source(source), external, visit);
+  } else if (source.is_peered_source()) {
+    if (!source.peered_path().empty() &&
+        external.contains(source.peered_node())) {
+      visit(source);
+    }
+  } else if (source.is_structural_source()) {
+    for (const WiringPortRef &child : source.structural_children()) {
+      visit_external_projections(child, external, visit);
+    }
+  }
+}
+
 void collect_outer_captures(
     const WiringPortRef &source,
     const std::unordered_set<const WiringInstance *> &owned,
@@ -705,8 +780,7 @@ void collect_child_captures(
 void emit_edges(
     const WiringPortRef &source, const std::vector<std::size_t> &target_path,
     const std::unordered_map<const WiringInstance *, std::size_t> &index_of,
-    const std::unordered_map<const WiringInstance *, std::size_t>
-        *external_sources,
+    const ExternalSources *external_sources,
     GraphBuilder &graph_builder, std::size_t target_node,
     std::vector<NestedGraphInputBinding> *boundary_bindings,
     OuterCaptureCollector *captures) {
@@ -722,10 +796,10 @@ void emit_edges(
   }
   if (source.is_peered_source()) {
     if (external_sources != nullptr) {
-      const auto external = external_sources->find(source.peered_node());
-      if (external != external_sources->end()) {
+      const auto external = external_sources->ordinal_of(source);
+      if (external.has_value()) {
         boundary_bindings->push_back(NestedGraphInputBinding{
-            .source_path = {external->second},
+            .source_path = {*external},
             .target =
                 NestedGraphEndpoint{.node = target_node, .path = target_path},
             .source_view_schema = view_schema,
@@ -819,6 +893,11 @@ void collect_output_reader(
     const WiringPortRef &source, bool python_reader,
     const std::unordered_set<const WiringInstance *> &owned,
     std::unordered_map<const WiringInstance *, OutputReaders> &readers) {
+  if (source.is_delayed_source()) {
+    collect_output_reader(resolve_delayed_source(source), python_reader, owned,
+                          readers);
+    return;
+  }
   if (source.is_peered_source()) {
     const WiringInstance *producer = source.peered_node();
     if (!owned.contains(producer) ||
@@ -1012,8 +1091,7 @@ build_ranked_graph(std::deque<WiringInstance> &instances,
                    const std::vector<const WiringInstance *> &all,
                    std::vector<NestedGraphInputBinding> *boundary_bindings,
                    OuterCaptureCollector *captures = nullptr,
-                   const std::unordered_map<const WiringInstance *, std::size_t>
-                       *external_sources = nullptr,
+                   const ExternalSources *external_sources = nullptr,
                    const std::unordered_set<const WiringInstance *>
                        *escaped_outputs = nullptr,
                    const std::unordered_map<const WiringInstance *, std::size_t>
@@ -1175,7 +1253,7 @@ void bind_ranked_output(
     CompiledSubGraph &compiled, const std::optional<WiringPortRef> &output,
     const TSValueTypeMetaData *logical_output_schema,
     const std::unordered_map<const WiringInstance *, std::size_t> &index_of,
-    const std::unordered_map<const WiringInstance *, std::size_t> &external_sources,
+    const ExternalSources &external_sources,
     OuterCaptureCollector &captures) {
   if (output.has_value()) {
     compiled.output_schema = logical_output_schema;
@@ -1197,11 +1275,11 @@ void bind_ranked_output(
       binding.kind = NestedGraphOutputBinding::Kind::ParentInput;
       binding.parent_source_path = std::move(parent_path);
     } else if (output->is_peered_source()) {
-      const auto external = external_sources.find(output->peered_node());
-      if (external != external_sources.end()) {
+      const auto external = external_sources.ordinal_of(*output);
+      if (external.has_value()) {
         auto &binding = compiled.output_binding.emplace();
         binding.kind = NestedGraphOutputBinding::Kind::ParentInput;
-        binding.parent_source_path = {external->second};
+        binding.parent_source_path = {*external};
       } else {
         if (output->peered_output_kind() != GraphEdgeSourceKind::Output) {
           throw std::invalid_argument(
@@ -1549,13 +1627,17 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
                                   std::string{input_schema->name()} + "' (#2166)");
     }
   }
+  // A reference to a base type refers to the converted output: a reference to
+  // the derived one cannot be bound to it. The storage category is not part of
+  // the type, so a derived value held behind one is upcast as well.
   const bool nominal_upcast =
-      input_schema->kind == TSTypeKind::TS && source.schema != nullptr &&
-      input != nullptr && output != nullptr && input->kind == TSTypeKind::TS &&
+      (input_schema->kind == TSTypeKind::TS || input_schema->kind == TSTypeKind::REF) &&
+      source.schema != nullptr && input != nullptr && output != nullptr && input->kind == TSTypeKind::TS &&
       output->kind == TSTypeKind::TS && input->value_schema != nullptr &&
       output->value_schema != nullptr &&
-      TypeRegistry::instance().value_is_a(output->value_schema,
-                                          input->value_schema);
+      TypeRegistry::instance().value_is_a(
+          value_schema_without_storage(output->value_schema),
+          value_schema_without_storage(input->value_schema));
   const bool keyed_nominal_upcast =
       input_schema->kind == TSTypeKind::TSD && source.schema != nullptr &&
       source.schema->kind == TSTypeKind::TSD &&
@@ -1572,7 +1654,7 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
     arg.port = std::move(source);
     std::array<WiringArg, 1> args{std::move(arg)};
     return wire_operator(w, "convert", std::span<const WiringArg>{args}, true,
-                         input_schema)
+                         nominal_upcast ? input : input_schema)
         .output.erased();
   }
 
@@ -1639,10 +1721,25 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
       return source;
     }
     adapted.reserve(source_children.size());
-    for (std::size_t index = 0; index < source_children.size(); ++index) {
-      adapted.push_back(adapt_source_for_input_impl(
-          w, input_schema->fields()[index].type, source_children[index],
-          consumes_value));
+    // The children follow the source's own field order, which can differ from
+    // the input's: fields pair by name (WIR-15).
+    if (const auto &source_fields =
+            source.schema != nullptr && source.schema->kind == TSTypeKind::TSB
+                ? *source.schema
+                : *input_schema;
+        !detail::pair_fields_by_name(
+            input_schema->field_count(),
+            [&](std::size_t i) { return detail::tsb_field_name(*input_schema, i); },
+            source_fields.field_count(),
+            [&](std::size_t i) { return detail::tsb_field_name(source_fields, i); },
+            [&](std::size_t i, std::size_t child) {
+              adapted.push_back(adapt_source_for_input_impl(
+                  w, input_schema->fields()[i].type, source_children[child],
+                  consumes_value));
+              return true;
+            })) {
+      throw std::logic_error(
+          "wire<T>: structural source fields do not match the TSB input");
     }
     return WiringPortRef::structural_source(input_schema, std::move(adapted));
 
@@ -2166,6 +2263,15 @@ NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std
   for (auto slot : schema->all_valid_inputs) { signature.varint(slot); }
   signature.varint(schema->structural_inputs.size());
   for (auto slot : schema->structural_inputs) { signature.varint(slot); }
+  // Written only when present: every other signature stays as it was.
+  if (!schema->passive_members.empty()) {
+    signature.string_field("passive_members");
+    signature.varint(schema->passive_members.size());
+    for (const auto &path : schema->passive_members) {
+      signature.varint(path.size());
+      for (auto index : path) { signature.varint(index); }
+    }
+  }
   // Concrete nested owners carry runtime-only scalar handles; their child
   // plans and typed custom checkpoint contract validate those independently.
   if (builder.scalars().has_value() && !builder.type().ops_ref().checkpoint_ops->supported) {
@@ -2684,16 +2790,24 @@ WiringPortRef Wiring::add_node(std::type_index def, NodeBuilder builder,
   auto add = [&]() -> WiringPortRef {
   // The passive marker (Python's ``passive(ts)``): a Passive-tagged
   // source removes the receiving slot from THIS node's active list.
-  // Adjusted before schema resolution so node identity reflects it.
+  // The resolved schema does not show this; ``make_key`` records the tag.
+  // A tagged MEMBER of an assembled input (a variadic argument) leaves the
+  // slot active and is excluded on its own.
   std::vector<std::size_t> passive_slots;
+  std::vector<std::vector<std::size_t>> passive_members;
   for (std::size_t slot = 0; slot < inputs.size(); ++slot) {
-    if (inputs[slot].source.arg_tag == WiringPortRef::ArgTag::Passive) {
+    if (inputs[slot].source.is_passive_usage()) {
       passive_slots.push_back(slot);
+    } else {
+      collect_passive_members(inputs[slot].source, {slot}, passive_members);
     }
   }
   if (!passive_slots.empty()) {
     builder = builder.with_passive_inputs(
         {passive_slots.data(), passive_slots.size()});
+  }
+  if (!passive_members.empty()) {
+    builder = builder.with_passive_members(std::move(passive_members));
   }
 
   const WiringNodeSchema schema = resolved_schema_of(builder);
@@ -3879,7 +3993,6 @@ CompiledSubGraph Wiring::finish_subgraph(
     }
   }
 
-  std::unordered_map<const WiringInstance *, std::size_t> external_sources;
   std::unordered_set<const WiringInstance *> owned_instances;
   owned_instances.reserve(impl_->instances.size());
   for (const WiringInstance &instance : impl_->instances) {
@@ -3898,10 +4011,37 @@ CompiledSubGraph Wiring::finish_subgraph(
                                        &external_instance_set);
   prune_outer_captures(captures, all, output);
   collect_child_captures(all, output, owned_instances, external_instance_set, captures);
+  ExternalSources external_sources;
+  const std::size_t external_base =
+      captures.base_index + captures.captured.size();
   for (std::size_t index = 0; index < external_instances.size(); ++index) {
-    external_sources.emplace(external_instances[index],
-                             captures.base_index + captures.captured.size() +
-                                 index);
+    external_sources.endpoints.emplace(external_instances[index],
+                                       external_base + index);
+  }
+  const auto add_projection = [&](const WiringPortRef &source) {
+    auto &inputs = compiled.external_service_inputs;
+    if (!external_sources.projections
+             .try_emplace(ExternalSources::key_of(source),
+                          external_base + inputs.size())
+             .second) {
+      return;
+    }
+    NestedServiceInput input =
+        inputs[external_sources.endpoints.at(source.peered_node()) -
+               external_base];
+    input.ranks.clear(); // the endpoint's own entry registers them
+    input.source_path = source.peered_path();
+    input.source_schema = source.schema;
+    inputs.push_back(std::move(input));
+  };
+  for (const WiringInstance *instance : all) {
+    for (const WiringInputRef &input : instance->inputs) {
+      visit_external_projections(input.source, external_instance_set,
+                                 add_projection);
+    }
+  }
+  if (output.has_value()) {
+    visit_external_projections(*output, external_instance_set, add_projection);
   }
 
   RankedGraphBuild build = build_ranked_graph(

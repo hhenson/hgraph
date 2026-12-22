@@ -2,6 +2,7 @@
 
 import inspect
 import json
+import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Generic, TypeVar
@@ -12,19 +13,18 @@ from hgraph import (
     AUTO_RESOLVE,
     OUT,
     CompoundScalar,
+    REMOVE_IF_EXISTS,
     TS,
     TSB,
     TSD,
+    TimeSeriesSchema,
     combine,
     compute_node,
     convert,
-    dispatch_,
-    from_json,
     from_json_builder,
     graph,
     map_,
-    nothing,
-    operator,
+    merge,
     ts_schema,
     to_json_builder,
     with_signature,
@@ -145,6 +145,19 @@ def _convert_rest_response_to_http(
     return convert[TS[HttpResponse]](response)
 
 
+def _register_leaves(data_type) -> None:
+    """Make every concrete generic leaf visible before the graph's closed
+    RestRequest/RestResponse unions are frozen at wiring completion."""
+    for leaf in (
+        RestCreateRequest[data_type],
+        RestUpdateRequest[data_type],
+        RestCreateResponse[data_type],
+        RestReadResponse[data_type],
+        RestUpdateResponse[data_type],
+    ):
+        TS[leaf]
+
+
 def rest_handler(fn=None, *, url: str, data_type: type[CompoundScalar]):
     """Expose a graph REST handler through the HTTP server adaptor."""
     if fn is None:
@@ -207,16 +220,7 @@ def rest_handler(fn=None, *, url: str, data_type: type[CompoundScalar]):
             for name in output_fields
         })
 
-    # Make every concrete generic leaf visible before the graph's closed
-    # RestRequest/RestResponse unions are frozen at wiring completion.
-    for leaf in (
-        RestCreateRequest[data_type],
-        RestUpdateRequest[data_type],
-        RestCreateResponse[data_type],
-        RestReadResponse[data_type],
-        RestUpdateResponse[data_type],
-    ):
-        TS[leaf]
+    _register_leaves(data_type)
 
     visible_parameters = _handler_parameters(signature)
     parameters = {
@@ -232,15 +236,12 @@ def rest_handler(fn=None, *, url: str, data_type: type[CompoundScalar]):
 
     if single:
         def rest_handler_graph(request: TS[HttpRequest], **kwargs):
-            rest_request = convert[TS[RestRequest]](
-                request,
-                value_type=data_type,
-            )
-            responses = fn(request=rest_request, **kwargs)
+            read = _read_rest_request(request, data_type=data_type)
+            responses = fn(request=read.accepted, **kwargs)
             response = responses.response if auxiliary_output else responses
             return with_http_response(
                 responses,
-                convert[TS[HttpResponse]](response),
+                merge(read.refused, convert[TS[HttpResponse]](response)),
             )
 
         with_signature(
@@ -254,18 +255,16 @@ def rest_handler(fn=None, *, url: str, data_type: type[CompoundScalar]):
             request: TSD[int, TS[HttpRequest]],
             **kwargs,
         ):
-            rest_requests = map_(
-                lambda value: convert[TS[RestRequest]](
-                    value,
-                    value_type=data_type,
-                ),
-                request,
-            )
-            responses = fn(request=rest_requests, **kwargs)
+            read = _read_rest_requests(request, data_type=data_type)
+            responses = fn(request=read.accepted, **kwargs)
             response = responses.response if auxiliary_output else responses
             return with_http_response(
                 responses,
-                map_(_convert_rest_response_to_http, response),
+                merge(
+                    read.refused,
+                    map_(_convert_rest_response_to_http, response),
+                    disjoint=True,
+                ),
             )
 
         with_signature(
@@ -278,65 +277,53 @@ def rest_handler(fn=None, *, url: str, data_type: type[CompoundScalar]):
     return http_server_handler(graph(rest_handler_graph), url=route)
 
 
-@operator
-def _convert_to_rest_request(
-    ts: TS[HttpRequest],
-    cs_tp: type[REST_DATA] = None,
-) -> TS[RestRequest]:
-    return nothing[TS[RestRequest]]()
+class _BadRequest(ValueError):
+    """A request whose body the client got wrong; the text is the reason."""
 
 
-@compute_node(overloads=_convert_to_rest_request)
-def convert_get_to_rest_request(
-    ts: TS[HttpGetRequest],
-    cs_tp: type[REST_DATA] = None,
-) -> TS[RestRequest]:
-    value = ts.value
-    if value.url_parsed_args and value.url_parsed_args[0]:
-        return RestReadRequest(url=value.url, id=value.url_parsed_args[0])
+def _read_json_body(request, tp):
+    """Read the body as JSON whatever its Content-Type says.
+
+    ``curl -d``, for one, names a form type unless told otherwise.
+    """
+    try:
+        # The native decoder recurses without a limit and does not combine
+        # surrogate pairs, so json.loads reads the body first.
+        text = request.body
+        value = json.loads(text)
+        if re.search(r"\\u[dD]", text):
+            text = json.dumps(value, ensure_ascii=False)
+        return from_json_builder(tp)(text)
+    except Exception as error:
+        # Includes what the data type's own validation raises.
+        raise _BadRequest("Invalid request body") from error
+
+
+def _to_rest_request(value: HttpRequest, data_type) -> RestRequest:
+    """Raises ``_BadRequest`` when the client's body is not usable."""
+    args = value.url_parsed_args
+    if isinstance(value, HttpPostRequest):
+        payload = _read_json_body(value, RestIdValueReqResp[data_type])
+        if payload.id is None or payload.value is None:
+            raise _BadRequest("The request body needs an id and a value")
+        return RestCreateRequest[data_type](
+            url=value.url, id=payload.id, value=payload.value)
+    if isinstance(value, HttpPutRequest):
+        return RestUpdateRequest[data_type](
+            url=value.url, id=args[0], value=_read_json_body(value, data_type))
+    if isinstance(value, HttpDeleteRequest):
+        return RestDeleteRequest(url=value.url, id=args[0])
+    if args and args[0]:
+        return RestReadRequest(url=value.url, id=args[0])
     return RestListRequest(url=value.url)
 
 
-@graph(overloads=_convert_to_rest_request)
-def convert_post_to_rest_request(
-    ts: TS[HttpPostRequest],
-    cs_tp: type[REST_DATA] = None,
+@compute_node
+def _rest_request(
+    ts: TS[HttpRequest],
+    data_type: type[REST_DATA] = None,
 ) -> TS[RestRequest]:
-    request = from_json[TS[RestIdValueReqResp[cs_tp]]](ts.body)
-    return convert[TS[RestRequest]](
-        combine[TS[RestCreateRequest[cs_tp]]](
-            url=ts.url,
-            id=request.id,
-            value=request.value,
-        )
-    )
-
-
-@graph(overloads=_convert_to_rest_request)
-def convert_put_to_rest_request(
-    ts: TS[HttpPutRequest],
-    cs_tp: type[REST_DATA] = None,
-) -> TS[RestRequest]:
-    return convert[TS[RestRequest]](
-        combine[TS[RestUpdateRequest[cs_tp]]](
-            url=ts.url,
-            id=ts.url_parsed_args[0],
-            value=from_json[TS[cs_tp]](ts.body),
-        )
-    )
-
-
-@graph(overloads=_convert_to_rest_request)
-def convert_delete_to_rest_request(
-    ts: TS[HttpDeleteRequest],
-    cs_tp: type[REST_DATA] = None,
-) -> TS[RestRequest]:
-    return convert[TS[RestRequest]](
-        combine[TS[RestDeleteRequest]](
-            url=ts.url,
-            id=ts.url_parsed_args[0],
-        )
-    )
+    return _to_rest_request(ts.value, data_type)
 
 
 @graph(overloads=convert)
@@ -345,15 +332,115 @@ def convert_to_rest_request(
     to: type[OUT] = OUT,
     value_type: type[REST_DATA] = None,
 ) -> TS[RestRequest]:
-    return dispatch_(_convert_to_rest_request, ts=ts, cs_tp=value_type)
+    """Raises for a body that is not usable; ``rest_handler`` answers it."""
+    if value_type is not None:
+        _register_leaves(value_type)
+    return _rest_request(ts, data_type=value_type)
+
+
+class _RestRequests(TimeSeriesSchema):
+    accepted: TSD[int, TS[RestRequest]]
+    refused: TSD[int, TS[HttpResponse]]
+
+
+class _SingleRestRequest(TimeSeriesSchema):
+    accepted: TS[RestRequest]
+    refused: TS[HttpResponse]
+
+
+def _refusal(error: _BadRequest) -> HttpResponse:
+    return HttpResponse(
+        status_code=400,
+        headers=frozendict({"Content-Type": "application/json"}),
+        body=json.dumps({"reason": str(error)}).encode(),
+    )
+
+
+@compute_node
+def _read_rest_request(
+    request: TS[HttpRequest],
+    data_type: type[REST_DATA],
+) -> TSB[_SingleRestRequest]:
+    """Split a request into one the handler can take or an answer to send.
+
+    The client chooses the body, so a bad one must not raise in the graph.
+    """
+    try:
+        return {"accepted": _to_rest_request(request.value, data_type)}
+    except _BadRequest as error:
+        return {"refused": _refusal(error)}
+
+
+@compute_node
+def _read_rest_requests(
+    requests: TSD[int, TS[HttpRequest]],
+    data_type: type[REST_DATA],
+) -> TSB[_RestRequests]:
+    accepted = {key: REMOVE_IF_EXISTS for key in requests.removed_keys()}
+    refused = dict(accepted)
+    for key, request in requests.modified_items():
+        try:
+            accepted[key] = _to_rest_request(request.value, data_type)
+        except _BadRequest as error:
+            refused[key] = _refusal(error)
+    result = {}
+    if accepted:
+        result["accepted"] = accepted
+    if refused:
+        result["refused"] = refused
+    return result or None
+
+
+_REST_SUCCESS = (
+    RestResultEnum.OK, RestResultEnum.CREATED, RestResultEnum.NO_CONTENT)
+
+# What decoding a body from the remote side can raise. RecursionError is a
+# body nested deeper than the decoder allows.
+_BODY_ERRORS = (ValueError, TypeError, RecursionError)
+
+
+def _error_reason(body) -> str:
+    try:
+        payload = json.loads(body)
+    except _BODY_ERRORS:
+        payload = None
+    if isinstance(payload, dict):
+        reason = payload.get("reason", "No Reason Provided")
+        if reason is None:
+            return ""
+        if not isinstance(reason, str):
+            return json.dumps(reason)
+        # JSON can escape half of a surrogate pair, which is not text.
+        return reason.encode("utf-8", "replace").decode("utf-8")
+    return body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body)
 
 
 def _process_response_error(value: HttpResponse):
-    status = RestResultEnum(value.status_code)
-    if status not in (RestResultEnum.OK, RestResultEnum.CREATED):
-        reason = json.loads(value.body).get("reason", "No Reason Provided")
-        return status, reason
-    return status, None
+    """Return ``(status, reason, failed)``.
+
+    Never raises: the remote side, or a proxy in front of it, chooses both the
+    status code and the body.
+    """
+    code = value.status_code
+    prefix = ""
+    try:
+        status = RestResultEnum(code)
+    except ValueError:
+        # Keep the class of an unlisted code, and the code itself in the reason.
+        if 200 <= code < 300:
+            return RestResultEnum.OK, "", False
+        status = (
+            RestResultEnum.BAD_REQUEST if 400 <= code < 500
+            else RestResultEnum.INTERNAL_SERVER_ERROR
+        )
+        prefix = f"HTTP {code}: "
+    if status in _REST_SUCCESS:
+        return status, "", False
+    return status, prefix + _error_reason(value.body), True
+
+
+def _invalid_body(tp):
+    return tp(status=RestResultEnum.BAD_REQUEST, reason="Invalid response body")
 
 
 @compute_node(overloads=convert)
@@ -361,25 +448,30 @@ def convert_to_rest_list_response(
     ts: TS[HttpResponse],
     to: type[TS[RestListResponse]] = OUT,
 ) -> TS[RestListResponse]:
-    status, reason = _process_response_error(ts.value)
-    if reason:
+    status, reason, failed = _process_response_error(ts.value)
+    if failed or status is RestResultEnum.NO_CONTENT:
         return RestListResponse(status=status, reason=reason)
-    ids = json.loads(ts.value.body)
-    if not isinstance(ids, (tuple, list)):
-        return RestListResponse(
-            status=RestResultEnum.BAD_REQUEST,
-            reason="Invalid response body",
-        )
+    try:
+        ids = json.loads(ts.value.body)
+        if not isinstance(ids, list):
+            return _invalid_body(RestListResponse)
+        for item in ids:
+            str.encode(item)  # an id must be a string, and valid text
+    except _BODY_ERRORS:
+        return _invalid_body(RestListResponse)
     return RestListResponse(status=status, ids=tuple(ids))
 
 
 def _extract_id_value_rest_response(tp, data_type, value):
-    status, reason = _process_response_error(value)
-    if reason:
+    status, reason, failed = _process_response_error(value)
+    if failed or status is RestResultEnum.NO_CONTENT:
         return tp(status=status, reason=reason)
-    payload = from_json_builder(RestIdValueReqResp[data_type])(
-        json.loads(value.body)
-    )
+    try:
+        payload = from_json_builder(RestIdValueReqResp[data_type])(
+            json.loads(value.body)
+        )
+    except _BODY_ERRORS:
+        return _invalid_body(tp)
     return tp(status=status, id=payload.id, value=payload.value)
 
 
@@ -427,11 +519,16 @@ def convert_to_rest_delete_response(
     ts: TS[HttpResponse],
     to: type[TS[RestDeleteResponse]] = OUT,
 ) -> TS[RestDeleteResponse]:
-    status, reason = _process_response_error(ts.value)
-    return RestDeleteResponse(status=status, reason=reason or "")
+    status, reason, _ = _process_response_error(ts.value)
+    return RestDeleteResponse(status=status, reason=reason)
 
 
 REST_RESPONSE = TypeVar("REST_RESPONSE", bound=RestResponse)
+
+
+def _json_string(value) -> str:
+    # Not ASCII-escaped: the body is UTF-8.
+    return json.dumps(str(value), ensure_ascii=False)
 
 
 @compute_node(overloads=convert)
@@ -441,13 +538,12 @@ def convert_from_rest_response(
 ) -> TS[HttpResponse]:
     value = ts.value
     if value.status not in (RestResultEnum.OK, RestResultEnum.CREATED):
-        body = f'{{ "reason": "{value.reason}" }}'.encode()
+        body = f'{{ "reason": {_json_string(value.reason)} }}'.encode()
     elif isinstance(value, RestListResponse):
-        values = (f'"{item}"' for item in value.ids)
-        body = f'[ {", ".join(values)} ]'.encode()
+        body = f'[ {", ".join(map(_json_string, value.ids))} ]'.encode()
     elif isinstance(value, (RestCreateResponse, RestUpdateResponse, RestReadResponse)):
         body = (
-            f'{{ "id": "{value.id}", "value": '
+            f'{{ "id": {_json_string(value.id)}, "value": '
             f'{to_json_builder(type(value.value))(value.value)} }}'
         ).encode()
     else:

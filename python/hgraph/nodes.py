@@ -1,7 +1,8 @@
 """hgraph.nodes - helper nodes (hgraph parity; python impls as upstream)."""
 from typing import Type
 
-from ._wiring import compute_node, graph, wire, REMOVE_IF_EXISTS, operator_function
+from ._wiring import (compute_node, graph, wire, REMOVE_IF_EXISTS, TSD_OUT, TSS_OUT,
+                      operator_function)
 from ._types import (TS, TSD, TSS, K, K_1,
                      COMPOUND_SCALAR, NUMBER, SCALAR, TIME_SERIES_TYPE,
                      TIME_SERIES_TYPE_1)
@@ -126,12 +127,23 @@ class _KeySubscripted:
         return self._for(K)(*args, **kwargs)
 
 
+def _stale_keys(ts, output):
+    """The output's keys that ``ts`` does not have, when every key of ``ts`` is new.
+
+    A dictionary that had no source removes nothing when it gets one, so the
+    keys only the old source had are found here (hgraph#2451).
+    """
+    if not output.valid or len(ts.added_keys()) != len(ts):
+        return ()
+    return [key for key in output.value if key not in ts]
+
+
 def _keys_where_true_for(tp):
     @compute_node
-    def keys_where_true(ts: TSD[tp, TS[bool]]) -> TSS[tp]:
+    def keys_where_true(ts: TSD[tp, TS[bool]], _output: TSS_OUT[tp] = None) -> TSS[tp]:
         from ._wiring import Removed
 
-        delta = set()
+        delta = {Removed(key) for key in _stale_keys(ts, _output)}
         for key in ts.removed_keys():
             delta.add(Removed(key))
         for key, value in ts.modified_items():
@@ -146,10 +158,10 @@ def _keys_where_true_for(tp):
 
 def _where_true_for(tp):
     @compute_node
-    def where_true(ts: TSD[tp, TS[bool]]) -> TSD[tp, TS[bool]]:
+    def where_true(ts: TSD[tp, TS[bool]], _output: TSD_OUT[tp, TS[bool]] = None) -> TSD[tp, TS[bool]]:
         from ._wiring import REMOVE_IF_EXISTS
 
-        out = {}
+        out = {key: REMOVE_IF_EXISTS for key in _stale_keys(ts, _output)}
         for key, value in ts.modified_items():
             if value.value:
                 out[key] = value.value

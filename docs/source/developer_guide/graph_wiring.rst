@@ -242,9 +242,20 @@ receiving node drops the matching slot from its active list — ticks on
 that input no longer schedule the node, values still read normally. The
 adjustment happens in ``Wiring::add_node`` via
 ``NodeBuilder::with_passive_inputs`` (a schema rebind, like error capture —
-native nodes only), BEFORE schema resolution, so node identity/interning
-reflects passivity. Marking every input passive throws (the node could
-never fire). The motivating idiom is the feedback read —
+native nodes only). The rebind does not change the node's resolved schemas, so
+the interning key records the tag of each input: ``a + passive(b)`` and
+``a + b`` are two nodes, while two equal ``a + passive(b)`` expressions share
+one. A Python node packs its arguments into one input, so its wiring gives the
+tagged argument the passive marker of the layout string instead; the layout is
+part of node identity too. A variadic call packs its arguments into one input:
+there the tag covers the tagged member, which
+``NodeTypeMetaData::passive_members`` records and ``activate_input_position``
+leaves out, and the member's tag is part of the node's key. A node that
+activates its own inputs in ``start`` must do so through
+``activate_input_position`` (``merge``). ``dmap_`` and ``spawn_`` drop the tag
+from the inputs of their own node: it forwards every tick to its workers, so
+one that did not wake it would be lost. Marking every input passive throws
+(the node could never fire). The motivating idiom is the feedback read —
 ``add_(ts, passive(fb()))`` — which lets a bound feedback loop quiesce
 instead of re-ticking forever.
 

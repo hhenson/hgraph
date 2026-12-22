@@ -431,20 +431,26 @@ namespace hgraph
             }
         }
 
-        Value read_str(const Column &, const arrow::Array &array, std::int64_t row)
+        /** The text of one cell, in any layout validate_data_type accepts for utf8. */
+        [[nodiscard]] std::string_view string_cell(const arrow::Array &array, std::int64_t row)
         {
             // polars-built tables carry large_utf8 (64-bit offsets); reading
             // one through StringArray misreads the offset buffer. Arrow's
             // utf8_view representation likewise uses a distinct array layout.
             if (array.type_id() == arrow::Type::STRING_VIEW)
             {
-                return Value{Str{static_cast<const arrow::StringViewArray &>(array).GetView(row)}};
+                return static_cast<const arrow::StringViewArray &>(array).GetView(row);
             }
             if (array.type_id() == arrow::Type::LARGE_STRING)
             {
-                return Value{Str{static_cast<const arrow::LargeStringArray &>(array).GetView(row)}};
+                return static_cast<const arrow::LargeStringArray &>(array).GetView(row);
             }
-            return Value{Str{static_cast<const arrow::StringArray &>(array).GetView(row)}};
+            return static_cast<const arrow::StringArray &>(array).GetView(row);
+        }
+
+        Value read_str(const Column &, const arrow::Array &array, std::int64_t row)
+        {
+            return Value{Str{string_cell(array, row)}};
         }
 
         Value read_bytes(const Column &, const arrow::Array &array, std::int64_t row)
@@ -460,7 +466,7 @@ namespace hgraph
         Value read_date(const Column &, const arrow::Array &array, std::int64_t row)
         {
             const auto days = static_cast<const arrow::Date32Array &>(array).Value(row);
-            return Value{Date{std::chrono::sys_days{std::chrono::days{days}}}};
+            return Value{civil_date_from_epoch_days(days)};
         }
 
         Value read_datetime(const Column &, const arrow::Array &array, std::int64_t row)
@@ -505,14 +511,7 @@ namespace hgraph
         Value read_zone_id(const Column &, const arrow::Array &array,
                            std::int64_t row)
         {
-            if (array.type_id() == arrow::Type::LARGE_STRING)
-            {
-                return Value{ZoneId{
-                    static_cast<const arrow::LargeStringArray &>(array)
-                        .GetView(row)}};
-            }
-            return Value{ZoneId{
-                static_cast<const arrow::StringArray &>(array).GetView(row)}};
+            return Value{ZoneId{string_cell(array, row)}};
         }
 
         Value read_tenor(const Column &, const arrow::Array &array, std::int64_t row)
@@ -628,10 +627,9 @@ namespace hgraph
             return read_range_value<CivilDateRange>(
                 structure, row,
                 [](const arrow::Array &endpoint, std::int64_t index) {
-                    return CivilDate{std::chrono::sys_days{
-                        std::chrono::days{
-                            static_cast<const arrow::Date32Array &>(endpoint)
-                                .Value(index)}}};
+                    return civil_date_from_epoch_days(
+                        static_cast<const arrow::Date32Array &>(endpoint)
+                            .Value(index));
                 });
         }
 
@@ -941,6 +939,26 @@ namespace hgraph
                         source, encoded_version, provider->version()));
                 }
             }
+        }
+
+        struct ChunkCell
+        {
+            const arrow::Array &array;
+            std::int64_t        row;
+        };
+
+        /** The chunk holding ``row`` and its position there. Copies nothing. */
+        [[nodiscard]] ChunkCell chunk_cell(const arrow::ChunkedArray &column, std::int64_t row)
+        {
+            if (row >= 0)
+            {
+                for (const auto &chunk : column.chunks())
+                {
+                    if (row < chunk->length()) { return {*chunk, row}; }
+                    row -= chunk->length();
+                }
+            }
+            throw std::out_of_range("table codec: Arrow array row is out of range");
         }
 
         void append_bundle(const Column &column, const ValueView &value, arrow::ArrayBuilder &builder)
@@ -1335,19 +1353,20 @@ namespace hgraph
         return ops.read(column, array, row);
     }
 
+    DateTime frame_time(const Frame &frame, std::string_view column, std::int64_t row)
+    {
+        const Value time = frame_cell(frame, column, scalar_descriptor<DateTime>::value_meta(), row);
+        if (!time.has_value())
+        {
+            throw std::invalid_argument(
+                fmt::format("table codec: time column '{}' is null at row {}", column, row));
+        }
+        return time.view().checked_as<DateTime>();
+    }
+
     DateTime frame_value_time(const TableConverter &converter, const Frame &frame, std::int64_t row)
     {
-        const auto chunked = frame.table->GetColumnByName(converter.date_key);
-        if (chunked == nullptr)
-        {
-            throw std::invalid_argument("table codec: frame is missing its value-time column");
-        }
-        validate_versioned_array_type(
-            *chunked->chunk(0),
-            scalar_descriptor<DateTime>::value_meta(),
-            *frame.table->schema(), "value-time column");
-        const auto &array = static_cast<const arrow::TimestampArray &>(*chunked->chunk(0));
-        return DateTime{std::chrono::microseconds{array.Value(row)}};
+        return frame_time(frame, converter.date_key, row);
     }
 
     const TableConverter &table_converter(const ValueTypeMetaData *meta, std::string_view date_key,
@@ -1525,6 +1544,21 @@ namespace hgraph
         return Series{std::move(array)};
     }
 
+    std::shared_ptr<arrow::Array> series_column(const Series &series,
+                                                const ValueTypeMetaData *element,
+                                                const arrow::Schema &schema)
+    {
+        if (!series.has_value()) { throw std::invalid_argument("table codec: cannot store an empty Series"); }
+        if (element != scalar_descriptor<DateTime>::value_meta() || !temporal_version_two(schema) ||
+            !series.array->type()->Equals(arrow::timestamp(arrow::TimeUnit::MICRO)))
+        {
+            return series.array;
+        }
+        auto utc = arrow::compute::Cast(*series.array, leaf_ops_for(element).type);
+        if (!utc.ok()) { fail_status(utc.status(), "store Instant Series"); }
+        return std::move(*utc);
+    }
+
     Value array_cell(const arrow::Array &array, const ValueTypeMetaData *leaf,
                      std::int64_t row)
     {
@@ -1583,6 +1617,19 @@ namespace hgraph
         return std::move(*cast);
     }
 
+    Frame contiguous_frame(const Frame &frame)
+    {
+        if (!frame.has_value() ||
+            std::ranges::all_of(frame.table->columns(),
+                                [](const auto &column) { return column->num_chunks() <= 1; }))
+        {
+            return frame;
+        }
+        auto combined = frame.table->CombineChunks();
+        if (!combined.ok()) { fail_status(combined.status(), "combine chunks"); }
+        return Frame{std::move(*combined)};
+    }
+
     Value frame_cell(const Frame &frame, std::string_view column, const ValueTypeMetaData *leaf,
                      std::int64_t row)
     {
@@ -1592,18 +1639,11 @@ namespace hgraph
         {
             throw std::invalid_argument(fmt::format("table codec: frame is missing column '{}'", column));
         }
-        std::shared_ptr<arrow::Array> array;
-        if (chunked->num_chunks() != 1)
-        {
-            const auto combined = arrow::Concatenate(chunked->chunks());
-            if (!combined.ok()) { fail_status(combined.status(), "concatenate chunks"); }
-            array = *combined;
-        }
-        else { array = chunked->chunk(0); }
+        const auto cell = chunk_cell(*chunked, row);
         validate_versioned_array_type(
-            *array, leaf, *frame.table->schema(),
+            cell.array, leaf, *frame.table->schema(),
             fmt::format("column '{}'", column));
-        return array_cell(*array, leaf, row);
+        return array_cell(cell.array, leaf, cell.row);
     }
 
     Value frame_cell_at(const Frame &frame, int column, const ValueTypeMetaData *leaf,
@@ -1616,18 +1656,11 @@ namespace hgraph
                 fmt::format("table codec: column index {} is outside the frame", column));
         }
         const auto chunked = frame.table->column(column);
-        std::shared_ptr<arrow::Array> array;
-        if (chunked->num_chunks() != 1)
-        {
-            const auto combined = arrow::Concatenate(chunked->chunks());
-            if (!combined.ok()) { fail_status(combined.status(), "concatenate chunks"); }
-            array = *combined;
-        }
-        else { array = chunked->chunk(0); }
+        const auto cell = chunk_cell(*chunked, row);
         validate_versioned_array_type(
-            *array, leaf, *frame.table->schema(),
+            cell.array, leaf, *frame.table->schema(),
             fmt::format("column '{}'", frame.table->schema()->field(column)->name()));
-        return array_cell(*array, leaf, row);
+        return array_cell(cell.array, leaf, cell.row);
     }
 
     Frame frame_rename_columns(const Frame &frame,
@@ -1653,6 +1686,41 @@ namespace hgraph
         return Frame{*renamed};
     }
 
+    Frame frame_in_codec_types(const Frame &frame, const ValueTypeMetaData *row)
+    {
+        if (!frame.has_value()) { throw std::invalid_argument("table codec: cannot read an empty frame"); }
+        const arrow::Schema &schema = *frame.table->schema();
+        arrow::FieldVector   fields;
+        arrow::ChunkedArrayVector columns;
+        fields.reserve(row->field_count);
+        columns.reserve(row->field_count);
+        for (std::size_t i = 0; i < row->field_count; ++i)
+        {
+            const auto       *leaf = row->fields[i].type;
+            const std::string name{row->fields[i].name != nullptr ? row->fields[i].name : ""};
+            auto              column = frame.table->GetColumnByName(name);
+            if (column == nullptr)
+            {
+                throw std::invalid_argument(fmt::format("table codec: frame is missing column '{}'", name));
+            }
+            const auto source = fmt::format("column '{}'", name);
+            if (column->num_chunks() == 0) { validate_data_type(column->type(), leaf, source); }
+            else { validate_versioned_array_type(*column->chunk(0), leaf, schema, source); }
+
+            auto type = leaf_ops_for(leaf).type;
+            if (!column->type()->Equals(*type))
+            {
+                auto cast = arrow::compute::Cast(arrow::Datum{column}, type);
+                if (!cast.ok()) { fail_status(cast.status(), "cast column"); }
+                column = cast->chunked_array();
+            }
+            fields.push_back(arrow::field(name, std::move(type)));
+            columns.push_back(std::move(column));
+        }
+        return Frame{arrow::Table::Make(arrow::schema(std::move(fields), schema.metadata()),
+                                        std::move(columns), frame.table->num_rows())};
+    }
+
     Value read_row(const TableConverter &converter, const Frame &frame, std::int64_t row)
     {
         if (!frame.has_value()) { throw std::invalid_argument("table codec: cannot read from an empty frame"); }
@@ -1662,44 +1730,36 @@ namespace hgraph
             throw std::out_of_range("table codec: row index out of range");
         }
 
-        const auto column_array = [&](const std::string &name) -> std::shared_ptr<arrow::Array> {
-            const auto chunked = table.GetColumnByName(name);
+        const auto column_cell = [&](const Column &column) -> ChunkCell {
+            const auto chunked = table.GetColumnByName(column.name);
             if (chunked == nullptr)
             {
                 // The input-minimum rule: required columns must be present
                 // (extra frame columns are simply never asked for).
-                throw std::invalid_argument(fmt::format("table codec: frame is missing column '{}'", name));
+                throw std::invalid_argument(fmt::format("table codec: frame is missing column '{}'", column.name));
             }
-            if (chunked->num_chunks() != 1)
-            {
-                const auto combined = arrow::Concatenate(chunked->chunks());
-                if (!combined.ok()) { fail_status(combined.status(), "concatenate chunks"); }
-                return *combined;
-            }
-            return chunked->chunk(0);
+            const auto cell = chunk_cell(*chunked, row);
+            validate_versioned_array_type(
+                cell.array, column.leaf_meta, *table.schema(),
+                fmt::format("column '{}'", column.name));
+            return cell;
         };
 
         if (converter.meta->value_kind() != ValueTypeKind::Bundle)
         {
             const auto &column = converter.columns.front();
-            auto array = column_array(column.name);
-            validate_versioned_array_type(
-                *array, column.leaf_meta, *table.schema(),
-                fmt::format("column '{}'", column.name));
-            if (array->IsNull(row)) { return Value{*converter.meta}; }
-            return column.read(column, *array, row);
+            const auto  cell   = column_cell(column);
+            if (cell.array.IsNull(cell.row)) { return Value{*converter.meta}; }
+            return column.read(column, cell.array, cell.row);
         }
 
         const auto binding = ValuePlanFactory::instance().type_for(converter.meta);
         BundleBuilder builder{binding};
         for (const auto &column : converter.columns)
         {
-            auto array = column_array(column.name);
-            validate_versioned_array_type(
-                *array, column.leaf_meta, *table.schema(),
-                fmt::format("column '{}'", column.name));
-            if (array->IsNull(row)) { continue; }
-            builder.set(column.path.front(), column.read(column, *array, row));
+            const auto cell = column_cell(column);
+            if (cell.array.IsNull(cell.row)) { continue; }
+            builder.set(column.path.front(), column.read(column, cell.array, cell.row));
         }
         return builder.build();
     }

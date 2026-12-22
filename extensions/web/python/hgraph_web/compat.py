@@ -63,6 +63,12 @@ Deliberate deviations:
   including its HTML body) without invoking the handler.  ``GET``, ``POST``,
   ``PUT`` and ``DELETE`` reach the handler — the released request union has a
   leaf for exactly those four methods.
+* **A request that is not UTF-8 is answered 400**, where tornado answered 500
+  for the body or the query and included a traceback.  The handler never sees
+  the request.  A header value that is not UTF-8 is read as Latin-1, as tornado
+  did.
+* **A binary frame that is not UTF-8 closes a ``str`` WebSocket** with code
+  1007.
 * **Responses default to ``Content-Type: text/html; charset=UTF-8``** when the
   handler sets no content type, which is tornado's ``RequestHandler`` default.
   Tornado's ``Server``/``Date`` headers are the native transport's business.
@@ -156,6 +162,7 @@ from . import (
     WsFrame,
     WsFrameKind,
     WsInboundFrame,
+    WsSendRequest,
     register_web_server,
     web_respond,
     web_serve,
@@ -217,6 +224,14 @@ _ALLOW_HEADER = "GET, POST, PUT, DELETE"
 _METHOD_NOT_ALLOWED_BODY = (
     b"<html><title>405: Method Not Allowed</title>"
     b"<body>405: Method Not Allowed</body></html>"
+)
+_BAD_REQUEST = WebHttpResponse(
+    status=400,
+    headers=(WebHeader("Content-Type", _DEFAULT_CONTENT_TYPE),),
+    body=(
+        b"<html><title>400: Bad Request</title>"
+        b"<body>400: Bad Request</body></html>"
+    ),
 )
 
 
@@ -584,17 +599,30 @@ def _native_response(response: HttpResponse) -> WebHttpResponse:
 # Convert after route and method streams have been keyed. The released request
 # union is a polymorphic bundle, while its request id is the stable scalar key
 # that lets independent burst arrivals coexist in one graph cycle.
+class _CompatRequests(TimeSeriesSchema):
+    requests: TSD[int, TS[HttpRequest]]
+    refused: TSD[int, TS[WebHttpResponse]]
+
+
 @compute_node(valid=())
 def _to_compat_requests(
     served: TSD[int, TS[WebHttpServerRequest]],
     url: str,
     captures: int,
-) -> TSD[int, TS[HttpRequest]]:
-    requests = {
-        request_id: _compat_request(request.value, url, captures)
-        for request_id, request in served.modified_items()
-    }
-    return requests or None
+) -> TSB[_CompatRequests]:
+    requests, refused = {}, {}
+    for request_id, request in served.modified_items():
+        try:
+            requests[request_id] = _compat_request(request.value, url, captures)
+        except UnicodeDecodeError:
+            # The client chose these bytes, so they must not stop the graph.
+            refused[request_id] = _BAD_REQUEST
+    result = {}
+    if requests:
+        result["requests"] = requests
+    if refused:
+        result["refused"] = refused
+    return result or None
 
 
 @compute_node
@@ -612,6 +640,11 @@ def _method_not_allowed(request: TS[WebHttpServerRequest]) -> TS[WebHttpResponse
         ),
         body=_METHOD_NOT_ALLOWED_BODY,
     )
+
+
+@graph
+def _refuse(key: TS[int], response: TS[WebHttpResponse], path: str) -> None:
+    web_respond(_response_key(key, response), response, path=path)
 
 
 @compute_node
@@ -670,8 +703,25 @@ def _ws_text_messages(
         if payload.kind is WsFrameKind.TEXT:
             messages[value.connection_id] = (payload.text,)
         elif payload.kind is WsFrameKind.BINARY:
-            messages[value.connection_id] = (payload.data.decode(),)
+            try:
+                messages[value.connection_id] = (payload.data.decode(),)
+            except UnicodeDecodeError:
+                pass  # _ws_refuse_binary closes the connection
     return messages or None
+
+
+@compute_node
+def _ws_refuse_binary(frame: TS[WsInboundFrame]) -> TSB[WsSendRequest]:
+    payload = frame.value.frame
+    if payload.kind is WsFrameKind.BINARY:
+        try:
+            payload.data.decode()
+        except UnicodeDecodeError:
+            return {
+                "connection_id": frame.value.connection_id,
+                "frame": WsFrame.close_frame(1007, "the message is not UTF-8"),
+            }
+    return None
 
 
 @compute_node(valid=())
@@ -828,9 +878,11 @@ def _serve_requests(url: str, route: _CompatRoute, path: str):
             web_respond(
                 _server_request_id(request), _method_not_allowed(request), path=path
             )
-    return _to_compat_requests(
+    converted = _to_compat_requests(
         merge(*streams, disjoint=True), url=url, captures=route.captures
     )
+    map_(_refuse, converted["refused"], path=path)
+    return converted["requests"]
 
 
 def _wire_responses(responses, path: str) -> None:
@@ -1113,6 +1165,9 @@ def _serve_connections(url: str, route: _CompatRoute, path: str, message_type: t
     connections = _ws_connections(events, url=url, captures=route.captures)
     to_messages = _ws_text_messages if message_type is str else _ws_binary_messages
     messages = to_messages(frames, events)
+    if message_type is str:
+        refusal = _ws_refuse_binary(frames)
+        web_ws_send(refusal["connection_id"], refusal["frame"], path=path)
     request_bundle = TSB[WebSocketServerRequest[message_type]]
 
     @graph

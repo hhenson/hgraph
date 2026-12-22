@@ -1177,7 +1177,12 @@ over erased ports. Because it is just a scalar:
   (``context.scalar_as<WiredFn>("func")`` and ``*func == fn<Only>()``) — the
   C++ mirror of Python's ``requires=lambda m, func: func == only_even``;
 - equal functions hash/compare equal, so nodes configured with the same
-  function intern/dedup like any other scalar configuration.
+  function intern/dedup like any other scalar configuration. A node or
+  sub-graph is compared by its type alone: two source files may each define a
+  file-local ``scale``, and those are two functions although their
+  ``type_info`` names are the same (hgraph#2279). Only an operator marker also
+  matches by name, because the Python extension and the shared library can hold
+  separate ``type_info`` objects for one marker.
 
 ``ValueCallable`` is the separate **evaluation-time** callable scalar
 (``include/hgraph/types/value_callable.h``). ``WiredFn`` creates graph

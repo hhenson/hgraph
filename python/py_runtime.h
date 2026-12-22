@@ -85,11 +85,6 @@ namespace hgraph::python_bridge
         friend bool operator==(const PyStateRef &, const PyStateRef &) noexcept = default;
     };
 
-    struct PyScheduler
-    {
-        NodeScheduler scheduler;
-    };
-
     [[nodiscard]] inline nb::object py_state_value(PyStateRef &state,
                                                    nb::handle factory)
     {
@@ -440,6 +435,9 @@ namespace hgraph::python_bridge
         }
     };
 
+    [[nodiscard]] inline NodeScheduler
+    py_scheduler_for_node(const NodeView &node, DateTime now);
+
     /** Callback-scoped Python projection over the current native node. */
     struct PyNode
     {
@@ -464,8 +462,13 @@ namespace hgraph::python_bridge
 
         void notify_next_cycle() const
         {
-            static_cast<void>(checked());
-            scheduler.schedule(MIN_TD);
+            const NodeView current = checked();
+            // A generator keeps this view across cycles, but a scheduler view
+            // fixes its evaluation time: take a fresh one. A view of another
+            // node has no scheduler, and scheduling through it still raises.
+            const NodeScheduler live =
+                scheduler.valid() ? py_scheduler_for_node(current, current.graph().evaluation_time()) : scheduler;
+            live.schedule(MIN_TD);
         }
     };
 
@@ -482,6 +485,25 @@ namespace hgraph::python_bridge
             node.started(), node.evaluation_clock(), supports_wall_clock};
     }
 
+    /** Callback-scoped Python projection over the current node's scheduler.
+
+        The native view fixes the evaluation time it was made at, while a
+        generator keeps its arguments, and their lease, across cycles. Each
+        access therefore takes a fresh view at the node's current time. */
+    struct PyScheduler
+    {
+        NodePtr   node;
+        PyTsLease lease;
+
+        [[nodiscard]] NodeScheduler checked() const
+        {
+            lease.require_alive(
+                "a Scheduler view was accessed outside its node's evaluation");
+            const NodeView view{node};
+            return py_scheduler_for_node(view, view.graph().evaluation_time());
+        }
+    };
+
     /**
      * The hgraph TimeSeries object handed to python user nodes: a LAZY,
      * C++-bound view over the node's live input - nothing converts unless
@@ -493,6 +515,36 @@ namespace hgraph::python_bridge
         All writes go through the native TSOutput mutation API. Child views
         share the callback guard, so Python cannot retain an output cursor
         beyond the evaluation that produced it. */
+    /**
+     * ``item in changes()`` for a set's ``added()`` or ``removed()``, without
+     * building the change. ``lookup`` asks the set by its own key. Python
+     * equality decides: a key converted from an unequal item is not a match,
+     * and an item with no key of the element type (``1.0`` for an ``int`` set)
+     * can still equal one, so only that item searches ``changes``.
+     */
+    template <typename Lookup, typename Changes>
+    [[nodiscard]] bool set_change_contains(nb::handle item, const ValueTypeMetaData *element_type,
+                                           const Lookup &lookup, const Changes &changes)
+    {
+        const auto equal = [](int result) {
+            if (result < 0) { nb::raise_python_error(); }
+            return result != 0;
+        };
+        std::optional<Value> key;
+        try { key.emplace(py_to_value_as(item, element_type)); }
+        catch (const std::exception &) { key.reset(); }
+        if (key.has_value())
+        {
+            if (lookup(key->view()))
+            {
+                return equal(PyObject_RichCompareBool(value_to_py(key->view()).ptr(), item.ptr(), Py_EQ));
+            }
+            // ``object`` keeps the item's own type, so ``1.0`` does not find ``1``.
+            if (element_type->value_kind() != ValueTypeKind::Any) { return false; }
+        }
+        return equal(PySequence_Contains(changes().ptr(), item.ptr()));
+    }
+
     struct PyOutput
     {
         TSOutputHandle handle;
@@ -622,9 +674,11 @@ namespace hgraph::python_bridge
                             nb::borrow<nb::object>(key));
                     }
                     const auto index = nb::cast<std::size_t>(key);
-                    const auto &field = view.schema()->fields()[index];
+                    // ``at`` owns the bounds check, so it runs before the
+                    // field name is read.
+                    auto child = bundle.at(index).handle();
                     return collection_child(
-                        bundle.at(index).handle(), nb::str(field.name));
+                        std::move(child), nb::str(view.schema()->fields()[index].name));
                 }
                 default: throw nb::type_error("this output kind has no children");
             }
@@ -1226,18 +1280,20 @@ namespace hgraph::python_bridge
 
         [[nodiscard]] bool was_added(nb::handle item) const
         {
-            nb::object changes = set_added();
-            const int result = PySequence_Contains(changes.ptr(), item.ptr());
-            if (result < 0) { nb::raise_python_error(); }
-            return result != 0;
+            auto view = checked();
+            auto set  = view.as_set();
+            return set_change_contains(
+                item, view.schema()->value_schema->element_type,
+                [&](const ValueView &key) { return set.was_added(key); }, [&] { return set_added(); });
         }
 
         [[nodiscard]] bool was_removed(nb::handle item) const
         {
-            nb::object changes = set_removed();
-            const int result = PySequence_Contains(changes.ptr(), item.ptr());
-            if (result < 0) { nb::raise_python_error(); }
-            return result != 0;
+            auto view = checked();
+            auto set  = view.as_set();
+            return set_change_contains(
+                item, view.schema()->value_schema->element_type,
+                [&](const ValueView &key) { return set.was_removed(key); }, [&] { return set_removed(); });
         }
 
         [[nodiscard]] nb::object key_from_value(const PyOutput &value) const
@@ -1805,8 +1861,18 @@ namespace hgraph::python_bridge
         {
             if (key_set_projection)
             {
-                const auto keys = projected_dict().data_view().key_set().base();
-                nb::object canonical = python_bridge::delta_value_to_python(keys, checked().evaluation_time());
+                const auto dict = projected_dict();
+                const auto keys = dict.data_view().key_set().base();
+                nb::object canonical;
+                if (dict.key_set_sampled())
+                {
+                    // The same change as added() and removed() (TS-15).
+                    nb::dict change;
+                    change["added"]   = added();
+                    change["removed"] = removed();
+                    canonical         = std::move(change);
+                }
+                else { canonical = python_bridge::delta_value_to_python(keys, checked().evaluation_time()); }
                 nb::object &shape = delta_shaper_slot();
                 return shape.is_valid() ? shape(canonical, PyTsType{keys.schema()}) : std::move(canonical);
             }
@@ -1834,8 +1900,9 @@ namespace hgraph::python_bridge
 
         [[nodiscard]] bool modified() const
         {
-            return key_set_projection ? projected_dict().data_view().key_set().modified(checked().evaluation_time())
-                                      : checked().modified();
+            if (!key_set_projection) { return checked().modified(); }
+            const auto dict = projected_dict();
+            return dict.key_set_sampled() || dict.data_view().key_set().modified(checked().evaluation_time());
         }
         [[nodiscard]] bool invalidated() const
         {
@@ -1855,7 +1922,7 @@ namespace hgraph::python_bridge
         [[nodiscard]] DateTime last_modified_time() const
         {
             if (!key_set_projection) { return checked().last_modified_time(); }
-            return projected_dict().data_view().key_set().base().last_modified_time();
+            return projected_dict().key_set_last_modified_time();
         }
 
         // --- TSS ---
@@ -1899,18 +1966,33 @@ namespace hgraph::python_bridge
 
         [[nodiscard]] bool was_added(nb::handle item) const
         {
-            nb::object changes = added();
-            const int result = PySequence_Contains(changes.ptr(), item.ptr());
-            if (result < 0) { nb::raise_python_error(); }
-            return result != 0;
+            const auto changes = [&] { return added(); };
+            if (key_set_projection)
+            {
+                auto dict = projected_dict();
+                return set_change_contains(item, checked().schema()->key_type(), [&](const ValueView &key) {
+                    const auto slot = dict.find_slot(key);
+                    return slot != TS_DATA_NO_CHILD_ID && dict.slot_added(slot);
+                }, changes);
+            }
+            auto set = checked().as_set();
+            return set_change_contains(item, checked().schema()->value_schema->element_type,
+                                       [&](const ValueView &key) { return set.was_added(key); }, changes);
         }
 
         [[nodiscard]] bool was_removed(nb::handle item) const
         {
-            nb::object changes = removed();
-            const int result = PySequence_Contains(changes.ptr(), item.ptr());
-            if (result < 0) { nb::raise_python_error(); }
-            return result != 0;
+            const auto changes = [&] { return removed(); };
+            if (key_set_projection)
+            {
+                auto dict = projected_dict();
+                return set_change_contains(item, checked().schema()->key_type(), [&](const ValueView &key) {
+                    return dict.key_was_removed(key);
+                }, changes);
+            }
+            auto set = checked().as_set();
+            return set_change_contains(item, checked().schema()->value_schema->element_type,
+                                       [&](const ValueView &key) { return set.was_removed(key); }, changes);
         }
 
         // --- TSD / TSL / TSB children (share the guard) ---
@@ -1943,9 +2025,11 @@ namespace hgraph::python_bridge
                             nb::borrow<nb::object>(key));
                     }
                     const auto index = nb::cast<std::size_t>(key);
-                    const auto &field = ts.schema()->fields()[index];
+                    // ``at`` owns the bounds check, so it runs before the
+                    // field name is read.
+                    auto child = bundle.at(index);
                     return collection_child(
-                        bundle[index], nb::str(field.name));
+                        std::move(child), nb::str(ts.schema()->fields()[index].name));
                 }
                 default: throw nb::type_error("this time-series kind has no children");
             }

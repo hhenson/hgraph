@@ -56,6 +56,12 @@ through a sender and wake the real-time evaluation clock, while the evaluator ma
 be sleeping on a condition variable. The implementation must avoid GIL/runtime
 lock inversion in both directions.
 
+A payload can be Python-owned (a plain ``@dataclass`` or an opaque ``object``), and
+copying, comparing or destroying one takes the GIL. A sender thread therefore only
+moves a payload while it holds the policy mutex or counts as an active sender call,
+because the graph thread waits for both with the GIL held. A refused payload is
+destroyed after the call has left.
+
 Topics To Specify
 -----------------
 
@@ -325,7 +331,10 @@ components:
   in hgraph; ``DebugContext`` is wiring-scope sugar over ``debug_print``,
   and the ``LOGGER`` injectable is a guarded facade over the native
   ``LoggerView``. Its normal Python logging calls enter the executor-owned
-  spdlog logger, exactly like native ``log_``, trace and runner messages. A
+  spdlog logger, exactly like native ``log_``, trace and runner messages.
+  A call whose arguments do not fit its message is handled as ``logging``
+  does: the error goes to ``sys.stderr`` (unless ``logging.raiseExceptions``
+  is off), the record is dropped and the node goes on. A
   configured Python ``graph_logger`` is an optional bridge sink rather than
   the injected object. ``logger_formatter`` receives native node context for
   both Python-authored and native nodes. Plain-value keyword arguments to
@@ -541,7 +550,10 @@ Recorded divergences / gaps (the morning-summary list):
   their origin class, so a published ``TSB[Price[float]]`` satisfies a context
   requested through a non-generic base class of ``Price``; the resolved
   context VALUE is entered (context-manager protocol) around each
-  eval, exactly hgraph's semantics. The C++-design-record API also stands:
+  eval and the application of its result, as in released hgraph. ``__exit__``
+  receives the error of a failed evaluation, captured or not, and its return
+  value does not suppress it; both differ from released hgraph (see
+  :doc:`parity_matrix`). The C++-design-record API also stands:
   ``with hg.context("name", port)`` + ``hg.context.get/has`` over the
   string-keyed scope stack. Underpinning both: **arbitrary python objects
   are first-class scalars** — ``TS[AnyClass]`` maps onto the new

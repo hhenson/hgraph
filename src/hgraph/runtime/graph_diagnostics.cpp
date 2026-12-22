@@ -257,7 +257,7 @@ namespace hgraph
                     case Kind::Frame:
                     {
                         if (!value.has_value()) { return {}; }
-                        const Frame &frame = value.checked_as<Frame>();
+                        const Frame frame = contiguous_frame(value.checked_as<Frame>());
                         if (!frame.has_value()) { return {}; }
                         std::vector<DiagnosticTableRow> rows;
                         rows.reserve(static_cast<std::size_t>(frame_rows(frame)));

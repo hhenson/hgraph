@@ -1492,7 +1492,7 @@ class _div__Operator(_Protocol):
     - ``div_(lhs: TIME_SERIES_TYPE, rhs: TIME_SERIES_TYPE_1) -> OUT``
     - ``div_(lhs: TS[timedelta], rhs: TS[int]) -> TS[timedelta]``
     - ``div_(lhs: TS[timedelta], rhs: TS[float]) -> TS[timedelta]``
-    - ``div_(lhs: TS[timedelta], rhs: TS[timedelta]) -> TS[float]``
+    - ``div_(lhs: TS[timedelta], rhs: TS[timedelta], divide_by_zero: DivideByZero = ...) -> TS[float]``
 
     Time-series parameters accept wiring ports and compatible plain
     values that can be lifted to constant sources. Generic names use
@@ -1522,7 +1522,7 @@ class _div__Operator(_Protocol):
     @_overload
     def __call__(self, lhs: _WiringPort | _timedelta, rhs: _WiringPort | float) -> _WiringPort: ...
     @_overload
-    def __call__(self, lhs: _WiringPort | _timedelta, rhs: _WiringPort | _timedelta) -> _WiringPort: ...
+    def __call__(self, lhs: _WiringPort | _timedelta, rhs: _WiringPort | _timedelta, divide_by_zero: _DivideByZero = ...) -> _WiringPort: ...
     def __getitem__(self, item: _Any, /) -> _Self: ...
 
 div_: _div__Operator
@@ -2192,7 +2192,7 @@ class _from_data_frame_Operator(_Protocol):
        Key column used by keyed output schemas. Optional in overloads that show ``= ...``.
 
     ``value_col`` : scalar; ``str``
-       Value column used by scalar output schemas. Optional in overloads that show ``= ...``.
+       Value column used by scalar output schemas, and by keyed output with one scalar per key. If the frame has no column of this name, or it is the key column, that keyed output reads the first column that is neither ``dt_col`` nor ``key_col``. Optional in overloads that show ``= ...``.
 
     ``offset`` : scalar; ``timedelta``
        Duration added to every replay timestamp. Optional in overloads that show ``= ...``.
@@ -2242,7 +2242,7 @@ class _from_data_frame_batches_Operator(_Protocol):
        Key column used by keyed output schemas. Optional in overloads that show ``= ...``.
 
     ``value_col`` : scalar; ``str``
-       Value column used by scalar output schemas. Optional in overloads that show ``= ...``.
+       Value column used by scalar output schemas, and by keyed output with one scalar per key. If the frame has no column of this name, or it is the key column, that keyed output reads the first column that is neither ``dt_col`` nor ``key_col``. Optional in overloads that show ``= ...``.
 
     ``offset`` : scalar; ``timedelta``
        Duration added to every replay timestamp. Optional in overloads that show ``= ...``.
@@ -2277,6 +2277,10 @@ class _from_json_Operator(_Protocol):
     """Parse JSON text directly into an explicitly selected time-series schema. Each parsed value is applied as that tick's delta, so collection removals and structural updates follow the target type's normal delta semantics.
 
     Being a delta, an absent member is UNCHANGED rather than removed: a bare ``[..]`` for a ``TSS`` adds its members, and removal needs the explicit ``{"added": [..], "removed": [..]}`` form. A ``null`` element of a ``TSL`` array means that element does not tick. A growing list takes its length from the array. Both kinds accept a delta object with a ``modified`` index map and ``removed`` indices. Supply ``size_modified`` to resize a growing list. A window recording publishes only at its recorded rows. Versioned events retain sample timestamps. Historical held arrays use the row time, and untagged scalar arrivals prune the window when the next arrival is read.
+
+    Each field of a ``TSB`` is read as a delta of its own type. A field that is absent or ``null`` is unchanged, and an unknown field is skipped. ``null`` for a ``TS[Optional[T]]`` field is that field's unset value.
+
+    The words ``NaN``, ``Infinity`` and ``-Infinity`` are read as floats, as Python's ``json`` module reads them. No other spelling is.
 
     Parameters
     ~~~~~~~~~~
@@ -2579,7 +2583,7 @@ class _getitem__Operator(_Protocol):
        Collection, mapping, list, bundle, or other indexable input.
 
     ``key`` : time-series, scalar; ``TS[K]``, ``TS[int]``, ``int``, ``str``, ``TSS[K]``
-       Index, key, or slice selector supported by the chosen overload.
+       Index, key, or slice selector supported by the chosen overload. A string's index counts code points.
 
     ``default_value`` : time-series; ``TS[SCALAR]``
        Value emitted when the primary input has no usable value.
@@ -3230,7 +3234,7 @@ class _join_Operator(_Protocol):
        Wiring-time join column or columns.
 
     ``how`` : scalar; ``str``
-       Join policy such as inner, left, right, or full where supported. Optional in overloads that show ``= ...``.
+       Join policy such as inner, left, right, or full where supported. Each key is one column that holds the key of every row, also of a row found in one frame only. Optional in overloads that show ``= ...``.
 
     ``suffix`` : scalar; ``str``
        Suffix applied to colliding right-hand column names. Optional in overloads that show ``= ...``.
@@ -3444,6 +3448,8 @@ json_as_str: _json_as_str_Operator
 class _json_decode_Operator(_Protocol):
     """Parse JSON text into hgraph's dynamic JSON-tree value.
 
+    The words ``NaN``, ``Infinity`` and ``-Infinity`` are read as floats, as Python's ``json`` module reads them. No other spelling is.
+
     Parameters
     ~~~~~~~~~~
 
@@ -3484,7 +3490,9 @@ class _json_decode_Operator(_Protocol):
 json_decode: _json_decode_Operator
 
 class _json_encode_Operator(_Protocol):
-    """Encode a dynamic JSON-tree value as standards-compliant JSON text.
+    """Encode a dynamic JSON-tree value as JSON text.
+
+    NaN and the infinities are written as ``NaN``, ``Infinity`` and ``-Infinity``, as Python's ``json`` module writes them. RFC 8259 has no such numbers, so a strict JSON reader refuses the text.
 
     Parameters
     ~~~~~~~~~~
@@ -3566,7 +3574,7 @@ class _keys__Operator(_Protocol):
 keys_: _keys__Operator
 
 class _lag_Operator(_Protocol):
-    """Delay every input tick by a tick count or elapsed duration. Tick-count lag replays the value after that many later source ticks; duration lag schedules it for ``input_time + period``. @note Cost: O(delta) per tick; retains up to ``period`` pending deltas.
+    """Delay every input tick by a tick count or elapsed duration. Tick-count lag replays the value after that many later source ticks; duration lag schedules it for ``input_time + period``. Duration lag loses no value and keeps arrival order: at most one value comes out in each cycle, and overdue values follow in the next cycles. When a ``TS[timedelta]`` period changes, waiting values take the new period. @note Cost: O(delta) per tick; retains up to ``period`` pending deltas.
 
     Parameters
     ~~~~~~~~~~
@@ -3827,7 +3835,7 @@ class _len__Operator(_Protocol):
     are fixed when the graph is built.
 
     ``ts`` : time-series; ``TS[SCALAR]``, ``TS[str]``, ``TSS[K]``, ``TSD[K, V]``, ``TSL[TIME_SERIES_TYPE, SIZE]``, ``TIME_SERIES_TYPE_1``, ``TS[SCALAR_1]``
-       Collection, mapping, string, or supported structural value.
+       Collection, mapping, string, or supported structural value. A string's elements are its code points.
 
     Returns
     ~~~~~~~
@@ -4349,7 +4357,7 @@ class _mean_Operator(_Protocol):
 mean: _mean_Operator
 
 class _merge_Operator(_Protocol):
-    """Forward the first input modified in each evaluation cycle. Input order is the tie-breaker when several streams tick together. For keyed dictionaries, distinct keys from all ticking inputs are combined; the leftmost input wins a same-key conflict. When a source disappears without another valid source ticking, select the most recently modified original source still valid, breaking ties by input order. An equal fallback value does not tick; explicit equal writes do.
+    """Forward the first input modified in each evaluation cycle. Input order is the tie-breaker when several streams tick together. For keyed dictionaries, distinct keys from all ticking inputs are combined; the leftmost input wins a same-key conflict. Bundles select per field and fixed lists per position in the same way. Sets publish the union of the inputs instead: a member leaves when no input holds it, and the set is empty, not invalid, when the last valid input goes away. To switch between sets, select one with ``switch_`` or ``if_then_else``. When a source disappears without another valid source ticking, select the most recently modified original source still valid, breaking ties by input order. An equal fallback value does not tick; explicit equal writes do.
 
     Parameters
     ~~~~~~~~~~
@@ -4357,7 +4365,7 @@ class _merge_Operator(_Protocol):
     Time-series inputs are live graph edges. Wiring-time scalar choices
     are fixed when the graph is built.
 
-    ``*tsl`` : time-series; ``TIME_SERIES_TYPE``, ``TSD[K, V]``
+    ``*tsl`` : time-series; ``TIME_SERIES_TYPE``, ``TSD[K, V]``, ``TSS[K]``
        Ordered input streams.
 
     ``disjoint`` : scalar; ``bool``
@@ -4380,6 +4388,7 @@ class _merge_Operator(_Protocol):
 
     - ``merge(*tsl: TIME_SERIES_TYPE) -> OUT``
     - ``merge(*tsl: TSD[K, V]) -> OUT``
+    - ``merge(*tsl: TSS[K]) -> OUT``
     - ``merge(*tsl: TSD[K, V], disjoint: bool = ...) -> OUT``
     - ``merge(tsl: TIME_SERIES_TYPE) -> OUT``
 
@@ -5428,7 +5437,7 @@ class _print__Operator(_Protocol):
 print_: _print__Operator
 
 class _race_Operator(_Protocol):
-    """Expose the first valid input in argument order, independently of which input ticks. If the selected input invalidates, the output falls through to the next valid input.
+    """Follow the input that became valid first, independently of which input ticks. When that input invalidates, the output moves to the input that became valid first of those still valid. Argument order breaks a tie.
 
     Parameters
     ~~~~~~~~~~
@@ -5442,7 +5451,7 @@ class _race_Operator(_Protocol):
     Returns
     ~~~~~~~
 
-    The first currently valid candidate.
+    The candidate followed.
 
     Python example
     ~~~~~~~~~~~~~~
@@ -6062,7 +6071,7 @@ class _record_Operator(_Protocol):
 record: _record_Operator
 
 class _reduce_tsd_of_bundles_with_race_Operator(_Protocol):
-    """Bundle-specialized keyed race reduction with the same first-valid and fall-through semantics as ``reduce_tsd_with_race``.
+    """Race keyed bundles field by field. Each field follows the same rule as ``reduce_tsd_with_race``, so fields can come from different keys.
 
     Parameters
     ~~~~~~~~~~
@@ -6071,12 +6080,12 @@ class _reduce_tsd_of_bundles_with_race_Operator(_Protocol):
     are fixed when the graph is built.
 
     ``tsd`` : time-series; ``TSD[K, REF[TIME_SERIES_TYPE]]``
-       Keyed bundle references considered in deterministic key order.
+       Keyed candidate bundle references.
 
     Returns
     ~~~~~~~
 
-    A reference to the first currently valid bundle.
+    A reference to a bundle of the fields followed.
 
     Python example
     ~~~~~~~~~~~~~~
@@ -6100,7 +6109,7 @@ class _reduce_tsd_of_bundles_with_race_Operator(_Protocol):
 reduce_tsd_of_bundles_with_race: _reduce_tsd_of_bundles_with_race_Operator
 
 class _reduce_tsd_with_race_Operator(_Protocol):
-    """Select the first valid referenced value in key iteration order. The output falls through when the selected entry is removed or invalidated.
+    """Follow the entry whose target became valid first. When that entry is removed or invalidated, the output moves to the entry that became valid first of those still valid. The lowest key breaks a tie.
 
     Parameters
     ~~~~~~~~~~
@@ -6109,12 +6118,12 @@ class _reduce_tsd_with_race_Operator(_Protocol):
     are fixed when the graph is built.
 
     ``tsd`` : time-series; ``TSD[K, REF[TIME_SERIES_TYPE]]``
-       Keyed references considered in deterministic key order.
+       Keyed candidate references.
 
     Returns
     ~~~~~~~
 
-    A reference to the first currently valid entry.
+    A reference to the entry followed.
 
     Python example
     ~~~~~~~~~~~~~~
@@ -7180,10 +7189,10 @@ class _substr_Operator(_Protocol):
        Source string.
 
     ``start`` : time-series; ``TS[int]``
-       Inclusive starting index.
+       Inclusive starting index, in code points.
 
     ``end`` : time-series; ``TS[int]``
-       Exclusive ending index.
+       Exclusive ending index, in code points.
 
     Returns
     ~~~~~~~
@@ -7785,6 +7794,8 @@ to_instant: _to_instant_Operator
 class _to_json_Operator(_Protocol):
     """Serialize each time-series tick as JSON text. Full-value mode encodes the current value; delta mode encodes the canonical per-tick delta used by record/replay and preserves removals explicitly. If the time series contains a window, delta mode wraps the event in a versioned object. Removed and replaced samples retain their original times.
 
+    NaN and the infinities are written as ``NaN``, ``Infinity`` and ``-Infinity``, as Python's ``json`` module writes them. RFC 8259 has no such numbers, so a strict JSON reader refuses the text.
+
     Parameters
     ~~~~~~~~~~
 
@@ -7825,6 +7836,8 @@ to_json: _to_json_Operator
 
 class _to_table_Operator(_Protocol):
     """Table serialization operators (design record: *Record/replay, tables and const_fn*, P4 + step 6). ``to_table`` is the Python-parity TUPLE-ROW protocol: each tick converts to bitemporal row values ``[date, as_of, {removed, *keys}(per TSD level), *value columns]`` — ``TS<tuple[...]>`` for single-row types, ``TS<tuple[tuple[...], ...]>`` for partitioned (TSD) or multi-row (``Frame``-valued) types; unset cells are tuple field validity (Python ``None``). The output schema is computed from the resolved input at wiring. ``mode`` is a ``ToTableMode`` enum time-series (Tick/Sample/Snap) defaulting to Tick.
+
+    A ``Frame`` with no rows is an empty tuple of rows. Under a TSD it is an error, because no row can say that a key's frame is empty. A ``Frame`` that holds no table is always an error.
 
     ``from_table`` reverses it, applying each row as the tick's delta at the resolved output (supplied at the wiring site: ``wire<from_table, TS<MySchema>>(w, ts)``); removed flags map to TSD key removals. The record/replay backends bypass tuple materialisation and drive the selected ``TableTypeOps`` into Arrow builders directly.
 

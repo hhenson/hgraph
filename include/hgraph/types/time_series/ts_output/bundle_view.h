@@ -23,13 +23,20 @@ namespace hgraph
         [[nodiscard]] std::size_t size() const;
         [[nodiscard]] bool empty() const;
         [[nodiscard]] bool has_field(std::string_view name) const noexcept;
-        [[nodiscard]] Range<std::string_view> keys() const;
-        [[nodiscard]] Range<TSOutputView> values() const;
-        [[nodiscard]] Range<TSOutputView> valid_values() const;
-        [[nodiscard]] Range<TSOutputView> modified_values() const;
-        [[nodiscard]] KeyValueRange<std::string_view, TSOutputView> items() const;
-        [[nodiscard]] KeyValueRange<std::string_view, TSOutputView> valid_items() const;
-        [[nodiscard]] KeyValueRange<std::string_view, TSOutputView> modified_items() const;
+        [[nodiscard]] Range<std::string_view> keys() const &;
+        Range<std::string_view> keys() && = delete;
+        [[nodiscard]] Range<TSOutputView> values() const &;
+        Range<TSOutputView> values() && = delete;
+        [[nodiscard]] Range<TSOutputView> valid_values() const &;
+        Range<TSOutputView> valid_values() && = delete;
+        [[nodiscard]] Range<TSOutputView> modified_values() const &;
+        Range<TSOutputView> modified_values() && = delete;
+        [[nodiscard]] KeyValueRange<std::string_view, TSOutputView> items() const &;
+        KeyValueRange<std::string_view, TSOutputView> items() && = delete;
+        [[nodiscard]] KeyValueRange<std::string_view, TSOutputView> valid_items() const &;
+        KeyValueRange<std::string_view, TSOutputView> valid_items() && = delete;
+        [[nodiscard]] KeyValueRange<std::string_view, TSOutputView> modified_items() const &;
+        KeyValueRange<std::string_view, TSOutputView> modified_items() && = delete;
 
         [[nodiscard]] TSOutputView at(std::size_t index) &;
         [[nodiscard]] TSOutputView at(std::size_t index) const &;

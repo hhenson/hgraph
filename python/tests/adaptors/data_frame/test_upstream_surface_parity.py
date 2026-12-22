@@ -205,6 +205,39 @@ def test_concat_public_delegate():
     assert out.column("v").to_pylist() == [1, 2]
 
 
+def _same_rows(kind):
+    """The rows of ``Row`` in another Arrow layout (hgraph#2363)."""
+    table = pa.table({"k": ["b"], "v": [2]})
+    return {
+        "large_string": lambda: table.set_column(0, "k", pa.array(["b"], pa.large_string())),
+        "int32": lambda: table.set_column(1, "v", pa.array([2], pa.int32())),
+        "column order": lambda: table.select(["v", "k"]),
+        "extra column": lambda: table.append_column("z", pa.array([0])),
+        "polars": lambda: pytest.importorskip("polars").DataFrame({"k": ["b"], "v": [2]}),
+    }[kind]()
+
+
+@pytest.mark.parametrize("kind", ["large_string", "int32", "column order", "extra column", "polars"])
+def test_concat_and_ungroup_join_frames_of_one_row_schema(kind):
+    from hgraph.adaptors.data_frame import concat, ungroup
+
+    @graph
+    def joined(ts1: TS[Frame[Row]], ts2: TS[Frame[Row]]) -> TS[Frame[Row]]:
+        return concat(ts1, ts2)
+
+    @graph
+    def plain(ts: TSD[str, TS[Frame[Row]]]) -> TS[Frame[Row]]:
+        return ungroup(ts)
+
+    first = pa.table({"k": ["a"], "v": [1]})
+    second = _same_rows(kind)
+    expected = pa.table({"k": ["a", "b"], "v": [1, 2]})
+    (out,) = eval_node(joined, ts1=[first], ts2=[second])
+    assert out.equals(expected)
+    (out,) = eval_node(plain, ts=[fd({"x": first, "y": second})])
+    assert out.equals(expected)
+
+
 def test_with_columns_public_delegate():
     from hgraph.adaptors.data_frame import with_columns
 

@@ -60,6 +60,9 @@ namespace hgraph
          */
         void restore_checkpoint(const NodeSchedulerCheckpoint &image) const;
 
+        /** Whether this view has a node's scheduler state; a default-constructed view has none. */
+        [[nodiscard]] bool valid() const noexcept { return state_ != nullptr; }
+
         /** The current evaluation time. */
         [[nodiscard]] DateTime now() const noexcept { return now_; }
 

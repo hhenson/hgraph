@@ -1821,3 +1821,124 @@ def test_native_time_series_types_declare_only_the_supported_surface():
         READ_ONLY_OUTPUT_API | {"as_schema", "size_modified"}
     )
     assert _declared_public_api(_hgraph.TimeSeriesRef) == REFERENCE_TOKEN_API
+
+
+def test_was_added_and_was_removed_answer_as_the_delta_does():
+    from hgraph import if_then_else
+
+    # hgraph#2332: the answer comes from one lookup, so pin it to membership of
+    # the delta for inputs, outputs, key sets, a changed source and items that
+    # are not of the element type.
+    items = (1, 2, 3, 4, 9, 1.0, 1.5, True, "1", (1,))
+
+    def agrees(view, delta_added, delta_removed):
+        for item in items:
+            assert view.was_added(item) == (item in delta_added), item
+            assert view.was_removed(item) == (item in delta_removed), item
+
+    @compute_node
+    def check_set(ts: TSS[int], _output: TSS_OUT[int] = None) -> TSS[int]:
+        agrees(ts, ts.added(), ts.removed())
+        for item in ts.added():
+            _output.add(item)
+        for item in ts.removed():
+            _output.remove(item)
+        agrees(_output, _output.added(), _output.removed())
+
+    @compute_node
+    def check_keys(ts: TSD[int, TS[int]]) -> TS[bool]:
+        agrees(ts.key_set, ts.key_set.added(), ts.key_set.removed())
+        return True
+
+    @compute_node(active=("tick",), valid=("tick",))
+    def check_idle(ts: TSS[int], tick: TS[int]) -> TS[bool]:
+        agrees(ts, ts.added(), ts.removed())
+        return ts.was_added(1)
+
+    @graph
+    def check_selected(first: TS[bool], a: TSS[int], b: TSS[int]) -> TSS[int]:
+        return check_set(if_then_else(first, a, b))
+
+    @graph
+    def check_selected_keys(first: TS[bool], a: TSD[int, TS[int]], b: TSD[int, TS[int]]) -> TS[bool]:
+        return check_keys(if_then_else(first, a, b))
+
+    eval_node(check_set, [{1, 2}, {3, Removed(1)}, {1, Removed(2)}])
+    eval_node(check_keys, [{1: 1, 2: 2}, {3: 3, 1: REMOVE}, {2: 5}])
+    eval_node(check_selected, [True, False], [{1, 2}, None], [{2, 3}, None])
+    eval_node(check_selected, [True, False], [{1, 2}, {4, Removed(1)}], [{2, 3}, {9}])
+    eval_node(check_selected_keys, [True, False], [{1: 1, 2: 2}, {1: REMOVE}], [{2: 5, 3: 3}, None])
+    assert eval_node(check_idle, [{1}, None], [1, 2]) == [True, False]
+
+    # Below a dictionary that moved, a member only the old source had is removed
+    # (hgraph#2462).
+    removed = []
+
+    @compute_node
+    def check_nested(ts: TSD[str, TSS[int]], keys: TSD[str, TSD[int, TS[int]]]) -> TS[bool]:
+        for view in (ts["x"], keys["x"].key_set):
+            agrees(view, view.added(), view.removed())
+            removed.append([item for item in (1, 2, 3) if view.was_removed(item)])
+        return True
+
+    @graph
+    def check_selected_nested(
+        first: TS[bool], a: TSD[str, TSS[int]], b: TSD[str, TSS[int]],
+        c: TSD[str, TSD[int, TS[int]]], d: TSD[str, TSD[int, TS[int]]],
+    ) -> TS[bool]:
+        return check_nested(if_then_else(first, a, b), if_then_else(first, c, d))
+
+    eval_node(
+        check_selected_nested, [True, False],
+        [{"x": {1, 2}}, None], [{"x": {2, 3}}, None],
+        [{"x": {1: 1, 2: 2}}, None], [{"x": {2: 5, 3: 3}}, None],
+    )
+    assert removed == [[], [], [1], [1]]
+
+
+class CountedKey:
+    hashed = 0
+
+    def __init__(self, name):
+        self.name = name
+
+    def __eq__(self, other):
+        return isinstance(other, CountedKey) and self.name == other.name
+
+    def __hash__(self):
+        CountedKey.hashed += 1
+        return hash(self.name)
+
+
+def test_was_added_and_was_removed_do_not_read_the_rest_of_the_delta():
+    # hgraph#2332: each call built the whole delta as a frozenset, so a loop
+    # over n added items did n * n conversions.
+    size = 200
+    keys = [CountedKey(f"k{index}") for index in range(size)]
+    costs = []
+
+    def cost(call):
+        before = CountedKey.hashed
+        assert call(keys[0])
+        costs.append(CountedKey.hashed - before)
+
+    @compute_node
+    def probe(ts: TSS[CountedKey], d: TSD[CountedKey, TS[int]], _output: TSS_OUT[CountedKey] = None) -> TSS[CountedKey]:
+        if ts.added():
+            for key in keys:
+                _output.add(key)
+            for view in (ts, _output, d.key_set):
+                cost(view.was_added)
+        else:
+            for key in keys:
+                _output.remove(key)
+            for view in (ts, _output, d.key_set):
+                cost(view.was_removed)
+
+    eval_node(
+        probe,
+        [set(keys), {Removed(key) for key in keys}],
+        [dict.fromkeys(keys, 1), dict.fromkeys(keys, REMOVE)],
+    )
+    assert len(costs) == 6
+    assert max(costs) < size // 10, costs
