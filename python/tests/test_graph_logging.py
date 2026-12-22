@@ -167,3 +167,69 @@ def test_injected_logger_formats_a_ticked_tuple(caplog):
         assert eval_node(f, [(1, 2)]) == [True]
 
     assert [r for r in caplog.records if r.getMessage().endswith("Value: (1, 2)")]
+
+
+def _log_then_return(message, *args):
+    @hg.compute_node
+    def noisy(ts: hg.TS[int], logger: hg.LOGGER = None) -> hg.TS[int]:
+        logger.info(message, *args)
+        logger.info("after %s", ts.value)
+        return ts.value
+
+    return eval_node(noisy, [1, 2])
+
+
+class _NoText:
+    def __str__(self):
+        raise ValueError("no text")
+
+
+@pytest.mark.parametrize(
+    "message, args, error",
+    [
+        ("plain", (5,), "TypeError: not all arguments converted"),
+        ("plain", ([1, 2],), "TypeError: not all arguments converted"),
+        ("plain", ({},), "TypeError: not all arguments converted"),
+        ("%s and %s", (1,), "TypeError: not enough arguments"),
+        ("%d", ("x",), "TypeError: %d format"),
+        ("%(name)s", ({"other": 1},), "KeyError: 'name'"),
+        ("%s", (_NoText(),), "ValueError: no text"),
+    ],
+)
+def test_a_log_call_that_does_not_fit_is_reported_and_the_run_goes_on(caplog, capsys, message, args, error):
+    # As logging does: the error goes to stderr and the record is dropped (#2469).
+    with caplog.at_level(logging.INFO, logger="hgraph"):
+        assert _log_then_return(message, *args) == [1, 2]
+
+    report = capsys.readouterr().err
+    assert report.count("--- Logging error ---") == 2
+    assert report.count(error) == 2
+    assert report.count(f"Message: {message!r}") == 2
+    assert "in noisy" in report
+
+    # Of the four calls only the two good ones leave a record.
+    logged = [r.getMessage() for r in caplog.records if "noisy" in r.name]
+    assert len(logged) == 2
+    assert logged[0].endswith("after 1") and logged[1].endswith("after 2")
+
+
+def test_a_bad_log_call_is_silent_when_logging_errors_are_off(caplog, capsys, monkeypatch):
+    monkeypatch.setattr(logging, "raiseExceptions", False)
+    with caplog.at_level(logging.INFO, logger="hgraph"):
+        assert _log_then_return("plain", 5) == [1, 2]
+    assert "Logging error" not in capsys.readouterr().err
+
+
+def test_a_bad_log_call_below_the_destination_level_is_not_reported(caplog, capsys):
+    with caplog.at_level(logging.WARNING, logger="hgraph"):
+        assert _log_then_return("plain", 5) == [1, 2]
+    assert "Logging error" not in capsys.readouterr().err
+
+
+def test_a_recursion_error_in_a_log_argument_still_fails_the_run(caplog):
+    class Deep:
+        def __str__(self):
+            raise RecursionError("deep")
+
+    with caplog.at_level(logging.INFO, logger="hgraph"), pytest.raises(Exception, match="deep"):
+        _log_then_return("%s", Deep())
