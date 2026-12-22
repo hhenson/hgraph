@@ -570,11 +570,12 @@ namespace hgraph
                 // date half goes through the same stream a standalone Date
                 // takes, so the two spellings cannot drift apart.
                 const DateTime  when = *static_cast<const T *>(memory);
+                const Date      date = date_of(when);
                 const auto      day  = std::chrono::floor<std::chrono::days>(when);
                 const std::int64_t micros_of_day =
                     std::chrono::duration_cast<std::chrono::microseconds>(when - day).count();
                 std::ostringstream os;
-                os << std::chrono::year_month_day{day};
+                os << date;
                 const std::int64_t micros  = micros_of_day % 1'000'000;
                 const std::int64_t seconds = micros_of_day / 1'000'000;
                 std::string text = fmt::format("{} {:02}:{:02}:{:02}", os.str(),

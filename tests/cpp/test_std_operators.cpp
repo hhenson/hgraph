@@ -2334,6 +2334,27 @@ namespace
         }
     };
 
+    struct DateTimeToDateGraph
+    {
+        static constexpr auto name = "date_time_to_date_graph";
+
+        static Port<TS<Date>> compose(Wiring &w, Port<TS<DateTime>> ts)
+        {
+            return wire<stdlib::convert, TS<Date>>(w, ts).as<TS<Date>>();
+        }
+    };
+
+    struct AnyDateTimeToDateGraph
+    {
+        static constexpr auto name = "any_date_time_to_date_graph";
+
+        static Port<TS<Date>> compose(Wiring &w, Port<TS<DateTime>> ts)
+        {
+            auto boxed = wire<stdlib::convert, TS<AnyValue>>(w, ts);
+            return wire<stdlib::convert, TS<Date>>(w, boxed);
+        }
+    };
+
     struct AnyMapSetSize
     {
         static constexpr auto name = "any_map_set_size";
@@ -3659,6 +3680,47 @@ TEST_CASE("std operators: date and timedelta arithmetic matches Python normalize
             values<Date>(ymd(2020, 1, 2), ymd(2020, 1, 2)),
             values<TimeDelta>(hours{23}, microseconds{-1})),
         values<Date>(ymd(2020, 1, 2), ymd(2020, 1, 3)));
+}
+
+TEST_CASE("std operators: date and timedelta arithmetic raises outside years 1 to 9999")
+{
+    stdlib::register_standard_operators();
+    for (const int count : {23'936'532, 24'000'000})
+    {
+        INFO(count);
+        const TimeDelta delta = duration_cast<TimeDelta>(days{count});
+        CHECK_THROWS(eval_node<stdlib::add_>(values<Date>(ymd(2026, 1, 1)), values<TimeDelta>(delta)));
+        CHECK_THROWS(eval_node<stdlib::sub_>(values<Date>(ymd(2026, 1, 1)), values<TimeDelta>(delta)));
+    }
+}
+
+TEST_CASE("std operators: a datetime outside years 1 to 9999 has no date, text or date parts")
+{
+    stdlib::register_standard_operators();
+
+    const DateTime first{sys_days{ymd(1, 1, 1)}};
+    const DateTime last = DateTime{sys_days{ymd(9999, 12, 31)}} + hours{24} - microseconds{1};
+    CHECK_OUTPUT(eval_node<DateTimeToDateGraph>(values<DateTime>(first, last)),
+                 values<Date>(ymd(1, 1, 1), ymd(9999, 12, 31)));
+    CHECK_OUTPUT(eval_node<AnyDateTimeToDateGraph>(values<DateTime>(first, last)),
+                 values<Date>(ymd(1, 1, 1), ymd(9999, 12, 31)));
+    CHECK_OUTPUT(eval_node<stdlib::str_>(values<DateTime>(first, last)),
+                 values<Str>(Str{"0001-01-01 00:00:00"}, Str{"9999-12-31 23:59:59.999999"}));
+    CHECK_OUTPUT(eval_node<stdlib::year>(values<DateTime>(first, last)), values<Int>(1, 9999));
+
+    // 23'936'532 days is 65'536 years: a 16-bit year wraps back to 2026.
+    const DateTime start{sys_days{ymd(2026, 1, 1)}};
+    for (const DateTime when : {first - microseconds{1}, last + microseconds{1},
+                                start + days{23'936'532}, start - days{23'936'532}})
+    {
+        INFO(when.time_since_epoch().count());
+        CHECK_THROWS(eval_node<DateTimeToDateGraph>(values<DateTime>(when)));
+        CHECK_THROWS(eval_node<AnyDateTimeToDateGraph>(values<DateTime>(when)));
+        CHECK_THROWS(eval_node<stdlib::str_>(values<DateTime>(when)));
+        CHECK_THROWS(eval_node<stdlib::year>(values<DateTime>(when)));
+        CHECK_THROWS(eval_node<stdlib::month>(values<DateTime>(when)));
+        CHECK_THROWS(eval_node<stdlib::day>(values<DateTime>(when)));
+    }
 }
 
 TEST_CASE("std operators: div_ produces a different result type (int / int -> float)")

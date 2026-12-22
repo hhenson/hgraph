@@ -466,7 +466,7 @@ namespace hgraph
         Value read_date(const Column &, const arrow::Array &array, std::int64_t row)
         {
             const auto days = static_cast<const arrow::Date32Array &>(array).Value(row);
-            return Value{Date{std::chrono::sys_days{std::chrono::days{days}}}};
+            return Value{civil_date_from_epoch_days(days)};
         }
 
         Value read_datetime(const Column &, const arrow::Array &array, std::int64_t row)
@@ -627,10 +627,9 @@ namespace hgraph
             return read_range_value<CivilDateRange>(
                 structure, row,
                 [](const arrow::Array &endpoint, std::int64_t index) {
-                    return CivilDate{std::chrono::sys_days{
-                        std::chrono::days{
-                            static_cast<const arrow::Date32Array &>(endpoint)
-                                .Value(index)}}};
+                    return civil_date_from_epoch_days(
+                        static_cast<const arrow::Date32Array &>(endpoint)
+                            .Value(index));
                 });
         }
 

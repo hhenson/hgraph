@@ -376,6 +376,15 @@ public:
     static handle from_cpp(const type &src, rv_policy, cleanup_list *) noexcept {
         namespace ch = std::chrono;
 
+        // ``std::chrono::year`` holds 16 bits, so check before building the
+        // date: a far out-of-range year wraps into an ordinary one.
+        if (!python_datetime_representable(
+                ch::duration_cast<ch::microseconds>(src.time_since_epoch()))) {
+            PyErr_SetString(PyExc_OverflowError,
+                            "datetime is outside 0001-01-01 through 9999-12-31");
+            return {};
+        }
+
         auto current_day = std::chrono::floor<std::chrono::days>(src);
         std::chrono::year_month_day ymd{current_day};
         int year = static_cast<int>(ymd.year());
@@ -470,27 +479,20 @@ public:
         // Initialize PyDateTimeAPI if needed (required before using PyDate_FromDate)
         if (!PyDateTimeAPI) {
             PyDateTime_IMPORT;
-            if (!PyDateTimeAPI) {
-                return nanobind::none().release();
-            }
+            if (!PyDateTimeAPI)
+                return {};
         }
-        PyObject *result = PyDate_FromDate(year, month, day);
+        return PyDate_FromDate(year, month, day);
 #else
         // Use Python object creation for limited API
-        PyObject *result = nullptr;
         try {
             datetime_types.ensure_ready();
-            result = datetime_types.date(year, month, day).release().ptr();
+            return datetime_types.date(year, month, day).release();
         } catch (python_error &e) {
             e.restore();
-            return nanobind::none().release();
+            return {};
         }
 #endif
-        if (!result) {
-            PyErr_Clear();
-            return nanobind::none().release();
-        }
-        return result;
     }
 #if PY_VERSION_HEX < 0x03090000
     NB_TYPE_CASTER(type, io_name ("typing.Union[datetime.datetime, datetime.date, datetime.time]",

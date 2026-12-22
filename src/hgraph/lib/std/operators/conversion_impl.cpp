@@ -62,7 +62,7 @@ namespace hgraph::stdlib
 
         Value datetime_to_date_value_conversion(const ValueView &source)
         {
-            return Value{Date{std::chrono::floor<std::chrono::days>(source.checked_as<DateTime>())}};
+            return Value{date_of(source.checked_as<DateTime>())};
         }
 
         template <typename From, typename To>

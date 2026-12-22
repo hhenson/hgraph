@@ -139,6 +139,10 @@ namespace hgraph {
         return Time{std::chrono::duration_cast<std::chrono::microseconds>(when - day).count()};
     }
 
+    /** The calendar date of a ``DateTime``. Throws ``std::overflow_error`` outside
+        0001-01-01..9999-12-31, where ``std::chrono::year`` would wrap. */
+    [[nodiscard]] HGRAPH_EXPORT Date date_of(DateTime when);
+
     /** Render as ``HH:MM:SS[.ffffff]`` (the Python ``time`` string form). */
     HGRAPH_EXPORT std::ostream &operator<<(std::ostream &os, const Time &value);
 } // namespace hgraph

@@ -946,7 +946,7 @@ namespace hgraph::stdlib
 
         static void eval(In<"ts", TS<DateTime>> ts, Out<TS<Date>> out)
         {
-            out.set(Date{std::chrono::floor<std::chrono::days>(ts.value())});
+            out.set(date_of(ts.value()));
         }
     };
 

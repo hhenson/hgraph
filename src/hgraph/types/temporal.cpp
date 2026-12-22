@@ -758,15 +758,28 @@ namespace hgraph
                                        rhs.epoch_microseconds())};
     }
 
+    CivilDate civil_date_from_epoch_days(std::int64_t days)
+    {
+        if (days < first_civil_microsecond() / microseconds_per_day ||
+            days >= after_last_civil_microsecond() / microseconds_per_day)
+        {
+            throw std::overflow_error(
+                "civil date is outside 0001-01-01 through 9999-12-31");
+        }
+        return CivilDate{std::chrono::sys_days{std::chrono::days{days}}};
+    }
+
+    Date date_of(DateTime when)
+    {
+        return civil_date_from_epoch_days(
+            std::chrono::floor<std::chrono::days>(when).time_since_epoch().count());
+    }
+
     CivilDate checked_add_days(CivilDate value, std::int64_t days)
     {
         require_valid_date(value);
-        using namespace std::chrono;
-        const auto epoch_day = sys_days{value}.time_since_epoch().count();
-        const CivilDate result{
-            sys_days{std::chrono::days{add_int64(epoch_day, days)}}};
-        require_valid_date(result);
-        return result;
+        return civil_date_from_epoch_days(add_int64(
+            std::chrono::sys_days{value}.time_since_epoch().count(), days));
     }
 
     Duration checked_subtract(CivilDate lhs, CivilDate rhs)
@@ -1206,9 +1219,7 @@ namespace hgraph
         const auto count = value.time_since_epoch().count();
         const std::int64_t day_index =
             floor_div(count, microseconds_per_day);
-        const CivilDate date{
-            std::chrono::sys_days{std::chrono::days{day_index}}};
-        require_valid_date(date);
+        const CivilDate date = civil_date_from_epoch_days(day_index);
         const CivilTime time{
             count - day_index * microseconds_per_day};
         return format_civil_date(date) + "T" + format_civil_time(time) + "Z";

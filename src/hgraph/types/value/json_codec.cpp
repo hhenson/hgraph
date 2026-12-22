@@ -1087,7 +1087,7 @@ namespace hgraph
                     text));
             }
             const auto day = std::chrono::floor<std::chrono::days>(*value);
-            return CivilDate{std::chrono::sys_days{day.time_since_epoch()}};
+            return civil_date_from_epoch_days(day.time_since_epoch().count());
         }
 
         [[nodiscard]] CivilTime json_time(
@@ -1127,8 +1127,15 @@ namespace hgraph
             const auto m = parse_fixed_int(s, i, reader);
             expect_char(s, i, '-', reader);
             const auto d = parse_fixed_int(s, i, reader);
-            return Date{std::chrono::year{static_cast<int>(y)}, std::chrono::month{static_cast<unsigned>(m)},
-                        std::chrono::day{static_cast<unsigned>(d)}};
+            // Check the numbers first: ``std::chrono`` keeps only their low bits.
+            if (y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31)
+            {
+                reader.fail("invalid date fields");
+            }
+            const Date date{std::chrono::year{static_cast<int>(y)}, std::chrono::month{static_cast<unsigned>(m)},
+                            std::chrono::day{static_cast<unsigned>(d)}};
+            if (!date.ok()) { reader.fail("invalid date fields"); }
+            return date;
         }
 
         [[nodiscard]] std::int64_t parse_time_body_micros(std::string_view s, std::size_t &i, Reader &reader)

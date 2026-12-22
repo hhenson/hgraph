@@ -160,6 +160,34 @@ TEST_CASE("json: temporal version 2 scalar and range forms round-trip")
           "\"upper\": \"open\"}]");
 }
 
+TEST_CASE("json: civil dates in datetimes and ranges reject fields out of range")
+{
+    // Year 67562 and month or day 257 fit ``std::chrono`` types only by wrapping.
+    for (const std::string text : {"67562-01-01", "10000-01-01", "0000-12-31", "2026-257-01",
+                                   "2026-01-257", "2026-02-30", "99999999999999999999-01-01"})
+    {
+        INFO(text);
+        CHECK_THROWS_AS(from_json_string(scalar_descriptor<CivilDateTime>::value_meta(),
+                                         "\"" + text + "T00:00:00\""),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(from_json_string(scalar_descriptor<CivilDateRange>::value_meta(),
+                                         "{\"start\": \"" + text + "\", \"end\": null, "
+                                         "\"lower\": \"closed\", \"upper\": \"open\"}"),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(from_json_string(scalar_descriptor<InstantRange>::value_meta(),
+                                         "{\"start\": \"" + text + "T00:00:00Z\", \"end\": null, "
+                                         "\"lower\": \"closed\", \"upper\": \"open\"}"),
+                        std::invalid_argument);
+    }
+    for (const std::string text : {"0001-01-01", "2024-02-29", "9999-12-31"})
+    {
+        INFO(text);
+        CHECK(to_json_string(from_json_string(scalar_descriptor<CivilDateTime>::value_meta(),
+                                              "\"" + text + "T00:00:00\"").view()) ==
+              "\"" + text + "T00:00:00\"");
+    }
+}
+
 TEST_CASE("json: schema-directed temporal reads accept legacy version 1 text")
 {
     using namespace std::chrono;
@@ -172,6 +200,12 @@ TEST_CASE("json: schema-directed temporal reads accept legacy version 1 text")
     CHECK(instant.view().checked_as<DateTime>() == expected_instant);
     CHECK(to_json_string(instant.view()) ==
           "\"2024-06-13T10:15:30.000042Z\"");
+    CHECK_THROWS_AS(to_json_string(Value{Instant{Duration{2'069'883'590'400'000'000}}}.view()),
+                    std::overflow_error);
+    CHECK(from_json_string(scalar_descriptor<Date>::value_meta(), "\"0001-01-01\"")
+              .view().checked_as<Date>() == Date{year{1}, month{1}, day{1}});
+    CHECK_THROWS_AS(from_json_string(scalar_descriptor<Date>::value_meta(), "\"0000-12-31\""),
+                    std::overflow_error);
 
     const Value positive_duration = from_json_string(
         scalar_descriptor<TimeDelta>::value_meta(),
