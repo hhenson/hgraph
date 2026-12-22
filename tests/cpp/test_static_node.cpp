@@ -1349,3 +1349,92 @@ TEST_CASE("static node: stop makes dynamically activated passive inputs passive 
         graph.stop(t2);
     }
 }
+
+namespace
+{
+    struct SetAnyValueTwice
+    {
+        static constexpr auto name = "set_any_value_twice";
+        static void eval(In<"x", TS<Int>> x, Out<TS<AnyValue>> out)
+        {
+            out.set(Value{x.value()});
+            out.set(Value{Int{x.value() + 1}});
+        }
+    };
+
+    struct SetAnyValueViewTwice
+    {
+        static constexpr auto name = "set_any_value_view_twice";
+        static void eval(In<"x", TS<Int>> x, Out<TS<AnyValue>> out)
+        {
+            const Value first{x.value()};
+            const Value second{Int{x.value() + 1}};
+            out.set(first.view());
+            out.set(second.view());
+        }
+    };
+
+    struct TickSignalTwice
+    {
+        static constexpr auto name = "tick_signal_twice";
+        static void eval(In<"x", TS<Int>>, Out<SIGNAL> out)
+        {
+            out.tick();
+            out.tick();
+        }
+    };
+
+    struct TickThenApplySignal
+    {
+        static constexpr auto name = "tick_then_apply_signal";
+        static void eval(In<"x", TS<Int>>, Out<SIGNAL> out)
+        {
+            const Value value{true};
+            out.tick();
+            out.apply(value.view());
+        }
+    };
+
+    /** Counts its own evaluations, so a second tick in a cycle would show. */
+    template <typename TSchema> struct CountTicks
+    {
+        static constexpr auto name = "count_ticks";
+        static void eval(In<"ts", TSchema>, State<Int> count, Out<TS<Int>> out)
+        {
+            count.set(count.get() + 1);
+            out.set(count.get());
+        }
+    };
+
+    template <typename TNode, typename TSchema> struct CountNodeTicks
+    {
+        static constexpr auto name = "count_node_ticks";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            return wire<CountTicks<TSchema>>(w, wire<TNode>(w, x));
+        }
+    };
+
+    Value boxed_int(Int value)
+    {
+        Value boxed{ValuePlanFactory::instance().type_for(TypeRegistry::instance().any())};
+        boxed.as_any().begin_mutation().set(Value{value});
+        return boxed;
+    }
+}  // namespace
+
+TEST_CASE("static node: a second write in one evaluation replaces the first and ticks once", "[static_node]")
+{
+    using hgraph::testing::eval_node;
+    using hgraph::testing::values;
+
+    CHECK_OUTPUT(eval_node<SetAnyValueTwice>(values<Int>(1, 5)), values<Value>(boxed_int(2), boxed_int(6)));
+    CHECK_OUTPUT(eval_node<SetAnyValueViewTwice>(values<Int>(1, 5)), values<Value>(boxed_int(2), boxed_int(6)));
+    CHECK_OUTPUT(eval_node<TickSignalTwice>(values<Int>(1, 5)), values<bool>(true, true));
+    CHECK_OUTPUT(eval_node<TickThenApplySignal>(values<Int>(1, 5)), values<bool>(true, true));
+
+    CHECK_OUTPUT((eval_node<CountNodeTicks<SetAnyValueTwice, TS<AnyValue>>>(values<Int>(1, 5))), values<Int>(1, 2));
+    CHECK_OUTPUT((eval_node<CountNodeTicks<SetAnyValueViewTwice, TS<AnyValue>>>(values<Int>(1, 5))), values<Int>(1, 2));
+    CHECK_OUTPUT((eval_node<CountNodeTicks<TickSignalTwice, SIGNAL>>(values<Int>(1, 5))), values<Int>(1, 2));
+    CHECK_OUTPUT((eval_node<CountNodeTicks<TickThenApplySignal, SIGNAL>>(values<Int>(1, 5))), values<Int>(1, 2));
+}

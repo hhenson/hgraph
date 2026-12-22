@@ -961,10 +961,7 @@ namespace hgraph
             }
             Value held{mutation.value().binding()};
             change(held.view().as_optional().begin_mutation());
-            if (!mutation.move_value_from(std::move(held)))
-            {
-                throw std::logic_error("Out<TS<Optional<T>>>: failed to move the value into the output");
-            }
+            static_cast<void>(mutation.move_value_from(std::move(held)));
         }
     };
 
@@ -1004,10 +1001,7 @@ namespace hgraph
         void apply_box(Value boxed) const
         {
             auto mutation = TSOutputView::begin_mutation(evaluation_time());
-            if (!mutation.move_value_from(std::move(boxed)))
-            {
-                throw std::logic_error("Out<TS<AnyValue>>::set failed to move the boxed value");
-            }
+            static_cast<void>(mutation.move_value_from(std::move(boxed)));
         }
     };
 
@@ -1023,19 +1017,13 @@ namespace hgraph
         {
             Value value{true};
             auto  mutation = TSOutputView::begin_mutation(evaluation_time());
-            if (!mutation.move_value_from(std::move(value)))
-            {
-                throw std::logic_error("Out<SIGNAL>::tick failed to move the signal tick");
-            }
+            static_cast<void>(mutation.move_value_from(std::move(value)));
         }
 
         void apply(const ValueView &value) const
         {
             auto mutation = TSOutputView::begin_mutation(evaluation_time());
-            if (!mutation.copy_value_from(value))
-            {
-                throw std::logic_error("Out<SIGNAL>::apply failed to copy the signal tick");
-            }
+            static_cast<void>(mutation.copy_value_from(value));
         }
     };
 
