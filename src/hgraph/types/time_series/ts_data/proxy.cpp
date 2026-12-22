@@ -54,6 +54,7 @@ namespace hgraph
         enum class TSDProxyMapSurface
         {
             Live,
+            Valid,
             Added,
             Removed,
             Modified,
@@ -273,23 +274,30 @@ namespace hgraph
                 key_set_ts_ops.slot_capacity_impl             = &slot_capacity;
                 key_set_ts_ops.slot_occupied_impl             = &slot_occupied;
                 key_set_ts_ops.slot_live_impl                 = &slot_live;
-                key_set_ts_ops.slot_added_impl                = &slot_added;
-                key_set_ts_ops.slot_removed_impl              = &slot_removed;
-                key_set_ts_ops.next_added_slot_impl           = &next_added_slot;
-                key_set_ts_ops.next_removed_slot_impl         = &next_removed_slot;
+                key_set_ts_ops.slot_added_impl                = &membership_added;
+                key_set_ts_ops.slot_removed_impl              = &membership_removed;
+                key_set_ts_ops.next_added_slot_impl           = &next_membership_added;
+                key_set_ts_ops.next_removed_slot_impl         = &next_membership_removed;
                 key_set_ts_ops.key_at_slot_impl               = &key_at_slot;
                 key_set_ts_ops.contains_impl                  = &set_contains;
                 key_set_ts_ops.find_slot_impl                 = &find_slot;
                 key_set_ts_ops.find_stored_slot_impl          = &find_stored_slot;
                 key_set_ts_ops.make_values_range_impl         = &set_range<TSDProxySetSurface::Live>;
-                key_set_ts_ops.make_added_values_range_impl   = &set_range<TSDProxySetSurface::Added>;
-                key_set_ts_ops.make_removed_values_range_impl = &set_range<TSDProxySetSurface::Removed>;
+                key_set_ts_ops.make_added_values_range_impl   = &map_key_range<TSDProxyMapSurface::Added>;
+                key_set_ts_ops.make_removed_values_range_impl = &map_key_range<TSDProxyMapSurface::Removed>;
                 key_set_ts_ops.subscribe_slot_observer_impl   = &subscribe_slot_observer;
                 key_set_ts_ops.unsubscribe_slot_observer_impl = &unsubscribe_slot_observer;
 
                 dict_ops = TSDDataOps{};
                 TSSDataOps &dict_set = dict_ops;
                 dict_set = key_set_ts_ops;
+                // The dictionary's own added and removed keys are the publication ones.
+                dict_set.slot_added_impl                = &slot_added;
+                dict_set.slot_removed_impl              = &slot_removed;
+                dict_set.next_added_slot_impl           = &next_added_slot;
+                dict_set.next_removed_slot_impl         = &next_removed_slot;
+                dict_set.make_added_values_range_impl   = &set_range<TSDProxySetSurface::Added>;
+                dict_set.make_removed_values_range_impl = &set_range<TSDProxySetSurface::Removed>;
                 TSDataOps &dict_base = dict_ops;
                 dict_base.kind = TSTypeKind::TSD;
                 dict_base.current_delta_view_impl = [](const void *c, const void *m) {
@@ -322,14 +330,14 @@ namespace hgraph
                 dict_ops.next_membership_added_slot_impl = &next_membership_added;
                 dict_ops.next_membership_removed_slot_impl = &next_membership_removed;
                 dict_ops.make_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::Live>;
-                dict_ops.make_valid_keys_range_impl = &set_range<TSDProxySetSurface::Live>;
-                dict_ops.make_valid_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::Live>;
+                dict_ops.make_valid_keys_range_impl = &map_key_range<TSDProxyMapSurface::Valid>;
+                dict_ops.make_valid_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::Valid>;
                 dict_ops.make_modified_keys_range_impl = &map_key_range<TSDProxyMapSurface::ModifiedChildren>;
                 dict_ops.make_modified_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::ModifiedChildren>;
                 dict_ops.make_added_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::Added>;
                 dict_ops.make_removed_ts_values_range_impl = &ts_value_range<TSDProxyMapSurface::Removed>;
                 dict_ops.make_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::Live>;
-                dict_ops.make_valid_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::Live>;
+                dict_ops.make_valid_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::Valid>;
                 dict_ops.make_modified_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::ModifiedChildren>;
                 dict_ops.make_added_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::Added>;
                 dict_ops.make_removed_ts_kv_range_impl = &ts_kv_range<TSDProxyMapSurface::Removed>;
@@ -1125,11 +1133,16 @@ namespace hgraph
                 }
                 else if constexpr (Surface == TSDProxyMapSurface::Added)
                 {
-                    return source_dict(memory).slot_added(slot);
+                    return membership_added(context, memory, slot);
                 }
                 else if constexpr (Surface == TSDProxyMapSurface::Removed)
                 {
-                    return source_dict(memory).slot_removed(slot);
+                    return membership_removed(context, memory, slot);
+                }
+                else if constexpr (Surface == TSDProxyMapSurface::Valid)
+                {
+                    return source_dict(memory).slot_live(slot) && proxy_storage(memory).has_child(slot) &&
+                           ts_value_projector(context, memory, slot).has_current_value();
                 }
                 else
                 {
@@ -1145,8 +1158,8 @@ namespace hgraph
             [[nodiscard]] static std::size_t map_seek(const void *context, const void *memory, std::size_t first)
             {
                 const auto previous = first == 0 ? TS_DATA_NO_CHILD_ID : first - 1;
-                if constexpr (Surface == TSDProxyMapSurface::Added) { return next_added_slot(context, memory, previous); }
-                else if constexpr (Surface == TSDProxyMapSurface::Removed) { return next_removed_slot(context, memory, previous); }
+                if constexpr (Surface == TSDProxyMapSurface::Added) { return next_membership_added(context, memory, previous); }
+                else if constexpr (Surface == TSDProxyMapSurface::Removed) { return next_membership_removed(context, memory, previous); }
                 else if constexpr (Surface == TSDProxyMapSurface::Modified ||
                                    Surface == TSDProxyMapSurface::ModifiedChildren)
                 {
@@ -3042,6 +3055,17 @@ namespace hgraph
         }
 
         template <SetSurface Surface>
+        Range<ValueView> proxy_membership_keys(const void *context, const void *memory)
+        {
+            if constexpr (Surface == SetSurface::live) { return proxy_keys<SetSurface::live>(context, memory); }
+            else if constexpr (Surface == SetSurface::added)
+            {
+                return TSDProxyContext::map_key_range<TSDProxyMapSurface::Added>(context, memory);
+            }
+            else { return TSDProxyContext::map_key_range<TSDProxyMapSurface::Removed>(context, memory); }
+        }
+
+        template <SetSurface Surface>
         bool proxy_slot_in_set_surface(const void *context, const void *memory, std::size_t slot)
         {
             return TSDProxyContext::slot_in_set_surface<set_surface_of<Surface>()>(context, memory, slot);
@@ -3074,6 +3098,9 @@ namespace hgraph
         template Range<ValueView> proxy_keys<SetSurface::live>(const void *, const void *);
         template Range<ValueView> proxy_keys<SetSurface::added>(const void *, const void *);
         template Range<ValueView> proxy_keys<SetSurface::removed>(const void *, const void *);
+        template Range<ValueView> proxy_membership_keys<SetSurface::live>(const void *, const void *);
+        template Range<ValueView> proxy_membership_keys<SetSurface::added>(const void *, const void *);
+        template Range<ValueView> proxy_membership_keys<SetSurface::removed>(const void *, const void *);
         template bool proxy_slot_in_set_surface<SetSurface::live>(const void *, const void *, std::size_t);
         template bool proxy_slot_in_set_surface<SetSurface::added>(const void *, const void *, std::size_t);
         template bool proxy_slot_in_set_surface<SetSurface::removed>(const void *, const void *, std::size_t);
