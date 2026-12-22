@@ -22,6 +22,23 @@ namespace hgraph
          *  string. THE one escaper: the operator encoder shares it so the
          *  two paths cannot drift on which characters need escaping. */
         HGRAPH_EXPORT void append_escaped(std::string_view text, std::string &out);
+
+        /** A float that RFC 8259 has no number for, and the word for it. */
+        struct NonFiniteWord
+        {
+            std::string_view text;
+            double           value;
+        };
+
+        /** The word ``text`` starts with: ``NaN``, ``Infinity`` or
+         *  ``-Infinity``, as Python's ``json`` module writes and reads them.
+         *  Null for anything else. THE one list of words, shared by the codec
+         *  and the dynamic JSON tree. */
+        [[nodiscard]] HGRAPH_EXPORT const NonFiniteWord *non_finite_word_at(std::string_view text) noexcept;
+
+        /** Append ``value`` to ``out`` as a JSON number, or as its word when it
+         *  is not finite. THE one float writer. */
+        HGRAPH_EXPORT void append_float(double value, std::string &out);
     }  // namespace json_detail
 
     /**

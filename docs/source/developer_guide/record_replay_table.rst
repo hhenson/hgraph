@@ -269,6 +269,12 @@ Wire-format decisions (vs Python, recorded):
   ``read_key``, for ``Mapping`` values and for ``TSD`` in both modes. A key
   whose own form is a JSON string is written as it stands; any other form is
   escaped and quoted as a string.
+- A float that is not finite is written as ``NaN``, ``Infinity`` or
+  ``-Infinity``, and exactly those three words are read back, by ``from_json``
+  and by ``json_decode``. Python's ``json`` module does the same. They are not
+  in RFC 8259, so a strict JSON reader refuses such a text; ``null`` would lose
+  the value, and an error would stop a running graph.
+  ``json_detail::append_float`` and ``non_finite_word_at`` are the one rule.
 - **Delta mode serialises the canonical delta value** (``capture_delta``) —
   for ``TS`` scalars/compounds this equals the value form; for set/dict
   time-series the canonical delta shape is the wire form rather than

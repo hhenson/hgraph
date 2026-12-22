@@ -214,7 +214,10 @@ namespace hgraph::stdlib
           public:
             JsonValue() = default;
 
-            [[nodiscard]] static JsonValue parse(Str text);
+            /** Parse JSON text into a node. The node is lazy over the parsed
+                text, unless the text holds NaN or an infinity, which the parser
+                cannot represent: then it is the whole tree. */
+            [[nodiscard]] static Value decode(std::string_view text);
 
             [[nodiscard]] std::optional<JsonValue> child(Str key) const;
             [[nodiscard]] std::optional<JsonValue> child(Int index) const;
@@ -502,7 +505,7 @@ namespace hgraph::stdlib
 
         static Value parse_all(const Str &text)
         {
-            return json_tree::box(json_tree::lazy_value(json_tree::JsonValue::parse(text)));
+            return json_tree::JsonValue::decode(text);
         }
 
         static void eval(In<"ts", TS<Str>> ts, Out<TsVar<"O">> out)

@@ -2516,6 +2516,8 @@ Being a delta, an absent member is UNCHANGED rather than removed: a bare ``[..]`
 
 Each field of a ``TSB`` is read as a delta of its own type. A field that is absent or ``null`` is unchanged, and an unknown field is skipped. ``null`` for a ``TS[Optional[T]]`` field is that field's unset value.
 
+The words ``NaN``, ``Infinity`` and ``-Infinity`` are read as floats, as Python's ``json`` module reads them. No other spelling is.
+
 Python exposure: lazy native operator proxy.
 
 Parameters
@@ -3557,6 +3559,8 @@ Accepted native overloads
 
 Parse JSON text into hgraph's dynamic JSON-tree value.
 
+The words ``NaN``, ``Infinity`` and ``-Infinity`` are read as floats, as Python's ``json`` module reads them. No other spelling is.
+
 Python exposure: lazy native operator proxy.
 
 Parameters
@@ -3592,7 +3596,9 @@ Accepted native overloads
 ``json_encode``
 ---------------
 
-Encode a dynamic JSON-tree value as standards-compliant JSON text.
+Encode a dynamic JSON-tree value as JSON text.
+
+NaN and the infinities are written as ``NaN``, ``Infinity`` and ``-Infinity``, as Python's ``json`` module writes them. RFC 8259 has no such numbers, so a strict JSON reader refuses the text.
 
 Python exposure: lazy native operator proxy.
 
@@ -7637,6 +7643,8 @@ Accepted native overloads
 -----------
 
 Serialize each time-series tick as JSON text. Full-value mode encodes the current value; delta mode encodes the canonical per-tick delta used by record/replay and preserves removals explicitly. If the time series contains a window, delta mode wraps the event in a versioned object. Removed and replaced samples retain their original times.
+
+NaN and the infinities are written as ``NaN``, ``Infinity`` and ``-Infinity``, as Python's ``json`` module writes them. RFC 8259 has no such numbers, so a strict JSON reader refuses the text.
 
 Python exposure: lazy native operator proxy.
 

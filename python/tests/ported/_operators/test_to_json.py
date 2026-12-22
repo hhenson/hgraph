@@ -461,3 +461,21 @@ def test_from_json_reads_what_json_dumps_writes_for_an_emoji():
     assert text == '"\\ud83d\\ude00"'
     assert eval_node(from_json[TS[str]], [text]) == ["\U0001f600"]
     assert eval_node(from_json[TSD[str, TS[int]]], ["{" + text + ": 1}"]) == [{"\U0001f600": 1}]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_json_non_finite_floats_round_trip_as_python_writes_them(value):
+    def same(tp, tick):
+        (text,) = eval_node(to_json[tp], [tick])
+        assert text == json.dumps(tick)
+        assert repr(json.loads(text)) == repr(tick)
+        assert repr(eval_node(from_json[tp], [text])) == repr([tick])
+
+    same(TS[float], value)
+    same(TSD[str, TS[float]], {"a": value})
+    (text,) = eval_node(to_json[TS[tuple[float, ...]]], [(1.5, value)])
+    assert text == json.dumps([1.5, value])
+    assert repr(eval_node(from_json[TS[tuple[float, ...]]], [text])) == repr([(1.5, value)])
+    (text,) = eval_node(to_json[TSD[float, TS[int]]], [{value: 1}])
+    assert text == json.dumps({value: 1})
+    assert repr(eval_node(from_json[TSD[float, TS[int]]], [text])) == repr([{value: 1}])

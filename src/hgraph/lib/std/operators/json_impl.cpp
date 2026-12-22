@@ -18,6 +18,9 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 #include <ostream>
 #include <span>
 #include <stdexcept>
@@ -85,12 +88,16 @@ namespace hgraph::stdlib::json_tree
 
     struct JsonValue::Document
     {
-        explicit Document(Str text)
+        explicit Document(std::string_view text)
             : padded(text)
             , parser(std::make_unique<simdjson::dom::parser>())
+            , error(parser->parse(padded).get(root))
         {
-            auto parsed = parser->parse(padded);
-            if (auto error = parsed.get(root))
+        }
+
+        void require_parsed() const
+        {
+            if (error != simdjson::SUCCESS)
             {
                 throw std::invalid_argument(fmt::format("json_decode: {}", simdjson::error_message(error)));
             }
@@ -99,6 +106,7 @@ namespace hgraph::stdlib::json_tree
         simdjson::padded_string                padded;
         std::unique_ptr<simdjson::dom::parser> parser;
         simdjson::dom::element                 root;
+        simdjson::error_code                   error;
     };
 
     struct JsonValue::Access
@@ -217,7 +225,9 @@ namespace hgraph::stdlib::json_tree
                     }
                     else if (key_meta == scalar_descriptor<Float>::value_meta())
                     {
-                        key_text = Value{Str{fmt::format("{}", key.checked_as<Float>())}};
+                        std::string number;
+                        json_detail::append_float(key.checked_as<Float>(), number);
+                        key_text = Value{Str{std::move(number)}};
                     }
                     else if (key_meta == scalar_descriptor<Bool>::value_meta())
                     {
@@ -344,7 +354,7 @@ namespace hgraph::stdlib::json_tree
         }
         if (meta == scalar_descriptor<Float>::value_meta())
         {
-            out += fmt::format("{}", inner.checked_as<Float>());
+            json_detail::append_float(inner.checked_as<Float>(), out);
             return;
         }
         if (meta == scalar_descriptor<Str>::value_meta())
@@ -385,12 +395,63 @@ namespace hgraph::stdlib::json_tree
         throw std::invalid_argument("JSON tree: unsupported node content");
     }
 
-    [[nodiscard]] Value value_from_simdjson(simdjson::dom::element element)
+    /** JSON text that holds NaN or an infinity, in a form simdjson can parse:
+        ``null`` stands in for each word, and ``nulls`` says what every bare
+        ``null`` of the text stands for, in document order. simdjson still
+        judges the grammar, so a word is accepted exactly where a value is. */
+    struct NonFiniteText
+    {
+        explicit NonFiniteText(std::string_view source)
+        {
+            constexpr std::string_view null{"null"};
+            text.reserve(source.size() + null.size());
+            for (std::size_t pos = 0; pos < source.size();)
+            {
+                const std::string_view rest = source.substr(pos);
+                std::size_t            size = 1;
+                if (rest.front() == '"')
+                {
+                    while (size < rest.size() && rest[size] != '"') { size += rest[size] == '\\' ? 2 : 1; }
+                    size = std::min(size + 1, rest.size());
+                }
+                else if (const auto *word = json_detail::non_finite_word_at(rest))
+                {
+                    text += null;
+                    nulls.emplace_back(word->value);
+                    found = true;
+                    pos += word->text.size();
+                    continue;
+                }
+                else if (rest.starts_with(null))
+                {
+                    nulls.emplace_back(std::nullopt);
+                    size = null.size();
+                }
+                text += rest.substr(0, size);
+                pos += size;
+            }
+        }
+
+        /** The value of the next ``null`` of the document. */
+        [[nodiscard]] Value next()
+        {
+            const std::optional<double> value = nulls.at(position++);
+            return value ? Value{Float{*value}} : Value{};
+        }
+
+        std::string                        text;
+        std::vector<std::optional<double>> nulls;
+        std::size_t                        position{0};
+        bool                               found{false};
+    };
+
+    /** ``substituted`` is given when the element was parsed from its text. */
+    [[nodiscard]] Value value_from_simdjson(simdjson::dom::element element, NonFiniteText *substituted = nullptr)
     {
         switch (element.type())
         {
             case simdjson::dom::element_type::NULL_VALUE:
-                return box(Value{});
+                return box(substituted != nullptr ? substituted->next() : Value{});
             case simdjson::dom::element_type::BOOL:
                 return box(Value{Bool{static_cast<bool>(element)}});
             case simdjson::dom::element_type::INT64:
@@ -411,7 +472,7 @@ namespace hgraph::stdlib::json_tree
                 ListBuilder items{json_value_binding()};
                 for (simdjson::dom::element child : simdjson::dom::array(element))
                 {
-                    Value node = value_from_simdjson(child);
+                    Value node = value_from_simdjson(child, substituted);
                     items.push_back_copy(node.view().data());
                 }
                 return box(items.build());
@@ -423,7 +484,7 @@ namespace hgraph::stdlib::json_tree
                 for (simdjson::dom::key_value_pair field : simdjson::dom::object(element))
                 {
                     Value key{Str{std::string_view(field.key)}};
-                    Value node = value_from_simdjson(field.value);
+                    Value node = value_from_simdjson(field.value, substituted);
                     entries.set_item_copy(key.view().data(), node.view().data());
                 }
                 return box(entries.build());
@@ -451,7 +512,7 @@ namespace hgraph::stdlib::json_tree
                 out += fmt::format("{}", static_cast<std::uint64_t>(element));
                 return;
             case simdjson::dom::element_type::DOUBLE:
-                out += fmt::format("{}", static_cast<double>(element));
+                json_detail::append_float(static_cast<double>(element), out);
                 return;
             case simdjson::dom::element_type::STRING:
                 json_detail::append_escaped(std::string_view(element), out);
@@ -545,9 +606,23 @@ namespace hgraph::stdlib::json_tree
         return false;
     }
 
-    JsonValue JsonValue::parse(Str text)
+    Value JsonValue::decode(std::string_view text)
     {
-        return Access::make(std::make_shared<Document>(std::move(text)), std::string{});
+        auto document = std::make_shared<Document>(text);
+        if (document->error != simdjson::SUCCESS)
+        {
+            // simdjson has no NaN and no infinity. Only a text it refused pays
+            // for the search.
+            NonFiniteText substituted{text};
+            if (substituted.found)
+            {
+                const Document parsed{substituted.text};
+                parsed.require_parsed();
+                return value_from_simdjson(parsed.root, &substituted);
+            }
+        }
+        document->require_parsed();
+        return box(lazy_value(Access::make(std::move(document), std::string{})));
     }
 
     Value JsonValue::materialize() const

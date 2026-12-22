@@ -24,7 +24,9 @@
 #include <charconv>
 #include <chrono>
 #include <cctype>
+#include <cmath>
 #include <iterator>
+#include <limits>
 #include <locale>
 #include <memory>
 #include <mutex>
@@ -326,6 +328,29 @@ namespace hgraph
             out.push_back('"');
         }
 
+        namespace
+        {
+            constexpr NonFiniteWord not_a_number{"NaN", std::numeric_limits<double>::quiet_NaN()};
+            constexpr NonFiniteWord infinity{"Infinity", std::numeric_limits<double>::infinity()};
+            constexpr NonFiniteWord minus_infinity{"-Infinity", -std::numeric_limits<double>::infinity()};
+        }  // namespace
+
+        const NonFiniteWord *non_finite_word_at(std::string_view text) noexcept
+        {
+            for (const NonFiniteWord *word : {&not_a_number, &infinity, &minus_infinity})
+            {
+                if (text.starts_with(word->text)) { return word; }
+            }
+            return nullptr;
+        }
+
+        void append_float(double value, std::string &out)
+        {
+            if (std::isfinite(value)) { fmt::format_to(std::back_inserter(out), "{}", value); }
+            else if (std::isnan(value)) { out += not_a_number.text; }
+            else { out += (value > 0 ? infinity : minus_infinity).text; }
+        }
+
         void append_date(Date value, std::string &out)
         {
             fmt::format_to(std::back_inserter(out), "{:04}-{:02}-{:02}",
@@ -504,6 +529,16 @@ namespace hgraph
                 return text.substr(start, pos - start);
             }
 
+            /** The float a NaN or infinity word stands for, if one is next. */
+            [[nodiscard]] std::optional<double> consume_non_finite()
+            {
+                skip_ws();
+                const NonFiniteWord *word = non_finite_word_at(text.substr(pos));
+                if (word == nullptr) { return std::nullopt; }
+                pos += word->text.size();
+                return word->value;
+            }
+
             /** Skip one complete JSON value (for unknown bundle fields). */
             void skip_value()
             {
@@ -544,7 +579,9 @@ namespace hgraph
                     case 'n':
                         if (!consume_keyword("null")) { fail("bad literal"); }
                         return;
-                    default: (void)parse_number_token(); return;
+                    default:
+                        if (!consume_non_finite()) { (void)parse_number_token(); }
+                        return;
                 }
             }
         };
@@ -1468,7 +1505,7 @@ namespace hgraph
                     fmt::format_to(std::back_inserter(out), "{}", view.checked_as<Int>());
                     return;
                 case AtomicTag::Float:
-                    fmt::format_to(std::back_inserter(out), "{}", view.checked_as<Float>());
+                    json_detail::append_float(view.checked_as<Float>(), out);
                     return;
                 case AtomicTag::Str: json_detail::append_escaped(view.checked_as<Str>(), out); return;
                 case AtomicTag::Date: {
@@ -1783,6 +1820,10 @@ namespace hgraph
                         self, json_detail::parse_int_token(
                                   reader.parse_number_token(), reader));
                 case AtomicTag::Float:
+                    if (const auto value = reader.consume_non_finite())
+                    {
+                        return read_bound_atomic(self, Float{*value});
+                    }
                     return read_bound_atomic(
                         self, json_detail::parse_float_token(
                                   reader.parse_number_token(), reader));

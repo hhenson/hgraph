@@ -44,6 +44,10 @@ namespace hgraph::stdlib
         per-tick delta used by record/replay and preserves removals explicitly.
         If the time series contains a window, delta mode wraps the event in a
         versioned object. Removed and replaced samples retain their original times.
+
+        NaN and the infinities are written as ``NaN``, ``Infinity`` and
+        ``-Infinity``, as Python's ``json`` module writes them. RFC 8259 has no
+        such numbers, so a strict JSON reader refuses the text.
         @param ts Value or structure to encode.
         @param delta When true, encode only the current tick's canonical delta.
         @return JSON text for each source tick.
@@ -75,7 +79,11 @@ namespace hgraph::stdlib
     {
     };
 
-    /** Encode a dynamic JSON-tree value as standards-compliant JSON text.
+    /** Encode a dynamic JSON-tree value as JSON text.
+
+        NaN and the infinities are written as ``NaN``, ``Infinity`` and
+        ``-Infinity``, as Python's ``json`` module writes them. RFC 8259 has no
+        such numbers, so a strict JSON reader refuses the text.
         @param ts Dynamic JSON value.
         @param _tp The encoded scalar type, ``str`` or ``bytes``; a type argument
             (``json_encode(value, str)`` or ``json_encode[SCALAR: str](value)``),
@@ -91,6 +99,9 @@ namespace hgraph::stdlib
     };
 
     /** Parse JSON text into hgraph's dynamic JSON-tree value.
+
+        The words ``NaN``, ``Infinity`` and ``-Infinity`` are read as floats, as
+        Python's ``json`` module reads them. No other spelling is.
         @param ts JSON text.
         @return Dynamic JSON value preserving object, array, scalar, and null structure.
         @par Python example
@@ -162,6 +173,9 @@ namespace hgraph::stdlib
         Each field of a ``TSB`` is read as a delta of its own type. A field that
         is absent or ``null`` is unchanged, and an unknown field is skipped.
         ``null`` for a ``TS[Optional[T]]`` field is that field's unset value.
+
+        The words ``NaN``, ``Infinity`` and ``-Infinity`` are read as floats, as
+        Python's ``json`` module reads them. No other spelling is.
         @param ts JSON text.
         @return Parsed values in the selected output schema.
         @par Python example

@@ -18,6 +18,7 @@
 #include <chrono>
 #include <limits>
 #include <string>
+#include <string_view>
 
 // JSON serialization — step 1 of the record/replay/table design record: the
 // interned per-schema JsonConverter (serializer-ops pattern) plus the
@@ -727,4 +728,29 @@ TEMPLATE_TEST_CASE_SIG("json operators: a dictionary reads the object keys it wr
     check(TimeDelta{}, R"({"15000042us": 5})");
     // A key whose own form is an object holds quotes, which must be escaped.
     check(Period{}, R"({"{\"months\": 1, \"days\": 2}": 5})");
+}
+
+TEST_CASE("json operators: json_decode reads the NaN and infinity words json_encode writes")
+{
+    stdlib::register_standard_operators();
+    const auto same = [](std::string_view text) {
+        CAPTURE(text);
+        CHECK_OUTPUT(eval_node<JsonDynamicEncodeGraph>(values<Str>(Str{text})), values<Str>(Str{text}));
+    };
+    same("NaN");
+    same("Infinity");
+    same("-Infinity");
+    // A null keeps its own meaning beside a word, on either side of it.
+    same(R"([null, NaN, null, [Infinity, null], {"a": null, "b": -Infinity, "c": null}, 1, true])");
+    // The words inside strings and keys are text.
+    same(R"({"NaN": "NaN", "a\\\"": "\"Infinity, null", "null": NaN})");
+    same(R"(["NaN", "-Infinity", null])");
+
+    for (const std::string_view text : {"nan", "[inf]", "[-inf]", "[-NaN]", "[+Infinity]", "[--Infinity]", "[NaNx]",
+                                        "[NaN1]", "[1NaN]", "[NaNnull]", "[NaN NaN]", "{NaN: 1}", "NaN NaN", "[NaN",
+                                        "[NaN, \"open", "[NaN, \"open\\"})
+    {
+        CAPTURE(text);
+        CHECK_THROWS(eval_node<JsonDynamicEncodeGraph>(values<Str>(Str{text})));
+    }
 }

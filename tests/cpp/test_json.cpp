@@ -15,7 +15,10 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <string>
+#include <string_view>
 
 // JSON serialization — step 1 of the record/replay/table design record: the
 // interned per-schema JsonConverter (serializer-ops pattern) plus the
@@ -590,4 +593,48 @@ TEST_CASE("json: a surrogate pair is one character and half a pair is an error")
     const Value read = from_json_string(bundle, R"({"zzz": "\ud83d\ude00", "s": "\ud83d\ude00"})");
     CHECK(read.view().as_bundle().at("s").checked_as<Str>() == face);
     CHECK_THROWS_AS(from_json_string(bundle, R"({"zzz": "\ud83d", "s": "a"})"), std::invalid_argument);
+}
+
+TEST_CASE("json: NaN and the infinities are the three words Python's json uses")
+{
+    constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+    constexpr double inf = std::numeric_limits<double>::infinity();
+    CHECK(round_trip(Float{inf}) == "Infinity");
+    CHECK(round_trip(Float{-inf}) == "-Infinity");
+    CHECK(to_json_string(Value{Float{nan}}.view()) == "NaN");
+    CHECK(to_json_string(Value{Float{std::copysign(nan, -1.0)}}.view()) == "NaN");
+    CHECK(std::isnan(parse_json_value<Float>(" NaN ")));
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<Int>("int");
+    const auto *number = registry.register_scalar<Float>("float");
+    const auto same = [](const ValueTypeMetaData *meta, std::string_view text) {
+        CAPTURE(text);
+        CHECK(to_json_string(from_json_string(meta, text).view()) == text);
+        const auto  bound = bind_json_converter(meta);
+        std::string out;
+        bound.write(from_json_string(bound, text).view(), out);
+        CHECK(out == text);
+    };
+    same(registry.list(number), "[NaN, 1.5, -Infinity, Infinity]");
+    same(registry.un_named_bundle({{"a", number}, {"b", number}}), R"({"a": NaN, "b": -Infinity})");
+    for (const std::string_view key : {R"({"NaN": 1})", R"({"Infinity": 1})", R"({"-Infinity": 1})"})
+    {
+        same(registry.map(number, integer), key);
+    }
+
+    // In a field the schema does not have.
+    const auto *plain = registry.un_named_bundle({{"a", integer}});
+    CHECK(from_json_string(plain, R"({"z": [NaN, {"y": -Infinity}], "x": Infinity, "a": 1})")
+              .view().as_bundle().at("a").checked_as<Int>() == Int{1});
+
+    for (const std::string_view text : {"nan", "inf", "-inf", "infinity", "INFINITY", "NAN", "-NaN", "+Infinity",
+                                        "--Infinity", "- Infinity", "NaNx", "Infinity1", "1NaN", "Inf", "N"})
+    {
+        CAPTURE(text);
+        CHECK_THROWS_AS(parse_json_value<Float>(text), std::invalid_argument);
+        CHECK_THROWS_AS(from_json_string(plain, "{\"a\": 1, \"z\": " + std::string{text} + "}"), std::invalid_argument);
+    }
+    CHECK_THROWS_AS(parse_json_value<Int>("NaN"), std::invalid_argument);
+    CHECK_THROWS_AS(parse_json_value<Int>("Infinity"), std::invalid_argument);
 }
