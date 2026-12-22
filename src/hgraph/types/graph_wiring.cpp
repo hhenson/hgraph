@@ -893,6 +893,11 @@ void collect_output_reader(
     const WiringPortRef &source, bool python_reader,
     const std::unordered_set<const WiringInstance *> &owned,
     std::unordered_map<const WiringInstance *, OutputReaders> &readers) {
+  if (source.is_delayed_source()) {
+    collect_output_reader(resolve_delayed_source(source), python_reader, owned,
+                          readers);
+    return;
+  }
   if (source.is_peered_source()) {
     const WiringInstance *producer = source.peered_node();
     if (!owned.contains(producer) ||
