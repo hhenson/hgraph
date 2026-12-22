@@ -254,7 +254,10 @@ leaves out, and the member's tag is part of the node's key. A node that
 activates its own inputs in ``start`` must do so through
 ``activate_input_position`` (``merge``). ``dmap_`` and ``spawn_`` drop the tag
 from the inputs of their own node: it forwards every tick to its workers, so
-one that did not wake it would be lost. Marking every input passive throws
+one that did not wake it would be lost. The node that assembles a reference
+from the members of a structural argument (a ``REF`` input given a ``TSL`` or
+``TSB`` built in place) drops the tag of its members for the same reason
+(``active_usage``). Marking every input passive throws
 (the node could never fire). A node's delta reads cover one cycle, so a node
 that works from its inputs' changes misses what a passive input did in a cycle
 that did not run it. It must take that input's current value when the input may
