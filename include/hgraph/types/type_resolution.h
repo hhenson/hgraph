@@ -505,9 +505,7 @@ namespace hgraph
     {
         static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m)
         {
-            std::string origin{Namespace.sv()};
-            if (!origin.empty()) { origin += "::"; }
-            origin += LocalName.sv();
+            const std::string origin = qualified_bundle_name(Namespace.sv(), LocalName.sv());
             const auto name = concrete ? concrete->name() : std::string_view{};
             if (!concrete || concrete->try_value_kind() != ValueTypeKind::Bundle ||
                 (concrete->bundle_hierarchy != nullptr && concrete->bundle_hierarchy->ordinary_origin != nullptr) ||

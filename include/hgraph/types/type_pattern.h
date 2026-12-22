@@ -771,7 +771,7 @@ namespace hgraph
                 std::vector<ScalarPattern> arguments;
                 arguments.reserve(sizeof...(TArguments));
                 (arguments.push_back(to_scalar_pattern<TArguments>()), ...);
-                const std::string origin = std::string{Namespace.sv()} + "::" + std::string{LocalName.sv()};
+                const std::string origin = qualified_bundle_name(Namespace.sv(), LocalName.sv());
                 ScalarPattern pattern = ScalarPattern::bundle_generic("__bundle__" + origin, origin, std::move(arguments));
                 pattern.bundle_fields = {to_scalar_pattern<typename value_field_descriptor<TFields>::schema>()...};
                 pattern.bundle_parents = []<typename... Parents>(BundleParents<Parents...>) {

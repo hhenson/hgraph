@@ -87,16 +87,15 @@ namespace hgraph
 
 #undef HGRAPH_DEFINE_STANDARD_SCALAR_BINDING
 
+    std::string qualified_bundle_name(std::string_view bundle_namespace, std::string_view local_name)
+    {
+        if (local_name.empty()) { throw std::invalid_argument("bundle local name must not be empty"); }
+        if (bundle_namespace.empty()) { return std::string{local_name}; }
+        return std::string{bundle_namespace} + "::" + std::string{local_name};
+    }
+
     namespace
     {
-        [[nodiscard]] std::string qualified_bundle_name(std::string_view bundle_namespace,
-                                                        std::string_view local_name)
-        {
-            if (local_name.empty()) { throw std::invalid_argument("bundle local name must not be empty"); }
-            if (bundle_namespace.empty()) { return std::string{local_name}; }
-            return std::string{bundle_namespace} + "::" + std::string{local_name};
-        }
-
         constexpr ValueTypeFlags kCompositeSeedFlags = ValueTypeFlags::TriviallyConstructible |
                                                        ValueTypeFlags::TriviallyDestructible |
                                                        ValueTypeFlags::TriviallyCopyable | ValueTypeFlags::Hashable |
