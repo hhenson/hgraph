@@ -709,6 +709,16 @@ namespace
         }
     };
 
+    struct ScheduleFromStart
+    {
+        static constexpr auto name = "schedule_from_start";
+
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<TimeDelta>> delay, Port<TS<DateTime>> start)
+        {
+            return wire<stdlib::schedule, TS<Bool>>(w, delay, start, Bool{true}, Int{6});
+        }
+    };
+
     struct ScheduleWithClearableStart
     {
         static Port<TS<Bool>> compose(Wiring &w, Port<TS<TimeDelta>> delay, Port<TS<Int>> offset)
@@ -5327,6 +5337,29 @@ TEST_CASE("std operators: clearing the optional start preserves scheduled alarms
     CHECK(offsets(values<Int>(0, none, none, none, none, -1)) == original);
     CHECK(offsets(values<Int>(0, none, 2)) == std::vector<std::size_t>{7, 12, 17, 22});
     CHECK(offsets(values<Int>(0, none, -1, none, none, none, 6)) == std::vector<std::size_t>{5, 11, 16, 21, 26});
+}
+
+TEST_CASE("std operators: a new schedule delay replaces the pending alarm")
+{
+    stdlib::register_standard_operators();
+    using Offsets = std::vector<std::size_t>;
+    const auto offsets = [](const auto &ticks) {
+        Offsets result;
+        for (std::size_t i = 0; i < ticks.size(); ++i) { if (ticks[i]) { result.push_back(i); } }
+        return result;
+    };
+    const auto run = [&](std::vector<std::optional<TimeDelta>> delays, bool initial_delay = true) {
+        return offsets(eval_node<stdlib::schedule>(delays, Bool{initial_delay}, Int{6}));
+    };
+    CHECK(run(values<TimeDelta>(MIN_TD * 5, none, MIN_TD * 10)) == Offsets{12, 22, 32, 42, 52, 62});
+    CHECK(run(values<TimeDelta>(MIN_TD * 10, none, MIN_TD * 5)) == Offsets{7, 12, 17, 22, 27, 32});
+    // Two changes before the first alarm leave one chain.
+    CHECK(run(values<TimeDelta>(MIN_TD * 5, MIN_TD * 7, MIN_TD * 10)) == Offsets{12, 22, 32, 42, 52, 62});
+    CHECK(run(values<TimeDelta>(MIN_TD * 5, none, MIN_TD * 10), false) == Offsets{0, 2, 12, 22, 32, 42});
+    // Unchanged today: the change lands on the cycle the alarm is due.
+    CHECK(run(values<TimeDelta>(MIN_TD * 5, none, none, none, none, MIN_TD * 10)) == Offsets{15, 25, 35, 45, 55, 65});
+    CHECK(offsets(eval_node<ScheduleFromStart>(values<TimeDelta>(MIN_TD * 5, none, MIN_TD * 10),
+                                               values<DateTime>(MIN_ST))) == Offsets{10, 20, 30, 40, 50, 60});
 }
 
 TEST_CASE("std operators: schedule is bounded by executor end time")

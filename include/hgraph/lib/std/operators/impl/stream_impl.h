@@ -1555,7 +1555,8 @@ namespace hgraph::stdlib
             // A fresh start replaces the old grid, including an alarm due now.
             const bool scheduled = !start_modified && scheduler.is_scheduled_now();
             if (!start_modified && !delay.modified() && !scheduled) { return; }
-            if (start_modified) { scheduler.reset(); }
+            // The alarms are untagged: a new delay replaces the pending one too.
+            if (start_modified || delay.modified()) { scheduler.reset(); }
 
             if (start != nullptr && start->valid())
             {
