@@ -83,6 +83,18 @@ namespace
         }
     };
 
+    struct ToTslSizeVariableGraph
+    {
+        static constexpr auto name = "to_tsl_size_variable_graph";
+        static Port<TS<Int>>  compose(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b)
+        {
+            auto list = stdlib::to_tsl<TSL<TS<Int>, SIZE<"N">>>(w, a, b);
+            CHECK(list.erased().schema->fixed_size() == 2);
+            CHECK(list.erased().schema == stdlib::to_tsl<TSL<TS<Int>>>(w, a, b).erased().schema);
+            return wire<stdlib::sum_>(w, list).template as<TS<Int>>();
+        }
+    };
+
     struct ToTsbConstRecordGraph
     {
         static constexpr auto name = "to_tsb_const_record_graph";
@@ -672,6 +684,15 @@ TEST_CASE("stdlib::to_tsl wires const outputs into a fixed non-peered TSL")
         std::pair<std::size_t, Str>{1, Str{"b"}},
     });
     CHECK(out[0]->equals(expected));
+}
+
+TEST_CASE("stdlib::to_tsl takes its size from the inputs when the declared size is a variable")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    CHECK_OUTPUT(testing::eval_node<ToTslSizeVariableGraph>(testing::values<Int>(1, 2), testing::values<Int>(10)),
+                 testing::values<Int>(11, 12));
 }
 
 TEST_CASE("stdlib::to_tsl forwards sparse child deltas as inputs become valid")

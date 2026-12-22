@@ -192,6 +192,17 @@ namespace
         }
     };
 
+    struct RecoverReplacedInputsHarness
+    {
+        [[maybe_unused]] static constexpr auto name = "component_recover_replaced_inputs_harness";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> lhs, Port<TS<Int>> rhs, Scalar<"mode", Int> mode)
+        {
+            record_replay::scope ambient{static_cast<Mode>(mode.value()) | Mode::Recover};
+            return stdlib::component<SumGraph>(w, "calc", lhs, rhs);
+        }
+    };
+
     struct ClearOnNegative
     {
         static void eval(In<"command", TS<Int>> command, Out<TS<Int>> out, DateTime now)
@@ -509,6 +520,25 @@ TEST_CASE("component: no ambient mode wires plainly; active mode without an id t
 
     CHECK_OUTPUT(eval_node<PlainHarness>(values<Int>(2), values<Int>(3)), values<Int>(5));
     CHECK_THROWS_AS((void)eval_node<NoIdHarness>(values<Int>(1), values<Int>(1)), std::invalid_argument);
+}
+
+TEST_CASE("component: Recover is rejected with every mode that reads a recording back")
+{
+    stdlib::register_standard_operators();
+    GlobalContext context;
+    record_replay::set_config(
+        context.state().view(),
+        record_replay::RecordReplayConfig{.backend = std::string{record_replay::MEMORY}});
+    CHECK_OUTPUT(eval_node<RecordingHarness>(values<Int>(1, none, none, none, 5), values<Int>(2)),
+                 values<Int>(3, none, none, none, 7));
+
+    for (const Mode mode : {Mode::Replay, Mode::ReplayOutput, Mode::Compare, Mode::Compare | Mode::Record})
+    {
+        CAPTURE(static_cast<int>(mode));
+        CHECK_THROWS_WITH(
+            eval_node<RecoverReplacedInputsHarness>(values<Int>(), values<Int>(), static_cast<Int>(mode)),
+            Catch::Matchers::ContainsSubstring("cannot recover and replay at the same time"));
+    }
 }
 
 TEST_CASE("compare: a fresh memory compare run zeroes the published summary")

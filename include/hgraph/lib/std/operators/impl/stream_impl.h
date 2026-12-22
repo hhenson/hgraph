@@ -2,6 +2,7 @@
 #define HGRAPH_LIB_STD_OPERATORS_IMPL_STREAM_IMPL_H
 
 #include <hgraph/types/value/value_hash.h>
+#include <hgraph/lib/std/lifted_kernels.h>
 #include <hgraph/lib/std/operators/stream.h>
 #include <hgraph/types/operator_type_resolution.h>
 #include <hgraph/lib/std/operators/arithmetic.h>    // sub_ / div_ (rolling_average)
@@ -267,7 +268,7 @@ namespace hgraph::stdlib
                     times.reserve(window.size());
                     for (std::size_t i = 0; i < window.size(); ++i)
                     {
-                        values.push_back(Value{std::abs(window.at(i).checked_as<T>())});
+                        values.push_back(Value{lifted_kernel_detail::wrapping_abs(window.at(i).checked_as<T>())});
                         times.push_back(window.time_at(i));
                     }
                     mutation.replace_samples(values.build().view(), times);
@@ -276,7 +277,7 @@ namespace hgraph::stdlib
 
                 const auto arrival = window.delta_value(now);
                 Value added;
-                if (arrival.has_value()) { added = Value{std::abs(arrival.checked_as<T>())}; }
+                if (arrival.has_value()) { added = Value{lifted_kernel_detail::wrapping_abs(arrival.checked_as<T>())}; }
                 const auto removals = window.removed_values(now);
                 // The common append needs no transient delta materialization. A
                 // delayed input may still retain a sample past its local deadline.
@@ -303,7 +304,7 @@ namespace hgraph::stdlib
                 for (const auto value : removals)
                 {
                     BundleBuilder sample{sample_type};
-                    sample.set("value", Value{std::abs(value.checked_as<T>())});
+                    sample.set("value", Value{lifted_kernel_detail::wrapping_abs(value.checked_as<T>())});
                     sample.set("time", Value{*time});
                     removed.push_back(sample.build());
                     ++time;
@@ -495,15 +496,18 @@ namespace hgraph::stdlib
                     T total{};
                     if (seeded)
                     {
-                        total = erased.value().checked_as<T>();
-                        total += arrival.checked_as<T>();
-                        if (evicted) { total -= window.removed_value(now).checked_as<T>(); }
+                        total = lifted_kernel_detail::wrapping_add(erased.value().checked_as<T>(), arrival.checked_as<T>());
+                        if (evicted)
+                        {
+                            total = lifted_kernel_detail::wrapping_subtract(total,
+                                                                            window.removed_value(now).checked_as<T>());
+                        }
                     }
                     else
                     {
                         for (std::size_t index = 0; index < size; ++index)
                         {
-                            total += window.at(index).checked_as<T>();
+                            total = lifted_kernel_detail::wrapping_add(total, window.at(index).checked_as<T>());
                         }
                     }
                     auto mutation = output.begin_mutation(now);

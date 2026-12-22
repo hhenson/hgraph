@@ -323,12 +323,20 @@ namespace hgraph::stdlib
                 const Int exponent = rhs.value();
                 if (exponent < 0)
                 {
-                    if (base == 0 && on_zero.value() == DivideByZero::NoTick) { return; }
-                    if (base == 0)
+                    if (base != 0)
                     {
-                        throw std::domain_error("pow_: zero cannot be raised to a negative power");
+                        throw std::domain_error("pow_: negative exponent cannot produce an integer result");
                     }
-                    throw std::domain_error("pow_: negative exponent cannot produce an integer result");
+                    switch (on_zero.value())
+                    {
+                        case DivideByZero::Zero: out.set(Int{0}); return;
+                        case DivideByZero::One: out.set(Int{1}); return;
+                        case DivideByZero::NoTick: return;
+                        case DivideByZero::Error:
+                        case DivideByZero::Nan:
+                        case DivideByZero::Inf:
+                        default: throw std::domain_error("pow_: zero cannot be raised to a negative power");
+                    }
                 }
                 out.set(lifted_kernel_detail::integer_power(base, exponent));
             }
@@ -402,7 +410,7 @@ namespace hgraph::stdlib
             static void eval(In<"ts", TS<T>> ts, Out<TS<T>> out)
             {
                 const T prior = out.valid() ? out.value().template checked_as<T>() : T{};
-                out.set(prior + ts.value());
+                out.set(lifted_kernel_detail::wrapping_add(prior, ts.value()));
             }
         };
 
@@ -421,7 +429,7 @@ namespace hgraph::stdlib
                 }
                 if (!ts.modified()) { return; }
                 const T prior = out.valid() ? out.value().template checked_as<T>() : T{};
-                out.set(prior + ts.value());
+                out.set(lifted_kernel_detail::wrapping_add(prior, ts.value()));
             }
         };
 
@@ -1113,7 +1121,7 @@ namespace hgraph::stdlib
                 numeric_container_stats stats;
                 for_each_container_element<Kind>(container, [&](const ValueView &item) {
                     const Element value = item.checked_as<Element>();
-                    if constexpr (Agg == ContainerAgg::Sum) { stats.sum += value; }
+                    if constexpr (Agg == ContainerAgg::Sum) { stats.sum = lifted_kernel_detail::wrapping_add(stats.sum, value); }
                     else if constexpr (Agg == ContainerAgg::Mean)
                     {
                         stats.mean_sum += numeric_as_float(value);

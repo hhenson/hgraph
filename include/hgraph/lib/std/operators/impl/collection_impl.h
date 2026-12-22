@@ -591,7 +591,7 @@ namespace hgraph::stdlib
             static void eval(In<"ts", TSS<T>> ts, Out<TS<T>> out)
             {
                 T total{};
-                for (const T &key : ts.values()) { total += key; }
+                for (const T &key : ts.values()) { total = lifted_kernel_detail::wrapping_add(total, key); }
                 out.set(total);
             }
         };
@@ -625,7 +625,7 @@ namespace hgraph::stdlib
                 for (std::size_t i = 0; i < ts.size(); ++i)
                 {
                     auto child = ts[i];
-                    if (child.valid()) { total += child.value(); }
+                    if (child.valid()) { total = lifted_kernel_detail::wrapping_add(total, child.value()); }
                 }
                 out.set(total);
             }
@@ -791,7 +791,10 @@ namespace hgraph::stdlib
             static void eval(In<"ts", TSD<ScalarVar<"K">, TS<T>>> ts, Out<TS<T>> out)
             {
                 T total{};
-                for (const auto child : ts.valid_values()) { total += child.value(); }
+                for (const auto child : ts.valid_values())
+                {
+                    total = lifted_kernel_detail::wrapping_add(total, child.value());
+                }
                 out.set(total);
             }
         };
@@ -4746,7 +4749,7 @@ namespace hgraph::stdlib
                 {
                     auto child = bundle.indexed_child_at(index);
                     if (!child.valid()) { continue; }
-                    total += child.value().checked_as<T>();
+                    total = lifted_kernel_detail::wrapping_add(total, child.value().checked_as<T>());
                     ++valid_count;
                 }
                 if (valid_count == 0) { return; }

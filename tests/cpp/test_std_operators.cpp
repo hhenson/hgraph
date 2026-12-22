@@ -3712,6 +3712,33 @@ namespace
         }
     };
 
+    /** The same window over the magnitudes of the samples. */
+    struct SumOfAbsoluteTickWindow
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> ts)
+        {
+            auto window = wire<stdlib::to_window>(w, ts, Int{2}, Int{2});
+            return wire<stdlib::sum_>(w, wire<stdlib::abs_>(w, window)).as<TS<Int>>();
+        }
+    };
+
+    struct RunningSumWithReset
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> ts, Port<TS<Bool>> reset)
+        {
+            return wire<stdlib::sum_>(w, ts, arg<"reset">(reset)).as<TS<Int>>();
+        }
+    };
+
+    struct SumOfIntPair
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b)
+        {
+            using Pair = TSB<"SumOfIntPairBundle", Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
+            return wire<stdlib::sum_>(w, stdlib::to_tsb<Pair>(w, a, b)).as<TS<Int>>();
+        }
+    };
+
     /** The guard: mean over the same window still waits. */
     struct MeanOverMinWindowGraph
     {
@@ -4396,8 +4423,55 @@ TEST_CASE("std operators: pow_ takes divide-by-zero policy for zero raised to a 
     CHECK_OUTPUT(eval_node<stdlib::pow_>(values<Float>(0.0), values<Int>(-1), DBZ::Zero), values<Float>(0.0));
     CHECK_OUTPUT(eval_node<stdlib::pow_>(values<Float>(0.0), values<Int>(-1), DBZ::One), values<Float>(1.0));
     CHECK_OUTPUT(eval_node<stdlib::pow_>(values<Int>(0), values<Int>(-1), DBZ::NoTick), values<Int>(none));
+    CHECK_OUTPUT(eval_node<stdlib::pow_>(values<Int>(0, 2), values<Int>(-1, 3), DBZ::Zero), values<Int>(0, 8));
+    CHECK_OUTPUT(eval_node<stdlib::pow_>(values<Int>(0, 2), values<Int>(-1, 3), DBZ::One), values<Int>(1, 8));
+    // An integer result has no NaN or infinity, and a base other than zero is no division by zero.
+    for (const DBZ policy : {DBZ::Error, DBZ::Nan, DBZ::Inf})
+    {
+        REQUIRE_THROWS(eval_node<stdlib::pow_>(values<Int>(0), values<Int>(-1), policy));
+    }
+    for (const DBZ policy : {DBZ::Zero, DBZ::One})
+    {
+        REQUIRE_THROWS(eval_node<stdlib::pow_>(values<Int>(2), values<Int>(-1), policy));
+    }
     REQUIRE_THROWS(eval_node<stdlib::pow_>(values<Float>(0.0), values<Int>(-1)));
     REQUIRE_THROWS(eval_node<stdlib::pow_>(values<Int>(2), values<Int>(-1)));
+}
+
+TEST_CASE("std operators: integer arithmetic and sums wrap at the 64-bit limits")
+{
+    // A signed overflow is undefined in C++, so run this under
+    // -fsanitize=signed-integer-overflow to see one: the wrapped results alone
+    // do not show it.
+    constexpr Int low  = std::numeric_limits<Int>::min();
+    constexpr Int high = std::numeric_limits<Int>::max();
+    stdlib::register_standard_operators();
+
+    CHECK_OUTPUT(eval_node<stdlib::add_>(values<Int>(high, low), values<Int>(1, -1)), values<Int>(low, high));
+    CHECK_OUTPUT(eval_node<stdlib::sub_>(values<Int>(low, high), values<Int>(1, -1)), values<Int>(high, low));
+    CHECK_OUTPUT(eval_node<stdlib::mul_>(values<Int>(high, low), values<Int>(2, -1)), values<Int>(-2, low));
+    CHECK_OUTPUT(eval_node<stdlib::neg_>(values<Int>(low, high)), values<Int>(low, -high));
+    CHECK_OUTPUT(eval_node<stdlib::abs_>(values<Int>(low, -high)), values<Int>(low, high));
+
+    CHECK_OUTPUT(eval_node<stdlib::sum_>(values<Int>(high, 1, 1)), values<Int>(high, low, low + 1));
+    CHECK_OUTPUT((eval_node<RunningSumWithReset>(values<Int>(high, 1), values<Bool>(none, none))),
+                 values<Int>(high, low));
+    CHECK_OUTPUT((eval_node<stdlib::sum_, TS<HomogeneousTuple<Int>>>(
+                     values<Value>(stdlib::make_list<Int>({high, Int{1}})))),
+                 values<Int>(low));
+    CHECK_OUTPUT((eval_node<stdlib::sum_, TSS<Int>>(values<Value>(set_delta<Int>({high, Int{1}}, {})))),
+                 values<Int>(low));
+    CHECK_OUTPUT((eval_node<stdlib::sum_, TSL<TS<Int>, 2>>(values<Value>(list_delta<TS<Int>>({{0, high}, {1, 1}})))),
+                 values<Int>(low));
+    CHECK_OUTPUT((eval_node<stdlib::sum_, TSD<Str, TS<Int>>>(
+                     values<Value>(dict_delta<Str, TS<Int>>({{"a", high}, {"b", 1}})))),
+                 values<Int>(low));
+    CHECK_OUTPUT(eval_node<SumOfIntPair>(values<Int>(high), values<Int>(1)), values<Int>(low));
+
+    // A window sums afresh, then rolls by adding the arrival and removing the
+    // departure: the total wraps out of range and back.
+    CHECK_OUTPUT(eval_node<SumOverMinWindowGraph>(values<Int>(high, 1, 2, 3)), values<Int>(high, low, 3, 5));
+    CHECK_OUTPUT(eval_node<SumOfAbsoluteTickWindow>(values<Int>(low, 1)), values<Int>(low, low + 1));
 }
 
 TEST_CASE("std operators: unary numeric operators support neg pos abs sign and ln")

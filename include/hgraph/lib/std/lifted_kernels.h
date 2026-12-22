@@ -177,6 +177,66 @@ namespace hgraph::stdlib
             return floor_divmod_float(lhs, rhs).second;
         }
 
+        /** Integer add, subtract, multiply, negate and absolute value wrap.
+
+            C++ leaves the overflow of a signed type undefined, so an integer
+            result is computed in the unsigned type of the same width, where
+            wrapping is the stated behaviour. Other types, and unsigned ones,
+            use their own operators. */
+        template <typename T>
+        inline constexpr bool signed_integer_v = std::is_integral_v<T> && std::is_signed_v<T>;
+
+        template <typename L, typename R>
+        [[nodiscard]] constexpr add_result_t<L, R> wrapping_add(const L &lhs, const R &rhs)
+        {
+            using Result = add_result_t<L, R>;
+            if constexpr (signed_integer_v<Result>)
+            {
+                using Unsigned = std::make_unsigned_t<Result>;
+                return static_cast<Result>(static_cast<Unsigned>(lhs) + static_cast<Unsigned>(rhs));
+            }
+            else { return lhs + rhs; }
+        }
+
+        template <typename L, typename R>
+        [[nodiscard]] constexpr sub_result_t<L, R> wrapping_subtract(const L &lhs, const R &rhs)
+        {
+            using Result = sub_result_t<L, R>;
+            if constexpr (signed_integer_v<Result>)
+            {
+                using Unsigned = std::make_unsigned_t<Result>;
+                return static_cast<Result>(static_cast<Unsigned>(lhs) - static_cast<Unsigned>(rhs));
+            }
+            else { return lhs - rhs; }
+        }
+
+        template <typename L, typename R>
+        [[nodiscard]] constexpr mul_result_t<L, R> wrapping_multiply(const L &lhs, const R &rhs)
+        {
+            using Result = mul_result_t<L, R>;
+            if constexpr (signed_integer_v<Result>)
+            {
+                using Unsigned = std::make_unsigned_t<Result>;
+                return static_cast<Result>(static_cast<Unsigned>(lhs) * static_cast<Unsigned>(rhs));
+            }
+            else { return lhs * rhs; }
+        }
+
+        template <typename T>
+        [[nodiscard]] constexpr T wrapping_negate(const T &value)
+        {
+            if constexpr (signed_integer_v<T>) { return static_cast<T>(wrapping_subtract(T{0}, value)); }
+            else { return static_cast<T>(-value); }
+        }
+
+        /** The least integer has no positive twin, so it is its own magnitude. */
+        template <typename T>
+        [[nodiscard]] constexpr T wrapping_abs(const T &value)
+        {
+            if constexpr (signed_integer_v<T>) { return value < T{0} ? wrapping_negate(value) : value; }
+            else { return static_cast<T>(std::abs(value)); }
+        }
+
         /** Shift semantics at and past the integer width.
 
             Python's ints are arbitrary precision; ours are 64-bit. Where the
@@ -253,7 +313,10 @@ namespace hgraph::stdlib
             return O{};
         }
 
-        [[nodiscard]] static O apply(const L &lhs, const R &rhs) { return static_cast<O>(lhs + rhs); }
+        [[nodiscard]] static constexpr O apply(const L &lhs, const R &rhs)
+        {
+            return static_cast<O>(lifted_kernel_detail::wrapping_add(lhs, rhs));
+        }
     };
 
     template <typename L, typename R = L, typename O = lifted_kernel_detail::sub_result_t<L, R>>
@@ -262,7 +325,10 @@ namespace hgraph::stdlib
         static constexpr const char *name = "scalar_sub";
         static constexpr std::array<std::string_view, 2> parameter_names{"lhs", "rhs"};
 
-        [[nodiscard]] static O apply(const L &lhs, const R &rhs) { return static_cast<O>(lhs - rhs); }
+        [[nodiscard]] static constexpr O apply(const L &lhs, const R &rhs)
+        {
+            return static_cast<O>(lifted_kernel_detail::wrapping_subtract(lhs, rhs));
+        }
     };
 
     template <typename L, typename R = L, typename O = lifted_kernel_detail::mul_result_t<L, R>>
@@ -279,7 +345,10 @@ namespace hgraph::stdlib
             return O{1};
         }
 
-        [[nodiscard]] static O apply(const L &lhs, const R &rhs) { return static_cast<O>(lhs * rhs); }
+        [[nodiscard]] static constexpr O apply(const L &lhs, const R &rhs)
+        {
+            return static_cast<O>(lifted_kernel_detail::wrapping_multiply(lhs, rhs));
+        }
     };
 
     template <typename L, typename R = L, typename O = lifted_kernel_detail::mul_result_t<L, R>>
@@ -377,7 +446,7 @@ namespace hgraph::stdlib
         static constexpr const char *name = "scalar_neg";
         static constexpr std::array<std::string_view, 1> parameter_names{"ts"};
 
-        [[nodiscard]] static T apply(const T &ts) { return static_cast<T>(-ts); }
+        [[nodiscard]] static constexpr T apply(const T &ts) { return lifted_kernel_detail::wrapping_negate(ts); }
     };
 
     template <typename T>
@@ -395,7 +464,7 @@ namespace hgraph::stdlib
         static constexpr const char *name = "scalar_abs";
         static constexpr std::array<std::string_view, 1> parameter_names{"ts"};
 
-        [[nodiscard]] static T apply(const T &ts) { return static_cast<T>(std::abs(ts)); }
+        [[nodiscard]] static constexpr T apply(const T &ts) { return lifted_kernel_detail::wrapping_abs(ts); }
     };
 
     template <typename T>

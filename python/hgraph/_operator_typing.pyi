@@ -91,7 +91,7 @@ class _add__Operator(_Protocol):
        Policy used when adding a calendar period to a date whose day does not exist in the target month. Optional in overloads that show ``= ...``.
 
     ``__strict__`` : scalar; ``bool``
-       When true, wait until both operands are valid. Non-strict overloads may forward the valid operand when the other is absent. Optional in overloads that show ``= ...``.
+       Accepted by the tuple overload only. When true, the default, wait until both tuples are valid; when false, forward the valid one while the other is absent. Optional in overloads that show ``= ...``.
 
     Returns
     ~~~~~~~
@@ -4832,7 +4832,7 @@ class _month_of_year_Operator(_Protocol):
 month_of_year: _month_of_year_Operator
 
 class _mul__Operator(_Protocol):
-    """Multiply two values, including numeric promotion and collection broadcasting. Python's ``lhs * rhs`` syntax uses the normal strict overload. Call ``mul_`` directly to select non-strict validity behaviour where it is supported.
+    """Multiply two values, including numeric promotion and collection broadcasting. Python's ``lhs * rhs`` syntax wires this operator.
 
     Parameters
     ~~~~~~~~~~
@@ -4856,7 +4856,7 @@ class _mul__Operator(_Protocol):
 
     .. code-block:: python
 
-       scaled = hg.mul_(price, quantity, __strict__=True)
+       scaled = price * quantity  # equivalent to hg.mul_(price, quantity)
 
     Accepted native overloads:
 
@@ -5334,7 +5334,7 @@ class _pow__Operator(_Protocol):
        Exponent.
 
     ``divide_by_zero`` : scalar; ``DivideByZero``
-       Policy used by overloads where a negative exponent would divide by a zero base.
+       Policy used when a zero base has a negative exponent. An integer result has no NaN or infinity, so those two raise.
 
     Returns
     ~~~~~~~
