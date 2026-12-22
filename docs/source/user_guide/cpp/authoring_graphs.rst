@@ -1307,8 +1307,10 @@ install: ``lower`` is core stdlib over the core ``Frame`` value kind.
 Input frames follow the graph's time-series ``Port`` parameter order. Scalar
 ``TS<T>`` uses ``date`` and ``value`` columns by default; ``TSD<K, TS<T>>``
 also uses ``key``; a ``TSB`` uses its field names. The same structural rules
-are used for the output. Standard operators must be registered before wiring,
-as for any other stdlib graph:
+are used for the output. Where a ``TSD<K, TS<T>>`` input frame has no column of
+the value name, or that name is the key column's, its first column that is
+neither the date nor the key is read. Standard operators must be registered
+before wiring, as for any other stdlib graph:
 
 .. code-block:: cpp
 

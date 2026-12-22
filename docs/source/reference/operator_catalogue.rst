@@ -2434,7 +2434,7 @@ are fixed when the graph is built.
    Key column used by keyed output schemas. Optional in overloads that show ``= ...``.
 
 ``value_col`` : scalar; ``str``
-   Value column used by scalar output schemas. Optional in overloads that show ``= ...``.
+   Value column used by scalar output schemas, and by keyed output with one scalar per key. If the frame has no column of this name, or it is the key column, that keyed output reads the first column that is neither ``dt_col`` nor ``key_col``. Optional in overloads that show ``= ...``.
 
 ``offset`` : scalar; ``timedelta``
    Duration added to every replay timestamp. Optional in overloads that show ``= ...``.
@@ -2482,7 +2482,7 @@ are fixed when the graph is built.
    Key column used by keyed output schemas. Optional in overloads that show ``= ...``.
 
 ``value_col`` : scalar; ``str``
-   Value column used by scalar output schemas. Optional in overloads that show ``= ...``.
+   Value column used by scalar output schemas, and by keyed output with one scalar per key. If the frame has no column of this name, or it is the key column, that keyed output reads the first column that is neither ``dt_col`` nor ``key_col``. Optional in overloads that show ``= ...``.
 
 ``offset`` : scalar; ``timedelta``
    Duration added to every replay timestamp. Optional in overloads that show ``= ...``.

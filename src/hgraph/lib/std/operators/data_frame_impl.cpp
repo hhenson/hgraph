@@ -258,17 +258,19 @@ namespace hgraph::stdlib
                     }
                     else if (child->kind == TSTypeKind::TS)
                     {
-                        // The value column is "the remaining column" (the
-                        // upstream k_v rule): first frame column that is
-                        // neither the date nor the key column.
+                        // The column ``value_col`` names. A frame without it
+                        // is read by the upstream k_v rule: the first column
+                        // that is neither the date nor the key. So is a frame
+                        // whose key column has that name: the default "value"
+                        // must not give the keys as values.
                         std::string column{value_col};
-                        for (const auto &name : frame_column_names(frame))
+                        const auto  names = frame_column_names(frame);
+                        if (column == plan->key_col || std::ranges::find(names, column) == names.end())
                         {
-                            if (name != plan->dt_col && name != plan->key_col)
-                            {
-                                column = name;
-                                break;
-                            }
+                            const auto remaining = std::ranges::find_if(names, [&](const auto &name) {
+                                return name != plan->dt_col && name != plan->key_col;
+                            });
+                            if (remaining != names.end()) { column = *remaining; }
                         }
                         plan->fields.push_back(FieldRead{std::move(column), child->value_schema, 0});
                     }

@@ -393,6 +393,32 @@ namespace
         }
     };
 
+    /** One row at MIN_ST: "date", then the Int columns given, in order. */
+    [[nodiscard]] Frame int_columns_frame(const std::vector<std::pair<std::string, Int>> &columns)
+    {
+        const Frame                                 dates = scalar_batch({MIN_ST}, {0});
+        arrow::FieldVector                          fields{dates.table->schema()->field(0)};
+        std::vector<std::shared_ptr<arrow::Array>> arrays{dates.table->column(0)->chunk(0)};
+        for (const auto &[name, value] : columns)
+        {
+            fields.push_back(arrow::field(name, arrow::int64()));
+            arrays.push_back(int_series({value}).array);
+        }
+        return Frame{arrow::Table::Make(arrow::schema(std::move(fields)), arrays)};
+    }
+
+    struct KeyedFromDataFrameBatchesGraph
+    {
+        static constexpr auto name = "keyed_from_data_frame_batches_graph";
+
+        static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TS<Frame>> frames, Scalar<"key_col", Str> key_col,
+                                               Scalar<"value_col", Str> value_col)
+        {
+            return wire<stdlib::from_data_frame_batches, TSD<Int, TS<Int>>>(
+                w, frames, Str{"date"}, key_col.value(), value_col.value(), TimeDelta{});
+        }
+    };
+
     struct SortFrameGraph
     {
         static constexpr auto name = "sort_frame_graph";
@@ -1325,6 +1351,28 @@ TEST_CASE("data frame operators: from_data_frame preserves shaped array bindings
     REQUIRE(matrix[0]->as_list().size() == 2);
     CHECK(matrix[0]->as_list().at(0).as_list().at(0).checked_as<Int>() == Int{1});
     CHECK(matrix[0]->as_list().at(1).as_list().at(1).checked_as<Int>() == Int{4});
+}
+
+TEST_CASE("data frame operators: a keyed from_data_frame reads the column value_col names (hgraph#2453)")
+{
+    stdlib::register_standard_operators();
+    const auto check = [](const Frame &input, const char *value_col, Int expected, const char *key_col = "key") {
+        CAPTURE(value_col, key_col);
+        const auto output = values<Value>(dict_delta<Int, TS<Int>>({{Int{1}, expected}}));
+        CHECK_OUTPUT((eval_node<stdlib::from_data_frame, TSD<Int, TS<Int>>>(
+                         input, Str{"date"}, Str{key_col}, Str{value_col}, TimeDelta{})),
+                     output);
+        CHECK_OUTPUT(eval_node<KeyedFromDataFrameBatchesGraph>(values<Frame>(input), Str{key_col}, Str{value_col}),
+                     output);
+    };
+    const Frame quotes = int_columns_frame({{"key", 1}, {"bid", 10}, {"ask", 20}});
+    check(quotes, "ask", 20);
+    check(quotes, "bid", 10);
+    check(quotes, "value", 10);   // no such column: the first that is neither date nor key
+    check(int_columns_frame({{"key", 1}, {"bid", 10}, {"value", 30}}), "value", 30);
+    check(int_columns_frame({{"bid", 10}, {"key", 1}}), "value", 10);
+    // the key column has the name: never the keys as values
+    check(int_columns_frame({{"value", 1}, {"bid", 10}, {"ask", 20}}), "value", 10, "value");
 }
 
 TEST_CASE("data frame operators: SQL-width integers feed native bundle outputs")
