@@ -155,30 +155,6 @@ namespace hgraph
                 make_request_id_source_node(), std::span<const WiringPortRef>{}, Value{});
         }
 
-        [[nodiscard]] const WiringInstance *shared_output_capture_node(Wiring &w, std::type_index role,
-                                                                       const TSValueTypeMetaData *output_meta,
-                                                                       const std::string &path,
-                                                                       const WiringPortRef &output,
-                                                                       const WiringPortRef &shared_output)
-        {
-            std::array<WiringPortRef, 2>  sources{output, shared_output};
-            std::array<WiringInputRef, 2> inputs{{
-                WiringInputRef{.source = sources[0]},
-                WiringInputRef{.source = sources[1], .rank_dependency = false},
-            }};
-            NodeBuilder builder = make_shared_output_capture_node(path, *output_meta);
-            builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(
-                builder.type().schema()->input_schema,
-                std::span<const WiringPortRef>{sources.data(), sources.size()}));
-            WiringPortRef capture = w.add_node(role, std::move(builder),
-                                               std::span<const WiringInputRef>{inputs.data(), inputs.size()},
-                                               Value{});
-            // Shared-output relays are rank-correct and same-cycle (see the
-            // template counterpart in service_wiring.h).
-            w.add_same_cycle_pair(capture.peered_node(), shared_output.peered_node());
-            return capture.peered_node();
-        }
-
         /** Combine the flavour's own transport input (if any) with the extra
          *  time-series inputs supplied at registration, and check the total
          *  against the implementation's arity. Registration inputs follow the
@@ -212,7 +188,9 @@ namespace hgraph
             return impl.wire(w, inputs);
         }
 
-        [[nodiscard]] WiringPortRef describe_service_output(
+        /** An implementation output must satisfy the interface schema. The
+         *  relay or transport that publishes it adapts it to that schema. */
+        [[nodiscard]] WiringPortRef checked_service_output(
             const RuntimeServiceDescriptor &descriptor,
             const TSValueTypeMetaData *expected,
             WiringPortRef output)
@@ -224,12 +202,6 @@ namespace hgraph
                     "service '" + descriptor.name +
                     "' implementation output does not match the interface schema");
             }
-            // Match the typed service path's Port::as<InterfaceOutput>(). The
-            // implementation may expose a REF-transparent storage shape (for
-            // example map_ of a structural child), but that representation is
-            // private to the implementation and must not leak through the
-            // declared service boundary.
-            output.schema = expected;
             return output;
         }
     }  // namespace
@@ -315,10 +287,10 @@ namespace hgraph
                 // input list is the registration configuration.
                 const auto impl_inputs = combine_impl_inputs(
                     *descriptor_ptr, impl, {}, stored_inputs);
-                WiringPortRef output = describe_service_output(
+                WiringPortRef output = checked_service_output(
                     *descriptor_ptr, descriptor_ptr->output_schema,
                     wire_impl(target, *descriptor_ptr, impl, impl_inputs));
-                const WiringInstance *capture = shared_output_capture_node(
+                const WiringInstance *capture = boundary_detail::shared_output_relay_capture(
                     target, std::type_index(typeid(service::detail::reference_output_capture_marker)),
                     descriptor_ptr->output_schema, requested_base, output, shared);
                 target.register_service_rank_anchor(requested_base, capture);
@@ -443,7 +415,7 @@ namespace hgraph
                 std::array<WiringPortRef, 1> transport{subscriptions};
                 const auto impl_inputs = combine_impl_inputs(
                     *descriptor_ptr, impl, transport, stored_inputs);
-                WiringPortRef output = describe_service_output(
+                WiringPortRef output = checked_service_output(
                     *descriptor_ptr, dict_meta,
                     wire_impl(target, *descriptor_ptr, impl, impl_inputs));
                 keyed_service_transport::defer_subscription_implementation_output(
@@ -642,7 +614,7 @@ namespace hgraph
                 WiringPortRef replies = reply_output_source_node(target, *descriptor_ptr, replies_path);
                 const auto *dict_meta = TypeRegistry::instance().tsd(
                     scalar_descriptor<Int>::value_meta(), descriptor_ptr->response_schema);
-                output = describe_service_output(*descriptor_ptr, dict_meta, std::move(output));
+                output = checked_service_output(*descriptor_ptr, dict_meta, std::move(output));
                 request_reply_transport::defer_implementation_output(
                     target,
                     requested_base,
@@ -780,9 +752,10 @@ namespace hgraph
                 WiringPortRef shared = shared_output_source_node(
                     w, std::type_index(typeid(service::detail::reference_output_source_marker)),
                     descriptor.output_schema, base);
-                const WiringInstance *capture = shared_output_capture_node(
+                const WiringInstance *capture = boundary_detail::shared_output_relay_capture(
                     w, std::type_index(typeid(service::detail::reference_output_capture_marker)),
-                    out.schema != nullptr ? out.schema : descriptor.output_schema, base, out, shared);
+                    descriptor.output_schema, base,
+                    checked_service_output(descriptor, descriptor.output_schema, out), shared);
                 w.register_service_rank_anchor(base, capture);
                 return;
             }
@@ -1005,8 +978,8 @@ namespace hgraph
         w.register_service_implementation_stub(endpoint, "adaptor");
         WiringPortRef shared = shared_output_source_node(
             w, std::type_index(typeid(adaptor::detail::output_source_marker)), descriptor.output_schema, endpoint);
-        WiringPortRef output = describe_service_output(descriptor, descriptor.output_schema, out);
-        const WiringInstance *capture = shared_output_capture_node(
+        WiringPortRef output = checked_service_output(descriptor, descriptor.output_schema, out);
+        const WiringInstance *capture = boundary_detail::shared_output_relay_capture(
             w, std::type_index(typeid(adaptor::detail::output_capture_marker)),
             descriptor.output_schema, endpoint, output, shared);
         w.register_service_rank_anchor(endpoint, capture);
@@ -1037,9 +1010,9 @@ namespace hgraph
                     return make_shared_output_source_node(endpoint, *input_meta, false);
                 });
             w.register_service_rank_anchor(endpoint, source.peered_node());
-            const WiringInstance *capture = shared_output_capture_node(
+            const WiringInstance *capture = boundary_detail::shared_output_relay_capture(
                 w, std::type_index(typeid(adaptor::detail::input_capture_marker)),
-                in->schema != nullptr ? in->schema : descriptor.input_schema, endpoint, *in, source);
+                descriptor.input_schema, endpoint, *in, source);
             w.register_service_client_rank(endpoint, "adaptor", capture, false);
         }
         if (descriptor.output_schema != nullptr)
@@ -1227,8 +1200,8 @@ namespace hgraph
             std::type_index(typeid(service_adaptor::detail::output_source_marker)));
         const auto *dict_meta = TypeRegistry::instance().tsd(
             scalar_descriptor<Int>::value_meta(), descriptor.output_schema);
-        WiringPortRef output = describe_service_output(descriptor, dict_meta, out);
-        const WiringInstance *capture = shared_output_capture_node(
+        WiringPortRef output = checked_service_output(descriptor, dict_meta, out);
+        const WiringInstance *capture = boundary_detail::shared_output_relay_capture(
             w, std::type_index(typeid(service_adaptor::detail::output_capture_marker)),
             dict_meta, endpoint, output, shared);
         w.register_service_rank_anchor(endpoint, capture);

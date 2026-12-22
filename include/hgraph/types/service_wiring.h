@@ -446,17 +446,12 @@ namespace hgraph::service
             return has_path_scalar<params>(std::make_index_sequence<std::tuple_size_v<params>>{});
         }
 
-        /** Check a GENERIC implementation's output against the resolved
-         *  interface schema.
-         *
-         *  The concrete branch below gets this from ``Port::as<OutputSchema>()``.
-         *  The non-concrete branch previously returned the implementation's
-         *  port unchecked, so a generic service accepted a mismatched output
-         *  and built its capture over the implementation's schema while the
-         *  source used the interface's - exactly the hole this RFC attributes
-         *  to adaptors (RFC 0011 step 5). */
+        /** Check an implementation's output against the resolved interface
+         *  schema (RFC 0011 step 5) and adapt it, before ``Port<OutputSchema>``
+         *  describes it as that schema: a derived type needs a conversion, not
+         *  a new description. */
         template <typename OutputSchema>
-        [[nodiscard]] Port<OutputSchema> checked_generic_output(
+        [[nodiscard]] Port<OutputSchema> implementation_output(
             Wiring &w, const ServicePath &user_path, WiringPortRef output)
         {
             const auto *expected = resolved_schema_meta<OutputSchema>(
@@ -467,7 +462,8 @@ namespace hgraph::service
                 throw std::invalid_argument(
                     "service implementation output does not match the resolved interface schema");
             }
-            return Port<OutputSchema>{w, std::move(output)};
+            return Port<OutputSchema>{
+                w, graph_wiring_detail::adapt_source_for_input(w, expected, std::move(output))};
         }
 
         template <typename Impl, typename OutputSchema, typename... Args>
@@ -475,27 +471,12 @@ namespace hgraph::service
         {
             if constexpr (implementation_accepts_path<Impl>())
             {
-                auto output = wire<Impl>(w, args..., arg<"path">(Str{user_path.value}));
-                if constexpr (schema_descriptor<OutputSchema>::is_concrete())
-                {
-                    return output.template as<OutputSchema>();
-                }
-                else
-                {
-                    return checked_generic_output<OutputSchema>(w, user_path, output.erased());
-                }
+                return implementation_output<OutputSchema>(
+                    w, user_path, wire<Impl>(w, args..., arg<"path">(Str{user_path.value})).erased());
             }
             else
             {
-                auto output = wire<Impl>(w, args...);
-                if constexpr (schema_descriptor<OutputSchema>::is_concrete())
-                {
-                    return output.template as<OutputSchema>();
-                }
-                else
-                {
-                    return checked_generic_output<OutputSchema>(w, user_path, output.erased());
-                }
+                return implementation_output<OutputSchema>(w, user_path, wire<Impl>(w, args...).erased());
             }
         }
 
@@ -847,15 +828,16 @@ namespace hgraph::service
         {
             using request_schema = request_schema_t<Service>;
 
+            const auto *request_meta = resolved_schema_meta<request_schema>(
+                user_path.resolution, "request/reply service request");
             std::array<WiringPortRef, 3> sources{
-                request.erased(), requests.erased(), request_id.erased()};
+                graph_wiring_detail::adapt_source_for_input(w, request_meta, request.erased()),
+                requests.erased(), request_id.erased()};
             std::array<WiringInputRef, 3> inputs{{
                 WiringInputRef{.source = sources[0]},
                 WiringInputRef{.source = sources[1], .rank_dependency = false},
                 WiringInputRef{.source = sources[2]},
             }};
-            const auto *request_meta = resolved_schema_meta<request_schema>(
-                user_path.resolution, "request/reply service request");
             NodeBuilder builder = make_request_input_capture_node(
                 request_input_path<Service>(user_path), *request_meta,
                 true);
@@ -882,15 +864,10 @@ namespace hgraph::service
                                                                const ServicePath &user_path)
         {
             using output_schema = reference_output_schema_t<Service>;
-            const auto *output_meta = output.erased().schema;
-            if (output_meta == nullptr)
-            {
-                output_meta = resolved_schema_meta<output_schema>(
-                    user_path.resolution, "reference service output");
-            }
             // Shared with adaptor::detail::capture_output (RFC 0011 step 9).
             return boundary_detail::shared_output_relay_capture(
-                w, std::type_index(typeid(reference_output_capture_marker)), output_meta,
+                w, std::type_index(typeid(reference_output_capture_marker)),
+                resolved_schema_meta<output_schema>(user_path.resolution, "reference service output"),
                 reference_output_path<Service>(user_path), output.erased(), shared_output.erased());
         }
 
@@ -1845,19 +1822,18 @@ namespace hgraph::service_adaptor
         {
             using input_schema = input_schema_t<Interface>;
 
+            // The request source holds the interface's value, so the capture
+            // is built from the interface schema and the port adapted to it.
+            const auto *input_meta = service::detail::resolved_schema_meta<input_schema>(
+                user_path.resolution, "service adaptor input");
             std::array<WiringPortRef, 3> sources{
-                request.erased(), requests.erased(), request_id.erased()};
+                graph_wiring_detail::adapt_source_for_input(w, input_meta, request.erased()),
+                requests.erased(), request_id.erased()};
             std::array<WiringInputRef, 3> inputs{{
                 WiringInputRef{.source = sources[0]},
                 WiringInputRef{.source = sources[1], .rank_dependency = false},
                 WiringInputRef{.source = sources[2]},
             }};
-            const auto *input_meta = request.erased().schema;
-            if (input_meta == nullptr)
-            {
-                input_meta = service::detail::resolved_schema_meta<input_schema>(
-                    user_path.resolution, "service adaptor input");
-            }
             NodeBuilder builder = make_request_input_capture_node(
                 adaptor_from_graph_path<Interface>(user_path),
                 *input_meta,
@@ -1884,31 +1860,12 @@ namespace hgraph::service_adaptor
                                              Port<REF<request_output_schema_t<Interface>>> shared_output,
                                              const ServiceAdaptorPath &user_path)
         {
-            std::array<WiringPortRef, 2> sources{output.erased(), shared_output.erased()};
-            std::array<WiringInputRef, 2> inputs{{
-                WiringInputRef{.source = sources[0]},
-                WiringInputRef{.source = sources[1], .rank_dependency = false},
-            }};
-            const auto *output_meta = output.erased().schema;
-            if (output_meta == nullptr)
-            {
-                const auto *response_meta = service::detail::resolved_schema_meta<output_schema_t<Interface>>(
-                    user_path.resolution, "service adaptor output");
-                output_meta = TypeRegistry::instance().tsd(
-                    scalar_descriptor<Int>::value_meta(), response_meta);
-            }
-            NodeBuilder builder = make_shared_output_capture_node(
-                adaptor_to_graph_path<Interface>(user_path), *output_meta);
-            builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(
-                builder.type().schema()->input_schema,
-                std::span<const WiringPortRef>{sources.data(), sources.size()}));
-
-            WiringPortRef capture = w.add_node(std::type_index(typeid(output_capture_marker)),
-                                               std::move(builder),
-                                               std::span<const WiringInputRef>{inputs.data(), inputs.size()},
-                                               Value{});
-            w.add_same_cycle_pair(capture.peered_node(), shared_output.node());
-            return capture.peered_node();
+            const auto *response_meta = service::detail::resolved_schema_meta<output_schema_t<Interface>>(
+                user_path.resolution, "service adaptor output");
+            return boundary_detail::shared_output_relay_capture(
+                w, std::type_index(typeid(output_capture_marker)),
+                TypeRegistry::instance().tsd(scalar_descriptor<Int>::value_meta(), response_meta),
+                adaptor_to_graph_path<Interface>(user_path), output.erased(), shared_output.erased());
         }
 
         template <typename Impl, typename... Args>
@@ -1931,27 +1888,13 @@ namespace hgraph::service_adaptor
         {
             if constexpr (implementation_accepts_path<Impl>())
             {
-                auto output = wire<Impl>(w, args..., arg<"path">(Str{user_path.value}));
-                if constexpr (schema_descriptor<OutputSchema>::is_concrete())
-                {
-                    return output.template as<OutputSchema>();
-                }
-                else
-                {
-                    return Port<OutputSchema>{w, output.erased()};
-                }
+                return service::detail::implementation_output<OutputSchema>(
+                    w, user_path, wire<Impl>(w, args..., arg<"path">(Str{user_path.value})).erased());
             }
             else
             {
-                auto output = wire<Impl>(w, args...);
-                if constexpr (schema_descriptor<OutputSchema>::is_concrete())
-                {
-                    return output.template as<OutputSchema>();
-                }
-                else
-                {
-                    return Port<OutputSchema>{w, output.erased()};
-                }
+                return service::detail::implementation_output<OutputSchema>(
+                    w, user_path, wire<Impl>(w, args...).erased());
             }
         }
 

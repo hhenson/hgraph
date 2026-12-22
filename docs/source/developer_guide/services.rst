@@ -679,6 +679,12 @@ Generic schema variables use the same path mechanism. For example,
 ``service[NUMBER:int]`` spelling resolves through the C++ ``ResolutionScope``
 and emits that identical suffix; it does not add a Python service runtime.
 
+**Boundary ports are adapted like node inputs.** A capture is built from the
+interface schema, never from the schema of the port it is given.
+``boundary_detail::shared_output_relay_capture`` and the request captures pass
+the port through ``adapt_source_for_input``, so an implementation may publish,
+and a client may pass, a derived type or a ``REF``-shaped port.
+
 **Duplicate registration is a wiring error.** Every registration records its
 base path on the ``Wiring`` (``register_built_service_path``); registering a
 second implementation for the same service kind + path throws

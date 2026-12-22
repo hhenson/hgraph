@@ -2652,11 +2652,18 @@ namespace hgraph
                 });
         }
 
+        /**
+         * ``output_meta`` is the INTERFACE schema, the one the paired source
+         * publishes. The port is adapted to it like any node input, so a
+         * derived type is converted and a REF is read as its value.
+         */
         [[nodiscard]] inline const WiringInstance *shared_output_relay_capture(
             Wiring &w, std::type_index marker, const TSValueTypeMetaData *output_meta,
             const std::string &full_path, WiringPortRef output, WiringPortRef shared_output)
         {
-            std::array<WiringPortRef, 2> sources{output, shared_output};
+            std::array<WiringPortRef, 2> sources{
+                graph_wiring_detail::adapt_source_for_input(w, output_meta, std::move(output)),
+                std::move(shared_output)};
             std::array<WiringInputRef, 2> inputs{{
                 WiringInputRef{.source = sources[0]},
                 // Sanctioned backward link: the capture reads the source it
@@ -2673,7 +2680,7 @@ namespace hgraph
             // Shared-output relays are RANK-CORRECT and same-cycle: the rank
             // dependency places the paired source after this capture, so the
             // capture schedules the source for the CURRENT evaluation time.
-            w.add_same_cycle_pair(capture.peered_node(), shared_output.peered_node());
+            w.add_same_cycle_pair(capture.peered_node(), sources[1].peered_node());
             return capture.peered_node();
         }
     }
