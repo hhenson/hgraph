@@ -348,12 +348,56 @@ def convert_to_rest_request(
     return dispatch_(_convert_to_rest_request, ts=ts, cs_tp=value_type)
 
 
+_REST_SUCCESS = (
+    RestResultEnum.OK, RestResultEnum.CREATED, RestResultEnum.NO_CONTENT)
+
+# What decoding a body from the remote side can raise. RecursionError is a
+# body nested deeper than the decoder allows.
+_BODY_ERRORS = (ValueError, TypeError, RecursionError)
+
+
+def _error_reason(body) -> str:
+    try:
+        payload = json.loads(body)
+    except _BODY_ERRORS:
+        payload = None
+    if isinstance(payload, dict):
+        reason = payload.get("reason", "No Reason Provided")
+        if reason is None:
+            return ""
+        if not isinstance(reason, str):
+            return json.dumps(reason)
+        # JSON can escape half of a surrogate pair, which is not text.
+        return reason.encode("utf-8", "replace").decode("utf-8")
+    return body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body)
+
+
 def _process_response_error(value: HttpResponse):
-    status = RestResultEnum(value.status_code)
-    if status not in (RestResultEnum.OK, RestResultEnum.CREATED):
-        reason = json.loads(value.body).get("reason", "No Reason Provided")
-        return status, reason
-    return status, None
+    """Return ``(status, reason, failed)``.
+
+    Never raises: the remote side, or a proxy in front of it, chooses both the
+    status code and the body.
+    """
+    code = value.status_code
+    prefix = ""
+    try:
+        status = RestResultEnum(code)
+    except ValueError:
+        # Keep the class of an unlisted code, and the code itself in the reason.
+        if 200 <= code < 300:
+            return RestResultEnum.OK, "", False
+        status = (
+            RestResultEnum.BAD_REQUEST if 400 <= code < 500
+            else RestResultEnum.INTERNAL_SERVER_ERROR
+        )
+        prefix = f"HTTP {code}: "
+    if status in _REST_SUCCESS:
+        return status, "", False
+    return status, prefix + _error_reason(value.body), True
+
+
+def _invalid_body(tp):
+    return tp(status=RestResultEnum.BAD_REQUEST, reason="Invalid response body")
 
 
 @compute_node(overloads=convert)
@@ -361,25 +405,30 @@ def convert_to_rest_list_response(
     ts: TS[HttpResponse],
     to: type[TS[RestListResponse]] = OUT,
 ) -> TS[RestListResponse]:
-    status, reason = _process_response_error(ts.value)
-    if reason:
+    status, reason, failed = _process_response_error(ts.value)
+    if failed or status is RestResultEnum.NO_CONTENT:
         return RestListResponse(status=status, reason=reason)
-    ids = json.loads(ts.value.body)
-    if not isinstance(ids, (tuple, list)):
-        return RestListResponse(
-            status=RestResultEnum.BAD_REQUEST,
-            reason="Invalid response body",
-        )
+    try:
+        ids = json.loads(ts.value.body)
+        if not isinstance(ids, list):
+            return _invalid_body(RestListResponse)
+        for item in ids:
+            str.encode(item)  # an id must be a string, and valid text
+    except _BODY_ERRORS:
+        return _invalid_body(RestListResponse)
     return RestListResponse(status=status, ids=tuple(ids))
 
 
 def _extract_id_value_rest_response(tp, data_type, value):
-    status, reason = _process_response_error(value)
-    if reason:
+    status, reason, failed = _process_response_error(value)
+    if failed or status is RestResultEnum.NO_CONTENT:
         return tp(status=status, reason=reason)
-    payload = from_json_builder(RestIdValueReqResp[data_type])(
-        json.loads(value.body)
-    )
+    try:
+        payload = from_json_builder(RestIdValueReqResp[data_type])(
+            json.loads(value.body)
+        )
+    except _BODY_ERRORS:
+        return _invalid_body(tp)
     return tp(status=status, id=payload.id, value=payload.value)
 
 
@@ -427,8 +476,8 @@ def convert_to_rest_delete_response(
     ts: TS[HttpResponse],
     to: type[TS[RestDeleteResponse]] = OUT,
 ) -> TS[RestDeleteResponse]:
-    status, reason = _process_response_error(ts.value)
-    return RestDeleteResponse(status=status, reason=reason or "")
+    status, reason, _ = _process_response_error(ts.value)
+    return RestDeleteResponse(status=status, reason=reason)
 
 
 REST_RESPONSE = TypeVar("REST_RESPONSE", bound=RestResponse)

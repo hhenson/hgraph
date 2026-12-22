@@ -56,6 +56,8 @@ for _response_type in (
     RestReadResponse[MyCS],
     RestCreateResponse[MyCS],
     RestUpdateResponse[MyCS],
+    RestListResponse,
+    RestDeleteResponse,
 ):
     hg.TS[_response_type]
 
@@ -241,6 +243,95 @@ def test_http_response_converts_to_typed_rest_response(
             value=MyCS(a=1, b="b"),
         )
     ]
+
+
+@hg.graph
+def _convert_to_list_response(
+    ts: hg.TS[HttpResponse],
+) -> hg.TS[RestListResponse]:
+    return hg.convert[hg.TS[RestListResponse]](ts)
+
+
+@hg.graph
+def _convert_to_delete_response(
+    ts: hg.TS[HttpResponse],
+) -> hg.TS[RestDeleteResponse]:
+    return hg.convert[hg.TS[RestDeleteResponse]](ts)
+
+
+_ID_VALUE_CONVERTERS = (
+    _convert_to_read_response,
+    _convert_to_create_response,
+    _convert_to_update_response,
+)
+
+
+def _converter_id(converter):
+    return converter.__name__.removeprefix("_convert_to_").removesuffix("_response")
+
+
+@pytest.mark.parametrize(
+    "converter",
+    [_convert_to_list_response, _convert_to_delete_response, *_ID_VALUE_CONVERTERS],
+    ids=_converter_id,
+)
+@pytest.mark.parametrize(
+    ("status_code", "body", "status", "reason"),
+    [
+        (502, b"<html>Bad Gateway</html>", 502, "<html>Bad Gateway</html>"),
+        (404, b"no such route", 404, "no such route"),
+        (500, b'["x"]', 500, '["x"]'),
+        (503, b"", 503, ""),
+        (502, b"\xff", 502, "\ufffd"),
+        (500, b"[" * 100_000, 500, "[" * 100_000),
+        (500, b"{}", 500, "No Reason Provided"),
+        (404, b'{"reason": ""}', 404, ""),
+        (500, b'{"reason": null}', 500, ""),
+        (500, b'{"reason": {"k": 1}}', 500, '{"k": 1}'),
+        (500, b'{"reason": "\\ud800"}', 500, "?"),
+        # Codes that RestResultEnum does not list.
+        (422, b'{"reason": "x"}', 400, "HTTP 422: x"),
+        (507, b"full", 500, "HTTP 507: full"),
+        (302, b"", 500, "HTTP 302: "),
+        (204, b"", 204, ""),
+    ],
+)
+def test_http_error_response_never_stops_the_graph(
+    converter, status_code, body, status, reason,
+):
+    (result,) = hg.eval_node(
+        converter, [HttpResponse(status_code=status_code, body=body)])
+    assert (result.status, result.reason) == (RestResultEnum(status), reason)
+
+
+@pytest.mark.parametrize(
+    ("converter", "body"),
+    [
+        *((_convert_to_list_response, body) for body in (
+            b"", b"<html>", b"[1", b"3", b"\xff", b'{"a": 1}', b"[1, 2]",
+            b"[null]", b'["\\ud800"]', b"[" * 100_000)),
+        *((converter, body) for converter in _ID_VALUE_CONVERTERS for body in (
+            b"", b"<html>", b"[1", b"3", b"\xff", b'["a"]',
+            b'{"id": 1, "value": {"a": 1, "b": "b"}}',
+            b'{"id": "1", "value": {"a": "z", "b": "b"}}',
+            b'{"id": "\\ud800", "value": {"a": 1, "b": "b"}}',
+            b"[" * 100_000)),
+    ],
+    ids=lambda value: _converter_id(value) if callable(value) else repr(value[:44]),
+)
+def test_http_success_response_with_an_invalid_body_is_an_error(converter, body):
+    (result,) = hg.eval_node(converter, [HttpResponse(status_code=200, body=body)])
+    assert (result.status, result.reason) == (
+        RestResultEnum.BAD_REQUEST, "Invalid response body")
+
+
+def test_http_response_with_an_unlisted_success_code_is_a_success():
+    (deleted,) = hg.eval_node(
+        _convert_to_delete_response, [HttpResponse(status_code=202, body=b"")])
+    (listed,) = hg.eval_node(
+        _convert_to_list_response, [HttpResponse(status_code=206, body=b'["a"]')])
+    assert deleted.status is RestResultEnum.OK
+    assert (listed.status, listed.ids) == (RestResultEnum.OK, ("a",))
 
 
 @pytest.fixture
