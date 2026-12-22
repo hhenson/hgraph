@@ -18,6 +18,7 @@
 #include "mapped_child_bindings.h"
 #include "mapped_key_source.h"
 #include "failed_child_graph.h"
+#include "../types/time_series/ts_data/ownership.h"
 
 #include <ankerl/unordered_dense.h>
 
@@ -89,13 +90,67 @@ struct MeshEntry {
   // Pause/resume settle state, per cycle:
   bool paused{false};            // paused this cycle, awaiting a dependency
   DateTime settled_time{MIN_DT}; // completed (no pause) at this evaluation time
+  // Offered at this evaluation time, with every dependency resolved, and found
+  // to have no work. Not being due is not enough: a dependency further down may
+  // still tick and make it due.
+  DateTime quiescent_time{MIN_DT};
   // Dependency-aware wake-up. An instance that pauses on a dependency which
   // will settle this cycle is PARKED on it: it leaves the candidate set and is
-  // offered again only when that dependency settles or is removed. Retrying
+  // offered again only when that dependency resolves or is removed. Retrying
   // every paused instance on every pass made a chain of depth D discovered in
   // one cycle cost D * D child evaluations.
   std::size_t awaiting_slot{KeySlotStore::npos}; // the dependency parked on, if any
   std::vector<std::size_t> waiters{};            // instances parked on this one
+};
+
+// The instances one requester reads, and how many of them it need not check
+// again in this cycle. A requester is offered again each time an instance it
+// waits for resolves; checking all it reads every time cost the square of their
+// number.
+struct MeshDependencies {
+  ValueSet keys{};
+  // The first ``resolved_count`` keys were found resolved at ``resolved_time``.
+  // ``reopened`` holds the slots of those that have to be checked again (see
+  // ``erase`` and MeshNodeStorage::reopen). It is empty when a cycle starts to
+  // check.
+  std::size_t resolved_count{0};
+  DateTime resolved_time{MIN_DT};
+  std::vector<std::size_t> reopened{};
+
+  void begin_cycle(DateTime evaluation_time) {
+    if (resolved_time == evaluation_time) { return; }
+    resolved_time = evaluation_time;
+    resolved_count = 0;
+    reopened.clear();
+  }
+
+  /** ``key`` in ``slot`` is no longer resolved in this cycle. */
+  void reopen(const Value &key, std::size_t slot, DateTime evaluation_time) {
+    if (resolved_time != evaluation_time) { return; }
+    const auto it = keys.find(key);
+    if (it != keys.end() &&
+        static_cast<std::size_t>(it - keys.begin()) < resolved_count) {
+      reopened.push_back(slot);
+    }
+  }
+
+  /** Drop ``key``. ``slot_of`` gives the slot of another key's instance. */
+  template <typename SlotOf> void erase(const Value &key, const SlotOf &slot_of) {
+    const auto it = keys.find(key);
+    if (it == keys.end()) { return; }
+    const auto index = static_cast<std::size_t>(it - keys.begin());
+    keys.erase(it);
+    if (index >= resolved_count) { return; }
+    if (resolved_count > keys.size()) {
+      // Every key was resolved, so the last one, now in the gap, was too.
+      resolved_count = keys.size();
+      return;
+    }
+    // The last key moved into the gap from beyond the count. Check that one
+    // again and keep the count: dropping back to the gap made a reader that
+    // moves its dependencies one at a time cost the square of their number.
+    reopened.push_back(slot_of(keys.values()[index]));
+  }
 };
 
 struct MeshNodeStorage final : SlotObserver {
@@ -150,12 +205,48 @@ struct MeshNodeStorage final : SlotObserver {
   // removing an instance visits its own edges rather than every dependency in
   // the mesh. The two maps change together, and only through add_edge,
   // remove_edge and remove_requester_edges.
-  ankerl::unordered_dense::map<Value, ValueSet, ValueHash, ValueEqual>
+  ankerl::unordered_dense::map<Value, MeshDependencies, ValueHash, ValueEqual>
       dependencies{};
+  // Work list of ``reopen``, kept for its capacity.
+  std::vector<std::size_t> reopening{};
+
+  /**
+   * The instance in ``slot`` was found to have no work in this cycle, and now
+   * has some. It is not resolved after all, and neither is an instance found to
+   * have no work on the strength of it, however far up: any of them may still
+   * change. Each of their readers has to check that one dependency again.
+   *
+   * An instance already reopened ends the walk, so one found idle once is
+   * visited once however many of the instances below it become due.
+   */
+  void reopen(std::size_t slot, DateTime evaluation_time) {
+    reopening.assign(1, slot);
+    while (!reopening.empty()) {
+      const std::size_t current = reopening.back();
+      reopening.pop_back();
+      MeshEntry *entry =
+          current == KeySlotStore::npos ? nullptr : entries.entry_at(current);
+      if (entry == nullptr || entry->quiescent_time != evaluation_time) {
+        continue;
+      }
+      entry->quiescent_time = MIN_DT;
+      const auto readers = dependents.find(entry->key);
+      if (readers == dependents.end()) {
+        continue;
+      }
+      for (const Value &reader : readers->second) {
+        if (auto recorded = dependencies.find(reader);
+            recorded != dependencies.end()) {
+          recorded->second.reopen(entry->key, current, evaluation_time);
+        }
+        reopening.push_back(find_slot(reader.view()));
+      }
+    }
+  }
 
   void add_edge(const Value &depends_on, const Value &requester) {
     dependents[depends_on].insert(requester);
-    dependencies[requester].insert(depends_on);
+    dependencies[requester].keys.insert(depends_on);
   }
 
   /** True when ``depends_on`` lost its last dependent and left the map. */
@@ -164,8 +255,10 @@ struct MeshNodeStorage final : SlotObserver {
     if (it == dependents.end()) { return false; }
     it->second.erase(value_impl::graph_local_value(requester));
     if (auto forward = dependencies.find(requester); forward != dependencies.end()) {
-      forward->second.erase(value_impl::graph_local_value(depends_on));
-      if (forward->second.empty()) { dependencies.erase(forward); }
+      forward->second.erase(
+          value_impl::graph_local_value(depends_on),
+          [this](const Value &key) { return find_slot(key.view()); });
+      if (forward->second.keys.empty()) { dependencies.erase(forward); }
     }
     if (!it->second.empty()) { return false; }
     dependents.erase(it);
@@ -226,6 +319,7 @@ struct MeshNodeStorage final : SlotObserver {
       // them directly avoids two heap operations per child on broadcast
       // ticks while future deadlines still use the priority queue.
       evaluation_candidates.set(schedule.slot);
+      reopen(schedule.slot, when);
       return;
     }
     push_child_schedule(MeshChildSchedule{when, schedule.slot, false});
@@ -578,7 +672,19 @@ void collect_all_mesh_evaluation_slots(MeshNodeStorage &storage) {
   return added;
 }
 
-void materialize_mesh_evaluation_order(MeshNodeStorage &storage) {
+/** True when the instance's output is its final result for this cycle. */
+[[nodiscard]] bool resolved_this_cycle(const MeshEntry &entry,
+                                       DateTime evaluation_time) {
+  if (entry.settled_time == evaluation_time) {
+    return true;
+  }
+  return entry.quiescent_time == evaluation_time && !entry.paused &&
+         entry.awaiting_slot == KeySlotStore::npos && entry.graph.has_value() &&
+         entry.graph.view().next_scheduled_time() > evaluation_time;
+}
+
+void materialize_mesh_evaluation_order(MeshNodeStorage &storage,
+                                       DateTime evaluation_time) {
   auto &order = storage.evaluation_order;
   order.clear();
   order.reserve(storage.evaluation_candidates.count());
@@ -590,7 +696,12 @@ void materialize_mesh_evaluation_order(MeshNodeStorage &storage) {
         storage.evaluation_closure.test(slot)) {
       return;
     }
-    if (MeshEntry *entry = storage.entries.entry_at(slot); entry != nullptr) {
+    // A resolved instance has nothing to do, and neither has anything it reads:
+    // if something below it had become due, it would have been reopened. A chain
+    // that ticks from its base takes a pass for each instance, so offering the
+    // resolved ones each time cost the square of the size.
+    if (MeshEntry *entry = storage.entries.entry_at(slot);
+        entry != nullptr && !resolved_this_cycle(*entry, evaluation_time)) {
       storage.evaluation_closure.set(slot);
       order.emplace_back(entry->rank, slot);
     }
@@ -619,7 +730,7 @@ void materialize_mesh_evaluation_order(MeshNodeStorage &storage) {
     if (dependencies == storage.dependencies.end()) {
       continue;
     }
-    for (const Value &dependency : dependencies->second) {
+    for (const Value &dependency : dependencies->second.keys) {
       include_slot(storage.find_slot(dependency.view()));
     }
   }
@@ -791,16 +902,38 @@ void park_on_dependency(MeshNodeStorage &storage, MeshEntry &requester,
   }
 }
 
-/** Return a recorded dependency which still has work in this cycle. */
+/** Return a recorded dependency which is not yet resolved in this cycle. */
 [[nodiscard]] std::size_t dependency_to_await(
-    const MeshNodeStorage &storage, const MeshEntry &requester,
+    MeshNodeStorage &storage, const MeshEntry &requester,
     DateTime evaluation_time) {
-  const auto dependencies = storage.dependencies.find(requester.key);
-  if (dependencies == storage.dependencies.end()) {
+  const auto recorded = storage.dependencies.find(requester.key);
+  if (recorded == storage.dependencies.end()) {
     return KeySlotStore::npos;
   }
 
-  for (const Value &dependency_key : dependencies->second) {
+  MeshDependencies &dependencies = recorded->second;
+  dependencies.begin_cycle(evaluation_time);
+  while (!dependencies.reopened.empty()) {
+    const std::size_t slot = dependencies.reopened.back();
+    if (slot == KeySlotStore::npos) {
+      throw std::logic_error("mesh_ dependency has no live instance");
+    }
+    const MeshEntry *dependency = storage.instance_keys->slot_live(slot)
+                                      ? storage.entries.entry_at(slot)
+                                      : nullptr;
+    // The requester may have dropped the dependency since.
+    if (dependency != nullptr && dependencies.keys.contains(dependency->key) &&
+        !resolved_this_cycle(*dependency, evaluation_time)) {
+      return slot;
+    }
+    dependencies.reopened.pop_back();
+  }
+  // Keys are held in insertion order and a new one goes last, so this resumes
+  // where the previous check stopped.
+  for (; dependencies.resolved_count < dependencies.keys.size();
+       ++dependencies.resolved_count) {
+    const Value &dependency_key =
+        dependencies.keys.values()[dependencies.resolved_count];
     const std::size_t slot = storage.find_slot(dependency_key.view());
     if (slot == KeySlotStore::npos) {
       throw std::logic_error("mesh_ dependency has no live instance");
@@ -809,11 +942,7 @@ void park_on_dependency(MeshNodeStorage &storage, MeshEntry &requester,
     if (dependency == nullptr || !dependency->graph.has_value()) {
       throw std::logic_error("mesh_ dependency has no child graph");
     }
-    if (dependency->settled_time == evaluation_time) {
-      continue;
-    }
-    if (dependency->paused ||
-        dependency->graph.view().next_scheduled_time() <= evaluation_time) {
+    if (!resolved_this_cycle(*dependency, evaluation_time)) {
       return slot;
     }
   }
@@ -833,7 +962,7 @@ void remove_requester_edges(MeshNodeStorage &storage,
                             const ValueView &requester) {
   auto forward = storage.dependencies.find(requester);
   if (forward == storage.dependencies.end()) { return; }
-  const ValueSet depends_on = std::move(forward->second);
+  const ValueSet depends_on = std::move(forward->second.keys);
   storage.dependencies.erase(forward);
   const Value local_requester = value_impl::graph_local_value(requester);
   for (const Value &dependency : depends_on) {
@@ -882,6 +1011,34 @@ void clear_instance_output_binding(const NodeView &view,
       context.spec.output_binding_mode);
 }
 
+/**
+ * Discard what a removed instance published under ``key``, before the key
+ * returns to the output in the same cycle.
+ *
+ * The output dictionary keeps a removed element until the next cycle, and the
+ * returning key gets it back. The new instance's terminal writes into that
+ * element, so without this it would start from the stopped instance's result,
+ * or leave that in place by publishing nothing. Discarding it while the key is
+ * still removed keeps the removal in the cycle's delta until the new instance
+ * publishes. An element that forwards to the child's own terminal was unbound
+ * when the instance was removed, and holds nothing.
+ */
+void discard_retired_output(const MeshNodeContext &context,
+                            const TSDOutputView &output, const ValueView &key,
+                            DateTime evaluation_time) {
+  if (context.spec.output_binding_mode !=
+      MapOutputBindingMode::ChildTerminalWritesElement) {
+    return;
+  }
+  const std::size_t slot = output.data_view().find_stored_slot(key);
+  if (slot == TS_DATA_NO_CHILD_ID || output.slot_live(slot)) {
+    return;
+  }
+  detail::invalidate_replaced_value(output.at_slot(slot).data_view(),
+                                    evaluation_time,
+                                    /*publish_replacement=*/true);
+}
+
 void stop_and_clear_all_instances(const NodeView &view,
                                   const MeshNodeContext &context,
                                   MeshNodeStorage &storage,
@@ -928,10 +1085,15 @@ MeshEntry &create_instance(const NodeView &view, const MeshNodeContext &context,
     throw std::logic_error("mesh_ instance storage is not initialized");
   }
 
-  const auto inserted = storage.instance_keys->insert(key_view);
+  // A key removed earlier in this cycle still holds its slot, with its stopped
+  // graph readable until the slot is erased. A stopped graph is terminal, so
+  // the key gets a new slot and a new graph rather than the old ones back.
+  const bool replaces_retired =
+      storage.instance_keys->find_stored_slot(key_view) != KeySlotStore::npos;
+  const auto inserted = storage.instance_keys->insert_fresh(key_view);
   const std::size_t slot = inserted.slot;
-  MeshEntry *existing = storage.entries.entry_at(slot);
   if (!inserted.inserted) {
+    MeshEntry *existing = storage.entries.entry_at(slot);
     if (existing == nullptr) {
       throw std::logic_error("mesh_ live key has no instance entry");
     }
@@ -940,15 +1102,10 @@ MeshEntry &create_instance(const NodeView &view, const MeshNodeContext &context,
 
   auto key_rollback =
       UnwindCleanupGuard([&] { storage.retire_slot(slot, evaluation_time); });
-  auto &entry = existing != nullptr
-                    ? *existing
-                    : storage.entries.construct_at(
-                          slot, value_impl::graph_local_value(key_view));
+  auto &entry = storage.entries.construct_at(
+      slot, value_impl::graph_local_value(key_view));
   entry.rank = rank;
   entry.paused = true;
-  entry.settled_time = MIN_DT;
-  entry.awaiting_slot = KeySlotStore::npos;
-  entry.waiters.clear();
 
   auto output = view.output(evaluation_time);
   auto output_dict = output.as_dict();
@@ -964,15 +1121,16 @@ MeshEntry &create_instance(const NodeView &view, const MeshNodeContext &context,
   });
   key_rollback.release();
 
-  if (!entry.graph.has_value()) {
-    entry.graph = spec.child.graph_builder.make_nested_graph(
-        view.pointer(), storage.entries.graph_memory(slot),
-        context.graph_layout);
-  }
+  entry.graph = spec.child.graph_builder.make_nested_graph(
+      view.pointer(), storage.entries.graph_memory(slot),
+      context.graph_layout);
   if (spec.key_output_schema != nullptr) {
     entry.key_source.bind(*spec.key_output_schema, entry.key, evaluation_time);
   }
 
+  if (replaces_retired) {
+    discard_retired_output(context, output_dict, key_view, evaluation_time);
+  }
   (void)output_mutation[key_view];
 
   bind_instance_inputs(view, context, entry, evaluation_time, true);
@@ -1045,19 +1203,22 @@ void process_graphs_to_remove(const NodeView &view,
                               const MeshNodeContext &context,
                               MeshNodeStorage &storage,
                               DateTime evaluation_time) {
-  if (storage.graphs_to_remove.empty()) {
-    return;
-  }
-
+  // Removing an instance can queue the ones it read, so repeat until nothing is
+  // queued: a whole chain goes in this evaluation, not one level per call. It
+  // ends because each removal takes out a live instance and queues only the keys
+  // that instance depended on.
   std::vector<Value> to_remove;
-  to_remove.swap(storage.graphs_to_remove);
-  for (const Value &k : to_remove) {
-    auto it = storage.dependents.find(k);
-    const bool has_dependents =
-        it != storage.dependents.end() && !it->second.empty();
-    if (!has_dependents &&
-        !keys_contains(view, context, k.view(), evaluation_time)) {
-      remove_instance(view, context, storage, k.view(), evaluation_time);
+  while (!storage.graphs_to_remove.empty()) {
+    to_remove.clear();
+    to_remove.swap(storage.graphs_to_remove);
+    for (const Value &k : to_remove) {
+      auto it = storage.dependents.find(k);
+      const bool has_dependents =
+          it != storage.dependents.end() && !it->second.empty();
+      if (!has_dependents &&
+          !keys_contains(view, context, k.view(), evaluation_time)) {
+        remove_instance(view, context, storage, k.view(), evaluation_time);
+      }
     }
   }
 }
@@ -1246,7 +1407,7 @@ bool mesh_evaluate_impl(const void *, const NodeView &view,
     static_cast<void>(drain_due_mesh_schedules(storage, evaluation_time));
     // Snapshot candidate slots by rank. add_dependency can create or re-rank
     // instances mid-pass, so the next pass rematerializes this order.
-    materialize_mesh_evaluation_order(storage);
+    materialize_mesh_evaluation_order(storage, evaluation_time);
     bool evaluated = false;
 
     // A worklist, not a snapshot: an instance woken by a dependency that
@@ -1291,6 +1452,12 @@ bool mesh_evaluate_impl(const void *, const NodeView &view,
         } else {
           entry->schedule_context.pulled_when = MAX_DT;
         }
+        // Its dependencies are resolved and it has no work, so its current
+        // output is final. Whoever waits for it can run.
+        entry->quiescent_time = evaluation_time;
+        // The schedule observer selects it again if it becomes due after all.
+        storage.evaluation_candidates.reset(ranked.second);
+        wake_waiters(storage, *entry, ranked.second);
         continue;
       }
 
@@ -2234,34 +2401,23 @@ bool MeshNodeView::add_dependency(const ValueView &key,
     // order.
     ValueSet on_stack;
     re_rank(storage, key, depends_on, on_stack);
-    if (dep_entry->paused ||
-        (dep_entry->graph.has_value() &&
-         dep_entry->graph.view().next_scheduled_time() <= t)) {
+    if (!resolved_this_cycle(*dep_entry, t)) {
       storage.pause_dependency_slot = storage.find_slot(depends_on);
     }
     return false;
   }
 
-  // The dependency exists and is ranked below us: available if it produced its
-  // result this cycle, OR if it has nothing to do this cycle — a quiescent
-  // instance's current output IS its settled result, and the settle loop only
-  // runs due-or-paused instances, so pausing on it would never be resolved
-  // (the requester would re-pause every pass until the guard threw). Rank
-  // order makes the quiescence test sound: a due dependency ran earlier in
-  // the same pass and is already settled or paused by the time we ask.
-  if (dep_entry->settled_time == t) {
+  // The dependency exists and is ranked below us. It is available once this
+  // cycle has resolved it: it settled, or it was offered and had no work. An
+  // instance nobody selected this cycle has not been offered yet, and something
+  // it depends on may be about to tick, so its current output cannot be trusted
+  // on sight. Parking on it makes the settle loop offer it, and in turn its own
+  // dependencies, before this requester resumes.
+  if (resolved_this_cycle(*dep_entry, t)) {
     return true;
   }
-  if (!dep_entry->graph.has_value()) {
-    return false;
-  }
-  if (dep_entry->paused || dep_entry->graph.view().next_scheduled_time() <= t) {
-    // Due or paused: it will settle this cycle, so wait for that rather than
-    // be retried on every pass until it does.
-    storage.pause_dependency_slot = storage.find_slot(depends_on);
-    return false;
-  }
-  return true;
+  storage.pause_dependency_slot = storage.find_slot(depends_on);
+  return false;
 }
 
 void MeshNodeView::remove_dependency(const ValueView &key,
