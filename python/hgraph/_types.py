@@ -3217,7 +3217,8 @@ class _TSBMeta(type):
                     raise TypeError(
                         f"time-series schema parameter {parameter!r} requires a "
                         f"concrete time-series type, got {argument!r}")
-                ts_replacements[_type_var_name(parameter)] = ts_argument.handle
+                ts_replacements[_type_var_name(parameter)] = _hgraph.type_pattern_concrete(
+                    ts_argument.handle)
                 continue
 
             if isinstance(argument, int) and not isinstance(argument, bool):
@@ -3293,14 +3294,14 @@ class _TSBMeta(type):
         fields = []
         generic = False
         scope = _hgraph.ResolutionScope()
-        for name, replacement in ts_replacements.items():
-            scope.bind_ts(name, replacement)
         for name, ts in annotations.items():
             pattern = _pattern_of(ts)
             if scalar_replacements:
                 pattern = _hgraph.type_pattern_substitute_scalars(pattern, scalar_replacements)
             if size_replacements:
                 pattern = _hgraph.type_pattern_substitute_sizes(pattern, size_replacements)
+            if ts_replacements:
+                pattern = _hgraph.type_pattern_substitute_ts(pattern, ts_replacements)
             resolved = scope.resolve_ts(pattern)
             field_names.append(name)
             field_patterns.append(pattern)

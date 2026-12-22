@@ -489,6 +489,14 @@ namespace hgraph
         TypePattern pattern,
         const std::unordered_map<std::string, DimensionPattern> &replacements);
 
+    /** Replace whole time-series variables, including those inside a projection. */
+    [[nodiscard]] HGRAPH_EXPORT ScalarPattern substitute_ts_patterns(
+        ScalarPattern pattern,
+        const std::unordered_map<std::string, TypePattern> &replacements);
+    [[nodiscard]] HGRAPH_EXPORT TypePattern substitute_ts_patterns(
+        TypePattern pattern,
+        const std::unordered_map<std::string, TypePattern> &replacements);
+
     /** Human-readable rendering, for error messages. */
     [[nodiscard]] HGRAPH_EXPORT std::string ts_pattern_to_string(const TypePattern &pattern);
     [[nodiscard]] HGRAPH_EXPORT std::string scalar_pattern_to_string(const ScalarPattern &pattern);

@@ -4316,6 +4316,22 @@ TEST_CASE("operators: TypePattern matches generic TSW and TSB structures")
             {{"T", ScalarPattern::concrete(scalar_type<Int>())}});
         CHECK(ts_pattern_resolve(specialized, ResolutionMap{}) == ts_type<ConcreteBundle>());
     }
+
+    {
+        // A partly specialised schema: the time-series argument is replaced
+        // while the key variable stays open.
+        const TypePattern open = to_pattern<TSD<ScalarVar<"K">, TsVar<"V">>>();
+        const TypePattern partly = substitute_ts_patterns(open, {{"V", to_pattern<TS<Int>>()}});
+        CHECK(ts_pattern_to_string(partly) == "TSD[~K, TS[int]]");
+        ResolutionMap match;
+        CHECK(ts_pattern_match(partly, ts_type<TSD<Str, TS<Int>>>(), match));
+        ResolutionMap mismatch;
+        CHECK_FALSE(ts_pattern_match(partly, ts_type<TSD<Str, TS<Str>>>(), mismatch));
+
+        // A bundle schema variable is replaced in the same way.
+        const TypePattern schema = substitute_ts_patterns(TypePattern::tsb_var("S"), {{"S", to_pattern<TS<Int>>()}});
+        CHECK(ts_pattern_to_string(schema) == "TS[int]");
+    }
 }
 
 TEST_CASE("operators: generic Bundle patterns retain nominal origin and bind arguments")

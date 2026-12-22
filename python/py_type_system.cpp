@@ -1664,6 +1664,16 @@ namespace hgraph::python_bridge
         }
         return PyTypePattern{substitute_size_patterns(std::move(pattern.pattern), values)};
     });
+    m.def("type_pattern_substitute_ts", [](PyTypePattern pattern, nb::dict replacements) {
+        std::unordered_map<std::string, TypePattern> values;
+        values.reserve(nb::len(replacements));
+        for (auto [name, replacement] : replacements)
+        {
+            values.emplace(nb::cast<std::string>(name),
+                           nb::cast<PyTypePattern &>(replacement).pattern);
+        }
+        return PyTypePattern{substitute_ts_patterns(std::move(pattern.pattern), values)};
+    });
     m.def("type_pattern_ref", [](PyTypePattern target) {
         return PyTypePattern{TypePattern::ref(std::move(target.pattern))};
     });

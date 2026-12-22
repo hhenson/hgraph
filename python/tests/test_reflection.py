@@ -5,13 +5,13 @@ family (see ``docs/source/developer_guide/type_reflection.rst``).
 """
 
 from dataclasses import dataclass
-from typing import Generic
+from typing import Generic, TypeVar
 
 import pytest
 
 from hgraph import (Frame, K, REF, TIME_SERIES_TYPE, TS, TSB, TSD, TSL, TSS,
-                    TS_SCHEMA, CompoundScalar, TimeSeriesSchema, compute_node,
-                    graph, operator)
+                    SCALAR, TS_SCHEMA, CompoundScalar, IncorrectTypeBinding,
+                    TimeSeriesSchema, compute_node, graph, operator)
 from hgraph.reflection import (
     bundle_schema_type,
     dereference,
@@ -122,6 +122,52 @@ def test_generic_tsb_specialization_uses_resolved_ts_shape_in_name():
     assert scalar_edits.handle != bundle_edits.handle
     assert fields(scalar_edits)["edits"] == TSD[str, TS[int]]
     assert fields(bundle_edits)["edits"] == TSD[str, TSB[Values]]
+
+
+def test_partly_specialised_generic_tsb_keeps_its_time_series_argument():
+    class Edits(TimeSeriesSchema, Generic[K, TIME_SERIES_TYPE]):
+        edits: TSD[K, TIME_SERIES_TYPE]
+
+    @compute_node
+    def ints(b: TSB[Edits[K, TS[int]]]) -> TS[str]:
+        return repr(b.value)
+
+    @graph
+    def matching(b: TSB[Edits[str, TS[int]]]) -> TS[str]:
+        return ints(b)
+
+    @graph
+    def mismatched(b: TSB[Edits[str, TS[str]]]) -> TS[str]:
+        return ints(b)
+
+    assert eval_node(matching, [{"edits": {"a": 1}}]) == ["{'edits': {'a': 1}}"]
+    with pytest.raises(IncorrectTypeBinding):
+        eval_node(mismatched, [{"edits": {"a": "z"}}])
+
+
+def test_partly_specialised_generic_tsb_keeps_its_schema_argument():
+    class Left(TimeSeriesSchema):
+        value: TS[int]
+
+    class Right(TimeSeriesSchema):
+        value: TS[str]
+
+    Order = TypeVar("Order", Left, Right)
+
+    class State(TimeSeriesSchema, Generic[Order, SCALAR]):
+        requested: TSB[Order]
+        tag: TS[SCALAR]
+
+    @compute_node
+    def lefts(b: TSB[State[Left, SCALAR]]) -> TS[str]:
+        return repr(b.value)
+
+    @graph
+    def mismatched(b: TSB[State[Right, str]]) -> TS[str]:
+        return lefts(b)
+
+    with pytest.raises(IncorrectTypeBinding):
+        eval_node(mismatched, [{"requested": {"value": "z"}, "tag": "t"}])
 
 
 def test_mixed_generic_tsb_rejects_cross_kind_specialization():

@@ -1367,6 +1367,42 @@ namespace hgraph
         return pattern;
     }
 
+    ScalarPattern substitute_ts_patterns(
+        ScalarPattern pattern,
+        const std::unordered_map<std::string, TypePattern> &replacements)
+    {
+        for (ScalarPattern &child : pattern.children)
+        {
+            child = substitute_ts_patterns(std::move(child), replacements);
+        }
+        if (pattern.projected)
+        {
+            pattern.projected = std::make_shared<const TypePattern>(
+                substitute_ts_patterns(*pattern.projected, replacements));
+        }
+        return pattern;
+    }
+
+    TypePattern substitute_ts_patterns(
+        TypePattern pattern,
+        const std::unordered_map<std::string, TypePattern> &replacements)
+    {
+        // ``TSB[~S]`` is also a time-series variable, spelt as a bundle.
+        if (pattern.kind == TypePattern::Kind::Var ||
+            (pattern.kind == TypePattern::Kind::TSB && pattern.schema_var))
+        {
+            const auto replacement = replacements.find(pattern.name);
+            if (replacement != replacements.end()) { return replacement->second; }
+        }
+        pattern.scalar = substitute_ts_patterns(std::move(pattern.scalar), replacements);
+        for (TypePattern &child : pattern.children)
+        {
+            child = substitute_ts_patterns(std::move(child), replacements);
+        }
+        for (TypePattern &parent : pattern.nominal_parents) { parent = substitute_ts_patterns(std::move(parent), replacements); }
+        return pattern;
+    }
+
     std::string scalar_pattern_to_string(const ScalarPattern &pattern)
     {
         switch (pattern.kind)
