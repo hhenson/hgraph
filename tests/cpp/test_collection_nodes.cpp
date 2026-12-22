@@ -958,6 +958,110 @@ TEST_CASE("collections: unpartition keeps a key another partition republishes as
                                dict_delta<Int, TS<Int>>({}, {1, 2})));
 }
 
+namespace
+{
+    // The input moves from a to b.
+    template <typename Input>
+    Port<Input> selected(Wiring &w, Port<TS<Bool>> first, Port<Input> a, Port<Input> b)
+    {
+        return wire<stdlib::if_then_else>(w, first, a, b).template as<Input>();
+    }
+
+    struct UnpartitionSelected
+    {
+        static constexpr auto name = "unpartition_selected";
+        static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TS<Bool>> first, Port<PartitionedByIntDict> a,
+                                               Port<PartitionedByIntDict> b)
+        {
+            return wire<stdlib::unpartition>(w, selected(w, first, a, b)).as<TSD<Int, TS<Int>>>();
+        }
+    };
+
+    // Every entry of the collapsed dictionary, as "7.1=10".
+    template <typename Key>
+    struct CollapsedText
+    {
+        static constexpr auto name = "collapsed_text";
+        static void eval(In<"d", TSD<Key, TS<Int>>> d, Out<TS<Str>> out)
+        {
+            std::vector<std::string> entries;
+            const auto dict = d.base().as_dict();
+            for (const auto [key, value] : dict.items())
+            {
+                std::string text;
+                const auto  components = key.as_indexed_view();
+                for (std::size_t index = 0; index < components.size(); ++index)
+                {
+                    text += (index == 0 ? "" : ".") + std::to_string(components.at(index).template checked_as<Int>());
+                }
+                entries.push_back(text + "=" + std::to_string(value.value().template checked_as<Int>()));
+            }
+            std::ranges::sort(entries);
+            std::string all;
+            for (const auto &entry : entries) { all += (all.empty() ? "" : " ") + entry; }
+            out.set(all);
+        }
+    };
+
+    template <typename Input, typename Key>
+    struct CollapseSelected
+    {
+        static constexpr auto name = "collapse_selected";
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Bool>> first, Port<Input> a, Port<Input> b)
+        {
+            auto flat = wire<stdlib::collapse_keys>(w, selected(w, first, a, b)).template as<TSD<Key, TS<Int>>>();
+            return wire<CollapsedText<Key>>(w, flat);
+        }
+    };
+}  // namespace
+
+TEST_CASE("collections: unpartition and collapse_keys drop inner keys that only the old source had (hgraph#2452)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+
+    using Inner = TSD<Int, TS<Int>>;
+    using Outer = TSD<Int, Inner>;
+    const auto inner = [](std::initializer_list<std::pair<Int, Int>> changes, std::initializer_list<Int> removed = {}) {
+        return dict_delta<Int, TS<Int>>(changes, removed);
+    };
+    const auto first = values<Bool>(true, none, false, none);
+
+    SECTION("unpartition")
+    {
+        // Partition 7 is in both. 8 and 9 are in one each, and key 4 moves
+        // from 7 to 9. Later ticks of b find the ownership right.
+        const auto a = values<Value>(dict_delta<Int, Inner>({{7, inner({{1, 10}, {2, 20}, {4, 40}})}, {8, inner({{5, 50}})}}));
+        const auto b = values<Value>(dict_delta<Int, Inner>({{7, inner({{2, 21}, {3, 30}})}, {9, inner({{4, 41}})}}), none,
+                                     none, dict_delta<Int, Inner>({{7, inner({}, {3})}}, {9}));
+        CHECK_OUTPUT((eval_node<UnpartitionSelected>(first, a, b)),
+                     values<Value>(inner({{1, 10}, {2, 20}, {4, 40}, {5, 50}}), none,
+                                   inner({{2, 21}, {3, 30}, {4, 41}}, {1, 5}), inner({}, {3, 4})));
+    }
+
+    SECTION("collapse_keys, two levels")
+    {
+        const auto a = values<Value>(dict_delta<Int, Inner>({{7, inner({{1, 10}, {2, 20}})}, {8, inner({{5, 50}})}}));
+        const auto b = values<Value>(dict_delta<Int, Inner>({{7, inner({{2, 21}, {3, 30}})}}), none, none,
+                                     dict_delta<Int, Inner>({{7, inner({{2, 22}}, {3})}}));
+        CHECK_OUTPUT((eval_node<CollapseSelected<Outer, FixedTuple<Int, Int>>>(first, a, b)),
+                     values<Str>(Str{"7.1=10 7.2=20 8.5=50"}, none, Str{"7.2=21 7.3=30"}, Str{"7.2=22"}));
+    }
+
+    SECTION("collapse_keys, three levels")
+    {
+        using Deep = TSD<Int, Outer>;
+        const auto deep = [&](std::initializer_list<std::pair<Int, Value>> changes) {
+            return dict_delta<Int, Outer>({{0, dict_delta<Int, Inner>(changes)}});
+        };
+        CHECK_OUTPUT((eval_node<CollapseSelected<Deep, FixedTuple<Int, Int, Int>>>(
+                         values<Bool>(true, false), values<Value>(deep({{7, inner({{1, 1}, {2, 2}})}, {8, inner({{5, 5}})}})),
+                         values<Value>(deep({{7, inner({{2, 2}, {3, 3}})}})))),
+                     values<Str>(Str{"0.7.1=1 0.7.2=2 0.8.5=5"}, Str{"0.7.2=2 0.7.3=3"}));
+    }
+}
+
 // Explicitly selected; normal correctness gates do not run timing work.
 //   hgraph_unit_tests '[unpartition-scaling]'
 // n partitions of two keys arrive in one tick and all leave in the next. The

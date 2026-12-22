@@ -1395,9 +1395,14 @@ namespace hgraph::stdlib
                 };
                 ankerl::unordered_dense::set<Prefix, PrefixHash, PrefixEqual> removed_prefixes;
                 std::vector<std::uint8_t> removed_lengths(depth + 1, 0);   // not vector<bool>: GCC 14 array-bounds
+                // After the input moves to another source, a level below the
+                // root lists every key as added and none as removed. The sweep
+                // then looks each output key up in the input (hgraph#2452).
+                bool levels_resampled = false;
 
                 const std::function<void(const TSDInputView &, Prefix &)> collect_removed =
                     [&](const TSDInputView &level, Prefix &path) {
+                        levels_resampled = levels_resampled || level.base().sampled_through_ancestor();
                         for (const ValueView &removed : level.removed_keys())
                         {
                             path.emplace_back(removed);
@@ -1415,12 +1420,26 @@ namespace hgraph::stdlib
                         }
                     };
 
-                const auto erase_removed_prefixes = [&] {
-                    if (removed_prefixes.empty()) { return; }
+                const std::function<bool(const TSDInputView &, const IndexedValueView &, std::size_t)> has_leaf =
+                    [&](const TSDInputView &level, const IndexedValueView &components, std::size_t index) {
+                        const auto component = components.at(index);
+                        if (!level.contains(component)) { return false; }
+                        if (index + 1 == depth) { return true; }
+                        const TSInputView child = level.at(component);
+                        return child.valid() && has_leaf(TSDInputView{child.borrowed_ref()}, components, index + 1);
+                    };
+
+                const auto erase_removed_prefixes = [&](const TSDInputView &root) {
+                    if (removed_prefixes.empty() && !levels_resampled) { return; }
                     std::vector<Value> stale;
                     for (const auto [key, child] : dict_out.items())
                     {
                         const auto components = key.as_indexed_view();
+                        if (levels_resampled && !has_leaf(root, components, 0))
+                        {
+                            stale.emplace_back(key);
+                            continue;
+                        }
                         for (std::size_t length = 1; length <= depth; ++length)
                         {
                             if (removed_lengths[length] != 0 &&
@@ -1480,7 +1499,7 @@ namespace hgraph::stdlib
                 const TSDInputView &root = ts;
                 std::vector<Value>  path;
                 collect_removed(root, path);
-                erase_removed_prefixes();
+                erase_removed_prefixes(root);
                 walk(root, path);
             }
         };
@@ -2096,28 +2115,27 @@ namespace hgraph::stdlib
                     (void)members_mutation.remove(inner_key);
                 };
 
+                // The keys a partition owns, copied: the caller changes the set.
+                const auto owned_by = [&](const ValueView &outer_key) {
+                    std::vector<Value> owned;
+                    if (!member_dict.contains(outer_key)) { return owned; }
+                    TSOutputView members = member_dict.at(outer_key);
+                    if (!members.valid()) { return owned; }
+                    // Held in locals: the range must not outlive its views
+                    // (GCC 14 -Wdangling-reference).
+                    const auto &member_data = members.data_view();
+                    const auto  member_set  = member_data.as_set();
+                    for (const ValueView &inner_key : member_set.values()) { owned.emplace_back(inner_key); }
+                    return owned;
+                };
+
                 // The outer key is deliberately absent from the result, so a
                 // removed partition's flattened keys are found through its
                 // member set: the cost is the partition's own keys.
                 for (const ValueView &outer_key : ts.removed_keys())
                 {
                     if (!member_dict.contains(outer_key)) { continue; }
-                    std::vector<Value> removed;
-                    {
-                        TSOutputView members = member_dict.at(outer_key);
-                        if (members.valid())
-                        {
-                            // Held in locals: the range must not outlive its views
-                            // (GCC 14 -Wdangling-reference).
-                            const auto &member_data = members.data_view();
-                            const auto  member_set  = member_data.as_set();
-                            for (const ValueView &inner_key : member_set.values())
-                            {
-                                removed.emplace_back(inner_key);
-                            }
-                        }
-                    }
-                    for (const Value &inner_key : removed)
+                    for (const Value &inner_key : owned_by(outer_key))
                     {
                         const std::optional<Value> owner = owner_of(inner_key.view());
                         if (!owner || !owner->view().equals(outer_key)) { continue; }
@@ -2137,6 +2155,17 @@ namespace hgraph::stdlib
                         disown(inner_key);
                         (void)out_mutation.erase(inner_key);
                         (void)owner_mutation.erase(inner_key);
+                    }
+                    // After the input moves to another source, a partition in
+                    // both lists every key as added and none as removed
+                    // (hgraph#2452).
+                    if (!inner.base().sampled_through_ancestor()) { continue; }
+                    for (const Value &inner_key : owned_by(outer_key))
+                    {
+                        if (inner_dict.contains(inner_key.view())) { continue; }
+                        disown(inner_key.view());
+                        (void)out_mutation.erase(inner_key.view());
+                        (void)owner_mutation.erase(inner_key.view());
                     }
                 }
 
