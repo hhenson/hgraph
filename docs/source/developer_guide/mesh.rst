@@ -323,7 +323,9 @@ requested again before then is created in a slot of its own
 old slot until the ordinary erase (hgraph#2373). The output dictionary does give
 the key its old element back, so ``create_instance`` discards what that element
 holds before the key returns. The removal then stays in the cycle's delta unless
-the new instance publishes. On node
+the new instance publishes. A set that publishes first in a later cycle adds
+every member it holds, because the removal told readers to drop them all
+(hgraph#2509). On node
 stop: stop all instances, clear the output and dependency state.
 
 Implementation status

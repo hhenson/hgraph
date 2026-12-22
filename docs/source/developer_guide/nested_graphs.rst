@@ -1074,8 +1074,12 @@ ts…)``).
      notified and see an invalid, unmodified output until it publishes.
      A retained window's next publication carries a replacement delta.
      A withdrawn set retains its retired slots and removal mask while invalid
-     so its next publication removes dropped members and omits surviving ones
-     from additions. A withdrawn dictionary similarly retains its retired
+     so its next publication removes dropped members. That publication adds
+     every member it holds, those the old value also held among them: readers
+     saw no value in between, and an enclosing dictionary withdrew the key, so
+     a copy built from its deltas holds none of them (hgraph#2509). Publishing
+     in the cycle of the replacement still omits surviving members from
+     additions. A withdrawn dictionary similarly retains its retired
      slots and removal mask while invalid so its next publication withdraws
      unrewritten keys and propagates replacement state to reused window, set,
      and dictionary children. Fixed bundle fields and list positions that the
