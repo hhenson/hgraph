@@ -144,6 +144,22 @@ namespace hgraph::python_bridge
             }
         }
 
+        /** Whether one logging argument supplies the ``%(name)s`` fields.
+
+            The rule of ``logging.LogRecord``: a non-empty
+            ``collections.abc.Mapping``. ``PyMapping_Check`` is not that test;
+            it accepts anything with ``__getitem__``, a tuple included. */
+        [[nodiscard]] bool is_logger_field_mapping(nb::handle argument)
+        {
+            const nb::object mapping = nb::module_::import_("collections.abc").attr("Mapping");
+            const int matches = PyObject_IsInstance(argument.ptr(), mapping.ptr());
+            if (matches < 0) { nb::raise_python_error(); }
+            if (matches == 0) { return false; }
+            const int non_empty = PyObject_IsTrue(argument.ptr());
+            if (non_empty < 0) { nb::raise_python_error(); }
+            return non_empty != 0;
+        }
+
         [[nodiscard]] nb::str format_logger_message(nb::handle message,
                                                      const nb::args &args)
         {
@@ -152,7 +168,7 @@ namespace hgraph::python_bridge
             if (args.empty()) { return text; }
 
             PyObject *operands = args.ptr();
-            if (args.size() == 1 && PyMapping_Check(args[0].ptr()) != 0)
+            if (args.size() == 1 && is_logger_field_mapping(args[0]))
             {
                 operands = args[0].ptr();
             }

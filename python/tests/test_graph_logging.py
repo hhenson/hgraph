@@ -9,6 +9,7 @@ import logging
 import sys
 
 import pytest
+from frozendict import frozendict
 
 import hgraph as hg
 from hgraph.test import eval_node
@@ -125,3 +126,44 @@ def test_log_respects_its_level(caplog):
         eval_node(g, [1])
 
     assert not [r for r in caplog.records if "quiet" in r.getMessage()]
+
+
+@pytest.mark.parametrize(
+    "message, value, expected",
+    [
+        ("Value: %s", (1, 2), "Value: (1, 2)"),
+        ("Value: %s", (1,), "Value: (1,)"),
+        ("Value: %s", (), "Value: ()"),
+        ("Value: %s", [1, 2], "Value: [1, 2]"),
+        ("Value: %s", "ab", "Value: ab"),
+        ("Value: %s", {}, "Value: {}"),
+        ("Value: %s", {"a": 1}, "Value: {'a': 1}"),
+        ("Value: %(name)s", {"name": 7}, "Value: 7"),
+        ("Value: %(name)s", frozendict(name=7), "Value: 7"),
+    ],
+)
+def test_injected_logger_formats_one_argument_as_logging_does(caplog, message, value, expected):
+    record = logging.LogRecord("hgraph", logging.INFO, "", 0, message, (value,), None)
+    assert record.getMessage() == expected
+
+    @hg.compute_node
+    def f(ts: hg.TS[int], logger: hg.LOGGER = None) -> hg.TS[bool]:
+        logger.info(message, value)
+        return True
+
+    with caplog.at_level(logging.INFO, logger="hgraph"):
+        assert eval_node(f, [1]) == [True]
+
+    assert [r for r in caplog.records if r.getMessage().endswith(expected)]
+
+
+def test_injected_logger_formats_a_ticked_tuple(caplog):
+    @hg.compute_node
+    def f(ts: hg.TS[tuple[int, ...]], logger: hg.LOGGER = None) -> hg.TS[bool]:
+        logger.info("Value: %s", ts.value)
+        return True
+
+    with caplog.at_level(logging.INFO, logger="hgraph"):
+        assert eval_node(f, [(1, 2)]) == [True]
+
+    assert [r for r in caplog.records if r.getMessage().endswith("Value: (1, 2)")]
