@@ -4095,36 +4095,35 @@ namespace hgraph::ts_data_plan_factory_detail
             throw std::logic_error("TSDataPlanFactory: slot key binding has the wrong schema");
         }
 
+        // The element can follow the active graph, so it is part of the key.
+        if (schema.kind == TSTypeKind::TSD)
+        {
+            return synthesise_slot_tsd_plan(schema, key_binding, element_type_for(schema, TypeRole::Data));
+        }
+
         std::lock_guard lock(slot_plan_mutex());
         auto &entries = custom_tsd_slot_plan_entries();
         const TSDSlotPlanKey key{&schema, key_binding, {}};
         if (const auto it = entries.find(key); it != entries.end()) { return it->second->root_plan; }
 
         auto entry = std::make_unique<SlotPlanEntry>();
-        if (schema.kind == TSTypeKind::TSS)
-        {
-            entry->tss_context = TSSStoragePlanContext{.key_binding = key_binding};
-            // Deliberately no copy/move lifecycle hooks: TSS slots are stable
-            // path targets for observers and key-set projections.
-            entry->storage_plan = std::make_unique<MemoryUtils::StoragePlan>(MemoryUtils::StoragePlan{
-                .layout                       = MemoryUtils::layout_for<TSSSlotStorage>(),
-                .lifecycle                    = {.construct      = &tss_storage_construct,
-                                                 .destroy        = &slot_storage_destroy<TSSSlotStorage>,
-                                                 .copy_construct = nullptr,
-                                                 .move_construct = nullptr,
-                                                 .copy_assign    = nullptr,
-                                                 .move_assign    = nullptr},
-                .lifecycle_context            = &entry->tss_context,
-                .composite_kind_tag           = MemoryUtils::CompositeKind::None,
-                .trivially_destructible       = false,
-                .trivially_copyable           = false,
-                .trivially_move_constructible = false,
-            });
-        }
-        else
-        {
-            entry = make_tsd_slot_plan_entry(key_binding, element_type_for(schema, TypeRole::Data));
-        }
+        entry->tss_context = TSSStoragePlanContext{.key_binding = key_binding};
+        // Deliberately no copy/move lifecycle hooks: TSS slots are stable
+        // path targets for observers and key-set projections.
+        entry->storage_plan = std::make_unique<MemoryUtils::StoragePlan>(MemoryUtils::StoragePlan{
+            .layout                       = MemoryUtils::layout_for<TSSSlotStorage>(),
+            .lifecycle                    = {.construct      = &tss_storage_construct,
+                                             .destroy        = &slot_storage_destroy<TSSSlotStorage>,
+                                             .copy_construct = nullptr,
+                                             .move_construct = nullptr,
+                                             .copy_assign    = nullptr,
+                                             .move_assign    = nullptr},
+            .lifecycle_context            = &entry->tss_context,
+            .composite_kind_tag           = MemoryUtils::CompositeKind::None,
+            .trivially_destructible       = false,
+            .trivially_copyable           = false,
+            .trivially_move_constructible = false,
+        });
 
         entry->root_plan = entry->storage_plan.get();
         const auto *result = entry->root_plan;

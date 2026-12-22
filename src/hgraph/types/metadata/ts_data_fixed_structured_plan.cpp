@@ -45,7 +45,7 @@ namespace hgraph::ts_data_plan_factory_detail
             auto &factory = TSDataPlanFactory::instance();
             const auto *snapshot = active_type_realization();
             if (snapshot != nullptr && schema.value_schema != nullptr &&
-                (schema.kind == TSTypeKind::TS || schema.kind == TSTypeKind::TSB))
+                schema.kind == TSTypeKind::TS)
             {
                 const auto realized = value_type_for_active_realization(schema.value_schema);
                 const auto canonical = ValuePlanFactory::instance().type_for(schema.value_schema);

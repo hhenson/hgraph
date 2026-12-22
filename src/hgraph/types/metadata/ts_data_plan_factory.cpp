@@ -82,6 +82,19 @@ namespace hgraph
 
     namespace ts_data_plan_factory_detail
     {
+        ValueTypeRef canonical_realization(const TSValueTypeMetaData &schema)
+        {
+            if (active_type_realization() == nullptr) { return {}; }
+            const auto *part = &schema;
+            while (part != nullptr && (part->kind == TSTypeKind::TSD || part->is_unbounded_tsl()))
+            {
+                part = part->element_ts();
+            }
+            if (!fixed_root(part) || part->value_schema == nullptr) { return {}; }
+            const auto realized = value_type_for_active_realization(part->value_schema);
+            return realized == ValuePlanFactory::instance().type_for(part->value_schema) ? ValueTypeRef{} : realized;
+        }
+
         TSRoleTypeRef standalone_ts_storage_type(const TSValueTypeMetaData &schema,
                                                     TypeRole role,
                                                     bool embedded)
@@ -201,6 +214,12 @@ namespace hgraph
             }
 
             auto &factory = TSDataPlanFactory::instance();
+            if (!is_dynamic_list_ts_data(schema) && !is_window_ts_data(schema))
+            {
+                if (embedded) throw std::invalid_argument("embedded TSData storage requires its root plan");
+                return role == TypeRole::Output ? factory.output_type_for(&schema).as_role()
+                                                : factory.data_type_for(&schema).as_role();
+            }
             const auto *plan = factory.plan_for(&schema);
             if (plan == nullptr) throw std::logic_error("standalone TSData storage plan is not resolved");
 
@@ -217,55 +236,21 @@ namespace hgraph
                     intern_ts_type(schema, role, *plan, ops, standalone_label(schema, role, embedded))};
             }
 
-            if (is_window_ts_data(schema))
-            {
-                const auto *window = plan->find_component("window");
-                const auto *tracking = plan->find_component("tracking");
-                if (window == nullptr || tracking == nullptr)
-                    throw std::logic_error("standalone TSW storage components are not resolved");
-                const auto &ops = window_ts_data_ops(schema, *plan, window->offset, tracking->offset,
-                                                     role, embedded);
-                return TSRoleTypeRef{
-                    intern_ts_type(schema, role, *plan, ops, standalone_label(schema, role, embedded))};
-            }
-
-            if (is_fixed_structured_ts_data(schema))
-            {
-                const auto *value = plan->find_component("value");
-                const auto *aux = plan->find_component("aux");
-                if (value == nullptr || aux == nullptr)
-                    throw std::logic_error("standalone fixed TSData components are not resolved");
-                return embedded_ts_storage_type(schema, role, *plan, value->offset, aux->offset, !embedded);
-            }
-
-            if (is_slot_ts_data(schema))
-            {
-                const auto &ops = slot_ts_data_ops(schema, *plan, 0, role, embedded);
-                const auto label = ts_labels::record_label(
-                    schema.kind == TSTypeKind::TSS ? ts_labels::Family::TSS : ts_labels::Family::TSD,
-                    role, embedded ? ts_labels::Position::Embedded : ts_labels::Position::Root);
-                return TSRoleTypeRef{intern_ts_type(schema, role, *plan, ops, label)};
-            }
-
-            const auto *value = plan->find_component("value");
+            const auto *window = plan->find_component("window");
             const auto *tracking = plan->find_component("tracking");
-            if (value == nullptr || tracking == nullptr)
-                throw std::logic_error("standalone scalar TSData components are not resolved");
-            if (embedded)
-                return embedded_ts_storage_type(schema, role, *plan, value->offset, tracking->offset, false);
-            const auto value_type = ValuePlanFactory::instance().type_for(schema.value_schema);
-            const auto delta_type = ValuePlanFactory::instance().type_for(schema.delta_value_schema);
-            if (!value_type || !delta_type)
-                throw std::logic_error("standalone scalar TSData value types are not resolved");
-            const auto &ops = atomic_ts_data_ops(schema.kind, value_type, delta_type, *plan,
-                                                 value->offset, tracking->offset);
-            const auto label = schema.kind == TSTypeKind::REF
-                                   ? ts_labels::record_label(ts_labels::Family::REF, role,
-                                                             ts_labels::Position::Root)
-                                   : std::string_view{};
-            return TSRoleTypeRef{intern_ts_type(schema, role, *plan, ops, label)};
+            if (window == nullptr || tracking == nullptr)
+                throw std::logic_error("standalone TSW storage components are not resolved");
+            const auto &ops = window_ts_data_ops(schema, *plan, window->offset, tracking->offset,
+                                                 role, embedded);
+            return TSRoleTypeRef{
+                intern_ts_type(schema, role, *plan, ops, standalone_label(schema, role, embedded))};
         }
     }  // namespace ts_data_plan_factory_detail
+
+    TSDataPlanFactory::RealizedKey TSDataPlanFactory::canonical_key(const TSValueTypeMetaData &schema)
+    {
+        return RealizedKey{&schema, plan_detail::canonical_realization(schema)};
+    }
 
     TSDataPlanFactory &TSDataPlanFactory::instance()
     {
@@ -281,15 +266,18 @@ namespace hgraph
             return nullptr;
         }
 
+        const auto key = canonical_key(*schema);
         {
             std::lock_guard lock(mutex_);
-            if (const auto it = cache_.find(schema); it != cache_.end())
+            if (const auto it = cache_.find(key); it != cache_.end())
             {
                 return it->second;
             }
         }
 
-        return synthesise(schema);
+        const auto *plan = synthesise(schema);
+        std::lock_guard lock(mutex_);
+        return cache_.try_emplace(key, plan).first->second;
     }
 
     const MemoryUtils::StoragePlan *TSDataPlanFactory::find(const TSValueTypeMetaData *schema) const
@@ -299,8 +287,9 @@ namespace hgraph
             return nullptr;
         }
 
+        const auto                  key = canonical_key(*schema);
         std::lock_guard lock(mutex_);
-        const auto                  it = cache_.find(schema);
+        const auto                  it = cache_.find(key);
         return it == cache_.end() ? nullptr : it->second;
     }
 
@@ -325,16 +314,17 @@ namespace hgraph
     TSDataTypeRef TSDataPlanFactory::data_type_for(const TSValueTypeMetaData *schema)
     {
         if (!migrated_root(schema)) throw std::invalid_argument("data_type_for requires a migrated TS schema");
+        const auto key = canonical_key(*schema);
         {
             std::lock_guard lock(mutex_);
-            if (const auto it = data_type_cache_.find(schema); it != data_type_cache_.end()) return it->second;
+            if (const auto it = data_type_cache_.find(key); it != data_type_cache_.end()) return it->second;
         }
         if (plan_detail::is_dynamic_list_ts_data(*schema) || plan_detail::is_window_ts_data(*schema))
         {
             const auto storage_type = plan_detail::standalone_ts_storage_type(*schema, TypeRole::Data);
             const auto type = TSDataTypeRef::checked(storage_type);
             std::lock_guard lock(mutex_);
-            return data_type_cache_.try_emplace(schema, type).first->second;
+            return data_type_cache_.try_emplace(key, type).first->second;
         }
         const auto *plan = plan_for(schema);
         if (slot_root(schema))
@@ -344,7 +334,7 @@ namespace hgraph
             const auto type = TSDataTypeRef::checked(intern_ts_type(
                 *schema, TypeRole::Data, *plan, ops, root_label(schema->kind, TypeRole::Data)));
             std::lock_guard lock(mutex_);
-            return data_type_cache_.try_emplace(schema, type).first->second;
+            return data_type_cache_.try_emplace(key, type).first->second;
         }
         if (fixed_root(schema))
         {
@@ -356,7 +346,7 @@ namespace hgraph
                 *schema, TypeRole::Data, *plan, value->offset, aux->offset, true);
             const auto type = TSDataTypeRef::checked(storage_type);
             std::lock_guard lock(mutex_);
-            return data_type_cache_.try_emplace(schema, type).first->second;
+            return data_type_cache_.try_emplace(key, type).first->second;
         }
         const auto value_type = ValuePlanFactory::instance().type_for(schema->value_schema);
         const auto delta_type = ValuePlanFactory::instance().type_for(schema->delta_value_schema);
@@ -371,23 +361,25 @@ namespace hgraph
                                                    root_label(schema->kind, TypeRole::Data)),
                                                std::integral_constant<TypeRole, TypeRole::Data>{});
         std::lock_guard lock(mutex_);
-        return data_type_cache_.try_emplace(schema, type).first->second;
+        return data_type_cache_.try_emplace(key, type).first->second;
     }
 
     TSOutputTypeRef TSDataPlanFactory::output_type_for(const TSValueTypeMetaData *schema)
     {
         if (!migrated_root(schema)) throw std::invalid_argument("output_type_for requires a migrated TS schema");
+        const auto key = canonical_key(*schema);
         {
             std::lock_guard lock(mutex_);
-            if (const auto it = output_type_cache_.find(schema); it != output_type_cache_.end()) return it->second;
+            if (const auto it = output_type_cache_.find(key); it != output_type_cache_.end()) return it->second;
         }
         if (plan_detail::is_dynamic_list_ts_data(*schema) || plan_detail::is_window_ts_data(*schema))
         {
             const auto storage_type = plan_detail::standalone_ts_storage_type(*schema, TypeRole::Output);
             const auto type = TSOutputTypeRef::checked(storage_type);
             std::lock_guard lock(mutex_);
-            return output_type_cache_.try_emplace(schema, type).first->second;
+            return output_type_cache_.try_emplace(key, type).first->second;
         }
+        if (key.value && fixed_root(schema)) { return output_type_for(schema, key.value); }
         if (fixed_root(schema))
         {
             const auto *plan = plan_for(schema);
@@ -399,7 +391,12 @@ namespace hgraph
                 *schema, TypeRole::Output, *plan, value->offset, aux->offset, true);
             const auto type = TSOutputTypeRef::checked(storage_type);
             std::lock_guard lock(mutex_);
-            return output_type_cache_.try_emplace(schema, type).first->second;
+            return output_type_cache_.try_emplace(key, type).first->second;
+        }
+        if (key.value && slot_root(schema))
+        {
+            // plan_for reserves a data-role element; this one is an output.
+            return output_type_for(schema, output_type_for(schema->element_ts()).as_role());
         }
         if (slot_root(schema))
         {
@@ -409,7 +406,7 @@ namespace hgraph
             const auto type = TSOutputTypeRef::checked(intern_ts_type(
                 *schema, TypeRole::Output, *plan, ops, root_label(schema->kind, TypeRole::Output)));
             std::lock_guard lock(mutex_);
-            return output_type_cache_.try_emplace(schema, type).first->second;
+            return output_type_cache_.try_emplace(key, type).first->second;
         }
         const auto data_type = data_type_for(schema);
         const auto type = checked_ts_role_type(
@@ -417,7 +414,7 @@ namespace hgraph
                            root_label(schema->kind, TypeRole::Output)),
             std::integral_constant<TypeRole, TypeRole::Output>{});
         std::lock_guard lock(mutex_);
-        return output_type_cache_.try_emplace(schema, type).first->second;
+        return output_type_cache_.try_emplace(key, type).first->second;
     }
 
     TSOutputTypeRef TSDataPlanFactory::output_type_for(
@@ -436,7 +433,7 @@ namespace hgraph
         // both are lookups of their own, and construction asked them per
         // node instance (5% of Python-node construction, 2026-10-10
         // profile) although the answer is a per-type fact.
-        const RealizedOutputKey requested_key{schema, ValueTypeRef{}, requested};
+        const RealizedKey requested_key{schema, ValueTypeRef{}, requested};
         {
             std::lock_guard lock(mutex_);
             if (const auto found = requested_output_type_cache_.find(requested_key);
@@ -467,7 +464,7 @@ namespace hgraph
         // constructed under its realization (construct_py profile,
         // 2026-10-10, 4% in python_cache_beneficial), although the answer is
         // a per-(schema, binding, variant) fact.
-        const RealizedOutputKey requested_key{schema, value_binding, requested};
+        const RealizedKey requested_key{schema, value_binding, requested};
         {
             std::lock_guard lock(mutex_);
             if (const auto found = requested_output_type_cache_.find(requested_key);
@@ -486,8 +483,7 @@ namespace hgraph
                                                                         ValueStorageVariant requested)
     {
         const bool scalar = plan_detail::is_compact_atomic_ts_data(*schema);
-        const bool fixed = schema->kind == TSTypeKind::TSB &&
-                           plan_detail::is_fixed_structured_ts_data(*schema);
+        const bool fixed = plan_detail::is_fixed_structured_ts_data(*schema);
         if ((!scalar && !fixed) || !value_binding || value_binding.schema() != schema->value_schema)
         {
             throw std::invalid_argument(
@@ -509,7 +505,7 @@ namespace hgraph
         {
             return output_type_for(schema);
         }
-        const RealizedOutputKey key{schema, value_binding,
+        const RealizedKey key{schema, value_binding,
                                     selection.effective};
         {
             std::lock_guard lock(mutex_);
@@ -625,15 +621,19 @@ namespace hgraph
 
     TSDataTypeRef TSDataPlanFactory::find_data_type(const TSValueTypeMetaData *schema) const noexcept
     {
+        if (schema == nullptr) { return {}; }
+        const auto key = canonical_key(*schema);
         std::lock_guard lock(mutex_);
-        const auto it = data_type_cache_.find(schema);
+        const auto it = data_type_cache_.find(key);
         return it == data_type_cache_.end() ? TSDataTypeRef{} : it->second;
     }
 
     TSOutputTypeRef TSDataPlanFactory::find_output_type(const TSValueTypeMetaData *schema) const noexcept
     {
+        if (schema == nullptr) { return {}; }
+        const auto key = canonical_key(*schema);
         std::lock_guard lock(mutex_);
-        const auto it = output_type_cache_.find(schema);
+        const auto it = output_type_cache_.find(key);
         return it == output_type_cache_.end() ? TSOutputTypeRef{} : it->second;
     }
 
@@ -645,51 +645,19 @@ namespace hgraph
         }
         if (plan_detail::is_dynamic_list_ts_data(*schema))
         {
-            const auto *plan = plan_detail::synthesise_dynamic_list_plan(*schema);
-
-            std::lock_guard lock(mutex_);
-            if (const auto it = cache_.find(schema); it != cache_.end())
-            {
-                return it->second;
-            }
-            cache_.emplace(schema, plan);
-            return plan;
+            return plan_detail::synthesise_dynamic_list_plan(*schema);
         }
         if (plan_detail::is_fixed_structured_ts_data(*schema))
         {
-            const auto *plan = plan_detail::synthesise_fixed_plan(*schema);
-
-            std::lock_guard lock(mutex_);
-            if (const auto it = cache_.find(schema); it != cache_.end())
-            {
-                return it->second;
-            }
-            cache_.emplace(schema, plan);
-            return plan;
+            return plan_detail::synthesise_fixed_plan(*schema);
         }
         if (plan_detail::is_window_ts_data(*schema))
         {
-            const auto *plan = plan_detail::synthesise_window_plan(*schema);
-
-            std::lock_guard lock(mutex_);
-            if (const auto it = cache_.find(schema); it != cache_.end())
-            {
-                return it->second;
-            }
-            cache_.emplace(schema, plan);
-            return plan;
+            return plan_detail::synthesise_window_plan(*schema);
         }
         if (plan_detail::is_slot_ts_data(*schema))
         {
-            const auto *plan = plan_detail::synthesise_slot_plan(*schema);
-
-            std::lock_guard lock(mutex_);
-            if (const auto it = cache_.find(schema); it != cache_.end())
-            {
-                return it->second;
-            }
-            cache_.emplace(schema, plan);
-            return plan;
+            return plan_detail::synthesise_slot_plan(*schema);
         }
         if (!plan_detail::is_compact_atomic_ts_data(*schema))
         {
@@ -706,15 +674,7 @@ namespace hgraph
         builder.reserve(2);
         builder.add_field("value", *value_plan);
         builder.add_field("tracking", MemoryUtils::plan_for<TSDataTracking>());
-        const auto *plan = &builder.build();
-
-        std::lock_guard lock(mutex_);
-        if (const auto it = cache_.find(schema); it != cache_.end())
-        {
-            return it->second;
-        }
-        cache_.emplace(schema, plan);
-        return plan;
+        return &builder.build();
     }
 
 } // namespace hgraph

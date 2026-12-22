@@ -889,7 +889,11 @@ current value, followed by an auxiliary tracking tree. This keeps all
 current value bytes collected together under the same recursive layout
 that the value layer uses. For example ``TSL[TS[int], Size[2]]`` stores
 its current values as the exact fixed ``List[int, 2]`` value plan, so
-the value region is suitable for buffer-oriented access.
+the value region is suitable for buffer-oriented access. Inside a graph the
+value and auxiliary regions use the plans realized for that graph, so an element
+with a closed Bundle union has room for every alternative. The factory caches
+these plans and types by schema and realized binding: one resolved at wiring, or
+for another graph, never serves this one.
 
 .. code-block:: text
 

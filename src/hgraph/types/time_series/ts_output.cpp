@@ -65,21 +65,14 @@ realized_output_type_for(const TSValueTypeMetaData *schema,
     return {};
   }
 
-  if (schema->value_schema != nullptr &&
-      (schema->kind == TSTypeKind::TS || schema->kind == TSTypeKind::TSB)) {
+  if (schema->value_schema != nullptr && schema->kind == TSTypeKind::TS) {
     const auto realized = active_graph_value_realization()
                               ? snapshot.graph_type_for(schema->value_schema)
                               : snapshot.type_for(schema->value_schema);
-    if (schema->kind == TSTypeKind::TS &&
-        (realized !=
-             ValuePlanFactory::instance().type_for(schema->value_schema) ||
-         value_storage != ValueStorageVariant::Native)) {
-      return factory.output_type_for(schema, realized, value_storage);
-    }
     if (realized !=
-        ValuePlanFactory::instance().type_for(schema->value_schema)) {
-      return factory.output_type_for(schema, realized,
-                                     ValueStorageVariant::Native);
+            ValuePlanFactory::instance().type_for(schema->value_schema) ||
+        value_storage != ValueStorageVariant::Native) {
+      return factory.output_type_for(schema, realized, value_storage);
     }
   }
 
