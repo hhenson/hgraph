@@ -936,6 +936,11 @@ namespace hgraph::stdlib
                         "{}: the Frame{} holds no table", reject_empty_frames ? "record" : "to_table",
                         key_text(chain)));
                 }
+                if (frame_rows(frame) == 0 && sink.empty_frame != nullptr)
+                {
+                    sink.empty_frame(sink.context);
+                    return;
+                }
                 if (frame_rows(frame) == 0 && reject_empty_frames)
                 {
                     throw std::invalid_argument("record: zero-row Frame ticks cannot be recorded");

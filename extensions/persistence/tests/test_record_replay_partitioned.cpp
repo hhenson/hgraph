@@ -12,9 +12,11 @@
 
 #include <hgraph/lib/std/operators/table_rows.h>
 #include <hgraph/lib/std/std_operators.h>
+#include <hgraph/lib/std/operators/data_frame.h>
 #include <hgraph/lib/std/value_util.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
+#include <hgraph/runtime/logger.h>
 #include <hgraph/types/graph_wiring.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/persistence/recording_options.h>
@@ -26,6 +28,8 @@
 #include <hgraph/types/value/value_builder.h>
 
 #include <arrow/api.h>
+
+#include <spdlog/sinks/ringbuffer_sink.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -99,6 +103,13 @@ using namespace hgraph::persistence::store;
         std::shared_ptr<arrow::Array> result;
         require_arrow(builder.Finish(&result));
         return result;
+    }
+
+    [[nodiscard]] std::shared_ptr<arrow::Array> key_column(const std::vector<std::string> &keys)
+    {
+        arrow::StringBuilder builder;
+        require_arrow(builder.AppendValues(keys));
+        return finish(builder);
     }
 
     /** A ``tuple[str, ...]`` wiring argument. The rename parameters are
@@ -336,6 +347,36 @@ using namespace hgraph::persistence::store;
 
     using QuoteBundle = UnNamedTSB<Field<"bid", TS<Int>>, Field<"ask", TS<Int>>>;
     using BundledPrices = TSD<Str, QuoteBundle>;
+
+    struct UngroupRecordGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "ungroup_record_graph";
+
+        static Port<TS<FrameOf<Row>>> compose(Wiring &w, Port<TSD<Str, TS<FrameOf<Row>>>> ts)
+        {
+            return RecordGraph<TS<FrameOf<Row>>>::compose(
+                w, wire<stdlib::data_frame::ungroup>(w, ts).as<TS<FrameOf<Row>>>());
+        }
+    };
+
+    /** The process log while in scope, without the run's own lines. */
+    struct CapturedWarnings
+    {
+        std::shared_ptr<spdlog::logger> previous{log::shared_logger()};
+        std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> sink{
+            std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(16)};
+
+        CapturedWarnings()
+        {
+            auto logger = std::make_shared<spdlog::logger>("hgraph-record-test", sink);
+            logger->set_pattern("%v");
+            logger->set_level(spdlog::level::warn);
+            log::set_logger(std::move(logger));
+        }
+        CapturedWarnings(const CapturedWarnings &) = delete;
+        CapturedWarnings &operator=(const CapturedWarnings &) = delete;
+        ~CapturedWarnings() { log::set_logger(previous); }
+    };
 
     template <typename Book, typename Quote> auto bid_field(Quote &quote)
     {
@@ -591,15 +632,79 @@ TEST_CASE("partitioned record/replay: a keyed frame removal round-trips")
     CHECK(echoed.table->Equals(*recorded.table));
 }
 
-TEST_CASE("partitioned record/replay: zero-row frame ticks are rejected explicitly")
+TEST_CASE("partitioned record/replay: a frame with no rows is not written, and is reported once (hgraph#2523)")
+{
+    GlobalContext context;
+    use_frame_backend(context);
+    using Frames = TS<FrameOf<Row>>;
+    using KeyedFrames = TSD<Str, Frames>;
+    const Frame full = row_frame({1, 2}, {10, 20});
+    const Frame next = row_frame({3}, {30});
+    const Frame empty = row_frame({}, {});
+    const auto first = dict_delta<Str, Frames>({{Str{"p"}, full}});
+
+    const auto check_warning = [](CapturedWarnings &log, std::string_view when) {
+        const auto lines = log.sink->last_formatted();
+        REQUIRE(lines.size() == 1);
+        CHECK_THAT(lines.front(), Catch::Matchers::ContainsSubstring("record: 'book.ticks' at " + std::string{when}));
+        CHECK_THAT(lines.front(), Catch::Matchers::ContainsSubstring(
+                                      "the empty frame was not written, and a replay keeps the rows before it"));
+    };
+
+    SECTION("a lone frame")
+    {
+        CapturedWarnings log;
+        (void)eval_node<RecordGraph<Frames>>(values<Frame>(full, empty, empty, next));
+        check_warning(log, "1970-01-01 00:00:00.000002");
+        // The rows held before the empty frames are written at stop.
+        CHECK(frame_rows(test_detail::store_read("book.ticks")) == 3);
+        const auto replayed = eval_node<ReplayGraph<Frames>>();
+        REQUIRE(replayed.size() == 4);
+        CHECK(equals(replayed[0].value(), full));
+        CHECK_FALSE(replayed[1].has_value());
+        CHECK_FALSE(replayed[2].has_value());
+        CHECK(equals(replayed[3].value(), next));
+    }
+    SECTION("under a key")
+    {
+        CapturedWarnings log;
+        (void)eval_node<RecordGraph<KeyedFrames>>(
+            values<Value>(first, dict_delta<Str, Frames>({{Str{"p"}, empty}, {Str{"q"}, next}})));
+        check_warning(log, "1970-01-01 00:00:00.000002");
+        const Frame recorded = test_detail::store_read("book.ticks");
+        CHECK(recorded.table->GetColumnByName("__key_1__")->ToString() ==
+              arrow::ChunkedArray{key_column({"p", "p", "q"})}.ToString());
+        (void)eval_node<EchoGraph<KeyedFrames>>();
+        CHECK(equals(test_detail::store_read("book.echo"), recorded));
+    }
+    SECTION("ungroup whose last key goes away")
+    {
+        CapturedWarnings log;
+        (void)eval_node<UngroupRecordGraph>(values<Value>(first, dict_delta<Str, Frames>({}, {Str{"p"}})));
+        check_warning(log, "1970-01-01 00:00:00.000002");
+        CHECK(frame_rows(test_detail::store_read("book.ticks")) == 2);
+    }
+    SECTION("ungroup whose keys all hold a frame with no rows")
+    {
+        CapturedWarnings log;
+        (void)eval_node<UngroupRecordGraph>(
+            values<Value>(first, dict_delta<Str, Frames>({{Str{"p"}, empty}, {Str{"q"}, empty}})));
+        check_warning(log, "1970-01-01 00:00:00.000002");
+        CHECK(frame_rows(test_detail::store_read("book.ticks")) == 2);
+    }
+    SECTION("nothing to report")
+    {
+        CapturedWarnings log;
+        (void)eval_node<RecordGraph<Frames>>(values<Frame>(full, next));
+        CHECK(log.sink->last_formatted().empty());
+    }
+}
+
+TEST_CASE("partitioned record/replay: a frame with no table is rejected explicitly")
 {
     GlobalContext context;
     use_frame_backend(context);
 
-    const Frame empty = row_frame({}, {});
-    CHECK_THROWS_WITH(
-        (void)eval_node<RecordGraph<TS<FrameOf<Row>>>>(values<Frame>(empty)),
-        Catch::Matchers::ContainsSubstring("zero-row Frame ticks cannot be recorded"));
     CHECK_THROWS_WITH(
         (void)eval_node<RecordGraph<TS<FrameOf<Row>>>>(values<Frame>(Frame{})),
         Catch::Matchers::ContainsSubstring("record: the Frame holds no table"));

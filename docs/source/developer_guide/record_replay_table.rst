@@ -779,9 +779,12 @@ reachable through ``TS[Frame[...]]`` payloads below). Python-parity rules:
 - **``Frame``-valued ``TS``** payloads are multi-row: ``to_table`` explodes
   the tick's frame into one row per frame row (shared bitemporal cells);
   ``from_table`` rebuilds the frame. A frame with no rows is an empty tuple
-  of rows; under a ``TSD``, and in ``record``, it is an error, because no row
-  can say that it is empty. A ``Frame`` that holds no table is an error in
-  all of them. The typed wiring marker
+  of rows; under a ``TSD``, ``to_table`` raises, because no row can say that a
+  key's frame is empty. ``record`` does not write a frame with no rows, alone
+  or under a key. The recording holds no trace of it, so **a replay keeps the
+  rows before it**. ``record`` logs one warning for each recording, at the
+  first such frame, with the recording's name and the time. A ``Frame`` that
+  holds no table is an error in all of them. The typed wiring marker
   ``Frame[Schema]`` maps to an interned typed frame meta
   (``TypeRegistry::frame(bundle)`` — the ``series(element)`` pattern:
   shared storage plan + ops, distinct meta carrying the column schema).

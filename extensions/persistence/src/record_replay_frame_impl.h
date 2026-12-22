@@ -11,7 +11,9 @@
 #include <arrow/array.h>
 #include <arrow/table.h>
 #include <arrow/util/key_value_metadata.h>
+#include <fmt/chrono.h>
 #include <hgraph/lib/std/operators/io.h>
+#include <hgraph/runtime/logger.h>
 #include <hgraph/runtime/node_scheduler.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/operator_dispatch.h>
@@ -173,6 +175,8 @@ namespace hgraph::persistence
             WithdrawnRows withdrawn_rows{};
             std::vector<std::string> validity_columns{};
             std::size_t first_validity{};
+            /** The one warning that this recording left out an empty frame. */
+            bool empty_frame_reported{false};
 
             static constexpr std::size_t dropped = static_cast<std::size_t>(-1);
         };
@@ -186,6 +190,11 @@ namespace hgraph::persistence
             std::int64_t observation_row{-1};
             std::size_t value_cells{0};
             bool incomplete{false};
+            bool empty_frame{false};
+
+            static void skip_empty_frame(void *context) {
+                static_cast<RecordingSink *>(context)->empty_frame = true;
+            }
 
             static void cell(void *context, std::size_t column, const ValueView &value)
             {
@@ -228,13 +237,15 @@ namespace hgraph::persistence
                 end_row(context);
             }
             [[nodiscard]] table_ts_detail::RowSink counting_sink() {
-                return {.context = this, .cell = &count_cell, .end_row = &count_row};
+                return {.context = this, .cell = &count_cell, .end_row = &count_row,
+                        .empty_frame = &skip_empty_frame};
             }
 
             [[nodiscard]] table_ts_detail::RowSink sink()
             {
                 return table_ts_detail::RowSink{
-                    .context = this, .cell = &cell, .end_row = &end_row};
+                    .context = this, .cell = &cell, .end_row = &end_row,
+                    .empty_frame = &skip_empty_frame};
             }
         };
 
@@ -669,7 +680,7 @@ namespace hgraph::persistence
             Scalar<"frame_prefix", Str> frame_prefix, Scalar<"mode", ToTableMode> mode,
             Scalar<"flush_rows", Int>           flush_rows,
             Scalar<"flush_interval", TimeDelta> flush_interval, Scalar<"model", Str>, Scalar<"track_validity", Bool> track_validity,
-            State<FrameRecorderState> state, GlobalStateView gs, DateTime now)
+            State<FrameRecorderState> state, GlobalStateView gs, DateTime now, LoggerView log)
         {
             static_cast<void>(key);
             static_cast<void>(recordable_id);
@@ -725,6 +736,13 @@ namespace hgraph::persistence
                 // stop() could publish while unwinding the graph.
                 handle->discard = true;
                 throw;
+            }
+            if (recording.empty_frame && !handle->empty_frame_reported)
+            {
+                handle->empty_frame_reported = true;
+                log.warn("record: '{}' at {:%Y-%m-%d %H:%M:%S}: the empty frame was not written, and a "
+                         "replay keeps the rows before it. This is reported once for each recording.",
+                         handle->fq_key, now);
             }
             const bool row_limit =
                 handle->flush_rows > 0 && handle->recorder.rows() >= handle->flush_rows;

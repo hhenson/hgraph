@@ -353,9 +353,10 @@ def test_the_frame_columns_of_a_frame_valued_leaf_can_be_prefixed():
     assert _rows(frame) == 2
 
 
-def test_a_zero_row_frame_tick_is_rejected_instead_of_disappearing():
+def test_a_zero_row_frame_tick_is_not_written_and_is_reported_once(caplog):
+    """The rows before it are still written at stop, and a replay keeps them."""
+    import logging
     import pyarrow as pa
-    import pytest
     from dataclasses import dataclass
 
     @dataclass(frozen=True)
@@ -363,14 +364,42 @@ def test_a_zero_row_frame_tick_is_rejected_instead_of_disappearing():
         instrument: str
         value: float
 
-    tick = pa.table(
-        {
-            "instrument": pa.array([], type=pa.string()),
-            "value": pa.array([], type=pa.float64()),
-        }
-    )
-    with pytest.raises(Exception, match="zero-row Frame ticks cannot be recorded"):
-        _record([tick], hg.TS[hg.Frame[PriceRow]])
+    rows = pa.table({"instrument": ["a", "b"], "value": [1.0, 2.0]})
+    empty = rows.slice(0, 0)
+    with caplog.at_level(logging.WARNING, logger="hgraph"):
+        frame = _record([rows, empty, empty], hg.TS[hg.Frame[PriceRow]])
+
+    assert _rows(frame) == 2
+    (message,) = [r.getMessage() for r in caplog.records if "empty frame" in r.getMessage()]
+    assert "'native.out' at 1970-01-01 00:00:00.000002" in message
+    assert "a replay keeps the rows before it" in message
+    (replayed,) = _round_trip([rows, empty], hg.TS[hg.Frame[PriceRow]])
+    assert replayed.equals(rows)
+
+
+@pytest.mark.parametrize("nothing_left", ["last key removed", "every frame empty"])
+def test_ungroup_with_nothing_left_keeps_the_recording(nothing_left):
+    """hgraph#2523: it published a frame with no table, and ``record`` stopped the graph."""
+    import pyarrow as pa
+    from dataclasses import dataclass
+    from hgraph.adaptors.data_frame import ungroup
+
+    @dataclass(frozen=True)
+    class PriceRow(hg.CompoundScalar):
+        instrument: str
+        value: float
+
+    @hg.graph
+    def g(ts: hg.TSD[str, hg.TS[hg.Frame[PriceRow]]]):
+        hg.record(ungroup(ts), key="out", recordable_id="native")
+
+    rows = pa.table({"instrument": ["a", "b"], "value": [1.0, 2.0]})
+    last = {"p": hg.REMOVE} if nothing_left == "last key removed" else {"p": rows.slice(0, 0)}
+    with hg.GlobalState():
+        hg.set_record_replay_model("DataFrame")
+        with hg.RecordReplayContext(mode=hg.RecordReplayEnum.RECORD):
+            hg.eval_node(g, [{"p": rows}, last])
+        assert _rows(hg.frame_store_read("native.out")) == 2
 
 
 def test_a_prefixed_frame_valued_leaf_round_trips_all_rows():

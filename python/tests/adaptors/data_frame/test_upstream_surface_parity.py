@@ -7,6 +7,7 @@ parity delegates.
 """
 
 from dataclasses import dataclass
+from datetime import datetime
 import inspect
 
 import pyarrow as pa
@@ -236,6 +237,31 @@ def test_concat_and_ungroup_join_frames_of_one_row_schema(kind):
     assert out.equals(expected)
     (out,) = eval_node(plain, ts=[fd({"x": first, "y": second})])
     assert out.equals(expected)
+
+
+@pytest.mark.parametrize("nothing_left", ["last key removed", "every frame empty"])
+def test_ungroup_with_nothing_left_is_a_frame_with_no_rows(nothing_left):
+    """hgraph#2523: it was a frame with no table, which ``to_table`` refuses."""
+    from hgraph import REMOVE, to_table
+    from hgraph.adaptors.data_frame import ungroup
+
+    @graph
+    def plain(ts: TSD[str, TS[Frame[Row]]]) -> TS[Frame[Row]]:
+        return ungroup(ts)
+
+    @graph
+    def table(ts: TSD[str, TS[Frame[Row]]]) -> TS[tuple[tuple[datetime, datetime, str, int], ...]]:
+        return to_table(ungroup(ts))
+
+    rows = pa.table({"k": ["a", "b"], "v": [1, 2]})
+    empty = rows.slice(0, 0)
+    ticks = [fd({"p": rows}), fd({"p": REMOVE if nothing_left == "last key removed" else empty})]
+    first, last = eval_node(plain, ts=ticks)
+    assert first.equals(rows)
+    assert last.equals(empty)
+    first, last = eval_node(table, ts=ticks)
+    assert [row[2:] for row in first] == [("a", 1), ("b", 2)]
+    assert last == ()
 
 
 def test_with_columns_public_delegate():

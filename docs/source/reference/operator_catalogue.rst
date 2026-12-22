@@ -7956,7 +7956,7 @@ are fixed when the graph is built.
 Returns
 ~~~~~~~
 
-One frame containing rows from all valid keyed values.
+One frame containing rows from all valid keyed values; a frame of the row schema with no rows when there are none.
 
 Python example
 ~~~~~~~~~~~~~~

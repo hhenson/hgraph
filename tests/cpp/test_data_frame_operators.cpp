@@ -699,6 +699,39 @@ namespace
         }
     };
 
+    /** One row under key ``p``; zero removes the key. */
+    struct RowItem
+    {
+        static constexpr auto name = "row_item";
+
+        static void eval(In<"a", TS<Int>> a, Out<TSD<Str, TS<Row>>> out)
+        {
+            if (a.value() == 0) { (void)out.erase(Str{"p"}); }
+            else { out.apply(Str{"p"}, row_value(a.value(), a.value() * 10).view()); }
+        }
+    };
+
+    struct UngroupItemsGraph
+    {
+        static constexpr auto name = "ungroup_items_graph";
+
+        static Port<TS<FrameOf<Row>>> compose(Wiring &w, Port<TS<Int>> a)
+        {
+            return wire<stdlib::data_frame::ungroup>(w, wire<RowItem>(w, a)).as<TS<FrameOf<Row>>>();
+        }
+    };
+
+    struct UngroupTableRoundTripGraph
+    {
+        static constexpr auto name = "ungroup_table_round_trip_graph";
+
+        static Port<TS<FrameOf<Row>>> compose(Wiring &w, Port<TSD<Str, TS<FrameOf<Row>>>> ts)
+        {
+            auto rows = wire<stdlib::to_table>(w, UngroupFrameGraph::compose(w, ts));
+            return wire<stdlib::from_table, TS<FrameOf<Row>>>(w, rows).as<TS<FrameOf<Row>>>();
+        }
+    };
+
     struct ProjectSeriesColumnGraph
     {
         static constexpr auto name = "project_series_column_graph";
@@ -1566,6 +1599,35 @@ TEST_CASE("data frame operators: ungroup concatenates keyed frames and materiali
     CHECK(equals(*keyed[0],
                  keyed_frame({1, 2, 3}, {10, 20, 30},
                              {"one", "one", "two"})));
+}
+
+TEST_CASE("data frame operators: ungroup with nothing left publishes its row schema with no rows (hgraph#2523)")
+{
+    stdlib::register_standard_operators();
+    using Frames = TS<FrameOf<Row>>;
+    const auto full = frame({1, 2}, {10, 20});
+    const auto empty = frame({}, {});
+    const auto first = dict_delta<Str, Frames>({{Str{"p"}, full}});
+    const auto check = [](const auto &out, const Frame &before, const Frame &after) {
+        REQUIRE(out.size() == 2);
+        REQUIRE(out[0].has_value());
+        CHECK(equals(*out[0], before));
+        REQUIRE(out[1].has_value());
+        CHECK(equals(*out[1], after));
+    };
+
+    // The last key goes away, and every key holds a frame with no rows.
+    for (const auto &second : {dict_delta<Str, Frames>({}, {Str{"p"}}),
+                               dict_delta<Str, Frames>({{Str{"p"}, empty}, {Str{"q"}, empty}})})
+    {
+        const auto input = values<Value>(first, second);
+        check(eval_node<UngroupFrameGraph>(input), full, empty);
+        check(eval_node<UngroupKeyedFrameGraph>(input), keyed_frame({1, 2}, {10, 20}, {"p", "p"}),
+              keyed_frame({}, {}, {}));
+        check(eval_node<UngroupTableRoundTripGraph>(input), full, empty);
+    }
+
+    check(eval_node<UngroupItemsGraph>(values<Int>(1, 0)), frame({1}, {10}), empty);
 }
 
 TEST_CASE("data frame operators: ungroup dereferences projected TSD bundle fields")

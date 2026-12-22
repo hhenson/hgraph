@@ -31,6 +31,10 @@ namespace hgraph
         void *context{nullptr};
         void (*cell)(void *context, std::size_t column, const ValueView &value){nullptr};
         void (*end_row)(void *context){nullptr};
+        /** Optional. A frame with no rows makes no ``cell`` or ``end_row``
+            call. A destination that sets this is told of each one, and the
+            frame is skipped; otherwise ``reject_empty_frames`` decides. */
+        void (*empty_frame)(void *context){nullptr};
     };
 
     /** Read-only rows supplied to ``TableTypeOps::apply``. Implementations
