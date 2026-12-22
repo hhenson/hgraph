@@ -435,6 +435,9 @@ namespace hgraph::python_bridge
         }
     };
 
+    [[nodiscard]] inline NodeScheduler
+    py_scheduler_for_node(const NodeView &node, DateTime now);
+
     /** Callback-scoped Python projection over the current native node. */
     struct PyNode
     {
@@ -459,8 +462,13 @@ namespace hgraph::python_bridge
 
         void notify_next_cycle() const
         {
-            static_cast<void>(checked());
-            scheduler.schedule(MIN_TD);
+            const NodeView current = checked();
+            // A generator keeps this view across cycles, but a scheduler view
+            // fixes its evaluation time: take a fresh one. A view of another
+            // node has no scheduler, and scheduling through it still raises.
+            const NodeScheduler live =
+                scheduler.valid() ? py_scheduler_for_node(current, current.graph().evaluation_time()) : scheduler;
+            live.schedule(MIN_TD);
         }
     };
 
