@@ -71,18 +71,19 @@ namespace hgraph::detail
         /**
          * The dictionary key this node denotes when its parent is a TSD
          * (hgraph#2115), empty for every other parent. A dictionary slot is
-         * only an ordinal within one producer, so the key, not the slot, is
-         * the identity of the path: ``slot`` is where the key sits on the
-         * current producer, or ``TS_DATA_NO_CHILD_ID`` while that producer
-         * lacks it (a detached node, kept in the parent's ``children`` under a
-         * synthetic key ``detached_token`` so several can coexist). A TSD
-         * node holds at most one child per key and per slot.
+         * only an ordinal within one producer, so the key is the identity of
+         * the path: ``target_child_at_node`` resolves it against whichever
+         * producer is bound, and ``slot`` is only the key under which the
+         * parent's ``children`` map owns the node (the slot it was created at,
+         * or a synthetic key above any slot for an extra node of the same
+         * slot). A node with no activity is relabelled when another key is read
+         * at its slot, so retention follows the dictionary's slots, not the
+         * keys ever read.
          */
         Value entry_key{};
-        std::size_t detached_token{0};
-        /** Next ``detached_token`` of this node's detached children. */
-        std::size_t next_detached_token{0};
-        /** Key index of this (TSD) node's keyed children, attached or detached. */
+        /** Extra nodes this (TSD) node owns under synthetic ``children`` keys. */
+        std::size_t extra_children{0};
+        /** Key index of this (TSD) node's keyed children. */
         std::unique_ptr<TSInputTargetEntryIndex, TSInputTargetEntryIndexDelete> entry_index{};
         /**
          * Resolved facts of ``observed`` (RFC 0008 stage 6), recomputed by
@@ -104,14 +105,6 @@ namespace hgraph::detail
         [[nodiscard]] bool has_any_active() const noexcept;
         [[nodiscard]] DynamicStorageMetrics dynamic_storage_metrics() const noexcept;
         TSInputTargetActiveNode &ensure_child(std::size_t slot_index);
-        /**
-         * Re-resolve the slot of every keyed child of this TSD node against
-         * ``dict`` (the producer's dictionary at this node) and re-key the
-         * children map. Nodes are moved, never destroyed, so their addresses
-         * and subscriptions stay valid; a key the producer lacks leaves a
-         * detached node (hgraph#2115).
-         */
-        void reslot_dict_children(const TSDDataView &dict);
         void clear_observed() noexcept;
         /** Recompute ``resolved`` from ``observed`` (cleared when unbound). */
         void refresh_resolved() noexcept;
@@ -244,8 +237,7 @@ namespace hgraph::detail
         void key_set_source_invalidated(const TSDataTracking *source) noexcept;
         [[nodiscard]] TSInputTargetActiveNode &root_node();
         [[nodiscard]] TSInputTargetActiveNode &child_node(TSInputTargetActiveNode *parent, std::size_t slot,
-                                                          const ValueView *entry_key = nullptr,
-                                                          const TSValueTypeMetaData *schema = nullptr);
+                                                          const ValueView *entry_key = nullptr);
         void make_active(TSInputTargetActiveNode *node, const TSDataView &observed,
                          TSInputObservationKind observation_kind, Notifiable *target_notifier);
         void make_key_active(TSInputTargetActiveNode *node, const TSDataView &observed,
@@ -353,6 +345,14 @@ namespace hgraph::detail
                                                  const TSInputTargetActiveNode *node) noexcept;
     [[nodiscard]] const TSValueTypeMetaData *target_path_schema(const TSDataView &target_link,
                                                                 const TSInputTargetActiveNode *node) noexcept;
+    /**
+     * The child of ``parent`` (of schema ``parent_schema``) that ``node``
+     * denotes on the producer in hand. A dictionary child resolves its key
+     * (hgraph#2115); every other parent uses the node's position.
+     */
+    [[nodiscard]] TSDataView target_child_at_node(const TSValueTypeMetaData *parent_schema,
+                                                  const TSDataView &parent,
+                                                  const TSInputTargetActiveNode &node);
     [[nodiscard]] TSInputTargetActiveNode *target_link_child_node(const TSDataView &view,
                                                                   TSInputTargetActiveNode *parent,
                                                                   std::size_t slot,

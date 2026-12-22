@@ -464,8 +464,8 @@ namespace hgraph
         read_fn read_{&read_empty};
         const TSValueTypeMetaData *schema_{nullptr};
         struct TargetStep {
-            TSDataView (*project)(const TSDataView &, std::size_t){nullptr};
-            std::size_t index{0};
+            const detail::TSInputTargetActiveNode *node{nullptr};
+            const TSValueTypeMetaData *parent_schema{nullptr};
         };
         TSDataStorageRef<> value_{};
         const detail::TSInputTargetLinkStorage *link_{nullptr};

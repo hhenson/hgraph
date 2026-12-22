@@ -111,20 +111,20 @@ namespace hgraph
             const auto *root_schema = detail::target_link_schema(raw_data);
             if (root_schema == nullptr) { return best; }
             return fallback_on_exception(best, [&] {
-                std::vector<std::size_t> slots;
+                std::vector<const detail::TSInputTargetActiveNode *> path;
                 for (const auto *cur = node->parent; cur != nullptr && cur->parent != nullptr; cur = cur->parent)
                 {
-                    slots.push_back(cur->slot);
+                    path.push_back(cur);
                 }
-                if (slots.empty()) { return best; }
+                if (path.empty()) { return best; }
                 TSDataView current = root_producer.borrowed_ref();
                 const auto *current_schema = root_schema;
-                for (auto it = slots.rbegin(); it != slots.rend(); ++it)
+                for (auto it = path.rbegin(); it != path.rend(); ++it)
                 {
                     const auto &ops = detail::input_endpoint_ops_for(current_schema);
                     if (ops.target_child == nullptr || ops.child_schema == nullptr) { break; }
-                    current = ops.target_child(current, *it);
-                    current_schema = ops.child_schema(current_schema, *it);
+                    current = detail::target_child_at_node(current_schema, current, **it);
+                    current_schema = ops.child_schema(current_schema, (*it)->slot);
                     if (!current.valid() || current_schema == nullptr) { break; }
                     if (const auto *inner = detail::target_link_storage(current); inner != nullptr)
                     {
@@ -152,18 +152,19 @@ namespace hgraph
             const auto *root_schema = detail::target_link_schema(raw_data);
             if (root_schema == nullptr || root_schema->kind != TSTypeKind::TSD) { return {}; }
             return fallback_on_exception(ValueView{}, [&]() -> ValueView {
-                std::vector<std::size_t> slots;
+                std::vector<const detail::TSInputTargetActiveNode *> path;
                 for (const auto *cur = node; cur != nullptr && cur->parent != nullptr; cur = cur->parent)
                 {
-                    slots.push_back(cur->slot);
+                    path.push_back(cur);
                 }
-                if (slots.empty()) { return {}; }
+                if (path.empty()) { return {}; }
                 ValueView delta = raw_data.delta_value(
                     target_delta_time(root_link->tracking.last_modified_time, evaluation_time));
                 TSDataView current = root_link->producer_view().borrowed_ref();
                 const auto *current_schema = root_schema;
-                for (auto it = slots.rbegin(); it != slots.rend(); ++it)
+                for (auto it = path.rbegin(); it != path.rend(); ++it)
                 {
+                    const auto &step_node = **it;
                     if (!delta.has_value() || !current.valid() || current_schema == nullptr) { return {}; }
                     const auto step = [&](const ValueView &entry) { delta = ValueView{entry.binding(), entry.data()}; };
                     switch (current_schema->kind)
@@ -171,7 +172,8 @@ namespace hgraph
                         case TSTypeKind::TSD:
                         {
                             const auto modified = delta.as_bundle().at("modified").as_map();
-                            const auto key = current.as_dict().key_at_slot(*it);
+                            if (!step_node.entry_key.has_value()) { return {}; }
+                            const auto key = step_node.entry_key.view();
                             if (!modified.contains(key)) { return {}; }
                             step(modified.at(key));
                             break;
@@ -179,21 +181,21 @@ namespace hgraph
                         case TSTypeKind::TSL:
                         {
                             const auto modified = delta.as_bundle().at("modified").as_map();
-                            const Value index{static_cast<Int>(*it)};
+                            const Value index{static_cast<Int>(step_node.slot)};
                             if (!modified.contains(index.view())) { return {}; }
                             step(modified.at(index.view()));
                             break;
                         }
                         case TSTypeKind::TSB:
-                            step(delta.as_bundle().at(*it));
+                            step(delta.as_bundle().at(step_node.slot));
                             break;
                         default:
                             return {};
                     }
                     const auto &ops = detail::input_endpoint_ops_for(current_schema);
                     if (ops.target_child == nullptr || ops.child_schema == nullptr) { return {}; }
-                    current = ops.target_child(current, *it);
-                    current_schema = ops.child_schema(current_schema, *it);
+                    current = detail::target_child_at_node(current_schema, current, step_node);
+                    current_schema = ops.child_schema(current_schema, step_node.slot);
                 }
                 return delta;
             });
@@ -209,12 +211,12 @@ namespace hgraph
             const TSOutput *owner = link.target_output().output();
             TSDataView current = link.target_view();
             const auto *current_schema = &root_schema;
-            std::vector<std::size_t> slots;
+            std::vector<const detail::TSInputTargetActiveNode *> path;
             for (const auto *cur = node; cur != nullptr && cur->parent != nullptr; cur = cur->parent)
             {
-                slots.push_back(cur->slot);
+                path.push_back(cur);
             }
-            for (auto it = slots.rbegin(); it != slots.rend(); ++it)
+            for (auto it = path.rbegin(); it != path.rend(); ++it)
             {
                 if (!current.valid() || current_schema == nullptr) { return {}; }
                 if (const auto *inner = detail::target_link_storage(current); inner != nullptr)
@@ -223,8 +225,8 @@ namespace hgraph
                 }
                 const auto &ops = detail::input_endpoint_ops_for(current_schema);
                 if (ops.target_child == nullptr || ops.child_schema == nullptr) { return {}; }
-                current = ops.target_child(current, *it);
-                current_schema = ops.child_schema(current_schema, *it);
+                current = detail::target_child_at_node(current_schema, current, **it);
+                current_schema = ops.child_schema(current_schema, (*it)->slot);
             }
             if (!current.valid()) { return {}; }
             return TSOutputHandle{owner, current};
@@ -1323,18 +1325,20 @@ namespace hgraph
             if (route.link_ == nullptr || root_schema == nullptr) {
                 throw std::logic_error("prepare_reference_route requires target-link storage");
             }
-            std::vector<std::size_t> indices;
+            std::vector<const detail::TSInputTargetActiveNode *> nodes;
             for (const auto *node = data_.target_path_node(); node != nullptr && node->parent != nullptr; node = node->parent) {
-                indices.push_back(node->slot);
+                nodes.push_back(node);
             }
             const auto *parent_schema = root_schema;
-            for (auto position = indices.rbegin(); position != indices.rend(); ++position) {
+            for (auto position = nodes.rbegin(); position != nodes.rend(); ++position) {
                 const auto &ops = detail::input_endpoint_ops_for(parent_schema);
                 if (ops.target_child == nullptr || ops.child_schema == nullptr) {
                     throw std::logic_error("prepare_reference_route requires a declared child path");
                 }
-                route.path_.push_back({ops.target_child, *position});
-                parent_schema = ops.child_schema(parent_schema, *position);
+                // The step holds the stable path node, not the slot it showed:
+                // a dictionary entry follows its key across a retarget.
+                route.path_.push_back({*position, parent_schema});
+                parent_schema = ops.child_schema(parent_schema, (*position)->slot);
             }
         }
         if (declared->kind == TSTypeKind::REF)
@@ -1382,7 +1386,7 @@ namespace hgraph
             if (const auto *inner = detail::target_link_storage(current); inner != nullptr) {
                 owner = inner->producer_output().output();
             }
-            current = step.project(current, step.index);
+            current = detail::target_child_at_node(step.parent_schema, current, *step.node);
             if (!current.valid()) { return {}; }
         }
         if (const auto *inner = detail::target_link_storage(current); inner != nullptr) {

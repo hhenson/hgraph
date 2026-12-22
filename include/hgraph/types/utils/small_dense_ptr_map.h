@@ -278,62 +278,6 @@ namespace hgraph::detail
             return false;
         }
 
-        /**
-         * Move every entry out through ``function(key, std::unique_ptr&&)`` and
-         * leave the map empty. The pointees are not destroyed, so a caller can
-         * re-insert them under new keys without invalidating their addresses.
-         */
-        template <typename Function>
-        void drain(Function &&function)
-        {
-            SmallDensePtrMap taken{std::move(*this)};
-            for (const auto &entry : taken.entries())
-            {
-                auto &mutable_entry = const_cast<value_type &>(entry);
-                std::invoke(function, std::as_const(mutable_entry.first), std::move(mutable_entry.second));
-            }
-        }
-
-        /**
-         * Remove ``key`` and return its pointee instead of destroying it
-         * (null when absent). The address stays valid for the new owner.
-         */
-        [[nodiscard]] pointer_type extract(const Key &key) noexcept
-        {
-            value_type *entry = nullptr;
-            switch (representation())
-            {
-            case Representation::Empty: return {};
-            case Representation::Single:
-            {
-                auto *single = static_cast<value_type *>(storage());
-                if (!KeyEqual{}(single->first, key)) { return {}; }
-                pointer_type extracted = std::move(single->second);
-                replace_with(Representation::Empty, nullptr);
-                return extracted;
-            }
-            case Representation::Small:
-            {
-                const auto values = static_cast<SmallStorage *>(storage())->values();
-                const auto found = std::find_if(values.begin(), values.end(), [&](const value_type &candidate) {
-                    return KeyEqual{}(candidate.first, key);
-                });
-                if (found != values.end()) { entry = &*found; }
-                break;
-            }
-            case Representation::Dense:
-            {
-                auto *dense = static_cast<DenseStorage *>(storage());
-                if (const auto found = dense->find(key); found != dense->end()) { entry = &*found; }
-                break;
-            }
-            }
-            if (entry == nullptr) { return {}; }
-            pointer_type extracted = std::move(entry->second);
-            static_cast<void>(erase(key));  // the entry now holds no pointee
-            return extracted;
-        }
-
         template <typename Function>
         void for_each(Function &&function)
         {

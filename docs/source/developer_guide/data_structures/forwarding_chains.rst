@@ -100,22 +100,25 @@ follow the individual path subscriptions. If the new producer lacks an
 active position or dictionary key, the path stays active without a
 subscription there. A later move can attach it again. A dictionary slot is
 only an ordinal within one producer, so an active dictionary child is
-identified by its key (hgraph#2115). Each active node under a dictionary
-records the key it denotes, and its parent keeps a key index of them, so a
-node is found by key in one hash probe and a dictionary holds at most one
-node per key and per slot. A re-point re-resolves every keyed child to the
-slot the new producer holds its key in (a key removed this cycle keeps its
-removed slot). Two producers holding the same keys in reversed slot order
-therefore leave each path on its own key, and a tick of the other key stays
-silent. The re-key moves nodes and never destroys one, so views holding a
-node and the subscriptions it owns stay valid. The retry pass of an
-unchanged producer does not re-key. A key the new producer lacks keeps its
-node, detached (no slot), until a producer holding it returns. Navigating
-to a key resumes its node: a node found on a stale slot, detached, or
-unsubscribed because its key was missing resubscribes there, and a node
-whose slot another key has taken (the slot was reused) is detached first.
-Navigation never scans the other children, so the cost stays per element
-(``[dict-key-scaling]``). For a growing list,
+identified by its key (hgraph#2115). Each node under a dictionary records the
+key it denotes, and its parent keeps a key index, so a node is found by key in
+one hash probe. Every projection of the path, whether to subscribe, to read a
+held view or to read a prepared reference route, resolves that key against
+the producer in hand (a key removed this cycle keeps its removed slot).
+Nothing re-keys on a retarget and no node moves or is destroyed, so views and
+routes that hold a node stay valid. Two producers holding the same keys in
+reversed slot order therefore leave each path on its own key, and a tick of
+the other key stays silent. A key the producer lacks makes the path wait, as a
+growing list's missing position does: the producer's next ticks retry it,
+including a dictionary that first becomes reachable on a retry (a list
+position that appears), and the arrival of the key reaches the consumer once.
+A node is reused for a new key read at its slot when it carries no activity,
+so reading successive keys retains one node per slot, not one per key ever
+read; an active node keeps its key. ``[dict-key-scaling]`` measures the
+per-element cost of activation, retarget and first navigation, and the cost
+and retained bytes of a fresh key per retarget. A repoint of an interior
+forwarding link that the outer input does not follow is a separate gap
+(hgraph#2264). For a growing list,
 the link also marks the branches waiting for a position, including when
 an in-place tail flush invalidates an active position on the same producer.
 Retries are gated on root list extent growth (or tail invalidation) so

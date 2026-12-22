@@ -819,6 +819,14 @@ namespace hgraph::detail
             return ops;
         }
 
+        /** A child of ``schema`` that can be absent now and appear later: a
+            growing list's position, or a dictionary's key. */
+        [[nodiscard]] bool awaits_position(const TSValueTypeMetaData &schema,
+                                           const TSInputTargetActiveNode &child) noexcept
+        {
+            return schema.is_unbounded_tsl() || (schema.kind == TSTypeKind::TSD && child.entry_key.has_value());
+        }
+
         [[nodiscard]] bool project_target_path(TSDataView &current,
                                                const TSValueTypeMetaData *&current_schema,
                                                const TSInputTargetActiveNode *node,
@@ -833,8 +841,10 @@ namespace hgraph::detail
 
             const auto &ops = input_endpoint_ops_for(current_schema);
             if (ops.target_child == nullptr || ops.child_schema == nullptr) { return false; }
-            current = ops.target_child(current, node->slot);
-            if (!current.valid() && current_schema->is_unbounded_tsl())
+            current = target_child_at_node(current_schema, current, *node);
+            // A growing list's missing position and a dictionary's missing key
+            // both wait for the producer to supply them (hgraph#2115).
+            if (!current.valid() && awaits_position(*current_schema, *node))
             {
                 if (missing_position != nullptr) { *missing_position = true; }
                 if (missing_nested_position != nullptr && node->parent->parent != nullptr)
@@ -859,14 +869,14 @@ namespace hgraph::detail
             });
         }
 
-        [[nodiscard]] bool path_has_unbounded_tsl(
+        [[nodiscard]] bool path_may_await_position(
             const TSValueTypeMetaData *root_schema,
             const TSInputTargetActiveNode *node) noexcept
         {
             if (root_schema == nullptr || node == nullptr || node->parent == nullptr) { return false; }
             const auto *parent_schema = target_schema_at_node(root_schema, node->parent);
-            if (parent_schema != nullptr && parent_schema->is_unbounded_tsl()) { return true; }
-            return path_has_unbounded_tsl(root_schema, node->parent);
+            if (parent_schema != nullptr && awaits_position(*parent_schema, *node)) { return true; }
+            return path_may_await_position(root_schema, node->parent);
         }
 
         void set_node_awaiting_leaf(TSInputTargetActiveNode &node, bool next_leaf) noexcept
@@ -976,24 +986,6 @@ namespace hgraph::detail
                     node.refresh_resolved();
                     subscribe_scheduling_notifier(state, node);
                     appeared = retry_missing && observed.bound() && observed.data_view().has_current_value();
-                }
-            }
-
-            // A dictionary slot is only an ordinal within one producer: keep
-            // each keyed child on its key, not on the slot it held before the
-            // retarget (hgraph#2115). The retry pass runs on an unchanged
-            // producer, where nothing moved.
-            if (!retry_missing && !node.children.empty())
-            {
-                const auto *node_schema = target_schema_at_node(&schema, &node);
-                if (node_schema != nullptr && node_schema->kind == TSTypeKind::TSD)
-                {
-                    TSDataView current = link.producer_view();
-                    const auto *current_schema = &schema;
-                    if (project_target_path(current, current_schema, &node, nullptr))
-                    {
-                        node.reslot_dict_children(current.as_dict());
-                    }
                 }
             }
 
@@ -1125,26 +1117,6 @@ namespace hgraph::detail
         return children.find(slot_index);
     }
 
-    bool TSInputTargetActiveNode::has_any_active() const noexcept
-    {
-        if (locally_active) { return true; }
-        return children.any_of([](std::size_t, const TSInputTargetActiveNode &child) {
-            return child.has_any_active();
-        });
-    }
-
-    DynamicStorageMetrics TSInputTargetActiveNode::dynamic_storage_metrics() const noexcept
-    {
-        DynamicStorageMetrics result = children.dynamic_storage_metrics() + key.dynamic_storage_metrics() +
-                                          entry_key.dynamic_storage_metrics();
-        children.for_each([&](std::size_t, const TSInputTargetActiveNode &child) {
-            result.live_bytes += sizeof(TSInputTargetActiveNode);
-            result.reserved_bytes += sizeof(TSInputTargetActiveNode);
-            result += child.dynamic_storage_metrics();
-        });
-        return result;
-    }
-
     /**
      * Key index of a TSD node's keyed children (hgraph#2115): every child
      * with an ``entry_key``, attached or detached, found by key in one hash
@@ -1181,22 +1153,46 @@ namespace hgraph::detail
             }
         };
         ankerl::unordered_dense::set<TSInputTargetActiveNode *, Hash, Equal> nodes;
+
+        [[nodiscard]] DynamicStorageMetrics dynamic_storage_metrics() const noexcept
+        {
+            using bucket_type = typename decltype(nodes)::bucket_type;
+            return {
+                .live_bytes = sizeof(TSInputTargetEntryIndex) +
+                              nodes.size() * (sizeof(TSInputTargetActiveNode *) + sizeof(bucket_type)),
+                .reserved_bytes = sizeof(TSInputTargetEntryIndex) +
+                                  nodes.values().capacity() * sizeof(TSInputTargetActiveNode *) +
+                                  nodes.bucket_count() * sizeof(bucket_type),
+            };
+        }
     };
 
     void TSInputTargetEntryIndexDelete::operator()(TSInputTargetEntryIndex *index) const noexcept { delete index; }
 
+    bool TSInputTargetActiveNode::has_any_active() const noexcept
+    {
+        if (locally_active) { return true; }
+        return children.any_of([](std::size_t, const TSInputTargetActiveNode &child) {
+            return child.has_any_active();
+        });
+    }
+
+    DynamicStorageMetrics TSInputTargetActiveNode::dynamic_storage_metrics() const noexcept
+    {
+        DynamicStorageMetrics result = children.dynamic_storage_metrics() + key.dynamic_storage_metrics() +
+                                          entry_key.dynamic_storage_metrics();
+        if (entry_index != nullptr) { result += entry_index->dynamic_storage_metrics(); }
+        children.for_each([&](std::size_t, const TSInputTargetActiveNode &child) {
+            result.live_bytes += sizeof(TSInputTargetActiveNode);
+            result.reserved_bytes += sizeof(TSInputTargetActiveNode);
+            result += child.dynamic_storage_metrics();
+        });
+        return result;
+    }
+
+
     namespace
     {
-        constexpr std::size_t detached_map_key(std::size_t token) noexcept
-        {
-            return TS_DATA_NO_CHILD_ID - 1 - token;
-        }
-
-        [[nodiscard]] std::size_t children_map_key(const TSInputTargetActiveNode &node) noexcept
-        {
-            return node.slot == TS_DATA_NO_CHILD_ID ? detached_map_key(node.detached_token) : node.slot;
-        }
-
         [[nodiscard]] TSInputTargetActiveNode *find_keyed_child(const TSInputTargetActiveNode &parent,
                                                                 const ValueView &key)
         {
@@ -1205,73 +1201,24 @@ namespace hgraph::detail
             return found != parent.entry_index->nodes.end() ? *found : nullptr;
         }
 
-        void index_keyed_child(TSInputTargetActiveNode &parent, TSInputTargetActiveNode &child)
+        /**
+         * Give ``child`` the key ``key`` (replacing any earlier one) and index
+         * it. Everything that can throw (the key copy, its hash, the index's
+         * growth) runs before the node or the index changes, so a failure
+         * leaves the node as it was and owned; no node is ever destroyed here.
+         */
+        void label_keyed_child(TSInputTargetActiveNode &parent, TSInputTargetActiveNode &child, const ValueView &key)
         {
+            Value fresh{key};
+            static_cast<void>(ValueHash{}(fresh));
             if (parent.entry_index == nullptr) { parent.entry_index.reset(new TSInputTargetEntryIndex{}); }
-            parent.entry_index->nodes.insert(&child);
-        }
-
-        /**
-         * Put ``node`` (a child of ``parent``) at ``slot`` (``TS_DATA_NO_CHILD_ID``
-         * detaches it), without destroying it. The target must be free: a
-         * collision would destroy a live node, so it is a hard error raised
-         * before anything moves.
-         */
-        void move_child(TSInputTargetActiveNode &parent, TSInputTargetActiveNode &node, std::size_t slot)
-        {
-            std::size_t token = node.detached_token;
-            if (slot == TS_DATA_NO_CHILD_ID) { token = parent.next_detached_token; }
-            const std::size_t target = slot == TS_DATA_NO_CHILD_ID ? detached_map_key(token) : slot;
-            if (parent.children.find(target) != nullptr)
-            {
-                throw std::logic_error("TSInput target path: a dictionary child moved onto an occupied slot");
-            }
-            auto owned = parent.children.extract(children_map_key(node));
-            if (owned.get() != &node) { throw std::logic_error("TSInput target path: child not owned by its parent"); }
-            if (slot == TS_DATA_NO_CHILD_ID)
-            {
-                ++parent.next_detached_token;
-                node.detached_token = token;
-            }
-            node.slot = slot;
-            static_cast<void>(parent.children.insert(target, std::move(owned)));
-        }
-
-        /**
-         * Re-key ``node.children`` by the slot ``resolve(child)`` names, in
-         * one pass. No child is destroyed: should two resolve to one slot (not
-         * reachable while keys are unique) the later one is detached instead.
-         * Unkeyed children are placed last so a keyed sibling wins a slot.
-         */
-        template <typename Resolve>
-        void rekey_children(TSInputTargetActiveNode &node, Resolve &&resolve)
-        {
-            std::vector<std::unique_ptr<TSInputTargetActiveNode>> taken;
-            taken.reserve(node.children.size());
-            node.children.drain([&](std::size_t, std::unique_ptr<TSInputTargetActiveNode> &&child) {
-                taken.push_back(std::move(child));
-            });
-            node.next_detached_token = 0;
-            std::vector<TSInputTargetActiveNode *> unplaced;
-            const auto place = [&](std::unique_ptr<TSInputTargetActiveNode> &child, std::size_t slot) {
-                if (slot != TS_DATA_NO_CHILD_ID && node.children.find(slot) != nullptr) { slot = TS_DATA_NO_CHILD_ID; }
-                child->slot = slot;
-                std::size_t map_key = slot;
-                if (slot == TS_DATA_NO_CHILD_ID)
-                {
-                    child->detached_token = node.next_detached_token++;
-                    map_key = detached_map_key(child->detached_token);
-                }
-                static_cast<void>(node.children.insert(map_key, std::move(child)));
-            };
-            for (auto &child : taken)
-            {
-                if (child->entry_key.has_value()) { place(child, resolve(std::as_const(*child))); }
-            }
-            for (auto &child : taken)
-            {
-                if (child != nullptr) { place(child, child->slot); }
-            }
+            auto &nodes = parent.entry_index->nodes;
+            // Grow geometrically: a reserve of size + 1 would reallocate on
+            // every insert and make reading n keys quadratic.
+            if (nodes.size() >= nodes.values().capacity()) { nodes.reserve(std::max<std::size_t>(8, 2 * nodes.size())); }
+            if (child.entry_key.has_value()) { nodes.erase(&child); }
+            child.entry_key = std::move(fresh);
+            nodes.insert(&child);
         }
     }  // namespace
 
@@ -1285,13 +1232,21 @@ namespace hgraph::detail
         });
     }
 
-    void TSInputTargetActiveNode::reslot_dict_children(const TSDDataView &dict)
+    TSDataView target_child_at_node(const TSValueTypeMetaData *parent_schema, const TSDataView &parent,
+                                    const TSInputTargetActiveNode &node)
     {
-        if (children.empty()) { return; }
-        rekey_children(*this, [&](const TSInputTargetActiveNode &child) {
-            // A key removed this cycle keeps its (removed) slot, as before.
-            return dict.find_stored_slot(child.entry_key.view());
-        });
+        const auto &ops = input_endpoint_ops_for(parent_schema);
+        if (ops.target_child == nullptr) { return {}; }
+        std::size_t slot = node.slot;
+        // A dictionary slot is an ordinal within one producer; the key is the
+        // identity of the path, so it is resolved against the producer in hand
+        // (hgraph#2115).
+        if (parent_schema != nullptr && parent_schema->kind == TSTypeKind::TSD && node.entry_key.has_value())
+        {
+            if (!parent.valid()) { return {}; }
+            slot = parent.as_dict().find_stored_slot(node.entry_key.view());
+        }
+        return ops.target_child(parent, slot);
     }
 
     void TSInputTargetActiveNode::clear_observed() noexcept
@@ -1571,7 +1526,7 @@ namespace hgraph::detail
                 node.observed.reset();
                 node.resolved = {};
                 if (node.locally_active && producer().bound() &&
-                    path_has_unbounded_tsl(root_schema, &node))
+                    path_may_await_position(root_schema, &node))
                 {
                     node.awaiting_leaf = true;
                     invalidated_awaiting = true;
@@ -2399,56 +2354,34 @@ namespace hgraph::detail
     }
 
     TSInputTargetActiveNode &TSInputTargetLinkStorage::child_node(TSInputTargetActiveNode *parent, std::size_t slot,
-                                                                  const ValueView *entry_key,
-                                                                  const TSValueTypeMetaData *schema)
+                                                                  const ValueView *entry_key)
     {
         auto &owner = parent != nullptr ? *parent : root_node();
         if (entry_key == nullptr) { return owner.ensure_child(slot); }
 
         // A dictionary child is identified by its key, never by the slot it
-        // happens to hold on this producer (hgraph#2115).
-        auto *by_key = find_keyed_child(owner, *entry_key);
-        auto *at_slot = owner.children.find(slot);
-        if (by_key != nullptr && by_key == at_slot)
-        {
-            // The key is back on the slot its node kept while it was missing
-            // (the producer removed and re-added it): an active node whose
-            // observation was lost then subscribes again.
-            if (schema != nullptr && by_key->locally_active && !by_key->observed.bound())
-            {
-                resubscribe_tree(*this, *schema, *by_key);
-            }
-            return *by_key;
-        }
+        // holds on this producer (hgraph#2115): a node stays with its key
+        // while the producer moves. Ownership never moves, so a held view or
+        // route stays valid.
+        if (auto *by_key = find_keyed_child(owner, *entry_key); by_key != nullptr) { return *by_key; }
 
-        // The slot is held by another key (the slot was reused): that node's
-        // key is not on this slot, so release its subscriptions and detach it.
-        const auto detach = [&](TSInputTargetActiveNode &node) {
-            unsubscribe_tree(node, state_.scheduling_notifier);
-            move_child(owner, node, TS_DATA_NO_CHILD_ID);
-        };
-        if (by_key != nullptr)
+        // A new key. The node last created at this slot is reused when it
+        // carries no activity, so reading successive keys of a dictionary
+        // retains one node per slot, not one per key ever read; an active
+        // node keeps its key, and the new key gets its own node.
+        if (auto *candidate = owner.children.find(slot); candidate != nullptr)
         {
-            // The key's node sits elsewhere: on a stale slot or detached.
-            if (at_slot != nullptr) { detach(*at_slot); }
-            unsubscribe_tree(*by_key, state_.scheduling_notifier);
-            move_child(owner, *by_key, slot);
-            if (schema != nullptr) { resubscribe_tree(*this, *schema, *by_key); }
-            return *by_key;
-        }
-        if (at_slot != nullptr)
-        {
-            if (!at_slot->entry_key.has_value())
+            if (!candidate->has_any_active())
             {
-                at_slot->entry_key = Value{*entry_key};
-                index_keyed_child(owner, *at_slot);
-                return *at_slot;
+                label_keyed_child(owner, *candidate, *entry_key);
+                return *candidate;
             }
-            detach(*at_slot);
+            auto &created = owner.ensure_child(TS_DATA_NO_CHILD_ID - 1 - owner.extra_children++);
+            label_keyed_child(owner, created, *entry_key);
+            return created;
         }
         auto &created = owner.ensure_child(slot);
-        created.entry_key = Value{*entry_key};
-        index_keyed_child(owner, created);
+        label_keyed_child(owner, created, *entry_key);
         return created;
     }
 
@@ -2481,7 +2414,7 @@ namespace hgraph::detail
         const auto *root_schema = state.target.bound() ? state.target.schema() : nullptr;
         const bool next_awaiting =
             !observed_handle.bound() && producer_output().bound() &&
-            path_has_unbounded_tsl(root_schema, &active_node);
+            path_may_await_position(root_schema, &active_node);
         set_node_awaiting_leaf(active_node, next_awaiting);
         if (next_awaiting && state.active_root() != nullptr)
         {
@@ -2718,7 +2651,7 @@ namespace hgraph::detail
     {
         auto *link = mutable_target_link_storage(view);
         if (link == nullptr) { throw std::logic_error("TSInput target navigation requires TargetLink storage"); }
-        return &link->child_node(parent, slot, entry_key, target_link_schema(view));
+        return &link->child_node(parent, slot, entry_key);
     }
 
     void bind_target_link(const TSDataView &view, const TSOutputView &output)
