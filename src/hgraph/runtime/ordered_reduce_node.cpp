@@ -11,6 +11,7 @@
 #include <hgraph/util/scope.h>
 
 #include "reduce_capture_bindings.h"
+#include "failed_child_graph.h"
 
 #include <algorithm>
 #include <array>
@@ -1010,6 +1011,16 @@ namespace hgraph
     std::size_t OrderedReduceNodeView::child_graph_count() const noexcept
     {
         return MemoryUtils::cast<OrderedReduceStorage>(storage_)->live_count;
+    }
+
+    GraphView OrderedReduceNodeView::failed_child_graph() const
+    {
+        const auto &storage = *MemoryUtils::cast<OrderedReduceStorage>(storage_);
+        if (storage.evaluating_index_plus_one == 0) { return {}; }
+        const auto *entry = storage.entries.entry_at(storage.evaluating_index_plus_one - 1);
+        return entry != nullptr && entry->graph.has_value()
+                   ? runtime_detail::failed_child_of(view_, entry->graph.view())
+                   : GraphView{};
     }
 
     bool OrderedReduceNodeView::child_graphs_use_in_place_storage() const noexcept

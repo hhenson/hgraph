@@ -6,7 +6,14 @@
 #include <hgraph/lib/testing/record_replay.h>
 #include <hgraph/lib/testing/runtime_support.h>
 #include <hgraph/lib/std/std_operators.h>
+#include <hgraph/runtime/map_node.h>
+#include <hgraph/runtime/mesh_node.h>
 #include <hgraph/runtime/nested_bindings.h>
+#include <hgraph/runtime/nested_graph_node.h>
+#include <hgraph/runtime/ordered_reduce_node.h>
+#include <hgraph/runtime/reduce_node.h>
+#include <hgraph/runtime/tsl_map_node.h>
+#include <hgraph/types/compiled_subgraph.h>
 #include <hgraph/runtime/node_error.h>
 #include <hgraph/runtime/node_scheduler.h>
 #include <hgraph/types/graph_wiring.h>
@@ -14,6 +21,7 @@
 #include <hgraph/types/subgraph_wiring.h>
 
 #include <array>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <typeindex>
@@ -138,6 +146,15 @@ namespace
         }
     };
 
+    struct ErrorSignatureOf
+    {
+        static constexpr auto name = "error_signature_of";
+        static void           eval(In<"e", TS<NodeError>> e, Out<TS<Str>> out)
+        {
+            out.set(e.base().value().as_bundle().at("signature_name").checked_as<Str>());
+        }
+    };
+
     struct ErrorTraceOf
     {
         static constexpr auto name = "error_trace_of";
@@ -227,6 +244,41 @@ namespace
             auto errors = exception_time_series(
                 mapped, ErrorCaptureOptions{.trace_back_depth = 2, .capture_values = true});
             return wire<stdlib::map_>(w, fn<ErrorTraceG>(), errors).as<TSD<Int, TS<Str>>>();
+        }
+    };
+
+    struct ErrorSignatureG
+    {
+        static constexpr auto name = "error_signature_g";
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<NodeError>> error)
+        {
+            return wire<ErrorSignatureOf>(w, error);
+        }
+    };
+
+    // The mapped child holds the throwing node one graph down, behind a nested_.
+    struct NestedDivideG
+    {
+        static constexpr auto name = "nested_divide_g";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> lhs, Port<TS<Int>> rhs)
+        {
+            return nested_<DivideOrThrowG>(w, lhs, rhs);
+        }
+    };
+
+    struct MappedNestedErrorSignaturesGraph
+    {
+        static constexpr auto name = "mapped_nested_error_signatures_graph";
+
+        static Port<TSD<Int, TS<Str>>> compose(Wiring &w,
+                                               Port<TSD<Int, TS<Int>>> lhs,
+                                               Port<TSD<Int, TS<Int>>> rhs)
+        {
+            auto mapped = wire<stdlib::map_>(w, fn<NestedDivideG>(), lhs, rhs).as<TSD<Int, TS<Int>>>();
+            return wire<stdlib::map_>(w, fn<ErrorSignatureG>(), exception_time_series(mapped))
+                .as<TSD<Int, TS<Str>>>();
         }
     };
 
@@ -967,6 +1019,20 @@ namespace wake_2252
         int              stops{0};
         DateTime         failure_at{MIN_ST + MIN_TD};
         std::string      failure_node{"wake_quote"};
+        // Every canonical diagnostic the capture published: the throwing
+        // instance's context.node (name and instance identity) and its tick.
+        std::vector<std::string> nodes;
+        std::vector<DateTime>    node_times;
+        // The instance_identity() of each node that threw, read just before the
+        // throw, in throw order: the exact instance each diagnostic must name.
+        std::vector<std::uint64_t> thrown;
+        // Ask the keyed host above a quoting node, and the keyed hosts beside a
+        // report, whether a child has failed (hgraph#2259).
+        bool        probe{false};
+        std::size_t probed{0};          // evaluations that asked their parent host
+        std::size_t probed_failed{0};   // ... and were told a child had failed
+        std::size_t hosts_seen{0};      // keyed hosts a report looked at after the capture
+        std::size_t retired_failed{0};  // ... that still named a failed child
 
         // A legacy NodeError the outer capture published (hgraph#2253).
         struct Legacy
@@ -975,6 +1041,7 @@ namespace wake_2252
             std::string label;
             std::string wiring_path;
             std::string error_msg;
+            std::string back_trace;
             DateTime    at{MIN_DT};
         };
         std::vector<Legacy> legacy;
@@ -992,12 +1059,65 @@ namespace wake_2252
 
     [[nodiscard]] inline Int offset_of(DateTime when) { return (when - MIN_ST) / MIN_TD; }
 
+    // The failed child graph a keyed host reports, for each host kind covered.
+    [[nodiscard]] inline bool is_keyed_host(const NodeView &node)
+    {
+        return node.is<MapNodeView>() || node.is<MeshNodeView>() || node.is<ReduceNodeView>() ||
+               node.is<OrderedReduceNodeView>() || node.is<TslMapNodeView>();
+    }
+
+    [[nodiscard]] inline bool names_failed_child(const NodeView &host)
+    {
+        if (host.is<MapNodeView>()) { return host.as<MapNodeView>().failed_child_graph().valid(); }
+        if (host.is<MeshNodeView>()) { return host.as<MeshNodeView>().failed_child_graph().valid(); }
+        if (host.is<ReduceNodeView>()) { return host.as<ReduceNodeView>().failed_child_graph().valid(); }
+        if (host.is<OrderedReduceNodeView>()) { return host.as<OrderedReduceNodeView>().failed_child_graph().valid(); }
+        if (host.is<TslMapNodeView>()) { return host.as<TslMapNodeView>().failed_child_graph().valid(); }
+        return false;
+    }
+
+    // A node inside a keyed host's child asks its parent host. Every such
+    // evaluation is healthy or about to throw, so no child has failed yet.
+    inline void probe_parent_host(const NodeView &self)
+    {
+        if (!trace.probe) { return; }
+        ++trace.probed;
+        if (names_failed_child(self.graph().as_nested().parent_node())) { ++trace.probed_failed; }
+    }
+
+    // A report beside the capture asks the keyed hosts inside it, after the
+    // capture has cleaned the failed pass up. Their evaluating-child record is
+    // still set, but the failure is over.
+    inline void probe_hosts_after_capture(const NodeView &self)
+    {
+        if (!trace.probe) { return; }
+        const GraphView outer = self.graph();
+        for (std::size_t index = 0; index < outer.node_count(); ++index)
+        {
+            const NodeView capture = outer.node_at(index);
+            if (!capture.is<SingleNestedGraphNodeView>()) { continue; }
+            const GraphView inner = capture.as<SingleNestedGraphNodeView>().child_graph();
+            for (std::size_t child = 0; child < inner.node_count(); ++child)
+            {
+                const NodeView host = inner.node_at(child);
+                if (!is_keyed_host(host)) { continue; }
+                ++trace.hosts_seen;
+                if (names_failed_child(host)) { ++trace.retired_failed; }
+            }
+        }
+    }
+
     struct Quote
     {
         static constexpr auto name = "wake_quote";
-        static void eval(In<"x", TS<Int>> x, Out<TS<Int>> out)
+        static void eval(In<"x", TS<Int>> x, Out<TS<Int>> out, NodeView self)
         {
-            if (x.value() == 0) { throw std::runtime_error("quote divides by zero"); }
+            probe_parent_host(self);
+            if (x.value() == 0)
+            {
+                trace.thrown.push_back(self.instance_identity());
+                throw std::runtime_error("quote divides by zero");
+            }
             out.set(12 / x.value());
         }
     };
@@ -1152,8 +1272,9 @@ namespace wake_2252
     struct Report
     {
         static constexpr auto name = "wake_report";
-        static void eval(In<"result", CanonicalResult, InputValidity::Unchecked> r, Out<TS<Int>> out)
+        static void eval(In<"result", CanonicalResult, InputValidity::Unchecked> r, Out<TS<Int>> out, NodeView self)
         {
+            probe_hosts_after_capture(self);
             auto value = r.field<"value">();
             auto error = r.field<"error">();
             if (error.modified())
@@ -1166,6 +1287,8 @@ namespace wake_2252
                 // Never the host of the failed graph (hgraph#2253).
                 if (!trace.failure_node.empty()) { CHECK(diagnostic.context->node.find("_g@") == std::string::npos); }
                 CHECK(diagnostic.context->phase == "evaluate");
+                trace.nodes.push_back(diagnostic.context->node);
+                trace.node_times.push_back(diagnostic.context->evaluation_time);
                 if (trace.failure_at != MAX_DT) { CHECK(diagnostic.context->evaluation_time == trace.failure_at); }
                 out.set(Int{-1});
             }
@@ -1190,8 +1313,10 @@ namespace wake_2252
     struct LegacyReport
     {
         static constexpr auto name = "wake_legacy_report";
-        static void eval(In<"result", Result, InputValidity::Unchecked> r, NodeScheduler scheduler, Out<TS<Int>> out)
+        static void eval(In<"result", Result, InputValidity::Unchecked> r, NodeScheduler scheduler, Out<TS<Int>> out,
+                         NodeView self)
         {
+            probe_hosts_after_capture(self);
             auto value = r.template field<"out">();
             auto exception = r.template field<"exception">();
             if (exception.modified())
@@ -1201,6 +1326,7 @@ namespace wake_2252
                                         std::string{error.at("label").template checked_as<Str>()},
                                         std::string{error.at("wiring_path").template checked_as<Str>()},
                                         std::string{error.at("error_msg").template checked_as<Str>()},
+                                        std::string{error.at("activation_back_trace").template checked_as<Str>()},
                                         scheduler.now()});
                 out.set(Int{-1});
             }
@@ -1259,10 +1385,13 @@ namespace wake_2252
             REQUIRE(scheduler.schedule(MIN_TD * 3, std::string{"next"}));
         }
 
-        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs, NodeScheduler scheduler, Out<TS<Int>> out)
+        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs, NodeScheduler scheduler, Out<TS<Int>> out,
+                         NodeView self)
         {
+            probe_parent_host(self);
             if ((lhs.modified() && lhs.value() == 0) || (rhs.modified() && rhs.value() == 0))
             {
+                trace.thrown.push_back(self.instance_identity());
                 throw std::runtime_error("quote divides by zero");
             }
             if (scheduler.is_scheduled_now()) { trace.reminder.push_back(offset_of(scheduler.now())); }
@@ -1282,6 +1411,19 @@ namespace wake_2252
                 return wire<stdlib::reduce_>(w, fn<Combiner>(), xs, zero, Bool{false}).template as<TS<Int>>();
             }
             else { return wire<stdlib::reduce_>(w, fn<Combiner>(), xs).template as<TS<Int>>(); }
+        }
+    };
+
+    // The legacy capture of a keyed host, with the throwing node's input
+    // values in its activation back trace.
+    template <typename G, typename Input>
+    struct LegacyCaptureOf
+    {
+        static constexpr auto name = "wake_legacy_capture_of";
+        static Port<TS<Int>> compose(Wiring &w, Port<Input> x)
+        {
+            auto result = try_except_<G>(w, ErrorCaptureOptions{.capture_values = true}, x);
+            return wire<LegacyReport>(w, result.template as<Result>());
         }
     };
 
@@ -1354,6 +1496,43 @@ namespace wake_2252
         {
             auto result = try_except_<KeyedDistantMapG>(w, ErrorCaptureOptions{.canonical_errors = true}, x, keys);
             return wire<Report>(w, result.template as<CanonicalResult>());
+        }
+    };
+
+    // A dynamic-TSL map_ whose per-index children quote the element, summed
+    // so the capture has a TS<Int> to wrap.
+    using PriceList = TSL<TS<Int>>;
+
+    struct QuoteChild
+    {
+        static constexpr auto name = "wake_quote_child";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x) { return wire<Quote>(w, x); }
+    };
+
+    struct SumQuotes
+    {
+        static constexpr auto name = "wake_sum_quotes";
+        static void eval(In<"l", PriceList, InputValidity::Unchecked> l, Out<TS<Int>> out)
+        {
+            Int total = 0;
+            for (std::size_t index = 0; index < l.size(); ++index)
+            {
+                if (l[index].valid()) { total += l[index].value(); }
+            }
+            out.set(total);
+        }
+    };
+
+    struct ListHostG
+    {
+        static constexpr auto name = "wake_list_host_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<PriceList> xs)
+        {
+            DeferredSubGraph child;
+            child.boundary = boundary_of<QuoteChild>();
+            child.compose = [](Wiring &live) { return compile_subgraph<QuoteChild>(live); };
+            child.checkpoint_signature = "wake-list-host-v1";
+            return wire<SumQuotes>(w, Port<PriceList>{w, compiled::map_(w, xs.erased(), {}, std::move(child))});
         }
     };
 }  // namespace wake_2252
@@ -1477,6 +1656,24 @@ TEST_CASE("error handling: mapped child errors are keyed and erased with child l
     const std::string trace_delta = traces[1]->to_string();
     CHECK(trace_delta.find("divide_or_throw") != std::string::npos);
     CHECK(trace_delta.find("*rhs*: value=0, delta=0") != std::string::npos);
+}
+
+TEST_CASE("error handling: a captured map child failure names the node that raised, not a nested_ host (hgraph#2259)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+
+    stdlib::register_standard_operators();
+
+    // Key 1 fails inside a nested_ in its child graph; key 0 evaluates
+    // healthily at another tick and key 2 beside the failure.
+    const auto lhs = values<Value>(dict_delta<Int, TS<Int>>({{0, 10}}),
+                                   dict_delta<Int, TS<Int>>({{1, 9}, {2, 8}}));
+    const auto rhs = values<Value>(dict_delta<Int, TS<Int>>({{0, 2}}),
+                                   dict_delta<Int, TS<Int>>({{1, 0}, {2, 4}}));
+
+    CHECK_OUTPUT(eval_node<MappedNestedErrorSignaturesGraph>(lhs, rhs),
+                 values<Value>(none, dict_delta<Int, TS<Str>>({{1, "divide_or_throw"s}})));
 }
 
 TEST_CASE("error handling: a captured map child failure preserves a later node's alarm")
@@ -1998,11 +2195,11 @@ TEST_CASE("error handling: an interrupted keyed host keeps its unreached childre
     using wake_2252::trace;
 
     stdlib::register_standard_operators();
-    // Each failure is raised inside a host's child, so it is attributed to
-    // the host (hgraph#2253): match any node name.
-    const auto reset = [] {
+    // The failure is raised inside a host's child; the capture names that
+    // child's node, not the host (hgraph#2259).
+    const auto reset = [](std::string node = "wake_quote") {
         trace = {};
-        trace.failure_node.clear();
+        trace.failure_node = std::move(node);
     };
     const auto prices = [](std::initializer_list<std::pair<Int, Int>> first,
                            std::initializer_list<std::pair<Int, Int>> second, std::size_t gap = 1) {
@@ -2039,7 +2236,7 @@ TEST_CASE("error handling: an interrupted keyed host keeps its unreached childre
         auto input = prices({{0, 1}, {1, 1}, {2, 1}, {3, 1}}, {{2, 0}});
         input.emplace_back();
         input.emplace_back(dict_delta<Int, TS<Int>>({{3, 5}}));
-        reset();
+        reset("wake_combiner");
         CHECK_OUTPUT((eval_node<wake_2252::CaptureOf<wake_2252::ReduceHostG<false>, wake_2252::Prices>>(input)),
                      values<Int>(4, -1, none, 7));
         CHECK(trace.reminder == std::vector<Int>{3, 3, 3});
@@ -2050,10 +2247,113 @@ TEST_CASE("error handling: an interrupted keyed host keeps its unreached childre
         // Link 1 fails at 1us after link 0 took its alarm; links 2 and 3 are
         // not reached. Every link takes its 3us alarm once, the failed link too.
         const auto input = prices({{0, 1}, {1, 1}, {2, 1}, {3, 1}}, {{1, 0}});
-        reset();
+        reset("wake_combiner");
         CHECK_OUTPUT((eval_node<wake_2252::CaptureOf<wake_2252::ReduceHostG<true>, wake_2252::Prices>>(input)),
                      values<Int>(104, -1));
         CHECK(trace.reminder == std::vector<Int>{1, 3, 3, 3, 3});
+    }
+}
+
+TEST_CASE("error handling: a keyed host's failure names the child instance that raised (hgraph#2259)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using wake_2252::trace;
+
+    stdlib::register_standard_operators();
+    const auto tick = [](std::initializer_list<std::pair<Int, Int>> changes) {
+        return std::optional<Value>{dict_delta<Int, TS<Int>>(changes)};
+    };
+
+    // Two failures, one pass each, in different children. Each is raised
+    // beside a sibling that took a healthy evaluation at the same time, so a
+    // lookup that picked a child by time rather than by what failed would
+    // name the wrong instance. The canonical diagnostic and the legacy
+    // NodeError both name the instance that threw, with the original message,
+    // the phase and the failure tick.
+    const auto check = [&]<typename G, typename Input = wake_2252::Prices>(
+                           const std::vector<std::optional<Value>> &input, const std::string &node,
+                           const std::string &first_input, const std::string &second_input) {
+        CAPTURE(node);
+        // No evaluation is told a child failed while it runs or just before it
+        // throws, and after the capture has cleaned up no host still reports a
+        // failed child, though each still holds its evaluating-child record.
+        const auto no_stale_failure = [] {
+            CHECK(trace.probed > 0);
+            CHECK(trace.probed_failed == 0);
+            CHECK(trace.hosts_seen > 0);
+            CHECK(trace.retired_failed == 0);
+        };
+
+        wake_2252::reset(1);
+        trace.failure_at = MAX_DT;  // each failure is checked against its own tick below
+        trace.failure_node = node;
+        trace.probe = true;
+        static_cast<void>(eval_node<wake_2252::CaptureOf<G, Input>>(input));
+        REQUIRE(trace.nodes.size() == 2);
+        CHECK(trace.node_times == std::vector<DateTime>{MIN_ST + MIN_TD, MIN_ST + MIN_TD * 2});
+        // The diagnostic of each tick names the exact instance that threw on it,
+        // read from the same run: not just the right name, nor the other instance.
+        REQUIRE(trace.thrown.size() == 2);
+        CHECK(trace.thrown[0] != trace.thrown[1]);
+        CHECK(trace.nodes[0] == node + "@" + std::to_string(trace.thrown[0]));
+        CHECK(trace.nodes[1] == node + "@" + std::to_string(trace.thrown[1]));
+        no_stale_failure();
+
+        wake_2252::reset(1);
+        trace.probe = true;
+        static_cast<void>(eval_node<wake_2252::LegacyCaptureOf<G, Input>>(input));
+        no_stale_failure();
+        REQUIRE(trace.legacy.size() == 2);
+        const std::vector<std::string> inputs{first_input, second_input};
+        for (std::size_t index = 0; index < 2; ++index)
+        {
+            CAPTURE(index);
+            const auto &error = trace.legacy[index];
+            CHECK(error.signature_name == node);
+            CHECK(error.wiring_path.find(node) != std::string::npos);
+            CHECK(error.error_msg == "quote divides by zero");
+            CHECK(error.at == MIN_ST + MIN_TD * static_cast<Int>(index + 1));
+            // The back trace starts at the node that raised and shows the
+            // zero it was handed, which no healthy sibling held.
+            CHECK(error.back_trace.rfind(node + "[", 0) == 0);
+            CHECK(error.back_trace.find(inputs[index]) != std::string::npos);
+        }
+    };
+
+    SECTION("map_ and mesh_")
+    {
+        // Key 2 fails after key 1 evaluated; then key 1 fails before key 2.
+        std::vector<std::optional<Value>> input{tick({{1, 2}, {2, 2}}), tick({{1, 3}, {2, 0}}), tick({{1, 0}, {2, 5}})};
+        check.template operator()<wake_2252::KeyedHostG<false>>(input, "wake_quote", "*x*: value=0", "*x*: value=0");
+        check.template operator()<wake_2252::KeyedHostG<true>>(input, "wake_quote", "*x*: value=0", "*x*: value=0");
+    }
+
+    SECTION("dynamic list map_")
+    {
+        const auto list = [](std::initializer_list<std::pair<std::size_t, Int>> changes) {
+            return std::optional<Value>{dynamic_list_delta<TS<Int>>(changes, {}, 2)};
+        };
+        std::vector<std::optional<Value>> input{list({{0, 2}, {1, 2}}), list({{0, 3}, {1, 0}}), list({{0, 0}, {1, 5}})};
+        check.template operator()<wake_2252::ListHostG, wake_2252::PriceList>(input, "wake_quote", "*x*: value=0",
+                                                                              "*x*: value=0");
+    }
+
+    SECTION("associative reduce")
+    {
+        // The pair (2, 3) fails on its lhs, then the pair (0, 1) on its rhs.
+        std::vector<std::optional<Value>> input{tick({{0, 1}, {1, 1}, {2, 1}, {3, 1}}), tick({{0, 2}, {2, 0}}),
+                                                tick({{1, 0}, {3, 7}})};
+        check.template operator()<wake_2252::ReduceHostG<false>>(input, "wake_combiner", "*lhs*: value=0",
+                                                                 "*rhs*: value=0");
+    }
+
+    SECTION("ordered reduce")
+    {
+        // Link 1 fails, then link 2.
+        std::vector<std::optional<Value>> input{tick({{0, 1}, {1, 1}, {2, 1}, {3, 1}}), tick({{1, 0}}), tick({{2, 0}})};
+        check.template operator()<wake_2252::ReduceHostG<true>>(input, "wake_combiner", "*rhs*: value=0",
+                                                                "*rhs*: value=0");
     }
 }
 

@@ -2,6 +2,7 @@
 
 #include <hgraph/runtime/nested_bindings.h>
 #include <hgraph/runtime/node_error.h>
+#include <hgraph/runtime/raising_node.h>
 #include <hgraph/runtime/canonical_error.h>
 #include <hgraph/types/metadata/ts_value_type_meta_data.h>
 #include <hgraph/types/time_series/ts_output/bundle_view.h>
@@ -41,24 +42,6 @@ namespace hgraph
                 auto mutation = output.begin_mutation(evaluation_time);
                 (void)mutation.move_value_from(std::move(error_value));
             }
-        }
-
-        // The node that raised. The captured graph's failed node is the host
-        // of a failure one graph lower, so follow each failed single-child
-        // host (an uncaptured nested_) to the node its child graph failed in
-        // on this pass (hgraph#2253; hgl_spec ERR-4). Cost is the nesting depth.
-        NodeView raising_node(NodeView failed, DateTime evaluation_time)
-        {
-            while (failed.valid() && failed.is<SingleNestedGraphNodeView>())
-            {
-                const GraphView child = failed.as<SingleNestedGraphNodeView>().child_graph();
-                // A child that did not evaluate on this pass holds a stale mark.
-                if (!child.valid() || child.evaluation_time() != evaluation_time) { break; }
-                NodeView inner = child.failed_node();
-                if (!inner.valid()) { break; }
-                failed = std::move(inner);
-            }
-            return failed;
         }
 
         void try_except_start(const NodeView &view, DateTime evaluation_time)

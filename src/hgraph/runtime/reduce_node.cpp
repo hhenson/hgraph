@@ -13,6 +13,7 @@
 #include <hgraph/util/scope.h>
 
 #include "mapped_key_source.h"
+#include "failed_child_graph.h"
 #include "reduce_capture_bindings.h"
 #include "reduce_output_binding.h"
 
@@ -271,6 +272,10 @@ namespace hgraph
             // A paused capture combiner saves its position; other graph
             // combiners save a cursor into evaluation_positions.
             std::size_t              resume_candidate_plus_one{0};
+            // The combiner being evaluated. Still set after an exception, it
+            // names the combiner that raised so a capture can report that
+            // child's failing node rather than the reduce (hgraph#2259).
+            std::size_t              evaluating_combiner_plus_one{0};
             bool                     has_future_combiner_schedule{false};
             // Set while a combiner pass runs. Still set when the next pass
             // prepares, it means an exception interrupted the last one, which
@@ -2363,9 +2368,12 @@ namespace hgraph
             const auto *entry = storage.combiners[position];
             if (entry == nullptr || !entry->graph.has_value()) { return true; }
             const auto child = entry->graph.view();
-            if ((resuming || child.next_scheduled_time() <= evaluation_time) && !child.evaluate(evaluation_time))
+            if (resuming || child.next_scheduled_time() <= evaluation_time)
             {
-                return false;
+                storage.evaluating_combiner_plus_one = position + 1;
+                const bool completed = child.evaluate(evaluation_time);
+                storage.evaluating_combiner_plus_one = 0;
+                if (!completed) { return false; }
             }
             if (const DateTime next = child.next_scheduled_time(); next != MAX_DT && next > evaluation_time)
             {
@@ -3132,6 +3140,17 @@ namespace hgraph
             if (combiner_live(storage, position)) { ++count; }
         }
         return count;
+    }
+
+    GraphView ReduceNodeView::failed_child_graph() const
+    {
+        const auto &storage = *MemoryUtils::cast<ReduceNodeStorage>(storage_);
+        if (storage.evaluating_combiner_plus_one == 0 ||
+            storage.evaluating_combiner_plus_one > storage.combiners.size()) { return {}; }
+        const auto *entry = storage.combiners[storage.evaluating_combiner_plus_one - 1];
+        return entry != nullptr && entry->graph.has_value()
+                   ? runtime_detail::failed_child_of(view_, entry->graph.view())
+                   : GraphView{};
     }
 
     bool ReduceNodeView::child_graphs_use_in_place_storage() const noexcept

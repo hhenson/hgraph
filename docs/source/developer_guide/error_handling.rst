@@ -194,16 +194,34 @@ reusing the same storage and child-graph binding model").
   terminal; on an exception it moves a freshly built ``NodeError`` into
   ``exception`` instead. The child graph is **kept** across an exception
   (Python parity) and the graph continues.
-- **Which node is reported.** The error names the node that raised, at any
-  depth. A graph's ``failed_node()`` is the host when the failure came from
-  below it, so the catch follows each failed ``nested_`` host to the node its
-  child graph failed in on this pass (``raising_node`` in
-  ``try_except_node.cpp``), and uses that node for ``NodeError``
-  ``signature_name`` / ``label`` / ``wiring_path`` and the canonical
-  ``context.node``. The message, phase and failure time are unchanged, and an
-  error that already carries its context keeps it (hgl_spec ERR-4;
-  hgraph#2253). A failure inside a keyed host (``map_``, ``mesh_``,
-  ``reduce``) is still reported against that host.
+- **Which node is reported.** The error names the node that raised, through
+  every supported host. A graph's ``failed_node()`` is the host when the
+  failure came from below it, so the catch follows each failed host to the node
+  its child graph failed in on this pass (``raising_node`` in
+  ``raising_node.cpp``, declared in ``raising_node.h``), and uses that node for
+  ``NodeError`` ``signature_name`` / ``label`` / ``wiring_path`` and the
+  canonical ``context.node``. The supported hosts are ``nested_`` and
+  ``try_except_`` (hgraph#2253) and the keyed hosts ``map_`` over a TSD or a
+  dynamic TSL, ``mesh_``, and the associative and the ordered ``reduce``
+  (hgraph#2259); the walk nests through them to any depth. A host the walk does
+  not know, such as ``switch_``, is still reported as itself. The message,
+  phase and failure time are unchanged, and an error that already carries its
+  context keeps it (hgl_spec ERR-4).
+
+  Each keyed host records the child it is evaluating in its storage (a single
+  store before the child runs, cleared when the child returns or pauses), so an
+  exception leaves it naming the child that raised, never a sibling that ran
+  healthily at the same evaluation time. The host's view exposes it as
+  ``failed_child_graph()``, which returns the graph only while that child still
+  holds a failure mark from the host's current pass: a healthy child that is
+  mid-evaluation, or a failure the capture has cleaned up with
+  ``finish_failed_evaluation()``, gives an invalid view. ``ordered_reduce``
+  also reads the record itself to re-admit the link whose evaluation an
+  exception interrupted (hgraph#2252). The lookup costs the nesting depth
+  rather than a scan of the host's children. ``map_`` capture
+  (``exception_time_series`` over a mapped child) takes the failing node from
+  the same function, so a ``nested_`` or keyed host inside a mapped child no
+  longer stands in for the node that raised.
 - **Scheduling / lifecycle** delegate to the shared nested helpers
   (``single_nested_graph_bind_inputs`` / ``…_propagate_schedule``); start/stop
   reuse the substrate (custom start/evaluate skip the forwarding bind). After a
