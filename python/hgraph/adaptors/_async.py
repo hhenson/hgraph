@@ -1,17 +1,23 @@
 import threading
 
-from hgraph import REMOVE
+from hgraph import REMOVE_IF_EXISTS
 
 __all__ = ("KeyedAsyncState",)
 
 
 class KeyedAsyncState:
-    """Generation-safe bridge from worker completions to a keyed push source."""
+    """Generation-safe bridge from worker completions to a keyed push source.
+
+    Everything is sent while the lock is held, so that a removal cannot
+    overtake the reply it removes. The push queue must be unbounded: a sender
+    that waited for the graph would block a graph thread calling ``cancel``.
+    """
 
     def __init__(self):
         self.lock = threading.Lock()
         self.sender = None
         self.pending = []
+        self.last_generation = 0
         self.generations = {}
         self.published = set()
         self.active = True
@@ -22,41 +28,38 @@ class KeyedAsyncState:
                 return
             self.sender = sender
             pending, self.pending = self.pending, []
-        for value in pending:
-            sender(value)
+            for value in pending:
+                sender(value)
+
+    def _send(self, delta):
+        if self.sender is None:
+            self.pending.append(delta)
+        else:
+            self.sender(delta)
 
     def begin(self, key):
         with self.lock:
-            generation = self.generations.get(key, 0) + 1
-            self.generations[key] = generation
-            return generation
+            # Never reused, so ``cancel`` can forget the key.
+            self.last_generation += 1
+            self.generations[key] = self.last_generation
+            return self.last_generation
 
     def publish(self, key, generation, value):
         with self.lock:
             if not self.active or self.generations.get(key) != generation:
                 return False
             self.published.add(key)
-            delta = {key: value}
-            if self.sender is None:
-                self.pending.append(delta)
-                return True
-            sender = self.sender
-        sender(delta)
-        return True
+            self._send({key: value})
+            return True
 
     def cancel(self, key):
         with self.lock:
-            self.generations[key] = self.generations.get(key, 0) + 1
+            self.generations.pop(key, None)
             if key not in self.published:
                 return False
             self.published.remove(key)
-            delta = {key: REMOVE}
-            if self.sender is None:
-                self.pending.append(delta)
-                return True
-            sender = self.sender
-        sender(delta)
-        return True
+            self._send({key: REMOVE_IF_EXISTS})
+            return True
 
     def close(self):
         with self.lock:
