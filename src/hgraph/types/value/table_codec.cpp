@@ -1525,6 +1525,21 @@ namespace hgraph
         return Series{std::move(array)};
     }
 
+    std::shared_ptr<arrow::Array> series_column(const Series &series,
+                                                const ValueTypeMetaData *element,
+                                                const arrow::Schema &schema)
+    {
+        if (!series.has_value()) { throw std::invalid_argument("table codec: cannot store an empty Series"); }
+        if (element != scalar_descriptor<DateTime>::value_meta() || !temporal_version_two(schema) ||
+            !series.array->type()->Equals(arrow::timestamp(arrow::TimeUnit::MICRO)))
+        {
+            return series.array;
+        }
+        auto utc = arrow::compute::Cast(*series.array, leaf_ops_for(element).type);
+        if (!utc.ok()) { fail_status(utc.status(), "store Instant Series"); }
+        return std::move(*utc);
+    }
+
     Value array_cell(const arrow::Array &array, const ValueTypeMetaData *leaf,
                      std::int64_t row)
     {

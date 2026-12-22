@@ -241,6 +241,15 @@ namespace hgraph
                                                     const ValueTypeMetaData *element);
 
     /**
+     * The inverse of ``frame_column``: a Series' array as a column of a frame
+     * with ``schema``. A version-2 frame stores an Instant as UTC, so a
+     * timezone-free Instant Series (the form Python presents) gains the
+     * timezone it denotes. Every other array is returned unchanged.
+     */
+    [[nodiscard]] HGRAPH_EXPORT std::shared_ptr<arrow::Array> series_column(
+        const Series &series, const ValueTypeMetaData *element, const arrow::Schema &schema);
+
+    /**
      * Read one typed scalar from an Arrow array. An Arrow null yields an
      * empty ``Value``. The array's physical type is validated against
      * ``leaf`` before the value is decoded.

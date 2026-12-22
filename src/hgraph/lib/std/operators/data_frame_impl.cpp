@@ -1816,7 +1816,8 @@ namespace hgraph::stdlib
                                 "with_columns: Series column '" + name +
                                 "' must match the frame row count");
                         }
-                        column = std::make_shared<arrow::ChunkedArray>(series.array);
+                        column = std::make_shared<arrow::ChunkedArray>(series_column(
+                            series, out_field.type, *frame.table->schema()));
                     }
                     else
                     {

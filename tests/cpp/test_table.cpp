@@ -334,6 +334,29 @@ TEST_CASE("table codec: schema-declared legacy Instant reads but version 2 "
                     std::invalid_argument);
 }
 
+TEST_CASE("table codec: a timezone-free Instant Series stores as UTC in a version-2 frame")
+{
+    arrow::TimestampBuilder builder{
+        arrow::timestamp(arrow::TimeUnit::MICRO), arrow::default_memory_pool()};
+    REQUIRE(builder.Append(42).ok());
+    std::shared_ptr<arrow::Array> naive;
+    REQUIRE(builder.Finish(&naive).ok());
+
+    const auto *instant   = scalar_descriptor<Instant>::value_meta();
+    const auto  unmarked  = arrow::schema({arrow::field("value", naive->type())});
+    const auto  versioned = unmarked->WithMetadata(
+        arrow::key_value_metadata({"hgraph.temporal.version"}, {"2"}));
+
+    const auto stored = series_column(Series{naive}, instant, *versioned);
+    CHECK(stored->type()->Equals(arrow::timestamp(arrow::TimeUnit::MICRO, "UTC")));
+    CHECK(array_cell(*stored, instant, 0).view().checked_as<Instant>() ==
+          Instant{std::chrono::microseconds{42}});
+
+    CHECK(series_column(Series{naive}, instant, *unmarked) == naive);
+    CHECK(series_column(Series{naive}, scalar_descriptor<CivilDateTime>::value_meta(), *versioned) ==
+          naive);
+}
+
 TEST_CASE("table codec: Arrow utf8_view arrays decode as native strings")
 {
     arrow::StringViewBuilder builder;

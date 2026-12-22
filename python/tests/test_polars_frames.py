@@ -12,15 +12,16 @@ import os
 import subprocess
 import sys
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import pyarrow as pa
 import pytest
 
 import _hgraph
-from hgraph import (COMPOUND_SCALAR, DEFAULT, OUT, CompoundScalar, Frame,
-                    Series, TS, compute_node, graph, len_, operator,
-                    pass_through)
+from hgraph import (COMPOUND_SCALAR, DEFAULT, MIN_ST, OUT, CompoundScalar,
+                    Frame, Series, TS, compute_node, graph, len_, operator,
+                    pass_through, to_data_frame)
 from hgraph.test import eval_node
 
 polars = pytest.importorskip("polars")
@@ -147,6 +148,67 @@ def test_series_surface_as_polars_series(polars_frames):
     )[0]
     assert isinstance(result, polars.Series)
     assert result.to_list() == [1.0, 2.5]
+
+
+@pytest.mark.parametrize("use_polars", [False, True])
+def test_datetime_series_from_an_engine_frame_is_naive(use_polars):
+    @dataclass(frozen=True)
+    class Row(CompoundScalar):
+        date: datetime
+        value: float
+
+    seen = []
+
+    @compute_node
+    def is_after_start(dates: TS[Series[datetime]]) -> TS[bool]:
+        seen.extend(dates.value.to_pylist() if isinstance(dates.value, pa.Array)
+                    else dates.value.to_list())
+        return seen[-1] >= MIN_ST
+
+    @graph
+    def column(ts: TS[float]) -> TS[Series[datetime]]:
+        return to_data_frame[TS[Frame[Row]]](ts, dt_col="date", value_col="value")["date"]
+
+    @graph
+    def consumed(ts: TS[float]) -> TS[bool]:
+        return is_after_start(column(ts))
+
+    previous = _hgraph.polars_frames()
+    _hgraph.set_polars_frames(use_polars)
+    try:
+        output = eval_node(column, [1.0])[0]
+        assert eval_node(consumed, [1.0]) == [True]
+    finally:
+        _hgraph.set_polars_frames(previous)
+
+    assert isinstance(output, polars.Series if use_polars else pa.Array)
+    assert (output.to_list() if use_polars else output.to_pylist()) == [MIN_ST]
+    assert seen == [MIN_ST]
+
+
+def test_datetime_series_returns_to_an_engine_frame_through_python():
+    from hgraph.adaptors.data_frame import with_columns
+
+    @dataclass(frozen=True)
+    class Row(CompoundScalar):
+        date: datetime
+        value: float
+
+    @compute_node
+    def through_python(dates: TS[Series[datetime]]) -> TS[Series[datetime]]:
+        return dates.value
+
+    @graph
+    def rewritten(ts: TS[float]) -> TS[Row]:
+        frame = to_data_frame[TS[Frame[Row]]](ts, dt_col="date", value_col="value")
+        return with_columns(frame, _tp_out=Row, date=through_python(frame["date"]))[0]
+
+    previous = _hgraph.polars_frames()
+    _hgraph.set_polars_frames(False)
+    try:
+        assert eval_node(rewritten, [1.0]) == [Row(date=MIN_ST, value=1.0)]
+    finally:
+        _hgraph.set_polars_frames(previous)
 
 
 def test_shipped_frame_consumers_survive_the_switch(polars_frames):
