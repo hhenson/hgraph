@@ -1962,3 +1962,46 @@ def test_emit_over_map_preserves_unset_polymorphic_field():
     # FilledDetail is what makes Detail polymorphic in the first place; a
     # base with no concrete subclass never reached the failing path.
     assert FilledDetail(value=1).value == 1
+
+
+def test_str_and_format_write_a_derived_leaf_once_inside_a_container():
+    """hgraph#2288: a value of a closed union is written as its active leaf is."""
+
+    @dataclass(frozen=True)
+    class Base(CompoundScalar, namespace="tests.union_text", abstract=True):
+        pass
+
+    @dataclass(frozen=True)
+    class Leaf(Base):
+        x: int
+
+    @dataclass(frozen=True)
+    class Holder(CompoundScalar, namespace="tests.union_text"):
+        b: Base
+
+    rows = (
+        (TS[Base], Leaf(1), "Leaf(x=1)"),
+        (TS[tuple[Leaf, ...]], (Leaf(1),), "(Leaf(x=1),)"),
+        (TS[tuple[Base, ...]], (Leaf(1),), "(Leaf(x=1),)"),
+        (TS[dict[str, Base]], {"k": Leaf(1)}, "{'k': Leaf(x=1)}"),
+        (TS[Holder], Holder(Leaf(1)), "Holder(b=Leaf(x=1))"),
+    )
+
+    def check():
+        for tp, value, expected in rows:
+
+            @graph
+            def text(ts: tp) -> TS[str]:
+                return hg.str_(ts)
+
+            @graph
+            def formatted(ts: tp) -> TS[str]:
+                return hg.format_("{}", ts)
+
+            assert eval_node(text, [value]) == [expected]
+            assert eval_node(formatted, [value]) == [expected]
+
+    check()
+    with hg.GlobalContext(hg.GlobalState()):
+        hg.set_pooled_compound_scalar_storage()
+        check()

@@ -271,6 +271,10 @@ TEST_CASE("value builders convert concrete Bundle leaves into a declared polymor
         REQUIRE(list_value.schema() == tuple_schema);
         REQUIRE(list_value.as_list().size() == 2);
         check_event(list_value.as_list().at(0), schemas.heartbeat, "heartbeat");
+        // A union element is written as its active leaf is (hgraph#2288).
+        CHECK(list_value.as_list().at(0).to_string() == "HeartbeatEvent(event_id='heartbeat')");
+        CHECK(list_value.to_string() == "(" + heartbeat.view().concrete().to_string() + ", " +
+                                            created.view().concrete().to_string() + ")");
         check_event(list_value.as_list().at(1), schemas.created, "event");
 
         hgraph::SetBuilder set{event_binding};

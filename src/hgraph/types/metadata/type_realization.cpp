@@ -529,8 +529,7 @@ struct TypeRealizationSnapshot::Impl {
       if (!active) {
         return "<invalid closed Bundle>";
       }
-      return std::string{active.schema()->name()} +
-             active.ops_ref().to_string(payload(self, memory));
+      return active.ops_ref().to_string(payload(self, memory));
     }
 
     static std::size_t indexed_size(const void *context,

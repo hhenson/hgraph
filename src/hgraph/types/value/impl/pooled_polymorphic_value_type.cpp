@@ -425,8 +425,7 @@ struct PooledUnionEntry {
     const auto active = self.active_type(memory);
     if (!active)
       return "<invalid pooled closed Bundle>";
-    return std::string{active.schema()->name()} +
-           active.ops_ref().to_string(payload(stored_allocation(memory)));
+    return active.ops_ref().to_string(payload(stored_allocation(memory)));
   }
 
   static std::size_t indexed_size(const void *context,
