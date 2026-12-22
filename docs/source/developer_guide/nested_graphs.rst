@@ -1306,8 +1306,10 @@ input(s) — an operator like the rest of the family
   of the change and not of the sets. It reconciles against the full current
   membership on its first evaluation and when an input is re-pointed, loses
   its value or gains one, so an input going invalid (a switched-away source)
-  drops its exclusive members. Which storage each input last read is derived
-  node state: a restored node reconciles in full once. An explicit set is
+  drops its exclusive members. It does so too when a ``passive`` input changed
+  since the last evaluation: that change did not run the node, so it is in no
+  delta the node reads. Which storage each input last read, and when, is
+  derived node state: a restored node reconciles in full once. An explicit set is
   validated as a ``TSS`` of the mapped key type, split from the kwargs
   before ``func``-parameter binding (it is ``map_``'s argument, not
   ``func``'s), and rejected on TSL

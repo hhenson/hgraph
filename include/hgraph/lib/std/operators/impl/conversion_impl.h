@@ -2181,10 +2181,26 @@ namespace hgraph::stdlib
             if (in != nullptr) { bind_output(resolution, in); }
         }
 
-        static void eval(In<"ts", TsVar<"S">> ts, Scalar<"__strict__", Bool> strict,
+        // The state is derived: a restored node starts without it and takes
+        // every field's current state once.
+        static const NodeCheckpointOps &checkpoint_ops() noexcept
+        {
+            static const NodeCheckpointOps ops{.supported = true};
+            return ops;
+        }
+
+        static void start(State<Bool> followed) { followed.set(false); }
+
+        // ``followed`` is false after a cycle that published nothing because a
+        // field had no value: what the other fields did then is in no later
+        // delta. A passive field's changes can be missed in any cycle
+        // (hgraph#2505).
+        static void eval(In<"ts", TsVar<"S">> ts, Scalar<"__strict__", Bool> strict, State<Bool> followed,
                          Out<TsVar<"__out__">> out)
         {
             static_cast<void>(strict);
+            const bool followed_all = followed.get();
+            followed.set(false);
             if (!ts.base().all_valid()) { return; }
             const auto &erased     = static_cast<const TSOutputView &>(out);
             const bool  first_emit = !erased.valid();
@@ -2193,14 +2209,25 @@ namespace hgraph::stdlib
             for (std::size_t index = 0; index < bundle_in.size(); ++index)
             {
                 auto child = bundle_in.at(index);
-                if (first_emit) { apply_current_value(bundle_out.at(index), child.value()); }
-                else if (child.modified())
+                if (first_emit)
+                {
+                    apply_current_value(bundle_out.at(index), child.value());
+                    continue;
+                }
+                const bool ticked = child.modified();
+                if (!followed_all || (ticked && !ts.base().active() && !child.active()))
+                {
+                    reconcile_current_state(bundle_out.at(index), child,
+                                            TSCurrentReconcileOptions{TSCurrentReconcileScope::Full, false, true});
+                }
+                if (ticked)
                 {
                     // The field forwards its own changes (runtime spec OP-4).
                     reconcile_current_state(bundle_out.at(index), child,
                                             TSCurrentReconcileOptions{TSCurrentReconcileScope::Incremental, true, true});
                 }
             }
+            followed.set(true);
         }
     };
 
