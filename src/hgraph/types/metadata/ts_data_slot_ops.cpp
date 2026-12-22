@@ -2181,6 +2181,16 @@ namespace hgraph::ts_data_plan_factory_detail
                 return ValueView{ctx(context)->set_layout.key_binding, storage<Storage>(memory).key_at_slot(slot)};
             }
 
+            /** The first added / removed slot at or after ``first``: a change
+                range reads the changed slots, not the whole slot bank. */
+            template <SlotSetSurface Surface>
+            [[nodiscard]] static std::size_t set_delta_seek(const void *, const void *memory, std::size_t first)
+            {
+                const std::size_t previous = first == 0 ? TS_DATA_NO_CHILD_ID : first - 1;
+                return Surface == SlotSetSurface::Added ? tss_next_added_slot(nullptr, memory, previous)
+                                                        : tss_next_removed_slot(nullptr, memory, previous);
+            }
+
             template <SlotSetSurface Surface>
             [[nodiscard]] static Range<ValueView> set_make_range(const void *context, const void *memory)
             {
@@ -2190,6 +2200,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     .limit     = storage<Storage>(memory).slot_capacity(),
                     .predicate = &set_range_predicate<Surface>,
                     .projector = &set_range_projector<Surface>,
+                    .seek      = Surface == SlotSetSurface::Live ? nullptr : &set_delta_seek<Surface>,
                 };
             }
 
@@ -3330,14 +3341,10 @@ namespace hgraph::ts_data_plan_factory_detail
                 return storage<TSDSlotStorage>(memory).slot_live(slot);
             }
 
-            [[nodiscard]] static bool valid_slot_predicate(const void *context, const void *memory, std::size_t slot)
+            [[nodiscard]] static bool valid_slot_predicate(const void *, const void *memory, std::size_t slot)
             {
-                const auto *state = ctxd(context);
                 const auto &store = storage<TSDSlotStorage>(memory);
-                if (!store.slot_live(slot)) { return false; }
-                const auto &child_ops = state->dict_layout.element_type.ops_ref();
-                const auto *child_memory = store.child_at_slot(slot);
-                return child_ops.tracking_impl(child_ops.context, child_memory)->last_modified_time != MIN_DT;
+                return store.slot_live(slot) && store.child_has_current_value(slot);
             }
 
             [[nodiscard]] static bool modified_slot_predicate(const void *, const void *memory, std::size_t slot)

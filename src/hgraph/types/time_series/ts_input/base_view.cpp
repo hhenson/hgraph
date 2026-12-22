@@ -97,15 +97,23 @@ namespace hgraph
             return &marker;
         }
 
-        /** Sampled transition time from the root link and any interior
-            forwarding links strictly above ``node`` (e.g. a keyed child of a
-            from-REF bundle). */
-        [[nodiscard]] DateTime ancestor_structural_sample_time(
+        /** The latest cycle in which this link sampled. Unlike the transition,
+            it survives the link's later ticks. */
+        [[nodiscard]] DateTime last_sample_time(const detail::TSInputTargetLinkStorage *link) noexcept
+        {
+            return link != nullptr ? link->last_sample_time : MIN_DT;
+        }
+
+        /** Latest ``time_of`` of the root link and any interior forwarding
+            links strictly above ``node`` (e.g. a keyed child of a from-REF
+            bundle). */
+        [[nodiscard]] DateTime latest_ancestor_time(
             const TSDataView &raw_data,
             const detail::TSInputTargetLinkStorage *root_link,
-            const detail::TSInputTargetActiveNode *node) noexcept
+            const detail::TSInputTargetActiveNode *node,
+            DateTime (*time_of)(const detail::TSInputTargetLinkStorage *) noexcept) noexcept
         {
-            DateTime best = structural_sample_time(root_link);
+            DateTime best = time_of(root_link);
             if (node == nullptr || node->parent == nullptr || root_link == nullptr) { return best; }
             const auto root_producer = root_link->producer_view();
             if (!detail::has_input_children(root_producer)) { return best; }
@@ -129,11 +137,21 @@ namespace hgraph
                     if (!current.valid() || current_schema == nullptr) { break; }
                     if (const auto *inner = detail::target_link_storage(current); inner != nullptr)
                     {
-                        best = std::max(best, structural_sample_time(inner));
+                        best = std::max(best, time_of(inner));
                     }
                 }
                 return best;
             });
+        }
+
+        /** Sampled transition time above ``node``: set only while the move is
+            the link's latest tick. */
+        [[nodiscard]] DateTime ancestor_structural_sample_time(
+            const TSDataView &raw_data,
+            const detail::TSInputTargetLinkStorage *root_link,
+            const detail::TSInputTargetActiveNode *node) noexcept
+        {
+            return latest_ancestor_time(raw_data, root_link, node, &structural_sample_time);
         }
 
         /** A position's part of its sampled root dictionary's delta. The root
@@ -391,8 +409,10 @@ namespace hgraph
                 }
                 return std::max(raw_data.last_modified_time(), data.last_modified_time());
             }
+            // A sample modified everything below the link, and stays the
+            // latest time here when the link ticks again for another child.
             const DateTime ancestor_sample =
-                ancestor_structural_sample_time(raw_data, link_storage(), target_path_node());
+                latest_ancestor_time(raw_data, link_storage(), target_path_node(), &hgraph::last_sample_time);
             const auto endpoint = resolved_endpoint_data(evaluation_time);
             if (const auto *fl = detail::target_link_storage(endpoint); fl != nullptr)
             {
@@ -1873,6 +1893,16 @@ namespace hgraph
         if (!data_.is_target_position() || data_.is_target_root() || evaluation_time_ == MIN_DT) { return false; }
         return ancestor_structural_sample_time(data_.raw_data, data_.link_storage(), data_.target_path_node()) ==
                evaluation_time_;
+    }
+
+    DateTime TSInputView::last_sample_time() const noexcept
+    {
+        if (!data_.is_target_position()) { return MIN_DT; }
+        const auto above = latest_ancestor_time(data_.raw_data, data_.link_storage(), data_.target_path_node(),
+                                                &hgraph::last_sample_time);
+        if (data_.is_target_root()) { return above; }
+        const auto endpoint = data_.resolved_endpoint_data(evaluation_time_);
+        return std::max(above, hgraph::last_sample_time(detail::target_link_storage(endpoint)));
     }
 
     detail::SampledMove TSInputView::sampled_move() const

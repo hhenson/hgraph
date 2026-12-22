@@ -161,6 +161,8 @@ namespace hgraph::manifest
                 append_selector(selectors, schema->structural_inputs);
                 append_selector(selectors, schema->valid_inputs);
                 append_selector(selectors, schema->all_valid_inputs);
+                // Absent when empty, so other manifests keep their bytes.
+                for (const auto &path : schema->passive_members) { append_selector(selectors, path); }
                 scope.scope(selectors);
             }
 

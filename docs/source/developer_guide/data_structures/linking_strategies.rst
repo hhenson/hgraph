@@ -564,6 +564,12 @@ Two supporting rules from the same work:
   invalid. ``race_ref_impl`` is deliberately NOT registered as a direct
   overload — its two-input shape would shadow the variadic graph
   overload.
+- The keyed race (``race_tsd_node``) follows the same rule by hand, since
+  its candidates are dynamic: it subscribes to every candidate's target,
+  also while another key wins, and drops a candidate's place in the order
+  when its target goes invalid. The winner is always the candidate that
+  became valid first of those still valid; argument order, or the lowest
+  key, breaks a tie.
 - ``getitem_`` over a TSL holds its container input ACTIVE and dedupes
   same-reference re-publishes: element REBINDS must re-emit the item
   reference; plain value ticks must not.

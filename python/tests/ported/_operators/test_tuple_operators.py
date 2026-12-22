@@ -22,6 +22,10 @@ from hgraph import (
     Size,
     add_,
     sub_,
+    Series,
+    collect,
+    const,
+    convert,
 )
 from hgraph.arrow import eval_, assert_, arrow
 from hgraph.test import eval_node
@@ -70,6 +74,15 @@ def test_or_tuples():
         return or_(lhs, rhs)
 
     assert eval_node(app, [(1, 2), (), ()], [(3, 4), (3, 4), ()]) == [True, True, False]
+
+
+@pytest.mark.parametrize("op", [and_, or_])
+def test_logic_over_fixed_tuples(op):
+    @graph
+    def g(lhs: TS[tuple[int, str]], rhs: TS[tuple[int, str]]) -> TS[bool]:
+        return op(lhs, rhs)
+
+    assert eval_node(g, [(1, "a")], [(2, "b")]) == [True]
 
 
 def test_min_tuple_unary():
@@ -179,3 +192,28 @@ def test_sub_tuple_scalar_cmp():
         return sub_(lhs, rhs, cmp=lambda a, b: a == b)
 
     assert eval_node(g, [(1, 2, 3, 4)], [3, 4]) == [(1, 2, 4), (1, 2, 3)]
+
+
+@pytest.mark.parametrize("elements", [(None, 1, 2), (1, None, 2), (1, 2, None)])
+@pytest.mark.parametrize("source", ["convert", "series"])
+def test_tuple_operators_keep_an_unset_element(source, elements):
+    if source == "series":
+        pa = pytest.importorskip("pyarrow")
+        input_type, options = TS[Series[int]], {}
+        value = pa.array(elements, type=pa.int64())
+    else:
+        input_type, options = TSL[TS[int], Size[3]], {"__strict__": False}
+        value = {index: element for index, element in enumerate(elements) if element is not None}
+
+    def run(op):
+        @graph
+        def g(ts: input_type) -> TS[tuple[int, ...]]:
+            return op(convert[TS[tuple[int, ...]]](ts, **options))
+
+        return eval_node(g, [value])
+
+    assert run(lambda ts: ts + 9) == [(*elements, 9)]
+    assert run(lambda ts: ts + const((9,), TS[tuple[int, ...]])) == [(*elements, 9)]
+    assert run(lambda ts: ts * 2) == [elements * 2]
+    assert run(lambda ts: ts - 1) == [tuple(element for element in elements if element != 1)]
+    assert run(collect[TS[tuple[int, ...]]]) == [elements]

@@ -35,6 +35,7 @@
 
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -2793,6 +2794,189 @@ TEST_CASE("fixed TSL of size zero: empty publication, quiet repeats, invalidatio
   CHECK_THROWS_AS(out.begin_mutation(MIN_ST).copy_value_from(one_elem_list.view()), std::invalid_argument);
   Value bad_copy{one_elem_list};
   CHECK_THROWS_AS(out.begin_mutation(MIN_ST).move_value_from(std::move(bad_copy)), std::invalid_argument);
+}
+
+namespace {
+using CopyInner = TSD<Int, TS<Int>>;
+using CopyRow = TSB<"CopyRow", Field<"a", TS<Int>>, Field<"d", CopyInner>>;
+
+TSDataView copy_entry(const TSDataView &dict, Int key, DateTime now) {
+  auto view = dict.as_dict();
+  auto mutation = view.begin_mutation(now);
+  return mutation.at(Value{key}.view());
+}
+
+void copy_put(const TSDataView &dict, Int key, Int value, DateTime now) {
+  static_cast<void>(copy_entry(dict, key, now).begin_mutation(now).copy_value_from(Value{value}.view()));
+}
+} // namespace
+
+TEST_CASE("whole dictionary copy keeps a key whose value is unset (hgraph#2369)") {
+  const auto *schema = schema_descriptor<CopyInner>::ts_meta();
+  TSOutput source{schema}, target{schema};
+  const auto from = source.data_view(), to = target.data_view();
+  const auto copy = [&](DateTime now) { return to.begin_mutation(now).copy_value_from(from.value()); };
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD, t4 = t3 + MIN_TD, t5 = t4 + MIN_TD;
+
+  copy_put(from, 7, 1, t1);
+  CHECK(copy(t1));
+
+  copy_put(from, 7, 2, t2);
+  static_cast<void>(copy_entry(from, 8, t2));
+  CHECK(copy(t2));
+  CHECK(to.value().equals(from.value()));
+  CHECK(to.as_dict().contains(Value{Int{8}}.view()));
+  CHECK_FALSE(copy_entry(to, 8, t2).has_current_value());
+
+  copy_put(from, 8, 5, t3);
+  CHECK(copy(t3));
+  CHECK(copy_entry(to, 8, t3).value().checked_as<Int>() == 5);
+
+  CHECK(copy_entry(from, 8, t4).begin_mutation(t4).invalidate());
+  CHECK(copy(t4));
+  CHECK(to.as_dict().contains(Value{Int{8}}.view()));
+  CHECK_FALSE(copy_entry(to, 8, t4).has_current_value());
+
+  // A key that is held and unset on both sides publishes nothing.
+  TSOutput hole{schema}, held{schema};
+  static_cast<void>(copy_entry(hole.data_view(), 8, t4));
+  CHECK(held.data_view().begin_mutation(t4).copy_value_from(hole.data_view().value()));
+  CHECK_FALSE(held.data_view().begin_mutation(t5).copy_value_from(hole.data_view().value()));
+  CHECK_FALSE(held.data_view().modified(t5));
+}
+
+TEST_CASE("whole bundle and list copies replace a nested dictionary (hgraph#2325)") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
+  auto &registry = TypeRegistry::instance();
+  const auto *inner = schema_descriptor<CopyInner>::ts_meta();
+  for (const auto *schema : {schema_descriptor<CopyRow>::ts_meta(), registry.tsl(inner, 2), registry.tsl(inner)}) {
+    CAPTURE(schema->name());
+    TSData source{TSDataPlanFactory::instance().data_type_for(schema)};
+    TSData target{TSDataPlanFactory::instance().data_type_for(schema)};
+    const auto from = source.view(), to = target.view();
+    if (schema->is_unbounded_tsl()) { from.as_list().resize(2, t1); }
+    copy_put(from.indexed_child_at(1), 7, 1, t1);
+    copy_put(from.indexed_child_at(1), 9, 9, t1);
+
+    CHECK(to.begin_mutation(t1).copy_value_from(from.value()));
+    CHECK(to.modified(t1));
+    CHECK(to.indexed_child_at(1).modified(t1));
+    CHECK(to.value().equals(from.value()));
+
+    copy_put(from.indexed_child_at(1), 7, 2, t2);
+    {
+      const auto child = from.indexed_child_at(1);
+      auto dict = child.as_dict();
+      CHECK(dict.begin_mutation(t2).erase(Value{Int{9}}.view()));
+    }
+    CHECK(to.begin_mutation(t2).copy_value_from(from.value()));
+    CHECK(to.value().equals(from.value()));
+    const auto copied = to.indexed_child_at(1);
+    CHECK_FALSE(copied.as_dict().contains(Value{Int{9}}.view()));
+  }
+}
+
+TEST_CASE("whole list and bundle writes skip a position that is unset in the source (hgraph#2325)") {
+  using Pair = TSB<"CopyPair", Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD;
+  auto &registry = TypeRegistry::instance();
+  const auto *element = schema_descriptor<TS<Int>>::ts_meta();
+  for (const auto *schema : {schema_descriptor<Pair>::ts_meta(), registry.tsl(element, 2), registry.tsl(element)}) {
+    for (const bool move : {false, true}) {
+      CAPTURE(schema->name(), move);
+      TSData source{TSDataPlanFactory::instance().data_type_for(schema)};
+      TSData target{TSDataPlanFactory::instance().data_type_for(schema)};
+      const auto from = source.view(), to = target.view();
+      const auto put = [&](std::size_t index, Int value, DateTime now) {
+        static_cast<void>(from.indexed_child_at(index).begin_mutation(now).copy_value_from(Value{value}.view()));
+      };
+      const auto write = [&](DateTime now) {
+        if (!move) { return to.begin_mutation(now).copy_value_from(from.value()); }
+        return to.begin_mutation(now).move_value_from(Value{from.value()});
+      };
+      if (schema->is_unbounded_tsl()) { from.as_list().resize(2, t1); }
+
+      // A position that neither side has set stays unset.
+      put(1, 1, t1);
+      CHECK(write(t1));
+      CHECK_FALSE(to.indexed_child_at(0).has_current_value());
+      CHECK(to.value().equals(from.value()));
+
+      put(0, 2, t2);
+      CHECK(write(t2));
+      CHECK(to.value().equals(from.value()));
+
+      // A position that the source has lost keeps its value and does not tick.
+      CHECK(from.indexed_child_at(0).begin_mutation(t3).invalidate());
+      put(1, 3, t3);
+      CHECK(write(t3));
+      CHECK(to.indexed_child_at(0).value().checked_as<Int>() == 2);
+      CHECK_FALSE(to.indexed_child_at(0).modified(t3));
+      CHECK(to.indexed_child_at(1).value().checked_as<Int>() == 3);
+      CHECK(to.indexed_child_at(1).modified(t3));
+    }
+  }
+}
+
+namespace {
+// Keys named by the live, then by each ``valid_*`` range of a dictionary, on
+// the input and on the data view beneath it, as digits.
+template <typename List> struct ObserveValidRanges {
+  static constexpr auto name = "observe_valid_ranges";
+  static void eval(In<"d", TSD<Int, List>, InputValidity::Unchecked> d,
+                   Out<TS<Str>> out) {
+    const auto dict = d.base().as_dict();
+    const auto &data = dict.data_view();
+    std::string text;
+    const auto close = [&](std::vector<Int> keys) {
+      std::ranges::sort(keys);
+      for (const Int key : keys) { text += std::to_string(key); }
+      text += '|';
+    };
+    const auto keys = [&](auto range) {
+      std::vector<Int> found;
+      for (const auto &key : range) { found.push_back(key.template checked_as<Int>()); }
+      close(std::move(found));
+    };
+    const auto items = [&](auto range) {
+      std::vector<Int> found;
+      for (const auto &[key, child] : range) { found.push_back(key.template checked_as<Int>()); }
+      close(std::move(found));
+    };
+    const auto count = [&](auto range) {
+      Int found = 0;
+      for ([[maybe_unused]] const auto &child : range) { ++found; }
+      close({found});
+    };
+    keys(dict.keys());
+    keys(dict.valid_keys());
+    items(dict.valid_items());
+    count(dict.valid_values());
+    keys(data.valid_keys());
+    items(data.valid_items());
+    count(data.valid_values());
+    out.set(text);
+  }
+};
+
+template <typename List> void check_valid_ranges() {
+  // Two list children; child 1 loses every element, then regains one.
+  std::optional<std::size_t> size;
+  if constexpr (std::same_as<List, TSL<TS<Int>>>) { size = 2; }
+  CHECK_OUTPUT((eval_node<ObserveValidRanges<List>>(
+                   testing::values<Value>(
+                       dict_delta<Int, List>({{1, list_delta<TS<Int>>({{0, 10}, {1, 20}}, {}, size)},
+                                              {2, list_delta<TS<Int>>({{0, 1}, {1, 2}}, {}, size)}}),
+                       dict_delta<Int, List>({{1, list_delta<TS<Int>>({}, {0, 1})}}),
+                       dict_delta<Int, List>({{1, list_delta<TS<Int>>({{1, 5}})}})))),
+               testing::values<Str>(Str{"12|12|12|2|12|12|2|"}, Str{"12|2|2|1|2|2|1|"},
+                                    Str{"12|12|12|2|12|12|2|"}));
+}
+} // namespace
+
+TEST_CASE("ts_data: a dictionary's valid ranges agree once a list child loses every element (hgraph#2324)") {
+  check_valid_ranges<TSL<TS<Int>, 2>>();
+  check_valid_ranges<TSL<TS<Int>>>();
 }
 
 namespace

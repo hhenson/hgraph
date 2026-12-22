@@ -2494,6 +2494,10 @@ namespace hgraph::stdlib
      * for a present key or a remove for an absent key does not tick.
      * Reapplying only that canonical delta filters empty replay ticks while
      * preserving real additions and removals.
+     *
+     * A set that arrives after a time without a source lists every member as
+     * added and none as removed, so the members only the old source had are
+     * found by comparing with the output (hgraph#2451).
      */
     struct dedup_tss_impl
     {
@@ -2501,7 +2505,16 @@ namespace hgraph::stdlib
                          Out<TSS<ScalarVar<"K">>> out)
         {
             const TSSInputView &set = ts;
+            std::vector<Value>  stale;
+            if (ts.base().delta_is_sampled_rebind())
+            {
+                for (const ValueView &key : out.values())
+                {
+                    if (!set.contains(key)) { stale.emplace_back(key); }
+                }
+            }
             auto mutation = out.begin_mutation(out.evaluation_time());
+            for (const Value &key : stale) { (void)mutation.remove(key.view()); }
             for (const ValueView &key : set.removed()) { (void)mutation.remove(key); }
             for (const ValueView &key : set.added()) { (void)mutation.add(key); }
         }

@@ -366,7 +366,8 @@ namespace hgraph::stdlib
         }
     };
 
-    /** convert(ts, to=SAME) - identical schemas pass the value through. */
+    /** convert(ts, to=SAME) - identical schemas return the port itself, so
+        its ticks and delta are the source's own (as Python's does). */
     struct convert_identity_impl
     {
         static constexpr auto name = "convert_identity";
@@ -378,12 +379,7 @@ namespace hgraph::stdlib
                    time_series_schema_at(context, 0) == out;
         }
 
-        static void eval(In<"ts", TsVar<"S">> ts, Out<TsVar<"__out__">> out)
-        {
-            const auto &erased = static_cast<const TSOutputView &>(out);
-            auto mutation = erased.data_view().begin_mutation(erased.evaluation_time());
-            static_cast<void>(mutation.copy_value_from(ts.base().value()));
-        }
+        static WiringPortRef compose(Wiring &, NamedPort<"ts", TsVar<"S">> ts) { return ts.erased(); }
     };
 
     /** Convert a concrete nominal value to one of its registered base types.
@@ -1129,7 +1125,7 @@ namespace hgraph::stdlib
                 ListBuilder builder{resolved.primary, *meta};
                 for (std::size_t index = 0; index < items.size(); ++index)
                 {
-                    builder.push_back(items.at(index));
+                    push_back_or_unset(builder, items.at(index));
                 }
                 ListStorage storage = builder.build_storage();
                 result = Value{resolved.result, &storage};
@@ -1283,6 +1279,7 @@ namespace hgraph::stdlib
             auto        set     = erased.as_set();
             auto        mutation = set.begin_mutation(erased.evaluation_time());
             reconcile_collection_to_tss(ts.base().value(), mutation);
+            if (!erased.valid()) { mutation.touch(); }  // an empty first value is still a value
         }
     };
 
@@ -1298,6 +1295,7 @@ namespace hgraph::stdlib
         {
             auto mutation = out.begin_mutation(out.evaluation_time());
             reconcile_collection_to_tss(ts.base().value(), mutation);
+            if (!out.valid()) { mutation.touch(); }  // an empty first value is still a value
         }
     };
 
@@ -1389,6 +1387,7 @@ namespace hgraph::stdlib
                 auto element_mutation = element.begin_mutation(erased.evaluation_time());
                 static_cast<void>(element_mutation.copy_value_from(entry_value));
             }
+            if (!erased.valid()) { mutation.touch(); }  // an empty first value is still a value
         }
     };
 
@@ -1998,6 +1997,8 @@ namespace hgraph::stdlib
                 auto element_mutation = element.begin_mutation(erased.evaluation_time());
                 static_cast<void>(element_mutation.copy_value_from(values->at(index)));
             }
+            // An empty first pair is still a value; one side alone is not a pair.
+            if (keys && values && !erased.valid()) { mutation.touch(); }
         }
     };
 
@@ -2187,8 +2188,13 @@ namespace hgraph::stdlib
             for (std::size_t index = 0; index < bundle_in.size(); ++index)
             {
                 auto child = bundle_in.at(index);
-                if (!first_emit && !child.modified()) { continue; }
-                apply_current_value(bundle_out.at(index), child.value());
+                if (first_emit) { apply_current_value(bundle_out.at(index), child.value()); }
+                else if (child.modified())
+                {
+                    // The field forwards its own changes (runtime spec OP-4).
+                    reconcile_current_state(bundle_out.at(index), child,
+                                            TSCurrentReconcileOptions{TSCurrentReconcileScope::Incremental, true, true});
+                }
             }
         }
     };
@@ -2589,7 +2595,7 @@ namespace hgraph::stdlib
         }
         static void add_one(ListBuilder &builder, const ValueView &value)
         {
-            builder.push_back(value);
+            push_back_or_unset(builder, value);
         }
     };
 
@@ -2761,6 +2767,7 @@ namespace hgraph::stdlib
                 const TSSInputView in_set{ts.base().borrowed_ref()};
                 auto data = in_set.data_view();
                 for (const ValueView &element : data.added()) { static_cast<void>(mutation.add(element)); }
+                if (!erased.valid()) { mutation.touch(); }  // an empty first value is still a value
                 return;
             }
             const auto value = ts.base().value();
@@ -2771,6 +2778,7 @@ namespace hgraph::stdlib
                 {
                     static_cast<void>(mutation.add(items.at(index)));
                 }
+                if (!erased.valid()) { mutation.touch(); }  // an empty first value is still a value
             }
             else { static_cast<void>(mutation.add(value)); }
         }
@@ -2822,6 +2830,7 @@ namespace hgraph::stdlib
                 auto element_mutation = element.begin_mutation(erased.evaluation_time());
                 static_cast<void>(element_mutation.copy_value_from(items.at(index)));
             }
+            if (!erased.valid()) { mutation.touch(); }  // an empty first value is still a value
         }
     };
 
@@ -2864,6 +2873,15 @@ namespace hgraph::stdlib
             const auto &erased  = static_cast<const TSOutputView &>(out);
             auto        dict    = erased.as_dict();
             auto        mutation = dict.begin_mutation(erased.evaluation_time());
+            if (!ticked)
+            {
+                // Only an input that ticks with the reset survives it.
+                std::vector<Value> stale;
+                const auto mutation_view = mutation.view();
+                for (const ValueView &existing : mutation_view.keys()) { stale.emplace_back(existing); }
+                for (const Value &existing : stale) { static_cast<void>(mutation.erase(existing.view())); }
+                return;
+            }
             auto        keys    = key.base().value().as_indexed_view();
             auto        values  = ts.base().value().as_indexed_view();
             const std::size_t count = std::min(keys.size(), values.size());
@@ -2881,7 +2899,6 @@ namespace hgraph::stdlib
                 }
                 for (const Value &existing : stale) { static_cast<void>(mutation.erase(existing.view())); }
             }
-            if (!ticked) { return; }
             for (std::size_t index = 0; index < count; ++index)
             {
                 auto element = mutation.at(keys.at(index));
@@ -2894,6 +2911,7 @@ namespace hgraph::stdlib
                 auto element_mutation = element.begin_mutation(erased.evaluation_time());
                 static_cast<void>(element_mutation.copy_value_from(values.at(index)));
             }
+            if (!erased.valid()) { mutation.touch(); }  // an empty first value is still a value
         }
     };
 
@@ -2931,7 +2949,8 @@ namespace hgraph::stdlib
             const auto &erased  = static_cast<const TSOutputView &>(out);
             auto        dict    = erased.as_dict();
             auto        mutation = dict.begin_mutation(erased.evaluation_time());
-            auto        map     = ts.valid() ? std::optional{ts.base().value().as_map()} : std::nullopt;
+            // Only an input that ticks with the reset survives it.
+            auto        map     = ts.modified() && ts.valid() ? std::optional{ts.base().value().as_map()} : std::nullopt;
 
             if (fresh)
             {
@@ -2943,7 +2962,7 @@ namespace hgraph::stdlib
                 }
                 for (const Value &existing : stale) { static_cast<void>(mutation.erase(existing.view())); }
             }
-            if (!ts.modified() || !map.has_value()) { return; }
+            if (!map.has_value()) { return; }
             for (const auto [k, v] : *map)
             {
                 auto element = mutation.at(k);
@@ -2951,6 +2970,7 @@ namespace hgraph::stdlib
                 auto element_mutation = element.begin_mutation(erased.evaluation_time());
                 static_cast<void>(element_mutation.copy_value_from(v));
             }
+            if (!erased.valid()) { mutation.touch(); }  // an empty first value is still a value
         }
     };
 
@@ -3034,6 +3054,7 @@ namespace hgraph::stdlib
                     auto element_mutation = element.begin_mutation(erased.evaluation_time());
                     static_cast<void>(element_mutation.copy_value_from(child.value()));
                 }
+                if (!erased.valid()) { mutation.touch(); }  // an empty first value is still a value
             }
         }
     };

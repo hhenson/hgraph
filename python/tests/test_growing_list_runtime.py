@@ -944,3 +944,23 @@ def test_fixed_zero_tsl_interior_ref_binding_and_lifecycle():
         (3, 20, False, False, {"a": 20, "empty": None}, {}),
         (4, 20, True, True, {"a": 20, "empty": ()}, {"empty": {}}),
     ]
+
+
+@pytest.mark.parametrize("schema", [Growing, Fixed], ids=["growing", "fixed"])
+def test_dictionary_valid_ranges_agree_once_a_list_child_loses_every_element(schema):
+    observations = []
+
+    @compute_node(valid=())
+    def inspect(items: TSD[str, schema]) -> TS[bool]:
+        observations.append((
+            sorted(items.keys()), sorted(items.valid_keys()), sorted(key for key, _ in items.valid_items()),
+            sorted(items.key_from_value(child) for child in items.valid_values()),
+        ))
+        return True
+
+    cleared = {0: REMOVE, 1: REMOVE}
+    eval_node(inspect, [{"a": (10, 20), "b": (1, 2)}, {"a": cleared}, {"b": {0: 3}}, {"a": {1: 5}}])
+    both, only_b = ["a", "b"], ["b"]
+    assert observations == [
+        (both, both, both, both), (both, only_b, only_b, only_b), (both, only_b, only_b, only_b), (both, both, both, both),
+    ]

@@ -21,6 +21,8 @@ from hgraph import (
     mean,
     TIME_SERIES_TYPE,
     contains_, compute_node, compute_set_delta,
+    add_,
+    sub_,
 )
 from hgraph.arrow import eval_, arrow, assert_
 from hgraph.test import eval_node
@@ -266,3 +268,15 @@ def test_compute_set_delta():
             | arrow(n)
             >> assert_(frozenset({1, 2, 3}), frozenset({1, 2}), frozenset({2, 3, 4}))
     )
+
+
+@pytest.mark.parametrize(("op", "scalars", "expected"), [
+    (add_, [None, 4, 5], [None, {1, 2, 3, 4}, {5}]),
+    (sub_, [None, 3, 1], [None, {1, 2}, {Removed(1)}]),
+])
+def test_tss_scalar_arriving_after_the_set(op, scalars, expected):
+    @graph
+    def g(tss: TSS[int], scalar: TS[int]) -> TSS[int]:
+        return op(tss, scalar)
+
+    assert eval_node(g, [{1, 2, 3}, None, None], scalars) == expected

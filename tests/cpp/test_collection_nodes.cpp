@@ -698,6 +698,119 @@ TEST_CASE("collections: flip swaps TSD scalar values into keys")
                                dict_delta<Str, TS<Int>>({}, {"b"s})));
 }
 
+// hgraph#2345: a target one source leaves may be the target another takes.
+TEST_CASE("collections: rekey keeps every live entry when target keys swap or shift")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    using Source      = TSD<Int, TS<Int>>;
+    const auto source = values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 20}}), none);
+    const auto first  = dict_delta<Str, TS<Int>>({{"x"s, 10}, {"y"s, 20}});
+    const auto swap   = values<Value>(first, dict_delta<Str, TS<Int>>({{"x"s, 20}, {"y"s, 10}}));
+    const auto shift  = values<Value>(first, dict_delta<Str, TS<Int>>({{"y"s, 10}, {"z"s, 20}}, {"x"s}));
+
+    const auto by_key = [&](Value change) {
+        return eval_node<stdlib::rekey, Source, TSD<Int, TS<Str>>>(
+            source, values<Value>(dict_delta<Int, TS<Str>>({{1, "x"s}, {2, "y"s}}), std::move(change)));
+    };
+    CHECK_OUTPUT(by_key(dict_delta<Int, TS<Str>>({{1, "y"s}, {2, "x"s}})), swap);
+    CHECK_OUTPUT(by_key(dict_delta<Int, TS<Str>>({{1, "y"s}, {2, "z"s}})), shift);
+
+    const auto by_set = [&](Value change) {
+        return eval_node<stdlib::rekey, Source, TSD<Int, TSS<Str>>>(
+            source, values<Value>(dict_delta<Int, TSS<Str>>({{1, set_delta<Str>({"x"s}, {})},
+                                                             {2, set_delta<Str>({"y"s}, {})}}),
+                                  std::move(change)));
+    };
+    CHECK_OUTPUT(by_set(dict_delta<Int, TSS<Str>>({{1, set_delta<Str>({"y"s}, {"x"s})},
+                                                   {2, set_delta<Str>({"x"s}, {"y"s})}})),
+                 swap);
+    CHECK_OUTPUT(by_set(dict_delta<Int, TSS<Str>>({{1, set_delta<Str>({"y"s}, {"x"s})},
+                                                   {2, set_delta<Str>({"z"s}, {"y"s})}})),
+                 shift);
+}
+
+// hgraph#2460: a source outside ts keeps its mapping but not its target.
+TEST_CASE("collections: rekey leaves a target alone when a source that gave it up changes its mapping")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    using Source = TSD<Int, TS<Int>>;
+    using Keys   = TSD<Int, TS<Str>>;
+    using Sets   = TSD<Int, TSS<Str>>;
+    const auto ticks = [](Int key, Int value) { return dict_delta<Int, TS<Int>>({{key, value}}); };
+    const auto out   = [](Str key, Int value) { return dict_delta<Str, TS<Int>>({{key, value}}); };
+    const auto gone  = dict_delta<Str, TS<Int>>({}, {"x"s});
+
+    // Source 1 leaves ts, source 2 takes "x", and then the mapping of 1 changes.
+    const auto leaves = dict_delta<Int, TS<Int>>({}, {1});
+    const auto absent = values<Value>(ticks(1, 10), leaves, ticks(2, 20), none, ticks(1, 12));
+    const auto by_key = [&](const auto &source, Value change) {
+        return eval_node<stdlib::rekey, Source, Keys>(
+            source, values<Value>(dict_delta<Int, TS<Str>>({{1, "x"s}}), none, dict_delta<Int, TS<Str>>({{2, "x"s}}),
+                                  std::move(change), none));
+    };
+    const auto by_set = [&](const auto &source, Value change) {
+        return eval_node<stdlib::rekey, Source, Sets>(
+            source, values<Value>(dict_delta<Int, TSS<Str>>({{1, set_delta<Str>({"x"s}, {})}}), none,
+                                  dict_delta<Int, TSS<Str>>({{2, set_delta<Str>({"x"s}, {})}}), std::move(change), none));
+    };
+    const auto key_change = dict_delta<Int, TS<Str>>({{1, "y"s}});
+    const auto set_change = dict_delta<Int, TSS<Str>>({{1, set_delta<Str>({"y"s}, {"x"s})}});
+
+    // Source 1 is still outside ts; the new mapping applies when it returns.
+    const auto changed = values<Value>(out("x"s, 10), gone, out("x"s, 20), none, out("y"s, 12));
+    CHECK_OUTPUT(by_key(absent, key_change), changed);
+    CHECK_OUTPUT(by_set(absent, set_change), changed);
+
+    const auto removed = values<Value>(out("x"s, 10), gone, out("x"s, 20), none, none);
+    CHECK_OUTPUT(by_key(absent, dict_delta<Int, TS<Str>>({}, {1})), removed);
+    CHECK_OUTPUT(by_set(absent, dict_delta<Int, TSS<Str>>({}, {1})), removed);
+
+    // Source 1 returns in the cycle that changes its mapping.
+    const auto returns  = values<Value>(ticks(1, 10), leaves, ticks(2, 20), ticks(1, 11), ticks(2, 21));
+    const auto returned = values<Value>(out("x"s, 10), gone, out("x"s, 20), out("y"s, 11), out("x"s, 21));
+    CHECK_OUTPUT(by_key(returns, key_change), returned);
+    CHECK_OUTPUT(by_set(returns, set_change), returned);
+}
+
+TEST_CASE("collections: rekey swaps targets that hold dictionaries")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    using Inner  = TSD<Int, TS<Int>>;
+    using Source = TSD<Int, Inner>;
+    // Key 5 holds the same value on both sides; 1 and 2 are on one side only.
+    const auto a = dict_delta<Int, TS<Int>>({{1, 10}, {5, 50}});
+    const auto b = dict_delta<Int, TS<Int>>({{2, 20}, {5, 50}});
+    CHECK_OUTPUT((eval_node<stdlib::rekey, Source, TSD<Int, TS<Str>>>(
+                     values<Value>(dict_delta<Int, Inner>({{1, a}, {2, b}}), none),
+                     values<Value>(dict_delta<Int, TS<Str>>({{1, "x"s}, {2, "y"s}}),
+                                   dict_delta<Int, TS<Str>>({{1, "y"s}, {2, "x"s}})))),
+                 values<Value>(dict_delta<Str, Inner>({{"x"s, a}, {"y"s, b}}),
+                               dict_delta<Str, Inner>({{"x"s, dict_delta<Int, TS<Int>>({{2, 20}}, {1})},
+                                                       {"y"s, dict_delta<Int, TS<Int>>({{1, 10}}, {2})}})));
+}
+
+TEST_CASE("collections: unique flip keeps every live entry when values swap or shift")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    const auto flipped = [](Value change) {
+        return eval_node<stdlib::flip, TSD<Int, TS<Str>>>(
+            values<Value>(dict_delta<Int, TS<Str>>({{1, "a"s}, {2, "b"s}}), std::move(change)));
+    };
+    const auto first = dict_delta<Str, TS<Int>>({{"a"s, 1}, {"b"s, 2}});
+    CHECK_OUTPUT(flipped(dict_delta<Int, TS<Str>>({{1, "b"s}, {2, "a"s}})),
+                 values<Value>(first, dict_delta<Str, TS<Int>>({{"a"s, 2}, {"b"s, 1}})));
+    CHECK_OUTPUT(flipped(dict_delta<Int, TS<Str>>({{1, "b"s}, {2, "c"s}})),
+                 values<Value>(first, dict_delta<Str, TS<Int>>({{"b"s, 1}, {"c"s, 2}}, {"a"s})));
+}
+
 TEST_CASE("collections: partition splits a TSD by scalar partition keys")
 {
     using namespace hgraph;
@@ -843,6 +956,110 @@ TEST_CASE("collections: unpartition keeps a key another partition republishes as
                                dict_delta<Int, TS<Int>>({{2, 5}}),
                                dict_delta<Int, TS<Int>>({{3, 3}}),
                                dict_delta<Int, TS<Int>>({}, {1, 2})));
+}
+
+namespace
+{
+    // The input moves from a to b.
+    template <typename Input>
+    Port<Input> selected(Wiring &w, Port<TS<Bool>> first, Port<Input> a, Port<Input> b)
+    {
+        return wire<stdlib::if_then_else>(w, first, a, b).template as<Input>();
+    }
+
+    struct UnpartitionSelected
+    {
+        static constexpr auto name = "unpartition_selected";
+        static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TS<Bool>> first, Port<PartitionedByIntDict> a,
+                                               Port<PartitionedByIntDict> b)
+        {
+            return wire<stdlib::unpartition>(w, selected(w, first, a, b)).as<TSD<Int, TS<Int>>>();
+        }
+    };
+
+    // Every entry of the collapsed dictionary, as "7.1=10".
+    template <typename Key>
+    struct CollapsedText
+    {
+        static constexpr auto name = "collapsed_text";
+        static void eval(In<"d", TSD<Key, TS<Int>>> d, Out<TS<Str>> out)
+        {
+            std::vector<std::string> entries;
+            const auto dict = d.base().as_dict();
+            for (const auto [key, value] : dict.items())
+            {
+                std::string text;
+                const auto  components = key.as_indexed_view();
+                for (std::size_t index = 0; index < components.size(); ++index)
+                {
+                    text += (index == 0 ? "" : ".") + std::to_string(components.at(index).template checked_as<Int>());
+                }
+                entries.push_back(text + "=" + std::to_string(value.value().template checked_as<Int>()));
+            }
+            std::ranges::sort(entries);
+            std::string all;
+            for (const auto &entry : entries) { all += (all.empty() ? "" : " ") + entry; }
+            out.set(all);
+        }
+    };
+
+    template <typename Input, typename Key>
+    struct CollapseSelected
+    {
+        static constexpr auto name = "collapse_selected";
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Bool>> first, Port<Input> a, Port<Input> b)
+        {
+            auto flat = wire<stdlib::collapse_keys>(w, selected(w, first, a, b)).template as<TSD<Key, TS<Int>>>();
+            return wire<CollapsedText<Key>>(w, flat);
+        }
+    };
+}  // namespace
+
+TEST_CASE("collections: unpartition and collapse_keys drop inner keys that only the old source had (hgraph#2452)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+
+    using Inner = TSD<Int, TS<Int>>;
+    using Outer = TSD<Int, Inner>;
+    const auto inner = [](std::initializer_list<std::pair<Int, Int>> changes, std::initializer_list<Int> removed = {}) {
+        return dict_delta<Int, TS<Int>>(changes, removed);
+    };
+    const auto first = values<Bool>(true, none, false, none);
+
+    SECTION("unpartition")
+    {
+        // Partition 7 is in both. 8 and 9 are in one each, and key 4 moves
+        // from 7 to 9. Later ticks of b find the ownership right.
+        const auto a = values<Value>(dict_delta<Int, Inner>({{7, inner({{1, 10}, {2, 20}, {4, 40}})}, {8, inner({{5, 50}})}}));
+        const auto b = values<Value>(dict_delta<Int, Inner>({{7, inner({{2, 21}, {3, 30}})}, {9, inner({{4, 41}})}}), none,
+                                     none, dict_delta<Int, Inner>({{7, inner({}, {3})}}, {9}));
+        CHECK_OUTPUT((eval_node<UnpartitionSelected>(first, a, b)),
+                     values<Value>(inner({{1, 10}, {2, 20}, {4, 40}, {5, 50}}), none,
+                                   inner({{2, 21}, {3, 30}, {4, 41}}, {1, 5}), inner({}, {3, 4})));
+    }
+
+    SECTION("collapse_keys, two levels")
+    {
+        const auto a = values<Value>(dict_delta<Int, Inner>({{7, inner({{1, 10}, {2, 20}})}, {8, inner({{5, 50}})}}));
+        const auto b = values<Value>(dict_delta<Int, Inner>({{7, inner({{2, 21}, {3, 30}})}}), none, none,
+                                     dict_delta<Int, Inner>({{7, inner({{2, 22}}, {3})}}));
+        CHECK_OUTPUT((eval_node<CollapseSelected<Outer, FixedTuple<Int, Int>>>(first, a, b)),
+                     values<Str>(Str{"7.1=10 7.2=20 8.5=50"}, none, Str{"7.2=21 7.3=30"}, Str{"7.2=22"}));
+    }
+
+    SECTION("collapse_keys, three levels")
+    {
+        using Deep = TSD<Int, Outer>;
+        const auto deep = [&](std::initializer_list<std::pair<Int, Value>> changes) {
+            return dict_delta<Int, Outer>({{0, dict_delta<Int, Inner>(changes)}});
+        };
+        CHECK_OUTPUT((eval_node<CollapseSelected<Deep, FixedTuple<Int, Int, Int>>>(
+                         values<Bool>(true, false), values<Value>(deep({{7, inner({{1, 1}, {2, 2}})}, {8, inner({{5, 5}})}})),
+                         values<Value>(deep({{7, inner({{2, 2}, {3, 3}})}})))),
+                     values<Str>(Str{"0.7.1=1 0.7.2=2 0.8.5=5"}, Str{"0.7.2=2 0.7.3=3"}));
+    }
 }
 
 // Explicitly selected; normal correctness gates do not run timing work.
@@ -1339,4 +1556,286 @@ TEST_CASE("collections: the TSD key-set view is read-only but reports the owner'
 
     // The view itself can never mutate.
     REQUIRE_THROWS_AS(keys.begin_mutation(t1), std::logic_error);
+}
+
+namespace
+{
+    using CopyInner = TSD<Int, TS<Int>>;
+    using CopyRow   = TSB<"CollectCopyRow", Field<"a", TS<Int>>, Field<"d", CopyInner>>;
+
+    /** Entry "x" holds {7: ts}; key 8 joins without a value at 2 and gets one at 3. */
+    struct DictWithUnsetKey
+    {
+        static constexpr auto name = "dict_with_unset_key";
+
+        static void eval(In<"ts", TS<Int>> ts, Out<TSD<Str, CopyInner>> out)
+        {
+            const auto now      = out.base().evaluation_time();
+            auto       mutation = out.base().as_dict().begin_mutation(now);
+            auto       entry    = mutation.at(Value{Str{"x"}}.view());
+            auto       inner    = entry.as_dict().begin_mutation(now);
+            inner.set(Value{Int{7}}.view(), Value{ts.value()}.view());
+            if (ts.value() == 2) { static_cast<void>(inner.at(Value{Int{8}}.view())); }
+            if (ts.value() == 3) { inner.set(Value{Int{8}}.view(), Value{ts.value()}.view()); }
+        }
+    };
+
+    struct DictOfRows
+    {
+        static constexpr auto name = "dict_of_rows";
+
+        static void eval(In<"ts", TS<Int>> ts, Out<TSD<Str, CopyRow>> out)
+        {
+            const auto now      = out.base().evaluation_time();
+            auto       mutation = out.base().as_dict().begin_mutation(now);
+            auto       entry    = mutation.at(Value{Str{"x"}}.view());
+            const Value value{ts.value()};
+            static_cast<void>(entry.indexed_child_at(0).begin_mutation(now).copy_value_from(value.view()));
+            const auto  inner = entry.indexed_child_at(1);
+            inner.as_dict().begin_mutation(now).set(Value{Int{7}}.view(), value.view());
+        }
+    };
+
+    /** Entry "x" is a growing list {0: ts, 2: ts}; position 1 is set at 2 only. */
+    struct DictOfGappedLists
+    {
+        static constexpr auto name = "dict_of_gapped_lists";
+
+        static void eval(In<"ts", TS<Int>> ts, Out<TSD<Str, TSL<TS<Int>>>> out)
+        {
+            const auto now      = out.base().evaluation_time();
+            auto       mutation = out.base().as_dict().begin_mutation(now);
+            auto       entry    = mutation.at(Value{Str{"x"}}.view());
+            const Value value{ts.value()};
+            entry.as_list().resize(3, now);
+            for (const std::size_t index : {0, 2})
+            {
+                static_cast<void>(entry.indexed_child_at(index).begin_mutation(now).copy_value_from(value.view()));
+            }
+            auto middle = entry.indexed_child_at(1).begin_mutation(now);
+            if (ts.value() == 2) { static_cast<void>(middle.copy_value_from(value.view())); }
+            if (ts.value() == 3) { static_cast<void>(middle.invalidate()); }
+        }
+    };
+
+    template <typename Source, typename Target>
+    struct CollectFrom
+    {
+        static Port<Target> compose(Wiring &w, Port<TS<Int>> ts)
+        {
+            return wire<stdlib::collect, Target>(w, wire<Source>(w, ts));
+        }
+    };
+
+    template <typename Source, typename Target>
+    struct RekeyFrom
+    {
+        static Port<Target> compose(Wiring &w, Port<TS<Int>> ts, Port<TSD<Str, TS<Str>>> keys)
+        {
+            return wire<stdlib::rekey>(w, wire<Source>(w, ts), keys).template as<Target>();
+        }
+    };
+
+    void check_entries(const std::vector<std::optional<Value>> &actual, const Str &key,
+                       const std::vector<Value> &expected)
+    {
+        REQUIRE(actual.size() == expected.size());
+        for (std::size_t index = 0; index < expected.size(); ++index)
+        {
+            CAPTURE(key, index);
+            REQUIRE(actual[index].has_value());
+            const auto entry = actual[index]->view().as_bundle().at("modified").as_map().at(Value{key}.view());
+            CHECK(entry.equals(expected[index].view()));
+        }
+    }
+}  // namespace
+
+TEST_CASE("collections: collect[TSD] and rekey keep a nested key that has no value (hgraph#2369)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    const auto keys = values<Value>(dict_delta<Str, TS<Str>>({{Str{"x"}, Str{"y"}}}), none, none);
+
+    const auto inner = [] {
+        return std::vector<Value>{dict_delta<Int, TS<Int>>({{7, 1}}), dict_delta<Int, TS<Int>>({{7, 2}}),
+                                  dict_delta<Int, TS<Int>>({{7, 3}, {8, 3}})};
+    };
+    using Dicts = TSD<Str, CopyInner>;
+    check_entries(eval_node<CollectFrom<DictWithUnsetKey, Dicts>>(values<Int>(1, 2, 3)), "x", inner());
+    check_entries(eval_node<RekeyFrom<DictWithUnsetKey, Dicts>>(values<Int>(1, 2, 3), keys), "y", inner());
+}
+
+TEST_CASE("collections: collect[TSD] and rekey copy a bundle that holds a dictionary (hgraph#2325)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    const auto keys = values<Value>(dict_delta<Str, TS<Str>>({{Str{"x"}, Str{"y"}}}), none, none);
+
+    const auto rows = [] {
+        std::vector<Value> out;
+        for (Int value : {1, 2, 3}) { out.push_back(tsb_delta<CopyRow>(value, dict_delta<Int, TS<Int>>({{7, value}}))); }
+        return out;
+    };
+    using Rows = TSD<Str, CopyRow>;
+    check_entries(eval_node<CollectFrom<DictOfRows, Rows>>(values<Int>(1, 2, 3)), "x", rows());
+    check_entries(eval_node<RekeyFrom<DictOfRows, Rows>>(values<Int>(1, 2, 3), keys), "y", rows());
+}
+
+TEST_CASE("collections: collect[TSD] and rekey copy a growing list that has a gap (hgraph#2325)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    const auto keys = values<Value>(dict_delta<Str, TS<Str>>({{Str{"x"}, Str{"y"}}}), none, none);
+
+    // Position 1 is set at 2 and lost at 3; the output keeps it without a tick.
+    const auto lists = [] {
+        return std::vector<Value>{list_delta<TS<Int>>({{0, 1}, {2, 1}}, {}, 3), list_delta<TS<Int>>({{0, 2}, {1, 2}, {2, 2}}),
+                                  list_delta<TS<Int>>({{0, 3}, {2, 3}})};
+    };
+    using Lists = TSD<Str, TSL<TS<Int>>>;
+    check_entries(eval_node<CollectFrom<DictOfGappedLists, Lists>>(values<Int>(1, 2, 3)), "x", lists());
+    check_entries(eval_node<RekeyFrom<DictOfGappedLists, Lists>>(values<Int>(1, 2, 3), keys), "y", lists());
+}
+
+namespace
+{
+    using TwoDicts = TSB<"CollectionNodesTwoDicts", Field<"d", IntDict>, Field<"e", IntDict>>;
+
+    struct StrictCombineTwoDicts
+    {
+        static constexpr auto name = "strict_combine_two_dicts";
+        static Port<TwoDicts> compose(Wiring &w, Port<TwoDicts> ts)
+        {
+            return wire<stdlib::combine, TwoDicts>(w, ts, arg<"__strict__">(Bool{true})).as<TwoDicts>();
+        }
+    };
+
+    struct ConvertDictToItsOwnType
+    {
+        static constexpr auto name = "convert_dict_to_its_own_type";
+        static Port<IntDict> compose(Wiring &w, Port<IntDict> ts)
+        {
+            return wire<stdlib::convert, IntDict>(w, ts).as<IntDict>();
+        }
+    };
+}  // namespace
+
+// hgraph#2366: a whole-value write ticks every inner child, so a consumer sees
+// changes that did not happen.
+TEST_CASE("collections: rekey and partition forward only the inner child that ticked (OP-4)")
+{
+    stdlib::register_standard_operators();
+    const auto source = values<Value>(
+        dict_delta<Str, Quote>({{"p"s, tsb_delta<Quote>(1, 10)}, {"q"s, tsb_delta<Quote>(2, 20)}}),
+        dict_delta<Str, Quote>({{"p"s, tsb_delta<Quote>(std::nullopt, 11)}}), none);
+    // The last cycle moves "p" while its value does not tick.
+    const auto keys = values<Value>(dict_delta<Str, TS<Str>>({{"p"s, "x"s}, {"q"s, "y"s}}), none,
+                                    dict_delta<Str, TS<Str>>({{"p"s, "z"s}}));
+
+    CHECK_OUTPUT((eval_node<stdlib::rekey, QuoteDict, TSD<Str, TS<Str>>>(source, keys)),
+                 values<Value>(
+                     dict_delta<Str, Quote>({{"x"s, tsb_delta<Quote>(1, 10)}, {"y"s, tsb_delta<Quote>(2, 20)}}),
+                     dict_delta<Str, Quote>({{"x"s, tsb_delta<Quote>(std::nullopt, 11)}}),
+                     dict_delta<Str, Quote>({{"z"s, tsb_delta<Quote>(1, 11)}}, {"x"s})));
+
+    const auto key_sets = values<Value>(
+        dict_delta<Str, TSS<Str>>({{"p"s, set_delta<Str>({"x"s, "w"s}, {})}}), none,
+        dict_delta<Str, TSS<Str>>({{"p"s, set_delta<Str>({"z"s}, {"x"s})}}));
+    CHECK_OUTPUT((eval_node<stdlib::rekey, QuoteDict, TSD<Str, TSS<Str>>>(source, key_sets)),
+                 values<Value>(
+                     dict_delta<Str, Quote>({{"x"s, tsb_delta<Quote>(1, 10)}, {"w"s, tsb_delta<Quote>(1, 10)}}),
+                     dict_delta<Str, Quote>({{"x"s, tsb_delta<Quote>(std::nullopt, 11)},
+                                             {"w"s, tsb_delta<Quote>(std::nullopt, 11)}}),
+                     dict_delta<Str, Quote>({{"z"s, tsb_delta<Quote>(1, 11)}}, {"x"s})));
+
+    CHECK_OUTPUT((eval_node<stdlib::partition, QuoteDict, TSD<Str, TS<Str>>>(source, keys)),
+                 values<Value>(
+                     dict_delta<Str, QuoteDict>(
+                         {{"x"s, dict_delta<Str, Quote>({{"p"s, tsb_delta<Quote>(1, 10)}})},
+                          {"y"s, dict_delta<Str, Quote>({{"q"s, tsb_delta<Quote>(2, 20)}})}}),
+                     dict_delta<Str, QuoteDict>(
+                         {{"x"s, dict_delta<Str, Quote>({{"p"s, tsb_delta<Quote>(std::nullopt, 11)}})}}),
+                     dict_delta<Str, QuoteDict>(
+                         {{"x"s, dict_delta<Str, Quote>({}, {"p"s})},
+                          {"z"s, dict_delta<Str, Quote>({{"p"s, tsb_delta<Quote>(1, 11)}})}})));
+}
+
+TEST_CASE("collections: rekey and partition forward an equal scalar tick (OP-4)")
+{
+    stdlib::register_standard_operators();
+    const auto one    = dict_delta<Int, TS<Int>>({{1, 5}});
+    const auto source = values<Value>(one, one);
+    const auto keys   = values<Value>(dict_delta<Int, TS<Str>>({{1, "x"s}}), none);
+    const auto moved  = dict_delta<Str, TS<Int>>({{"x"s, 5}});
+    CHECK_OUTPUT((eval_node<stdlib::rekey, TSD<Int, TS<Int>>, TSD<Int, TS<Str>>>(source, keys)),
+                 values<Value>(moved, moved));
+    const auto grouped = dict_delta<Str, TSD<Int, TS<Int>>>({{"x"s, one}});
+    CHECK_OUTPUT((eval_node<stdlib::partition, TSD<Int, TS<Int>>, TSD<Int, TS<Str>>>(source, keys)),
+                 values<Value>(grouped, grouped));
+}
+
+TEST_CASE("collections: strict combine and an identity convert keep the source's own delta")
+{
+    stdlib::register_standard_operators();
+    const auto a = dict_delta<Str, TS<Int>>({{"a"s, 1}});
+    const auto b = dict_delta<Str, TS<Int>>({{"b"s, 2}});
+    const auto gone = dict_delta<Str, TS<Int>>({}, {"a"s});
+    const auto arms = values<Value>(tsb_delta<TwoDicts>(Value{a}, Value{a}), tsb_delta<TwoDicts>(Value{b}, std::nullopt),
+                                    tsb_delta<TwoDicts>(Value{gone}, std::nullopt));
+    CHECK_OUTPUT(eval_node<StrictCombineTwoDicts>(arms), arms);
+    CHECK_OUTPUT(eval_node<ConvertDictToItsOwnType>(values<Value>(a, b, gone)), values<Value>(a, b, gone));
+}
+
+TEST_CASE("collections: an inner tick stays narrow below a nested dictionary (OP-4)")
+{
+    stdlib::register_standard_operators();
+    using Nested      = TSD<Str, QuoteDict>;
+    const auto source = values<Value>(
+        dict_delta<Str, QuoteDict>({{"p"s, dict_delta<Str, Quote>({{"i"s, tsb_delta<Quote>(1, 10)}})}}),
+        dict_delta<Str, QuoteDict>({{"p"s, dict_delta<Str, Quote>({{"i"s, tsb_delta<Quote>(std::nullopt, 11)}})}}));
+    CHECK_OUTPUT((eval_node<stdlib::rekey, Nested, TSD<Str, TS<Str>>>(
+                     source, values<Value>(dict_delta<Str, TS<Str>>({{"p"s, "p"s}}), none))),
+                 source);
+}
+
+namespace
+{
+    struct RekeySelected
+    {
+        static constexpr auto name = "rekey_selected";
+        static Port<TSD<Str, IntDict>> compose(Wiring &w, Port<TS<Bool>> first, Port<TSD<Str, IntDict>> a,
+                                               Port<TSD<Str, IntDict>> b, Port<TSD<Str, TS<Str>>> keys)
+        {
+            auto selected = wire<stdlib::if_then_else>(w, first, a, b).as<TSD<Str, IntDict>>();
+            return wire<stdlib::rekey>(w, selected, keys).as<TSD<Str, IntDict>>();
+        }
+    };
+    struct UnionSelected
+    {
+        static constexpr auto name = "union_selected";
+        static Port<TSD<Str, IntDict>> compose(Wiring &w, Port<TS<Bool>> first, Port<TSD<Str, IntDict>> a,
+                                               Port<TSD<Str, IntDict>> b, Port<TSD<Str, IntDict>> other)
+        {
+            auto selected = wire<stdlib::if_then_else>(w, first, a, b).as<TSD<Str, IntDict>>();
+            return wire<stdlib::union_>(w, selected, other).as<TSD<Str, IntDict>>();
+        }
+    };
+}  // namespace
+
+// A changed source cannot report what only the old one held.
+TEST_CASE("collections: a forwarded child drops the keys its new source does not hold")
+{
+    stdlib::register_standard_operators();
+    const auto held = [](Str key, Value inner) { return dict_delta<Str, IntDict>({{std::move(key), std::move(inner)}}); };
+    const auto first = values<Bool>(true, false);
+    const auto a     = values<Value>(held("p"s, dict_delta<Str, TS<Int>>({{"i"s, 1}, {"j"s, 2}})), none);
+    const auto b     = values<Value>(held("p"s, dict_delta<Str, TS<Int>>({{"j"s, 5}, {"k"s, 3}})), none);
+    const auto moved = dict_delta<Str, TS<Int>>({{"j"s, 5}, {"k"s, 3}}, {"i"s});
+    CHECK_OUTPUT(eval_node<RekeySelected>(first, a, b, values<Value>(dict_delta<Str, TS<Str>>({{"p"s, "x"s}}), none)),
+                 values<Value>(held("x"s, dict_delta<Str, TS<Int>>({{"i"s, 1}, {"j"s, 2}})), held("x"s, moved)));
+    CHECK_OUTPUT(eval_node<UnionSelected>(first, a, b, values<Value>(none, none)),
+                 values<Value>(held("p"s, dict_delta<Str, TS<Int>>({{"i"s, 1}, {"j"s, 2}})), held("p"s, moved)));
 }

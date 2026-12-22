@@ -514,6 +514,7 @@ namespace hgraph::detail
             // producer's own clocks predate it.
             owner.last_sample_time = transition->prior_sample_time;
             transition->clear();
+            if (owner.tracking.last_modified_time != time) { owner.tracking.parent.notify_child_cancelled(time); }
             return true;
         }
 

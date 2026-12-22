@@ -766,15 +766,17 @@ namespace hgraph::python_bridge
             return to_python(Value{ValueView{seams::proxy_layout(context).delta_binding, memory}});
         }
 
+        [[nodiscard]] nb::object proxy_frozenset(const Range<ValueView> &keys)
+        {
+            nb::list items;
+            for (const auto key : keys) { items.append(to_python(key.binding(), key.data())); }
+            return nb::steal(PyFrozenSet_New(items.ptr()));
+        }
+
         template <seams::SetSurface Surface>
         [[nodiscard]] nb::object proxy_set_to_python(const void *context, const void *memory)
         {
-            nb::list items;
-            for (const auto key : seams::proxy_keys<Surface>(context, memory))
-            {
-                items.append(to_python(key.binding(), key.data()));
-            }
-            return nb::steal(PyFrozenSet_New(items.ptr()));
+            return proxy_frozenset(seams::proxy_keys<Surface>(context, memory));
         }
 
         [[nodiscard]] nb::object proxy_key_set_to_python(const void *context, const void *memory)
@@ -797,8 +799,8 @@ namespace hgraph::python_bridge
         {
             if (seams::proxy_key_set_tracking(memory).last_modified_time != evaluation_time) { return nb::none(); }
             nb::dict result;
-            result[nb::str{"added"}]   = proxy_set_to_python<seams::SetSurface::added>(context, memory);
-            result[nb::str{"removed"}] = proxy_set_to_python<seams::SetSurface::removed>(context, memory);
+            result[nb::str{"added"}]   = proxy_frozenset(seams::proxy_membership_keys<seams::SetSurface::added>(context, memory));
+            result[nb::str{"removed"}] = proxy_frozenset(seams::proxy_membership_keys<seams::SetSurface::removed>(context, memory));
             return result;
         }
 

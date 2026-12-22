@@ -165,6 +165,10 @@ namespace hgraph::testing
     };
 
     template <>
+    struct ts_harness<TS<Map<Int, Int>>> : bundle_ts_harness<TS<Map<Int, Int>>>
+    {};
+
+    template <>
     struct ts_harness<TS<Map<Str, polymorphic_emit_repro::Event>>>
         : bundle_ts_harness<TS<Map<Str, polymorphic_emit_repro::Event>>>
     {
@@ -194,6 +198,49 @@ namespace hgraph::testing
     {
     };
 }
+
+// A set member that counts how often it is read: every lookup hashes it, and
+// every key kept for later is a copy.
+struct CountedMember
+{
+    static inline std::size_t reads{0};
+
+    std::int64_t value{0};
+
+    CountedMember() = default;
+    explicit CountedMember(std::int64_t v) noexcept : value(v) {}
+    CountedMember(const CountedMember &other) noexcept : value(other.value) { ++reads; }
+    CountedMember(CountedMember &&) noexcept            = default;
+    CountedMember &operator=(CountedMember &&) noexcept = default;
+    CountedMember &operator=(const CountedMember &other) noexcept
+    {
+        value = other.value;
+        ++reads;
+        return *this;
+    }
+
+    bool operator==(const CountedMember &) const = default;
+    auto operator<=>(const CountedMember &) const = default;
+};
+
+template <>
+struct std::hash<CountedMember>
+{
+    std::size_t operator()(const CountedMember &member) const noexcept
+    {
+        ++CountedMember::reads;
+        return std::hash<std::int64_t>{}(member.value);
+    }
+};
+
+namespace hgraph::static_schema_detail
+{
+    template <>
+    struct scalar_name<CountedMember>
+    {
+        static constexpr std::string_view value{"tests.CountedMember"};
+    };
+}  // namespace hgraph::static_schema_detail
 
 namespace
 {
@@ -231,7 +278,7 @@ namespace
         return builder.build();
     }
 
-    [[nodiscard]] Value nullable_int_tuple(std::initializer_list<std::optional<Int>> values)
+    [[nodiscard]] Value nullable_int_tuple(const std::vector<std::optional<Int>> &values)
     {
         const auto *meta = scalar_descriptor<HomogeneousTuple<Int>>::value_meta();
         const auto binding = ValuePlanFactory::instance().type_for(scalar_descriptor<Int>::value_meta());
@@ -2117,6 +2164,86 @@ namespace
         }
     };
 
+    // The first source goes away while ``condition`` is false.
+    struct MergeRoutedSetGraph
+    {
+        static constexpr auto name = "merge_routed_set_graph";
+
+        static Port<TSS<Int>> compose(Wiring &w, Port<IntTsd> tsd, Port<TS<Bool>> condition, Port<TSS<Int>> other)
+        {
+            return wire<stdlib::merge>(w, wire<IfTrueTsdKeySetGraph>(w, tsd, condition), other).as<TSS<Int>>();
+        }
+    };
+
+    // The first source of the set operator is ``a`` or ``b``.
+    template <typename Operator>
+    struct SelectedSetGraph
+    {
+        static constexpr auto name = "selected_set_graph";
+
+        static Port<TSS<Int>> compose(Wiring &w, Port<TS<Bool>> first, Port<TSS<Int>> a, Port<TSS<Int>> b,
+                                      Port<TSS<Int>> other)
+        {
+            auto selected = wire<stdlib::if_then_else>(w, first, a, b).as<TSS<Int>>();
+            return wire<Operator>(w, selected, other).template as<TSS<Int>>();
+        }
+    };
+
+    // The members of ``ts``, or no value at all while ``live`` is false. The
+    // output is cleared in place: its consumers are not re-pointed.
+    struct ClearableSet
+    {
+        static constexpr auto name = "clearable_set";
+
+        static void eval(In<"ts", TSS<Int>> ts, In<"live", TS<Bool>> live, Out<TSS<Int>> out, DateTime now)
+        {
+            TSSOutputView &erased = out;
+            if (!live.value())
+            {
+                static_cast<void>(erased.TSOutputTypedView<TSSOutputView>::begin_mutation(now).invalidate());
+                return;
+            }
+            auto                mutation = erased.begin_mutation(now);
+            const TSSInputView &source   = ts;
+            for (const ValueView &key : source.removed()) { static_cast<void>(mutation.remove(key)); }
+            for (const ValueView &key : source.values()) { static_cast<void>(mutation.add(key)); }
+        }
+    };
+
+    template <typename Operator>
+    struct ClearedSetGraph
+    {
+        static constexpr auto name = "cleared_set_graph";
+
+        static Port<TSS<Int>> compose(Wiring &w, Port<TSS<Int>> lhs, Port<TSS<Int>> rhs, Port<TS<Bool>> live)
+        {
+            return wire<Operator>(w, lhs, wire<ClearableSet>(w, rhs, live)).template as<TSS<Int>>();
+        }
+    };
+
+    // The members a set operator reads in a last cycle that applies the given
+    // changes to two sets of ``size`` members that share half of them: a run
+    // with that cycle, less a run in which nothing ticks. ``none`` is no change.
+    template <typename Evaluate>
+    std::size_t member_reads(Evaluate evaluate, std::int64_t size, std::optional<Value> lhs, std::optional<Value> rhs)
+    {
+        const auto range = [](std::int64_t from, std::int64_t to) {
+            std::vector<CountedMember> members;
+            for (std::int64_t value = from; value < to; ++value) { members.emplace_back(value); }
+            return set_delta<CountedMember>(std::move(members), {});
+        };
+        const auto reads = [&](std::optional<Value> x, std::optional<Value> y) {
+            const std::vector<std::optional<Value>> xs{range(0, size), std::move(x)};
+            const std::vector<std::optional<Value>> ys{range(size / 2, size + size / 2), std::move(y)};
+            CountedMember::reads = 0;
+            static_cast<void>(evaluate(xs, ys));
+            return CountedMember::reads;
+        };
+        return reads(std::move(lhs), std::move(rhs)) - reads(std::nullopt, std::nullopt);
+    }
+
+    std::vector<CountedMember> counted(std::int64_t value) { return {CountedMember{value}}; }
+
     struct CreateInvalidTsdChild
     {
         static constexpr auto name = "create_invalid_tsd_child";
@@ -2629,6 +2756,80 @@ TEST_CASE("std operators: nested conversion preserves structure without key-only
                      dict_delta<Str, TSD<Str, TS<Int>>>({{"b", empty_inner}}, {Str{"a"}})));
 }
 
+namespace
+{
+    template <typename From, typename To>
+    struct CollectWithReset
+    {
+        static constexpr auto name = "collect_with_reset";
+
+        static Port<To> compose(Wiring &w, Port<From> ts, Port<TS<Bool>> reset)
+        {
+            return wire<stdlib::collect, To>(w, ts, arg<"reset">(reset));
+        }
+    };
+
+    struct CollectPairWithReset
+    {
+        static constexpr auto name = "collect_pair_with_reset";
+
+        static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TS<HomogeneousTuple<Int>>> keys,
+                                               Port<TS<HomogeneousTuple<Int>>> items, Port<TS<Bool>> reset)
+        {
+            return wire<stdlib::collect, TSD<Int, TS<Int>>>(w, keys, items, arg<"reset">(reset));
+        }
+    };
+
+    /** {size: size * 10}, or an empty map for size 0. */
+    struct SmallMap
+    {
+        static constexpr auto name = "small_map";
+
+        static void eval(In<"size", TS<Int>> size, Out<TS<Map<Int, Int>>> out)
+        {
+            const Int   key   = size.value();
+            const Value value = key == 0 ? int_map({}) : int_map({{key, key * 10}});
+            static_cast<void>(out.begin_mutation(out.evaluation_time()).copy_value_from(value.view()));
+        }
+    };
+
+    struct CollectSmallMapWithReset
+    {
+        static constexpr auto name = "collect_small_map_with_reset";
+
+        static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TS<Int>> size, Port<TS<Bool>> reset)
+        {
+            return wire<stdlib::collect, TSD<Int, TS<Int>>>(w, wire<SmallMap>(w, size), arg<"reset">(reset));
+        }
+    };
+}  // namespace
+
+TEST_CASE("std operators: collecting an empty first value publishes an empty collection once")
+{
+    stdlib::register_standard_operators();
+    using IntTuple = TS<HomogeneousTuple<Int>>;
+    using IntDict  = TSD<Int, TS<Int>>;
+
+    // The reset before the first value, and the one over a repeated empty
+    // value, publish nothing.
+    const auto reset  = values<Bool>(true, none, true, none);
+    const auto tuples = values<Value>(none, int_tuple({}), int_tuple({}), int_tuple({7}));
+    const auto sets   = values<Value>(none, set_delta<Int>({}, {}), none, set_delta<Int>({7}, {}));
+    const auto dicts  = values<Value>(none, dict_delta<Int, TS<Int>>({}), none, dict_delta<Int, TS<Int>>({{7, 70}}));
+
+    CHECK_OUTPUT((eval_node<CollectWithReset<IntTuple, TSS<Int>>>(tuples, reset)), sets);
+    CHECK_OUTPUT((eval_node<CollectWithReset<TS<Set<Int>>, TSS<Int>>>(
+                     values<Value>(none, int_set({}), int_set({}), int_set({7})), reset)),
+                 sets);
+    CHECK_OUTPUT((eval_node<CollectWithReset<TSS<Int>, TSS<Int>>>(sets, reset)), sets);
+    CHECK_OUTPUT((eval_node<CollectWithReset<IntDict, IntDict>>(dicts, reset)), dicts);
+    CHECK_OUTPUT(eval_node<CollectSmallMapWithReset>(values<Int>(none, 0, 0, 7), reset), dicts);
+    // One side alone is not an empty pair of tuples.
+    CHECK_OUTPUT(eval_node<CollectPairWithReset>(values<Value>(int_tuple({}), none, none, int_tuple({7})),
+                                                 values<Value>(none, int_tuple({}), none, int_tuple({70})), reset),
+                 dicts);
+}
+
 TEST_CASE("std operators: the named set spellings work over dictionaries")
 {
     stdlib::register_standard_operators();
@@ -2926,6 +3127,16 @@ TEST_CASE("std operators: emit preserves a transitive concrete Bundle leaf")
         (eval_node<stdlib::emit, TS<HomogeneousTuple<PolymorphicEvent>>>(
             values<Value>(events))),
         values<Value>(created));
+}
+
+TEST_CASE("std operators: and_ and or_ take the truth of a fixed tuple from its size")
+{
+    stdlib::register_standard_operators();
+    using Pair = TS<HeterogeneousTuple>;
+
+    const auto pair = values<Value>(heterogeneous_tuple("a", 1));
+    CHECK_OUTPUT((eval_node<stdlib::and_, Pair, Pair>(pair, pair)), values<Bool>(true));
+    CHECK_OUTPUT((eval_node<stdlib::or_, Pair, Pair>(pair, pair)), values<Bool>(true));
 }
 
 TEST_CASE("std operators: a TSS emit resolves its scalar output from the signature")
@@ -4649,6 +4860,30 @@ TEST_CASE("growing list selection becomes invalid outside the live extent and re
     CHECK_OUTPUT(eval_node<GrowingListSelection>(input, values<Int>(-2), clock), values<Int>(2, -1, -1, 1));
 }
 
+TEST_CASE("std operators: a set and a scalar combine whichever ticks first")
+{
+    stdlib::register_standard_operators();
+
+    const auto set = values<Value>(set_delta<Int>({1, 2, 3}, {}), none, none);
+    // A later scalar still adds to, or takes from, what the output holds.
+    CHECK_OUTPUT((eval_node<stdlib::add_, TSS<Int>>(set, values<Int>(none, 4, 5))),
+                 values<Value>(none, set_delta<Int>({1, 2, 3, 4}, {}), set_delta<Int>({5}, {})));
+    CHECK_OUTPUT((eval_node<stdlib::sub_, TSS<Int>>(set, values<Int>(none, 3, 1))),
+                 values<Value>(none, set_delta<Int>({1, 2}, {}), set_delta<Int>({}, {1})));
+
+    // The set ticks again in the cycle the scalar arrives.
+    const auto moving = values<Value>(set_delta<Int>({1, 2}, {}), set_delta<Int>({3}, {1}));
+    CHECK_OUTPUT((eval_node<stdlib::add_, TSS<Int>>(moving, values<Int>(none, 9))),
+                 values<Value>(none, set_delta<Int>({2, 3, 9}, {})));
+    CHECK_OUTPUT((eval_node<stdlib::sub_, TSS<Int>>(moving, values<Int>(none, 3))),
+                 values<Value>(none, set_delta<Int>({2}, {})));
+
+    // Nothing left is a published empty set.
+    CHECK_OUTPUT((eval_node<stdlib::sub_, TSS<Int>>(values<Value>(set_delta<Int>({3}, {}), none),
+                                                    values<Int>(none, 3))),
+                 values<Value>(none, set_delta<Int>({}, {})));
+}
+
 TEST_CASE("std operators: index_of waits for a list with something in it")
 {
     stdlib::register_standard_operators();
@@ -4882,6 +5117,81 @@ TEST_CASE("std operators: convert copies an Arrow Series into a native variadic 
                                nullable_int_tuple({Int{2}, std::nullopt, Int{3}})));
 }
 
+namespace
+{
+    using IntTuple = TS<HomogeneousTuple<Int>>;
+
+    template <typename From, typename To>
+    struct ConvertGraph
+    {
+        static constexpr auto name = "convert_graph";
+
+        static Port<To> compose(Wiring &w, Port<From> ts) { return wire<stdlib::convert, To>(w, ts); }
+    };
+
+    template <typename From, typename To>
+    struct CollectGraph
+    {
+        static constexpr auto name = "collect_graph";
+
+        static Port<To> compose(Wiring &w, Port<From> ts) { return wire<stdlib::collect, To>(w, ts); }
+    };
+}  // namespace
+
+TEST_CASE("std operators: tuple operators keep an unset element unset")
+{
+    stdlib::register_standard_operators();
+
+    using Elements = std::vector<std::optional<Int>>;
+    const auto joined = [](Elements lhs, const Elements &rhs) {
+        lhs.insert(lhs.end(), rhs.begin(), rhs.end());
+        return lhs;
+    };
+
+    for (const Elements &elements : {Elements{std::nullopt, 1, 2}, Elements{1, std::nullopt, 2},
+                                     Elements{1, 2, std::nullopt}})
+    {
+        const auto input = values<Value>(nullable_int_tuple(elements));
+        CHECK_OUTPUT((eval_node<stdlib::add_, IntTuple>(input, values<Int>(9))),
+                     values<Value>(nullable_int_tuple(joined(elements, {9}))));
+        CHECK_OUTPUT((eval_node<stdlib::add_, IntTuple, IntTuple>(input, values<Value>(nullable_int_tuple({9})))),
+                     values<Value>(nullable_int_tuple(joined(elements, {9}))));
+        CHECK_OUTPUT((eval_node<stdlib::mul_, IntTuple>(input, values<Int>(2))),
+                     values<Value>(nullable_int_tuple(joined(elements, elements))));
+        // An unset element equals no scalar, so subtraction keeps it.
+        Elements without_one = elements;
+        std::erase(without_one, std::optional<Int>{1});
+        CHECK_OUTPUT((eval_node<stdlib::sub_, IntTuple>(input, values<Int>(1))),
+                     values<Value>(nullable_int_tuple(without_one)));
+        CHECK_OUTPUT((eval_node<CollectGraph<IntTuple, IntTuple>>(
+                         values<Value>(nullable_int_tuple(elements), nullable_int_tuple({3})))),
+                     values<Value>(nullable_int_tuple(elements), nullable_int_tuple(joined(elements, {3}))));
+        CHECK_THROWS_WITH((eval_node<ConvertGraph<IntTuple, TS<Set<Int>>>>(input)),
+                          Catch::Matchers::ContainsSubstring("unset element"));
+        CHECK_THROWS_WITH((eval_node<ConvertGraph<IntTuple, TSS<Int>>>(input)),
+                          Catch::Matchers::ContainsSubstring("unset element"));
+    }
+
+    // The non-strict concatenation and the fixed-to-variadic conversion are
+    // their own implementations.
+    struct LenientConcatGraph
+    {
+        static Port<IntTuple> compose(Wiring &w, Port<IntTuple> lhs, Port<IntTuple> rhs)
+        {
+            return wire<stdlib::add_>(w, lhs, rhs, arg<"__strict__">(false)).as<IntTuple>();
+        }
+    };
+    CHECK_OUTPUT(eval_node<LenientConcatGraph>(values<Value>(nullable_int_tuple({1, std::nullopt}), none),
+                                               values<Value>(none, nullable_int_tuple({std::nullopt, 9}))),
+                 values<Value>(nullable_int_tuple({1, std::nullopt}),
+                               nullable_int_tuple({1, std::nullopt, std::nullopt, 9})));
+
+    BundleBuilder half{ValuePlanFactory::instance().type_for(scalar_descriptor<Tuple<Int, Int>>::value_meta())};
+    half.set(1, Value{Int{5}});
+    CHECK_OUTPUT(eval_node<FixedToVariadicTupleGraph>(values<Value>(half.build())),
+                 values<Value>(nullable_int_tuple({std::nullopt, 5})));
+}
+
 TEST_CASE("std operators: tuple conversion retains scalar set support")
 {
     stdlib::register_standard_operators();
@@ -4911,6 +5221,67 @@ TEST_CASE("std operators: convert publishes the first empty tuple as a fixed-emp
     const auto empty = int_tuple({});
     CHECK_OUTPUT(eval_node<TupleToFixedEmptyTslGraph>(values<Value>(none, empty, empty)),
                  values<Value>(none, list_delta<TS<Int>>({}), none));
+}
+
+namespace
+{
+    template <typename From, typename To>
+    struct ConvertedSizeGraph
+    {
+        static constexpr auto name = "converted_size_graph";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<From> ts)
+        {
+            return wire<stdlib::len_>(w, wire<stdlib::convert, To>(w, ts)).template as<TS<Int>>();
+        }
+    };
+
+    struct ZippedSizeGraph
+    {
+        static constexpr auto name = "zipped_size_graph";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<HomogeneousTuple<Int>>> keys,
+                                     Port<TS<HomogeneousTuple<Int>>> items)
+        {
+            return wire<stdlib::len_>(w, wire<stdlib::convert, TSD<Int, TS<Int>>>(w, keys, items)).as<TS<Int>>();
+        }
+    };
+
+    struct TupleToSetGraph
+    {
+        static constexpr auto name = "tuple_to_set_graph";
+
+        static Port<TSS<Int>> compose(Wiring &w, Port<TS<HomogeneousTuple<Int>>> ts)
+        {
+            return wire<stdlib::convert, TSS<Int>>(w, ts);
+        }
+    };
+}  // namespace
+
+TEST_CASE("std operators: converting an empty first value publishes an empty collection once")
+{
+    stdlib::register_standard_operators();
+    using IntTuple = TS<HomogeneousTuple<Int>>;
+
+    const auto sizes  = values<Int>(0, none, 1);
+    const auto tuples = values<Value>(int_tuple({}), int_tuple({}), int_tuple({7}));
+    CHECK_OUTPUT((eval_node<ConvertedSizeGraph<IntTuple, TSS<Int>>>(tuples)), sizes);
+    CHECK_OUTPUT((eval_node<ConvertedSizeGraph<IntTuple, TSD<Int, TS<Int>>>>(tuples)), sizes);
+    CHECK_OUTPUT((eval_node<ConvertedSizeGraph<TS<Set<Int>>, TSS<Int>>>(
+                     values<Value>(int_set({}), int_set({}), int_set({7})))),
+                 sizes);
+    CHECK_OUTPUT((eval_node<ConvertedSizeGraph<TS<Map<Int, Int>>, TSD<Int, TS<Int>>>>(
+                     values<Value>(int_map({}), int_map({}), int_map({{7, 70}})))),
+                 sizes);
+    CHECK_OUTPUT(eval_node<ZippedSizeGraph>(tuples, tuples), sizes);
+    // One side alone is not an empty pair of tuples.
+    CHECK_OUTPUT(eval_node<ZippedSizeGraph>(values<Value>(int_tuple({7}), none),
+                                            values<Value>(none, int_tuple({70}))),
+                 values<Int>(none, 1));
+
+    // The repeated empty value publishes nothing.
+    CHECK_OUTPUT(eval_node<TupleToSetGraph>(tuples),
+                 values<Value>(set_delta<Int>({}, {}), none, set_delta<Int>({7}, {})));
 }
 
 TEST_CASE("std operators: Arrow Series arithmetic and access use public typed wiring")
@@ -5718,6 +6089,241 @@ TEST_CASE("std operators: merge fallback uses original source ages")
                                dict_delta<Str, TS<Int>>({{"k", 40}})));
 }
 
+// A bundle and a fixed list select per child, as a dictionary does per key:
+// the whole value of one source published fields that had not ticked, and lost
+// a tick of another source's field.
+TEST_CASE("std operators: merge selects each bundle field and list position on its own")
+{
+    stdlib::register_standard_operators();
+    const auto pair = [](std::optional<Int> a, std::optional<Int> b) { return tsb_delta<IntTsbBundle>(a, b); };
+    const auto x    = values<Value>(pair(1, 2), pair(3, std::nullopt), none, pair(5, std::nullopt));
+    const auto y    = values<Value>(pair(10, 20), none, pair(std::nullopt, 21), pair(std::nullopt, 22));
+    const auto xy   = values<Value>(pair(1, 2), pair(3, std::nullopt), pair(std::nullopt, 21), pair(5, 22));
+    CHECK_OUTPUT((eval_node<stdlib::merge, IntTsbBundle, IntTsbBundle>(x, y)), xy);
+
+    // Under a key; the last cycle removes the leading source's key.
+    using Dict     = TSD<Str, IntTsbBundle>;
+    const auto key = [](Value inner) { return dict_delta<Str, IntTsbBundle>({{Str{"p"}, std::move(inner)}}); };
+    const auto off = dict_delta<Str, IntTsbBundle>({}, {Str{"p"}});
+    CHECK_OUTPUT((eval_node<stdlib::merge, Dict, Dict>(
+                     values<Value>(key(pair(1, 2)), key(pair(3, std::nullopt)), none, off),
+                     values<Value>(key(pair(10, 20)), none, key(pair(std::nullopt, 21)), none))),
+                 values<Value>(key(pair(1, 2)), key(pair(3, std::nullopt)), key(pair(std::nullopt, 21)),
+                               key(pair(10, std::nullopt))));
+
+    // A dictionary field keeps its own per-key merge.
+    using Inner  = TSD<Str, TS<Int>>;
+    using Nested = UnNamedTSB<Field<"n", TS<Int>>, Field<"d", Inner>>;
+    const auto d = [](Str name, Int value) { return Value{dict_delta<Str, TS<Int>>({{std::move(name), value}})}; };
+    CHECK_OUTPUT((eval_node<stdlib::merge, Nested, Nested>(
+                     values<Value>(tsb_delta<Nested>(1, d(Str{"i"}, 1)), none, tsb_delta<Nested>(2, std::nullopt)),
+                     values<Value>(none, tsb_delta<Nested>(std::nullopt, d(Str{"k"}, 7)), none))),
+                 values<Value>(tsb_delta<Nested>(1, d(Str{"i"}, 1)), tsb_delta<Nested>(std::nullopt, d(Str{"k"}, 7)),
+                               tsb_delta<Nested>(2, std::nullopt)));
+
+    using List = TSL<TS<Int>, 2>;
+    CHECK_OUTPUT((eval_node<stdlib::merge, List, List>(
+                     values<Value>(list_delta<TS<Int>>({1, 2}), list_delta<TS<Int>>({{0, 3}})),
+                     values<Value>(list_delta<TS<Int>>({10, 20}), list_delta<TS<Int>>({{1, 21}})))),
+                 values<Value>(list_delta<TS<Int>>({1, 2}), list_delta<TS<Int>>({3, 21})));
+}
+
+// Sets merge to their union. Publishing the set of the source that ticked last
+// lost the members the other sources still held (issue #2449).
+TEST_CASE("std operators: merge publishes the union of its set sources")
+{
+    stdlib::register_standard_operators();
+    using Set      = TSS<Int>;
+    const auto set = [](std::vector<Int> added, std::vector<Int> removed = {}) {
+        return set_delta<Int>(std::move(added), std::move(removed));
+    };
+
+    // Both hold 1: it leaves with its last holder.
+    CHECK_OUTPUT((eval_node<stdlib::merge, Set, Set>(values<Value>(set({1, 2}), set({}, {1}), none),
+                                                     values<Value>(set({1, 3}), none, set({}, {1})))),
+                 values<Value>(set({1, 2, 3}), none, set({}, {1})));
+    // Both change in one cycle; then 1 moves from one source to the other.
+    CHECK_OUTPUT((eval_node<stdlib::merge, Set, Set>(values<Value>(set({1}), set({2}), set({}, {1})),
+                                                     values<Value>(set({5}), set({6}), set({1})))),
+                 values<Value>(set({1, 5}), set({2, 6}), none));
+    // A source that becomes valid late, with a shared member and with none.
+    CHECK_OUTPUT((eval_node<stdlib::merge, Set, Set>(values<Value>(set({1, 2}), none, none),
+                                                     values<Value>(none, set({2, 3}), set({}, {2})))),
+                 values<Value>(set({1, 2}), set({3}), none));
+    CHECK_OUTPUT((eval_node<stdlib::merge, Set, Set>(values<Value>(set({1}), none), values<Value>(none, set({})))),
+                 values<Value>(set({1}), none));
+    // Three sources that all change in one cycle.
+    CHECK_OUTPUT((eval_node<stdlib::merge, Set, Set, Set>(values<Value>(set({1}), set({2}, {1})),
+                                                          values<Value>(set({1}), set({3})),
+                                                          values<Value>(set({4}), set({1}, {4})))),
+                 values<Value>(set({1, 4}), set({2, 3}, {4})));
+
+    // A source that goes away takes only the members no other source holds.
+    // When it was the only valid one the output is empty, not invalid.
+    const auto keys  = values<Value>(dict_delta<Int, TS<Int>>({{1, 1}, {2, 2}}), none, none);
+    const auto route = values<Bool>(true, false, true);
+    CHECK_OUTPUT(eval_node<MergeRoutedSetGraph>(keys, route, values<Value>(set({2, 3}), none, none)),
+                 values<Value>(set({1, 2, 3}), set({}, {1}), set({1})));
+    CHECK_OUTPUT(eval_node<MergeRoutedSetGraph>(keys, route, values<Value>(none, none, none)),
+                 values<Value>(set({1, 2}), set({}, {1, 2}), set({1, 2})));
+
+    // Under a key; the last cycle removes one source's key.
+    using Dict     = TSD<Str, Set>;
+    const auto key = [](Value inner) { return dict_delta<Str, Set>({{Str{"p"}, std::move(inner)}}); };
+    CHECK_OUTPUT((eval_node<stdlib::merge, Dict, Dict>(
+                     values<Value>(key(set({1, 2})), key(set({}, {1})), dict_delta<Str, Set>({}, {Str{"p"}})),
+                     values<Value>(key(set({1, 3})), none, none))),
+                 values<Value>(key(set({1, 2, 3})), none, key(set({}, {2}))));
+
+    // In a bundle field.
+    using Bundle = UnNamedTSB<Field<"m", Set>, Field<"a", TS<Int>>>;
+    CHECK_OUTPUT((eval_node<stdlib::merge, Bundle, Bundle>(
+                     values<Value>(tsb_delta<Bundle>(Value{set({1})}, 1), tsb_delta<Bundle>(std::nullopt, 2), none),
+                     values<Value>(tsb_delta<Bundle>(Value{set({5})}, std::nullopt), none,
+                                   tsb_delta<Bundle>(Value{set({6})}, std::nullopt)))),
+                 values<Value>(tsb_delta<Bundle>(Value{set({1, 5})}, 1), tsb_delta<Bundle>(std::nullopt, 2),
+                               tsb_delta<Bundle>(Value{set({6})}, std::nullopt)));
+}
+
+// hgraph#2457: every tick read both sets in full. The work is counted, not
+// timed: the same change must read as many members in a large set as in a small
+// one.
+TEST_CASE("std operators: a set union and merge read only the members that changed")
+{
+    stdlib::register_standard_operators();
+    static_cast<void>(TypeRegistry::instance().register_scalar<CountedMember>("tests.CountedMember"));
+    using Set = TSS<CountedMember>;
+
+    const auto check = [&](auto evaluate) {
+        const auto compare = [&](auto change) {
+            const std::size_t small = member_reads(evaluate, 1'000, change(1'000), std::nullopt);
+            CHECK(small > 0);
+            CHECK(member_reads(evaluate, 100'000, change(100'000), std::nullopt) == small);
+        };
+        compare([](std::int64_t) { return set_delta<CountedMember>(counted(-1), {}); });
+        // One that no other set holds, and one that another set still holds.
+        compare([](std::int64_t) { return set_delta<CountedMember>({}, counted(0)); });
+        compare([](std::int64_t size) { return set_delta<CountedMember>({}, counted(size - 1)); });
+    };
+    check([](const auto &x, const auto &y) { return eval_node<stdlib::union_, Set, Set>(x, y); });
+    check([](const auto &x, const auto &y) { return eval_node<stdlib::merge, Set, Set>(x, y); });
+    // Chained in pairs: the later pair reads only what the earlier one changed.
+    check([](const auto &x, const auto &y) { return eval_node<stdlib::union_, Set, Set, Set>(x, y, y); });
+}
+
+// A source that was re-pointed is read in full, and its later changes alone.
+TEST_CASE("std operators: a set union follows a re-pointed source and then its changes")
+{
+    stdlib::register_standard_operators();
+    const auto set = [](std::vector<Int> added, std::vector<Int> removed = {}) {
+        return set_delta<Int>(std::move(added), std::move(removed));
+    };
+    // The third cycle moves to b, which changes in the same cycle; b then
+    // changes twice; a changes unseen; the last two cycles move back to a.
+    CHECK_OUTPUT(eval_node<SelectedSetGraph<stdlib::union_>>(
+                     values<Bool>(true, none, false, none, none, none, true, none),
+                     values<Value>(set({1, 2}), set({3}), none, none, none, set({4}, {1}), none, set({}, {2})),
+                     values<Value>(set({2, 7}), none, set({8}), set({9}, {7}), set({}, {8}), none, none, set({5})),
+                     values<Value>(set({3, 9}), none, none, none, set({}, {9}), none, none, set({6}))),
+                 values<Value>(set({1, 2, 3, 9}), none, set({7, 8}, {1}), set({}, {7}), set({}, {8}), none,
+                               set({4}, {9}), set({6}, {2})));
+
+    // The first source goes away, comes back, and changes after each move.
+    const auto keys = values<Value>(dict_delta<Int, TS<Int>>({{1, 1}, {2, 2}}), none, dict_delta<Int, TS<Int>>({{4, 4}}),
+                                    none, dict_delta<Int, TS<Int>>({{5, 5}}, {1}));
+    CHECK_OUTPUT(eval_node<MergeRoutedSetGraph>(keys, values<Bool>(true, false, none, true, none),
+                                                values<Value>(set({2, 3}), none, set({6}), none, set({}, {2}))),
+                 values<Value>(set({1, 2, 3}), set({}, {1}), set({6}), set({1, 4}), set({5}, {1})));
+}
+
+// hgraph#2459: as for union. A change of either set can add a member to the
+// result or remove one.
+TEST_CASE("std operators: set intersection and differences read only the members that changed")
+{
+    stdlib::register_standard_operators();
+    static_cast<void>(TypeRegistry::instance().register_scalar<CountedMember>("tests.CountedMember"));
+    using Set = TSS<CountedMember>;
+
+    const auto check = [](auto evaluate) {
+        const auto compare = [&](auto lhs, auto rhs) {
+            const std::size_t small = member_reads(evaluate, 1'000, lhs(1'000), rhs(1'000));
+            CHECK(small > 0);
+            CHECK(member_reads(evaluate, 100'000, lhs(100'000), rhs(100'000)) == small);
+        };
+        const auto add    = [](auto member) {
+            return [=](std::int64_t size) {
+                return std::optional{set_delta<CountedMember>(counted(member(size)), {})};
+            };
+        };
+        const auto remove = [](auto member) {
+            return [=](std::int64_t size) {
+                return std::optional{set_delta<CountedMember>({}, counted(member(size)))};
+            };
+        };
+        const auto idle       = [](std::int64_t) { return std::optional<Value>{}; };
+        const auto lhs_only   = [](std::int64_t) { return std::int64_t{0}; };
+        const auto shared     = [](std::int64_t size) { return size - 1; };
+        const auto rhs_only   = [](std::int64_t size) { return size; };
+        const auto in_neither = [](std::int64_t) { return std::int64_t{-1}; };
+
+        compare(add(in_neither), idle);
+        compare(add(rhs_only), idle);
+        compare(remove(lhs_only), idle);
+        compare(remove(shared), idle);
+        compare(idle, add(in_neither));
+        compare(idle, add(lhs_only));
+        compare(idle, remove(rhs_only));
+        compare(idle, remove(shared));
+        compare(remove(shared), remove(shared));
+    };
+    check([](const auto &x, const auto &y) { return eval_node<stdlib::intersection_, Set, Set>(x, y); });
+    check([](const auto &x, const auto &y) { return eval_node<stdlib::difference_, Set, Set>(x, y); });
+    check([](const auto &x, const auto &y) { return eval_node<stdlib::symmetric_difference_, Set, Set>(x, y); });
+}
+
+// The inputs of the union test above, for the three other operators.
+TEST_CASE("std operators: set intersection and differences follow a re-pointed source and then its changes")
+{
+    stdlib::register_standard_operators();
+    const auto set = [](std::vector<Int> added, std::vector<Int> removed = {}) {
+        return set_delta<Int>(std::move(added), std::move(removed));
+    };
+    const auto first = values<Bool>(true, none, false, none, none, none, true, none);
+    const auto a     = values<Value>(set({1, 2}), set({3}), none, none, none, set({4}, {1}), none, set({}, {2}));
+    const auto b     = values<Value>(set({2, 7}), none, set({8}), set({9}, {7}), set({}, {8}), none, none, set({5}));
+    const auto other = values<Value>(set({3, 9}), none, none, none, set({}, {9}), none, none, set({6}));
+    CHECK_OUTPUT(eval_node<SelectedSetGraph<stdlib::intersection_>>(first, a, b, other),
+                 values<Value>(set({}), set({3}), set({}, {3}), set({9}), set({}, {9}), none, set({3}), none));
+    CHECK_OUTPUT(eval_node<SelectedSetGraph<stdlib::difference_>>(first, a, b, other),
+                 values<Value>(set({1, 2}), none, set({7, 8}, {1}), set({}, {7}), set({9}, {8}), none, set({4}, {9}),
+                               set({}, {2})));
+    CHECK_OUTPUT(eval_node<SelectedSetGraph<stdlib::symmetric_difference_>>(first, a, b, other),
+                 values<Value>(set({1, 2, 3, 9}), set({}, {3}), set({3, 7, 8}, {1}), set({}, {7, 9}), set({9}, {8}),
+                               none, set({4}, {3, 9}), set({6}, {2})));
+}
+
+// difference does not run while an input has no value, so it does not see what
+// the other input changes meanwhile. The second source is cleared in the second
+// cycle and is back, with the same members, in the fourth.
+TEST_CASE("std operators: set operators catch up when a cleared source has a value again")
+{
+    stdlib::register_standard_operators();
+    const auto set = [](std::vector<Int> added, std::vector<Int> removed = {}) {
+        return set_delta<Int>(std::move(added), std::move(removed));
+    };
+    const auto lhs  = values<Value>(set({1, 2, 3}), none, set({4}, {1}), set({5}), set({}, {2}));
+    const auto rhs  = values<Value>(set({3, 9}), none, none, none, none);
+    const auto live = values<Bool>(true, false, none, true, none);
+    CHECK_OUTPUT(eval_node<ClearedSetGraph<stdlib::difference_>>(lhs, rhs, live),
+                 values<Value>(set({1, 2}), none, none, set({4, 5}, {1}), set({}, {2})));
+    CHECK_OUTPUT(eval_node<ClearedSetGraph<stdlib::intersection_>>(lhs, rhs, live),
+                 values<Value>(set({3}), set({}, {3}), none, set({3}), none));
+    CHECK_OUTPUT(eval_node<ClearedSetGraph<stdlib::symmetric_difference_>>(lhs, rhs, live),
+                 values<Value>(set({1, 2, 9}), set({3}, {9}), set({4}, {1}), set({5, 9}, {3}), set({}, {2})));
+    CHECK_OUTPUT(eval_node<ClearedSetGraph<stdlib::union_>>(lhs, rhs, live),
+                 values<Value>(set({1, 2, 3, 9}), set({}, {9}), set({4}, {1}), set({5, 9}), set({}, {2})));
+}
+
 TEST_CASE("std operators: fixed TSL REF composition flips through an empty reference")
 {
     stdlib::register_standard_operators();
@@ -6325,4 +6931,157 @@ TEST_CASE("std operators: TSL-to-tuple conversion requires matching fixed aritie
                  values<Value>(expected_variadic));
     CHECK_OUTPUT(eval_node<LenientFixedTslToVariadicTuple>(values<Value>(triple_tick)),
                  values<Value>(expected_variadic));
+}
+
+namespace
+{
+    using CollectTarget = TSD<Str, TS<Int>>;
+
+    struct CollectZipWithReset
+    {
+        static Port<CollectTarget> compose(Wiring &w, Port<TS<HomogeneousTuple<Str>>> keys,
+                                           Port<TS<HomogeneousTuple<Int>>> items, Port<TS<Bool>> reset)
+        {
+            return wire<stdlib::collect, CollectTarget>(w, keys, items, arg<"reset">(reset));
+        }
+    };
+
+    struct SingleEntryMap
+    {
+        static constexpr auto name = "single_entry_map";
+
+        static void eval(In<"key", TS<Str>> key, In<"value", TS<Int>> value, Out<TS<Map<Str, Int>>> out)
+        {
+            const Value entry = stdlib::make_map<Str, Int>({{key.value(), value.value()}});
+            static_cast<void>(out.begin_mutation(out.evaluation_time()).copy_value_from(entry.view()));
+        }
+    };
+
+    struct CollectMapWithReset
+    {
+        static Port<CollectTarget> compose(Wiring &w, Port<TS<Str>> key, Port<TS<Int>> value, Port<TS<Bool>> reset)
+        {
+            return wire<stdlib::collect, CollectTarget>(w, wire<SingleEntryMap>(w, key, value), arg<"reset">(reset));
+        }
+    };
+}  // namespace
+
+TEST_CASE("std operators: a reset on its own clears collect[TSD] (hgraph#2351)")
+{
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    const auto put    = [](Str key, Int value) { return dict_delta<Str, TS<Int>>({{key, value}}); };
+    const auto strs   = [](Str key) { return stdlib::make_list<Str>({key}); };
+    const auto ints   = [](Int value) { return stdlib::make_list<Int>({value}); };
+    const Str  a{"a"}, b{"b"};
+
+    CHECK_OUTPUT(eval_node<CollectZipWithReset>(values<Value>(strs(a), none), values<Value>(ints(1), none),
+                                                values<Bool>(none, true)),
+                 values<Value>(put(a, 1), dict_delta<Str, TS<Int>>({}, {a})));
+    CHECK_OUTPUT(eval_node<CollectZipWithReset>(values<Value>(strs(a), strs(b), none, strs(b)),
+                                                values<Value>(ints(1), ints(2), none, ints(3)),
+                                                values<Bool>(none, none, true, true)),
+                 values<Value>(put(a, 1), put(b, 2), dict_delta<Str, TS<Int>>({}, {a, b}), put(b, 3)));
+
+    CHECK_OUTPUT(eval_node<CollectMapWithReset>(values<Str>(a, none), values<Int>(1, none), values<Bool>(none, true)),
+                 values<Value>(put(a, 1), dict_delta<Str, TS<Int>>({}, {a})));
+    CHECK_OUTPUT(eval_node<CollectMapWithReset>(values<Str>(a, b, none, b), values<Int>(1, 2, none, 3),
+                                                values<Bool>(none, none, true, true)),
+                 values<Value>(put(a, 1), put(b, 2), dict_delta<Str, TS<Int>>({}, {a, b}), put(b, 3)));
+}
+
+namespace source_gap
+{
+    // The input is the element at key 0, which goes away and comes back.
+    using Sets = TSD<Int, TSS<Int>>;
+    using Dict = TSD<Int, TS<Int>>;
+    using Dicts = TSD<Int, Dict>;
+
+    struct Dedup
+    {
+        static Port<TSS<Int>> compose(Wiring &w, Port<Sets> d)
+        {
+            return wire<stdlib::dedup>(w, wire<stdlib::getitem_>(w, d, Int{0}).as<TSS<Int>>()).as<TSS<Int>>();
+        }
+    };
+
+    template <typename Op>
+    struct Adjust
+    {
+        static Port<TSS<Int>> compose(Wiring &w, Port<Sets> d, Port<TS<Int>> scalar)
+        {
+            return wire<Op>(w, wire<stdlib::getitem_>(w, d, Int{0}).as<TSS<Int>>(), scalar).template as<TSS<Int>>();
+        }
+    };
+
+    struct Difference
+    {
+        static Port<Dict> compose(Wiring &w, Port<Dict> lhs, Port<Dicts> d)
+        {
+            return wire<stdlib::difference_>(w, lhs, wire<stdlib::getitem_>(w, d, Int{0}).as<Dict>()).as<Dict>();
+        }
+    };
+
+    std::vector<std::optional<Value>> gap(Value first, Value second)
+    {
+        return values<Value>(dict_delta<Int, TSS<Int>>({{0, std::move(first)}}), none, dict_delta<Int, TSS<Int>>({}, {0}),
+                             none, dict_delta<Int, TSS<Int>>({{0, std::move(second)}}));
+    }
+}  // namespace source_gap
+
+TEST_CASE("std operators: set operators drop the members of a source that went away")
+{
+    using namespace source_gap;
+    stdlib::register_standard_operators();
+    const auto set = [](std::vector<Int> added, std::vector<Int> removed) {
+        return set_delta<Int>(std::move(added), std::move(removed));
+    };
+
+    CHECK_OUTPUT(eval_node<Dedup>(gap(set({1, 2}, {}), set({2, 3}, {}))),
+                 values<Value>(set({1, 2}, {}), none, none, none, set({3}, {1})));
+    CHECK_OUTPUT(eval_node<Dedup>(gap(set({1, 2}, {}), set({}, {}))),
+                 values<Value>(set({1, 2}, {}), none, none, none, set({}, {1, 2})));
+    CHECK_OUTPUT(eval_node<Adjust<stdlib::add_>>(gap(set({1, 2}, {}), set({2, 3}, {})), values<Int>(9)),
+                 values<Value>(set({1, 2, 9}, {}), none, none, none, set({3}, {1})));
+    // The scalar keeps a member that only the old source had.
+    CHECK_OUTPUT(eval_node<Adjust<stdlib::add_>>(gap(set({1, 2}, {}), set({2, 3}, {})), values<Int>(1)),
+                 values<Value>(set({1, 2}, {}), none, none, none, set({3}, {})));
+    CHECK_OUTPUT(eval_node<Adjust<stdlib::sub_>>(gap(set({1, 2}, {}), set({2, 3}, {})), values<Int>(2)),
+                 values<Value>(set({1}, {}), none, none, none, set({3}, {1})));
+}
+
+TEST_CASE("std operators: a set that switches source keeps the elements of earlier scalars")
+{
+    using namespace source_gap;
+    stdlib::register_standard_operators();
+
+    struct Switched
+    {
+        static Port<TSS<Int>> compose(Wiring &w, Port<TS<Bool>> first, Port<TSS<Int>> a, Port<TSS<Int>> b,
+                                      Port<TS<Int>> scalar)
+        {
+            auto source = wire<stdlib::if_then_else>(w, first, a, b).as<TSS<Int>>();
+            return wire<stdlib::add_>(w, source, scalar).as<TSS<Int>>();
+        }
+    };
+    CHECK_OUTPUT(eval_node<Switched>(values<Bool>(true, none, false),
+                                     values<Value>(set_delta<Int>({1, 2}, {})),
+                                     values<Value>(set_delta<Int>({2, 3}, {})), values<Int>(8, 9)),
+                 values<Value>(set_delta<Int>({1, 2, 8}, {}), set_delta<Int>({9}, {}), set_delta<Int>({3}, {1})));
+}
+
+TEST_CASE("std operators: a dictionary difference gives back the keys only the old source had")
+{
+    using namespace source_gap;
+    stdlib::register_standard_operators();
+
+    // The value at key 4 moves while the right-hand side has no source.
+    CHECK_OUTPUT(eval_node<Difference>(
+                     values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 20}, {3, 30}, {4, 40}}), none, none,
+                                   dict_delta<Int, TS<Int>>({{4, 41}})),
+                     values<Value>(dict_delta<Int, Dict>({{0, dict_delta<Int, TS<Int>>({{1, 0}, {2, 0}})}}), none,
+                                   dict_delta<Int, Dict>({}, {0}), none,
+                                   dict_delta<Int, Dict>({{0, dict_delta<Int, TS<Int>>({{2, 0}, {3, 0}})}}))),
+                 values<Value>(dict_delta<Int, TS<Int>>({{3, 30}, {4, 40}}), none, none, none,
+                               dict_delta<Int, TS<Int>>({{1, 10}, {4, 41}}, {3})));
 }

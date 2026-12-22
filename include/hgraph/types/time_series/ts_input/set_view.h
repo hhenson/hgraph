@@ -30,6 +30,12 @@ namespace hgraph
         [[nodiscard]] bool contains(const ValueView &key) const;
         [[nodiscard]] std::size_t find_slot(const ValueView &key) const;
         [[nodiscard]] Range<ValueView> values() const;
+        /** Whether this input, or a collection that holds it, was re-pointed
+         * to another source this cycle. ``added()`` and ``removed()`` then
+         * describe the move, and ``removed()`` can be empty although the
+         * earlier source held other members: read ``values()`` instead.
+         */
+        [[nodiscard]] bool sampled() const noexcept;
         [[nodiscard]] Range<ValueView> added() const;
         [[nodiscard]] Range<ValueView> removed() const;
         /** Whether ``key`` is in ``added()``, in constant time. It follows the

@@ -793,3 +793,139 @@ def test_projected_keyed_input_through_output_bundle_keeps_withdrawal_deltas():
             {"live": 300},
         ),
     ]
+
+
+def _key_set_reads(dictionary):
+    """Every read of one key set, taken in one cycle."""
+    keys = dictionary.key_set
+    delta = keys.delta_value
+    return (
+        keys.modified,
+        None if delta is None else set(delta),
+        keys.last_modified_time == dictionary.last_modified_time,
+        set(keys.added()),
+        set(keys.removed()),
+    )
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_nested_key_set_reads_agree_when_a_reference_moves(depth):
+    # hgraph#2328: the producer's own key set last changed in an earlier cycle.
+    shape = Book
+    for _ in range(depth):
+        shape = hg.TSD[str, shape]
+
+    def nest(book):
+        for _ in range(depth):
+            book = {"x": book}
+        return book
+
+    @hg.compute_node
+    def pick(first: hg.TS[bool], a: hg.REF[shape], b: hg.REF[shape]) -> hg.REF[shape]:
+        return a.value if first.value else b.value
+
+    seen = []
+
+    @hg.compute_node(active=("clock",), valid=("clock", "v"))
+    def observe(clock: hg.TS[int], v: shape) -> hg.TS[bool]:
+        for _ in range(depth):
+            v = v["x"]
+        seen.append(_key_set_reads(v))
+        return True
+
+    @hg.graph
+    def g(clock: hg.TS[int], first: hg.TS[bool], a: shape, b: shape) -> hg.TS[bool]:
+        return observe(clock, pick(first, a, b))
+
+    eval_node(g, [0, 1, 2, 3, 4], [True, None, False],
+              [nest({1: 10})], [nest({2: 20}), None, None, None, nest({3: 30})])
+    assert seen[0] == (True, {1}, True, {1}, set())
+    assert seen[1][0::3] == (False, set()) and seen[1][1] is None
+    # The new source's keys, against what the input showed before (hgraph_spec#195).
+    assert seen[2] == (True, {2, hg.Removed(1)}, True, {2}, {1})
+    assert seen[3][0::3] == (False, set()) and seen[3][1] is None
+    assert seen[4] == (True, {3}, True, {3}, set())
+
+
+def test_parent_is_unmodified_when_its_dictionary_returns_to_its_source():
+    # hgraph#2355: the inner switch leaves a, and the outer one returns to it.
+    class Pair(hg.TimeSeriesSchema):
+        book: Book
+        other: Book
+
+    @hg.compute_node
+    def watch(p: hg.TSB[Pair]) -> hg.TS[str]:
+        return f"{p.modified} {p.book.modified} {p.other.modified}"
+
+    @hg.graph
+    def g(choice: hg.TS[int], a: Book, b: Book, x: Book) -> hg.TS[str]:
+        return watch(hg.TSB[Pair].from_ts(book=_book_mux(choice, _book_mux(choice, a, b), a), other=x))
+
+    assert eval_node(g, [0, 1], [{1: 10}], [{9: 90}], [{5: 50}]) == ["True True True", "False False False"]
+    assert eval_node(g, [0, 1], [{1: 10}], [{9: 90}], [{5: 50}, {5: 51}]) == ["True True True", "True False True"]
+
+
+def test_valid_ranges_agree_when_the_new_source_holds_an_unset_key():
+    # hgraph#2356
+    @hg.compute_node
+    def build(step: hg.TS[int], _output: hg.TSD_OUT[int, hg.TS[int]] = None) -> Book:
+        if step.value == 1:
+            _output.get_or_create(2)
+            return {1: 10}
+        return {2: 20}
+
+    @hg.compute_node(active=("clock",), valid=("clock",))
+    def watch(clock: hg.TS[int], d: Book) -> hg.TS[str]:
+        return "|".join(str(sorted(keys)) for keys in (
+            d.keys(), d.valid_keys(), (k for k, _ in d.valid_items())
+        )) + f"|{sorted(v.value for v in d.valid_values())}"
+
+    @hg.graph
+    def g(clock: hg.TS[int], choice: hg.TS[int], a: Book, step: hg.TS[int]) -> hg.TS[str]:
+        return watch(clock, _book_mux(choice, a, build(step)))
+
+    assert eval_node(g, [0, 1, 2, 3], [0, 1], [{1: 5}], [1, None, None, 2]) == [
+        "[1]|[1]|[1]|[5]", "[1, 2]|[1]|[1]|[10]", "[1, 2]|[1]|[1]|[10]", "[1, 2]|[1, 2]|[1, 2]|[10, 20]",
+    ]
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+def test_modification_times_survive_a_reference_move(depth):
+    # A move samples everything below it. That time stays until a later change.
+    shape = Book
+    for _ in range(depth):
+        shape = hg.TSD[str, shape]
+
+    def nest(book, key="x"):
+        for _ in range(depth):
+            book = {key: book}
+        return book
+
+    @hg.compute_node
+    def pick(first: hg.TS[bool], a: hg.REF[shape], b: hg.REF[shape]) -> hg.REF[shape]:
+        return a.value if first.value else b.value
+
+    seen = []
+
+    @hg.compute_node(active=("clock",), valid=("clock", "v"))
+    def observe(clock: hg.TS[int], v: shape) -> hg.TS[bool]:
+        for _ in range(depth):
+            v = v["x"]
+        times = (v.last_modified_time, v.key_set.last_modified_time, v[1].last_modified_time)
+        seen.append(tuple((t - hg.MIN_ST) // hg.MIN_TD for t in times))
+        return True
+
+    @hg.graph
+    def g(clock: hg.TS[int], first: hg.TS[bool], a: shape, b: shape) -> hg.TS[bool]:
+        return observe(clock, pick(first, a, b))
+
+    # The source moves in cycle 2. Cycle 4 ticks another branch (or key 2 when
+    # there is none), cycle 5 the key set and cycle 7 key 1.
+    other = nest({2: 6}, "y")
+    eval_node(g, list(range(9)), [True, None, False], [nest({1: 10})],
+              [nest({1: 20, 2: 5}), None, None, None, other, nest({3: 30}), None, nest({1: 21})])
+    book = 2 if depth else 4
+    assert seen == [
+        (0, 0, 0), (0, 0, 0), (2, 2, 2), (2, 2, 2), (book, 2, 2),
+        (5, 5, 2), (5, 5, 2), (7, 5, 7), (7, 5, 7),
+    ]

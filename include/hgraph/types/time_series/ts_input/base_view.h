@@ -418,6 +418,8 @@ namespace hgraph
         [[nodiscard]] bool is_target_position() const noexcept;
         [[nodiscard]] bool is_retained_position() const noexcept { return !data_.raw_data.valid() && data_.value_data.valid(); }
         [[nodiscard]] bool sampled_structural_transition() const noexcept;
+        /** Latest cycle in which a link at or above this position sampled. */
+        [[nodiscard]] DateTime last_sample_time() const noexcept;
         /** ``sampled_move`` in the link's own storage, for ranges that outlive the view. */
         [[nodiscard]] const detail::SampledMove &retained_sampled_move() const;
         /** A bundle or list that a link above moved to no value, or a position in one (TS-17). */

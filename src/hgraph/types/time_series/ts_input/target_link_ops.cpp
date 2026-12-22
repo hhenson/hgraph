@@ -1420,6 +1420,16 @@ namespace hgraph::detail
                        ? target_link_set_next_delta_slot<true>(context, memory, previous)
                        : target.as_dict().next_membership_added_slot(previous);
         }
+        // The slot predicate is target_link_set_slot_removed: the dictionary's
+        // slot access already asks its target for membership.
+        [[nodiscard]] std::size_t target_link_dict_next_membership_removed(const void *context, const void *memory, std::size_t previous)
+        {
+            const auto *link = target_link_for(context, memory);
+            const auto target = target_link_target_view(context, memory);
+            return link != nullptr && link->structural_transition_active()
+                       ? target_link_set_next_delta_slot<false>(context, memory, previous)
+                       : target.as_dict().next_membership_removed_slot(previous);
+        }
         [[nodiscard]] const void *target_link_dict_child_at_slot(const void *context,
                                                                  const void *memory,
                                                                  std::size_t slot)
@@ -1471,7 +1481,7 @@ namespace hgraph::detail
             auto target = target_link_target_view(context, memory);
             // Sentinel slot_live answers false for unbound, short-circuiting
             // before the bounds-checked at_slot.
-            return target.as_dict().slot_live(slot) && target.as_dict().at_slot(slot).valid();
+            return target.as_dict().slot_live(slot) && target.as_dict().at_slot(slot).has_current_value();
         }
 
         [[nodiscard]] Range<TSDataView> target_link_dict_ts_range(
@@ -2138,6 +2148,8 @@ namespace hgraph::detail
             context->dict_ops.next_modified_slot_impl = &target_link_dict_next_modified_slot;
             context->dict_ops.membership_slot_added_impl = &target_link_dict_membership_added;
             context->dict_ops.next_membership_added_slot_impl = &target_link_dict_next_membership_added;
+            context->dict_ops.membership_slot_removed_impl = &target_link_set_slot_removed;
+            context->dict_ops.next_membership_removed_slot_impl = &target_link_dict_next_membership_removed;
             context->dict_ops.make_ts_values_range_impl = &target_link_dict_values_range;
             context->dict_ops.make_valid_keys_range_impl = &target_link_dict_valid_keys_range;
             context->dict_ops.make_valid_ts_values_range_impl = &target_link_dict_valid_values_range;

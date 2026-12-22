@@ -1639,17 +1639,10 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 auto source_value = source_values.at(index);
                 if (!source_value.has_value()) { continue; }
-                const auto child = state->element_type(index);
-                const auto &ops  = child_ops(child);
-                void       *data  = child_data(state, memory, index);
-                if (ops.copy_value_from_impl(ops.context, data, source_value, modified_time))
+                // The mutation view chooses the writer for the child's kind.
+                TSDataView child{state->element_type(index), child_data(state, memory, index)};
+                if (child.begin_mutation(modified_time).copy_value_from(source_value))
                 {
-                    auto *tracking = ops.mutable_tracking_impl(ops.context, data);
-                    if (tracking == nullptr) { throw std::logic_error("fixed TSData child has no tracking record"); }
-                    if (!tracking->record_modified(modified_time))
-                    {
-                        throw std::logic_error("fixed TSData child reported a duplicate modification");
-                    }
                     fixed_record_child_modified(state, memory, index, modified_time);
                     newly_modified = true;
                 }

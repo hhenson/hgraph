@@ -1352,6 +1352,26 @@ TEST_CASE("graph wiring: node interning keeps distinct input ports separate")
     CHECK(graph.graph().node_count() == 8);   // two sources + three sums + three sinks
 }
 
+TEST_CASE("graph wiring: a passive use of an input is part of node identity", "[hgraph#2339]")
+{
+    using namespace hgraph;
+
+    Wiring w;
+    auto   a = wire<ScaledSource>(w, Int{7});
+    auto   b = wire<ScaledSource>(w, Int{8});
+
+    auto active    = wire<Sum>(w, a, b);
+    auto weak_rhs  = wire<Sum>(w, a, passive(b));
+    auto weak_lhs  = wire<Sum>(w, passive(a), b);
+    auto same_weak = wire<Sum>(w, a, passive(b));
+
+    CHECK(weak_rhs.node() != active.node());
+    CHECK(weak_lhs.node() != active.node());
+    CHECK(weak_lhs.node() != weak_rhs.node());
+    CHECK(same_weak.node() == weak_rhs.node());
+    CHECK(wire<Sum>(w, a, b).node() == active.node());   // passive() tags a copy
+}
+
 TEST_CASE("graph wiring: push sources form the runtime prefix across implementations")
 {
     using namespace hgraph;
