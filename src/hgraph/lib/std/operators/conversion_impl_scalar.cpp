@@ -18,7 +18,7 @@ namespace hgraph::stdlib
 
         register_graph_overload<default_, default_impl>();
         register_overload<str_, str_impl>();
-        register_overload<convert, convert_identity_impl>();
+        register_graph_overload<convert, convert_identity_impl>();
         register_overload<convert, convert_to_any_impl>();
         register_overload<convert, convert_from_any_impl>();
         register_overload<convert, convert_bundle_upcast_impl>();

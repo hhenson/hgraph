@@ -366,7 +366,8 @@ namespace hgraph::stdlib
         }
     };
 
-    /** convert(ts, to=SAME) - identical schemas pass the value through. */
+    /** convert(ts, to=SAME) - identical schemas return the port itself, so
+        its ticks and delta are the source's own (as Python's does). */
     struct convert_identity_impl
     {
         static constexpr auto name = "convert_identity";
@@ -378,12 +379,7 @@ namespace hgraph::stdlib
                    time_series_schema_at(context, 0) == out;
         }
 
-        static void eval(In<"ts", TsVar<"S">> ts, Out<TsVar<"__out__">> out)
-        {
-            const auto &erased = static_cast<const TSOutputView &>(out);
-            auto mutation = erased.data_view().begin_mutation(erased.evaluation_time());
-            static_cast<void>(mutation.copy_value_from(ts.base().value()));
-        }
+        static WiringPortRef compose(Wiring &, NamedPort<"ts", TsVar<"S">> ts) { return ts.erased(); }
     };
 
     /** Convert a concrete nominal value to one of its registered base types.
@@ -2192,8 +2188,13 @@ namespace hgraph::stdlib
             for (std::size_t index = 0; index < bundle_in.size(); ++index)
             {
                 auto child = bundle_in.at(index);
-                if (!first_emit && !child.modified()) { continue; }
-                apply_current_value(bundle_out.at(index), child.value());
+                if (first_emit) { apply_current_value(bundle_out.at(index), child.value()); }
+                else if (child.modified())
+                {
+                    // The field forwards its own changes (runtime spec OP-4).
+                    reconcile_current_state(bundle_out.at(index), child,
+                                            TSCurrentReconcileOptions{TSCurrentReconcileScope::Incremental, true, true});
+                }
             }
         }
     };

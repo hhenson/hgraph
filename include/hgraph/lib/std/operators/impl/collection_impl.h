@@ -1121,18 +1121,20 @@ namespace hgraph::stdlib
             mutation.set(key, value);
         }
 
-        inline void set_nested_tsd_child(TSDDataMutationView &outer_mutation, DateTime evaluation_time,
+        /** ``forward_tsd_child`` (the source ticked) or ``adopt_tsd_child`` (it
+            moved here without ticking), one dictionary level down. */
+        inline void set_nested_tsd_child(TSDDataMutationView &outer_mutation, const TSDOutputView &out,
                                          const ValueView &outer_key, const ValueView &inner_key,
-                                         const TSInputView &source)
+                                         const TSInputView &source, bool forwarded)
         {
             if (!source.valid()) { return; }
 
-            TSDataView       inner = outer_mutation.at(outer_key);
-            TSDDataView      inner_dict = inner.as_dict();
-            auto             inner_mutation = inner_dict.begin_mutation(evaluation_time);
-            TSDataView       current = inner_dict.at(inner_key);
-            if (current.valid() && current.value().equals(source.value())) { return; }
-            inner_mutation.set(inner_key, source.value());
+            const TSOutputView &outer = out.base();
+            TSOutputView        inner{outer.output(), outer_mutation.at(outer_key), outer.evaluation_time()};
+            const auto          inner_dict     = inner.as_dict();
+            auto                inner_mutation = inner_dict.begin_mutation(outer.evaluation_time());
+            if (forwarded) { forward_tsd_child(inner_mutation, inner_dict, inner_key, source); }
+            else { adopt_tsd_child(inner_mutation, inner_dict, inner_key, source); }
         }
 
         inline void erase_nested_tsd_child(TSDDataMutationView &outer_mutation, DateTime evaluation_time,
@@ -1216,7 +1218,7 @@ namespace hgraph::stdlib
 
                     prev_mutation.set(source_key, new_key_base.value());
                     TSInputView source = static_cast<const TSDInputView &>(ts).at(source_key);
-                    copy_tsd_child_if_changed(out_mutation, out_dict, new_key_base.value(), source);
+                    adopt_tsd_child(out_mutation, out_dict, new_key_base.value(), source);
                 }
 
                 for (const auto [source_key, source] : ts.modified_items())
@@ -1224,7 +1226,7 @@ namespace hgraph::stdlib
                     TSOutputView mapped_key = prev.at(source_key);
                     if (mapped_key.valid())
                     {
-                        copy_tsd_child_if_changed(out_mutation, out_dict, mapped_key.value(), source);
+                        forward_tsd_child(out_mutation, out_dict, mapped_key.value(), source);
                     }
                 }
             }
@@ -1778,7 +1780,7 @@ namespace hgraph::stdlib
                     TSInputView source = source_dict.at(source_key);
                     for (const ValueView &new_key : new_view.values())
                     {
-                        copy_tsd_child_if_changed(out_mutation, out_dict, new_key, source);
+                        adopt_tsd_child(out_mutation, out_dict, new_key, source);
                     }
                 }
 
@@ -1789,7 +1791,7 @@ namespace hgraph::stdlib
                     auto mapped_set = mapped.data_view().as_set();
                     for (const ValueView &new_key : mapped_set.values())
                     {
-                        copy_tsd_child_if_changed(out_mutation, out_dict, new_key, source);
+                        forward_tsd_child(out_mutation, out_dict, new_key, source);
                     }
                 }
             }
@@ -1983,7 +1985,7 @@ namespace hgraph::stdlib
                     if (partition_changed)
                     {
                         TSInputView source = static_cast<const TSDInputView &>(ts).at(source_key);
-                        set_nested_tsd_child(out_mutation, evaluation_time, partition_base.value(), source_key, source);
+                        set_nested_tsd_child(out_mutation, out_dict, partition_base.value(), source_key, source, false);
                     }
                 }
 
@@ -1992,7 +1994,7 @@ namespace hgraph::stdlib
                     TSOutputView partition = prev.at(source_key);
                     if (partition.valid())
                     {
-                        set_nested_tsd_child(out_mutation, evaluation_time, partition.value(), source_key, source);
+                        set_nested_tsd_child(out_mutation, out_dict, partition.value(), source_key, source, true);
                     }
                 }
             }

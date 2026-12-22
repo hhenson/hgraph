@@ -1482,3 +1482,143 @@ TEST_CASE("collections: collect[TSD] and rekey copy a growing list that has a ga
     check_entries(eval_node<CollectFrom<DictOfGappedLists, Lists>>(values<Int>(1, 2, 3)), "x", lists());
     check_entries(eval_node<RekeyFrom<DictOfGappedLists, Lists>>(values<Int>(1, 2, 3), keys), "y", lists());
 }
+
+namespace
+{
+    using TwoDicts = TSB<"CollectionNodesTwoDicts", Field<"d", IntDict>, Field<"e", IntDict>>;
+
+    struct StrictCombineTwoDicts
+    {
+        static constexpr auto name = "strict_combine_two_dicts";
+        static Port<TwoDicts> compose(Wiring &w, Port<TwoDicts> ts)
+        {
+            return wire<stdlib::combine, TwoDicts>(w, ts, arg<"__strict__">(Bool{true})).as<TwoDicts>();
+        }
+    };
+
+    struct ConvertDictToItsOwnType
+    {
+        static constexpr auto name = "convert_dict_to_its_own_type";
+        static Port<IntDict> compose(Wiring &w, Port<IntDict> ts)
+        {
+            return wire<stdlib::convert, IntDict>(w, ts).as<IntDict>();
+        }
+    };
+}  // namespace
+
+// hgraph#2366: a whole-value write ticks every inner child, so a consumer sees
+// changes that did not happen.
+TEST_CASE("collections: rekey and partition forward only the inner child that ticked (OP-4)")
+{
+    stdlib::register_standard_operators();
+    const auto source = values<Value>(
+        dict_delta<Str, Quote>({{"p"s, tsb_delta<Quote>(1, 10)}, {"q"s, tsb_delta<Quote>(2, 20)}}),
+        dict_delta<Str, Quote>({{"p"s, tsb_delta<Quote>(std::nullopt, 11)}}), none);
+    // The last cycle moves "p" while its value does not tick.
+    const auto keys = values<Value>(dict_delta<Str, TS<Str>>({{"p"s, "x"s}, {"q"s, "y"s}}), none,
+                                    dict_delta<Str, TS<Str>>({{"p"s, "z"s}}));
+
+    CHECK_OUTPUT((eval_node<stdlib::rekey, QuoteDict, TSD<Str, TS<Str>>>(source, keys)),
+                 values<Value>(
+                     dict_delta<Str, Quote>({{"x"s, tsb_delta<Quote>(1, 10)}, {"y"s, tsb_delta<Quote>(2, 20)}}),
+                     dict_delta<Str, Quote>({{"x"s, tsb_delta<Quote>(std::nullopt, 11)}}),
+                     dict_delta<Str, Quote>({{"z"s, tsb_delta<Quote>(1, 11)}}, {"x"s})));
+
+    const auto key_sets = values<Value>(
+        dict_delta<Str, TSS<Str>>({{"p"s, set_delta<Str>({"x"s, "w"s}, {})}}), none,
+        dict_delta<Str, TSS<Str>>({{"p"s, set_delta<Str>({"z"s}, {"x"s})}}));
+    CHECK_OUTPUT((eval_node<stdlib::rekey, QuoteDict, TSD<Str, TSS<Str>>>(source, key_sets)),
+                 values<Value>(
+                     dict_delta<Str, Quote>({{"x"s, tsb_delta<Quote>(1, 10)}, {"w"s, tsb_delta<Quote>(1, 10)}}),
+                     dict_delta<Str, Quote>({{"x"s, tsb_delta<Quote>(std::nullopt, 11)},
+                                             {"w"s, tsb_delta<Quote>(std::nullopt, 11)}}),
+                     dict_delta<Str, Quote>({{"z"s, tsb_delta<Quote>(1, 11)}}, {"x"s})));
+
+    CHECK_OUTPUT((eval_node<stdlib::partition, QuoteDict, TSD<Str, TS<Str>>>(source, keys)),
+                 values<Value>(
+                     dict_delta<Str, QuoteDict>(
+                         {{"x"s, dict_delta<Str, Quote>({{"p"s, tsb_delta<Quote>(1, 10)}})},
+                          {"y"s, dict_delta<Str, Quote>({{"q"s, tsb_delta<Quote>(2, 20)}})}}),
+                     dict_delta<Str, QuoteDict>(
+                         {{"x"s, dict_delta<Str, Quote>({{"p"s, tsb_delta<Quote>(std::nullopt, 11)}})}}),
+                     dict_delta<Str, QuoteDict>(
+                         {{"x"s, dict_delta<Str, Quote>({}, {"p"s})},
+                          {"z"s, dict_delta<Str, Quote>({{"p"s, tsb_delta<Quote>(1, 11)}})}})));
+}
+
+TEST_CASE("collections: rekey and partition forward an equal scalar tick (OP-4)")
+{
+    stdlib::register_standard_operators();
+    const auto one    = dict_delta<Int, TS<Int>>({{1, 5}});
+    const auto source = values<Value>(one, one);
+    const auto keys   = values<Value>(dict_delta<Int, TS<Str>>({{1, "x"s}}), none);
+    const auto moved  = dict_delta<Str, TS<Int>>({{"x"s, 5}});
+    CHECK_OUTPUT((eval_node<stdlib::rekey, TSD<Int, TS<Int>>, TSD<Int, TS<Str>>>(source, keys)),
+                 values<Value>(moved, moved));
+    const auto grouped = dict_delta<Str, TSD<Int, TS<Int>>>({{"x"s, one}});
+    CHECK_OUTPUT((eval_node<stdlib::partition, TSD<Int, TS<Int>>, TSD<Int, TS<Str>>>(source, keys)),
+                 values<Value>(grouped, grouped));
+}
+
+TEST_CASE("collections: strict combine and an identity convert keep the source's own delta")
+{
+    stdlib::register_standard_operators();
+    const auto a = dict_delta<Str, TS<Int>>({{"a"s, 1}});
+    const auto b = dict_delta<Str, TS<Int>>({{"b"s, 2}});
+    const auto gone = dict_delta<Str, TS<Int>>({}, {"a"s});
+    const auto arms = values<Value>(tsb_delta<TwoDicts>(Value{a}, Value{a}), tsb_delta<TwoDicts>(Value{b}, std::nullopt),
+                                    tsb_delta<TwoDicts>(Value{gone}, std::nullopt));
+    CHECK_OUTPUT(eval_node<StrictCombineTwoDicts>(arms), arms);
+    CHECK_OUTPUT(eval_node<ConvertDictToItsOwnType>(values<Value>(a, b, gone)), values<Value>(a, b, gone));
+}
+
+TEST_CASE("collections: an inner tick stays narrow below a nested dictionary (OP-4)")
+{
+    stdlib::register_standard_operators();
+    using Nested      = TSD<Str, QuoteDict>;
+    const auto source = values<Value>(
+        dict_delta<Str, QuoteDict>({{"p"s, dict_delta<Str, Quote>({{"i"s, tsb_delta<Quote>(1, 10)}})}}),
+        dict_delta<Str, QuoteDict>({{"p"s, dict_delta<Str, Quote>({{"i"s, tsb_delta<Quote>(std::nullopt, 11)}})}}));
+    CHECK_OUTPUT((eval_node<stdlib::rekey, Nested, TSD<Str, TS<Str>>>(
+                     source, values<Value>(dict_delta<Str, TS<Str>>({{"p"s, "p"s}}), none))),
+                 source);
+}
+
+namespace
+{
+    struct RekeySelected
+    {
+        static constexpr auto name = "rekey_selected";
+        static Port<TSD<Str, IntDict>> compose(Wiring &w, Port<TS<Bool>> first, Port<TSD<Str, IntDict>> a,
+                                               Port<TSD<Str, IntDict>> b, Port<TSD<Str, TS<Str>>> keys)
+        {
+            auto selected = wire<stdlib::if_then_else>(w, first, a, b).as<TSD<Str, IntDict>>();
+            return wire<stdlib::rekey>(w, selected, keys).as<TSD<Str, IntDict>>();
+        }
+    };
+    struct UnionSelected
+    {
+        static constexpr auto name = "union_selected";
+        static Port<TSD<Str, IntDict>> compose(Wiring &w, Port<TS<Bool>> first, Port<TSD<Str, IntDict>> a,
+                                               Port<TSD<Str, IntDict>> b, Port<TSD<Str, IntDict>> other)
+        {
+            auto selected = wire<stdlib::if_then_else>(w, first, a, b).as<TSD<Str, IntDict>>();
+            return wire<stdlib::union_>(w, selected, other).as<TSD<Str, IntDict>>();
+        }
+    };
+}  // namespace
+
+// A changed source cannot report what only the old one held.
+TEST_CASE("collections: a forwarded child drops the keys its new source does not hold")
+{
+    stdlib::register_standard_operators();
+    const auto held = [](Str key, Value inner) { return dict_delta<Str, IntDict>({{std::move(key), std::move(inner)}}); };
+    const auto first = values<Bool>(true, false);
+    const auto a     = values<Value>(held("p"s, dict_delta<Str, TS<Int>>({{"i"s, 1}, {"j"s, 2}})), none);
+    const auto b     = values<Value>(held("p"s, dict_delta<Str, TS<Int>>({{"j"s, 5}, {"k"s, 3}})), none);
+    const auto moved = dict_delta<Str, TS<Int>>({{"j"s, 5}, {"k"s, 3}}, {"i"s});
+    CHECK_OUTPUT(eval_node<RekeySelected>(first, a, b, values<Value>(dict_delta<Str, TS<Str>>({{"p"s, "x"s}}), none)),
+                 values<Value>(held("x"s, dict_delta<Str, TS<Int>>({{"i"s, 1}, {"j"s, 2}})), held("x"s, moved)));
+    CHECK_OUTPUT(eval_node<UnionSelected>(first, a, b, values<Value>(none, none)),
+                 values<Value>(held("p"s, dict_delta<Str, TS<Int>>({{"i"s, 1}, {"j"s, 2}})), held("p"s, moved)));
+}

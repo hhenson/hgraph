@@ -1103,6 +1103,21 @@ namespace hgraph
                    source_modified(source, target);
         }
 
+        /** An input that changed source this cycle samples the new source, so its
+            delta cannot name what only the old source held. Nothing short of
+            the whole state removes that from the target. */
+        template <typename Source>
+        void widen_for_new_source(const Source &source, TSCurrentReconcileOptions &options)
+        {
+            if constexpr (std::same_as<Source, TSInputView>)
+            {
+                if (options.scope == TSCurrentReconcileScope::Incremental && source.delta_is_sampled_rebind())
+                {
+                    options.scope = TSCurrentReconcileScope::Full;
+                }
+            }
+        }
+
         template <typename SourceChild>
         [[nodiscard]] bool source_child_live(const SourceChild &child)
         {
@@ -1181,6 +1196,7 @@ namespace hgraph
                                 TSCurrentReconcileOptions options)
         {
             if (!should_visit_source(source, target, options)) { return; }
+            widen_for_new_source(source, options);
             auto target_set = target.as_set();
 
             if (!source_live(source))
@@ -1230,6 +1246,7 @@ namespace hgraph
                                  TSCurrentReconcileOptions options)
         {
             if (!should_visit_source(source, target, options)) { return; }
+            widen_for_new_source(source, options);
             auto target_dict = target.as_dict();
 
             if (!source_live(source))
@@ -1338,11 +1355,19 @@ namespace hgraph
                     }
                     continue;
                 }
-                auto target_child = mutation.at(key);
-                reconcile_current(
-                    TSOutputView{target.output(), target_child, target.evaluation_time()},
-                    source_child,
-                    child_options);
+                const TSOutputView target_child{target.output(), mutation.at(key), target.evaluation_time()};
+                auto               visit = child_options;
+                if constexpr (std::same_as<Source, TSInputView>)
+                {
+                    // Republishing equal values (sample_all) must stop at what
+                    // ticked, so a child the target already holds is visited
+                    // incrementally too.
+                    if (options.sample_all && target_child.data_view().has_current_value())
+                    {
+                        visit.scope = TSCurrentReconcileScope::Incremental;
+                    }
+                }
+                reconcile_current(target_child, source_child, visit);
             }
             if ((options.membership || source_dict.size() == 0) &&
                 (!target.valid() || (options.sample_all && !target.modified())))
@@ -1356,6 +1381,7 @@ namespace hgraph
                                     TSCurrentReconcileOptions options)
         {
             if (!should_visit_source(source, target, options)) { return; }
+            widen_for_new_source(source, options);
             const std::size_t target_size = target.data_view().indexed_child_count();
             const bool full = options.scope != TSCurrentReconcileScope::Incremental;
 
@@ -1404,11 +1430,7 @@ namespace hgraph
                         return source.indexed_child_at(index);
                     }
                 }();
-                if (!full && !options.sample_all &&
-                    !source_modified(source_child, target))
-                {
-                    continue;
-                }
+                if (!full && !source_modified(source_child, target)) { continue; }
                 auto target_child = target.indexed_child_at(index);
                 if (options.scope == TSCurrentReconcileScope::Sample && !source_child_live(source_child))
                 {
