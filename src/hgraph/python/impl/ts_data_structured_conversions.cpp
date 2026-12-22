@@ -66,6 +66,15 @@ namespace hgraph::python_bridge
             return nb::isinstance<nb::dict>(object) || nb::hasattr(object, "items");
         }
 
+        /** An ``items`` attribute alone makes no mapping: the class of a
+            ``CompoundScalar`` may name a field or a method so. */
+        [[nodiscard]] bool python_is_mapping(nb::handle source)
+        {
+            return nb::isinstance<nb::dict>(source) ||
+                   (nb::hasattr(source, "items") &&
+                    nb::isinstance(source, nb::module_::import_("collections.abc").attr("Mapping")));
+        }
+
         template <typename Visitor>
         void for_each_python_mapping_item(nb::handle source, const char *what, Visitor visitor)
         {
@@ -320,7 +329,7 @@ namespace hgraph::python_bridge
                                                     DateTime modified_time)
         {
             nb::object object = nb::borrow<nb::object>(source);
-            if (python_has_items(source))
+            if (python_is_mapping(source))
             {
                 bool touched = false;
                 for_each_python_mapping_item(source, "TSB from_python", [&](nb::handle key, nb::handle value) {
