@@ -306,6 +306,13 @@ fingerprinted.
   ``__strict__=False`` a missing value prints ``None`` even where its field has a
   spec, where Python raises. ``{!r}`` of a date or time writes the value, as a
   container does above.
+- **The exact end of a daily ``evaluation_time_in_range`` window that crosses
+  midnight.** For a window from 22:00 to 02:00, released hgraph answers ``LT``
+  at 02:00 exactly, although a window within one day includes its end. This
+  runtime includes the end of both: ``EQ`` at 02:00 and ``LT`` from the next
+  microsecond. Pinned by ``tests/cpp/test_temporal_operators.cpp``,
+  "evaluation_time_in_range includes both ends of a daily window that crosses
+  midnight".
 - **``json_decode`` of malformed JSON.** Released hgraph silently produces
   nothing; this runtime raises a ``RuntimeError`` naming the parse error.
 - **``to_data_frame``.** Released hgraph yields a ``polars.DataFrame``, this

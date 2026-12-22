@@ -1802,6 +1802,18 @@ namespace hgraph::stdlib
             };
         }
 
+        /** Refuse a negative window period while wiring. Zero is a window of the current value alone
+            (duration form) or of nothing (tick form). */
+        template <typename Period>
+        inline void require_window_period(OperatorCallContext context)
+        {
+            const auto *period = context.scalar_as<Period>("period");
+            if (period != nullptr && *period < Period{})
+            {
+                throw std::invalid_argument("window: period must not be negative");
+            }
+        }
+
         /** Emit the {buffer, index} bundle for the queued (time, value) entries. */
         inline void emit_window_result(const TSOutputView &out, const WindowState &state)
         {
@@ -1831,6 +1843,7 @@ namespace hgraph::stdlib
 
         static void resolve_default_types(ResolutionMap &resolution, OperatorCallContext context)
         {
+            stream_impl_detail::require_window_period<Int>(context);
             if (output_bound(resolution)) { return; }
             const auto *schema = time_series_schema_at_as<AnyTS>(context, 0);
             if (schema == nullptr || context.scalar_as<Int>("period") == nullptr) { return; }
@@ -1875,6 +1888,7 @@ namespace hgraph::stdlib
 
         static void resolve_default_types(ResolutionMap &resolution, OperatorCallContext context)
         {
+            stream_impl_detail::require_window_period<TimeDelta>(context);
             if (output_bound(resolution)) { return; }
             const auto *schema = time_series_schema_at_as<AnyTS>(context, 0);
             if (schema == nullptr || context.scalar_as<TimeDelta>("period") == nullptr) { return; }
@@ -1943,7 +1957,7 @@ namespace hgraph::stdlib
             auto &current = state.modify();
             if (ts.modified() && ts.valid())
             {
-                if (current.buffer.size() >= static_cast<std::size_t>(buffer_length.value()))
+                if (std::cmp_greater_equal(current.buffer.size(), buffer_length.value()))
                 {
                     throw std::overflow_error("batch buffer length exceeded");
                 }

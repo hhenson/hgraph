@@ -390,7 +390,7 @@ Accepted native overloads
 ``batch``
 ---------
 
-Queue ticks while ``condition`` is false, then drain them in batches separated by ``delay``. Raises if a positive ``buffer_length`` is exceeded.
+Queue ticks while ``condition`` is false, then drain them in batches separated by ``delay``. Raises if ``buffer_length`` is exceeded; zero or less leaves no room.
 
 Python exposure: lazy native operator proxy.
 
@@ -1942,7 +1942,7 @@ Accepted native overloads
 ``evaluation_time_in_range``
 ----------------------------
 
-``evaluation_time_in_range`` — where the evaluation time sits relative to [start, end]: LT / EQ / GT, self-scheduling at the boundaries (datetime / date / daily-recurring time overloads).
+``evaluation_time_in_range`` — where the evaluation time sits relative to [start, end]: LT / EQ / GT, self-scheduling at the boundaries (datetime / date / daily-recurring time overloads). A daily window whose start is after its end crosses midnight.
 
 Python exposure: lazy native operator proxy.
 
@@ -8217,7 +8217,7 @@ are fixed when the graph is built.
    Values to retain.
 
 ``period`` : scalar; ``int``, ``timedelta``
-   Maximum tick count or elapsed horizon.
+   Maximum tick count or elapsed horizon. Wiring rejects a negative period.
 
 ``min_window_period`` : scalar; ``int``, ``timedelta``
    Optional minimum population before output becomes valid. Optional in overloads that show ``= ...``.

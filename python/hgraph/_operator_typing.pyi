@@ -465,7 +465,7 @@ class _at_zone_Operator(_Protocol):
 at_zone: _at_zone_Operator
 
 class _batch_Operator(_Protocol):
-    """Queue ticks while ``condition`` is false, then drain them in batches separated by ``delay``. Raises if a positive ``buffer_length`` is exceeded.
+    """Queue ticks while ``condition`` is false, then drain them in batches separated by ``delay``. Raises if ``buffer_length`` is exceeded; zero or less leaves no room.
 
     Parameters
     ~~~~~~~~~~
@@ -1707,7 +1707,7 @@ class _eq__Operator(_Protocol):
 eq_: _eq__Operator
 
 class _evaluation_time_in_range_Operator(_Protocol):
-    """``evaluation_time_in_range`` — where the evaluation time sits relative to [start, end]: LT / EQ / GT, self-scheduling at the boundaries (datetime / date / daily-recurring time overloads).
+    """``evaluation_time_in_range`` — where the evaluation time sits relative to [start, end]: LT / EQ / GT, self-scheduling at the boundaries (datetime / date / daily-recurring time overloads). A daily window whose start is after its end crosses midnight.
 
     Parameters
     ~~~~~~~~~~
@@ -8365,7 +8365,7 @@ class _window_Operator(_Protocol):
        Values to retain.
 
     ``period`` : scalar; ``int``, ``timedelta``
-       Maximum tick count or elapsed horizon.
+       Maximum tick count or elapsed horizon. Wiring rejects a negative period.
 
     ``min_window_period`` : scalar; ``int``, ``timedelta``
        Optional minimum population before output becomes valid. Optional in overloads that show ``= ...``.
