@@ -1808,8 +1808,11 @@ def _value_type(scalar):
             return (_hgraph.frame_vt(row) if scalar.metadata is None
                     else _hgraph.frame_vt(row, _value_type(scalar.metadata)))
         except _GenericType as error:
+            children = [_scalar_pattern(scalar.schema)]
+            if scalar.metadata is not None:
+                children.append(_scalar_pattern(scalar.metadata))
             raise _GenericType(
-                repr(scalar), _hgraph.scalar_pattern_frame(error.pattern)) from error
+                repr(scalar), _hgraph.scalar_pattern_frame(*children)) from error
     if scalar is Frame:
         return _hgraph.value_type("frame")    # schema-untyped base
     if isinstance(scalar, str):

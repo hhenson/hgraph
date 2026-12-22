@@ -1383,6 +1383,9 @@ namespace hgraph::python_bridge
     m.def("scalar_pattern_frame", [](PyScalarPattern schema) {
         return PyScalarPattern{ScalarPattern::frame(std::move(schema.pattern))};
     });
+    m.def("scalar_pattern_frame", [](PyScalarPattern schema, PyScalarPattern metadata) {
+        return PyScalarPattern{ScalarPattern::frame(std::move(schema.pattern), std::move(metadata.pattern))};
+    });
     m.def("scalar_pattern_array", [](PyScalarPattern element, nb::list dimensions) {
         std::vector<DimensionPattern> shape;
         shape.reserve(nb::len(dimensions));
