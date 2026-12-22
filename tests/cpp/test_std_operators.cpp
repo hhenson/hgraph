@@ -2302,6 +2302,27 @@ namespace
         }
     };
 
+    struct FloatToIntGraph
+    {
+        static constexpr auto name = "float_to_int_graph";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Float>> ts)
+        {
+            return wire<stdlib::convert, TS<Int>>(w, ts).as<TS<Int>>();
+        }
+    };
+
+    struct AnyFloatToIntGraph
+    {
+        static constexpr auto name = "any_float_to_int_graph";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Float>> ts)
+        {
+            auto boxed = wire<stdlib::convert, TS<AnyValue>>(w, ts);
+            return wire<stdlib::convert, TS<Int>>(w, boxed);
+        }
+    };
+
     struct AnyDateRoundTripGraph
     {
         static constexpr auto name = "any_date_round_trip_graph";
@@ -2645,6 +2666,25 @@ TEST_CASE("std operators: identity conversion follows reference rebinding and va
                      values<Int>(1, 2, none, none, none),
                      values<Int>(10, none, none, 20, none)),
                  values<Int>(1, 2, 10, 20, 2));
+}
+
+TEST_CASE("std operators: float to int conversion raises when the value does not fit")
+{
+    stdlib::register_standard_operators();
+
+    constexpr Float two_63 = 0x1p63;
+    const auto fits = values<Float>(2.7, -2.7, -two_63, std::nextafter(two_63, 0.0));
+    const auto ints = values<Int>(2, -2, std::numeric_limits<Int>::min(), Int{9'223'372'036'854'774'784});
+    CHECK_OUTPUT(eval_node<FloatToIntGraph>(fits), ints);
+    CHECK_OUTPUT(eval_node<AnyFloatToIntGraph>(fits), ints);
+
+    const Float inf = std::numeric_limits<Float>::infinity();
+    for (const Float bad : {std::numeric_limits<Float>::quiet_NaN(), inf, -inf, 1e30, -1e30, two_63})
+    {
+        INFO(bad);
+        CHECK_THROWS(eval_node<FloatToIntGraph>(values<Float>(bad)));
+        CHECK_THROWS(eval_node<AnyFloatToIntGraph>(values<Float>(bad)));
+    }
 }
 
 TEST_CASE("std operators: convert parses a string into a number")

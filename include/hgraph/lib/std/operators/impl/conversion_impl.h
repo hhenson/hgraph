@@ -32,6 +32,7 @@
 
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <limits>
 #include <deque>
@@ -45,6 +46,27 @@ namespace hgraph::stdlib
     namespace conversion_detail
     {
         [[nodiscard]] HGRAPH_EXPORT bool valid_utf8(std::string_view text) noexcept;
+
+        /** The scalar numeric/bool conversion shared by the typed and erased
+            paths. ``Float`` to ``Int`` truncates and raises where the result
+            does not fit. */
+        template <typename From, typename To>
+        [[nodiscard]] To convert_numeric(From value)
+        {
+            if constexpr (std::same_as<To, Bool>) { return value != From{}; }
+            else
+            {
+                if constexpr (std::same_as<From, Float> && std::same_as<To, Int>)
+                {
+                    if (std::isnan(value)) { throw std::invalid_argument("cannot convert float NaN to int"); }
+                    if (!truncates_to_int(value))
+                    {
+                        throw std::overflow_error("float is outside the 64-bit int range");
+                    }
+                }
+                return static_cast<To>(value);
+            }
+        }
 
         /** Retype a value only where its runtime structure proves the target.
 
@@ -617,8 +639,7 @@ namespace hgraph::stdlib
 
         static void eval(In<"ts", TS<From>> ts, Out<TS<To>> out)
         {
-            if constexpr (std::same_as<To, Bool>) { out.set(ts.value() != From{}); }
-            else { out.set(static_cast<To>(ts.value())); }
+            out.set(conversion_detail::convert_numeric<From, To>(ts.value()));
         }
     };
 
