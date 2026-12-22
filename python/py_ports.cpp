@@ -610,13 +610,24 @@ void bind_ports(nb::module_ &m) {
     tsb_compound_value_registry()[tsb.meta] = value.meta;
   });
 
-  m.def("tsl_element", [](const PyPort &port, std::size_t index) {
+  m.def("tsl_element", [](const PyPort &port, Int index) {
     // Fixed-TSL scalar indexing: the structural element projection
-    // (zero-copy; no node) - the intended mechanism for tsl[i].
-    const auto *element_schema =
-        port.ref.schema != nullptr ? port.ref.schema->element_ts() : nullptr;
-    return PyPort{subgraph_wiring_detail::tsl_element_ref(port.ref, index,
-                                                          element_schema)};
+    // (zero-copy; no node) - the intended mechanism for tsl[i]. A negative
+    // index counts from the end, as getitem_ does for every other TSL port.
+    const auto *schema = port.ref.schema;
+    if (schema == nullptr || schema->kind != TSTypeKind::TSL ||
+        schema->is_unbounded_tsl()) {
+      throw nb::type_error("tsl_element requires a fixed-size TSL port");
+    }
+    const auto size = static_cast<Int>(schema->fixed_size());
+    const Int position = index < 0 ? size + index : index;
+    if (position < 0 || position >= size) {
+      throw std::out_of_range("TSL index " + std::to_string(index) +
+                              " is out of range for a list of size " +
+                              std::to_string(size));
+    }
+    return PyPort{subgraph_wiring_detail::tsl_element_ref(
+        port.ref, static_cast<std::size_t>(position), schema->element_ts())};
   });
 
   m.def("tsb_element", [](const PyPort &port, std::size_t index) {

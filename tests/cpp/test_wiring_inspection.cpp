@@ -61,6 +61,23 @@ TEST_CASE("Wiring inspection respects usage passivity and structural projection"
     REQUIRE(inspect_wiring_dependencies(projected, sources) ==
             std::vector<WiringDependency>{{1, false}});
 }
+TEST_CASE("Projecting past the end of a structural source is refused", "[wiring][projection]") {
+    Wiring w;
+    auto a = wire<Source>(w);
+    auto b = wire<OtherSource>(w);
+    const auto *element = a.erased().schema;
+    auto list = WiringPortRef::structural_source(schema_descriptor<TSL<TS<Int>, 2>>::ts_meta(),
+                                                 {a.erased(), b.erased()});
+    auto bundle = WiringPortRef::structural_source(
+        schema_descriptor<UnNamedTSB<Field<"a", TS<Int>>, Field<"b", TS<Int>>>>::ts_meta(),
+        {a.erased(), b.erased()});
+    REQUIRE(subgraph_wiring_detail::tsl_element_ref(list, 1, element).same_source_as(b.erased()));
+    REQUIRE(subgraph_wiring_detail::tsb_field_ref(bundle, 1, element).same_source_as(b.erased()));
+    for (const std::size_t index : {std::size_t{2}, std::size_t{5}, std::size_t{1000000}}) {
+        REQUIRE_THROWS_AS(subgraph_wiring_detail::tsl_element_ref(list, index, element), std::out_of_range);
+        REQUIRE_THROWS_AS(subgraph_wiring_detail::tsb_field_ref(bundle, index, element), std::out_of_range);
+    }
+}
 TEST_CASE("Wiring inspection resolves delayed sources and rejects unresolved ones", "[wiring][inspection]") {
     Wiring w;
     auto a = wire<Source>(w);
