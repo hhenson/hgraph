@@ -431,20 +431,26 @@ namespace hgraph
             }
         }
 
-        Value read_str(const Column &, const arrow::Array &array, std::int64_t row)
+        /** The text of one cell, in any layout validate_data_type accepts for utf8. */
+        [[nodiscard]] std::string_view string_cell(const arrow::Array &array, std::int64_t row)
         {
             // polars-built tables carry large_utf8 (64-bit offsets); reading
             // one through StringArray misreads the offset buffer. Arrow's
             // utf8_view representation likewise uses a distinct array layout.
             if (array.type_id() == arrow::Type::STRING_VIEW)
             {
-                return Value{Str{static_cast<const arrow::StringViewArray &>(array).GetView(row)}};
+                return static_cast<const arrow::StringViewArray &>(array).GetView(row);
             }
             if (array.type_id() == arrow::Type::LARGE_STRING)
             {
-                return Value{Str{static_cast<const arrow::LargeStringArray &>(array).GetView(row)}};
+                return static_cast<const arrow::LargeStringArray &>(array).GetView(row);
             }
-            return Value{Str{static_cast<const arrow::StringArray &>(array).GetView(row)}};
+            return static_cast<const arrow::StringArray &>(array).GetView(row);
+        }
+
+        Value read_str(const Column &, const arrow::Array &array, std::int64_t row)
+        {
+            return Value{Str{string_cell(array, row)}};
         }
 
         Value read_bytes(const Column &, const arrow::Array &array, std::int64_t row)
@@ -505,14 +511,7 @@ namespace hgraph
         Value read_zone_id(const Column &, const arrow::Array &array,
                            std::int64_t row)
         {
-            if (array.type_id() == arrow::Type::LARGE_STRING)
-            {
-                return Value{ZoneId{
-                    static_cast<const arrow::LargeStringArray &>(array)
-                        .GetView(row)}};
-            }
-            return Value{ZoneId{
-                static_cast<const arrow::StringArray &>(array).GetView(row)}};
+            return Value{ZoneId{string_cell(array, row)}};
         }
 
         Value read_tenor(const Column &, const arrow::Array &array, std::int64_t row)

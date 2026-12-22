@@ -371,6 +371,27 @@ TEST_CASE("table codec: Arrow utf8_view arrays decode as native strings")
     CHECK(decoded.view().checked_as<Str>() == expected);
 }
 
+TEST_CASE("table codec: ZoneId decodes from every Arrow string layout")
+{
+    const auto check_layout = [](auto builder, arrow::Type::type layout) {
+        // View arrays store text of up to 12 bytes inline and longer text apart.
+        REQUIRE(builder.Append("UTC").ok());
+        REQUIRE(builder.AppendNull().ok());
+        REQUIRE(builder.Append("America/New_York").ok());
+        std::shared_ptr<arrow::Array> zones;
+        REQUIRE(builder.Finish(&zones).ok());
+        REQUIRE(zones->type_id() == layout);
+
+        const auto *meta = scalar_descriptor<ZoneId>::value_meta();
+        CHECK(array_cell(*zones, meta, 0).view().checked_as<ZoneId>() == ZoneId{"UTC"});
+        CHECK_FALSE(array_cell(*zones, meta, 1).has_value());
+        CHECK(array_cell(*zones, meta, 2).view().checked_as<ZoneId>() == ZoneId{"America/New_York"});
+    };
+    check_layout(arrow::StringBuilder{}, arrow::Type::STRING);
+    check_layout(arrow::LargeStringBuilder{}, arrow::Type::LARGE_STRING);
+    check_layout(arrow::StringViewBuilder{}, arrow::Type::STRING_VIEW);
+}
+
 TEST_CASE("table codec: Arrow numeric widths widen to Python-compatible native "
           "scalars")
 {

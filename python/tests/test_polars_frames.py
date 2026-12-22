@@ -266,6 +266,25 @@ def test_strip_presents_engine_columns_naive_even_in_zoned_frames():
     assert metadata[b"hgraph.tzdb.version"] == b"2026a"
 
 
+def test_zone_id_column_reads_from_a_polars_frame(polars_frames):
+    from hgraph import TSD, ZoneId, group_by
+
+    @dataclass(frozen=True)
+    class Row(CompoundScalar):
+        k: int
+        z: ZoneId
+
+    @graph
+    def grouped(ts: TS[Frame[Row]]) -> TSD[int, TS[Frame[Row]]]:
+        return group_by(ts, "k")
+
+    zones = ["Europe/London", "America/New_York", "UTC"]
+    result = eval_node(grouped, [polars.DataFrame({"k": [1, 2, 3], "z": zones})])[0]
+    assert {key: frame["z"].to_list() for key, frame in result.items()} == {
+        key: [zone] for key, zone in enumerate(zones, start=1)
+    }
+
+
 def test_enabled_without_polars_raises_clearly(polars_frames):
     saved = {name: module for name, module in sys.modules.items()
              if name == "polars" or name.startswith("polars.")}
