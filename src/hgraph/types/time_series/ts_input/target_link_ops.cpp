@@ -1471,7 +1471,7 @@ namespace hgraph::detail
             auto target = target_link_target_view(context, memory);
             // Sentinel slot_live answers false for unbound, short-circuiting
             // before the bounds-checked at_slot.
-            return target.as_dict().slot_live(slot) && target.as_dict().at_slot(slot).valid();
+            return target.as_dict().slot_live(slot) && target.as_dict().at_slot(slot).has_current_value();
         }
 
         [[nodiscard]] Range<TSDataView> target_link_dict_ts_range(

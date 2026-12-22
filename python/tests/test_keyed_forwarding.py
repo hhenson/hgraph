@@ -863,3 +863,27 @@ def test_parent_is_unmodified_when_its_dictionary_returns_to_its_source():
 
     assert eval_node(g, [0, 1], [{1: 10}], [{9: 90}], [{5: 50}]) == ["True True True", "False False False"]
     assert eval_node(g, [0, 1], [{1: 10}], [{9: 90}], [{5: 50}, {5: 51}]) == ["True True True", "True False True"]
+
+
+def test_valid_ranges_agree_when_the_new_source_holds_an_unset_key():
+    # hgraph#2356
+    @hg.compute_node
+    def build(step: hg.TS[int], _output: hg.TSD_OUT[int, hg.TS[int]] = None) -> Book:
+        if step.value == 1:
+            _output.get_or_create(2)
+            return {1: 10}
+        return {2: 20}
+
+    @hg.compute_node(active=("clock",), valid=("clock",))
+    def watch(clock: hg.TS[int], d: Book) -> hg.TS[str]:
+        return "|".join(str(sorted(keys)) for keys in (
+            d.keys(), d.valid_keys(), (k for k, _ in d.valid_items())
+        )) + f"|{sorted(v.value for v in d.valid_values())}"
+
+    @hg.graph
+    def g(clock: hg.TS[int], choice: hg.TS[int], a: Book, step: hg.TS[int]) -> hg.TS[str]:
+        return watch(clock, _book_mux(choice, a, build(step)))
+
+    assert eval_node(g, [0, 1, 2, 3], [0, 1], [{1: 5}], [1, None, None, 2]) == [
+        "[1]|[1]|[1]|[5]", "[1, 2]|[1]|[1]|[10]", "[1, 2]|[1]|[1]|[10]", "[1, 2]|[1, 2]|[1, 2]|[10, 20]",
+    ]

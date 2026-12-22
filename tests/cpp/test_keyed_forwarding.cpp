@@ -1389,4 +1389,76 @@ namespace
         }
     }
 
+    // Key 2 is a member from step 1 and has a value from step 2.
+    struct HoldUnsetKey
+    {
+        static void eval(In<"step", N> step, Out<Book> out) {
+            if (step.value() == 1) {
+                static_cast<void>(out.at(Int{2}));
+                out.at(Int{1}).set(Int{10});
+            } else {
+                out.at(Int{2}).set(Int{20});
+            }
+        }
+    };
+
+    template <typename Dict> Str valid_surfaces(const Dict &dict) {
+        std::string result;
+        const auto  add = [&](const ValueView &key) { result += std::to_string(key.checked_as<Int>()); };
+        for (const auto key : dict.keys()) { add(key); }
+        result += "|";
+        for (const auto key : dict.valid_keys()) { add(key); }
+        result += "|";
+        for (const auto &[key, child] : dict.valid_items()) { add(key); }
+        result += "|";
+        for (const auto &child : dict.valid_values()) { result += std::to_string(child.value().template checked_as<Int>()) + ","; }
+        return result;
+    }
+
+    struct ReadValidSurfaces
+    {
+        static void eval(In<"clock", N>, In<"dict", Book, InputActivity::Passive, InputValidity::Unchecked> dict,
+                         Out<TS<Str>> out) {
+            const auto view = dict.base().as_dict();
+            out.set(valid_surfaces(view));
+        }
+    };
+
+    struct ReadSwitchedValidSurfaces
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<N> clock, Port<N> choice, Port<Book> a, Port<N> step) {
+            return wire<ReadValidSurfaces>(w, clock, ForwardingMux<Book>::compose(w, choice, a, wire<HoldUnsetKey>(w, step)));
+        }
+    };
+
+    TEST_CASE("A switched dictionary's valid ranges leave out a key without a value", "[keyed-forwarding][hgraph#2356]") {
+        stdlib::register_standard_operators();
+        CHECK_OUTPUT(eval_node<ReadSwitchedValidSurfaces>(values<Int>(0, 1, 2, 3), values<Int>(0, 1),
+                                                          values<Value>(dict_delta<Int, N>({{1, 5}})),
+                                                          values<Int>(1, none, none, 2)),
+                     values<Str>("1|1|1|5,", "21|1|1|10,", "21|1|1|10,", "21|21|21|20,10,"));
+    }
+
+    TEST_CASE("A forwarding dictionary output's valid ranges leave out a key without a value",
+              "[keyed-forwarding][hgraph#2356]") {
+        TSOutput source{ts_type<Book>()};
+        TSOutput forwarding{TSEndpointSchema::peered(ts_type<Book>())};
+        const Value one{Int{1}}, two{Int{2}}, ten{Int{10}};
+        {
+            const auto view     = source.view(MIN_ST);
+            const auto dict     = view.as_dict();
+            auto       mutation = dict.begin_mutation(MIN_ST);
+            static_cast<void>(mutation.at(two.view()));
+            mutation.set(one.view(), ten.view());
+        }
+        forwarding.view(MIN_ST).bind_forwarding_target_sampled(source.view(MIN_ST));
+        for (const auto time : {MIN_ST, MIN_ST + MIN_TD}) {
+            const auto view = forwarding.view(time);
+            const auto dict = view.as_dict();
+            CHECK(valid_surfaces(dict) == "21|1|1|10,");
+            const auto data = dict.data_view();
+            CHECK(valid_surfaces(data) == "21|1|1|10,");
+        }
+    }
+
 }  // namespace
