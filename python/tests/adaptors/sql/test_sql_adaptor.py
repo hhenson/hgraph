@@ -305,6 +305,7 @@ class _Region(StringScope):
         return self.value
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("order", [("trades", "quotes"), ("quotes", "trades")])
 def test_catalogue_publish_writes_each_dataset_with_its_own_scope(
     monkeypatch, tmp_path, order,
@@ -343,7 +344,7 @@ def test_catalogue_publish_writes_each_dataset_with_its_own_scope(
                 catalogue.add_entry(DataCatalogueEntry[SqlDataSink](
                     _Row, dataset, frozendict(region=_Region(dataset)),
                     SqlDataSink("database", dataset, mode=SQLWriteMode.OVERWRITE)))
-            hg.run_graph(app, run_mode=hg.EvaluationMode.REAL_TIME, end_time=_end_time())
+            hg.run_graph(app, run_mode=hg.EvaluationMode.REAL_TIME)
 
     with sqlite3.connect(database) as connection:
         for dataset in ("trades", "quotes"):
@@ -428,6 +429,7 @@ _MINIMUM_SOURCE = BatchSqlDataSource(
 )
 
 
+@pytest.mark.integration
 def test_sql_batch_adaptor_keeps_unfiltered_options_apart(tmp_path):
     """Only a filter can split a shared query, so other values must agree."""
     database = tmp_path / "batch-options.sqlite"
@@ -478,9 +480,7 @@ def test_sql_batch_adaptor_keeps_unfiltered_options_apart(tmp_path):
 
     with hg.GlobalContext(hg.GlobalState()):
         with _environment(database):
-            hg.run_graph(
-                app, run_mode=hg.EvaluationMode.REAL_TIME,
-                end_time=_end_time())
+            hg.run_graph(app, run_mode=hg.EvaluationMode.REAL_TIME)
 
     assert captured == {
         ("values", "A"): [100],
@@ -522,6 +522,48 @@ def test_batch_sql_requests_share_a_query_only_with_equal_values(requests, queri
 
     assert dict(out[0]) == {
         keys: _batch_query(*values) for keys, values in queries.items()}
+
+
+def _render_with_asof(query, *values, source_type=BatchSqlDataSource):
+    """The query of each group of requests that differ in ``asof`` alone."""
+    source = source_type(
+        source_path="database", name="rows", query=query,
+        filters={"symbol": "symbol = '{0}'"})
+    scopes = {
+        key: frozendict({"symbol": _SYMBOL, "asof": _MinimumScope(value)})
+        for key, value in enumerate(values, 1)}
+    out = hg.eval_node(
+        render_batch_query, [source], [frozendict(scopes)],
+        [frozendict({key: frozendict({"symbol": "A"}) for key in scopes})])
+    return dict(out[0])
+
+
+def test_batch_sql_requests_share_a_query_only_with_equal_text():
+    """The query, not ``str``, decides what of a value the database sees."""
+    a, b = (datetime(2026, 1, 1, tzinfo=timezone(timedelta(0), name))
+            for name in ("A", "B"))
+    assert (a, str(a)) == (b, str(b))
+
+    assert _render_with_asof("select '{asof:%Z}' where {symbol}", a, b) == {
+        (1,): "select 'A' where 'A'", (2,): "select 'B' where 'A'"}
+    assert _render_with_asof("select '{asof.tzinfo!s}' where {symbol}", a, b) == {
+        (1,): "select 'A' where 'A'", (2,): "select 'B' where 'A'"}
+    # What the query leaves out cannot tell the requests apart.
+    later = a + timedelta(hours=1)
+    assert _render_with_asof("select '{asof:%Y}' where {symbol}", a, later) == {
+        (1, 2): "select '2026' where 'A', 'A'"}
+
+
+def test_batch_sql_requests_that_cannot_be_compared_have_their_own_query():
+    class Custom(BatchSqlDataSource):
+        def render(self, **options):
+            return "custom " + super().render(**options)
+
+    assert _render_with_asof("select {asof} {symbol}", 1, 1, source_type=Custom) == {
+        (1,): "custom select 1 'A'", (2,): "custom select 1 'A'"}
+    # The format comes from an option in ``filters``, the value from another.
+    day = datetime(2026, 1, 1)
+    assert _render_with_asof("select {asof:{symbol}}", day, day).keys() == {(1,), (2,)}
 
 
 def test_batch_sql_request_waits_for_its_own_scope():

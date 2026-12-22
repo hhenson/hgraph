@@ -4,13 +4,15 @@ import http.client
 import json
 import random
 import socket
-from threading import Thread
+from threading import Event, Thread
 import time
 
 from frozendict import frozendict
 import pytest
 
 import hgraph as hg
+import hgraph_web as web
+from hgraph_web import compat
 from hgraph.adaptors.tornado._rest_handler import (
     _read_rest_request,
     _SingleRestRequest,
@@ -423,9 +425,15 @@ def test_an_escaped_surrogate_pair_is_one_character():
     assert result["accepted"].value.b == "\U0001f600"
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
-def test_rest_handler_answers_a_bad_body_and_keeps_serving(free_tcp_port, batch):
-    route = f"/rest-bad-{free_tcp_port}"
+def test_rest_handler_answers_a_bad_body_and_keeps_serving(monkeypatch, batch):
+    # A handler stays registered: later tests must not serve this one.
+    monkeypatch.setattr(compat, "_HTTP_SERVER_HANDLERS", {})
+    route = "/rest-bad"
+    bound = Event()
+    port = []
+    clients = []
     seen = []
     answers = []
 
@@ -456,7 +464,7 @@ def test_rest_handler_answers_a_bad_body_and_keeps_serving(free_tcp_port, batch)
             return create(request)
 
     def post(body, content_type="application/json"):
-        connection = http.client.HTTPConnection("127.0.0.1", free_tcp_port, timeout=10)
+        connection = http.client.HTTPConnection("127.0.0.1", port[0])
         try:
             connection.request("POST", route, body, {"Content-Type": content_type})
             response = connection.getresponse()
@@ -469,8 +477,7 @@ def test_rest_handler_answers_a_bad_body_and_keeps_serving(free_tcp_port, batch)
     def drive_client(sender):
         def run():
             try:
-                _delete_when_route_ready(
-                    free_tcp_port, f"{route}/0", time.monotonic() + 10.0)
+                bound.wait()
                 answers.extend([
                     post(b"not json"), post(b"\xff"), post(_GOOD_ITEM, _FORM),
                     post(b"a=1", _FORM), post(_GOOD_ITEM), post(b""),
@@ -481,7 +488,16 @@ def test_rest_handler_answers_a_bad_body_and_keeps_serving(free_tcp_port, batch)
             finally:
                 sender(True)
 
-        Thread(target=run, name="hgraph-rest-bad-body-test", daemon=True).start()
+        clients.append(Thread(
+            target=run, name="hgraph-rest-bad-body-test", daemon=True))
+        clients[0].start()
+
+    @hg.sink_node
+    def note_port(stats: hg.TS[web.WebServerStats]):
+        # The server binds after it has installed the handler's route.
+        if stats.value.listening_port and not port:
+            port.append(stats.value.listening_port)
+            bound.set()
 
     @hg.sink_node
     def stop_when_done(
@@ -492,15 +508,21 @@ def test_rest_handler_answers_a_bad_body_and_keeps_serving(free_tcp_port, batch)
 
     @hg.graph
     def application() -> None:
-        register_http_server_adaptor(free_tcp_port)
+        register_http_server_adaptor(0, web.WebServerConfig(
+            bind_address="127.0.0.1", port=0, bind_deferred=True,
+            stats_interval_ms=50))
+        note_port(web.web_server_stats(path=compat.compat_service_path(0)))
         stop_when_done(drive_client())
 
     with hg.GlobalContext(hg.GlobalState()):
-        hg.run_graph(
-            application,
-            end_time=hg.utc_now() + timedelta(seconds=30),
-            run_mode=hg.EvaluationMode.REAL_TIME,
-        )
+        try:
+            hg.run_graph(application, run_mode=hg.EvaluationMode.REAL_TIME)
+        finally:
+            # A graph that failed has closed its sockets, so the client ends.
+            port.append(0)
+            bound.set()
+            for thread in clients:
+                thread.join()
     assert answers == [400, 400, 201, 400, 201, 400, 201]
     assert seen == ["1", "1", "1"]
 

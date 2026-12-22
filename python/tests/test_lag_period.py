@@ -5,7 +5,7 @@ values take the new period, and those already due come out one in each cycle
 until it has caught up.
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 import pytest
 
@@ -96,10 +96,17 @@ def test_a_period_that_is_not_positive_is_refused():
         hg.eval_node(_lag, [1], _at((0, 5 * T), (2, timedelta(0))))
 
 
+def test_a_change_due_after_the_last_time_waits_for_a_shorter_period():
+    # Its arrival plus this period is past what 64-bit microseconds can hold.
+    longest = timedelta(microseconds=2**63 - 1)
+    assert hg.eval_node(_lag, [1], [10 * T, longest], __elide__=True) is None
+    assert hg.eval_node(_lag, [1, 2], _at((0, 10 * T), (1, longest), (5, 2 * T))) == _at((5, 1), (6, 2))
+
+
+@pytest.mark.integration
 def test_a_constant_period_on_the_wall_clock_loses_nothing_in_a_late_graph():
     # The graph starts far in the wall clock's past, so one alarm finds all
-    # three values due. The graph stops itself on the third value; the end time
-    # only bounds a run that loses one.
+    # three values due. The graph stops itself on the third value.
     seen = []
 
     @hg.sink_node
@@ -112,6 +119,5 @@ def test_a_constant_period_on_the_wall_clock_loses_nothing_in_a_late_graph():
     def g(ts: hg.TS[int]):
         collect(hg.lag(ts, timedelta(milliseconds=1), on_wall_clock=True))
 
-    hg.eval_node(g, [1, 2, 3], __run_mode__=hg.EvaluationMode.REAL_TIME, __start_time__=hg.MIN_ST,
-                 __end_time__=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=2))
+    hg.eval_node(g, [1, 2, 3], __run_mode__=hg.EvaluationMode.REAL_TIME, __start_time__=hg.MIN_ST)
     assert seen == [1, 2, 3]

@@ -1416,7 +1416,7 @@ private:
   bool shutting_down_{};
   bool read_parked_{};
   bool request_keep_alive_{};
-  bool pending_is_head_{};
+  bool answers_head_{};  // the request being answered is a HEAD
   std::string decoded_path_{};
   std::size_t admitted_bytes_{};
   std::shared_ptr<WebServerRuntime> admitted_runtime_{};
@@ -2770,6 +2770,7 @@ void ServerConnection::read_next() {
     return;
   }
   serving_runtime_ = nullptr;  // a fresh request cycle owns nothing yet
+  answers_head_ = false;
   if (listener_->reads_paused(WebListener::ReadTier::Http)) {
     read_parked_ = true;
     listener_->park_for_resume(
@@ -2830,7 +2831,8 @@ void ServerConnection::reject_unreadable(beast::error_code ec) {
 /** Close after answering a request whose body was not read.  Closing a socket
  * with unread input resets the connection, which can discard the answer
  * before the peer reads it; so send FIN, then discard input until the peer
- * hangs up, for a bounded time. */
+ * hangs up. ``keep_alive_timeout_ms`` bounds the wait, as it is the time an
+ * answered connection may stay open. */
 void ServerConnection::drain_and_close() {
   auto &stream = tls_stream_.has_value()
                      ? beast::get_lowest_layer(*tls_stream_)
@@ -2842,7 +2844,7 @@ void ServerConnection::drain_and_close() {
     return;
   }
   buffer_.clear();
-  stream.expires_after(std::chrono::seconds{2});
+  stream.expires_after(config_->keep_alive_timeout);
   drain_next();
 }
 
@@ -2850,8 +2852,9 @@ void ServerConnection::drain_next() {
   auto &stream = tls_stream_.has_value()
                      ? beast::get_lowest_layer(*tls_stream_)
                      : *plain_stream_;
+  // The request was read into this buffer, so it already has room.
   stream.async_read_some(
-      buffer_.prepare(16 * 1024),
+      buffer_.prepare(buffer_.capacity()),
       asio::bind_executor(strand_, [self = shared_from_this()](
                                        beast::error_code ec, std::size_t) {
         if (ec || self->shutting_down_) {
@@ -2864,6 +2867,7 @@ void ServerConnection::drain_next() {
 
 void ServerConnection::on_headers() {
   const auto &header = parser_->get();
+  answers_head_ = header.method() == http::verb::head;
   const auto method = method_from(header.method());
   if (!method.has_value()) {
     send_simple_response(http::status::not_implemented,
@@ -3246,7 +3250,6 @@ void ServerConnection::dispatch_http(MatchedRoute matched, bool keep_alive) {
   }
   pending_request_id_ = *request_id;
   request_keep_alive_ = keep_alive;
-  pending_is_head_ = request_.method() == http::verb::head;
   // The graph value owns its copies; drop the transport's source message
   // so the retained estimate single-counts everything (review P1).
   request_ = http::request<http::string_body>{};
@@ -3275,7 +3278,7 @@ void ServerConnection::write_response(
   }
   chunk_trailers_.clear();
   const auto trailers = fields.at("trailers");
-  const bool suppress_body = pending_is_head_;
+  const bool suppress_body = answers_head_;
   if (!suppress_body && trailers.data() != nullptr) {
     for (const auto trailer : trailers.as_list()) {
       const auto pair = trailer.as_bundle();
@@ -3431,8 +3434,9 @@ void ServerConnection::finish_response(
 void ServerConnection::send_simple_response(http::status status,
                                             std::string_view body,
                                             bool keep_alive) {
-  send_buffer_response(status, std::string{body}, keep_alive, "text/plain", "",
-                       std::nullopt);
+  // A body after a HEAD response would be read as the start of the next one.
+  send_buffer_response(status, answers_head_ ? std::string{} : std::string{body},
+                       keep_alive, "text/plain", "", body.size());
 }
 
 void ServerConnection::send_buffer_response(http::status status, std::string body,
@@ -4722,6 +4726,9 @@ void H2Driver::respond_transport(std::int32_t stream_id, int status,
   // Transport answers obey the same outbound budgets as graph responses:
   // a slow peer accumulating error responses is reset instead of growing
   // buffered metadata past the configured bounds (review P1).
+  if (found != streams_.end() && found->second.method == HttpMethod::Head) {
+    body = {};
+  }
   const std::size_t weight = body.size() + 256;
   if (outstanding_response_bytes_ + weight >
           static_cast<std::size_t>(config_->outbound_byte_limit) ||

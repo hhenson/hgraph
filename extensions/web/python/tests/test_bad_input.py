@@ -12,7 +12,6 @@ import socket
 import struct
 import threading
 from dataclasses import dataclass
-from datetime import timedelta
 
 import pytest
 
@@ -61,6 +60,7 @@ def _run(serve, path, client):
     bound = threading.Event()
     port = []
     result = []
+    clients = []
 
     @hg.push_queue(hg.TS[bool])
     def drive(sender):
@@ -73,7 +73,9 @@ def _run(serve, path, client):
             finally:
                 sender(True)
 
-        threading.Thread(target=run, name="bad-input-client", daemon=True).start()
+        clients.append(threading.Thread(
+            target=run, name="bad-input-client", daemon=True))
+        clients[0].start()
 
     @hg.sink_node
     def note_port(stats: hg.TS[web.WebServerStats]):
@@ -92,21 +94,20 @@ def _run(serve, path, client):
         stop(drive())
 
     try:
-        hg.run_graph(
-            app,
-            run_mode=hg.EvaluationMode.REAL_TIME,
-            end_time=hg.utc_now() + timedelta(seconds=30),
-        )
+        hg.run_graph(app, run_mode=hg.EvaluationMode.REAL_TIME)
     finally:
+        # A graph that failed has closed its sockets, so the client ends too.
         port.append(0)
         bound.set()
+        for thread in clients:
+            thread.join()
     if isinstance(result[0], BaseException):
         raise result[0]
     return result[0]
 
 
 def _connect(port):
-    return socket.create_connection(("127.0.0.1", port), timeout=10)
+    return socket.create_connection(("127.0.0.1", port))
 
 
 def _request(method, target, body=b"", *, headers=b"", length=None):
@@ -124,6 +125,20 @@ def _chunked(target, tail):
     )
 
 
+def _read_answer(stream, *, head=False):
+    """The next answer's status and body, or None for no answer."""
+
+    status = stream.readline()
+    if not status:
+        return None
+    length = 0
+    while (line := stream.readline()) not in (b"\r\n", b""):
+        name, _, value = line.partition(b":")
+        if name.lower() == b"content-length":
+            length = int(value)
+    return int(status.split()[1]), b"" if head else stream.read(length)
+
+
 def _exchange(port, raw, *, half_close=False):
     """Send one raw request; return the status and body, or None for no answer."""
 
@@ -132,15 +147,7 @@ def _exchange(port, raw, *, half_close=False):
         if half_close:
             connection.shutdown(socket.SHUT_WR)
         with connection.makefile("rb") as stream:
-            status = stream.readline()
-            if not status:
-                return None
-            length = 0
-            while (line := stream.readline()) not in (b"\r\n", b""):
-                name, _, value = line.partition(b":")
-                if name.lower() == b"content-length":
-                    length = int(value)
-            return int(status.split()[1]), stream.read(length)
+            return _read_answer(stream)
 
 
 def _open_websocket(port, target):
@@ -267,6 +274,31 @@ def test_a_binary_message_that_is_not_text_closes_only_its_connection():
         _closed(1007, b"the message is not UTF-8"), (TEXT, b"ok")]
 
 
+def test_a_refused_head_request_has_no_body_and_keeps_the_connection():
+    def serve():
+        @hg.compute_node
+        def reply(request: hg.TS[web.HttpServerRequest]) -> hg.TS[web.HttpResponse]:
+            return web.HttpResponse(200, body=b"ok")
+
+        @web.http_endpoint(
+            web.WebRoute(web.HttpMethod.GET, "/echo/{name}"), path="site")
+        @hg.graph
+        def echo(request: hg.TS[web.HttpServerRequest]) -> hg.TS[web.HttpResponse]:
+            return reply(request)
+
+        web.register_web_server(_config(), path="site")
+        echo()
+
+    def client(port):
+        with _connect(port) as connection, connection.makefile("rb") as stream:
+            connection.sendall(_request(b"HEAD", b"/echo/%ff"))
+            refused = _read_answer(stream, head=True)
+            connection.sendall(_request(b"GET", b"/echo/a"))
+            return refused, _read_answer(stream)
+
+    assert _run(serve, "site", client) == ((400, b""), (200, b"ok"))
+
+
 # Not JSON, not text, not an Order, and nested deeper than the native decoder
 # can go without exhausting the stack.
 BAD_ORDERS = {
@@ -332,6 +364,59 @@ def test_ws_json_closes_a_connection_that_sends_bad_json():
     assert answers == dict.fromkeys(
         BAD_ORDERS, _closed(1007, b"invalid JSON message"))
     assert good == (TEXT, GOOD)
+
+
+_PAIR = hg.TSL[hg.TS[int], hg.Size[2]]
+
+
+@hg.compute_node
+def _ticked(pair: _PAIR) -> hg.TS[str]:
+    return repr(dict(pair.delta_value))
+
+
+def test_request_json_publishes_nothing_of_a_body_it_refuses():
+    def serve():
+        @web.http_endpoint(web.WebRoute(web.HttpMethod.POST, "/pair"), path="site")
+        @hg.graph
+        def pair(request: hg.TS[web.HttpServerRequest]) -> hg.TS[web.HttpResponse]:
+            return web.json_response(_ticked(web.request_json(request, _PAIR)))
+
+        web.register_web_server(_config(), path="site")
+        pair()
+
+    def client(port):
+        return [_exchange(port, _request(b"POST", b"/pair", body))
+                for body in (b'[7, "bad"]', b"[null, 2]", b"[3, null]")]
+
+    # Each request has its own decoder, or shares one: 7 must not be in either.
+    assert _run(serve, "site", client) == [
+        (400, b"invalid JSON body"), (200, b'"{1: 2}"'), (200, b'"{0: 3}"')]
+
+
+def test_ws_json_publishes_nothing_of_a_message_it_refuses():
+    def serve():
+        @hg.compute_node
+        def sender(frame: hg.TS[web.WsInboundFrame]) -> hg.TS[int]:
+            return frame.value.connection_id
+
+        @web.ws_endpoint("/pair", path="site")
+        @hg.graph
+        def pair(
+            frame: hg.TS[web.WsInboundFrame],
+        ) -> hg.TSB[web.WsSendRequest]:
+            ticked = _ticked(web.ws_json(frame, _PAIR))
+            return hg.TSB[web.WsSendRequest].from_ts(
+                connection_id=sender(frame), frame=web.text_frame(ticked))
+
+        web.register_web_server(_config(), path="site")
+        pair()
+
+    def client(port):
+        return [_websocket_exchange(port, b"/pair", TEXT, body)
+                for body in (b'[7, "bad"]', b"[null, 2]")]
+
+    assert _run(serve, "site", client) == [
+        _closed(1007, b"invalid JSON message"), (TEXT, b"{1: 2}")]
 
 
 def test_a_decoder_outside_an_endpoint_uses_the_path_it_is_given():

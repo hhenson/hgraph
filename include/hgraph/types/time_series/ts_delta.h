@@ -92,6 +92,12 @@ namespace hgraph
         value and original evaluation time, in oldest-first order. */
     HGRAPH_EXPORT void validate_window_delta(const TSValueTypeMetaData &schema, const ValueView &delta);
 
+    /** Raise for a canonical delta of ``schema`` that ``apply_delta`` would
+        refuse whatever the output holds: a list position outside the declared
+        size, or a malformed window delta, at any depth. A caller that must
+        change nothing on failure asks before it applies the first change. */
+    HGRAPH_EXPORT void validate_delta(const TSValueTypeMetaData &schema, const ValueView &delta);
+
     /**
      * True when ``apply_delta`` cannot merge ``delta`` into the changes ``out``
      * has already made this cycle, so the caller must apply it in a later one.

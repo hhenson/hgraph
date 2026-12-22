@@ -930,12 +930,17 @@ field or any unknown attribute on a non-bundle view raises the generic
 compares the outer shape a value consumer observes, so a ``TS[object]`` input
 takes ``REF[TS[float]]`` (``tsd[key]``, a pass-through ``switch_`` branch) as it
 takes ``TS[float]``, and receives the values. ``REF[TSS[int]]`` is refused, as
-``TSS[int]`` is.
+``TSS[int]`` is. A class with no hgraph schema has the schema of ``object``, so
+only a node knows that it was declared: an input ``TS[Order]`` takes through a
+reference the class, a subclass or ``object``, and refuses ``REF[TS[int]]``.
 
 **object is any type at any depth.** An input declared ``TSD[str, TS[object]]``
 takes ``TSD[str, TS[int]]``; so do ``TSL``, ``TSS``, ``TSD`` keys and container
 payloads. ``_accepted_pattern_of`` states what such an input accepts
-as a native type pattern, with a variable of its own at each ``object``.
+as a native type pattern, with a variable of its own at each ``object``. The
+rest of the type is matched as declared: ``Array[object, Size[2]]`` takes an
+array of two of anything and no tuple, ``tuple[object, int]`` a pair that ends
+in an ``int``, and ``dict[K, object]`` binds ``K``.
 ``binding_matches`` matches it for a direct call, and ``_wrap_graph_fn`` hands
 it to native callers (``map_``, ``mesh_``, ``switch_``), so both ask one
 question. It is a rule of the Python boundary, where the node reads whichever
@@ -961,6 +966,8 @@ accepts the port: the port's exact type, then the type a value consumer
 observes there, then the first member ``binding_matches`` accepts. Its schema
 is the packed input's shape, so a union that names no ``REF`` never observes
 one (TS-18), and a port no member accepts is an ``IncorrectTypeBinding``. A
+member that accepts a port without naming one type, such as a window of any
+size, takes the port's observed shape. A
 union with a scalar member (``TS[int] | int``) stays a scalar parameter that a
 port may fill; a wired port picks its member in the same way.
 
@@ -970,11 +977,13 @@ port may fill; a wired port picks its member in the same way.
 ``TS[int]`` refuses a ``TS[float]`` port with ``IncorrectTypeBinding``, whether
 or not a node in the body would. Type variables bind across the parameters, so
 ``x: TS[SCALAR], y: TS[SCALAR]`` takes two ports of one type. A bundle that
-travels as references, whole or field by field, is compared by the field types
-a value consumer observes; a direct one also by its schema's name. A graph only
-passes a port on, so its ``REF`` parameter accepts what the referenced type
+travels field by field as references is compared by the field types a value
+consumer observes, because that schema has a generated name; any other bundle,
+direct or through one reference, is also compared by its schema's name. A graph
+only passes a port on, so its ``REF`` parameter accepts what the referenced type
 accepts: ``REF[TS[object]]`` takes any ``TS`` on a graph, where a node that
-declares it takes ``TS[object]`` alone.
+declares it takes ``TS[object]`` alone. The rule holds for each member of a
+union: ``REF[TS[object]] | TSS[int]`` takes the same ``TS``.
 
 **Wiring a Python node executes a per-definition plan.** ``_PyNode.__call__``
 runs once per wired node, and in a 3,000-node Python graph its own bytecode

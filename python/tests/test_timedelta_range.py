@@ -44,6 +44,32 @@ def test_a_duration_that_does_not_fit_is_refused(value):
         eval_node(identity, [value])
 
 
+class _Fields(timedelta):
+    """A timedelta that reports fields Python would have normalised."""
+
+    def __new__(cls, days, seconds, microseconds):
+        self = super().__new__(cls)
+        self.fields = days, seconds, microseconds
+        return self
+
+    days = property(lambda self: self.fields[0])
+    seconds = property(lambda self: self.fields[1])
+    microseconds = property(lambda self: self.fields[2])
+
+
+@pytest.mark.parametrize("fields, expected", [
+    ((0, 1, -1), timedelta(microseconds=999_999)),
+    ((0, -1, 1), timedelta(microseconds=-999_999)),
+    ((0, 0, -1), -MICROSECOND),
+    ((1, -86_400, 0), timedelta(0)),
+    ((0, 0, 2_000_001), timedelta(seconds=2, microseconds=1)),
+    # The whole seconds alone do not fit; with the microseconds they do.
+    ((106_751_991, 14_455, -300_000), timedelta(days=106_751_991, seconds=14_454, microseconds=700_000)),
+])
+def test_fields_of_mixed_sign_are_added_up(fields, expected):
+    assert eval_node(identity, [_Fields(*fields)]) == [expected]
+
+
 def test_a_timedelta_scalar_that_does_not_fit_is_refused():
     with pytest.raises(TypeError, match="invalid Python timedelta value"):
         eval_node(hg.throttle, [1], timedelta.max)

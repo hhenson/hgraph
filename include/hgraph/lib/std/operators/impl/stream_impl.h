@@ -735,12 +735,14 @@ namespace hgraph::stdlib
             void release_next(const TSOutputView &out, const NodeScheduler &scheduler, TimeDelta period)
             {
                 const DateTime now = scheduler.now();
-                if (!buffer.empty() && buffer.front().first + period <= now)
+                if (!buffer.empty() && now - buffer.front().first >= period)
                 {
                     apply_delta(out, buffer.front().second.view());
                     buffer.pop_front();
                 }
-                if (buffer.empty())
+                // A change that is due after the last representable time waits
+                // for a shorter period.
+                if (buffer.empty() || period > MAX_DT - buffer.front().first)
                 {
                     scheduler.un_schedule(alarm);
                     return;
@@ -826,10 +828,12 @@ namespace hgraph::stdlib
         /** Forward the source's current tick. A tick that directly follows the
             last forwarded one is a delta. After skipped ticks, or with nothing
             published yet (first tick, or a restore without the output), the
-            whole state is due. */
+            whole state is due. It is due on another source too: the input can
+            have had none in between, and what the old one held is then in no
+            delta. */
         inline void forward_tick(const TSOutputView &out, const TSInputView &in, bool consecutive)
         {
-            if (consecutive && out.valid()) { forward_delta(out, in); }
+            if (consecutive && out.valid() && !in.delta_is_sampled_rebind()) { forward_delta(out, in); }
             else { reconcile_current_state(out, in, {TSCurrentReconcileScope::Sample}); }
         }
 

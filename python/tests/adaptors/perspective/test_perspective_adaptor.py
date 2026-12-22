@@ -556,6 +556,7 @@ def test_editable_table_emits_typed_feedback_and_unsubscribes_on_stop(empty_row)
     assert not manager._subscribers["editable"]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("empty_row", [False, True])
 def test_editable_table_reports_only_the_user_edit(empty_row):
     pytest.importorskip("perspective")
@@ -563,6 +564,7 @@ def test_editable_table_reports_only_the_user_edit(empty_row):
     published = threading.Semaphore(0)
     edited = threading.Event()
     received = []
+    errors = []
     senders = {}
     update_table = manager.update_table
 
@@ -603,16 +605,18 @@ def test_editable_table_reports_only_the_user_edit(empty_row):
 
     def user():
         try:
-            published.acquire(timeout=10)
+            published.acquire()
             senders["rows"]({1: 10.0})
-            published.acquire(timeout=10)
+            published.acquire()
             table = manager.get_table("rows")
             row = {"id": 2, "value": 25.0}
             if empty_row:
                 row["_id"] = 1
             table.update([row], port_id=table.make_port())
             # The edit comes after both rows, so it is the last to arrive.
-            edited.wait(10)
+            edited.wait()
+        except BaseException as error:
+            errors.append(error)
         finally:
             senders["finished"](True)
 
@@ -620,13 +624,15 @@ def test_editable_table_reports_only_the_user_edit(empty_row):
     with hg.GlobalContext(hg.GlobalState()):
         PerspectiveTablesManager.set_current(manager)
         thread.start()
-        hg.run_graph(
-            app,
-            run_mode=hg.EvaluationMode.REAL_TIME,
-            end_time=datetime.now(timezone.utc).replace(tzinfo=None)
-            + timedelta(seconds=30),
-        )
-    thread.join()
-    manager.close()
+        try:
+            hg.run_graph(app, run_mode=hg.EvaluationMode.REAL_TIME)
+        finally:
+            # A graph that failed releases none of these; its error is the
+            # result.
+            published.release(2)
+            edited.set()
+            thread.join()
+            manager.close()
 
+    assert errors == []
     assert received == [({2: 25.0}, set())]

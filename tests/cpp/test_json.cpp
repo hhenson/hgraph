@@ -673,9 +673,59 @@ TEST_CASE("json: NaN and the infinities are the three words Python's json uses")
     CHECK_THROWS_AS(parse_json_value<Int>("Infinity"), std::invalid_argument);
 }
 
+TEST_CASE("json: the depth limit can be lowered, and a bad value keeps the last good one")
+{
+    struct Restore
+    {
+        ~Restore() { set_json_depth_limit(json_depth_ceiling); }
+    } restore;
+    auto       &registry = TypeRegistry::instance();
+    const auto *plain    = registry.un_named_bundle({{"a", registry.register_scalar<Int>("int")}});
+    const auto  bound    = bind_json_converter(plain);
+
+    CHECK(json_depth_limit() == 512);
+    CHECK_NOTHROW(from_json_string(bound, R"({"a": 1, "z": [[]]})"));
+    set_json_depth_limit(2);
+    CHECK_NOTHROW(from_json_string(bound, R"({"a": 1, "z": []})"));
+    CHECK_THROWS_WITH(from_json_string(bound, R"({"a": 1, "z": [[]]})"),
+                      Catch::Matchers::ContainsSubstring("nesting depth limit of 2 exceeded"));
+    for (const std::size_t bad : {std::size_t{0}, std::size_t{513}})
+    {
+        CHECK_THROWS_WITH(set_json_depth_limit(bad), Catch::Matchers::ContainsSubstring("it stays 2"));
+        CHECK(json_depth_limit() == 2);
+    }
+}
+
+TEST_CASE("json: an unset optional key and the text null are two keys")
+{
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<Int>("int");
+    const auto  round_trip = [&](const ValueTypeMetaData *key, std::string_view text) {
+        const auto *map = registry.map(registry.optional(key), integer);
+        CHECK(to_json_string(from_json_string(map, text).view()) == text);
+        CHECK(to_json_string(from_json_string(bind_json_converter(map), text).view()) == text);
+        return from_json_string(map, text).view().as_map().size();
+    };
+    const auto *str = registry.register_scalar<Str>("str");
+    CHECK(round_trip(str, R"({"null": 1})") == 1);
+    CHECK(round_trip(str, R"({"\"null\"": 1})") == 1);
+    CHECK(round_trip(str, R"({"\"\\\"quoted\"": 1})") == 1);
+    CHECK(round_trip(str, R"({"plain": 1})") == 1);
+    CHECK(round_trip(registry.register_scalar<Date>("date"), R"({"null": 1})") == 1);
+    CHECK(round_trip(registry.register_scalar<Date>("date"), R"({"2026-12-22": 1})") == 1);
+    CHECK(round_trip(integer, R"({"null": 1})") == 1);
+    CHECK(round_trip(integer, R"({"7": 1})") == 1);
+
+    // Together they are two entries, and the order does not matter.
+    const auto *map  = registry.map(registry.optional(str), integer);
+    const auto  both = from_json_string(map, R"({"null": 1, "\"null\"": 2, "x": 3})");
+    CHECK(both.view().as_map().size() == 3);
+    CHECK(from_json_string(map, to_json_string(both.view())).view().equals(both.view()));
+}
+
 TEST_CASE("json: text nested past the limit is a parse error, not a stack overflow")
 {
-    constexpr std::size_t limit = 512;  // Reader::max_depth
+    constexpr std::size_t limit = json_depth_ceiling;
     const auto repeat = [](std::string_view part, std::size_t count) {
         std::string out;
         out.reserve(part.size() * count);
