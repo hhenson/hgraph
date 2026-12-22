@@ -26,7 +26,9 @@ namespace hgraph::detail
         before the cycle gives a child with no prior data. */
     [[nodiscard]] HGRAPH_EXPORT SampledMove keyed_child_move(const SampledMove &parent, const ValueView &key,
                                                              TSDataView child);
-    /** The move of a list position or bundle field. */
+    /** The move of a list position or bundle field. The prior data of a position
+        is what the old list held there before the cycle, also when that list
+        dropped or added the position in it (hgraph#2507). */
     [[nodiscard]] HGRAPH_EXPORT SampledMove indexed_child_move(const SampledMove &parent, std::size_t index,
                                                                TSDataView child);
 
