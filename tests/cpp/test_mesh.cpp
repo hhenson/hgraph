@@ -24,6 +24,7 @@
 #include <iostream>
 #include <chrono>
 #include <array>
+#include <map>
 #include <span>
 #include <string>
 #include <vector>
@@ -1613,6 +1614,29 @@ TEST_CASE("mesh_: a reader waits again for a dependency that becomes due after "
                     dict_delta<Int, TS<Int>>({{0, 3}, {1, 3}, {5, 0}})));
 }
 
+TEST_CASE("mesh_: a reader waits for an idle dependency when something further "
+          "down becomes due",
+          "[hgraph#2372]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+
+  // Instance 0 counts the mesh's keys, and 6 reads it through 2 and 1. In cycle
+  // 2 all four are found idle. Instance 3 then creates 9 on demand, which makes
+  // 0 due while the other three still look idle. 5 moves from 6 onto 2 after
+  // that, and must read the new count.
+  CHECK_OUTPUT(
+      (eval_node<KeyCountOrPeersG>(
+          values<Value>(
+              dict_delta<Int, TS<Int>>({{1, 0}, {2, 1}, {3, 2}, {6, 2}, {5, 6}}),
+              dict_delta<Int, TS<Int>>({{3, 9}, {5, 2}})),
+          values<Value>(dict_delta<Int, TS<Int>>({}), none),
+          values<Value>(set_delta<Int>({0, 1, 2, 3, 5, 6}, {}), none))),
+      values<Value>(
+          dict_delta<Int, TS<Int>>({{0, 6}, {1, 6}, {2, 6}, {3, 6}, {5, 6}, {6, 6}}),
+          dict_delta<Int, TS<Int>>(
+              {{0, 7}, {1, 7}, {2, 7}, {3, 0}, {5, 7}, {6, 7}, {9, 0}})));
+}
+
 TEST_CASE("mesh_: retargeting onto an existing quiescent instance settles "
           "without a pause loop") {
   using namespace hgraph;
@@ -1954,5 +1978,82 @@ TEST_CASE("mesh_: an instance that reads many others settles in linear time",
     run("creates", false,
         [&](Int) { return one(wide, group_of(1, 1, 0)); },
         [&](Int width) { return one(wide, group_of(2, width, 0)); });
+  }
+}
+
+// The same with a chain as deep as the reader is wide, evaluated in the same
+// cycle. The chain unwinds one instance at a time, in turn with the reader's
+// dependencies, so work that repeats for one on every step of the other costs
+// the square of the size.
+TEST_CASE("mesh_: a deep chain beside an instance that reads many others settles "
+          "in linear time",
+          "[.][mesh-scaling]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+  using Group = TSD<Str, TS<Int>>;
+  using IntItems = std::map<Int, Int>;
+  using GroupItems = std::map<Int, Value>;
+  const Int reader = -1, wide = -2, created = -3, chain = 1'000'000;
+
+  const auto reads = [](Int key) { return dict_delta<Str, TS<Int>>({{"p"s, key}}); };
+  const auto ints = [](const IntItems &items) {
+    return static_node_detail::build_dict_delta<Int, TS<Int>>(items, {});
+  };
+  const auto groups = [](const GroupItems &items) {
+    return static_node_detail::build_dict_delta<Int, Group>(items, {});
+  };
+  // Keys 1 to ``size`` are what ``wide`` reads. ``chain + 1`` reads key 1, and
+  // each later one reads the one before it.
+  const auto run = [&](std::string_view shape, auto later_base, auto later_groups) {
+    for (const Int size : {Int{250}, Int{500}, Int{1000}, Int{2000}}) {
+      IntItems base{{reader, 1}, {wide, 1}, {created, 5}};
+      GroupItems group;
+      std::map<Str, Int> leaves;
+      SetBuilder added{TypeRegistry::instance().scalar_type<Int>()};
+      added.insert(reader);
+      added.insert(wide);
+      for (Int index = 1; index <= size; ++index) {
+        base[index] = 1;
+        base[chain + index] = 1;
+        leaves[Str{std::to_string(index)}] = index;
+        group.emplace(chain + index, reads(index == 1 ? Int{1} : chain + index - 1));
+        added.insert(index);
+        added.insert(chain + index);
+      }
+      group.emplace(wide, static_node_detail::build_dict_delta<Str, TS<Int>>(leaves, {}));
+      const auto empty_keys = set_delta<Int>({}, {});
+      BundleBuilder keys{ValuePlanFactory::instance().type_for(empty_keys.schema())};
+      keys.set("removed", Value{empty_keys.as_bundle().at("removed")});
+      keys.set("added", added.build());
+
+      WallClockProbe::ticks.clear();
+      const auto result = eval_node<KeyedMapInMeshG>(
+          values<Value>(ints(base), ints({{chain + size, 2}}), ints(later_base(size))),
+          values<Value>(groups(group), none, groups(later_groups(size))),
+          values<Value>(keys.build(), none, none));
+      REQUIRE(result.size() == 3);
+      REQUIRE(result[2].has_value());
+      // The last cycle ends with two for the group and two for the result.
+      const auto &ticks = WallClockProbe::ticks;
+      REQUIRE(ticks.size() == 10);
+      std::cout << "mesh_chain_and_wide shape=" << shape << " size=" << size
+                << " us_per_instance="
+                << std::chrono::duration<double, std::micro>(ticks[8] - ticks[7]).count() /
+                       static_cast<double>(size)
+                << '\n';
+    }
+  };
+
+  // Cycle 2 ticks the top of the chain alone, so every other link is found idle
+  // in it. Cycle 3 selects the top again.
+  SECTION("the chain expands at its base as a reader moves onto the wide instance") {
+    run("expanding_chain", [&](Int size) { return IntItems{{chain + size, 3}}; },
+        [&](Int) {
+          return GroupItems{{reader, reads(wide)}, {chain + 1, reads(created)}};
+        });
+  }
+  SECTION("only the base of the chain is selected") {
+    run("base_ticks", [&](Int) { return IntItems{{chain + 1, 3}}; },
+        [&](Int) { return GroupItems{{reader, reads(1)}}; });
   }
 }

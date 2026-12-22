@@ -110,11 +110,28 @@ struct MeshEntry {
 struct MeshDependencies {
   ValueSet keys{};
   // The first ``resolved_count`` keys were found resolved at ``resolved_time``.
-  // It holds while no resolved instance has become due again since, which
-  // ``resolved_epoch`` records (see MeshNodeStorage::resolution_epoch).
+  // ``reopened`` holds the slots of those that have to be checked again (see
+  // MeshNodeStorage::reopen). It is empty when a cycle starts to check.
   std::size_t resolved_count{0};
   DateTime resolved_time{MIN_DT};
-  std::uint64_t resolved_epoch{0};
+  std::vector<std::size_t> reopened{};
+
+  void begin_cycle(DateTime evaluation_time) {
+    if (resolved_time == evaluation_time) { return; }
+    resolved_time = evaluation_time;
+    resolved_count = 0;
+    reopened.clear();
+  }
+
+  /** ``key`` in ``slot`` is no longer resolved in this cycle. */
+  void reopen(const Value &key, std::size_t slot, DateTime evaluation_time) {
+    if (resolved_time != evaluation_time) { return; }
+    const auto it = keys.find(key);
+    if (it != keys.end() &&
+        static_cast<std::size_t>(it - keys.begin()) < resolved_count) {
+      reopened.push_back(slot);
+    }
+  }
 
   void erase(const Value &key) {
     const auto it = keys.find(key);
@@ -183,9 +200,42 @@ struct MeshNodeStorage final : SlotObserver {
   // remove_edge and remove_requester_edges.
   ankerl::unordered_dense::map<Value, MeshDependencies, ValueHash, ValueEqual>
       dependencies{};
-  // Advances when an instance found quiescent becomes due again, which makes
-  // every recorded ``MeshDependencies::resolved_count`` out of date.
-  std::uint64_t resolution_epoch{0};
+  // Work list of ``reopen``, kept for its capacity.
+  std::vector<std::size_t> reopening{};
+
+  /**
+   * The instance in ``slot`` was found to have no work in this cycle, and now
+   * has some. It is not resolved after all, and neither is an instance found to
+   * have no work on the strength of it, however far up: any of them may still
+   * change. Each of their readers has to check that one dependency again.
+   *
+   * An instance already reopened ends the walk, so one found idle once is
+   * visited once however many of the instances below it become due.
+   */
+  void reopen(std::size_t slot, DateTime evaluation_time) {
+    reopening.assign(1, slot);
+    while (!reopening.empty()) {
+      const std::size_t current = reopening.back();
+      reopening.pop_back();
+      MeshEntry *entry =
+          current == KeySlotStore::npos ? nullptr : entries.entry_at(current);
+      if (entry == nullptr || entry->quiescent_time != evaluation_time) {
+        continue;
+      }
+      entry->quiescent_time = MIN_DT;
+      const auto readers = dependents.find(entry->key);
+      if (readers == dependents.end()) {
+        continue;
+      }
+      for (const Value &reader : readers->second) {
+        if (auto recorded = dependencies.find(reader);
+            recorded != dependencies.end()) {
+          recorded->second.reopen(entry->key, current, evaluation_time);
+        }
+        reopening.push_back(find_slot(reader.view()));
+      }
+    }
+  }
 
   void add_edge(const Value &depends_on, const Value &requester) {
     dependents[depends_on].insert(requester);
@@ -260,11 +310,7 @@ struct MeshNodeStorage final : SlotObserver {
       // them directly avoids two heap operations per child on broadcast
       // ticks while future deadlines still use the priority queue.
       evaluation_candidates.set(schedule.slot);
-      if (MeshEntry *entry = entries.entry_at(schedule.slot);
-          entry != nullptr && entry->quiescent_time != MIN_DT) {
-        entry->quiescent_time = MIN_DT;
-        ++resolution_epoch;
-      }
+      reopen(schedule.slot, when);
       return;
     }
     push_child_schedule(MeshChildSchedule{when, schedule.slot, false});
@@ -617,7 +663,8 @@ void collect_all_mesh_evaluation_slots(MeshNodeStorage &storage) {
   return added;
 }
 
-void materialize_mesh_evaluation_order(MeshNodeStorage &storage) {
+void materialize_mesh_evaluation_order(MeshNodeStorage &storage,
+                                       DateTime evaluation_time) {
   auto &order = storage.evaluation_order;
   order.clear();
   order.reserve(storage.evaluation_candidates.count());
@@ -629,7 +676,11 @@ void materialize_mesh_evaluation_order(MeshNodeStorage &storage) {
         storage.evaluation_closure.test(slot)) {
       return;
     }
-    if (MeshEntry *entry = storage.entries.entry_at(slot); entry != nullptr) {
+    // A settled instance does not run again in this cycle, and everything it
+    // reads was resolved before it ran. Walking on through it made a chain that
+    // ticks from its base, one instance per pass, cost the square of its depth.
+    if (MeshEntry *entry = storage.entries.entry_at(slot);
+        entry != nullptr && entry->settled_time != evaluation_time) {
       storage.evaluation_closure.set(slot);
       order.emplace_back(entry->rank, slot);
     }
@@ -851,11 +902,18 @@ void park_on_dependency(MeshNodeStorage &storage, MeshEntry &requester,
   }
 
   MeshDependencies &dependencies = recorded->second;
-  if (dependencies.resolved_time != evaluation_time ||
-      dependencies.resolved_epoch != storage.resolution_epoch) {
-    dependencies.resolved_time = evaluation_time;
-    dependencies.resolved_epoch = storage.resolution_epoch;
-    dependencies.resolved_count = 0;
+  dependencies.begin_cycle(evaluation_time);
+  while (!dependencies.reopened.empty()) {
+    const std::size_t slot = dependencies.reopened.back();
+    const MeshEntry *dependency = storage.instance_keys->slot_live(slot)
+                                      ? storage.entries.entry_at(slot)
+                                      : nullptr;
+    // The requester may have dropped the dependency since.
+    if (dependency != nullptr && dependencies.keys.contains(dependency->key) &&
+        !resolved_this_cycle(*dependency, evaluation_time)) {
+      return slot;
+    }
+    dependencies.reopened.pop_back();
   }
   // Keys are held in insertion order and a new one goes last, so this resumes
   // where the previous check stopped.
@@ -1336,7 +1394,7 @@ bool mesh_evaluate_impl(const void *, const NodeView &view,
     static_cast<void>(drain_due_mesh_schedules(storage, evaluation_time));
     // Snapshot candidate slots by rank. add_dependency can create or re-rank
     // instances mid-pass, so the next pass rematerializes this order.
-    materialize_mesh_evaluation_order(storage);
+    materialize_mesh_evaluation_order(storage, evaluation_time);
     bool evaluated = false;
 
     // A worklist, not a snapshot: an instance woken by a dependency that

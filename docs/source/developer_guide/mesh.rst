@@ -378,9 +378,21 @@ multi-cycle-settle ordering:
   instance that reads N others can be woken N times. ``MeshDependencies`` keeps
   its keys in insertion order with a count of the leading ones already found
   resolved in this cycle, and each check resumes there. Checking all of them on
-  every wake was quadratic in N. A resolved instance can become due again in the
-  same cycle, for example when it reads the mesh's key set and another instance
-  is created. ``resolution_epoch`` then advances and the next check starts over.
+  every wake was quadratic in N.
+
+  An instance found quiescent can become due later in the same cycle, for example
+  when it reads the mesh's key set and another instance is created. It is then
+  **reopened**, and so is every instance above it that was found quiescent on the
+  strength of it: none of them is resolved any more, so a reader that asks for
+  one parks until it is offered again. Marking only the instance that became due
+  let a reader that moved onto one further up publish its old value
+  (hgraph#2372). Each reader of a reopened instance checks that one dependency
+  again and keeps the rest of its count.
+
+  Each pass expands its candidates through the dependencies they read, but not
+  through an instance that has settled. A chain that ticks from its base settles
+  one instance per pass, and walking down the settled part each time was
+  quadratic in its depth.
 
   An instance still parked when the loop runs dry is waiting for a dependency
   that never settled; that raises the same ``mesh_ failed to settle within the
@@ -391,7 +403,8 @@ multi-cycle-settle ordering:
 
   ``tests/cpp/test_mesh.cpp`` ``[mesh-scaling]`` creates a chain on demand from
   its top: 1,000 deep went from 277 ms to 7.9 ms, flat at about 8 µs per
-  instance. The same tag covers one instance that reads up to 2,000 others.
+  instance. The same tag covers one instance that reads up to 2,000 others, alone
+  and beside a chain as deep.
 - **Wiring**: the ``mesh_`` operator (``wire_mesh``, peer instantiation = ``map_``),
   the wiring-time **mesh-context stack** (pushed around the child compile), and
   ``mesh_(func)[k]`` access via ``mesh_ref<OUT>(w, key)`` (resolves the scope, wires a
