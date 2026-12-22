@@ -310,9 +310,7 @@ namespace hgraph
 
     TSDataView TSInputView::InputDataCursor::resolved_endpoint_data(DateTime evaluation_time) const noexcept
     {
-        if (route_node != nullptr && route_node->locally_active &&
-            route_node->observation_kind == detail::TSInputObservationKind::Value &&
-            route_node->observed.bound())
+        if (route_node != nullptr && route_node->trusts_observed())
         {
             auto endpoint = route_node->observed.data_view();
             if (!route_node->resolved.walk_free() &&
@@ -332,15 +330,13 @@ namespace hgraph
     {
         // Prepared route (RFC 0008 stage 5): the trie node's handle is
         // replaced in place on every topology event, so a TRUSTED handle IS
-        // the current target. Trust means the same three conditions
-        // ``resolved_target_at_path`` requires — locally active, value-kind
-        // observation, bound — because a runtime ``make_structural_active()``
-        // swaps in a bound STRUCTURAL handle on this same node. Anything
-        // else falls through to the full resolution (which also serves
-        // rebuilding after source invalidation).
-        if (route_node != nullptr && route_node->locally_active &&
-            route_node->observation_kind == detail::TSInputObservationKind::Value &&
-            route_node->observed.bound())
+        // the current target. ``trusts_observed`` states when: locally active,
+        // value-kind observation (a runtime ``make_structural_active()`` swaps
+        // in a bound STRUCTURAL handle on this same node), bound, and not a
+        // keyed path through a forwarding link. Anything else falls through
+        // to the full resolution (which also serves rebuilding after source
+        // invalidation).
+        if (route_node != nullptr && route_node->trusts_observed())
         {
             value_data = route_node->observed.data_view();
             // Stage 6: a walk-free observation (no link hop, no dynamic
@@ -431,9 +427,7 @@ namespace hgraph
         const auto *declared_schema = schema();
         const bool signal_root = is_target_root() && declared_schema != nullptr &&
                                  declared_schema->kind == TSTypeKind::SIGNAL;
-        if (route_node != nullptr && route_node->resolved.native() && route_node->locally_active &&
-            route_node->observation_kind == detail::TSInputObservationKind::Value && route_node->observed.bound() &&
-            !signal_root)
+        if (route_node != nullptr && route_node->resolved.native() && route_node->trusts_observed() && !signal_root)
         {
             if (route_node->resolved.tracking->last_modified_time == evaluation_time) { return true; }
             if (!is_target_root() || !raw_data.modified(evaluation_time)) { return false; }
@@ -926,11 +920,7 @@ namespace hgraph
     const detail::ResolvedObservation *TSInputView::prepared_observation() const noexcept
     {
         const auto *node = data_.route_node;
-        if (node == nullptr || !node->locally_active ||
-            node->observation_kind != detail::TSInputObservationKind::Value || !node->observed.bound())
-        {
-            return nullptr;
-        }
+        if (node == nullptr || !node->trusts_observed()) { return nullptr; }
         return &node->resolved;
     }
 

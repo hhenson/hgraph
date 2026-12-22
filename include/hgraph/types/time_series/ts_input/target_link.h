@@ -40,9 +40,9 @@ namespace hgraph::detail
      * destroyed or assigned over. Deactivation (``make_passive``) resets
      * ``observed`` in place but keeps the node; storage move-construction
      * repoints the tree without relocating nodes. Prepared input slots hold
-     * non-owning pointers into this trie and rely on that stability; their
-     * per-use trust check mirrors ``resolved_target_at_path`` (locally
-     * active, value-kind observation, bound).
+     * non-owning pointers into this trie and rely on that stability; they and
+     * ``resolved_target_at_path`` share one per-use trust check,
+     * ``trusts_observed``.
      */
     struct TSInputTargetActiveNode
     {
@@ -60,6 +60,13 @@ namespace hgraph::detail
         /** This branch contains an active path waiting for a list to grow
             (``awaiting_leaf || awaiting_child_count != 0``). */
         bool awaiting_position{false};
+        /**
+         * This path reads a dictionary entry through a forwarding link below
+         * the root. Such a link can repoint without this trie being
+         * resubscribed (hgraph#2264), leaving ``observed`` on the previous
+         * producer, so reads resolve the key against the producer in hand.
+         */
+        bool reads_by_key{false};
         /** Number of direct children with ``awaiting_position == true``. */
         std::size_t awaiting_child_count{0};
         /** Root growing-list extent at which ``awaiting_position`` was last
@@ -101,6 +108,12 @@ namespace hgraph::detail
         ResolvedObservation resolved{};
         SmallDensePtrMap<std::size_t, TSInputTargetActiveNode> children{};
 
+        /** True when a read may use ``observed`` in place of resolving the path. */
+        [[nodiscard]] bool trusts_observed() const noexcept
+        {
+            return locally_active && observation_kind == TSInputObservationKind::Value && observed.bound() &&
+                   !reads_by_key;
+        }
         [[nodiscard]] TSInputTargetActiveNode *child_at(std::size_t slot_index) const noexcept;
         [[nodiscard]] bool has_any_active() const noexcept;
         [[nodiscard]] DynamicStorageMetrics dynamic_storage_metrics() const noexcept;
@@ -247,7 +260,8 @@ namespace hgraph::detail
         [[nodiscard]] TSOutputHandle target_output_at_path(const TSValueTypeMetaData &schema,
                                                            const TSInputTargetActiveNode *node,
                                                            bool *missing_position = nullptr,
-                                                           bool *missing_nested_position = nullptr) const;
+                                                           bool *missing_nested_position = nullptr,
+                                                           bool *crossed_link = nullptr) const;
         [[nodiscard]] TSOutputHandle resolved_target_at_path(
             const TSValueTypeMetaData &schema,
             const TSInputTargetActiveNode *node) const;

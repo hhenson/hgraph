@@ -6230,3 +6230,84 @@ TEST_CASE("Mixed-topology fixed TSL direct delta lookup reads each slot through 
             });
     }
 }
+
+TEST_CASE("an active dictionary key reads the producer an interior forwarding link now follows",
+          "[ts][input][dict-key-identity]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto *holder   = registry.tsb("InteriorBookHolder", {{"book", dict}});
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    const Value seven{7}, eight{8};
+
+    TSOutput   first{dict}, reversed{dict}, lacking{dict};
+    TSOutput   assembled{TSEndpointSchema::non_peered(holder, {TSEndpointSchema::peered(dict)})};
+    const auto put = [](TSOutput &out, DateTime time, const Value &key, int value) {
+        const Value stored{value};
+        auto        view = out.view(time);
+        view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+    put(first, at(0), seven, 70);
+    put(first, at(0), eight, 80);
+    put(reversed, at(0), eight, 81);
+    put(reversed, at(0), seven, 71);
+    put(lacking, at(0), eight, 85);
+
+    const auto repoint = [&](TSOutput &target, int step, bool initial) {
+        auto view   = assembled.view(at(step));
+        auto bundle = view.as_bundle();
+        auto book   = bundle.field("book");
+        if (initial) { book.bind_forwarding_target(target.view(at(step))); }
+        else { book.bind_forwarding_target_sampled(target.view(at(step))); }
+    };
+    repoint(first, 0, true);
+
+    RecordingNotifiable recorder;
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*holder, TSEndpointSchema::peered(holder))};
+    input.view().bind_output(assembled.view());
+
+    auto root   = input.view(&recorder, at(0));
+    auto fields = root.as_bundle();
+    auto book   = fields.field("book");
+    auto items  = book.as_dict();
+    auto held   = items.at(seven.view());
+    held.make_active();
+
+    // A held view and a fresh lookup must agree on what the bound producer
+    // holds; nothing resubscribes the outer trie for this link (hgraph#2264).
+    const auto require_value = [&](int step, std::optional<int> expected) {
+        auto current        = input.view(&recorder, at(step));
+        auto current_fields = current.as_bundle();
+        auto current_book   = current_fields.field("book");
+        auto current_items  = current_book.as_dict();
+        auto fresh          = current_items.at(seven.view());
+        auto retained       = held.borrowed_ref(at(step));
+        if (!expected.has_value())
+        {
+            CHECK_FALSE(retained.valid());
+            CHECK_FALSE(fresh.valid());
+            return;
+        }
+        REQUIRE(retained.valid());
+        REQUIRE(fresh.valid());
+        CHECK(retained.value().checked_as<int>() == *expected);
+        CHECK(fresh.value().checked_as<int>() == *expected);
+    };
+
+    require_value(0, 70);
+    repoint(reversed, 1, false);
+    require_value(1, 71);
+    put(reversed, at(2), seven, 72);
+    require_value(2, 72);
+    // Activating again keeps reading by key.
+    held.make_passive();
+    held.make_active();
+    require_value(2, 72);
+    repoint(lacking, 3, false);
+    require_value(3, std::nullopt);
+    repoint(first, 4, false);
+    require_value(4, 70);
+}

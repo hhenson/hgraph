@@ -831,12 +831,20 @@ namespace hgraph::detail
                                                const TSValueTypeMetaData *&current_schema,
                                                const TSInputTargetActiveNode *node,
                                                bool *missing_position,
-                                               bool *missing_nested_position = nullptr)
+                                               bool *missing_nested_position = nullptr,
+                                               bool *crossed_link = nullptr)
         {
             if (node == nullptr || node->parent == nullptr) { return current.valid() && current_schema != nullptr; }
-            if (!project_target_path(current, current_schema, node->parent, missing_position, missing_nested_position))
+            if (!project_target_path(current, current_schema, node->parent, missing_position, missing_nested_position,
+                                     crossed_link))
             {
                 return false;
+            }
+            // The root link's own repoints resubscribe the trie; only a link
+            // below it can move unseen.
+            if (crossed_link != nullptr && node->parent->parent != nullptr && target_link_storage(current) != nullptr)
+            {
+                *crossed_link = true;
             }
 
             const auto &ops = input_endpoint_ops_for(current_schema);
@@ -922,9 +930,11 @@ namespace hgraph::detail
             const TSValueTypeMetaData &schema,
             const TSInputTargetActiveNode &node,
             bool &missing_position,
-            bool *missing_nested_position = nullptr)
+            bool *missing_nested_position = nullptr,
+            bool *crossed_link = nullptr)
         {
-            auto observed = link.target_output_at_path(schema, &node, &missing_position, missing_nested_position);
+            auto observed = link.target_output_at_path(schema, &node, &missing_position, missing_nested_position,
+                                                       crossed_link);
             if (!observed.bound() || node.observation_kind == TSInputObservationKind::Value)
             {
                 return observed;
@@ -966,6 +976,15 @@ namespace hgraph::detail
             node.scheduling_subscribed = true;
         }
 
+        [[nodiscard]] bool has_keyed_step(const TSInputTargetActiveNode &node) noexcept
+        {
+            for (const auto *step = &node; step != nullptr; step = step->parent)
+            {
+                if (step->entry_key.has_value()) { return true; }
+            }
+            return false;
+        }
+
         bool resubscribe_tree(TSInputTargetLinkStorage &link,
                               const TSValueTypeMetaData &schema,
                               TSInputTargetActiveNode &node, bool retry_missing = false,
@@ -977,8 +996,10 @@ namespace hgraph::detail
             else if (!retry_missing || !node.observed.bound())
             {
                 node.awaiting_leaf = false;
-                const auto observed =
-                    observation_at_path(link, schema, node, node.awaiting_leaf, missing_nested_position);
+                bool crossed_link = false;
+                const auto observed = observation_at_path(link, schema, node, node.awaiting_leaf,
+                                                          missing_nested_position, &crossed_link);
+                node.reads_by_key = crossed_link && has_keyed_step(node);
                 if (!node.observed.same_as(observed))
                 {
                     unsubscribe_node(node, state.scheduling_notifier);
@@ -2411,6 +2432,17 @@ namespace hgraph::detail
         active_node.observation_kind = observation_kind;
         active_node.observed = observed_handle;
         active_node.refresh_resolved();
+        // The caller projected ``observed``; walk the path once to learn
+        // whether a keyed step of it goes through a forwarding link.
+        active_node.reads_by_key = false;
+        if (has_keyed_step(active_node))
+        {
+            bool missing_position = false;
+            bool crossed_link = false;
+            static_cast<void>(target_output_at_path(*producer_output().schema(), &active_node, &missing_position,
+                                                    nullptr, &crossed_link));
+            active_node.reads_by_key = crossed_link;
+        }
         const auto *root_schema = state.target.bound() ? state.target.schema() : nullptr;
         const bool next_awaiting =
             !observed_handle.bound() && producer_output().bound() &&
@@ -2467,11 +2499,13 @@ namespace hgraph::detail
     TSOutputHandle TSInputTargetLinkStorage::target_output_at_path(const TSValueTypeMetaData &schema,
                                                                    const TSInputTargetActiveNode *node,
                                                                    bool *missing_position,
-                                                                   bool *missing_nested_position) const
+                                                                   bool *missing_nested_position,
+                                                                   bool *crossed_link) const
     {
         TSDataView current = producer_view();
         const auto *current_schema = &schema;
-        if (!project_target_path(current, current_schema, node, missing_position, missing_nested_position))
+        if (!project_target_path(current, current_schema, node, missing_position, missing_nested_position,
+                                 crossed_link))
         {
             return {};
         }
@@ -2483,9 +2517,7 @@ namespace hgraph::detail
         const TSInputTargetActiveNode *node) const
     {
         const auto *active_node = node != nullptr ? node : state_.active_root();
-        if (active_node != nullptr && active_node->locally_active &&
-            active_node->observation_kind == TSInputObservationKind::Value &&
-            active_node->observed.bound())
+        if (active_node != nullptr && active_node->trusts_observed())
         {
             return active_node->observed;
         }

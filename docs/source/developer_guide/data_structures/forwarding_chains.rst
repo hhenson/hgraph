@@ -116,9 +116,16 @@ A node is reused for a new key read at its slot when it carries no activity,
 so reading successive keys retains one node per slot, not one per key ever
 read; an active node keeps its key. ``[dict-key-scaling]`` measures the
 per-element cost of activation, retarget and first navigation, and the cost
-and retained bytes of a fresh key per retarget. A repoint of an interior
-forwarding link that the outer input does not follow is a separate gap
-(hgraph#2264). For a growing list,
+and retained bytes of a fresh key per retarget.
+
+A repoint of an interior forwarding link, one below the root, does not
+resubscribe the outer input (hgraph#2264): the path keeps its subscription on
+the previous producer, which can still wake the consumer, and the new
+producer's ticks do not. Values are not affected for a dictionary key. An
+active path that reads a key through such a link does not use its observed
+handle; every read resolves the key against the producer the link follows,
+at the cost of one path walk per read. Other active paths keep the handle.
+For a growing list,
 the link also marks the branches waiting for a position, including when
 an in-place tail flush invalidates an active position on the same producer.
 Retries are gated on root list extent growth (or tail invalidation) so
