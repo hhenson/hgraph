@@ -1540,6 +1540,49 @@ TEST_CASE("mesh_: an instance removed and requested again in one cycle is "
   }
 }
 
+TEST_CASE("mesh_: removing the last requester removes the whole on-demand "
+          "chain",
+          "[hgraph#2374]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+
+  CHECK_OUTPUT(
+      (eval_node<TopDownChainG>(
+          values<Value>(dict_delta<Int, TS<Int>>(
+                            {{6, 5}, {5, 4}, {4, 3}, {3, 2}, {2, 1}}),
+                        none, none),
+          values<Value>(set_delta<Int>({6}, {}), set_delta<Int>({}, {6}),
+                        none))),
+      values<Value>(
+          dict_delta<Int, TS<Int>>(
+              {{1, 1}, {2, 3}, {3, 6}, {4, 10}, {5, 15}, {6, 21}}),
+          dict_delta<Int, TS<Int>>({}, {1, 2, 3, 4, 5, 6}), none));
+}
+
+TEST_CASE("mesh_: the base of a removed chain survives a handover to a new "
+          "reader",
+          "[hgraph#2373][hgraph#2374]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+
+  // Reader 5 leaves and reader 6 arrives in cycle 2, reading key 1 at the base
+  // of 5's old chain. Key 1's own input ticks in cycle 3.
+  CHECK_OUTPUT(
+      (eval_node<KeyedExprG>(
+          values<Value>(dict_delta<Int, TS<Int>>(
+                            {{1, 1}, {2, 1}, {3, 1}, {4, 1}, {5, 1}, {6, 1}}),
+                        none, dict_delta<Int, TS<Int>>({{1, 100}})),
+          values<Value>(dict_delta<Int, TS<Int>>(
+                            {{5, 4}, {4, 3}, {3, 2}, {2, 1}, {6, 1}}),
+                        none, none),
+          values<Value>(set_delta<Int>({5}, {}), set_delta<Int>({6}, {5}),
+                        none))),
+      values<Value>(
+          dict_delta<Int, TS<Int>>({{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}}),
+          dict_delta<Int, TS<Int>>({{1, 1}, {6, 2}}, {2, 3, 4, 5}),
+          dict_delta<Int, TS<Int>>({{1, 100}, {6, 101}})));
+}
+
 TEST_CASE("mesh_: a user overload may select on the wired function identity") {
   using namespace hgraph;
   stdlib::register_standard_operators();
@@ -1588,5 +1631,36 @@ TEST_CASE("mesh_: a chain created on demand from its top settles in linear time"
     std::cout << "mesh_top_down_chain depth=" << depth << " run_ms=" << elapsed_ms
               << " us_per_instance=" << elapsed_ms * 1000.0 / static_cast<double>(depth)
               << '\n';
+  }
+}
+
+// As above, for the way out: removing the one requested key removes all n
+// instances in that cycle. Read the difference from the creation-only figures.
+TEST_CASE("mesh_: a chain created and removed from its top scales linearly",
+          "[.][mesh-scaling]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+  for (const Int depth : {Int{125}, Int{250}, Int{500}, Int{1000}}) {
+    MapBuilder modified{TypeRegistry::instance().scalar_type<Int>(),
+                        TypeRegistry::instance().scalar_type<Int>()};
+    for (Int key = 1; key <= depth; ++key) { modified.set_item(key, key - 1); }
+    const auto empty_delta = dict_delta<Int, TS<Int>>({});
+    BundleBuilder delta{ValuePlanFactory::instance().type_for(empty_delta.schema())};
+    delta.set("removed", Value{empty_delta.as_bundle().at("removed")});
+    delta.set("modified", modified.build());
+
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = eval_node<TopDownChainG>(
+        values<Value>(delta.build(), none),
+        values<Value>(set_delta<Int>({depth}, {}), set_delta<Int>({}, {depth})));
+    const auto elapsed_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - started)
+                                .count();
+    REQUIRE(result.size() == 2);
+    CHECK(result[1]->view().as_bundle().at("removed").as_set().size() ==
+          static_cast<std::size_t>(depth) + 1);
+    std::cout << "mesh_chain_create_and_remove depth=" << depth
+              << " run_ms=" << elapsed_ms << " us_per_instance="
+              << elapsed_ms * 1000.0 / static_cast<double>(depth) << '\n';
   }
 }

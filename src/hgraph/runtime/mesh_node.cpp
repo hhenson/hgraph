@@ -1052,19 +1052,22 @@ void process_graphs_to_remove(const NodeView &view,
                               const MeshNodeContext &context,
                               MeshNodeStorage &storage,
                               DateTime evaluation_time) {
-  if (storage.graphs_to_remove.empty()) {
-    return;
-  }
-
+  // Removing an instance can queue the ones it read, so repeat until nothing is
+  // queued: a whole chain goes in this evaluation, not one level per call. It
+  // ends because each removal takes out a live instance and queues only the keys
+  // that instance depended on.
   std::vector<Value> to_remove;
-  to_remove.swap(storage.graphs_to_remove);
-  for (const Value &k : to_remove) {
-    auto it = storage.dependents.find(k);
-    const bool has_dependents =
-        it != storage.dependents.end() && !it->second.empty();
-    if (!has_dependents &&
-        !keys_contains(view, context, k.view(), evaluation_time)) {
-      remove_instance(view, context, storage, k.view(), evaluation_time);
+  while (!storage.graphs_to_remove.empty()) {
+    to_remove.clear();
+    to_remove.swap(storage.graphs_to_remove);
+    for (const Value &k : to_remove) {
+      auto it = storage.dependents.find(k);
+      const bool has_dependents =
+          it != storage.dependents.end() && !it->second.empty();
+      if (!has_dependents &&
+          !keys_contains(view, context, k.view(), evaluation_time)) {
+        remove_instance(view, context, storage, k.view(), evaluation_time);
+      }
     }
   }
 }

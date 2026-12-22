@@ -123,3 +123,17 @@ def test_mesh_rebuilds_a_requested_instance_that_becomes_a_dependency():
         {1: 10, 2: 11},
         {1: 20, 2: 21},
     ]
+
+
+def test_mesh_removes_a_whole_dependency_chain_with_its_last_requester():
+    # hgraph#2374
+    assert hg.eval_node(
+        _linked_mesh,
+        [{key: 1 for key in range(1, 6)}, None, None],
+        [{5: 4, 4: 3, 3: 2, 2: 1}, None, None],
+        [{5}, {hg.Removed(5)}, None],
+    ) == [
+        {key: key for key in range(1, 6)},
+        {key: hg.REMOVE for key in range(1, 6)},
+        None,
+    ]
