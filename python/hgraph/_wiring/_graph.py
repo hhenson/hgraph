@@ -15,7 +15,7 @@ from ._core import (IncorrectTypeBinding, ParseError,
 from ._markers import (LOGGER, _INJECTABLE_MARKERS, _RecordableStateExpr,
                        _StateExpr, _annotation_ts_kind, _is_object_vt)
 from ._node import (_PyNode, _is_time_series_annotation,
-                    _bind_partial, _ensure_current_signature,
+                    _bind_partial, _check_port_binding, _ensure_current_signature,
                     _lift_time_series_argument, _partial_binding_plan,
                     _rewrite_variadic_callable,
                     _signature_registry_generation, _warn_deprecated,
@@ -529,7 +529,7 @@ def _graph_auto_resolve(signature, arguments, resolvers=None, requires=None,
             try:
                 scope.match(_pattern_of(param.annotation), actual_type)
             except (RuntimeError, ValueError, TypeError):
-                pass   # inconsistent bindings surface at the consuming node
+                pass   # the call's binding check refuses inconsistent bindings
             continue
         annotation_args = typing.get_args(param.annotation)
         if typing.get_origin(param.annotation) is not type or not annotation_args:
@@ -925,8 +925,15 @@ class _GraphFn:
         # edge (manifests, nested bindings). It does not change what a
         # consumer observes: a SIGNAL or ordinary input dereferences a REF
         # either way (TS-18); only a REF-declared input observes designations.
+        # The view does not convert, so a port the declaration does not accept
+        # is refused here, by the rule a node's inputs use (#2472).
+        binding_scope = _hgraph.ResolutionScope()
         for name, param in self._signature.parameters.items():
             value = bound.arguments.get(name)
+            if (isinstance(value, WiringPort)
+                    and _is_time_series_annotation(param.annotation)):
+                _check_port_binding(
+                    self.__name__, name, param.annotation, value, binding_scope)
             declared = (param.annotation.handle if isinstance(param.annotation, _TsExpr)
                         else declared_port_types.get(name))
             if (isinstance(value, WiringPort) and declared is not None

@@ -64,7 +64,12 @@ def binding_matches(annotation, port_tp, scope, pattern=None):
       matching,
     * ``tuple[E, ...]`` widens over fixed tuples of ``E``,
     * a concrete ``CompoundScalar`` annotation accepts SUBCLASS ports, which is
-      the covariance ``dispatch`` relies on.
+      the covariance ``dispatch`` relies on,
+    * a bundle that travels as references (a ``REF`` of it, or ``REF`` fields)
+      is compared by the field types a value consumer observes. The observed
+      schema of a bundle with ``REF`` fields has a generated name, which no
+      annotation can spell and which nothing here can tell from another
+      bundle's.
 
     ``scope`` is mutated by pattern matching: type variables bind into it.
     Callers that must not bind should pass a throwaway scope. ``pattern`` is
@@ -88,6 +93,11 @@ def binding_matches(annotation, port_tp, scope, pattern=None):
                 _is_object_vt(_hgraph.ts_value_vt(handle))):
             return True
         if handle.kind == _tsw_kind() and port_tp is not None and port_tp.kind == _tsw_kind():
+            return True
+        if (handle.is_tsb and port_tp is not None and _hgraph.contains_ref(port_tp) and
+                _hgraph.value_ts(port_tp).is_tsb and
+                _hgraph.ts_field_types(_hgraph.value_ts(port_tp)) ==
+                _hgraph.ts_field_types(_hgraph.value_ts(handle))):
             return True
     if pattern is None:
         try:
@@ -144,6 +154,23 @@ def _union_member_shape(members, port_tp, scope):
             return (member.handle if isinstance(member, _TsExpr)
                     else scope.resolve_ts(_pattern_of(member)))
     return None
+
+
+def _check_port_binding(owner, name, annotation, port, scope):
+    """Refuse a wired port that parameter ``name`` of ``owner`` does not
+    accept, binding type variables into ``scope``. Nodes and graphs declare
+    their inputs alike, so both are held to this one check."""
+    if isinstance(annotation, _ContextExpr):
+        return
+    port_tp = _unwrap(port).ts_type
+    members = _ts_union_members(annotation)
+    if members:
+        if _union_member_shape(members, port_tp, scope) is None:
+            raise IncorrectTypeBinding(
+                f"{owner}: '{name}' expects one of {members!r}, got {port_tp!r}")
+    elif not binding_matches(annotation, port_tp, scope):
+        raise IncorrectTypeBinding(
+            f"{owner}: '{name}' expects {annotation!r}, got {port_tp!r}")
 
 
 def _signature_registry_generation(signature):
@@ -920,24 +947,8 @@ class _PyNode:
         return getattr(self.fn, "__name__", None) or self.__name__
 
     def _check_binding(self, scope, param, value):
-        """Match the wired port against the parameter's TYPE PATTERN,
-        binding type variables into the scope. A mismatch on a concrete
-        CompoundScalar annotation accepts SUBCLASS ports (python's
-        inheritance is a py-frontend concept); anything else raises."""
-        annotation = param.annotation
-        if isinstance(annotation, _ContextExpr):
-            return
-        port_tp = _unwrap(value).ts_type
-        members = _ts_union_members(annotation)
-        if members:
-            if _union_member_shape(members, port_tp, scope) is None:
-                raise IncorrectTypeBinding(
-                    f"{self.__name__}: '{param.name}' expects one of {members!r}, got {port_tp!r}")
-            return
-        if binding_matches(annotation, port_tp, scope):
-            return
-        raise IncorrectTypeBinding(
-            f"{self.__name__}: '{param.name}' expects {annotation!r}, got {port_tp!r}")
+        """Match the wired port against the parameter's declared type."""
+        _check_port_binding(self.__name__, param.name, param.annotation, value, scope)
 
     def _apply_resolvers(self, scope, scalar_values):
         """resolvers={TYPEVAR: lambda mapping, <scalars...>: type}: bind the

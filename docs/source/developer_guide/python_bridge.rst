@@ -940,6 +940,15 @@ one (TS-18), and a port no member accepts is an ``IncorrectTypeBinding``. A
 union with a scalar member (``TS[int] | int``) stays a scalar parameter that a
 port may fill; a wired port picks its member in the same way.
 
+**A graph parameter is held to its declaration, as a node input is.**
+``_check_port_binding`` checks every port wired to a time-series parameter of a
+``@graph`` or ``@component`` by ``binding_matches``, before the graph body runs:
+``TS[int]`` refuses a ``TS[float]`` port with ``IncorrectTypeBinding``, whether
+or not a node in the body would. Type variables bind across the parameters, so
+``x: TS[SCALAR], y: TS[SCALAR]`` takes two ports of one type. A bundle that
+travels as references, whole or field by field, is compared by the field types
+a value consumer observes; a direct one also by its schema's name.
+
 **Wiring a Python node executes a per-definition plan.** ``_PyNode.__call__``
 runs once per wired node, and in a 3,000-node Python graph its own bytecode
 was the largest single cost of construction (about 11 µs per node of the
