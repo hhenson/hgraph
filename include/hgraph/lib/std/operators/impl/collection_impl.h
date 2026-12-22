@@ -70,11 +70,13 @@ namespace hgraph::stdlib
         };
 
         /** The storage each input of a ``tss_binary`` operator read at its last
-            evaluation; null while that input had no value. */
+            evaluation, null while that input had no value, and the time of
+            that evaluation. */
         struct SetSources
         {
             const void *lhs{nullptr};
             const void *rhs{nullptr};
+            DateTime    evaluated{MIN_DT};
 
             bool operator==(const SetSources &) const = default;
         };
@@ -868,8 +870,10 @@ namespace hgraph::stdlib
          * change can add a member to the result or remove one, so each changed
          * member is decided again from what the inputs hold now. The whole
          * membership is reconciled when those changes do not tell the whole
-         * story: on the first evaluation, and when an input was re-pointed,
-         * lost its value or gained one.
+         * story: on the first evaluation, when an input was re-pointed, lost
+         * its value or gained one, and when a passive input changed since the
+         * last evaluation. Such a change does not run the node, so it can be
+         * from a cycle this node never saw (hgraph#2505).
          */
         template <bool LhsOnly, bool RhsOnly, bool Both>
         struct tss_binary
@@ -899,11 +903,15 @@ namespace hgraph::stdlib
                 auto rhs_set = rhs.data_view();
 
                 const SetSources current{lhs.valid() ? lhs_set.base().data() : nullptr,
-                                         rhs.valid() ? rhs_set.base().data() : nullptr};
+                                         rhs.valid() ? rhs_set.base().data() : nullptr, out.evaluation_time()};
                 // Cleared until the output is written: a failed evaluation
                 // must not leave the next one trusting the changes alone.
                 const SetSources previous = std::exchange(sources.modify(), SetSources{});
-                const bool incremental = out.valid() && current == previous && !lhs.sampled() && !rhs.sampled();
+                const auto followed = [&](const TSSInputView &input) {
+                    return !input.sampled() && (input.active() || input.last_modified_time() <= previous.evaluated);
+                };
+                const bool incremental = out.valid() && current.lhs == previous.lhs && current.rhs == previous.rhs &&
+                                         followed(lhs) && followed(rhs);
 
                 const auto holds_from_lhs = [&](const ValueView &key) {
                     if constexpr (LhsOnly == Both) { return Both; }
@@ -1083,15 +1091,24 @@ namespace hgraph::stdlib
             is never republished. A forwarded tick
             republishes every visited value and publishes the child even when
             only its structure moved, as a reference to ``source`` would tick;
-            a derived change of source elides what is already equal. */
+            a derived change of source elides what is already equal.
+            ``followed`` is false when the node may have missed an earlier
+            change of ``source`` (it is passive): the child then takes the
+            current state before it forwards the tick (hgraph#2505). */
         inline void reconcile_tsd_child(TSDDataMutationView &mutation, const TSDOutputView &out_dict,
-                                        const ValueView &key, const TSInputView &source, bool forwarded)
+                                        const ValueView &key, const TSInputView &source, bool forwarded,
+                                        bool followed)
         {
             const TSOutputView &out = out_dict.base();
             TSOutputView child{out.output(), mutation.at(key), out.evaluation_time()};
             const bool fresh = !child.data_view().has_current_value();
             const auto scope = fresh || !forwarded ? TSCurrentReconcileScope::Full
                                                    : TSCurrentReconcileScope::Incremental;
+            if (scope == TSCurrentReconcileScope::Incremental && !followed)
+            {
+                reconcile_current_state(child, source,
+                                        TSCurrentReconcileOptions{TSCurrentReconcileScope::Full, false, true});
+            }
             reconcile_current_state(child, source, TSCurrentReconcileOptions{scope, forwarded, true});
             if (forwarded && !child.modified())
             {
@@ -1104,14 +1121,15 @@ namespace hgraph::stdlib
             A collection child forwards its own changes, not a copy of its
             whole value, which would re-tick every unchanged inner child.
             ``adopt_tsd_child`` is the DERIVED counterpart, for a child that
-            changes source without its new source ticking. */
+            changes source without its new source ticking. ``followed`` says
+            that the input which holds ``source`` is active. */
         inline void forward_tsd_child(TSDDataMutationView &mutation, const TSDOutputView &out_dict,
-                                      const ValueView &key, const TSInputView &source)
+                                      const ValueView &key, const TSInputView &source, bool followed)
         {
             if (!source.valid()) { return; }
             if (source.schema()->is_collection())
             {
-                reconcile_tsd_child(mutation, out_dict, key, source, true);
+                reconcile_tsd_child(mutation, out_dict, key, source, true, followed);
                 return;
             }
             mutation.set(key, source.value());
@@ -1126,7 +1144,7 @@ namespace hgraph::stdlib
             if (!source.valid()) { return; }
             if (source.schema()->is_collection())
             {
-                reconcile_tsd_child(mutation, out_dict, key, source, false);
+                reconcile_tsd_child(mutation, out_dict, key, source, false, true);
                 return;
             }
             copy_tsd_child_if_changed(mutation, out_dict, key, source);
@@ -1144,7 +1162,7 @@ namespace hgraph::stdlib
             moved here without ticking), one dictionary level down. */
         inline void set_nested_tsd_child(TSDDataMutationView &outer_mutation, const TSDOutputView &out,
                                          const ValueView &outer_key, const ValueView &inner_key,
-                                         const TSInputView &source, bool forwarded)
+                                         const TSInputView &source, bool forwarded, bool followed)
         {
             if (!source.valid()) { return; }
 
@@ -1152,7 +1170,7 @@ namespace hgraph::stdlib
             TSOutputView        inner{outer.output(), outer_mutation.at(outer_key), outer.evaluation_time()};
             const auto          inner_dict     = inner.as_dict();
             auto                inner_mutation = inner_dict.begin_mutation(outer.evaluation_time());
-            if (forwarded) { forward_tsd_child(inner_mutation, inner_dict, inner_key, source); }
+            if (forwarded) { forward_tsd_child(inner_mutation, inner_dict, inner_key, source, followed); }
             else { adopt_tsd_child(inner_mutation, inner_dict, inner_key, source); }
         }
 
@@ -1202,6 +1220,37 @@ namespace hgraph::stdlib
             return slot != TS_DATA_NO_CHILD_ID && !ts.slot_added(slot);
         }
 
+        /** The targets ``rekey`` recorded for sources that do not own them. A
+            source that left an active ``ts`` gave its target up in that cycle.
+            One that left a passive ``ts`` may have done so unseen, and its
+            target is still in the output: ``release`` erases those that no
+            source in ``ts`` maps to now (hgraph#2505). */
+        struct RekeyOrphans
+        {
+            std::vector<Value> targets{};
+
+            void add(const TSDInputView &ts, const ValueView &target)
+            {
+                if (!ts.active()) { targets.emplace_back(target); }
+            }
+
+            /** ``each_target(source_key, visit)`` visits the current targets of a source. */
+            template <typename EachTarget>
+            void release(TSDDataMutationView &mutation, const TSDInputView &ts, EachTarget each_target) const
+            {
+                if (targets.empty()) { return; }
+                ankerl::unordered_dense::set<Value, ValueHash, ValueEqual> live;
+                for (const ValueView &source_key : ts.keys())
+                {
+                    each_target(source_key, [&](const ValueView &target) { live.emplace(target); });
+                }
+                for (const Value &target : targets)
+                {
+                    if (!live.contains(target)) { (void)mutation.erase(target.view()); }
+                }
+            }
+        };
+
         struct rekey_tsd_scalar
         {
             static constexpr auto name = "rekey_tsd_scalar";
@@ -1216,6 +1265,12 @@ namespace hgraph::stdlib
                 auto                    out_mutation = out_dict.begin_mutation(out_dict.evaluation_time());
                 auto                    prev_mutation = prev.begin_mutation(prev.evaluation_time());
 
+                RekeyOrphans orphans;
+                const auto   drop_target = [&](const ValueView &source_key, const ValueView &target) {
+                    if (rekey_source_owns_target(ts, source_key)) { (void)out_mutation.erase(target); }
+                    else { orphans.add(ts, target); }
+                };
+
                 for (const ValueView &source_key : ts.removed_keys())
                 {
                     TSOutputView mapped_key = prev.at(source_key);
@@ -1225,10 +1280,7 @@ namespace hgraph::stdlib
                 for (const ValueView &source_key : new_keys.removed_keys())
                 {
                     TSOutputView mapped_key = prev.at(source_key);
-                    if (mapped_key.valid() && rekey_source_owns_target(ts, source_key))
-                    {
-                        (void)out_mutation.erase(mapped_key.value());
-                    }
+                    if (mapped_key.valid()) { drop_target(source_key, mapped_key.value()); }
                     (void)prev_mutation.erase(source_key);
                 }
 
@@ -1238,10 +1290,9 @@ namespace hgraph::stdlib
                 {
                     TSOutputView mapped_key = prev.at(source_key);
                     if (mapped_key.valid() &&
-                        (!new_key.valid() || !mapped_key.value().equals(new_key.base().value())) &&
-                        rekey_source_owns_target(ts, source_key))
+                        (!new_key.valid() || !mapped_key.value().equals(new_key.base().value())))
                     {
-                        (void)out_mutation.erase(mapped_key.value());
+                        drop_target(source_key, mapped_key.value());
                     }
                     if (!new_key.valid()) { (void)prev_mutation.erase(source_key); }
                 }
@@ -1261,9 +1312,14 @@ namespace hgraph::stdlib
                     TSOutputView mapped_key = prev.at(source_key);
                     if (mapped_key.valid())
                     {
-                        forward_tsd_child(out_mutation, out_dict, mapped_key.value(), source);
+                        forward_tsd_child(out_mutation, out_dict, mapped_key.value(), source, ts.active());
                     }
                 }
+
+                orphans.release(out_mutation, ts, [&](const ValueView &source_key, auto &&visit) {
+                    TSOutputView mapped_key = prev.at(source_key);
+                    if (mapped_key.valid()) { visit(mapped_key.value()); }
+                });
             }
         };
 
@@ -1790,18 +1846,27 @@ namespace hgraph::stdlib
                 auto           out_mutation  = out_dict.begin_mutation(out_dict.evaluation_time());
                 auto           prev_mutation = prev.begin_mutation(prev.evaluation_time());
 
-                const auto erase_mapped = [&](const ValueView &source_key) {
+                const auto each_mapped = [&](const ValueView &source_key, auto &&visit) {
                     TSOutputView mapped = prev.at(source_key);
                     if (!mapped.valid()) { return; }
                     auto mapped_set = mapped.data_view().as_set();
-                    for (const ValueView &new_key : mapped_set.values()) { (void)out_mutation.erase(new_key); }
+                    for (const ValueView &target : mapped_set.values()) { visit(target); }
                 };
 
-                for (const ValueView &source_key : ts.removed_keys()) { erase_mapped(source_key); }
+                RekeyOrphans orphans;
+                const auto   drop_target = [&](const ValueView &source_key, const ValueView &target) {
+                    if (rekey_source_owns_target(ts, source_key)) { (void)out_mutation.erase(target); }
+                    else { orphans.add(ts, target); }
+                };
+
+                for (const ValueView &source_key : ts.removed_keys())
+                {
+                    each_mapped(source_key, [&](const ValueView &target) { (void)out_mutation.erase(target); });
+                }
 
                 for (const ValueView &source_key : new_keys.removed_keys())
                 {
-                    if (rekey_source_owns_target(ts, source_key)) { erase_mapped(source_key); }
+                    each_mapped(source_key, [&](const ValueView &target) { drop_target(source_key, target); });
                     (void)prev_mutation.erase(source_key);
                 }
 
@@ -1811,7 +1876,7 @@ namespace hgraph::stdlib
                 {
                     if (!mapping.valid())
                     {
-                        if (rekey_source_owns_target(ts, source_key)) { erase_mapped(source_key); }
+                        each_mapped(source_key, [&](const ValueView &target) { drop_target(source_key, target); });
                         (void)prev_mutation.erase(source_key);
                         continue;
                     }
@@ -1820,15 +1885,9 @@ namespace hgraph::stdlib
                     const auto         new_set      = mapping_base.value();
                     auto               new_view     = new_set.as_set();
 
-                    TSOutputView mapped = prev.at(source_key);
-                    if (mapped.valid() && rekey_source_owns_target(ts, source_key))
-                    {
-                        auto mapped_set = mapped.data_view().as_set();
-                        for (const ValueView &old_key : mapped_set.values())
-                        {
-                            if (!new_view.contains(old_key)) { (void)out_mutation.erase(old_key); }
-                        }
-                    }
+                    each_mapped(source_key, [&](const ValueView &old_key) {
+                        if (!new_view.contains(old_key)) { drop_target(source_key, old_key); }
+                    });
                 }
 
                 const TSDInputView &source_dict = ts;
@@ -1855,9 +1914,11 @@ namespace hgraph::stdlib
                     auto mapped_set = mapped.data_view().as_set();
                     for (const ValueView &new_key : mapped_set.values())
                     {
-                        forward_tsd_child(out_mutation, out_dict, new_key, source);
+                        forward_tsd_child(out_mutation, out_dict, new_key, source, ts.active());
                     }
                 }
+
+                orphans.release(out_mutation, ts, each_mapped);
             }
         };
 
@@ -2050,7 +2111,7 @@ namespace hgraph::stdlib
                     if (partition_changed)
                     {
                         TSInputView source = static_cast<const TSDInputView &>(ts).at(source_key);
-                        set_nested_tsd_child(out_mutation, out_dict, partition_base.value(), source_key, source, false);
+                        set_nested_tsd_child(out_mutation, out_dict, partition_base.value(), source_key, source, false, true);
                     }
                 }
 
@@ -2059,7 +2120,8 @@ namespace hgraph::stdlib
                     TSOutputView partition = prev.at(source_key);
                     if (partition.valid())
                     {
-                        set_nested_tsd_child(out_mutation, out_dict, partition.value(), source_key, source, true);
+                        set_nested_tsd_child(out_mutation, out_dict, partition.value(), source_key, source, true,
+                                             ts.active());
                     }
                 }
             }
@@ -2223,7 +2285,7 @@ namespace hgraph::stdlib
 
                 for (const auto [key, child] : lhs.modified_items())
                 {
-                    if (!rhs_dict.contains(key)) { forward_tsd_child(mutation, out_dict, key, child); }
+                    if (!rhs_dict.contains(key)) { forward_tsd_child(mutation, out_dict, key, child, lhs.active()); }
                 }
                 for (const ValueView &key : rhs.removed_keys())
                 {
@@ -2275,7 +2337,7 @@ namespace hgraph::stdlib
 
                 for (const auto [key, child] : lhs.modified_items())
                 {
-                    if (rhs_dict.contains(key)) { forward_tsd_child(mutation, out_dict, key, child); }
+                    if (rhs_dict.contains(key)) { forward_tsd_child(mutation, out_dict, key, child, lhs.active()); }
                 }
                 for (const ValueView &key : rhs.added_keys())
                 {
@@ -2323,13 +2385,13 @@ namespace hgraph::stdlib
                 // most recently, lhs on a same-cycle tie (runtime spec OP-5).
                 for (const auto [key, child] : lhs.modified_items())
                 {
-                    forward_tsd_child(mutation, out_dict, key, child);
+                    forward_tsd_child(mutation, out_dict, key, child, lhs.active());
                 }
                 for (const auto [key, child] : rhs.modified_items())
                 {
                     if (!tsd_key_has_modified_valid_child(lhs_dict, key))
                     {
-                        forward_tsd_child(mutation, out_dict, key, child);
+                        forward_tsd_child(mutation, out_dict, key, child, rhs.active());
                     }
                 }
                 for (const ValueView &key : lhs.removed_keys())
@@ -2381,11 +2443,11 @@ namespace hgraph::stdlib
                 // ticks is forwarded, equal value or not (parity #1040).
                 for (const auto [key, child] : lhs.modified_items())
                 {
-                    if (!rhs_dict.contains(key)) { forward_tsd_child(mutation, out_dict, key, child); }
+                    if (!rhs_dict.contains(key)) { forward_tsd_child(mutation, out_dict, key, child, lhs.active()); }
                 }
                 for (const auto [key, child] : rhs.modified_items())
                 {
-                    if (!lhs_dict.contains(key)) { forward_tsd_child(mutation, out_dict, key, child); }
+                    if (!lhs_dict.contains(key)) { forward_tsd_child(mutation, out_dict, key, child, rhs.active()); }
                 }
                 for (const ValueView &key : lhs.removed_keys())
                 {

@@ -2221,6 +2221,18 @@ namespace
         }
     };
 
+    template <typename Operator, bool PassiveLhs, typename T = Int>
+    struct PassiveSetGraph
+    {
+        static constexpr auto name = "passive_set_graph";
+
+        static Port<TSS<T>> compose(Wiring &w, Port<TSS<T>> lhs, Port<TSS<T>> rhs)
+        {
+            if constexpr (PassiveLhs) { return wire<Operator>(w, passive(lhs), rhs).template as<TSS<T>>(); }
+            else { return wire<Operator>(w, lhs, passive(rhs)).template as<TSS<T>>(); }
+        }
+    };
+
     // The members a set operator reads in a last cycle that applies the given
     // changes to two sets of ``size`` members that share half of them: a run
     // with that cycle, less a run in which nothing ticks. ``none`` is no change.
@@ -6300,6 +6312,61 @@ TEST_CASE("std operators: set intersection and differences follow a re-pointed s
     CHECK_OUTPUT(eval_node<SelectedSetGraph<stdlib::symmetric_difference_>>(first, a, b, other),
                  values<Value>(set({1, 2, 3, 9}), set({}, {3}), set({3, 7, 8}, {1}), set({}, {7, 9}), set({9}, {8}),
                                none, set({4}, {3, 9}), set({6}, {2})));
+}
+
+// hgraph#2505: a passive input does not run the node, so its changes of an
+// earlier cycle are in no delta that the node reads.
+TEST_CASE("std operators: set operators see what a passive input did between evaluations")
+{
+    stdlib::register_standard_operators();
+    const auto set = [](std::vector<Int> added, std::vector<Int> removed = {}) {
+        return set_delta<Int>(std::move(added), std::move(removed));
+    };
+    // The active set runs the node in cycles 1, 3 and 4. The passive one adds 4
+    // and 1 and removes 5 unseen, then changes together with the active one.
+    const auto active = values<Value>(set({1, 5}), none, set({3}), set({6}));
+    const auto quiet  = values<Value>(set({2, 5}), set({4, 1}, {5}), none, set({7}, {2}));
+
+    const auto either = [&](auto lhs_passive, auto rhs_passive, const auto &expected) {
+        CHECK_OUTPUT(lhs_passive(quiet, active), expected);
+        CHECK_OUTPUT(rhs_passive(active, quiet), expected);
+    };
+#define HGRAPH_PASSIVE_SET(OPERATOR, PASSIVE_LHS)                                                                      \
+    [](const auto &x, const auto &y) { return eval_node<PassiveSetGraph<OPERATOR, PASSIVE_LHS>>(x, y); }
+
+    const auto joined = values<Value>(set({1, 2, 5}), none, set({3, 4}), set({6, 7}, {2}));
+    either(HGRAPH_PASSIVE_SET(stdlib::union_, true), HGRAPH_PASSIVE_SET(stdlib::union_, false), joined);
+    either(HGRAPH_PASSIVE_SET(stdlib::merge, true), HGRAPH_PASSIVE_SET(stdlib::merge, false), joined);
+    either(HGRAPH_PASSIVE_SET(stdlib::intersection_, true), HGRAPH_PASSIVE_SET(stdlib::intersection_, false),
+           values<Value>(set({5}), none, set({1}, {5}), none));
+    either(HGRAPH_PASSIVE_SET(stdlib::symmetric_difference_, true),
+           HGRAPH_PASSIVE_SET(stdlib::symmetric_difference_, false),
+           values<Value>(set({1, 2}), none, set({3, 4, 5}, {1}), set({6, 7}, {2})));
+    CHECK_OUTPUT((eval_node<PassiveSetGraph<stdlib::difference_, false>>(active, quiet)),
+                 values<Value>(set({1}), none, set({3, 5}, {1}), set({6})));
+    CHECK_OUTPUT((eval_node<PassiveSetGraph<stdlib::difference_, true>>(quiet, active)),
+                 values<Value>(set({2}), none, set({4}), set({7}, {2})));
+#undef HGRAPH_PASSIVE_SET
+}
+
+// A passive input that stood still since the last evaluation costs nothing.
+TEST_CASE("std operators: a set operator does not read an unchanged passive input in full")
+{
+    stdlib::register_standard_operators();
+    static_cast<void>(TypeRegistry::instance().register_scalar<CountedMember>("tests.CountedMember"));
+
+    const auto check = [](auto evaluate) {
+        const auto added = [](std::int64_t) { return set_delta<CountedMember>(counted(-1), {}); };
+        const std::size_t small = member_reads(evaluate, 1'000, added(1'000), std::nullopt);
+        CHECK(small > 0);
+        CHECK(member_reads(evaluate, 100'000, added(100'000), std::nullopt) == small);
+    };
+    check([](const auto &x, const auto &y) {
+        return eval_node<PassiveSetGraph<stdlib::union_, false, CountedMember>>(x, y);
+    });
+    check([](const auto &x, const auto &y) {
+        return eval_node<PassiveSetGraph<stdlib::difference_, false, CountedMember>>(x, y);
+    });
 }
 
 // difference does not run while an input has no value, so it does not see what

@@ -776,6 +776,57 @@ TEST_CASE("collections: rekey leaves a target alone when a source that gave it u
     CHECK_OUTPUT(by_set(returns, set_change), returned);
 }
 
+namespace
+{
+    template <typename Source, typename Keys, typename Target>
+    struct RekeyPassiveSourceGraph
+    {
+        static constexpr auto name = "rekey_passive_source_graph";
+
+        static hgraph::Port<Target> compose(hgraph::Wiring &w, hgraph::Port<Source> ts, hgraph::Port<Keys> keys)
+        {
+            return hgraph::wire<hgraph::stdlib::rekey>(w, hgraph::passive(ts), keys).template as<Target>();
+        }
+    };
+}  // namespace
+
+// hgraph#2505: a source that leaves a passive ts does so unseen, so its target
+// is still in the output when its mapping leaves or changes.
+TEST_CASE("collections: rekey drops the target of a source that left a passive input unseen")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    using Source = TSD<Int, TS<Int>>;
+    using Target = TSD<Str, TS<Int>>;
+    using Keys   = TSD<Int, TS<Str>>;
+    using Sets   = TSD<Int, TSS<Str>>;
+
+    const auto source = values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 20}}), dict_delta<Int, TS<Int>>({}, {1}), none);
+    const auto first  = dict_delta<Str, TS<Int>>({{"x"s, 10}, {"y"s, 20}});
+    const auto by_key = [&](Value change) {
+        return eval_node<RekeyPassiveSourceGraph<Source, Keys, Target>>(
+            source, values<Value>(dict_delta<Int, TS<Str>>({{1, "x"s}, {2, "y"s}}), none, std::move(change)));
+    };
+    const auto by_set = [&](Value change) {
+        return eval_node<RekeyPassiveSourceGraph<Source, Sets, Target>>(
+            source, values<Value>(dict_delta<Int, TSS<Str>>({{1, set_delta<Str>({"x"s}, {})}, {2, set_delta<Str>({"y"s}, {})}}),
+                                  none, std::move(change)));
+    };
+    const auto dropped = values<Value>(first, none, dict_delta<Str, TS<Int>>({}, {"x"s}));
+    CHECK_OUTPUT(by_key(dict_delta<Int, TS<Str>>({}, {1})), dropped);
+    CHECK_OUTPUT(by_key(dict_delta<Int, TS<Str>>({{1, "z"s}})), dropped);
+    CHECK_OUTPUT(by_set(dict_delta<Int, TSS<Str>>({}, {1})), dropped);
+    CHECK_OUTPUT(by_set(dict_delta<Int, TSS<Str>>({{1, set_delta<Str>({"z"s}, {"x"s})}})), dropped);
+
+    // Source 2 takes the target in the same cycle: it stays.
+    const auto taken = values<Value>(first, none, dict_delta<Str, TS<Int>>({{"x"s, 20}}, {"y"s}));
+    CHECK_OUTPUT(by_key(dict_delta<Int, TS<Str>>({{1, "z"s}, {2, "x"s}})), taken);
+    CHECK_OUTPUT(by_set(dict_delta<Int, TSS<Str>>(
+                     {{1, set_delta<Str>({"z"s}, {"x"s})}, {2, set_delta<Str>({"x"s}, {"y"s})}})),
+                 taken);
+}
+
 TEST_CASE("collections: rekey swaps targets that hold dictionaries")
 {
     using namespace hgraph;
