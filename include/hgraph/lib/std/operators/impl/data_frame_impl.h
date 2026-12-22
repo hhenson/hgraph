@@ -138,7 +138,7 @@ namespace hgraph::stdlib
         void eval_group_by(const GroupByPlan &plan, const TSInputView &ts, const TSOutputView &out);
 
         [[nodiscard]] Frame sort_frame(const Frame &frame, std::string_view by, bool descending);
-        [[nodiscard]] Frame concat_frames(const Frame &lhs, const Frame &rhs);
+        [[nodiscard]] Frame concat_frames(const Frame &lhs, const Frame &rhs, const ValueTypeMetaData *row);
         [[nodiscard]] const ValueTypeMetaData *resolve_join_row(
             const TSValueTypeMetaData *lhs, const TSValueTypeMetaData *rhs,
             const ValueView &on, std::string_view how, std::string_view suffix);
@@ -535,7 +535,7 @@ namespace hgraph::stdlib
         }
     };
 
-    /** Arrow-native zero-copy row concatenation for schema-identical frames. */
+    /** Arrow-native row concatenation; zero-copy when the Arrow types agree. */
     struct concat_frame_impl
     {
         static constexpr auto name = "concat_frame";
@@ -544,7 +544,8 @@ namespace hgraph::stdlib
                          In<"ts2", TS<FrameOf<ScalarVar<"R">>>> ts2,
                          Out<TS<FrameOf<ScalarVar<"R">>>> out)
         {
-            out.set(data_frame_detail::concat_frames(ts1.value(), ts2.value()));
+            out.set(data_frame_detail::concat_frames(
+                ts1.value(), ts2.value(), ts1.base().schema()->value_schema->element_type));
         }
     };
 
@@ -790,7 +791,8 @@ namespace hgraph::stdlib
                          In<"ts2", TS<FrameOf<ScalarVar<"R">, ScalarVar<"M">>>> ts2,
                          Out<TS<FrameOf<ScalarVar<"R">, ScalarVar<"M">>>> out)
         {
-            out.set(data_frame_detail::concat_frames(ts1.value(), ts2.value()));
+            out.set(data_frame_detail::concat_frames(
+                ts1.value(), ts2.value(), ts1.base().schema()->value_schema->element_type));
         }
     };
 

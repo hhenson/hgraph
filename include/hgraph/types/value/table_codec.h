@@ -311,6 +311,15 @@ namespace hgraph
     /** Rename columns per (from, to) pairs (convert frame->frame mapping). */
     [[nodiscard]] HGRAPH_EXPORT Frame frame_rename_columns(
         const Frame &frame, std::span<const std::pair<std::string, std::string>> renames);
+
+    /**
+     * ``frame`` as the fields of ``row``, in order, each in the Arrow type
+     * this codec writes for it. It accepts the types the cell readers accept
+     * and throws for any other, for a missing column, and for a value that
+     * does not fit. A column already in that type is not copied.
+     */
+    [[nodiscard]] HGRAPH_EXPORT Frame frame_in_codec_types(const Frame &frame,
+                                                           const ValueTypeMetaData *row);
 }  // namespace hgraph
 
 #endif  // HGRAPH_TYPES_VALUE_TABLE_CODEC_H

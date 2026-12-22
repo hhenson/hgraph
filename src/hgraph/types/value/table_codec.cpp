@@ -1687,6 +1687,41 @@ namespace hgraph
         return Frame{*renamed};
     }
 
+    Frame frame_in_codec_types(const Frame &frame, const ValueTypeMetaData *row)
+    {
+        if (!frame.has_value()) { throw std::invalid_argument("table codec: cannot read an empty frame"); }
+        const arrow::Schema &schema = *frame.table->schema();
+        arrow::FieldVector   fields;
+        arrow::ChunkedArrayVector columns;
+        fields.reserve(row->field_count);
+        columns.reserve(row->field_count);
+        for (std::size_t i = 0; i < row->field_count; ++i)
+        {
+            const auto       *leaf = row->fields[i].type;
+            const std::string name{row->fields[i].name != nullptr ? row->fields[i].name : ""};
+            auto              column = frame.table->GetColumnByName(name);
+            if (column == nullptr)
+            {
+                throw std::invalid_argument(fmt::format("table codec: frame is missing column '{}'", name));
+            }
+            const auto source = fmt::format("column '{}'", name);
+            if (column->num_chunks() == 0) { validate_data_type(column->type(), leaf, source); }
+            else { validate_versioned_array_type(*column->chunk(0), leaf, schema, source); }
+
+            auto type = leaf_ops_for(leaf).type;
+            if (!column->type()->Equals(*type))
+            {
+                auto cast = arrow::compute::Cast(arrow::Datum{column}, type);
+                if (!cast.ok()) { fail_status(cast.status(), "cast column"); }
+                column = cast->chunked_array();
+            }
+            fields.push_back(arrow::field(name, std::move(type)));
+            columns.push_back(std::move(column));
+        }
+        return Frame{arrow::Table::Make(arrow::schema(std::move(fields), schema.metadata()),
+                                        std::move(columns), frame.table->num_rows())};
+    }
+
     Value read_row(const TableConverter &converter, const Frame &frame, std::int64_t row)
     {
         if (!frame.has_value()) { throw std::invalid_argument("table codec: cannot read from an empty frame"); }

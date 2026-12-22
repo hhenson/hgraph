@@ -8,6 +8,7 @@
 #include <hgraph/types/value/value_builder.h>
 
 #include <arrow/api.h>
+#include <arrow/compute/api.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -15,6 +16,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -28,6 +30,8 @@ namespace
     using Row = Bundle<"tests.data_frame::Row", Field<"a", Int>, Field<"b", Int>>;
     using StringViewRow = Bundle<"tests.data_frame::StringViewRow",
                                  Field<"name", Str>, Field<"rank", Int>>;
+    using KeyedStringViewRow = Bundle<"tests.data_frame::KeyedStringViewRow",
+                                      Field<"name", Str>, Field<"rank", Int>, Field<"key", Str>>;
     using FixedRows = Tuple<Row, Row>;
     using MixedFixedRows = Tuple<Row, Int>;
     using FrameMetaDetails = Bundle<"tests.data_frame::FrameMetaDetails",
@@ -249,6 +253,15 @@ namespace
         return Series{std::move(array)};
     }
 
+    [[nodiscard]] std::shared_ptr<arrow::Array> string_array(const std::vector<std::string> &values)
+    {
+        arrow::StringBuilder builder;
+        require_arrow(builder.AppendValues(values));
+        std::shared_ptr<arrow::Array> array;
+        require_arrow(builder.Finish(&array));
+        return array;
+    }
+
     [[nodiscard]] Frame temporal_frame(
         const std::shared_ptr<arrow::DataType> &type,
         std::vector<std::int64_t> timestamps, std::vector<std::int64_t> values,
@@ -455,6 +468,39 @@ namespace
                                               Port<TS<FrameOf<Row>>> rhs)
         {
             return wire<stdlib::concat>(w, lhs, rhs).as<TS<FrameOf<Row>>>();
+        }
+    };
+
+    struct ConcatNamedFrameGraph
+    {
+        static constexpr auto name = "concat_named_frame_graph";
+
+        static Port<TS<FrameOf<StringViewRow>>> compose(
+            Wiring &w, Port<TS<FrameOf<StringViewRow>>> lhs, Port<TS<FrameOf<StringViewRow>>> rhs)
+        {
+            return wire<stdlib::concat>(w, lhs, rhs).as<TS<FrameOf<StringViewRow>>>();
+        }
+    };
+
+    struct UngroupNamedFrameGraph
+    {
+        static constexpr auto name = "ungroup_named_frame_graph";
+
+        static Port<TS<FrameOf<StringViewRow>>> compose(
+            Wiring &w, Port<TSD<Str, TS<FrameOf<StringViewRow>>>> ts)
+        {
+            return wire<stdlib::data_frame::ungroup>(w, ts).as<TS<FrameOf<StringViewRow>>>();
+        }
+    };
+
+    struct UngroupNamedKeyedFrameGraph
+    {
+        static constexpr auto name = "ungroup_named_keyed_frame_graph";
+
+        static Port<TS<FrameOf<KeyedStringViewRow>>> compose(
+            Wiring &w, Port<TSD<Str, TS<FrameOf<StringViewRow>>>> ts)
+        {
+            return wire<stdlib::data_frame::ungroup_with_keys, TS<FrameOf<KeyedStringViewRow>>>(w, ts, Str{"key"});
         }
     };
 
@@ -951,17 +997,18 @@ TEST_CASE("data frame operators: Arrow schema metadata survives row-preserving o
     CHECK(frame_metadata_equal(*result[0], input));
     CHECK(result[0]->table->Equals(*frame({1, 2}, {10, 20}).table));
 
+    const auto *row_meta = scalar_descriptor<Row>::value_meta();
     const Frame same_revision = metadata_frame({3}, {30}, 7);
-    const Frame combined = stdlib::data_frame_detail::concat_frames(input, same_revision);
+    const Frame combined = stdlib::data_frame_detail::concat_frames(input, same_revision, row_meta);
     CHECK(frame_metadata_equal(combined, input));
     CHECK(frame_rows(combined) == 3);
     const Frame markerless_combined =
-        stdlib::data_frame_detail::concat_frames(markerless, same_revision);
+        stdlib::data_frame_detail::concat_frames(markerless, same_revision, row_meta);
     CHECK(frame_metadata_equal(markerless_combined, input));
     CHECK(frame_rows(markerless_combined) == 3);
 
     const Frame other_revision = metadata_frame({3}, {30}, 8);
-    CHECK_THROWS_AS(stdlib::data_frame_detail::concat_frames(input, other_revision),
+    CHECK_THROWS_AS(stdlib::data_frame_detail::concat_frames(input, other_revision, row_meta),
                     std::invalid_argument);
     const Frame stripped = without_frame_metadata(input);
     CHECK_FALSE(stripped.has_metadata());
@@ -980,6 +1027,79 @@ TEST_CASE("data frame operators: concat appends rows through the native wiring p
     REQUIRE(result.size() == 1);
     REQUIRE(result[0].has_value());
     CHECK(equals(*result[0], expected));
+}
+
+TEST_CASE("data frame operators: concat and ungroup join frames of one row schema (hgraph#2363)")
+{
+    stdlib::register_standard_operators();
+    const auto cast_frame = [](const Frame &source, int column, const std::shared_ptr<arrow::DataType> &type) {
+        auto cast = arrow::compute::Cast(arrow::Datum{source.table->column(column)}, type);
+        require_arrow(cast.status());
+        auto table = source.table->SetColumn(
+            column, arrow::field(source.table->field(column)->name(), type), cast->chunked_array());
+        require_arrow(table.status());
+        return Frame{*table};
+    };
+    const Frame first  = string_view_frame({"x", "y"}, {1, 2});
+    const Frame utf8   = cast_frame(first, 0, arrow::utf8());
+    const Frame narrow = cast_frame(utf8, 1, arrow::int32());
+    const Frame large  = cast_frame(utf8, 0, arrow::large_utf8());
+    const auto  swapped = utf8.table->SelectColumns({1, 0});
+    require_arrow(swapped.status());
+    const auto extra = utf8.table->AddColumn(0, arrow::field("extra", arrow::int64()), utf8.table->column(1));
+    require_arrow(extra.status());
+    const auto required = utf8.table->SetColumn(
+        1, arrow::field("rank", arrow::int64(), /*nullable=*/false), utf8.table->column(1));
+    require_arrow(required.status());
+
+    const auto doubled = arrow::ConcatenateTables({utf8.table, utf8.table});
+    require_arrow(doubled.status());
+    const auto keyed_expected = (*doubled)->AddColumn(
+        2, arrow::field("key", arrow::utf8()),
+        std::make_shared<arrow::ChunkedArray>(string_array({"one", "one", "two", "two"})));
+    require_arrow(keyed_expected.status());
+
+    for (const Frame &second : {utf8, first, large, narrow, Frame{*swapped}, Frame{*extra}, Frame{*required}})
+    {
+        CAPTURE(second.table->schema()->ToString());
+        const auto joined = eval_node<ConcatNamedFrameGraph>(values<Frame>(utf8), values<Frame>(second));
+        REQUIRE(joined.size() == 1);
+        REQUIRE(joined[0].has_value());
+        CHECK(joined[0]->table->Equals(**doubled));
+
+        const auto input = values<Value>(dict_delta<Str, TS<FrameOf<StringViewRow>>>(
+            {{Str{"one"}, utf8}, {Str{"two"}, second}}));
+        const auto plain = eval_node<UngroupNamedFrameGraph>(input);
+        REQUIRE(plain.size() == 1);
+        REQUIRE(plain[0].has_value());
+        CHECK(plain[0]->table->Equals(**doubled));
+        const auto keyed = eval_node<UngroupNamedKeyedFrameGraph>(input);
+        REQUIRE(keyed.size() == 1);
+        REQUIRE(keyed[0].has_value());
+        CHECK(keyed[0]->table->Equals(**keyed_expected));
+    }
+
+    // Frames that agree keep their types and their buffers.
+    const auto *row  = scalar_descriptor<StringViewRow>::value_meta();
+    const auto  kept = stdlib::data_frame_detail::concat_frames(large, large, row);
+    CHECK(kept.table->column(0)->chunk(1) == large.table->column(0)->chunk(0));
+    // Only the column that differs is cast.
+    const auto mixed = stdlib::data_frame_detail::concat_frames(utf8, large, row);
+    CHECK(mixed.table->column(0)->chunk(0) == utf8.table->column(0)->chunk(0));
+    CHECK(mixed.table->column(1)->chunk(1) == large.table->column(1)->chunk(0));
+
+    // A value that does not fit, and a type the codec does not read, are errors.
+    arrow::UInt64Builder builder;
+    require_arrow(builder.Append(std::numeric_limits<std::uint64_t>::max()));
+    std::shared_ptr<arrow::Array> too_big;
+    require_arrow(builder.Finish(&too_big));
+    const auto one_row = utf8.table->Slice(0, 1);
+    const auto overflow = one_row->SetColumn(1, arrow::field("rank", arrow::uint64()),
+                                             std::make_shared<arrow::ChunkedArray>(too_big));
+    require_arrow(overflow.status());
+    CHECK_THROWS(stdlib::data_frame_detail::concat_frames(utf8, Frame{*overflow}, row));
+    CHECK_THROWS_AS(stdlib::data_frame_detail::concat_frames(utf8, cast_frame(utf8, 1, arrow::utf8()), row),
+                    std::invalid_argument);
 }
 
 TEST_CASE("data frame operators: group_by publishes groups and removed keys natively")

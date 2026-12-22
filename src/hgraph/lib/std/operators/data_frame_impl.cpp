@@ -1144,7 +1144,13 @@ namespace hgraph::stdlib
             return Frame{arrow::Table::Make(frame.table->schema(), std::move(columns))};
         }
 
-        Frame concat_frames(const Frame &lhs, const Frame &rhs)
+        namespace
+        {
+            [[nodiscard]] Frame concatenate_rows(std::vector<std::shared_ptr<arrow::Table>> tables,
+                                                 const ValueTypeMetaData *row, std::string_view what);
+        }
+
+        Frame concat_frames(const Frame &lhs, const Frame &rhs, const ValueTypeMetaData *row)
         {
             if (!lhs.has_value()) { return rhs; }
             if (!rhs.has_value()) { return lhs; }
@@ -1153,13 +1159,7 @@ namespace hgraph::stdlib
                 throw std::invalid_argument("concat: frame metadata must be equal");
             }
 
-            auto result = arrow::ConcatenateTables({lhs.table, rhs.table});
-            if (!result.ok())
-            {
-                throw std::runtime_error("concat: arrow concatenate failed: " + result.status().ToString());
-            }
-            return Frame{(*result)->ReplaceSchemaMetadata(
-                lhs.table->schema()->metadata())};
+            return concatenate_rows({lhs.table, rhs.table}, row, "concat");
         }
 
         namespace
@@ -1680,6 +1680,30 @@ namespace hgraph::stdlib
                 }
                 return std::move(*projected);
             }
+
+            /** The rows of ``tables`` in turn, as the columns of ``row``. Tables
+                that agree on their Arrow types keep them and share their
+                buffers; otherwise each column takes the codec's type. The
+                first table's schema metadata is kept. */
+            [[nodiscard]] Frame concatenate_rows(std::vector<std::shared_ptr<arrow::Table>> tables,
+                                                 const ValueTypeMetaData *row, std::string_view what)
+            {
+                for (auto &table : tables) { table = project_columns(table, row, what); }
+                const auto &first = *tables.front()->schema();
+                if (!std::ranges::all_of(tables, [&](const auto &table) {
+                        return table->schema()->Equals(first, /*check_metadata=*/false);
+                    }))
+                {
+                    for (auto &table : tables) { table = frame_in_codec_types(Frame{table}, row).table; }
+                }
+                auto result = arrow::ConcatenateTables(tables);
+                if (!result.ok())
+                {
+                    throw std::runtime_error(std::string{what} + ": Arrow concatenate failed: " +
+                                             result.status().ToString());
+                }
+                return Frame{std::move(*result)};
+            }
         }  // namespace
 
         const ValueTypeMetaData *resolve_ungroup_row(const TSValueTypeMetaData *ts,
@@ -1744,16 +1768,10 @@ namespace hgraph::stdlib
                     table = append_key_columns(std::move(table), key, ts.schema()->key_type(),
                                                names);
                 }
-                tables.push_back(project_columns(table, output_row, "ungroup"));
+                tables.push_back(std::move(table));
             }
             if (tables.empty()) { return {}; }
-            auto result = arrow::ConcatenateTables(tables);
-            if (!result.ok())
-            {
-                throw std::runtime_error(
-                    "ungroup: Arrow concatenate failed: " + result.status().ToString());
-            }
-            return Frame{std::move(*result)};
+            return concatenate_rows(std::move(tables), output_row, "ungroup");
         }
 
         Frame ungroup_items(TSInputView &ts, const ValueTypeMetaData *output_row)
