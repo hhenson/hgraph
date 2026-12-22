@@ -346,8 +346,7 @@ Arithmetic
      - ``Int / Int``; ``Float / Float``; ``Int / Float``; ``Float / Int``;
        ``TimeDelta / TimeDelta``
      - ``Float``
-     - Numeric overloads have an optional ``DivideByZero`` scalar policy. Duration
-       division does not currently take that policy.
+     - Optional ``DivideByZero`` scalar policy.
    * - ``floordiv_`` / ``floordiv(lhs, rhs)``
      - ``Int // Int``; ``Float // Float``; ``Int // Float``; ``Float // Int``
      - ``Int`` for ``Int // Int``; otherwise ``Float``
@@ -385,7 +384,7 @@ Arithmetic
 
 ``DivideByZero`` policies are wiring-time scalar arguments. The two-argument form of
 ``div_`` / ``floordiv_`` / ``mod_`` / ``pow_`` defaults to ``DivideByZero::Error``; the
-three-argument form accepts a policy value. Numeric ``div_`` accepts all policies
+three-argument form accepts a policy value. ``div_`` accepts all policies
 (``Error``, ``Nan``, ``Inf``, ``NoTick``, ``Zero``, ``One``). ``floordiv_`` accepts the
 same policies for float/mixed numeric overloads; ``Int // Int`` accepts ``Error``,
 ``NoTick``, ``Zero`` and ``One``. ``mod_`` accepts ``Nan`` / ``Inf`` / ``NoTick`` for

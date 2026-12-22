@@ -345,10 +345,20 @@ namespace hgraph::stdlib
     /** ``TimeDelta / TimeDelta -> Float`` — the ratio of two durations. */
     struct div_timedeltas
     {
-        static void eval(In<"lhs", TS<TimeDelta>> lhs, In<"rhs", TS<TimeDelta>> rhs,
-                         Out<TS<Float>> out)
+        static auto defaults()
         {
-            out.set(static_cast<Float>(lhs.value().count()) / static_cast<Float>(rhs.value().count()));
+            return std::tuple{arg<"divide_by_zero">(DivideByZero::Error)};
+        }
+
+        static void eval(In<"lhs", TS<TimeDelta>> lhs, In<"rhs", TS<TimeDelta>> rhs,
+                         Scalar<"divide_by_zero", DivideByZero> on_zero, Out<TS<Float>> out)
+        {
+            if (const std::optional<Float> result =
+                    divide_with_policy(static_cast<Float>(lhs.value().count()),
+                                       static_cast<Float>(rhs.value().count()), on_zero.value()))
+            {
+                out.set(*result);
+            }
         }
     };
 

@@ -1673,7 +1673,7 @@ Accepted native overloads
    div_(lhs: TIME_SERIES_TYPE, rhs: TIME_SERIES_TYPE_1) -> OUT
    div_(lhs: TS[timedelta], rhs: TS[int]) -> TS[timedelta]
    div_(lhs: TS[timedelta], rhs: TS[float]) -> TS[timedelta]
-   div_(lhs: TS[timedelta], rhs: TS[timedelta]) -> TS[float]
+   div_(lhs: TS[timedelta], rhs: TS[timedelta], divide_by_zero: DivideByZero = ...) -> TS[float]
 
 .. _python-operator-divmod_:
 

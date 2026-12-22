@@ -6150,6 +6150,33 @@ TEST_CASE("std operators: div_ without a policy defaults to Error and raises on 
     REQUIRE_THROWS(eval_node<stdlib::div_>(values<Int>(1), values<Int>(0)));
 }
 
+TEST_CASE("std operators: div_ of two timedeltas applies the divide-by-zero policy")
+{
+    using DBZ = stdlib::DivideByZero;
+    stdlib::register_standard_operators();
+
+    const Float inf  = std::numeric_limits<Float>::infinity();
+    const auto  lhs  = values<TimeDelta>(microseconds{1}, microseconds{1}, microseconds{0});
+    const auto  rhs  = values<TimeDelta>(microseconds{2}, microseconds{0}, microseconds{0});
+
+    CHECK_OUTPUT(eval_node<stdlib::div_>(values<TimeDelta>(microseconds{3}), values<TimeDelta>(microseconds{2})),
+                 values<Float>(1.5));
+    CHECK_THROWS(eval_node<stdlib::div_>(values<TimeDelta>(microseconds{1}), values<TimeDelta>(microseconds{0})));
+    CHECK_THROWS(eval_node<stdlib::div_>(values<TimeDelta>(microseconds{0}), values<TimeDelta>(microseconds{0})));
+    CHECK_THROWS(eval_node<stdlib::div_>(lhs, rhs, DBZ::Error));
+
+    CHECK_OUTPUT(eval_node<stdlib::div_>(lhs, rhs, DBZ::Inf), values<Float>(0.5, inf, inf));
+    CHECK_OUTPUT(eval_node<stdlib::div_>(lhs, rhs, DBZ::Zero), values<Float>(0.5, 0.0, 0.0));
+    CHECK_OUTPUT(eval_node<stdlib::div_>(lhs, rhs, DBZ::One), values<Float>(0.5, 1.0, 1.0));
+    CHECK_OUTPUT(eval_node<stdlib::div_>(lhs, rhs, DBZ::NoTick), values<Float>(0.5, none, none));
+
+    const auto nan = eval_node<stdlib::div_>(lhs, rhs, DBZ::Nan);
+    REQUIRE(nan.size() == 3);
+    REQUIRE((nan[1].has_value() && nan[2].has_value()));
+    CHECK(std::isnan(nan[1]->view().checked_as<Float>()));
+    CHECK(std::isnan(nan[2]->view().checked_as<Float>()));
+}
+
 TEST_CASE("std operators: request_id uses the native service identifier allocator")
 {
     stdlib::register_standard_operators();

@@ -1492,7 +1492,7 @@ class _div__Operator(_Protocol):
     - ``div_(lhs: TIME_SERIES_TYPE, rhs: TIME_SERIES_TYPE_1) -> OUT``
     - ``div_(lhs: TS[timedelta], rhs: TS[int]) -> TS[timedelta]``
     - ``div_(lhs: TS[timedelta], rhs: TS[float]) -> TS[timedelta]``
-    - ``div_(lhs: TS[timedelta], rhs: TS[timedelta]) -> TS[float]``
+    - ``div_(lhs: TS[timedelta], rhs: TS[timedelta], divide_by_zero: DivideByZero = ...) -> TS[float]``
 
     Time-series parameters accept wiring ports and compatible plain
     values that can be lifted to constant sources. Generic names use
@@ -1522,7 +1522,7 @@ class _div__Operator(_Protocol):
     @_overload
     def __call__(self, lhs: _WiringPort | _timedelta, rhs: _WiringPort | float) -> _WiringPort: ...
     @_overload
-    def __call__(self, lhs: _WiringPort | _timedelta, rhs: _WiringPort | _timedelta) -> _WiringPort: ...
+    def __call__(self, lhs: _WiringPort | _timedelta, rhs: _WiringPort | _timedelta, divide_by_zero: _DivideByZero = ...) -> _WiringPort: ...
     def __getitem__(self, item: _Any, /) -> _Self: ...
 
 div_: _div__Operator
