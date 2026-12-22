@@ -1,4 +1,5 @@
 #include "checkpoint_signature.h"
+#include "failed_child_graph.h"
 #include <hgraph/runtime/tsl_map_node.h>
 
 #include <hgraph/runtime/nested_graph_storage.h>
@@ -1037,11 +1038,13 @@ namespace hgraph
         return MemoryUtils::cast<TslMapNodeStorage>(storage_)->entries.block_count();
     }
 
-    GraphView TslMapNodeView::failed_child_graph() const noexcept {
+    GraphView TslMapNodeView::failed_child_graph() const {
         const auto &storage = *MemoryUtils::cast<TslMapNodeStorage>(storage_);
         if (storage.evaluating_index_plus_one == 0) { return {}; }
         const auto *entry = storage.entries.entry_at(storage.evaluating_index_plus_one - 1);
-        return entry != nullptr && entry->graph.has_value() ? entry->graph.view() : GraphView{};
+        return entry != nullptr && entry->graph.has_value()
+                   ? runtime_detail::failed_child_of(view_, entry->graph.view())
+                   : GraphView{};
     }
 
     bool TslMapNodeView::child_graphs_use_in_place_storage() const noexcept {

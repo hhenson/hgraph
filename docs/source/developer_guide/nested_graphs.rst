@@ -937,7 +937,8 @@ ordered ``reduce``, the index in the dynamic-TSL ``map_``). An exception leaves
 it set, so it names the child that raised, never a sibling that ran healthily
 at the same time. The host view's ``failed_child_graph()`` hands that graph to
 ``raising_node``, which a capture uses to report the throwing node rather than
-the host (``error_handling.rst``; hgraph#2259). The record is read only on the
+the host, once the child holds a failure mark from the current pass
+(``error_handling.rst``; hgraph#2259). The record is read only on the
 failure path and costs the nesting depth, not a scan of the host's children.
 
 ``map_`` keeps a sparse list alongside each candidate/due-now bitmap and

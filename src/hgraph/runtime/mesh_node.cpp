@@ -17,6 +17,7 @@
 
 #include "mapped_child_bindings.h"
 #include "mapped_key_source.h"
+#include "failed_child_graph.h"
 
 #include <ankerl/unordered_dense.h>
 
@@ -2154,11 +2155,13 @@ std::size_t MeshNodeView::active_count() const noexcept {
   return MemoryUtils::cast<MeshNodeStorage>(storage_)->active_count();
 }
 
-GraphView MeshNodeView::failed_child_graph() const noexcept {
+GraphView MeshNodeView::failed_child_graph() const {
   const auto &storage = *MemoryUtils::cast<MeshNodeStorage>(storage_);
   if (storage.evaluating_slot_plus_one == 0) { return {}; }
   const auto *entry = storage.entries.entry_at(storage.evaluating_slot_plus_one - 1);
-  return entry != nullptr && entry->graph.has_value() ? entry->graph.view() : GraphView{};
+  return entry != nullptr && entry->graph.has_value()
+             ? runtime_detail::failed_child_of(view_, entry->graph.view())
+             : GraphView{};
 }
 
 std::size_t MeshNodeView::child_graph_count() const noexcept {

@@ -13,6 +13,7 @@
 #include <hgraph/util/scope.h>
 
 #include "mapped_key_source.h"
+#include "failed_child_graph.h"
 #include "reduce_capture_bindings.h"
 #include "reduce_output_binding.h"
 
@@ -3141,13 +3142,15 @@ namespace hgraph
         return count;
     }
 
-    GraphView ReduceNodeView::failed_child_graph() const noexcept
+    GraphView ReduceNodeView::failed_child_graph() const
     {
         const auto &storage = *MemoryUtils::cast<ReduceNodeStorage>(storage_);
         if (storage.evaluating_combiner_plus_one == 0 ||
             storage.evaluating_combiner_plus_one > storage.combiners.size()) { return {}; }
         const auto *entry = storage.combiners[storage.evaluating_combiner_plus_one - 1];
-        return entry != nullptr && entry->graph.has_value() ? entry->graph.view() : GraphView{};
+        return entry != nullptr && entry->graph.has_value()
+                   ? runtime_detail::failed_child_of(view_, entry->graph.view())
+                   : GraphView{};
     }
 
     bool ReduceNodeView::child_graphs_use_in_place_storage() const noexcept

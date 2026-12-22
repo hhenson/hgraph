@@ -6,7 +6,13 @@
 #include <hgraph/lib/testing/record_replay.h>
 #include <hgraph/lib/testing/runtime_support.h>
 #include <hgraph/lib/std/std_operators.h>
+#include <hgraph/runtime/map_node.h>
+#include <hgraph/runtime/mesh_node.h>
 #include <hgraph/runtime/nested_bindings.h>
+#include <hgraph/runtime/nested_graph_node.h>
+#include <hgraph/runtime/ordered_reduce_node.h>
+#include <hgraph/runtime/reduce_node.h>
+#include <hgraph/runtime/tsl_map_node.h>
 #include <hgraph/types/compiled_subgraph.h>
 #include <hgraph/runtime/node_error.h>
 #include <hgraph/runtime/node_scheduler.h>
@@ -15,6 +21,7 @@
 #include <hgraph/types/subgraph_wiring.h>
 
 #include <array>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <typeindex>
@@ -1016,6 +1023,16 @@ namespace wake_2252
         // instance's context.node (name and instance identity) and its tick.
         std::vector<std::string> nodes;
         std::vector<DateTime>    node_times;
+        // The instance_identity() of each node that threw, read just before the
+        // throw, in throw order: the exact instance each diagnostic must name.
+        std::vector<std::uint64_t> thrown;
+        // Ask the keyed host above a quoting node, and the keyed hosts beside a
+        // report, whether a child has failed (hgraph#2259).
+        bool        probe{false};
+        std::size_t probed{0};          // evaluations that asked their parent host
+        std::size_t probed_failed{0};   // ... and were told a child had failed
+        std::size_t hosts_seen{0};      // keyed hosts a report looked at after the capture
+        std::size_t retired_failed{0};  // ... that still named a failed child
 
         // A legacy NodeError the outer capture published (hgraph#2253).
         struct Legacy
@@ -1042,12 +1059,65 @@ namespace wake_2252
 
     [[nodiscard]] inline Int offset_of(DateTime when) { return (when - MIN_ST) / MIN_TD; }
 
+    // The failed child graph a keyed host reports, for each host kind covered.
+    [[nodiscard]] inline bool is_keyed_host(const NodeView &node)
+    {
+        return node.is<MapNodeView>() || node.is<MeshNodeView>() || node.is<ReduceNodeView>() ||
+               node.is<OrderedReduceNodeView>() || node.is<TslMapNodeView>();
+    }
+
+    [[nodiscard]] inline bool names_failed_child(const NodeView &host)
+    {
+        if (host.is<MapNodeView>()) { return host.as<MapNodeView>().failed_child_graph().valid(); }
+        if (host.is<MeshNodeView>()) { return host.as<MeshNodeView>().failed_child_graph().valid(); }
+        if (host.is<ReduceNodeView>()) { return host.as<ReduceNodeView>().failed_child_graph().valid(); }
+        if (host.is<OrderedReduceNodeView>()) { return host.as<OrderedReduceNodeView>().failed_child_graph().valid(); }
+        if (host.is<TslMapNodeView>()) { return host.as<TslMapNodeView>().failed_child_graph().valid(); }
+        return false;
+    }
+
+    // A node inside a keyed host's child asks its parent host. Every such
+    // evaluation is healthy or about to throw, so no child has failed yet.
+    inline void probe_parent_host(const NodeView &self)
+    {
+        if (!trace.probe) { return; }
+        ++trace.probed;
+        if (names_failed_child(self.graph().as_nested().parent_node())) { ++trace.probed_failed; }
+    }
+
+    // A report beside the capture asks the keyed hosts inside it, after the
+    // capture has cleaned the failed pass up. Their evaluating-child record is
+    // still set, but the failure is over.
+    inline void probe_hosts_after_capture(const NodeView &self)
+    {
+        if (!trace.probe) { return; }
+        const GraphView outer = self.graph();
+        for (std::size_t index = 0; index < outer.node_count(); ++index)
+        {
+            const NodeView capture = outer.node_at(index);
+            if (!capture.is<SingleNestedGraphNodeView>()) { continue; }
+            const GraphView inner = capture.as<SingleNestedGraphNodeView>().child_graph();
+            for (std::size_t child = 0; child < inner.node_count(); ++child)
+            {
+                const NodeView host = inner.node_at(child);
+                if (!is_keyed_host(host)) { continue; }
+                ++trace.hosts_seen;
+                if (names_failed_child(host)) { ++trace.retired_failed; }
+            }
+        }
+    }
+
     struct Quote
     {
         static constexpr auto name = "wake_quote";
-        static void eval(In<"x", TS<Int>> x, Out<TS<Int>> out)
+        static void eval(In<"x", TS<Int>> x, Out<TS<Int>> out, NodeView self)
         {
-            if (x.value() == 0) { throw std::runtime_error("quote divides by zero"); }
+            probe_parent_host(self);
+            if (x.value() == 0)
+            {
+                trace.thrown.push_back(self.instance_identity());
+                throw std::runtime_error("quote divides by zero");
+            }
             out.set(12 / x.value());
         }
     };
@@ -1202,8 +1272,9 @@ namespace wake_2252
     struct Report
     {
         static constexpr auto name = "wake_report";
-        static void eval(In<"result", CanonicalResult, InputValidity::Unchecked> r, Out<TS<Int>> out)
+        static void eval(In<"result", CanonicalResult, InputValidity::Unchecked> r, Out<TS<Int>> out, NodeView self)
         {
+            probe_hosts_after_capture(self);
             auto value = r.field<"value">();
             auto error = r.field<"error">();
             if (error.modified())
@@ -1242,8 +1313,10 @@ namespace wake_2252
     struct LegacyReport
     {
         static constexpr auto name = "wake_legacy_report";
-        static void eval(In<"result", Result, InputValidity::Unchecked> r, NodeScheduler scheduler, Out<TS<Int>> out)
+        static void eval(In<"result", Result, InputValidity::Unchecked> r, NodeScheduler scheduler, Out<TS<Int>> out,
+                         NodeView self)
         {
+            probe_hosts_after_capture(self);
             auto value = r.template field<"out">();
             auto exception = r.template field<"exception">();
             if (exception.modified())
@@ -1312,10 +1385,13 @@ namespace wake_2252
             REQUIRE(scheduler.schedule(MIN_TD * 3, std::string{"next"}));
         }
 
-        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs, NodeScheduler scheduler, Out<TS<Int>> out)
+        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs, NodeScheduler scheduler, Out<TS<Int>> out,
+                         NodeView self)
         {
+            probe_parent_host(self);
             if ((lhs.modified() && lhs.value() == 0) || (rhs.modified() && rhs.value() == 0))
             {
+                trace.thrown.push_back(self.instance_identity());
                 throw std::runtime_error("quote divides by zero");
             }
             if (scheduler.is_scheduled_now()) { trace.reminder.push_back(offset_of(scheduler.now())); }
@@ -2199,19 +2275,35 @@ TEST_CASE("error handling: a keyed host's failure names the child instance that 
                            const std::vector<std::optional<Value>> &input, const std::string &node,
                            const std::string &first_input, const std::string &second_input) {
         CAPTURE(node);
+        // No evaluation is told a child failed while it runs or just before it
+        // throws, and after the capture has cleaned up no host still reports a
+        // failed child, though each still holds its evaluating-child record.
+        const auto no_stale_failure = [] {
+            CHECK(trace.probed > 0);
+            CHECK(trace.probed_failed == 0);
+            CHECK(trace.hosts_seen > 0);
+            CHECK(trace.retired_failed == 0);
+        };
+
         wake_2252::reset(1);
         trace.failure_at = MAX_DT;  // each failure is checked against its own tick below
         trace.failure_node = node;
+        trace.probe = true;
         static_cast<void>(eval_node<wake_2252::CaptureOf<G, Input>>(input));
         REQUIRE(trace.nodes.size() == 2);
         CHECK(trace.node_times == std::vector<DateTime>{MIN_ST + MIN_TD, MIN_ST + MIN_TD * 2});
-        // Two instances of one node: the name matches and the identity differs.
-        CHECK(trace.nodes[0].rfind(node + "@", 0) == 0);
-        CHECK(trace.nodes[1].rfind(node + "@", 0) == 0);
-        CHECK(trace.nodes[0] != trace.nodes[1]);
+        // The diagnostic of each tick names the exact instance that threw on it,
+        // read from the same run: not just the right name, nor the other instance.
+        REQUIRE(trace.thrown.size() == 2);
+        CHECK(trace.thrown[0] != trace.thrown[1]);
+        CHECK(trace.nodes[0] == node + "@" + std::to_string(trace.thrown[0]));
+        CHECK(trace.nodes[1] == node + "@" + std::to_string(trace.thrown[1]));
+        no_stale_failure();
 
         wake_2252::reset(1);
+        trace.probe = true;
         static_cast<void>(eval_node<wake_2252::LegacyCaptureOf<G, Input>>(input));
+        no_stale_failure();
         REQUIRE(trace.legacy.size() == 2);
         const std::vector<std::string> inputs{first_input, second_input};
         for (std::size_t index = 0; index < 2; ++index)

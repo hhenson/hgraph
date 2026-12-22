@@ -61,12 +61,15 @@ namespace hgraph
         [[nodiscard]] bool            child_graphs_use_in_place_storage() const noexcept;
 
         /**
-         * The child graph whose evaluation an exception interrupted, or an
-         * invalid view when none is recorded. A host's own failure names the
-         * host; this lets the capture follow it to the child that raised
-         * (``raising_node``; hgraph#2259).
+         * The child graph that failed on this host's current pass, or an
+         * invalid view. A host's own failure names the host; this lets the
+         * capture follow it to the child that raised (``raising_node``;
+         * hgraph#2259). Valid only while that child still holds its failure
+         * mark and evaluated at the host's evaluation time, so a healthy child
+         * (one mid-evaluation that asks its parent) or a failure the capture
+         * has already cleaned up gives an invalid view.
          */
-        [[nodiscard]] GraphView failed_child_graph() const noexcept;
+        [[nodiscard]] GraphView failed_child_graph() const;
 
         /**
          * The key of the instance whose child graph is currently being evaluated.

@@ -12,6 +12,7 @@
 #include <hgraph/util/scope.h>
 
 #include "deferred_composition.h"
+#include "failed_child_graph.h"
 #include "mapped_child_bindings.h"
 #include "mapped_key_source.h"
 #include "retired_map_generation.h"
@@ -2073,12 +2074,14 @@ namespace hgraph
         return MemoryUtils::cast<MapNodeStorage>(storage_)->child_graph_count();
     }
 
-    GraphView MapNodeView::failed_child_graph() const noexcept
+    GraphView MapNodeView::failed_child_graph() const
     {
         const auto &storage = *MemoryUtils::cast<MapNodeStorage>(storage_);
         if (storage.evaluating_slot_plus_one == 0) { return {}; }
         const auto *entry = storage.entries.entry_at(storage.evaluating_slot_plus_one - 1);
-        return entry != nullptr && entry->graph.has_value() ? entry->graph.view() : GraphView{};
+        return entry != nullptr && entry->graph.has_value()
+                   ? runtime_detail::failed_child_of(view_, entry->graph.view())
+                   : GraphView{};
     }
 
     bool MapNodeView::child_graphs_use_in_place_storage() const noexcept
