@@ -1583,6 +1583,11 @@ struct py_generator_node {
       if (handle == nullptr || handle->exhausted) {
         return;
       }
+      // SCHEDULER and NODE arguments share this node's scheduler, so a wake
+      // may come before the pending value is due. Its own wake stays booked.
+      if (sched.now() < *handle->last_time) {
+        return;
+      }
       apply_py_result(handle->pending, out);
       py_gen_advance(*handle, sched);
     });

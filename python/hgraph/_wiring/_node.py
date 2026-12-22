@@ -1712,7 +1712,9 @@ def generator(fn=None, overloads=None, resolvers=None, requires=None, label=None
     pairs and must declare a ``TS[...]`` return annotation. A delay is relative
     to the current evaluation time. Resolved times must increase strictly,
     including times already past. The source skips past items in the current
-    evaluation and publishes each remaining value at its resolved time.
+    evaluation and publishes each remaining value at its resolved time. An
+    extra wake requested through an injected ``SCHEDULER`` or ``NODE`` neither
+    publishes the pending value early nor resumes the callable.
     Wiring-time arguments are captured per call. A stop hook may be registered
     with ``@source.stop``.
 
