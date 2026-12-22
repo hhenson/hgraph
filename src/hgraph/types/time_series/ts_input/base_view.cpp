@@ -633,9 +633,10 @@ namespace hgraph
     }
 
     TSInputView::InputDataCursor TSInputView::InputDataCursor::target_child(TSDataView child,
-                                                                            std::size_t index) const
+                                                                            std::size_t index,
+                                                                            const ValueView *entry_key) const
     {
-        auto *child_node = detail::target_link_child_node(raw_data, target_path_node(), index);
+        auto *child_node = detail::target_link_child_node(raw_data, target_path_node(), index, entry_key);
         return InputDataCursor{std::move(child), raw_data.borrowed_ref(), child_node,
                                Classification::Known};
     }
@@ -1948,9 +1949,10 @@ namespace hgraph
         return data_.checked_value_data(what);
     }
 
-    TSInputView TSInputView::child_from_target(TSDataView child, std::size_t index) const
+    TSInputView TSInputView::child_from_target(TSDataView child, std::size_t index,
+                                               const ValueView *entry_key) const
     {
-        auto cursor = data_.target_child(std::move(child), index);
+        auto cursor = data_.target_child(std::move(child), index, entry_key);
         return TSInputView{input_, std::move(cursor.value_data), std::move(cursor.raw_data), cursor.target_node,
                            scheduling_notifier_, evaluation_time_, InputDataCursor::Classification::Known};
     }

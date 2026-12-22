@@ -62,6 +62,17 @@ namespace hgraph::detail
         TSOutputHandle observed{};
         Value key{};
         /**
+         * The dictionary key this node denotes when its parent is a TSD
+         * (hgraph#2115), empty for every other parent. A dictionary slot is
+         * only an ordinal within one producer, so a retarget re-resolves the
+         * slot of each keyed child from this key (``reslot_dict_children``).
+         * A key the new producer lacks leaves ``slot`` at
+         * ``TS_DATA_NO_CHILD_ID`` until a producer holding it returns.
+         */
+        Value entry_key{};
+        /** Children whose ``entry_key`` is absent from the current producer. */
+        std::size_t detached_children{0};
+        /**
          * Resolved facts of ``observed`` (RFC 0008 stage 6), recomputed by
          * ``refresh_resolved`` at every write of ``observed`` and cleared
          * with it, so they share its in-place validity contract exactly.
@@ -80,7 +91,15 @@ namespace hgraph::detail
         [[nodiscard]] TSInputTargetActiveNode *child_at(std::size_t slot_index) const noexcept;
         [[nodiscard]] bool has_any_active() const noexcept;
         [[nodiscard]] DynamicStorageMetrics dynamic_storage_metrics() const noexcept;
-        TSInputTargetActiveNode &ensure_child(std::size_t slot_index);
+        /** ``entry_key`` names the dictionary key a TSD child denotes (hgraph#2115). */
+        TSInputTargetActiveNode &ensure_child(std::size_t slot_index, const ValueView *entry_key = nullptr);
+        /**
+         * Re-resolve the slot of every keyed child of this TSD node against
+         * ``dict`` (the producer's dictionary at this node) and re-key the
+         * children map. Nodes keep their addresses, so views holding them
+         * stay valid (hgraph#2115).
+         */
+        void reslot_dict_children(const TSDDataView &dict);
         void clear_observed() noexcept;
         /** Recompute ``resolved`` from ``observed`` (cleared when unbound). */
         void refresh_resolved() noexcept;
@@ -212,7 +231,8 @@ namespace hgraph::detail
         void sync_key_set_clock_from_target(DateTime target_key_set_time, DateTime modified_time);
         void key_set_source_invalidated(const TSDataTracking *source) noexcept;
         [[nodiscard]] TSInputTargetActiveNode &root_node();
-        [[nodiscard]] TSInputTargetActiveNode &child_node(TSInputTargetActiveNode *parent, std::size_t slot);
+        [[nodiscard]] TSInputTargetActiveNode &child_node(TSInputTargetActiveNode *parent, std::size_t slot,
+                                                          const ValueView *entry_key = nullptr);
         void make_active(TSInputTargetActiveNode *node, const TSDataView &observed,
                          TSInputObservationKind observation_kind, Notifiable *target_notifier);
         void make_key_active(TSInputTargetActiveNode *node, const TSDataView &observed,
@@ -322,7 +342,8 @@ namespace hgraph::detail
                                                                 const TSInputTargetActiveNode *node) noexcept;
     [[nodiscard]] TSInputTargetActiveNode *target_link_child_node(const TSDataView &view,
                                                                   TSInputTargetActiveNode *parent,
-                                                                  std::size_t slot);
+                                                                  std::size_t slot,
+                                                                  const ValueView *entry_key = nullptr);
     void bind_target_link(const TSDataView &view, const TSOutputView &output);
     bool resample_target_link(const TSDataView &view, DateTime modified_time);
     bool bind_target_link_sampled(const TSDataView &view, const TSOutputView &output,

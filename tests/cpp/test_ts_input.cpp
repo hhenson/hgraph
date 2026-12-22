@@ -2328,6 +2328,150 @@ TEST_CASE("A keyed withdrawal wakes an active dictionary child and retains remov
     CHECK(range_size(items.removed_keys()) == 2);
 }
 
+TEST_CASE("An active dictionary key keeps its identity across a retarget to a reversed slot order",
+          "[forwarding-withdrawal][dict-key-identity]") {
+    // hgraph#2115: a dictionary slot is an ordinal within one producer. Two
+    // same-layout producers holding the same keys in reversed slot order must
+    // not swap which key an active child observes when the input is retargeted.
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    const auto  next     = MIN_ST + MIN_TD;
+    Value       seven{7}, eight{8};
+    TSOutput    a{dict}, b{dict}, relay{endpoint};
+    const auto  put = [](TSOutput &out, DateTime time, const Value &key, int value) {
+        Value stored{value};
+        auto  view = out.view(time);
+        view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+    // A = [7, 8], B = [8, 7].
+    put(a, MIN_ST, seven, 70);
+    put(a, MIN_ST, eight, 80);
+    put(b, MIN_ST, eight, 81);
+    put(b, MIN_ST, seven, 71);
+    relay.view().bind_forwarding_target(a.view());
+
+    RecordingNotifiable rec7, rec8;
+    TSInput             in7{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+    TSInput             in8{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+    in7.view().bind_output(relay.view());
+    in8.view().bind_output(relay.view());
+    auto root7 = in7.view(&rec7, next);
+    auto root8 = in8.view(&rec8, next);
+    auto at7   = root7.as_dict().at(seven.view());
+    auto at8   = root8.as_dict().at(eight.view());
+    at7.make_active();
+    at8.make_active();
+    REQUIRE_FALSE(root7.active());
+    REQUIRE(root7.as_dict().find_slot(seven.view()) == 0);
+    REQUIRE(at7.value().checked_as<int>() == 70);
+
+    // The switch cycle: the sample shows B's value for each key.
+    relay.view(next).bind_forwarding_target_sampled(b.view(next));
+    REQUIRE(root7.as_dict().find_slot(seven.view()) == 1);  // the premise: reversed slots
+    CHECK(rec7.notified == std::vector<DateTime>{next});
+    CHECK(rec8.notified == std::vector<DateTime>{next});
+    CHECK(root7.as_dict().at(seven.view()).value().checked_as<int>() == 71);
+    CHECK(root8.as_dict().at(eight.view()).value().checked_as<int>() == 81);
+    CHECK(at7.value().checked_as<int>() == 71);
+    CHECK(at8.value().checked_as<int>() == 81);
+
+    SECTION("a later tick of key 7 wakes only the key 7 input") {
+        const auto tick = next + MIN_TD;
+        put(b, tick, seven, 72);
+        CHECK(rec7.notified == std::vector<DateTime>{next, tick});
+        CHECK(rec8.notified == std::vector<DateTime>{next});
+        CHECK(at7.value().checked_as<int>() == 72);
+    }
+    SECTION("a later tick of key 8 wakes only the key 8 input") {
+        const auto tick = next + MIN_TD;
+        put(b, tick, eight, 82);
+        CHECK(rec7.notified == std::vector<DateTime>{next});
+        CHECK(rec8.notified == std::vector<DateTime>{next, tick});
+        CHECK(at8.value().checked_as<int>() == 82);
+    }
+    SECTION("the abandoned producer no longer wakes either input") {
+        const auto tick = next + MIN_TD;
+        put(a, tick, seven, 73);
+        CHECK(rec7.notified == std::vector<DateTime>{next});
+        CHECK(rec8.notified == std::vector<DateTime>{next});
+    }
+    SECTION("returning to the first order keeps each key on its own value") {
+        const auto back = next + MIN_TD;
+        relay.view(back).bind_forwarding_target_sampled(a.view(back));
+        CHECK(root7.as_dict().find_slot(seven.view()) == 0);
+        CHECK(at7.value().checked_as<int>() == 70);
+        CHECK(at8.value().checked_as<int>() == 80);
+        const auto tick = back + MIN_TD;
+        put(a, tick, seven, 74);
+        CHECK(rec7.notified == std::vector<DateTime>{next, back, tick});
+        CHECK(rec8.notified == std::vector<DateTime>{next, back});
+    }
+}
+
+TEST_CASE("Active dictionary keys missing from a retarget stay distinct and resume on return",
+          "[forwarding-withdrawal][dict-key-identity]") {
+    // hgraph#2115: several keys can be absent from the new producer at once;
+    // each keeps its own node and resumes at its own slot, also when the
+    // producer that lacked them gains them later.
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    const auto  next     = MIN_ST + MIN_TD;
+    Value       seven{7}, eight{8}, nine{9};
+    TSOutput    a{dict}, sparse{dict}, relay{endpoint};
+    const auto  put = [](TSOutput &out, DateTime time, const Value &key, int value) {
+        Value stored{value};
+        auto  view = out.view(time);
+        view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+    put(a, MIN_ST, seven, 70);
+    put(a, MIN_ST, eight, 80);
+    put(a, MIN_ST, nine, 90);
+    put(sparse, MIN_ST, nine, 91);  // lacks 7 and 8; holds 9 in slot 0
+    relay.view().bind_forwarding_target(a.view());
+
+    RecordingNotifiable rec;
+    TSInput             in{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+    in.view().bind_output(relay.view());
+    auto root  = in.view(&rec, next);
+    auto at7   = root.as_dict().at(seven.view());
+    auto at8   = root.as_dict().at(eight.view());
+    auto at9   = root.as_dict().at(nine.view());
+    at7.make_active();
+    at8.make_active();
+    at9.make_active();
+
+    relay.view(next).bind_forwarding_target_sampled(sparse.view(next));
+    CHECK(at7.active());
+    CHECK(at8.active());
+    CHECK_FALSE(at7.valid());
+    CHECK_FALSE(at8.valid());
+    CHECK(at9.value().checked_as<int>() == 91);
+
+    // Key 8 arrives on the sparse producer: a new lookup resumes its node
+    // rather than adding a second one for the same key.
+    const auto grow = next + MIN_TD;
+    put(sparse, grow, eight, 81);
+    auto again = root.as_dict().at(eight.view());
+    CHECK(again.value().checked_as<int>() == 81);
+    CHECK(again.active());
+
+    const auto back = grow + MIN_TD;
+    relay.view(back).bind_forwarding_target_sampled(a.view(back));
+    CHECK(at7.value().checked_as<int>() == 70);
+    CHECK(at8.value().checked_as<int>() == 80);
+    CHECK(at9.value().checked_as<int>() == 90);
+    const auto tick = back + MIN_TD;
+    put(a, tick, seven, 71);
+    CHECK(rec.notified.back() == tick);
+    CHECK(at7.value().checked_as<int>() == 71);
+}
+
 TEST_CASE("Plain child bind keeps timestamp replay quiet for an active assembled list", "[forwarding-withdrawal]") {
     using namespace hgraph;
     auto               &registry = TypeRegistry::instance();

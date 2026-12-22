@@ -278,6 +278,22 @@ namespace hgraph::detail
             return false;
         }
 
+        /**
+         * Move every entry out through ``function(key, std::unique_ptr&&)`` and
+         * leave the map empty. The pointees are not destroyed, so a caller can
+         * re-insert them under new keys without invalidating their addresses.
+         */
+        template <typename Function>
+        void drain(Function &&function)
+        {
+            SmallDensePtrMap taken{std::move(*this)};
+            for (const auto &entry : taken.entries())
+            {
+                auto &mutable_entry = const_cast<value_type &>(entry);
+                std::invoke(function, std::as_const(mutable_entry.first), std::move(mutable_entry.second));
+            }
+        }
+
         template <typename Function>
         void for_each(Function &&function)
         {

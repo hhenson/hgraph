@@ -110,7 +110,9 @@ namespace hgraph
     {
         auto child = data_view().at_slot(slot);
         if (view_.is_retained_position()) { return view_.child_from_retained(std::move(child)); }
-        return view_.child_from_target(std::move(child), slot);
+        // The key, not the slot, identifies the child across a retarget.
+        const auto key = data_view().key_at_slot(slot);
+        return view_.child_from_target(std::move(child), slot, &key);
     }
 
     bool TSDInputView::contains(const ValueView &key) const { return data_view().contains(key); }

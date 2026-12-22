@@ -271,6 +271,8 @@ namespace hgraph
         {
             auto dict = parent.as_dict();
             // A removed slot can still hold the current cycle's delta.
+            // A node whose key the producer lacks has no slot (hgraph#2115).
+            if (slot == TS_DATA_NO_CHILD_ID || slot >= dict.slot_capacity()) { return TSDataView{}; }
             return dict.slot_occupied(slot) ? dict.at_slot(slot) : TSDataView{};
         }
 

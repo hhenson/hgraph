@@ -97,8 +97,15 @@ structure observations to the new producer. A published move or resample
 wakes the consumer if any path on the link is active, even when only a
 descendant is active and both producers are idle. Ordinary ticks still
 follow the individual path subscriptions. If the new producer lacks an
-active position or dictionary slot, the path stays active without a
-subscription there. A later move can attach it again. For a growing list,
+active position or dictionary key, the path stays active without a
+subscription there. A later move can attach it again. A dictionary slot is
+only an ordinal within one producer, so an active dictionary child is
+identified by its key: each active node under a dictionary records the key
+it denotes, and a re-point re-resolves that key to the slot the new producer
+holds it in (hgraph#2115). Two producers holding the same keys in reversed
+slot order therefore leave the path on its own key, and a tick of the other
+key stays silent. A key the new producer lacks keeps its node, detached,
+until a producer holding it returns. For a growing list,
 the link also marks the branches waiting for a position, including when
 an in-place tail flush invalidates an active position on the same producer.
 Retries are gated on root list extent growth (or tail invalidation) so
@@ -385,6 +392,9 @@ Inner link withdrawn; outer link stays          Every prior key removed; outer
                                                 invalid, delta readable
 Inner link retargets to an overlapping key set  Old-only keys removed, new-only
                                                 added, overlap sampled
+Active ``at(k)`` child; inner link moves to     Child stays on key ``k``;
+a producer with the same keys in reversed       a tick of the other key
+slot order                                      stays silent (hgraph#2115)
 Outer rebinds after inner moved (same cycle)    Diff against what outer showed
                                                 before the cycle
 Outer rebinds, then inner moves (same cycle)    The same

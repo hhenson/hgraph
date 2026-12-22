@@ -591,3 +591,42 @@ TEST_CASE("SmallDensePtrMap duplicate insert does not read a key borrowed from t
         CHECK(map.size() == initial_count + 1);
     }
 }
+
+TEST_CASE("SmallDensePtrMap drain hands every pointee out without destroying it", "[small-dense-ptr-map]")
+{
+    using Map = hgraph::detail::SmallDensePtrMap<std::size_t, TrackedEntry>;
+
+    // Empty, single, small and dense representations.
+    for (const std::size_t count : {std::size_t{0}, std::size_t{1}, std::size_t{5}, std::size_t{40}})
+    {
+        INFO("count " << count);
+        Map map;
+        std::vector<const TrackedEntry *> addresses;
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            addresses.push_back(&map.ensure(index, [&] { return std::make_unique<TrackedEntry>(static_cast<int>(index)); }));
+        }
+        REQUIRE(TrackedEntry::alive == static_cast<int>(count));
+
+        std::vector<std::unique_ptr<TrackedEntry>> taken;
+        map.drain([&](std::size_t key, std::unique_ptr<TrackedEntry> &&entry) {
+            CHECK(entry->value == static_cast<int>(key));
+            taken.push_back(std::move(entry));
+        });
+        CHECK(map.empty());
+        CHECK(taken.size() == count);
+        CHECK(TrackedEntry::alive == static_cast<int>(count));
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            // Re-keyed in reverse: the same objects, new keys.
+            CHECK(taken[index].get() == addresses[taken[index]->value]);
+            const auto new_key = count - 1 - static_cast<std::size_t>(taken[index]->value);
+            static_cast<void>(map.insert(new_key, std::move(taken[index])));
+        }
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            REQUIRE(map.find(count - 1 - index) == addresses[index]);
+        }
+    }
+    CHECK(TrackedEntry::alive == 0);
+}
