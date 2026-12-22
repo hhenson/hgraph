@@ -150,7 +150,10 @@ an in-place tail flush invalidates an active position on the same producer.
 Retries are gated on root list extent growth (or tail invalidation) so
 fixed-extent ticks skip reprojection. When the list grows back into range,
 the waiting branch restores its subscription; if the returning position
-already has a value, the consumer wakes on that tick.
+already has a value, the consumer wakes on that tick. A flushed tail can
+take a watched dictionary with it, ending the key watch. The watch then marks
+the active paths below its key as waiting for the list, so the same retry
+reaches the key, or installs a new watch, once the position returns.
 
 An explicit input bind is quiet — including replaying a producer's current
 timestamp into an assembled parent without waking its observers — as is an

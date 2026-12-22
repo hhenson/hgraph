@@ -57,7 +57,7 @@ namespace hgraph::detail
         TSInputTargetKeyWatch &operator=(const TSInputTargetKeyWatch &) = delete;
         ~TSInputTargetKeyWatch() noexcept override;
         void notify(DateTime modified_time) override;
-        void source_invalidated(const TSDataTracking *) noexcept override { key_set.reset(); }
+        void source_invalidated(const TSDataTracking *) noexcept override;
 
         TSInputTargetLinkState  *state;
         TSInputTargetActiveNode *node;
@@ -188,6 +188,8 @@ namespace hgraph::detail
         [[nodiscard]] TSInputTargetActiveNode &ensure_active_root();
         /** The watched key of the path ``node`` joined or left the dictionary. */
         void key_modified(TSInputTargetActiveNode &node, DateTime modified_time);
+        /** The watched dictionary of ``node`` was destroyed. */
+        void key_source_invalidated(TSInputTargetActiveNode &node) noexcept;
         void clear_active_observed() noexcept;
         /** Forget the observed / resolved handles of every active path
             observing ``source`` (which has already detached its observers);

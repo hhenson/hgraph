@@ -6708,6 +6708,76 @@ TEST_CASE("a retry for a growing list leaves a removed dictionary key readable",
     CHECK(appeared.value().checked_as<int>() == 81);
 }
 
+TEST_CASE("an active dictionary key survives its dictionary's release from a growing list",
+          "[ts][input][dict-key-identity]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto *list     = registry.tsl(dict);
+    const auto  endpoint = TSEndpointSchema::peered(list);
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    const Value seven{7}, eight{8};
+    const auto  put = [](TSOutput &out, DateTime time, std::size_t position, const Value &key, int value) {
+        const Value stored{value};
+        auto        view  = out.view(time);
+        auto        items = view.as_list();
+        items.resize(std::max<std::size_t>(position + 1, items.size()));
+        auto element = items[position];
+        auto entries = element.as_dict();
+        entries.begin_mutation(time).set(key.view(), stored.view());
+    };
+    // The tail is flushed either by a separate later write or by the write that
+    // grows the list again.
+    const bool flush_separately = GENERATE(true, false);
+    CAPTURE(flush_separately);
+
+    TSOutput producer{list};
+    put(producer, at(0), 0, seven, 70);
+    put(producer, at(0), 1, seven, 80);
+
+    RecordingNotifiable recorder;
+    TSInput             input{TSInputBuilderFactory::checked_builder_for(*list, endpoint)};
+    input.view().bind_output(producer.view());
+    const auto with_key = [&](int step, auto &&use) {
+        auto root    = input.view(&recorder, at(step));
+        auto items   = root.as_list();
+        auto element = items[1];
+        auto entries = element.as_dict();
+        auto keyed   = entries.at(seven.view());
+        use(keyed);
+    };
+    with_key(0, [](auto &keyed) { keyed.make_active(); });
+
+    {
+        auto view    = producer.view(at(1));
+        auto items   = view.as_list();
+        auto element = items[1];
+        auto entries = element.as_dict();
+        REQUIRE(entries.begin_mutation(at(1)).erase(seven.view()));
+    }
+    put(producer, at(2), 1, eight, 90);  // releases the erased slot
+    {
+        auto view = producer.view(at(3));
+        view.as_list().resize(1);
+    }
+    if (flush_separately) { put(producer, at(4), 0, seven, 71); }
+
+    recorder.notified.clear();
+    put(producer, at(5), 1, seven, 81);
+    CHECK_FALSE(recorder.notified.empty());
+    with_key(5, [](auto &keyed) {
+        REQUIRE(keyed.valid());
+        CHECK(keyed.value().template checked_as<int>() == 81);
+    });
+
+    recorder.notified.clear();
+    put(producer, at(6), 1, seven, 82);
+    CHECK_FALSE(recorder.notified.empty());
+}
+
 TEST_CASE("Erasing active dictionary keys costs a flat amount per key", "[.][dict-key-scaling]")
 {
     using namespace hgraph;

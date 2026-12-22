@@ -1563,6 +1563,30 @@ namespace hgraph::detail
         if (appeared) { scheduling_notifier.notify(modified_time); }
     }
 
+    void TSInputTargetLinkState::key_source_invalidated(TSInputTargetActiveNode &node) noexcept
+    {
+        if (owner == nullptr || !target.bound() || !producer().bound()) { return; }
+        // Only a growing list can bring the dictionary back without a rebind.
+        if (!path_may_await_position(target.schema(), &node)) { return; }
+        // The watch is gone with its dictionary, so the root's retry is what
+        // reaches these paths again.
+        const auto await = [&](auto &&self, TSInputTargetActiveNode &step) noexcept -> void {
+            if (step.locally_active)
+            {
+                set_node_awaiting_leaf(step, true);
+                active_root_node->awaiting_extent = TSInputTargetActiveNode::no_awaiting_extent;
+            }
+            step.children.for_each([&](std::size_t, TSInputTargetActiveNode &child) { self(self, child); });
+        };
+        await(await, node);
+    }
+
+    void TSInputTargetKeyWatch::source_invalidated(const TSDataTracking *) noexcept
+    {
+        key_set.reset();
+        state->key_source_invalidated(*node);
+    }
+
     TSInputTargetKeyWatch::~TSInputTargetKeyWatch() noexcept
     {
         if (!key_set.bound()) { return; }
@@ -2388,6 +2412,7 @@ namespace hgraph::detail
         clear_declared_source_view();
         last_sample_time = MIN_DT;
         structural_ops_->unbind_noexcept(*this);
+        state_.observed_index.reset();  // it points into the trie
         if (state_.active_root_node) { unsubscribe_tree_noexcept(*state_.active_root_node, state_.scheduling_notifier); }
         if (state_.tracks_key)
         {
