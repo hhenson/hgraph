@@ -2149,9 +2149,11 @@ namespace hgraph::detail
             }
             for (std::size_t i = 0; i < plan.children.size(); ++i)
             {
-                auto source_data = source.data_view().indexed_child_at(i);
+                // As populate_to_ref_* does: a forwarding child is named by its own
+                // endpoint. Its link is bound after the adapters are restored, and a
+                // reference to the producer would not follow the link's next move.
                 restore_to_ref_adapter(plan.children[i], checkpoint_child(target, i),
-                    TSOutputView{source.output(), source_data, time}, image.children[i], time);
+                    source.indexed_child_at(i), image.children[i], time);
             }
             restore_adapter_clock(target, image.last_modified_time);
         }
