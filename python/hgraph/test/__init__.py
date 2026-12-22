@@ -13,14 +13,18 @@ def use_wiring(wiring):
 
     Test support: lets a test intercept ``hgraph.wire`` calls with a stub
     (the sanctioned route — test code must not reach into ``hgraph._wiring``).
-    """
-    from .._wiring import _wiring_stack
 
-    _wiring_stack.append(wiring)
-    try:
-        yield wiring
-    finally:
-        _wiring_stack.pop()
+    The wiring stack is process-wide, so other threads cannot wire a graph
+    until the context closes. Do not wait inside it for a thread that wires.
+    """
+    from .._wiring._core import _wiring_lock, _wiring_stack
+
+    with _wiring_lock:
+        _wiring_stack.append(wiring)
+        try:
+            yield wiring
+        finally:
+            _wiring_stack.pop()
 
 
 @contextmanager
@@ -29,15 +33,17 @@ def wiring_context():
 
     Unlike :func:`eval_node`, leaving this context does not build services or
     prepare and execute the graph. Wiring errors still surface from calls made
-    inside the context.
+    inside the context. As with :func:`use_wiring`, other threads cannot wire
+    a graph until it closes.
     """
     import _hgraph
 
     from .._types import _finalize_compound_scalar_types
+    from .._wiring._core import _wiring_lock
     from .._wiring._state import _global_state_scope
 
     _finalize_compound_scalar_types()
-    with _global_state_scope() as state:
+    with _global_state_scope() as state, _wiring_lock:
         wiring = _hgraph.Wiring(state._impl)
         try:
             with use_wiring(wiring):

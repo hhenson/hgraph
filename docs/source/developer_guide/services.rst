@@ -671,6 +671,9 @@ receives the full qualified value. This is also how **template service
 descriptors** are kept apart: a ``template <typename T> struct Service`` binds
 each instantiation as its own concrete interface, with a qualified path
 carrying the type tag (e.g. ``arg<"T">(Str{"Int"})``).
+The argument's type counts: a float is written as ``str_`` writes it, in full
+precision and always with a point or an exponent, so ``Float{1.0}`` gives
+``[k=1.0]`` and ``Int{1}`` gives ``[k=1]``, two different instances.
 
 Generic schema variables use the same path mechanism. For example,
 ``ScalarVar<"NUMBER", Int, Float>`` is resolved by a client or an explicit
@@ -678,6 +681,12 @@ Generic schema variables use the same path mechanism. For example,
 ``[NUMBER=float]`` suffix identifies the concrete service instance. Python's
 ``service[NUMBER:int]`` spelling resolves through the C++ ``ResolutionScope``
 and emits that identical suffix; it does not add a Python service runtime.
+
+**Boundary ports are adapted like node inputs.** A capture is built from the
+interface schema, never from the schema of the port it is given.
+``boundary_detail::shared_output_relay_capture`` and the request captures pass
+the port through ``adapt_source_for_input``, so an implementation may publish,
+and a client may pass, a derived type or a ``REF``-shaped port.
 
 **Duplicate registration is a wiring error.** Every registration records its
 base path on the ``Wiring`` (``register_built_service_path``); registering a

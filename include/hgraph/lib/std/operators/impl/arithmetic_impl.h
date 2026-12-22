@@ -126,7 +126,7 @@ namespace hgraph::stdlib
 
     [[nodiscard]] inline std::optional<Float> floor_divide_with_policy(Float lhs, Float rhs, DivideByZero on_zero)
     {
-        if (rhs != Float{0}) { return std::floor(lhs / rhs); }
+        if (rhs != Float{0}) { return lifted_kernel_detail::floor_divide_float(lhs, rhs); }
         switch (on_zero)
         {
             case DivideByZero::Nan: return std::numeric_limits<Float>::quiet_NaN();
@@ -190,9 +190,7 @@ namespace hgraph::stdlib
     [[nodiscard]] inline std::pair<Float, Float> divmod_float(Float lhs, Float rhs)
     {
         if (rhs == Float{0}) { throw std::domain_error("divmod_: division by zero"); }
-        const Float quotient  = std::floor(lhs / rhs);
-        const Float remainder = lhs - quotient * rhs;
-        return {quotient, remainder};
+        return lifted_kernel_detail::floor_divmod_float(lhs, rhs);
     }
 
     [[nodiscard]] inline std::optional<Int> floor_divide_int_with_policy(Int lhs, Int rhs, DivideByZero on_zero)

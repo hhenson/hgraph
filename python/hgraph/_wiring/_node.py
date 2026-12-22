@@ -14,8 +14,10 @@ from .._types import (AUTO_RESOLVE, SIGNAL, TS,
                       default_type_var_of as _default_type_var_of,
                       wiring_signature_of as _wiring_signature_of,
                       _ContextExpr, _GenericTsExpr, _Required, _TsExpr,
-                      _TypeVarSentinel, _evaluated_annotations, _pattern_of,
-                      _type_var_is_scalar, _type_var_name, _value_type)
+                      _TypeVarSentinel, _ACCEPTED_PREFIX, _accepted_pattern_of,
+                      _declared_shape, _evaluated_annotations, _observed_annotation,
+                      _is_ts_annotation, _pattern_of, _ts_union_members,
+                      _type_var_name, _value_type)
 from ._core import (IncorrectTypeBinding, RequirementsNotMetWiringError,
                     WiringError, WiringPort, _current_wiring,
                     _resolve_context, _unwrap, wire)
@@ -56,14 +58,21 @@ def binding_matches(annotation, port_tp, scope, pattern=None):
     load-bearing -- each was falsified by a test when the check was first
     written as handle equality:
 
-    * ``TS[object]``/``TS[Any]`` widens over any payload (the py-any rule),
-    * ``TSW`` is deferred while min-period defaults are applied at wiring, so
-      handle equality over-rejects,
+    * ``TS[object]``/``TS[Any]`` widens over any payload (the py-any rule). A
+      ``TS`` of a plain Python class takes any direct ``TS`` too, and through a
+      reference its own class, a subclass, or an ``object``,
+    * a ``TSW`` is compared by its element type, under the rules a ``TS`` of
+      that element has. Its sizes are not compared: the producer sets them, and
+      an input reads whichever window it is given,
     * the C++ pattern matcher owns type-variable binding and structural
       matching,
     * ``tuple[E, ...]`` widens over fixed tuples of ``E``,
     * a concrete ``CompoundScalar`` annotation accepts SUBCLASS ports, which is
-      the covariance ``dispatch`` relies on.
+      the covariance ``dispatch`` relies on,
+    * a bundle with ``REF`` fields is compared by the field types a value
+      consumer observes. Its observed schema has a generated name, which no
+      annotation can spell and which nothing here can tell from another
+      bundle's. Any other bundle keeps its name, a ``REF`` of one included.
 
     ``scope`` is mutated by pattern matching: type variables bind into it.
     Callers that must not bind should pass a throwaway scope. ``pattern`` is
@@ -74,17 +83,36 @@ def binding_matches(annotation, port_tp, scope, pattern=None):
     """
     if isinstance(annotation, _TsExpr):
         handle = annotation.handle
+        if handle == port_tp:
+            return True
         # Both widenings are about the PAYLOAD, so they may only fire when the
         # outer shapes already agree. Without that, TS[object] would accept a
         # TSD and TSW would accept anything at all -- the very hole the
         # declared-output check exists to close, and one no C++ signature can
-        # admit (issue #811 review).
-        if (handle.is_ts and port_tp is not None and port_tp.is_ts and
-                _is_object_vt(_hgraph.ts_value_vt(handle))):
-            return True
-        if handle.kind == _tsw_kind() and port_tp is not None and port_tp.kind == _tsw_kind():
-            return True
-        if handle == port_tp:
+        # admit (issue #811 review). The shape is the one a value consumer
+        # observes, so TS[object] takes a source that travels as a reference
+        # (``tsd[key]``) as it takes a direct one (TS-18, #2471).
+        if handle.is_ts and port_tp is not None and _hgraph.value_ts(port_tp).is_ts:
+            declared = _hgraph.ts_value_vt(handle)
+            untyped = _hgraph.value_type("object")
+            if declared == untyped or _is_object_vt(declared) and (
+                    port_tp.is_ts or
+                    _hgraph.ts_value_vt(_hgraph.value_ts(port_tp)) == untyped):
+                return True
+        if (handle.kind == _tsw_kind() and port_tp is not None and
+                _hgraph.value_ts(port_tp).kind == _tsw_kind()):
+            observed = _hgraph.value_ts(port_tp)
+            element, produced = (
+                _hgraph.ts(_hgraph.vt_element(_hgraph.ts_value_vt(window)))
+                for window in (handle, observed))
+            if port_tp != observed:   # the rules of a ``TS`` differ by reference
+                produced = _hgraph.ref_ts(produced)
+            return binding_matches(_TsExpr(element, f"TS[{element!r}]"), produced, scope)
+        if (handle.is_tsb and port_tp is not None and
+                _hgraph.value_ts(port_tp).is_tsb and
+                _hgraph.loses_bundle_name(port_tp) and
+                _hgraph.ts_field_types(_hgraph.value_ts(port_tp)) ==
+                _hgraph.ts_field_types(_hgraph.value_ts(handle))):
             return True
     if pattern is None:
         try:
@@ -92,6 +120,8 @@ def binding_matches(annotation, port_tp, scope, pattern=None):
         except TypeError:
             return True   # non-ts annotation reached with a port: leave to the runtime
     if scope.match(pattern, port_tp):
+        return True
+    if _matches_accepted(annotation, port_tp, scope):
         return True
     if isinstance(annotation, _TsExpr) and annotation.handle.is_ts:
         vt = _hgraph.ts_value_vt(annotation.handle)
@@ -112,6 +142,96 @@ def binding_matches(annotation, port_tp, scope, pattern=None):
     return False
 
 
+def _copy_scope(scope):
+    copied = _hgraph.ResolutionScope()
+    for name, resolved in scope.bindings.items():
+        _bind_resolution(copied, name, resolved)
+    return copied
+
+
+def _matches_accepted(annotation, port_tp, scope):
+    """Does an input declared ``annotation`` take the port by
+    ``_accepted_pattern_of``? The declaration's own type variables bind into
+    ``scope``; the variables of its ``object`` sites do not."""
+    pattern = None if port_tp is None else _accepted_pattern_of(annotation)
+    if pattern is None:
+        return False
+    trial = _copy_scope(scope)
+    if not trial.match(pattern, port_tp):
+        return False
+    for name, resolved in trial.bindings.items():
+        if not name.startswith(_ACCEPTED_PREFIX):
+            _bind_resolution(scope, name, resolved)
+    return True
+
+
+def _union_member_shape(members, port_tp, scope):
+    """The input shape a port takes on a union input: the schema of the member
+    that accepts it, or ``None`` when none does.
+
+    A member that is exactly the port's type wins, then one that is the type
+    a value consumer observes there (the member decides whether the input
+    follows a reference, as for every other input: TS-18), then the first one
+    ``binding_matches`` accepts. A member whose pattern names no one type, as a
+    window of any size does, takes the shape the port shows a value consumer,
+    with the member's own references.
+    A failed match can leave variables bound, so each is tried on a copy of
+    ``scope``.
+    """
+    concrete = [member.handle for member in members if isinstance(member, _TsExpr)]
+    observed = _hgraph.value_ts(port_tp)
+    for handle in (port_tp, observed):
+        if handle in concrete:
+            return handle
+    # ``binding_matches`` accepts wider types than the port's own, so a member
+    # with the port's own value type is asked before the others.
+    value_type = _hgraph.ts_value_vt(observed)
+    for member in sorted(members, key=lambda member: not (
+            isinstance(member, _TsExpr)
+            and _hgraph.ts_value_vt(member.handle) == value_type)):
+        trial = _copy_scope(scope)
+        if binding_matches(member, port_tp, trial):
+            binding_matches(member, port_tp, scope)
+            return (member.handle if isinstance(member, _TsExpr)
+                    else scope.resolve_ts(_pattern_of(member))
+                    or _declared_shape(member, observed))
+    return None
+
+
+def _check_port_binding(owner, name, annotation, port, scope):
+    """Refuse a wired port that parameter ``name`` of ``owner`` does not
+    accept, binding type variables into ``scope``. Nodes and graphs declare
+    their inputs alike, so both are held to this one check."""
+    if isinstance(annotation, _ContextExpr):
+        return
+    port_tp = _unwrap(port).ts_type
+    members = _ts_union_members(annotation)
+    if members:
+        if _union_member_shape(members, port_tp, scope) is None:
+            raise IncorrectTypeBinding(
+                f"{owner}: '{name}' expects one of {members!r}, got {port_tp!r}")
+    elif not binding_matches(annotation, port_tp, scope):
+        raise IncorrectTypeBinding(
+            f"{owner}: '{name}' expects {annotation!r}, got {port_tp!r}")
+
+
+def _check_graph_port_binding(owner, name, annotation, port, scope):
+    """``_check_port_binding`` for a graph parameter. A graph only passes the
+    port on, so a parameter declared with ``REF``, or a union with such a
+    member, accepts what the type a value consumer observes there accepts; the
+    node in the body that takes the reference is held to its own declaration."""
+    port_tp = _unwrap(port).ts_type
+    members = _ts_union_members(annotation)
+    if not members or _union_member_shape(members, port_tp, _copy_scope(scope)) is None:
+        for member in members or (annotation,):
+            observed = _observed_annotation(member)
+            if (observed is not None
+                    and binding_matches(observed, port_tp, _copy_scope(scope))):
+                binding_matches(observed, port_tp, scope)
+                return
+    _check_port_binding(owner, name, annotation, port, scope)
+
+
 def _signature_registry_generation(signature):
     """Generation owning concrete TS handles retained by a signature."""
     annotations = [
@@ -119,6 +239,8 @@ def _signature_registry_generation(signature):
         for parameter in signature.parameters.values()
     ]
     annotations.append(signature.return_annotation)
+    for annotation in annotations[:]:
+        annotations.extend(_ts_union_members(annotation))
     for annotation in annotations:
         if isinstance(annotation, _TsExpr):
             return annotation._registry_generation
@@ -269,7 +391,7 @@ class _ParamPlan:
 
     __slots__ = ("param", "name", "annotation", "default", "kind", "code", "factory",
                  "is_context", "is_output", "is_ts", "is_type_arg", "carried",
-                 "union_members", "requested_union", "concrete_handle", "optional_ts_none",
+                 "union_members", "concrete_handle", "optional_ts_none",
                  "_pattern", "_pattern_generation", "_pattern_missing")
 
     def __init__(self, param):
@@ -287,9 +409,7 @@ class _ParamPlan:
         self.is_type_arg = origin is type
         arguments = typing.get_args(annotation) if self.is_type_arg else ()
         self.carried = arguments[0] if arguments else None
-        self.union_members = typing.get_args(annotation) if origin is typing.Union else None
-        self.requested_union = (typing.get_args(annotation)
-                                if origin in (typing.Union, types.UnionType) else None)
+        self.union_members = _ts_union_members(annotation, mixed=True)
         self.concrete_handle = annotation.handle if isinstance(annotation, _TsExpr) else None
         self.optional_ts_none = param.default is None and isinstance(annotation, _TsExpr)
         self._pattern = None
@@ -394,11 +514,9 @@ def _carried_of(plan):
 
 def _is_time_series_annotation(annotation):
     return (
-        isinstance(annotation, (_TsExpr, _ContextExpr, _GenericTsExpr))
-        or (
-            isinstance(annotation, (_TypeVarSentinel, typing.TypeVar))
-            and not _type_var_is_scalar(annotation)
-        )
+        isinstance(annotation, _ContextExpr)
+        or _is_ts_annotation(annotation)
+        or bool(_ts_union_members(annotation))
     )
 
 
@@ -888,50 +1006,8 @@ class _PyNode:
         return getattr(self.fn, "__name__", None) or self.__name__
 
     def _check_binding(self, scope, param, value):
-        """Match the wired port against the parameter's TYPE PATTERN,
-        binding type variables into the scope. A mismatch on a concrete
-        CompoundScalar annotation accepts SUBCLASS ports (python's
-        inheritance is a py-frontend concept); anything else raises."""
-        import typing
-
-        annotation = param.annotation
-        if isinstance(annotation, _ContextExpr):
-            return
-        if typing.get_origin(annotation) is typing.Union:
-            members = typing.get_args(annotation)
-            port_tp = _unwrap(value).ts_type
-            for member in members:
-                if isinstance(member, _TsExpr) and member.handle == port_tp:
-                    return
-            raise IncorrectTypeBinding(
-                f"{self.__name__}: '{param.name}' expects one of {members!r}")
-        port_tp = _unwrap(value).ts_type
-        if binding_matches(annotation, port_tp, scope):
-            return
-        raise IncorrectTypeBinding(
-            f"{self.__name__}: '{param.name}' expects {annotation!r}, got {port_tp!r}")
-
-    @staticmethod
-    def _requested_input_shape(scope, annotation, value):
-        """Resolve the exact input shape used when packing a Python node.
-
-        Union inputs are validated member-by-member, so they do not have one
-        TypePattern to resolve. Preserve the member that matched the port;
-        ordinary inputs continue through the shared C++ resolution scope.
-        """
-        import types
-        import typing
-        from .._types import _pattern_of
-
-        if isinstance(annotation, _TsExpr):
-            return annotation.handle
-        if typing.get_origin(annotation) in (typing.Union, types.UnionType):
-            port_type = _unwrap(value).ts_type
-            for member in typing.get_args(annotation):
-                if isinstance(member, _TsExpr) and member.handle == port_type:
-                    return member.handle
-            return port_type
-        return scope.resolve_ts(_pattern_of(annotation))
+        """Match the wired port against the parameter's declared type."""
+        _check_port_binding(self.__name__, param.name, param.annotation, value, scope)
 
     def _apply_resolvers(self, scope, scalar_values):
         """resolvers={TYPEVAR: lambda mapping, <scalars...>: type}: bind the
@@ -1210,6 +1286,9 @@ class _PyNode:
                 # the declared type (hgraph's auto-const rule); conversion
                 # errors surface as wiring errors.
                 value = _lift_time_series_argument(value, plan.annotation)
+                if plan.union_members and not pre_resolved:
+                    # The value chose the type, not the declaration.
+                    self._check_binding_plan(scope, plan, value)
             if isinstance(value, WiringPort):
                 letter = static_letters.get(name) if static_letters is not None else None
                 layout.append(letter if letter is not None else
@@ -1331,14 +1410,13 @@ class _PyNode:
         instead of being re-derived per call."""
         if plan.is_context:
             return
-        if plan.union_members is not None:
-            port_tp = _unwrap(value).ts_type
-            for member in plan.union_members:
-                if isinstance(member, _TsExpr) and member.handle == port_tp:
-                    return
-            raise IncorrectTypeBinding(
-                f"{self.__name__}: '{plan.name}' expects one of {plan.union_members!r}")
         port_tp = _unwrap(value).ts_type
+        if plan.union_members:
+            if _union_member_shape(plan.union_members, port_tp, scope) is None:
+                raise IncorrectTypeBinding(
+                    f"{self.__name__}: '{plan.name}' expects one of {plan.union_members!r}, "
+                    f"got {port_tp!r}")
+            return
         if binding_matches(plan.annotation, port_tp, scope, plan.pattern()):
             return
         raise IncorrectTypeBinding(
@@ -1346,15 +1424,18 @@ class _PyNode:
 
     @staticmethod
     def _requested_shape(scope, plan, value):
-        """``_requested_input_shape`` from the parameter's plan."""
+        """The exact input shape used when packing a Python node.
+
+        A union has no one TypePattern to resolve, so the member that accepts
+        the port gives the shape; every other input resolves its pattern in
+        the scope. The port keeps its own type only when no member accepts
+        it, which a checked time-series union has already refused."""
         if plan.concrete_handle is not None:
             return plan.concrete_handle
-        if plan.requested_union is not None:
-            port_type = _unwrap(value).ts_type
-            for member in plan.requested_union:
-                if isinstance(member, _TsExpr) and member.handle == port_type:
-                    return member.handle
-            return port_type
+        if plan.union_members:
+            port_tp = _unwrap(value).ts_type
+            shape = _union_member_shape(plan.union_members, port_tp, scope)
+            return port_tp if shape is None else shape
         return scope.resolve_ts(plan.pattern())
 
     @staticmethod

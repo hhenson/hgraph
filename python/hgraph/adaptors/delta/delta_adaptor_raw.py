@@ -10,6 +10,7 @@ from hgraph import (
     generator, graph, map_, push_queue, schedule, service_adaptor,
     service_adaptor_impl, sink_node,
 )
+from hgraph.adaptors._async import KeyedAsyncState
 from hgraph.adaptors.executor import adaptor_executor
 from hgraph.stream import Data, Stream, StreamStatus
 
@@ -98,14 +99,14 @@ def delta_read_adaptor_raw_impl(
     sort: TSD[int, TS[tuple[tuple[str, bool], ...]]] = None,
 ) -> TSD[int, _RAW_FRAME_STREAM]:
     path = _base_path(path)
-    sender_ref = {}
+    replies = KeyedAsyncState()
 
     @push_queue(TSD[int, _RAW_FRAME_STREAM])
     def delta_to_graph(sender):
-        sender_ref["sender"] = sender
+        replies.attach(sender)
 
-    def run_query(credentials, request_id, table_path, columns, filters, sort,
-                  sender, previous):
+    def run_query(credentials, request_id, generation, table_path, columns,
+                  filters, sort, previous):
         if previous is not None:
             previous.result()
         try:
@@ -119,14 +120,14 @@ def delta_read_adaptor_raw_impl(
                 result = result.sort_by([
                     (name, "ascending" if ascending else "descending")
                     for name, ascending in sort])
-            sender({request_id: {
+            replies.publish(request_id, generation, {
                 "status": StreamStatus.OK, "status_msg": "",
                 "values": result, "timestamp": datetime.now(),
-            }})
+            })
         except Exception as error:
             logger.exception("Error reading delta table %s", table_path)
-            sender({request_id: {
-                "status": StreamStatus.ERROR, "status_msg": str(error)}})
+            replies.publish(request_id, generation, {
+                "status": StreamStatus.ERROR, "status_msg": str(error)})
 
     @sink_node(valid=("request_id", "table", "filters", "credentials", "executor"))
     def send_query(
@@ -137,17 +138,22 @@ def delta_read_adaptor_raw_impl(
     ):
         base, options = _credentials(
             credentials.value if credentials.valid else {}, path)
+        # One generation for the client's lifetime: a new query does not cancel
+        # the reply to the one before it.
+        generation = getattr(_state, "generation", None)
+        if generation is None:
+            generation = _state.generation = replies.begin(request_id.value)
         _submit(
             executor.value, _state, run_query, options, request_id.value,
-            base + table.value, columns.value, filters.value, sort.value,
-            sender_ref["sender"])
+            generation, base + table.value, columns.value, filters.value,
+            sort.value)
 
     @send_query.stop
-    def stop_send_query(request_id: TS[int], _state: STATE = None):
-        # A mapped child can stop after its push source during whole-graph
-        # teardown. The removal is then unobservable, so the sender's false
-        # result can be discarded here.
-        sender_ref["sender"]({request_id.value: __import__("hgraph").REMOVE})
+    def stop_send_query(request_id: TS[int]):
+        # The client can leave before its first reply. A mapped child can also
+        # stop after its push source during whole-graph teardown; the removal
+        # is then unobservable and the sender discards it.
+        replies.cancel(request_id.value)
 
     map_(
         lambda key, table, columns, filters, sort, credentials, executor:

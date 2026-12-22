@@ -33,28 +33,20 @@ class WiringNodeSignature:
 
 
 def _is_time_series(annotation):
-    import typing
+    from ._types import _is_ts_annotation, _ts_union_members
 
-    from ._types import (_GenericTsExpr, _TsExpr, _TypeVarSentinel,
-                         _type_var_is_scalar)
-
-    return (
-        isinstance(annotation, (_TsExpr, _GenericTsExpr))
-        or (
-            isinstance(annotation, (_TypeVarSentinel, typing.TypeVar))
-            and not _type_var_is_scalar(annotation)
-        )
-    )
+    return _is_ts_annotation(annotation) or bool(_ts_union_members(annotation))
 
 
 def _is_unresolved(annotation):
     import typing
 
-    from ._types import (_GenericTsExpr, _TypeVarSentinel,
+    from ._types import (_GenericTsExpr, _ts_union_members, _TypeVarSentinel,
                          _type_var_is_scalar)
 
     return (
-        isinstance(annotation, _GenericTsExpr)
+        any(map(_is_unresolved, _ts_union_members(annotation)))
+        or isinstance(annotation, _GenericTsExpr)
         or (
             isinstance(annotation, (_TypeVarSentinel, typing.TypeVar))
             and not _type_var_is_scalar(annotation)

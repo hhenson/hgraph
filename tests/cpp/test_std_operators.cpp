@@ -1158,6 +1158,18 @@ namespace
     using IntTslPairReferences  = TSL<REF<TS<Int>>, 2>;
     using IntTsd                = TSD<Int, TS<Int>>;
 
+    template <typename Op, typename R>
+    struct TsbAggregateGraph
+    {
+        static constexpr auto name = "tsb_aggregate_graph";
+
+        static Port<TS<R>> compose(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b, Port<TS<Int>> c)
+        {
+            using Fields = UnNamedTSB<Field<"a", TS<Int>>, Field<"b", TS<Int>>, Field<"c", TS<Int>>>;
+            return wire<Op, TS<R>>(w, stdlib::to_tsb<Fields>(w, a, b, c));
+        }
+    };
+
     Value handler_response_value(Int response, Str audit)
     {
         BundleBuilder builder{ValuePlanFactory::instance().type_for(
@@ -3883,6 +3895,39 @@ TEST_CASE("std operators: divmod_ returns quotient and remainder as a two-elemen
                  values<Value>(list_delta<TS<Float>>({{0, 2.0}, {1, 1.0}})));
 }
 
+TEST_CASE("std operators: float floor division takes the floor of the exact quotient")
+{
+    stdlib::register_standard_operators();
+    constexpr Float inf = std::numeric_limits<Float>::infinity();
+    struct Row
+    {
+        Float lhs, rhs, quotient, remainder;  // Python's divmod(lhs, rhs)
+    };
+    for (const Row &row : {Row{1.0, 0.1, 9.0, 0.09999999999999995}, Row{0.5, 0.1, 4.0, 0.09999999999999998},
+                           Row{1.0, 0.2, 4.0, 0.19999999999999996}, Row{-1.0, 0.1, -10.0, 5.551115123125783e-17},
+                           Row{1.0, -0.1, -10.0, -5.551115123125783e-17}, Row{-1.0, -0.1, 9.0, -0.09999999999999995},
+                           Row{5.0, inf, 0.0, 5.0}, Row{-5.0, inf, -1.0, inf}, Row{-7.5, 2.0, -4.0, 0.5}})
+    {
+        CAPTURE(row.lhs, row.rhs);
+        const auto lhs = values<Float>(row.lhs);
+        const auto rhs = values<Float>(row.rhs);
+        CHECK_OUTPUT(eval_node<stdlib::floordiv_>(lhs, rhs), values<Float>(row.quotient));
+        CHECK_OUTPUT(eval_node<stdlib::floordiv_>(lhs, rhs, stdlib::DivideByZero::Nan), values<Float>(row.quotient));
+        CHECK_OUTPUT(eval_node<stdlib::mod_>(lhs, rhs), values<Float>(row.remainder));
+        CHECK_OUTPUT(eval_node<stdlib::divmod_>(lhs, rhs),
+                     values<Value>(list_delta<TS<Float>>({{0, row.quotient}, {1, row.remainder}})));
+    }
+
+    // A mixed int and float pair uses the same arithmetic.
+    CHECK_OUTPUT(eval_node<stdlib::floordiv_>(values<Int>(1), values<Float>(0.1)), values<Float>(9.0));
+    CHECK_OUTPUT(eval_node<stdlib::floordiv_>(values<Int>(1), values<Float>(0.1), stdlib::DivideByZero::Nan),
+                 values<Float>(9.0));
+    CHECK_OUTPUT(eval_node<stdlib::divmod_>(values<Int>(1), values<Float>(0.1)),
+                 values<Value>(list_delta<TS<Float>>({{0, 9.0}, {1, 0.09999999999999995}})));
+    CHECK_OUTPUT(eval_node<stdlib::divmod_>(values<Float>(-5.5), values<Int>(2)),
+                 values<Value>(list_delta<TS<Float>>({{0, -3.0}, {1, 0.5}})));
+}
+
 TEST_CASE("std operators: pow_ preserves homogeneous integer results")
 {
     stdlib::register_standard_operators();
@@ -4597,6 +4642,22 @@ TEST_CASE("std operators: TSB len and is_empty are schema metadata")
     CHECK_OUTPUT(eval_node<TsbContainerMetadataGraph>(values<Int>(1), values<Str>(Str{"x"})), values<Bool>(true));
 }
 
+TEST_CASE("std operators: TSB aggregates skip a field that has never ticked (hgraph#2346)")
+{
+    stdlib::register_standard_operators();
+
+    // c ticks for the first time in the third cycle.
+    const auto a       = values<Int>(7, none, none);
+    const auto b       = values<Int>(none, 8, none);
+    const auto minus_a = values<Int>(-8, none, none);
+    const auto minus_b = values<Int>(none, -7, none);
+    const auto c       = values<Int>(none, none, 3);
+    CHECK_OUTPUT((eval_node<TsbAggregateGraph<stdlib::min_, Int>>(a, b, c)), values<Int>(7, 7, 3));
+    CHECK_OUTPUT((eval_node<TsbAggregateGraph<stdlib::max_, Int>>(minus_a, minus_b, c)), values<Int>(-8, -7, 3));
+    CHECK_OUTPUT((eval_node<TsbAggregateGraph<stdlib::sum_, Int>>(a, b, c)), values<Int>(7, 15, 18));
+    CHECK_OUTPUT((eval_node<TsbAggregateGraph<stdlib::mean, Float>>(a, b, c)), values<Float>(7.0, 7.5, 6.0));
+}
+
 TEST_CASE("std operators: TSB itemwise arithmetic maps each field through the scalar operators")
 {
     stdlib::register_standard_operators();
@@ -5169,6 +5230,33 @@ TEST_CASE("std operators: stream operators cover sampling filtering slicing and 
                                    set_delta<Int>({}, {1})))),
                  values<Value>(set_delta<Int>({1}, {}), none,
                                set_delta<Int>({}, {1}), none));
+}
+
+// hgraph#2290: opposing changes to one element inside a throttle window.
+TEST_CASE("std operators: throttle keeps the last of several opposing set changes in one window")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    const auto throttled = [](std::vector<std::optional<Value>> ticks) {
+        return eval_node<stdlib::throttle, TSS<Int>>(ticks, values<TimeDelta>(MIN_TD * 5));
+    };
+    const auto first = set_delta<Int>({1, 2}, {});
+    const auto add   = set_delta<Int>({1}, {});
+    const auto drop  = set_delta<Int>({}, {1});
+
+    // 1 is published, then removed, added and removed again: the removal wins.
+    CHECK_OUTPUT(throttled(values<Value>(first, drop, add, drop, none, none)),
+                 values<Value>(first, none, none, none, none, drop));
+    CHECK_OUTPUT(throttled(values<Value>(first, drop, add, set_delta<Int>({3}, {1}), none, none)),
+                 values<Value>(first, none, none, none, none, set_delta<Int>({3}, {1})));
+    // The mirror case: 1 is not published, and the last change adds it.
+    CHECK_OUTPUT(throttled(values<Value>(set_delta<Int>({2}, {}), add, drop, add, none, none)),
+                 values<Value>(set_delta<Int>({2}, {}), none, none, none, none, add));
+    // A window that cancels out publishes nothing and opens no new window, so
+    // the next change is published at once.
+    CHECK_OUTPUT(throttled(values<Value>(first, drop, add, none, none, none, none, set_delta<Int>({9}, {}))),
+                 values<Value>(first, none, none, none, none, none, none, set_delta<Int>({9}, {})));
 }
 
 TEST_CASE("std operators: TSB proxy lag preserves sparse field deltas")

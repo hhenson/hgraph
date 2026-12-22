@@ -3230,7 +3230,7 @@ class _join_Operator(_Protocol):
        Wiring-time join column or columns.
 
     ``how`` : scalar; ``str``
-       Join policy such as inner, left, right, or full where supported. Optional in overloads that show ``= ...``.
+       Join policy such as inner, left, right, or full where supported. Each key is one column that holds the key of every row, also of a row found in one frame only. Optional in overloads that show ``= ...``.
 
     ``suffix`` : scalar; ``str``
        Suffix applied to colliding right-hand column names. Optional in overloads that show ``= ...``.

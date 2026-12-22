@@ -1210,6 +1210,47 @@ namespace hgraph::stdlib
                 throw std::invalid_argument("join: unsupported join type '" + std::string{how} + "'");
             }
 
+            /** Give every row of a right or full join its key. ``joined`` holds
+                the left columns, then the right key columns in the order of
+                ``keys``, then the other right columns. The right keys move into
+                the left key columns: always for a right join, and where the left
+                key is null for a full join. Columns are taken by position,
+                because the suffix can give a right key the name of another
+                column. */
+            [[nodiscard]] std::shared_ptr<arrow::Table> restore_join_keys(
+                const std::shared_ptr<arrow::Table> &joined, const arrow::Schema &left,
+                const std::vector<std::string> &keys, bool full)
+            {
+                const auto left_count = static_cast<std::size_t>(left.num_fields());
+                auto       fields     = joined->schema()->fields();
+                auto       columns    = joined->columns();
+                for (std::size_t index = 0; index < left_count; ++index)
+                {
+                    const auto key = std::find(keys.begin(), keys.end(),
+                                               left.field(static_cast<int>(index))->name());
+                    if (key == keys.end()) { continue; }
+                    auto column = columns[left_count + static_cast<std::size_t>(key - keys.begin())];
+                    if (full)
+                    {
+                        auto merged = arrow::compute::CallFunction("coalesce", {columns[index], column});
+                        if (!merged.ok())
+                        {
+                            throw std::runtime_error("join: could not merge the key columns: " +
+                                                     merged.status().ToString());
+                        }
+                        column = merged->chunked_array();
+                    }
+                    fields[index]  = fields[index]->WithType(column->type());
+                    columns[index] = std::move(column);
+                }
+                const auto first = static_cast<std::ptrdiff_t>(left_count);
+                const auto last  = first + static_cast<std::ptrdiff_t>(keys.size());
+                fields.erase(fields.begin() + first, fields.begin() + last);
+                columns.erase(columns.begin() + first, columns.begin() + last);
+                return arrow::Table::Make(arrow::schema(std::move(fields), joined->schema()->metadata()),
+                                          std::move(columns), joined->num_rows());
+            }
+
             [[nodiscard]] const ValueTypeMetaData *field_type(
                 const ValueTypeMetaData *row, std::string_view name)
             {
@@ -1295,6 +1336,10 @@ namespace hgraph::stdlib
             }
 
             const auto type = join_type(how);
+            // These joins keep rows found only on the right. Arrow fills the
+            // left columns of such a row with nulls, keys included.
+            const bool restore_keys = type == arrow::acero::JoinType::RIGHT_OUTER ||
+                                      type == arrow::acero::JoinType::FULL_OUTER;
             if (type == arrow::acero::JoinType::RIGHT_SEMI ||
                 type == arrow::acero::JoinType::RIGHT_ANTI)
             {
@@ -1308,6 +1353,10 @@ namespace hgraph::stdlib
                 for (const auto &field : lhs.table->schema()->fields())
                 {
                     left_output.emplace_back(field->name());
+                }
+                if (restore_keys)
+                {
+                    right_output.assign(right_keys.begin(), right_keys.end());
                 }
                 if (type != arrow::acero::JoinType::LEFT_SEMI &&
                     type != arrow::acero::JoinType::LEFT_ANTI)
@@ -1341,7 +1390,9 @@ namespace hgraph::stdlib
                 throw std::runtime_error("join: Arrow hash join failed: " +
                                          result.status().ToString());
             }
-            return Frame{std::move(*result)};
+            if (!restore_keys) { return Frame{std::move(*result)}; }
+            return Frame{restore_join_keys(*result, *lhs.table->schema(), keys,
+                                           type == arrow::acero::JoinType::FULL_OUTER)};
         }
 
         namespace

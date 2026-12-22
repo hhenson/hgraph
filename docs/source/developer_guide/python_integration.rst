@@ -331,7 +331,10 @@ components:
   in hgraph; ``DebugContext`` is wiring-scope sugar over ``debug_print``,
   and the ``LOGGER`` injectable is a guarded facade over the native
   ``LoggerView``. Its normal Python logging calls enter the executor-owned
-  spdlog logger, exactly like native ``log_``, trace and runner messages. A
+  spdlog logger, exactly like native ``log_``, trace and runner messages.
+  A call whose arguments do not fit its message is handled as ``logging``
+  does: the error goes to ``sys.stderr`` (unless ``logging.raiseExceptions``
+  is off), the record is dropped and the node goes on. A
   configured Python ``graph_logger`` is an optional bridge sink rather than
   the injected object. ``logger_formatter`` receives native node context for
   both Python-authored and native nodes. Plain-value keyword arguments to

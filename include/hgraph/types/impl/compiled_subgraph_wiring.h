@@ -79,6 +79,7 @@ namespace hgraph::subgraph_wiring_detail
                 return candidate.input.service_path == input.service_path &&
                        candidate.input.service_kind == input.service_kind &&
                        candidate.input.definition == input.definition &&
+                       candidate.input.source_path == input.source_path &&
                        candidate.input.source_schema == input.source_schema &&
                        candidate.input.arg_tag == input.arg_tag &&
                        candidate.input.builder.label() == input.builder.label();

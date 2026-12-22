@@ -10,10 +10,14 @@
 #include <hgraph/types/value/json_codec.h>
 #include <hgraph/types/value/value_builder.h>
 #include <hgraph/types/temporal.h>
+#include <hgraph/types/time_series/visitor.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <fmt/ranges.h>
+
+#include <algorithm>
 #include <chrono>
 #include <limits>
 #include <string>
@@ -420,6 +424,136 @@ TEST_CASE("json operators: a dynamic TSL delta round-trips its removals")
                           dynamic_list_delta<TS<Int>>({{0, 7}}, {1}, 1))),
         values<Value>(dynamic_list_delta<TS<Int>>({{0, 1}, {1, 2}}, {}, 2),
                       dynamic_list_delta<TS<Int>>({{0, 7}}, {1}, 1)));
+}
+
+namespace
+{
+    // The parser's own output after each message: a message that raises must
+    // leave it as it was, so the next one starts from the last good value.
+    template <typename Out>
+    struct GuardedFromJsonGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "guarded_from_json_graph";
+
+        static Port<Out> compose(Wiring &w, Port<TS<Str>> text)
+        {
+            auto parsed = wire<stdlib::from_json, Out>(w, text).template as<Out>();
+            w.activate_error_capture(parsed.erased().peered_node(), node_error_ts_meta(), {});
+            return parsed;
+        }
+    };
+}  // namespace
+
+TEST_CASE("json operators: a message that raises changes nothing")
+{
+    stdlib::register_standard_operators();
+    using Pair = TSL<TS<Int>, 2>;
+    using List = TSL<TS<Int>>;
+    using Dict = TSD<Str, Pair>;
+    CHECK_OUTPUT(
+        eval_node<GuardedFromJsonGraph<Pair>>(
+            values<Str>(Str{R"([7, "bad"])"}, Str{"[null, 2]"}, Str{"[3, 4, 5]"}, Str{"[8, null]"})),
+        values<Value>(none, list_delta<TS<Int>>({{1, 2}}), none, list_delta<TS<Int>>({{0, 8}})));
+    CHECK_OUTPUT(
+        eval_node<GuardedFromJsonGraph<List>>(
+            values<Str>(Str{"[1, 2, 3]"}, Str{R"([9, "bad"])"}, Str{R"({"removed": [0], "modified": {"1": "bad"}})"},
+                        Str{"[null, 5]"})),
+        values<Value>(dynamic_list_delta<TS<Int>>({{0, 1}, {1, 2}, {2, 3}}, {}, 3), none, none,
+                      dynamic_list_delta<TS<Int>>({{1, 5}}, {2}, 2)));
+    CHECK_OUTPUT(
+        eval_node<GuardedFromJsonGraph<TSS<Int>>>(
+            values<Str>(Str{"[1]"}, Str{R"([2, "bad"])"}, Str{R"({"added": [3], "removed": ["bad"]})"}, Str{"[4]"})),
+        values<Value>(set_delta<Int>({1}, {}), none, none, set_delta<Int>({4}, {})));
+    // The first entry is good and the failure is inside the second.
+    const auto recorded = eval_node<GuardedFromJsonGraph<Dict>>(
+        values<Str>(Str{R"({"a": [1, 2]})"}, Str{R"({"a": null, "b": [1, "bad"]})"}, Str{R"({"a": [null, 3]})"}));
+    CHECK_OUTPUT(recorded,
+                 values<Value>(dict_delta<Str, Pair>({{Str{"a"}, list_delta<TS<Int>>({{0, 1}, {1, 2}})}}),
+                               none,
+                               dict_delta<Str, Pair>({{Str{"a"}, list_delta<TS<Int>>({{1, 3}})}})));
+}
+
+namespace
+{
+    std::string held_text(const TSInputView &ts)
+    {
+        const auto listed = [](const char *brackets, const std::vector<std::string> &parts) {
+            return fmt::format("{}{}{}", brackets[0], fmt::join(parts, ", "), brackets[1]);
+        };
+        std::vector<std::string> parts;
+        return visit(
+            ts,
+            [&](TSWInputView window) {
+                for (const ValueView value : window.values()) { parts.push_back(to_json_string(value)); }
+                return listed("[]", parts);
+            },
+            [&](TSLInputView list) {
+                for (std::size_t index = 0; index < list.size(); ++index) { parts.push_back(held_text(list.at(index))); }
+                return listed("[]", parts);
+            },
+            [&](TSDInputView dict) {
+                for (auto &&[key, child] : dict.items()) { parts.push_back(to_json_string(key) + ": " + held_text(child)); }
+                std::ranges::sort(parts);
+                return listed("{}", parts);
+            },
+            [&](TSBInputView bundle) {
+                for (auto &&[key, child] : bundle.items()) { parts.push_back(std::string{key} + ": " + held_text(child)); }
+                return listed("{}", parts);
+            },
+            [&](TSInputView) -> std::string { return ts.valid() ? to_json_string(ts.value()) : "-"; });
+    }
+
+    struct HeldTextNode
+    {
+        [[maybe_unused]] static constexpr auto name = "held_text_node";
+
+        static void eval(In<"ts", TsVar<"S">> ts, Out<TS<Str>> out) { out.set(held_text(ts.base())); }
+    };
+
+    // The whole held value after each message that ticks, so a write that was
+    // left behind without a tick shows in the next one.
+    template <typename Out>
+    struct GuardedHeldGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "guarded_held_graph";
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Str>> text)
+        {
+            return wire<HeldTextNode>(w, wire<GuardedFromJsonGraph<Out>>(w, text)).template as<TS<Str>>();
+        }
+    };
+}  // namespace
+
+TEST_CASE("json operators: a message a window refuses changes nothing")
+{
+    stdlib::register_standard_operators();
+    using Window  = TSW<Int, 2, 1>;
+    using Windows = TSL<Window, 2>;
+    using ByKey   = TSD<Str, Window>;
+    // The first window has room, the second does not.
+    CHECK_OUTPUT(
+        eval_node<GuardedHeldGraph<Windows>>(
+            values<Str>(Str{"[[7], [1, 2, 3]]"}, Str{"[null, [2]]"}, Str{"[[1, 2, 3], [4]]"}, Str{"[[7], null]"})),
+        values<Str>(none, Str{"[[], [2]]"}, none, Str{"[[7], [2]]"}));
+    CHECK_OUTPUT(
+        eval_node<GuardedHeldGraph<ByKey>>(
+            values<Str>(Str{R"({"a": [1]})"}, Str{R"({"a": [5], "b": [1, 2, 3]})"}, Str{R"({"b": [9]})"})),
+        values<Str>(Str{R"({"a": [1]})"}, none, Str{R"({"a": [1], "b": [9]})"}));
+
+    // A recorded event names the samples it drops: this one drops one, and
+    // only a window that holds one takes it. The good entry comes first.
+    const auto event = [](const char *removed) {
+        return fmt::format(R"({{"$hgraph.window": 1, "event": {{"removed": [], "modified": {{"a": )"
+                           R"({{"cleared": false, "added": [5], "removed": [], "replacement": null}}, "b": )"
+                           R"({{"cleared": false, "added": [6], "removed": [{}], "replacement": null}}}}}}}})",
+                           removed);
+    };
+    const char *sample = R"({"value": 1, "time": "1970-01-01 00:00:00.000001"})";
+    CHECK_OUTPUT(eval_node<GuardedHeldGraph<ByKey>>(
+                     values<Str>(Str{event(sample)}, Str{R"({"b": [1]})"}, Str{event(sample)}, Str{event("")},
+                                 Str{event("")})),
+                 values<Str>(none, Str{R"({"b": [1]})"}, Str{R"({"a": [5], "b": [6]})"},
+                             Str{R"({"a": [5, 5], "b": [6, 6]})"}, none));
 }
 
 TEST_CASE("json operators: write a list length or clear one position")

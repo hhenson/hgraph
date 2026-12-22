@@ -810,10 +810,15 @@ namespace hgraph::stdlib
         }
 
         /** Net a queue of canonical set deltas ({added, removed} bundles) into
-            one; an empty optional means the queue cancels out (add then
-            remove of the same element) and nothing should be emitted. The
+            the change they make to ``out``. The last change to an element
+            wins, and counts only if ``out`` does not already agree with it.
+            An add cannot be taken to mean that ``out`` lacks the element: the
+            queue may have removed it first, and a source that comes back
+            lists all its members as added (hgraph#2290). An empty optional
+            means the queue cancels out and nothing should be emitted. The
             bindings are the throttle's start-resolved TSS delta bindings. */
-        inline std::optional<Value> net_set_deltas(std::deque<BufferedDelta> &pending, const ThrottleState &state)
+        inline std::optional<Value> net_set_deltas(std::deque<BufferedDelta> &pending, const ThrottleState &state,
+                                                   const TSOutputView &out)
         {
             // Hashed, because every element of every queued delta asks "is this
             // already pending the other way?" -- answering from a list, and
@@ -822,11 +827,9 @@ namespace hgraph::stdlib
             using PendingValues = ankerl::unordered_dense::set<Value, ValueHash, ValueEqual>;
             PendingValues added;
             PendingValues removed;
-            const auto erase_matching = [](PendingValues &values, const ValueView &value) {
-                return values.erase(value) != 0;
-            };
-            const auto push_unique = [](PendingValues &values, const ValueView &value) {
-                if (!values.contains(value)) { values.emplace(value); }
+            const auto move_to = [](PendingValues &to, PendingValues &from, const ValueView &value) {
+                from.erase(value);
+                if (!to.contains(value)) { to.emplace(value); }
             };
 
             for (const auto &event : pending)
@@ -836,23 +839,31 @@ namespace hgraph::stdlib
                 const auto gone = bundle.field("removed").as_indexed_view();
                 for (std::size_t i = 0; i < gone.size(); ++i)
                 {
-                    const auto value = gone.at(i);
-                    if (!erase_matching(added, value)) { push_unique(removed, value); }
+                    move_to(removed, added, gone.at(i));
                 }
                 const auto fresh = bundle.field("added").as_indexed_view();
                 for (std::size_t i = 0; i < fresh.size(); ++i)
                 {
-                    const auto value = fresh.at(i);
-                    static_cast<void>(erase_matching(removed, value));
-                    push_unique(added, value);
+                    move_to(added, removed, fresh.at(i));
                 }
             }
-            if (added.empty() && removed.empty()) { return std::nullopt; }
 
+            const auto published = out.as_set();
+            bool       changed   = false;
+            const auto keep_changes = [&](SetBuilder &builder, const PendingValues &values, bool present) {
+                for (const Value &value : values)
+                {
+                    if (published.contains(value.view()) == present) { continue; }
+                    static_cast<void>(builder.insert(value.view()));
+                    changed = true;
+                }
+            };
             SetBuilder added_builder{state.set_bindings.primary};
-            for (const Value &value : added) { static_cast<void>(added_builder.insert(value.view())); }
+            keep_changes(added_builder, added, true);
             SetBuilder removed_builder{state.set_bindings.primary};
-            for (const Value &value : removed) { static_cast<void>(removed_builder.insert(value.view())); }
+            keep_changes(removed_builder, removed, false);
+            if (!changed) { return std::nullopt; }
+
             BundleBuilder bundle{state.delta_bundle_binding};
             bundle.set("added", finish_set(added_builder, state.set_bindings));
             bundle.set("removed", finish_set(removed_builder, state.set_bindings));
@@ -872,7 +883,7 @@ namespace hgraph::stdlib
 
         [[nodiscard]] inline bool throttle_release_set(ThrottleState &state, const TSOutputView &out)
         {
-            auto net = net_set_deltas(state.pending, state);
+            auto net = net_set_deltas(state.pending, state, out);
             if (!net.has_value()) { return false; }
             apply_delta(out, net->view());
             return true;

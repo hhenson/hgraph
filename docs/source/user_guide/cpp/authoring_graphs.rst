@@ -1145,7 +1145,8 @@ application registers.
 Paths may be **qualified with scalar arguments** —
 ``service::path("prices", arg<"tier">(Str{"premium"}))`` — and each distinct
 argument set is an independent service instance (the implementation's
-``Scalar<"path", Str>`` receives the full qualified string). A descriptor may
+``Scalar<"path", Str>`` receives the full qualified string). ``Int{1}`` and
+``Float{1.0}`` are different arguments and name different instances. A descriptor may
 set ``static constexpr std::string_view default_path`` to change its default.
 Registering two implementations on the **same** path is rejected at build time
 (``std::invalid_argument``). Service descriptors may also be **templates** —

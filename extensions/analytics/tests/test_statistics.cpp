@@ -183,6 +183,13 @@ namespace
                              values<Float>(1.0), "homogeneous bundle std");
         require_float_output(eval_node<BundleVarGraph>(values<Int>(1), values<Int>(2), values<Int>(3)),
                              values<Float>(1.0), "homogeneous bundle var");
+        // A field that has never ticked is not counted (hgraph#2346).
+        const auto a = values<Int>(7, none, none);
+        const auto b = values<Int>(none, 8, none);
+        const auto c = values<Int>(none, none, 3);
+        require_float_output(eval_node<BundleStdGraph>(a, b, c), values<Float>(0.0, std::sqrt(0.5), std::sqrt(7.0)),
+                             "partial bundle std");
+        require_float_output(eval_node<BundleVarGraph>(a, b, c), values<Float>(0.0, 0.5, 7.0), "partial bundle var");
     }
 
     template <typename Period, typename Minimum>

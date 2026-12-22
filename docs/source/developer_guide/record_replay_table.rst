@@ -272,6 +272,14 @@ Wire-format decisions (vs Python, recorded):
   Python tests require byte-identical delta JSON).
 - ``from_json`` applies the parsed value as the tick's delta — the Python
   support surface (``TS`` over scalars/compounds).
+- ``from_json`` reads a message to its end before it writes any of it. A message
+  that raises changes nothing, so under error capture the output still holds
+  what the last good message left, and the next message starts from there.
+  ``ParsedDelta`` holds the parsed message; ``validate_delta`` and
+  ``validate_current_value`` then ask, without writing, whether the output would
+  refuse any of it: a list position, a length, more samples than a window has
+  room for, or a window event that does not fit the samples the window holds.
+  A window event cannot follow another change to the same window in one message.
 - Not yet serialisable (throw at converter synthesis): ``bytes`` (no Python
   JSON form either), enum names (needs the runtime enum name table),
   ``Any``/CyclicBuffer/Queue.

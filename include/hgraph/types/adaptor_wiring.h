@@ -320,28 +320,10 @@ namespace hgraph::adaptor
         {
             using input_schema = input_schema_t<Interface>;
 
-            std::array<WiringPortRef, 2> sources{input.erased(), source.erased()};
-            std::array<WiringInputRef, 2> inputs{{
-                WiringInputRef{.source = sources[0]},
-                WiringInputRef{.source = sources[1], .rank_dependency = false},
-            }};
-            const auto *input_meta = input.erased().schema;
-            if (input_meta == nullptr)
-            {
-                input_meta = resolved_schema_meta<input_schema>(user_path.resolution, "adaptor input");
-            }
-            NodeBuilder builder = make_shared_output_capture_node(
-                adaptor_from_graph_path<Interface>(user_path), *input_meta);
-            builder.input_endpoint(graph_wiring_detail::input_endpoint_for_sources(
-                builder.type().schema()->input_schema,
-                std::span<const WiringPortRef>{sources.data(), sources.size()}));
-
-            WiringPortRef capture = w.add_node(std::type_index(typeid(input_capture_marker)),
-                                               std::move(builder),
-                                               std::span<const WiringInputRef>{inputs.data(), inputs.size()},
-                                               Value{});
-            w.add_same_cycle_pair(capture.peered_node(), source.node());
-            return capture.peered_node();
+            return boundary_detail::shared_output_relay_capture(
+                w, std::type_index(typeid(input_capture_marker)),
+                resolved_schema_meta<input_schema>(user_path.resolution, "adaptor input"),
+                adaptor_from_graph_path<Interface>(user_path), input.erased(), source.erased());
         }
 
         template <typename Interface>
@@ -365,14 +347,10 @@ namespace hgraph::adaptor
                                              const AdaptorPath &user_path)
         {
             using output_schema = output_schema_t<Interface>;
-            const auto *output_meta = output.erased().schema;
-            if (output_meta == nullptr)
-            {
-                output_meta = resolved_schema_meta<output_schema>(user_path.resolution, "adaptor output");
-            }
             // Shared with service::detail::capture_reference_service_output.
             return boundary_detail::shared_output_relay_capture(
-                w, std::type_index(typeid(output_capture_marker)), output_meta,
+                w, std::type_index(typeid(output_capture_marker)),
+                resolved_schema_meta<output_schema>(user_path.resolution, "adaptor output"),
                 adaptor_to_graph_path<Interface>(user_path), output.erased(), shared_output.erased());
         }
 

@@ -39,7 +39,7 @@ Accepted deviations (decision list, 2026-09-09)
 
 The differential parity campaign (``tools/parity``) reported 47 outstanding
 discrepancies against released hgraph 0.5.41. Each was decided individually on
-issue #810 as *accept*, *fix* or *discuss*. The twenty-four accepted here are
+issue #810 as *accept*, *fix* or *discuss*. The twenty-five accepted here are
 permanent: released behaviour this runtime deliberately does not reproduce.
 Thirteen came from #810; ``if_`` over an already-empty TSD joined them on
 2026-09-15 under the same no-change ruling as ``index_of``, and issue #819's
@@ -278,6 +278,12 @@ fingerprinted.
   over mixed numerics is the same case and is accepted on the same ground.
   The corpus cannot reach any of them: ``tools/parity/generate.py`` pins a
   comparison's two operands to one type, so the shape is never drawn.
+- **``min_`` and ``max_`` over a TSB with a field that has never ticked.**
+  Released hgraph publishes nothing until every field has ticked. This runtime
+  publishes from the first valid field and leaves the others out, as it does for
+  a fixed TSL (runtime spec OP-2, hgraph#2346). ``sum_``, ``mean`` and ``std``
+  over a TSB also use the valid fields only, and there released hgraph does
+  the same.
 - **A plain ``class P(CompoundScalar)`` with annotations.** Released hgraph
   requires ``@dataclass`` and otherwise raises ``P() takes no arguments``; this
   runtime constructs it.

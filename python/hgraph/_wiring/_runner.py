@@ -13,7 +13,7 @@ from .._signature import _is_time_series
 from .._types import (_GenericTsExpr, _TsExpr, _TypeVarSentinel,
                       _type_var_is_scalar)
 from ._core import (WiringError, WiringPort, _OperatorFunction, _unwrap,
-                    _wiring_lock, _wiring_stack, wire)
+                    _TopLevelWiring, wire)
 from ._graph import _GraphFn
 from ._node import _PyNode, _ensure_current_signature
 from ._sentinels import _simplify_delta
@@ -325,18 +325,7 @@ def _evaluate_graph(graph_fn, config, args, kwargs):
     restore_logger_state = False
     restore_start_time = False
     w = None
-    wiring_pushed = False
-    wiring_lock_held = False
-
-    def wiring_prepared():
-        """End process-wide wiring serialization before native execution."""
-        nonlocal wiring_pushed, wiring_lock_held
-        if wiring_pushed:
-            _wiring_stack.pop()
-            wiring_pushed = False
-        if wiring_lock_held:
-            _wiring_lock.release()
-            wiring_lock_held = False
+    top_level = None
 
     try:
         # Setup can raise -- config.graph_logger.setLevel() rejects a bad
@@ -352,14 +341,12 @@ def _evaluate_graph(graph_fn, config, args, kwargs):
             state[_GRAPH_LOGGER_FORMATTER_KEY] = config.logger_formatter
         config.graph_logger.setLevel(config.default_log_level)
 
-        _wiring_lock.acquire()
-        wiring_lock_held = True
+        top_level = _TopLevelWiring()
         realtime = config.run_mode == EvaluationMode.REAL_TIME
         w = _hgraph.Wiring(state._impl, realtime)
         w.configure_wiring_observers(
             config.trace_wiring, config.wiring_observers)
-        _wiring_stack.append(w)
-        wiring_pushed = True
+        top_level.push(w)
         wiring_started = time.perf_counter()
         previous_start_time = state.get("__start_time__", missing)
         restore_start_time = True
@@ -397,17 +384,15 @@ def _evaluate_graph(graph_fn, config, args, kwargs):
                     trace_back_depth=config.trace_back_depth,
                     capture_values=config.capture_values,
                     cleanup_on_error=config.cleanup_on_error,
-                    _on_prepared=wiring_prepared)
+                    _on_prepared=top_level.end)
     finally:
         try:
             if w is not None:
                 for line in w.wiring_trace_lines():
                     print(line)
                 w._release_seed_context()
-            if wiring_pushed:
-                _wiring_stack.pop()
-            if wiring_lock_held:
-                _wiring_lock.release()
+            if top_level is not None:
+                top_level.end()
             if restore_logger_state:
                 if previous_logger is missing:
                     state.pop(_GRAPH_LOGGER_KEY, None)
@@ -770,13 +755,12 @@ def eval_node(node, *args, output_type=None, resolution_dict=None,
     # otherwise opens one for exactly this run and closes it in the finally.
     _gs_scope = _global_state_scope()
     _global_state = _gs_scope.__enter__()
+    w = None
+    top_level = None
     try:
+        top_level = _TopLevelWiring()
         w = _hgraph.Wiring(_global_state._impl, realtime)
-    except BaseException:
-        _gs_scope.__exit__(None, None, None)
-        raise
-    _wiring_stack.append(w)
-    try:
+        top_level.push(w)
         w.configure_wiring_observers(__trace_wiring__, ())
         def _producer_annotation(annotation):
             """eval_node samples are values of the producer behind REF[T]."""
@@ -913,7 +897,8 @@ def eval_node(node, *args, output_type=None, resolution_dict=None,
             run = w.run(start_time=__start_time__, end_time=__end_time__,
                         realtime=realtime, trace=trace,
                         logger=_default_graph_logger(),
-                        observers=tuple(__observers__ or ()))
+                        observers=tuple(__observers__ or ()),
+                        _on_prepared=top_level.end)
             return None
         # hgraph parity: a REF graph output records its DEREFERENCED values,
         # and a structural TSB / TSL of references records per-field /
@@ -926,12 +911,15 @@ def eval_node(node, *args, output_type=None, resolution_dict=None,
         run = w.run(start_time=__start_time__, end_time=__end_time__,
                     realtime=realtime, trace=trace,
                     logger=_default_graph_logger(),
-                    observers=tuple(__observers__ or ()))
+                    observers=tuple(__observers__ or ()),
+                    _on_prepared=top_level.end)
     finally:
-        for line in w.wiring_trace_lines():
-            print(line)
-        w._release_seed_context()
-        _wiring_stack.pop()
+        if top_level is not None:
+            top_level.end()
+        if w is not None:
+            for line in w.wiring_trace_lines():
+                print(line)
+            w._release_seed_context()
         _gs_scope.__exit__(None, None, None)
     result_type = record_port.ts_type
     result = run._eval_recorded("eval_node::out", result_type, sparse=bool(__elide__))

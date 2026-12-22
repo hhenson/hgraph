@@ -886,6 +886,52 @@ def test_throttle_tss():
     assert eval_node(g, inputs, 3 * MIN_TD, __end_time__=MIN_ST + 12 * MIN_TD) == expected
 
 
+@pytest.mark.parametrize(
+    ("ticks", "released"),
+    [
+        ([{1, 2}, {Removed(1)}, {1}, {Removed(1)}], {Removed(1)}),
+        ([{1, 2}, {Removed(1)}, {1}, {3, Removed(1)}], {3, Removed(1)}),
+        ([{2}, {1}, {Removed(1)}, {1}], {1}),
+        ([{1, 2}, {Removed(1)}, {1}], None),
+    ],
+    ids=["remove-add-remove", "with-another-change", "add-remove-add", "remove-add"],
+)
+def test_throttle_tss_keeps_the_last_opposing_change(ticks, released):
+    """The last change to an element in a window wins (hgraph#2290)."""
+
+    @graph
+    def g(ts: TSS[int]) -> TSS[int]:
+        return throttle(ts, 5 * MIN_TD)
+
+    result = eval_node(g, ticks + [None] * 8)
+    assert result[0] == ticks[0]
+    assert [(i, v) for i, v in enumerate(result) if i and v is not None] == ([(5, released)] if released else [])
+
+
+@pytest.mark.parametrize(
+    ("ticks", "members"),
+    [
+        ([{0: {1, 2}}, {0: {Removed(1)}}], [2]),
+        ([{0: {2}}, {0: {1}}, {0: {Removed(1)}}], [2]),
+        ([{0: {1, 2}}], None),
+    ],
+    ids=["removed-after-return", "added-and-removed-after-return", "unchanged"],
+)
+def test_throttle_tss_source_returns_inside_the_window(ticks, members):
+    """A source that returns lists every member as added, also the published ones (hgraph#2290)."""
+
+    @compute_node
+    def content(ts: TSS[int]) -> TS[tuple[int, ...]]:
+        return tuple(sorted(ts.value))
+
+    @graph
+    def g(key: TS[int], d: TSD[int, TSS[int]]) -> TS[tuple[int, ...]]:
+        return content(throttle(d[key], 6 * MIN_TD))
+
+    result = eval_node(g, [0], [{0: {1, 2}}, {0: REMOVE}, *ticks] + [None] * 8)
+    assert [v for v in result if v is not None] == [(1, 2)] + ([tuple(members)] if members else [])
+
+
 def test_throttle_tsd_delay_first():
     @graph
     def g(ts: TSD[int, TS[int]], period: timedelta) -> TSD[int, TS[int]]:

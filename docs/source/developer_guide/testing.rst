@@ -75,13 +75,23 @@ scalar type when a test needs to exercise unregistered-type behaviour.
 Python integration tier
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-Python cases that run real-time graphs in a subprocess under a deadline carry
-``@pytest.mark.integration``. In ``python/tests`` these are the push-source hang
-cases of ``test_push_source_queues.py``. The wheel matrix leaves them out.
-``release-wheels.yml`` runs them once per platform when ``tools/ci_path_gate.py``
-selects the ``core`` tier for the changed paths, and always for a release. The
-full local gate (``-m "not wip"``) includes them, and ``-m integration`` runs
-them alone.
+Python cases that run real-time graphs in a subprocess under a deadline, or
+against real threads, files and sockets, carry ``@pytest.mark.integration``. In
+``python/tests`` these are the push-source hang cases of
+``test_push_source_queues.py`` and one or more cases of each of the ``delta``,
+``perspective``, ``sql`` and ``tornado`` adaptor suites. A case waits for the
+event it needs and sets no time limit: when its graph fails, ``run_graph``
+raises and the test releases every waiter. A failed request or a wrong result
+must end the graph too: the test signals that the work is done, not that it gave
+the expected answer, and asserts the answer afterwards. The wheel matrix leaves
+these cases out. ``release-wheels.yml`` runs them once per platform when
+``tools/ci_path_gate.py`` selects the ``core`` tier for the changed paths, and
+always for a release. The full local gate (``-m "not wip"``) includes them, and
+``-m integration`` runs them alone.
+
+The web extension's ``test_bad_input.py`` serves on a real socket and carries the
+same mark. Its tier is ``web``: ``test-platform-wheel.yml`` runs it with the
+extension's wheel installed when ``run-web-integration`` is set.
 
 The graph unit-testing toolkit (design record)
 ----------------------------------------------

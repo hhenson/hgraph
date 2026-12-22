@@ -157,6 +157,9 @@ class _PerspectiveRowPlan:
     def row_index(self, row):
         return row[self.index]
 
+    def logical_index(self, row):
+        return tuple(row[name] for name in self.index_columns)
+
     def rows(self, child):
         if self.value_kind == "bundle":
             delta = dict(child.delta_value)
@@ -329,7 +332,12 @@ def _publish_table_node(
                 })
                 history_data.append(sample)
 
-        indices = {plan.row_index(row) for row in rows}
+        if empty_row:
+            # The table is indexed by ``_id``, so removals are tracked by it too.
+            with state.index_to_id_lock:
+                for row in rows:
+                    row["_id"] = state.index_to_id[plan.logical_index(row)]
+        indices = {row["_id"] if empty_row else plan.row_index(row) for row in rows}
         previous = state.key_tracker.get(key, set() if plan.multi_row else None)
         if plan.multi_row:
             state.removed.update(previous - indices)
@@ -341,12 +349,15 @@ def _publish_table_node(
             state.key_tracker[key] = new_index
         state.removed.difference_update(indices)
 
-        if empty_row:
-            for row in rows:
-                logical = tuple(row[column] for column in plan.index_columns)
-                row["_id"] = state.index_to_id[logical]
         data.extend(rows)
 
+    if empty_row and state.removed:
+        # Released before ``update_table``: the edit callback takes this lock.
+        with state.index_to_id_lock:
+            for row_id in state.removed:
+                logical = state.index_to_id.reverse_get(row_id)
+                if logical is not None:
+                    del state.index_to_id[logical]
     if data or state.removed:
         state.manager.update_table(name, data, state.removed)
     if history is not None and history_data:

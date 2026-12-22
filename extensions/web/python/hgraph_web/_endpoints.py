@@ -7,23 +7,33 @@ itself when it is called inside the graph that wants it, so two graphs in one
 process never share route state.
 
 Codec helpers compose the native ``to_json``/``from_json`` operators over the
-``bytes`` bodies of the transport values; no JSON is encoded or decoded here.
+``bytes`` bodies of the transport values.  A client chooses those bytes, so a
+body or frame that cannot be decoded is refused rather than raised: an error
+raised in a node stops the graph for every client.
 """
 
 from __future__ import annotations
 
 import inspect
+import json
+import re
 import weakref
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 import _hgraph
 from hgraph import (
     TS,
+    TSB,
     CompoundScalar,
+    TimeSeriesSchema,
     compute_node,
+    exception_time_series,
     filter_,
     from_json,
     graph,
+    merge,
     not_,
     to_json,
 )
@@ -34,6 +44,7 @@ from hgraph._wiring._operator import _is_hidden_node_parameter
 
 from . import (
     HttpMethod,
+    HttpRespondRequest,
     HttpResponse,
     HttpServerRequest,
     WebHeader,
@@ -42,6 +53,7 @@ from . import (
     WsFrame,
     WsFrameKind,
     WsInboundFrame,
+    WsSendRequest,
     web_respond,
     web_serve,
     web_ws_send,
@@ -168,14 +180,6 @@ def _refusal(result: TS[AuthResult]) -> TS[HttpResponse]:
 
 
 @compute_node
-def _request_body_text(request: TS[HttpServerRequest]) -> TS[str]:
-    inbound = request.value.request
-    if inbound is None:
-        return None
-    return inbound.body.decode("utf-8")
-
-
-@compute_node
 def _response_from_text(
     payload: TS[str],
     status: int = 200,
@@ -193,10 +197,111 @@ def _response_from_text(
 # ---------------------------------------------------------------------------
 
 
-def request_json(request, tp):
-    """Decode a served request's body as JSON into ``tp``."""
+# The service path of the endpoint whose handler is being wired, so a decoder
+# used inside that handler can refuse a client's input itself.
+_SERVING_PATH: ContextVar[str | None] = ContextVar("hgraph_web_path", default=None)
 
-    return from_json[_as_time_series(tp)](_request_body_text(request))
+
+@contextmanager
+def _serving(path: str):
+    token = _SERVING_PATH.set(path)
+    try:
+        yield
+    finally:
+        _SERVING_PATH.reset(token)
+
+
+class _JsonText(TimeSeriesSchema):
+    text: TS[str]
+    invalid: TS[bool]
+
+
+def _check_json(text: str) -> dict:
+    """``text`` ready for the native decoder, or ``invalid``.
+
+    The native decoder recurses without a limit, ignores content after the
+    value, and does not combine surrogate pairs; this parse covers all three.
+    """
+
+    try:
+        value = json.loads(text)
+        if re.search(r"\\u[dD]", text):
+            text = json.dumps(value, ensure_ascii=False)
+            text.encode("utf-8")  # half a surrogate pair is not text
+    except (ValueError, RecursionError):
+        return {"invalid": True}
+    return {"text": text}
+
+
+@compute_node
+def _request_json_text(request: TS[HttpServerRequest]) -> TSB[_JsonText]:
+    inbound = request.value.request
+    if inbound is None:
+        return None
+    try:
+        text = inbound.body.decode("utf-8")
+    except UnicodeDecodeError:
+        return {"invalid": True}
+    return _check_json(text)
+
+
+@compute_node
+def _frame_json_text(text: TS[str]) -> TSB[_JsonText]:
+    return _check_json(text.value)
+
+
+@compute_node
+def _decode_failed(message: TS[str]) -> TS[bool]:
+    return True
+
+
+@compute_node(active=("invalid",))
+def _refused_request(
+    invalid: TS[bool], request: TS[HttpServerRequest]
+) -> TSB[HttpRespondRequest]:
+    return {
+        "request_id": request.value.request_id,
+        "response": HttpResponse(
+            400,
+            headers=(WebHeader("content-type", _TEXT_CONTENT_TYPE),),
+            body=b"invalid JSON body",
+        ),
+    }
+
+
+@compute_node(active=("invalid",))
+def _refused_frame(
+    invalid: TS[bool], frame: TS[WsInboundFrame]
+) -> TSB[WsSendRequest]:
+    return {
+        "connection_id": frame.value.connection_id,
+        "frame": WsFrame.close_frame(1007, "invalid JSON message"),
+    }
+
+
+def _decode_json(checked, tp):
+    """The decoded value, and a tick for each input that has none."""
+
+    value = from_json[_as_time_series(tp)](checked["text"])
+    failed = _decode_failed(exception_time_series(value).error_msg)
+    return value, merge(checked["invalid"], failed)
+
+
+def request_json(request, tp, path: str | None = None):
+    """Decode a served request's body as JSON into ``tp``.
+
+    A body that is not valid JSON for ``tp`` is answered 400 and does not tick.
+    ``path`` is the server's service path; inside an :func:`http_endpoint`
+    handler it is known.  Anywhere else, without it, such a request is left for
+    the server's request timeout to answer.
+    """
+
+    value, invalid = _decode_json(_request_json_text(request), tp)
+    path = _SERVING_PATH.get() if path is None else path
+    if path is not None:
+        refusal = _refused_request(invalid, request)
+        web_respond(refusal["request_id"], refusal["response"], path=path)
+    return value
 
 
 def json_response(value, status: int = 200):
@@ -225,10 +330,21 @@ def ws_binary(frame: TS[WsInboundFrame]) -> TS[bytes]:
     return inbound.data or b""
 
 
-def ws_json(frame, tp):
-    """Decode inbound text frames as JSON into ``tp``."""
+def ws_json(frame, tp, path: str | None = None):
+    """Decode inbound text frames as JSON into ``tp``.
 
-    return from_json[_as_time_series(tp)](ws_text(frame))
+    A frame that is not valid JSON for ``tp`` closes its connection with code
+    1007 and does not tick.  ``path`` is the server's service path; inside a
+    :func:`ws_endpoint` handler it is known.  Anywhere else, without it, such a
+    frame is ignored.
+    """
+
+    value, invalid = _decode_json(_frame_json_text(ws_text(frame)), tp)
+    path = _SERVING_PATH.get() if path is None else path
+    if path is not None:
+        refusal = _refused_frame(invalid, frame)
+        web_ws_send(refusal["connection_id"], refusal["frame"], path=path)
+    return value
 
 
 @compute_node
@@ -328,7 +444,8 @@ class _HttpEndpoint:
         if self._auth is not None:
             request = self._auth.gate(request, self._path)
 
-        handled = self._fn(request=request, **bound.arguments)
+        with _serving(self._path):
+            handled = self._fn(request=request, **bound.arguments)
         response = handled["response"] if self._auxiliary_output else handled
         web_respond(_request_id(request), response, path=self._path)
 
@@ -390,7 +507,8 @@ class _WsEndpoint:
         routed = web_ws_serve(self._route, path=self._path)
         served = {name: routed[name] for name in self._inputs}
 
-        handled = self._fn(**served, **bound.arguments)
+        with _serving(self._path):
+            handled = self._fn(**served, **bound.arguments)
         web_ws_send(handled["connection_id"], handled["frame"], path=self._path)
 
         result = handled if self._auxiliary_output else None

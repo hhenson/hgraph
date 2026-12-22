@@ -1,4 +1,5 @@
 import logging
+import string
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Mapping
@@ -24,7 +25,6 @@ from hgraph import (
     map_,
     null_sink,
     partition,
-    rekey,
     service_adaptor,
     service_adaptor_impl,
     throttle,
@@ -126,11 +126,11 @@ def sql_adaptor_batch_impl(
 
     request_ids = flip(ds_batch, unique=False)
     partitioned_options = partition(options_batch, ds_batch)
-    rekeyed_scope = rekey(scope_batch, ds_batch)
+    partitioned_scopes = partition(scope_batch, ds_batch)
     grouped_queries = map_(
         lambda key, scoped, opts: render_batch_query(
-            ds=key, scope=scoped, options=opts),
-        scoped=rekeyed_scope,
+            ds=key, scopes=scoped, options=opts),
+        scoped=partitioned_scopes,
         opts=partitioned_options,
         __keys__=request_ids.key_set,
     )
@@ -157,37 +157,112 @@ def sql_adaptor_batch_impl(
     )
 
 
-@compute_node(active=("options",))
+def _format_names(field: str, spec: str) -> set[str]:
+    """The options one replacement field reads, those of a nested format
+    specification such as ``{value:{width}}`` among them."""
+    names = {field.partition(".")[0].partition("[")[0]}
+    for _, nested, nested_spec, _ in string.Formatter().parse(spec or ""):
+        if nested is not None:
+            names |= _format_names(nested, nested_spec)
+    return names
+
+
+def _query_parts(source: BatchSqlDataSource) -> list[tuple[str, str, bool]] | None:
+    """The query as ``(literal text, replacement field, filtered)`` parts, or
+    ``None`` when it cannot be put together from its fields.
+
+    That is a data source with its own ``render``, and a field that reads
+    options both inside and outside ``filters``.
+    """
+    if type(source).render is not BatchSqlDataSource.render:
+        return None
+    parts = []
+    for literal, field, spec, conversion in string.Formatter().parse(source.query):
+        names = set() if field is None else _format_names(field, spec)
+        filtered = not names.isdisjoint(source.filters)
+        if filtered and not names.issubset(source.filters):
+            return None
+        parts.append((literal, "" if field is None else "".join((
+            "{", field, f"!{conversion}" if conversion else "",
+            f":{spec}" if spec else "", "}")), filtered))
+    return parts
+
+
+@compute_node(active=("scopes", "options"))
 def render_batch_query(
     ds: TS[BatchSqlDataSource],
-    scope: TS[Mapping[str, Scope]],
+    scopes: TSD[int, TS[Mapping[str, Scope]]],
     options: TSD[int, TS[dict[str, object]]],
 ) -> TSD[tuple[int, ...], TS[str]]:
+    """Render one query for each group of changed requests that can share it.
+
+    Only the columns in ``filters`` can separate the rows again afterwards, so
+    requests share a query only if every other option puts the same text in it.
+    Equal values are not enough, nor is equal ``str``: the query decides what is
+    read, as ``{asof:%Z}`` does. An option is formatted once and the query is
+    built from that text, since formatting again can give another. A request
+    whose text cannot be compared gets a query of its own.
+    """
     source = ds.value
-    collected = {}
-    for _, changed_options in options.modified_items():
-        for name, value in changed_options.value.items():
-            if name in source.filters:
-                collected.setdefault(name, []).append(value)
-            else:
-                collected[name] = value
-
-    if not collected:
-        return
-
-    adjusted = {
-        name: item.adjust(collected[name]) if name in collected else item.default()
-        for name, item in scope.value.items()
+    parts = _query_parts(source)
+    # A request can get its scope after its options: the two are throttled apart.
+    changed = dict.fromkeys((*options.modified_keys(), *scopes.added_keys()))
+    requests = {
+        request_id: (scopes[request_id].value, options[request_id].value)
+        for request_id in changed
+        if request_id in scopes and request_id in options
     }
-    if any(value is None for value in adjusted.values()):
-        logger.error(
-            "Collected None values for a batch query: %s, incoming options: %s",
-            adjusted,
-            options.delta_value,
-        )
-        return
 
-    return {tuple(options.modified_keys()): source.render(**adjusted)}
+    # Read each default once: one such as "now" differs on every call.
+    defaults = {}
+
+    def default(item):
+        if id(item) not in defaults:
+            defaults[id(item)] = item.default()
+        return defaults[id(item)]
+
+    groups = {}
+    for request_id, (scope, request) in requests.items():
+        fixed = {
+            name: item.adjust(request[name]) if name in request else default(item)
+            for name, item in scope.items()
+            if name not in source.filters
+        }
+        # A missing value is reported for its own request, never rendered.
+        text = (None if parts is None or any(value is None for value in fixed.values())
+                else tuple(field.format(**fixed)
+                           for _, field, filtered in parts if not filtered))
+        group = (
+            request_id if text is None else text,
+            frozenset((name, id(item)) for name, item in scope.items()
+                      if name in source.filters),
+        )
+        groups.setdefault(group, (scope, fixed, text, []))[3].append(request_id)
+
+    queries = {}
+    for scope, adjusted, text, request_ids in groups.values():
+        for name, item in scope.items():
+            if name in source.filters:
+                values = [requests[request_id][1][name]
+                          for request_id in request_ids
+                          if name in requests[request_id][1]]
+                adjusted[name] = item.adjust(values) if values else default(item)
+        if any(value is None for value in adjusted.values()):
+            logger.error(
+                "Collected None values for a batch query: %s, incoming options: %s",
+                adjusted,
+                {request_id: requests[request_id][1] for request_id in request_ids},
+            )
+            continue
+        if text is None:
+            query = source.render(**adjusted)
+        else:
+            fixed_text = iter(text)
+            query = "".join(
+                literal + (field.format(**adjusted) if filtered else next(fixed_text))
+                for literal, field, filtered in parts)
+        queries[tuple(request_ids)] = query
+    return queries or None
 
 
 @graph

@@ -144,6 +144,22 @@ namespace hgraph::python_bridge
             }
         }
 
+        /** Whether one logging argument supplies the ``%(name)s`` fields.
+
+            The rule of ``logging.LogRecord``: a non-empty
+            ``collections.abc.Mapping``. ``PyMapping_Check`` is not that test;
+            it accepts anything with ``__getitem__``, a tuple included. */
+        [[nodiscard]] bool is_logger_field_mapping(nb::handle argument)
+        {
+            const nb::object mapping = nb::module_::import_("collections.abc").attr("Mapping");
+            const int matches = PyObject_IsInstance(argument.ptr(), mapping.ptr());
+            if (matches < 0) { nb::raise_python_error(); }
+            if (matches == 0) { return false; }
+            const int non_empty = PyObject_IsTrue(argument.ptr());
+            if (non_empty < 0) { nb::raise_python_error(); }
+            return non_empty != 0;
+        }
+
         [[nodiscard]] nb::str format_logger_message(nb::handle message,
                                                      const nb::args &args)
         {
@@ -152,7 +168,7 @@ namespace hgraph::python_bridge
             if (args.empty()) { return text; }
 
             PyObject *operands = args.ptr();
-            if (args.size() == 1 && PyMapping_Check(args[0].ptr()) != 0)
+            if (args.size() == 1 && is_logger_field_mapping(args[0]))
             {
                 operands = args[0].ptr();
             }
@@ -160,6 +176,20 @@ namespace hgraph::python_bridge
                 PyUnicode_Format(text.ptr(), operands));
             if (!formatted.is_valid()) { nb::raise_python_error(); }
             return formatted;
+        }
+
+        /** Report a log call that cannot be formatted, and let the node go on.
+
+            ``logging`` prints such an error to ``sys.stderr`` and drops the
+            record (``Handler.handleError``). Its own handler formats the
+            record again here, so the report is the standard one, with the
+            node's call stack, and honours ``logging.raiseExceptions``. */
+        void report_logger_format_error(int native_level, nb::handle message, const nb::args &args)
+        {
+            const nb::object logging = nb::module_::import_("logging");
+            const nb::object record  = logging.attr("LogRecord")(
+                "hgraph", native_log_level_to_python(native_level), "", 0, message, args, nb::none());
+            logging.attr("StreamHandler")().attr("emit")(record);
         }
 
         [[nodiscard]] bool logger_kwarg_truthy(const nb::kwargs &kwargs,
@@ -242,7 +272,16 @@ namespace hgraph::python_bridge
             const LoggerView logger = self.checked();
             if (!logger.should_log(native_level)) { return; }
             validate_logger_kwargs(kwargs);
-            nb::str text = format_logger_message(message, args);
+            nb::str text;
+            try { text = format_logger_message(message, args); }
+            catch (const nb::python_error &error)
+            {
+                // The two that logging lets through as well.
+                if (!error.matches(PyExc_Exception) || error.matches(PyExc_RecursionError)) { throw; }
+                // The destination can have a higher threshold than the run logger.
+                if (logger.is_enabled_for(native_level)) { report_logger_format_error(native_level, message, args); }
+                return;
+            }
             append_logger_diagnostics(text, kwargs, exception_default);
             logger.log(native_level, nb::cast<std::string>(text));
         }
