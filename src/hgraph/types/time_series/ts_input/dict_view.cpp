@@ -116,6 +116,11 @@ namespace hgraph
         return data_view().structural_delta_current(view_.evaluation_time());
     }
 
+    bool TSDInputView::key_set_sampled() const
+    {
+        return view_.inherited_sampled_transition() && data_view().key_set().base().has_current_value();
+    }
+
     ValueView TSDInputView::key_at_slot(std::size_t slot) const { return data_view().key_at_slot(slot); }
 
     TSInputView TSDInputView::at_slot(std::size_t slot) const

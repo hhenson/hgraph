@@ -1829,8 +1829,18 @@ namespace hgraph::python_bridge
         {
             if (key_set_projection)
             {
-                const auto keys = projected_dict().data_view().key_set().base();
-                nb::object canonical = python_bridge::delta_value_to_python(keys, checked().evaluation_time());
+                const auto dict = projected_dict();
+                const auto keys = dict.data_view().key_set().base();
+                nb::object canonical;
+                if (dict.key_set_sampled())
+                {
+                    // The same change as added() and removed() (TS-15).
+                    nb::dict change;
+                    change["added"]   = added();
+                    change["removed"] = removed();
+                    canonical         = std::move(change);
+                }
+                else { canonical = python_bridge::delta_value_to_python(keys, checked().evaluation_time()); }
                 nb::object &shape = delta_shaper_slot();
                 return shape.is_valid() ? shape(canonical, PyTsType{keys.schema()}) : std::move(canonical);
             }
@@ -1858,8 +1868,9 @@ namespace hgraph::python_bridge
 
         [[nodiscard]] bool modified() const
         {
-            return key_set_projection ? projected_dict().data_view().key_set().modified(checked().evaluation_time())
-                                      : checked().modified();
+            if (!key_set_projection) { return checked().modified(); }
+            const auto dict = projected_dict();
+            return dict.key_set_sampled() || dict.data_view().key_set().modified(checked().evaluation_time());
         }
         [[nodiscard]] bool invalidated() const
         {
@@ -1879,7 +1890,9 @@ namespace hgraph::python_bridge
         [[nodiscard]] DateTime last_modified_time() const
         {
             if (!key_set_projection) { return checked().last_modified_time(); }
-            return projected_dict().data_view().key_set().base().last_modified_time();
+            const auto dict = projected_dict();
+            return dict.key_set_sampled() ? checked().evaluation_time()
+                                          : dict.data_view().key_set().base().last_modified_time();
         }
 
         // --- TSS ---

@@ -29,6 +29,11 @@ namespace hgraph
         [[nodiscard]] bool slot_modified(std::size_t slot) const;
         /** True when membership changed, including a sampled target rebind. */
         [[nodiscard]] bool structure_modified() const;
+        /** True when a link above this dictionary sampled in this cycle: the
+            key set is modified now, and ``added_keys()`` and
+            ``removed_keys()`` give its change against what the input showed
+            before, whatever the producer's own key-set clock says. */
+        [[nodiscard]] bool key_set_sampled() const;
         [[nodiscard]] ValueView key_at_slot(std::size_t slot) const;
         [[nodiscard]] TSInputView at_slot(std::size_t slot) const;
         [[nodiscard]] bool contains(const ValueView &key) const;
