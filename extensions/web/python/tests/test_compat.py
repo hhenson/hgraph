@@ -300,13 +300,15 @@ def test_distinct_route_requests_in_one_cycle_remain_keyed():
         peer=web.WebPeer(),
     )
 
-    [requests] = hg.eval_node(
+    [converted] = hg.eval_node(
         compat._to_compat_requests,
         [{101: bare, 202: captured}],
         url="/rest/?(.*)",
         captures=1,
     )
 
+    assert set(converted) == {"requests"}
+    requests = converted["requests"]
     assert set(requests) == {101, 202}
     assert requests[101].url_parsed_args == ("",)
     assert requests[202].url_parsed_args == ("item",)

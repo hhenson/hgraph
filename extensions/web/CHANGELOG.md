@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Answer a request that cannot be read or decoded with an error response; until
+  now one such request could stop the serving graph. Malformed and cut-off
+  requests get 400, too-large ones 413 or 431 instead of a closed connection. A
+  target that is not UTF-8 gets 400, and a header value that is not UTF-8 is
+  read as Latin-1. `request_json` answers a bad body with 400 and `ws_json`
+  closes the connection with code 1007; both take an optional `path` for use
+  outside an endpoint. In the compatibility layer a body or query that is not
+  UTF-8 gets 400, and a binary message that is not UTF-8 closes a `str`
+  WebSocket with code 1007.
 - Move released HTTP/REST and typed WebSocket clients onto native libcurl
   services. Retain legacy signatures and error values, support native
   NTLM/Negotiate authentication, and distinguish independent WebSocket

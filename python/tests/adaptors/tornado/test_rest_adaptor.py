@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import http.client
+import json
 import random
 import socket
 from threading import Thread
@@ -10,6 +11,10 @@ from frozendict import frozendict
 import pytest
 
 import hgraph as hg
+from hgraph.adaptors.tornado._rest_handler import (
+    _read_rest_request,
+    _SingleRestRequest,
+)
 from hgraph.adaptors.tornado import (
     HttpDeleteRequest,
     HttpGetRequest,
@@ -332,6 +337,171 @@ def test_http_response_with_an_unlisted_success_code_is_a_success():
         _convert_to_list_response, [HttpResponse(status_code=206, body=b'["a"]')])
     assert deleted.status is RestResultEnum.OK
     assert (listed.status, listed.ids) == (RestResultEnum.OK, ("a",))
+
+
+_JSON = {"Content-Type": "application/json"}
+_FORM = "application/x-www-form-urlencoded"  # what curl -d sends
+_GOOD_VALUE = '{"a": 1, "b": "b"}'
+_GOOD_ITEM = '{"id": "1", "value": ' + _GOOD_VALUE + "}"
+_DEEP = "[" * 200_000 + "]" * 200_000
+
+
+@hg.graph
+def _read_request(ts: hg.TS[HttpRequest]) -> hg.TSB[_SingleRestRequest]:
+    for leaf in (RestCreateRequest[MyCS], RestUpdateRequest[MyCS]):
+        hg.TS[leaf]
+    return _read_rest_request(ts, data_type=MyCS)
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ("not json", "Invalid request body"),
+        ("", "Invalid request body"),
+        ("null", "Invalid request body"),
+        ("[1]", "Invalid request body"),
+        (_GOOD_ITEM[:-3], "Invalid request body"),
+        (_GOOD_ITEM + " x", "Invalid request body"),
+        ('{"id": 1, "value": {"a": 1, "b": "b"}}', "Invalid request body"),
+        ('{"id": "1", "value": {"a": "z", "b": "b"}}', "Invalid request body"),
+        ('{"id": "1", "value": {"a": 9e99, "b": "b"}}', "Invalid request body"),
+        ('{"id": "\\ud800", "value": {"a": 1, "b": "b"}}', "Invalid request body"),
+        ('{"id": "1", "x": ' + _DEEP + "}", "Invalid request body"),
+        ("{}", "The request body needs an id and a value"),
+        ('{"id": "1"}', "The request body needs an id and a value"),
+        ('{"id": "1", "value": null}', "The request body needs an id and a value"),
+        ('{"value": {"a": 1, "b": "b"}}', "The request body needs an id and a value"),
+    ],
+    ids=lambda value: repr(value[:44]),
+)
+def test_unusable_create_body_is_refused_not_raised(body, reason):
+    (result,) = hg.eval_node(
+        _read_request, [HttpPostRequest(url=URL, headers=_JSON, body=body)])
+    assert set(result) == {"refused"}
+    assert result["refused"].status_code == 400
+    assert json.loads(result["refused"].body) == {"reason": reason}
+
+
+@pytest.mark.parametrize("body", ["", "{", "null", "3", '{"a": "z", "b": "b"}'])
+def test_unusable_update_body_is_refused_not_raised(body):
+    (result,) = hg.eval_node(_read_request, [HttpPutRequest(
+        url=URL, url_parsed_args=("1",), headers=_JSON, body=body)])
+    assert set(result) == {"refused"}
+    assert result["refused"].status_code == 400
+
+
+@pytest.mark.parametrize("content_type", [
+    None,
+    "",
+    "application/json",
+    "Application/JSON; charset=utf-8",
+    "application/x-www-form-urlencoded",
+    "text/plain",
+    "application/xml",
+    "not a type",
+])
+def test_the_body_is_read_as_json_whatever_its_content_type(content_type):
+    headers = {} if content_type is None else {"Content-Type": content_type}
+    good_create, good_update, bad = hg.eval_node(_read_request, [
+        HttpPostRequest(url=URL, headers=headers, body=_GOOD_ITEM),
+        HttpPutRequest(
+            url=URL, url_parsed_args=("1",), headers=headers, body=_GOOD_VALUE),
+        HttpPostRequest(url=URL, headers=headers, body="a=1&b=b"),
+    ])
+    assert good_create["accepted"] == RestCreateRequest[MyCS](
+        url=URL, id="1", value=MyCS(a=1, b="b"))
+    assert good_update["accepted"] == RestUpdateRequest[MyCS](
+        url=URL, id="1", value=MyCS(a=1, b="b"))
+    assert bad["refused"].status_code == 400
+
+
+def test_an_escaped_surrogate_pair_is_one_character():
+    (result,) = hg.eval_node(_read_request, [HttpPostRequest(
+        url=URL, headers=_JSON,
+        body='{"id": "1", "value": {"a": 1, "b": "\\ud83d\\ude00"}}')])
+    assert result["accepted"].value.b == "\U0001f600"
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+def test_rest_handler_answers_a_bad_body_and_keeps_serving(free_tcp_port, batch):
+    route = f"/rest-bad-{free_tcp_port}"
+    seen = []
+    answers = []
+
+    @hg.compute_node
+    def create(request: hg.TS[RestRequest]) -> hg.TS[RestResponse]:
+        value = request.value
+        if isinstance(value, RestDeleteRequest):
+            return RestDeleteResponse(status=RestResultEnum.OK)
+        seen.append(value.id)
+        return RestCreateResponse[MyCS](
+            status=RestResultEnum.CREATED, id=value.id, value=value.value)
+
+    if batch:
+        @hg.compute_node
+        def note_keys(requests: hg.TSD[int, hg.TS[RestRequest]]) -> hg.TS[bool]:
+            # A refused request must not appear, not even as an empty entry.
+            assert all(request.valid for request in requests.values())
+
+        @rest_handler(url=route, data_type=MyCS)
+        def handler(
+            request: hg.TSD[int, hg.TS[RestRequest]],
+        ) -> hg.TSD[int, hg.TS[RestResponse]]:
+            hg.null_sink(note_keys(request))
+            return hg.map_(create, request)
+    else:
+        @rest_handler(url=route, data_type=MyCS)
+        def handler(request: hg.TS[RestRequest]) -> hg.TS[RestResponse]:
+            return create(request)
+
+    def post(body, content_type="application/json"):
+        connection = http.client.HTTPConnection("127.0.0.1", free_tcp_port, timeout=10)
+        try:
+            connection.request("POST", route, body, {"Content-Type": content_type})
+            response = connection.getresponse()
+            response.read()
+            return response.status
+        finally:
+            connection.close()
+
+    @hg.push_queue(hg.TS[bool])
+    def drive_client(sender):
+        def run():
+            try:
+                _delete_when_route_ready(
+                    free_tcp_port, f"{route}/0", time.monotonic() + 10.0)
+                answers.extend([
+                    post(b"not json"), post(b"\xff"), post(_GOOD_ITEM, _FORM),
+                    post(b"a=1", _FORM), post(_GOOD_ITEM), post(b""),
+                    post(_GOOD_ITEM),
+                ])
+            except BaseException as error:
+                answers.append(error)
+            finally:
+                sender(True)
+
+        Thread(target=run, name="hgraph-rest-bad-body-test", daemon=True).start()
+
+    @hg.sink_node
+    def stop_when_done(
+        done: hg.TS[bool],
+        _engine: hg.EvaluationEngineApi = None,
+    ) -> None:
+        _engine.request_engine_stop()
+
+    @hg.graph
+    def application() -> None:
+        register_http_server_adaptor(free_tcp_port)
+        stop_when_done(drive_client())
+
+    with hg.GlobalContext(hg.GlobalState()):
+        hg.run_graph(
+            application,
+            end_time=hg.utc_now() + timedelta(seconds=30),
+            run_mode=hg.EvaluationMode.REAL_TIME,
+        )
+    assert answers == [400, 400, 201, 400, 201, 400, 201]
+    assert seen == ["1", "1", "1"]
 
 
 @pytest.fixture
