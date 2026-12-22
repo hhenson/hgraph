@@ -1,5 +1,7 @@
 #include <hgraph/python/retained_value.h>
 
+#include "python_ops_families.h"
+
 #include <hgraph/python/conversion.h>
 #include <hgraph/python/object_semantics.h>
 #include <hgraph/types/metadata/type_registry.h>
@@ -208,7 +210,8 @@ namespace hgraph::python_bridge
           }
 
           if (schema->value_kind() == ValueTypeKind::Tuple) {
-            if (PySequence_Check(source.ptr()) == 0) {
+            if (PySequence_Check(source.ptr()) == 0 ||
+                is_python_text_or_bytes(source)) {
               invalid_retained_python_value(*schema, "expects a Python list or tuple");
             }
             const Py_ssize_t count = PySequence_Size(source.ptr());
