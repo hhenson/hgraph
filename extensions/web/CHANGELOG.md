@@ -10,7 +10,9 @@
   closes the connection with code 1007; both take an optional `path` for use
   outside an endpoint. In the compatibility layer a body or query that is not
   UTF-8 gets 400, and a binary message that is not UTF-8 closes a `str`
-  WebSocket with code 1007.
+  WebSocket with code 1007. An error response to `HEAD` has no body. After an
+  answer to a request that was not read to its end, `keep_alive_timeout_ms`
+  bounds the wait for the client to close.
 - Move released HTTP/REST and typed WebSocket clients onto native libcurl
   services. Retain legacy signatures and error values, support native
   NTLM/Negotiate authentication, and distinguish independent WebSocket
