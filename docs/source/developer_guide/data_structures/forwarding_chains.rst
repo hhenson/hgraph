@@ -120,11 +120,14 @@ doubles past what survived the last one, so retention follows the producer's
 width plus the active and routed paths, not the keys ever read.
 
 An active path whose key the producer lacks waits for it. A producer notifies
-its observers once per cycle, so the path subscribes to its own key on that
-dictionary (``TSInputTargetKeyWatch``), and an arrival retries that path alone,
-however many keys arrive with it. A producer tick therefore does no work for
-the keys still absent. A path whose element was invalidated (an erased slot
-released) takes up its watch at the next producer notification. The release is
+its observers once per cycle, and a released slot invalidates its element part
+way through a cycle, so neither is a reliable report of a key arriving. Each
+active dictionary path therefore subscribes to its own key on that dictionary
+(``TSInputTargetKeyWatch``) for as long as it is active. The key's
+notification projects that path alone, so an arrival costs one path however
+many keys arrive or remain absent, and a producer tick does no work for the
+absent ones. The price is one keyed subscription per active dictionary path,
+installed at activation and moved at each retarget. The release of a slot is
 reported once per element, so the link indexes its observing nodes by tracking
 record from the first invalidation on, rather than walking the trie for each.
 ``getitem_`` releases the child it observes by key

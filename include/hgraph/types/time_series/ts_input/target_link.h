@@ -41,9 +41,11 @@ namespace hgraph::detail
     };
 
     /**
-     * A waiting dictionary path's subscription to its own key. A producer
-     * notifies its observers once per cycle, so a key written after another
-     * one would otherwise be missed (hgraph#2115).
+     * An active dictionary path's subscription to its own key, held for as
+     * long as the path is active. A producer notifies its observers once per
+     * cycle, and a released slot invalidates its element part way through a
+     * cycle, so only the key's own notification reliably reports the key
+     * arriving (hgraph#2115).
      */
     struct TSInputTargetKeyWatch final : Notifiable
     {
@@ -122,7 +124,7 @@ namespace hgraph::detail
         Value entry_key{};
         /** Extra nodes this (TSD) node owns under synthetic ``children`` keys. */
         std::size_t extra_children{0};
-        /** Held while this node's own key is missing from the dictionary. */
+        /** Held while this keyed node, or a descendant, is active. */
         std::unique_ptr<TSInputTargetKeyWatch> key_watch{};
         /** Key index of this (TSD) node's keyed children. */
         std::unique_ptr<TSInputTargetEntryIndex, TSInputTargetEntryIndexDelete> entry_index{};
@@ -184,10 +186,7 @@ namespace hgraph::detail
         void source_invalidated(const TSDataTracking *source) noexcept override;
         [[nodiscard]] TSInputTargetActiveNode *active_root() const noexcept;
         [[nodiscard]] TSInputTargetActiveNode &ensure_active_root();
-        /** Reattach the keyed path ``node`` after its key may have changed;
-            true when a subscribed position appeared with a value. */
-        bool retry_key_path(TSInputTargetActiveNode &node);
-        /** The watched key of the waiting path ``node`` changed. */
+        /** The watched key of the path ``node`` joined or left the dictionary. */
         void key_modified(TSInputTargetActiveNode &node, DateTime modified_time);
         void clear_active_observed() noexcept;
         /** Forget the observed / resolved handles of every active path
@@ -222,8 +221,6 @@ namespace hgraph::detail
         // A route change can stamp the link at the producer's edit time.
         // Only a notification on this subscription witnesses the edit.
         bool producer_notified{false};
-        /** Keyed paths to reattach at the next producer notification. */
-        std::vector<TSInputTargetActiveNode *> pending_keys{};
         /** Observing nodes by tracking record. Built at the first source
             invalidation, so n invalidations cost n lookups rather than n trie
             walks; entries are checked on use. */

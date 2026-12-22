@@ -3069,6 +3069,51 @@ TEST_CASE("Ticks while a dictionary key is awaited cost a flat amount", "[.][dic
     }
 }
 
+// Every active key is awaited and they arrive one per cycle: an arrival must
+// cost the same however many are still waiting.
+TEST_CASE("Awaited dictionary keys arriving one per cycle cost a flat amount", "[.][dict-key-scaling]") {
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *dict     = registry.tsd(integer, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    for (const int count : {2000, 4000, 8000, 16000, 32000}) {
+        TSOutput producer{dict}, empty{dict}, relay{endpoint};
+        {
+            auto view     = producer.view(MIN_ST);
+            auto mutation = view.as_dict().begin_mutation(MIN_ST);
+            for (int key = 0; key < count; ++key) {
+                Value k{key}, v{key};
+                mutation.set(k.view(), v.view());
+            }
+        }
+        relay.view().bind_forwarding_target(producer.view());
+        RecordingNotifiable rec;
+        TSInput             in{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+        in.view().bind_output(relay.view());
+        auto root  = in.view(&rec, MIN_ST);
+        auto items = root.as_dict();
+        for (int key = 0; key < count; ++key) {
+            Value k{key};
+            items.at(k.view()).make_active();
+        }
+        relay.view(MIN_ST + MIN_TD).bind_forwarding_target_sampled(empty.view(MIN_ST + MIN_TD));
+        rec.notified.clear();
+
+        const auto start = std::chrono::steady_clock::now();
+        for (int key = 0; key < count; ++key) {
+            const auto time = MIN_ST + (key + 2) * MIN_TD;
+            Value      k{key}, v{key};
+            auto       view = empty.view(time);
+            view.as_dict().begin_mutation(time).set(k.view(), v.view());
+        }
+        const double per_arrival =
+            std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / count;
+        REQUIRE(rec.notified.size() == static_cast<std::size_t>(count));
+        std::cout << "dict_key_arrival_per_cycle count=" << count << " per_arrival_ns=" << per_arrival << '\n';
+    }
+}
+
 // Alternate two one-entry producers, reading a fresh key after each move and
 // discarding the view: per-move cost and retained storage must stay flat.
 TEST_CASE("Fresh dictionary keys per retarget cost a flat amount and retain a flat amount", "[.][dict-key-scaling]") {
@@ -6763,4 +6808,61 @@ TEST_CASE("an active dictionary key subscribed after an erase is reattached when
         REQUIRE(recorder.notified == std::vector<DateTime>{at(step + 3)});
         step += 4;
     }
+}
+
+TEST_CASE("an awaited key is delivered when its element is released after the producer notified",
+          "[ts][input][dict-key-identity]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *inner    = registry.tsd(integer, registry.ts(integer));
+    const auto *outer    = registry.tsd(integer, inner);
+    const auto  endpoint = TSEndpointSchema::peered(outer);
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    const Value one{1}, two{2}, seven{7}, eight{8};
+    const auto  put = [](TSOutput &out, DateTime time, const Value &entry, const Value &key, int value) {
+        const Value stored{value};
+        auto        view     = out.view(time);
+        auto        entries  = view.as_dict();
+        auto        mutation = entries.begin_mutation(time);
+        auto        element  = mutation.at(entry.view());
+        element.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+
+    TSOutput producer{outer};
+    put(producer, at(0), one, seven, 70);
+    put(producer, at(0), one, eight, 80);
+    RecordingNotifiable recorder;
+    TSInput             input{TSInputBuilderFactory::checked_builder_for(*outer, endpoint)};
+    input.view().bind_output(producer.view());
+    auto root    = input.view(&recorder, at(0));
+    auto entries = root.as_dict();
+    auto first   = entries.at(one.view());
+    auto keyed   = first.as_dict();
+    auto held    = keyed.at(seven.view());
+    held.make_active();
+
+    {
+        auto view     = producer.view(at(1));
+        auto elements = view.as_dict();
+        auto mutation = elements.begin_mutation(at(1));
+        auto element  = mutation.at(one.view());
+        REQUIRE(element.as_dict().begin_mutation(at(1)).erase(seven.view()));
+    }
+    recorder.notified.clear();
+    // A sibling entry is written first, so the outer dictionary has already
+    // notified when entry 1 releases the old slot and takes key 7 again.
+    put(producer, at(2), two, eight, 82);
+    put(producer, at(2), one, seven, 72);
+    REQUIRE(recorder.notified == std::vector<DateTime>{at(2)});
+    auto arrived = held.borrowed_ref(at(2));
+    REQUIRE(arrived.valid());
+    CHECK(arrived.value().checked_as<int>() == 72);
+
+    // Activating a position no producer is bound to is allowed.
+    held.make_passive();
+    input.view(&recorder, at(3)).unbind_output();
+    held.make_active();
 }
