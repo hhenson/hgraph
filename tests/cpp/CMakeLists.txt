@@ -271,6 +271,7 @@ hgraph_add_test_objects(hgraph_wiring_test_objects
     test_graph_manifest.cpp
     test_graph_wiring.cpp
     test_key_storage_transparency.cpp
+    test_ts_sequence_realization.cpp
     test_ts_window_detached_value.cpp
     test_wiring_inspection.cpp
     test_graph_pruning.cpp
@@ -283,6 +284,8 @@ hgraph_add_test_objects(hgraph_wiring_test_objects
     test_service_runtime.cpp
     test_service_wiring.cpp
     test_static_node.cpp
+    test_storage_category_resolution.cpp
+    test_nested_storage_resolution.cpp
     test_native_bundle.cpp
     test_native_containers.cpp
     test_runtime_spec_conformance.cpp
@@ -327,6 +330,8 @@ hgraph_add_test_objects(hgraph_stdlib_test_objects
     test_spawn_checkpoint.cpp
     test_lower.cpp
     test_map.cpp
+    test_wired_fn_identity.cpp
+    wired_fn_identity_peer.cpp
     test_deferred_map.cpp
     test_dynamic_map_checkpoint.cpp
     test_mesh.cpp

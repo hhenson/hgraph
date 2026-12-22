@@ -85,3 +85,39 @@ def test_an_enum_is_registered_once_under_its_module_and_qualified_name():
     assert _value_type(Nested.Mode).name == (
         f"{__name__}.test_an_enum_is_registered_once_under_its_module_and_qualified_name"
         ".<locals>.Nested.Mode")
+
+
+def test_a_class_declared_again_takes_over_the_type_with_its_members():
+    def declare():
+        return _enum("Signal", {"STOP": 1, "GO": 2}, "enum_identity.redeclared")
+
+    def read_and_published(enum_class):
+        read = []
+
+        @hg.compute_node
+        def keep(value: TS[enum_class]) -> TS[enum_class]:
+            read.append(value.value)
+            return enum_class.GO
+
+        published = eval_node(keep, [enum_class.STOP])
+        return read[0], published[0]
+
+    first, second = declare(), declare()
+    # Going back to a class registers it again, though ``TS[...]`` has seen it.
+    for enum_class in (first, second, first, second):
+        read, published = read_and_published(enum_class)
+        assert read is enum_class.STOP
+        assert published is enum_class.GO
+
+
+def test_a_nested_annotation_of_a_class_registers_it_again():
+    def declare():
+        return _enum("Signal", {"STOP": 1, "GO": 2}, "enum_identity.nested")
+
+    first, second = declare(), declare()
+    for enum_class in (first, second, first):
+        @hg.compute_node
+        def keep(value: TS[tuple[enum_class, ...]]) -> TS[tuple[enum_class, ...]]:
+            return value.value
+
+        assert eval_node(keep, [(enum_class.GO,)])[0][0] is enum_class.GO

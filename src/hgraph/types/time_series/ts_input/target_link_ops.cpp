@@ -1219,6 +1219,20 @@ namespace hgraph::detail
             return state->slot_access->find_stored_slot(target, key);
         }
 
+        /** ``target_link_set_removed_range`` by key. */
+        [[nodiscard]] bool target_link_set_key_removed(const void *context, const void *memory, const ValueView &key)
+        {
+            [[maybe_unused]] const auto *state = static_cast<const TSInputTargetLinkContext *>(context);
+            assert(state->slot_access != nullptr);
+            if (target_link_previous_view(context, memory).valid())
+            {
+                return target_link_previous_contains_member(context, memory, key) &&
+                       !target_link_set_contains(context, memory, key);
+            }
+            const auto slot = target_link_set_find_stored_slot(context, memory, key);
+            return slot != TS_DATA_NO_CHILD_ID && target_link_set_slot_removed(context, memory, slot);
+        }
+
         [[nodiscard]] ValueView target_link_set_key_projector(const void *context,
                                                               const void *memory,
                                                               std::size_t slot)
@@ -2049,6 +2063,7 @@ namespace hgraph::detail
             ops.contains_impl                  = &target_link_set_contains;
             ops.find_slot_impl                 = &target_link_set_find_slot;
             ops.find_stored_slot_impl          = &target_link_set_find_stored_slot;
+            ops.key_removed_impl               = &target_link_set_key_removed;
             ops.make_values_range_impl         = &target_link_set_live_range;
             ops.make_added_values_range_impl   = &target_link_set_added_range;
             ops.make_removed_values_range_impl = &target_link_set_removed_range;

@@ -123,10 +123,28 @@ namespace hgraph::ts_data_plan_factory_detail
                                                             std::size_t aux_offset,
                                                             bool root_record = false);
 
+    /**
+     * What a canonical (schema-only) plan or type takes from the active graph:
+     * the realized value binding of the fixed TSB or TSL that ``schema`` is, or
+     * holds below dictionaries and growing lists. Empty outside a graph and
+     * when that binding is the exact one, so a cache of canonical results is
+     * keyed by the schema and this binding.
+     */
+    [[nodiscard]] ValueTypeRef canonical_realization(const TSValueTypeMetaData &schema);
+
     /** Resolve independently owned storage for a canonical TS role.
         ``embedded`` changes logical identity and labels, never the physical plan. */
     [[nodiscard]] TSRoleTypeRef standalone_ts_storage_type(const TSValueTypeMetaData &schema,
                                                               TypeRole role,
+                                                              bool embedded = false);
+
+    /** Output storage whose values carry the active graph's realization. It is
+        the exact storage outside a graph and for a schema with no closed Bundle. */
+    [[nodiscard]] TSRoleTypeRef realized_output_storage_type(const TSValueTypeMetaData &schema);
+
+    /** ``realized_output_storage_type`` for a window or a growing list. The interned plan
+        and operations are keyed by the element binding, so each graph gets its own. */
+    [[nodiscard]] TSRoleTypeRef realized_sequence_output_type(const TSValueTypeMetaData &schema,
                                                               bool embedded = false);
 
     [[nodiscard]] const TSDataOps &fixed_structured_ts_data_ops(const TSValueTypeMetaData      &schema,

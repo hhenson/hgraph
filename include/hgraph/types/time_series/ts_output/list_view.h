@@ -25,12 +25,18 @@ namespace hgraph
         /** New list length when it changed in this cycle, including zero. */
         [[nodiscard]] std::optional<std::size_t> size_modified() const;
         [[nodiscard]] bool empty() const;
-        [[nodiscard]] Range<TSOutputView> values() const;
-        [[nodiscard]] Range<TSOutputView> valid_values() const;
-        [[nodiscard]] Range<TSOutputView> modified_values() const;
-        [[nodiscard]] KeyValueRange<std::size_t, TSOutputView> items() const;
-        [[nodiscard]] KeyValueRange<std::size_t, TSOutputView> valid_items() const;
-        [[nodiscard]] KeyValueRange<std::size_t, TSOutputView> modified_items() const;
+        [[nodiscard]] Range<TSOutputView> values() const &;
+        Range<TSOutputView> values() && = delete;
+        [[nodiscard]] Range<TSOutputView> valid_values() const &;
+        Range<TSOutputView> valid_values() && = delete;
+        [[nodiscard]] Range<TSOutputView> modified_values() const &;
+        Range<TSOutputView> modified_values() && = delete;
+        [[nodiscard]] KeyValueRange<std::size_t, TSOutputView> items() const &;
+        KeyValueRange<std::size_t, TSOutputView> items() && = delete;
+        [[nodiscard]] KeyValueRange<std::size_t, TSOutputView> valid_items() const &;
+        KeyValueRange<std::size_t, TSOutputView> valid_items() && = delete;
+        [[nodiscard]] KeyValueRange<std::size_t, TSOutputView> modified_items() const &;
+        KeyValueRange<std::size_t, TSOutputView> modified_items() && = delete;
 
         /** In-place invalidations and truncated positions in the observed delta. */
         [[nodiscard]] Range<std::size_t> removed_positions() const &;
@@ -40,10 +46,14 @@ namespace hgraph
             empty ranges rather than throwing. */
         [[nodiscard]] Range<std::size_t> added_indices() const;
         [[nodiscard]] Range<std::size_t> removed_indices() const;
-        [[nodiscard]] Range<TSOutputView> added_values() const;
-        [[nodiscard]] Range<TSOutputView> removed_values() const;
-        [[nodiscard]] KeyValueRange<std::size_t, TSOutputView> added_items() const;
-        [[nodiscard]] KeyValueRange<std::size_t, TSOutputView> removed_items() const;
+        [[nodiscard]] Range<TSOutputView> added_values() const &;
+        Range<TSOutputView> added_values() && = delete;
+        [[nodiscard]] Range<TSOutputView> removed_values() const &;
+        Range<TSOutputView> removed_values() && = delete;
+        [[nodiscard]] KeyValueRange<std::size_t, TSOutputView> added_items() const &;
+        KeyValueRange<std::size_t, TSOutputView> added_items() && = delete;
+        [[nodiscard]] KeyValueRange<std::size_t, TSOutputView> removed_items() const &;
+        KeyValueRange<std::size_t, TSOutputView> removed_items() && = delete;
 
         /** Child view for a live OR retained (removed this cycle) index. */
         [[nodiscard]] TSOutputView retained_at(std::size_t index) const;

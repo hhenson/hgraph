@@ -439,12 +439,15 @@ namespace hgraph
             if (identity == other.identity) { return true; }
             if (identity == nullptr || other.identity == nullptr) { return false; }
             if (*identity == *other.identity) { return true; }
-            // Same type, two images. A Python extension is built with hidden
-            // visibility, so its ``typeid(stdlib::add_)`` is a separate object
-            // from the shared library's, and ``type_info::operator==`` compares
-            // those addresses. The mangled name is the identity that survives
-            // the boundary, so ``hg.zero[TS[int]](hg.add_)`` matches the marker
-            // the stdlib compares against.
+            // One operator marker, two images. A Python extension is built with
+            // hidden visibility, so its ``typeid(stdlib::add_)`` can be a
+            // separate object from the shared library's and compare unequal.
+            // An operator is identified by its registered name, so equal
+            // markers survive the boundary (``hg.zero[TS[int]](hg.add_)``).
+            // A node or graph has no such name, and ``type_info::name()``
+            // does not tell two file-local types of one name apart, so for
+            // those only the type itself counts.
+            if (operator_name.empty() || operator_name != other.operator_name) { return false; }
             const char *lhs = identity->name();
             const char *rhs = other.identity->name();
             return lhs != nullptr && rhs != nullptr && std::strcmp(lhs, rhs) == 0;
@@ -1035,8 +1038,8 @@ struct std::hash<hgraph::WiredFn>
     [[nodiscard]] std::size_t operator()(const hgraph::WiredFn &fn) const noexcept
     {
         // Hash the mangled name rather than ``hash_code()``: equality falls
-        // back to that name, so two images' typeinfo for one marker compare
-        // equal and must land in the same bucket.
+        // back to that name for an operator marker, so two images' typeinfo
+        // for one marker compare equal and must land in the same bucket.
         const std::size_t base = fn.identity != nullptr && fn.identity->name() != nullptr
                                      ? std::hash<std::string_view>{}(std::string_view{fn.identity->name()})
                                      : 0;

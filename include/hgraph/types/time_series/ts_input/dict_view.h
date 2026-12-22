@@ -72,6 +72,8 @@ namespace hgraph
         KeyValueRange<ValueView, TSInputView> added_items() && = delete;
         [[nodiscard]] Range<ValueView> removed_keys() const &;
         Range<ValueView> removed_keys() && = delete;
+        /** Whether ``key`` is in ``removed_keys()``, by one lookup. */
+        [[nodiscard]] bool key_was_removed(const ValueView &key) const;
         [[nodiscard]] Range<TSInputView> removed_values() const &;
         Range<TSInputView> removed_values() && = delete;
         [[nodiscard]] KeyValueRange<ValueView, TSInputView> removed_items() const &;

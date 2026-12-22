@@ -456,6 +456,22 @@ namespace hgraph
 
     namespace subgraph_wiring_detail
     {
+        /** The ``index``-th child of a structural source, refusing one it does
+            not have: the child list is read directly, so an unchecked index
+            would read past its end. */
+        [[nodiscard]] inline const WiringPortRef &structural_child_ref(const WiringPortRef &ts, std::size_t index,
+                                                                       const char *projection)
+        {
+            const auto &children = ts.structural_children();
+            if (index >= children.size())
+            {
+                throw std::out_of_range(std::string{projection} + ": index " + std::to_string(index) +
+                                        " is out of range for a structural source with " +
+                                        std::to_string(children.size()) + " children");
+            }
+            return children[index];
+        }
+
         /**
          * Erased core of ``tsl_element``: project the ``index``-th element ref
          * out of a TSL-shaped wiring source of any kind (peered output path,
@@ -475,7 +491,7 @@ namespace hgraph
                                                         ts.peered_output_kind());
                 }
                 case WiringPortRef::SourceKind::Structural:
-                    return ts.structural_children()[index];
+                    return structural_child_ref(ts, index, "tsl_element");
                 case WiringPortRef::SourceKind::Boundary:
                 {
                     std::vector<std::size_t> path = ts.boundary_path();
@@ -513,7 +529,7 @@ namespace hgraph
                                                         ts.peered_output_kind());
                 }
                 case WiringPortRef::SourceKind::Structural:
-                    return ts.structural_children()[index];
+                    return structural_child_ref(ts, index, "tsb_field");
                 case WiringPortRef::SourceKind::Boundary:
                 {
                     std::vector<std::size_t> path = ts.boundary_path();

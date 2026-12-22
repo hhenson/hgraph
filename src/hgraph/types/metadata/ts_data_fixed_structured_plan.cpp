@@ -45,7 +45,7 @@ namespace hgraph::ts_data_plan_factory_detail
             auto &factory = TSDataPlanFactory::instance();
             const auto *snapshot = active_type_realization();
             if (snapshot != nullptr && schema.value_schema != nullptr &&
-                (schema.kind == TSTypeKind::TS || schema.kind == TSTypeKind::TSB))
+                schema.kind == TSTypeKind::TS)
             {
                 const auto realized = value_type_for_active_realization(schema.value_schema);
                 const auto canonical = ValuePlanFactory::instance().type_for(schema.value_schema);
@@ -75,6 +75,10 @@ namespace hgraph::ts_data_plan_factory_detail
                 {
                     return factory.keyed_output_type_for(&schema, key).as_role();
                 }
+            }
+            if (snapshot != nullptr && (is_window_ts_data(schema) || is_dynamic_list_ts_data(schema)))
+            {
+                return realized_sequence_output_type(schema);
             }
             return factory.output_type_for(&schema).as_role();
         }
@@ -144,7 +148,7 @@ namespace hgraph::ts_data_plan_factory_detail
             }
             if (is_window_ts_data(schema))
             {
-                const auto *plan = role == TypeRole::Input
+                const auto *plan = role == TypeRole::Input || role == TypeRole::Output
                                        ? synthesise_window_plan(
                                              schema, realized_value_binding(schema.value_type))
                                        : synthesise_window_plan(schema);
@@ -440,6 +444,11 @@ namespace hgraph::ts_data_plan_factory_detail
         }
     }
 
+    TSRoleTypeRef realized_output_storage_type(const TSValueTypeMetaData &schema)
+    {
+        return realized_output_type(schema);
+    }
+
     TSRoleTypeRef embedded_ts_storage_type(const TSValueTypeMetaData      &schema,
                                               TypeRole                         role,
                                               const MemoryUtils::StoragePlan &root_plan,
@@ -487,7 +496,8 @@ namespace hgraph::ts_data_plan_factory_detail
         }
 
         if (is_dynamic_list_ts_data(schema) || is_window_ts_data(schema))
-            return standalone_ts_storage_type(schema, role, true);
+            return role == TypeRole::Output ? realized_sequence_output_type(schema, true)
+                                            : standalone_ts_storage_type(schema, role, true);
 
         const bool scalar = schema.kind == TSTypeKind::TS || schema.kind == TSTypeKind::SIGNAL ||
                             schema.kind == TSTypeKind::REF;

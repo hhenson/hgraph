@@ -2783,7 +2783,7 @@ are fixed when the graph is built.
    Collection, mapping, list, bundle, or other indexable input.
 
 ``key`` : time-series, scalar; ``TS[K]``, ``TS[int]``, ``int``, ``str``, ``TSS[K]``
-   Index, key, or slice selector supported by the chosen overload.
+   Index, key, or slice selector supported by the chosen overload. A string's index counts code points.
 
 ``default_value`` : time-series; ``TS[SCALAR]``
    Value emitted when the primary input has no usable value.
@@ -3896,7 +3896,7 @@ Time-series inputs are live graph edges. Wiring-time scalar choices
 are fixed when the graph is built.
 
 ``ts`` : time-series; ``TS[SCALAR]``, ``TS[str]``, ``TSS[K]``, ``TSD[K, V]``, ``TSL[TIME_SERIES_TYPE, SIZE]``, ``TIME_SERIES_TYPE_1``, ``TS[SCALAR_1]``
-   Collection, mapping, string, or supported structural value.
+   Collection, mapping, string, or supported structural value. A string's elements are its code points.
 
 Returns
 ~~~~~~~
@@ -7005,10 +7005,10 @@ are fixed when the graph is built.
    Source string.
 
 ``start`` : time-series; ``TS[int]``
-   Inclusive starting index.
+   Inclusive starting index, in code points.
 
 ``end`` : time-series; ``TS[int]``
-   Exclusive ending index.
+   Exclusive ending index, in code points.
 
 Returns
 ~~~~~~~

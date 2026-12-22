@@ -395,11 +395,16 @@ namespace hgraph::stdlib
             const auto *out = output_schema(resolution);
             const auto *input = time_series_schema_at(context, 0);
             const auto *in = ts_value_schema_at(context, 0);
-            return out != nullptr && out->kind == TSTypeKind::TS &&
-                   input != nullptr && input->kind == TSTypeKind::TS &&
-                   input != out &&
-                   in != nullptr && out->value_schema != nullptr &&
-                   TypeRegistry::instance().value_is_a(in, out->value_schema);
+            if (out == nullptr || out->kind != TSTypeKind::TS || input == nullptr || input->kind != TSTypeKind::TS)
+            {
+                return false;
+            }
+            // How either side is stored is not part of its type: a derived
+            // value held behind ``Owned`` or ``Shared`` is upcast as well.
+            const auto *derived = value_schema_without_storage(in);
+            const auto *base    = value_schema_without_storage(out->value_schema);
+            return derived != nullptr && base != nullptr && derived != base &&
+                   TypeRegistry::instance().value_is_a(derived, base);
         }
 
         static void eval(In<"ts", TsVar<"S">> ts, Out<TsVar<"__out__">> out)

@@ -21,6 +21,11 @@
  * identical v1 descriptor bytes; any storage-category or structural difference
  * produces distinct v1 bytes.
  *
+ * A recursive value schema has a finite descriptor. Each recursive edge is an
+ * ``Owned<>`` schema that refers to itself; one is written in full where the
+ * descriptor first meets it, and as its position in that order afterwards.
+ * Every other schema is written in full each time it appears.
+ *
  * Descriptor synthesis is cold-path (wiring/attachment time) and computed
  * on demand — no cache, no lock, no registry-reset interaction.
  *
@@ -95,7 +100,8 @@ namespace hgraph::manifest
      * Supported: the core atomic scalars (bool/int/float/str and the
      * engine date/time family), enums, and tuples/bundles/lists/sets/maps
      * of supported values (set and map content is emitted in canonical
-     * encoded-key order). Throws ``UnsupportedManifestValue`` otherwise.
+     * encoded-key order). An unset field, element or map value is encoded as
+     * unset, never as a default. Throws ``UnsupportedManifestValue`` otherwise.
      */
     HGRAPH_EXPORT void encode_manifest_scalar(CanonicalWriter &writer, const ValueView &value);
 

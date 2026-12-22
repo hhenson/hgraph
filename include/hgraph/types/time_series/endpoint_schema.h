@@ -182,6 +182,20 @@ namespace hgraph
      */
     [[nodiscard]] HGRAPH_EXPORT const ValueTypeMetaData *value_schema_without_storage(
         const ValueTypeMetaData *schema) noexcept;
+
+    /** Whether a value of this schema is held through a ``Shared<>`` handle, so
+        that copying it takes a reference and not a copy of the value. */
+    [[nodiscard]] HGRAPH_EXPORT bool value_schema_is_shared(const ValueTypeMetaData *schema) noexcept;
+
+    /**
+     * Whether two value schemas are one type once ``Owned<>`` is ignored at
+     * EVERY depth: ``tuple[Owned[B], ...]`` and ``tuple[B, ...]`` are, so a
+     * ``TS`` of either binds the other's output in place, without a copy
+     * (hgraph#2444). ``Shared<>`` inside a container still counts: a reader
+     * that expects plain elements would copy what the handle shares.
+     */
+    [[nodiscard]] HGRAPH_EXPORT bool value_schemas_match_without_owners(const ValueTypeMetaData *lhs,
+                                                                        const ValueTypeMetaData *rhs) noexcept;
 }  // namespace hgraph
 
 #endif  // HGRAPH_CPP_TIME_SERIES_ENDPOINT_SCHEMA_H

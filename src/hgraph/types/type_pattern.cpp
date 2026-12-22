@@ -6,12 +6,15 @@
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/time_series/endpoint_schema.h>  // time_series_schema_equivalent
 
+#include "detail/field_pairing.h"
+
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
 #include <algorithm>
 #include <ankerl/unordered_dense.h>
 #include <optional>
+#include <span>
 
 namespace hgraph
 {
@@ -32,24 +35,25 @@ namespace hgraph
         {
             if (!pattern.constraints.empty() &&
                 !std::ranges::any_of(pattern.constraints, [concrete](const ValueTypeMetaData *constraint) {
-                    return constraint != nullptr && constraint == concrete;
+                    return constraint != nullptr && value_schema_without_storage(constraint) == concrete;
                 }))
             {
                 return false;
             }
             if (pattern.bound == nullptr) { return true; }
-            return TypeRegistry::instance().value_is_a(concrete, pattern.bound);
+            return TypeRegistry::instance().value_is_a(concrete, value_schema_without_storage(pattern.bound));
         }
 
         [[nodiscard]] const ValueTypeMetaData *matching_input_constraint(
-            const ScalarPattern &pattern,
+            std::span<const ValueTypeMetaData *const> constraints,
             const ValueTypeMetaData *concrete)
         {
             const ValueTypeMetaData *best = nullptr;
             std::optional<std::size_t> best_distance;
             auto &registry = TypeRegistry::instance();
-            for (const ValueTypeMetaData *constraint : pattern.constraints)
+            for (const ValueTypeMetaData *declared : constraints)
             {
+                const ValueTypeMetaData *constraint = value_schema_without_storage(declared);
                 if (constraint == nullptr) { continue; }
                 const auto distance = registry.value_inheritance_distance(concrete, constraint);
                 if (distance.has_value() && (!best_distance.has_value() || *distance < *best_distance))
@@ -108,14 +112,65 @@ namespace hgraph
             return !pattern.children.empty() ? scalar_pattern_resolve(pattern.children[0], map) : nullptr;
         }
 
+        /** Where a scalar pattern stands: the payload of a ``TS``, any other
+            position (a ``TSS`` element, a ``TSD`` key, a scalar argument), or
+            inside a container at one of these. A ``TS`` binds a payload whose
+            containers hold owners in place; a key's layout must agree. */
+        enum class ScalarPosition
+        {
+            Payload,
+            PayloadElement,
+            Key,
+            KeyElement
+        };
+
+        [[nodiscard]] constexpr ScalarPosition element_of(ScalarPosition position) noexcept
+        {
+            return position == ScalarPosition::Payload || position == ScalarPosition::PayloadElement
+                       ? ScalarPosition::PayloadElement
+                       : ScalarPosition::KeyElement;
+        }
+
+        [[nodiscard]] constexpr bool is_element(ScalarPosition position) noexcept { return element_of(position) == position; }
+
+        /** Record how a matched variable was supplied (``ResolutionMap::scalar_storage``).
+            A container's layout follows its elements, so an element always
+            counts. A stored whole value does not: an overload resolves its own
+            positions plain and reads the port through input binding. A plain
+            one does count, since it means the uses of the variable differ. */
+        void record_match(const ScalarPattern &pattern, const ValueTypeMetaData *supplied, ScalarPosition position,
+                          ResolutionMap &map)
+        {
+            if (is_element(position) || !supplied->is_indirect()) { map.record_scalar_storage(pattern.name, supplied); }
+        }
+
+        /** Whether an input can take ``supplied`` where it resolves to ``type``.
+            A whole value may be a subtype. A stored element must be the type
+            itself, since no conversion reaches inside a container. */
+        [[nodiscard]] bool input_takes(const ValueTypeMetaData *supplied, const ValueTypeMetaData *type,
+                                       bool element)
+        {
+            if (supplied == nullptr || type == nullptr) { return false; }
+            const auto *concrete = value_schema_without_storage(supplied);
+            type                 = value_schema_without_storage(type);
+            return element && supplied->is_indirect() ? concrete == type
+                                                      : TypeRegistry::instance().value_is_a(concrete, type);
+        }
+
+        [[nodiscard]] bool match_scalar(const ScalarPattern &pattern, const ValueTypeMetaData *supplied,
+                                        ResolutionMap &map, ScalarPosition position);
+
         [[nodiscard]] bool input_scalar_pattern_match(
             const ScalarPattern &pattern,
-            const ValueTypeMetaData *concrete,
-            ResolutionMap &map)
+            const ValueTypeMetaData *supplied,
+            ResolutionMap &map,
+            ScalarPosition position = ScalarPosition::Payload)
         {
+            // The storage category takes no part in matching, at any depth and
+            // on the first use of a variable or a later one (hgraph#2285).
+            const ValueTypeMetaData *concrete = value_schema_without_storage(supplied);
             if (pattern.kind == ScalarPattern::Kind::HomogeneousTuple)
             {
-                concrete = value_schema_without_storage(concrete);
                 const ValueTypeMetaData *element = nullptr;
                 if (concrete != nullptr && concrete->value_kind() == ValueTypeKind::List)
                 {
@@ -127,14 +182,15 @@ namespace hgraph
                     element = homogeneous_tuple_element(concrete);
                 }
                 return element != nullptr && !pattern.children.empty() &&
-                       input_scalar_pattern_match(pattern.children[0], element, map);
+                       input_scalar_pattern_match(pattern.children[0], element, map, ScalarPosition::PayloadElement);
             }
             if (pattern.kind == ScalarPattern::Kind::Frame)
             {
                 auto &registry = TypeRegistry::instance();
                 if (!registry.is_frame(concrete) || concrete->element_type == nullptr ||
                     pattern.children.empty() || pattern.children.size() > 2 ||
-                    !input_scalar_pattern_match(pattern.children[0], concrete->element_type, map))
+                    !input_scalar_pattern_match(pattern.children[0], concrete->element_type, map,
+                                                ScalarPosition::PayloadElement))
                 {
                     return false;
                 }
@@ -144,28 +200,34 @@ namespace hgraph
             }
             if (pattern.kind == ScalarPattern::Kind::Concrete)
             {
-                return TypeRegistry::instance().value_is_a(concrete, pattern.meta);
+                // An element behind a shared handle matches only a pattern that names the handle.
+                if (is_element(position) && value_schema_is_shared(supplied)) { return supplied == pattern.meta; }
+                return input_takes(supplied, pattern.meta, is_element(position)) ||
+                       value_schemas_match_without_owners(supplied, pattern.meta);
             }
-            if (pattern.kind == ScalarPattern::Kind::Var)
+            if (pattern.kind == ScalarPattern::Kind::Var &&
+                (!pattern.constraints.empty() || map.find_scalar(pattern.name) != nullptr))
             {
-                if (const auto *bound = map.find_scalar(pattern.name); bound != nullptr)
+                if (!bind_input_scalar_variable(pattern.name, pattern.constraints, pattern.bound, supplied,
+                                                is_element(position), map))
                 {
-                    return concrete != nullptr && TypeRegistry::instance().value_is_a(concrete, bound);
+                    return false;
                 }
-                if (!pattern.constraints.empty())
-                {
-                    const ValueTypeMetaData *constraint = matching_input_constraint(pattern, concrete);
-                    if (constraint == nullptr ||
-                        (pattern.bound != nullptr &&
-                         !TypeRegistry::instance().value_is_a(constraint, pattern.bound)))
-                    {
-                        return false;
-                    }
-                    map.bind_scalar(pattern.name, constraint);
-                    return true;
-                }
+                record_match(pattern, supplied, position, map);
+                return true;
             }
-            return scalar_pattern_match(pattern, concrete, map);
+            return match_scalar(pattern, supplied, map, position);
+        }
+
+        template <typename Match>
+        [[nodiscard]] bool tsb_fields_match(const TypePattern &pattern, const TSValueTypeMetaData &concrete, Match &&match)
+        {
+            if (concrete.field_count() != pattern.children.size()) { return false; }
+            return detail::pair_fields_by_name(
+                pattern.children.size(), [&](std::size_t i) { return std::string_view{pattern.field_names[i]}; },
+                concrete.field_count(),
+                [&](std::size_t i) { return detail::tsb_field_name(concrete, i); },
+                [&](std::size_t i, std::size_t j) { return match(pattern.children[i], concrete.fields()[j].type); });
         }
 
         [[nodiscard]] bool named_tsb_pattern_match(const TypePattern &pattern,
@@ -225,38 +287,78 @@ namespace hgraph
         }
     }  // namespace
 
+    bool bind_input_scalar_variable(std::string_view name, std::span<const ValueTypeMetaData *const> constraints,
+                                    const ValueTypeMetaData *bound, const ValueTypeMetaData *supplied, bool element,
+                                    ResolutionMap &map)
+    {
+        const auto &registry = TypeRegistry::instance();
+        if (const auto *prior = map.find_scalar(name))
+        {
+            if (!input_takes(supplied, prior, element)) { return false; }
+            if (!element || !value_schema_is_shared(supplied)) { return true; }
+            // Shared elements beside plain ones have no common input layout.
+            const auto stored = map.scalar_storage.find(std::string{name});
+            return stored == map.scalar_storage.end() || stored->second == supplied;
+        }
+        const auto *constraint = matching_input_constraint(constraints, value_schema_without_storage(supplied));
+        bound                  = value_schema_without_storage(bound);
+        if (!input_takes(supplied, constraint, element) || (bound != nullptr && !registry.value_is_a(constraint, bound)))
+        {
+            return false;
+        }
+        map.bind_scalar(name, constraint);
+        return true;
+    }
+
     bool scalar_pattern_match(const ScalarPattern &pattern, const ValueTypeMetaData *concrete, ResolutionMap &map)
+    {
+        return match_scalar(pattern, concrete, map, ScalarPosition::Key);
+    }
+
+    namespace
+    {
+    bool match_scalar(const ScalarPattern &pattern, const ValueTypeMetaData *supplied, ResolutionMap &map,
+                      ScalarPosition position)
     {
         // The storage category takes no part in type resolution, so it is
         // stripped before anything is compared or bound: a variable binds the
         // type, never the category it happens to be stored behind.
-        concrete = value_schema_without_storage(concrete);
+        const ValueTypeMetaData *concrete = value_schema_without_storage(supplied);
         if (concrete == nullptr) { return false; }
+        const auto match_element = [&map, position](const ScalarPattern &child, const ValueTypeMetaData *element) {
+            return match_scalar(child, element, map, element_of(position));
+        };
         switch (pattern.kind)
         {
             case ScalarPattern::Kind::Var:
             {
+                if (!scalar_allowed_by_constraints(pattern, concrete)) { return false; }
                 if (const ValueTypeMetaData *bound = map.find_scalar(pattern.name))
                 {
-                    return bound == concrete && scalar_allowed_by_constraints(pattern, concrete);
+                    if (value_schema_without_storage(bound) != concrete) { return false; }
                 }
-                if (!scalar_allowed_by_constraints(pattern, concrete)) { return false; }
-                map.bind_scalar(pattern.name, concrete);
+                else { map.bind_scalar(pattern.name, concrete); }
+                record_match(pattern, supplied, position, map);
                 return true;
             }
-            case ScalarPattern::Kind::Concrete: return pattern.meta == concrete;  // interned: pointer identity
+            case ScalarPattern::Kind::Concrete:
+                // Interned, so the same type is the same pointer.
+                if (pattern.meta == supplied || pattern.meta == concrete) { return true; }
+                if (position == ScalarPosition::KeyElement) { return false; }
+                return value_schema_without_storage(pattern.meta) == concrete ||
+                       (position != ScalarPosition::Key && value_schemas_match_without_owners(pattern.meta, supplied));
             case ScalarPattern::Kind::UnknownTuple:
                 if (concrete->value_kind() == ValueTypeKind::List)
                 {
                     if (pattern.tuples_only && !concrete->is_variadic_tuple()) { return false; }
                     return pattern.children.empty() ||
-                           scalar_pattern_match(pattern.children[0], concrete->element_type, map);
+                           match_element(pattern.children[0], concrete->element_type);
                 }
                 if (concrete->value_kind() == ValueTypeKind::Tuple)
                 {
                     if (pattern.children.empty()) { return true; }
                     const ValueTypeMetaData *element = homogeneous_tuple_element(concrete);
-                    return element != nullptr && scalar_pattern_match(pattern.children[0], element, map);
+                    return element != nullptr && match_element(pattern.children[0], element);
                 }
                 return false;
             case ScalarPattern::Kind::HomogeneousTuple:
@@ -269,13 +371,13 @@ namespace hgraph
                 }
                 else if (concrete->value_kind() == ValueTypeKind::Tuple) { element = homogeneous_tuple_element(concrete); }
                 return element != nullptr && !pattern.children.empty() &&
-                       scalar_pattern_match(pattern.children[0], element, map);
+                       match_element(pattern.children[0], element);
             }
             case ScalarPattern::Kind::List:
                 return concrete->value_kind() == ValueTypeKind::List && !concrete->is_variadic_tuple() &&
                        !TypeRegistry::is_array(concrete) && concrete->is_fixed_size() == pattern.list_size.has_value() &&
                        (!pattern.list_size || concrete->fixed_size == *pattern.list_size) &&
-                       pattern.children.size() == 1 && scalar_pattern_match(pattern.children[0], concrete->element_type, map);
+                       pattern.children.size() == 1 && match_element(pattern.children[0], concrete->element_type);
             case ScalarPattern::Kind::SchemaProjection:
             {
                 if (!pattern.projected || !pattern.project_source || !pattern.project_value) { return false; }
@@ -310,30 +412,30 @@ namespace hgraph
                 }
                 for (std::size_t index = 0; index < pattern.children.size(); ++index)
                 {
-                    if (!scalar_pattern_match(pattern.children[index], concrete->fields[index].type, map)) { return false; }
+                    if (!match_element(pattern.children[index], concrete->fields[index].type)) { return false; }
                 }
                 return true;
             case ScalarPattern::Kind::Set:
                 return concrete->value_kind() == ValueTypeKind::Set && !pattern.children.empty() &&
-                       scalar_pattern_match(pattern.children[0], concrete->element_type, map);
+                       match_element(pattern.children[0], concrete->element_type);
             case ScalarPattern::Kind::Map:
                 return concrete->value_kind() == ValueTypeKind::Map && pattern.children.size() == 2 &&
-                       scalar_pattern_match(pattern.children[0], concrete->key_type, map) &&
-                       scalar_pattern_match(pattern.children[1], concrete->element_type, map);
+                       match_element(pattern.children[0], concrete->key_type) &&
+                       match_element(pattern.children[1], concrete->element_type);
             case ScalarPattern::Kind::Series:
                 return TypeRegistry::instance().is_series(concrete) &&
                        concrete->element_type != nullptr && !pattern.children.empty() &&
-                       scalar_pattern_match(pattern.children[0], concrete->element_type, map);
+                       match_element(pattern.children[0], concrete->element_type);
             case ScalarPattern::Kind::Frame:
                 if (!TypeRegistry::instance().is_frame(concrete) || concrete->element_type == nullptr ||
                     pattern.children.empty() || pattern.children.size() > 2 ||
-                    !scalar_pattern_match(pattern.children[0], concrete->element_type, map))
+                    !match_element(pattern.children[0], concrete->element_type))
                 {
                     return false;
                 }
                 if (pattern.children.size() == 1) { return concrete->key_type == nullptr; }
                 if (concrete->key_type == nullptr) { return pattern.optional_metadata; }
-                return scalar_pattern_match(pattern.children[1], concrete->key_type, map);
+                return match_element(pattern.children[1], concrete->key_type);
             case ScalarPattern::Kind::Array:
             {
                 if (!TypeRegistry::is_array(concrete) || pattern.children.empty()) { return false; }
@@ -360,7 +462,7 @@ namespace hgraph
                     current = current->element_type;
                 }
                 return !TypeRegistry::is_array(current) &&
-                       scalar_pattern_match(pattern.children[0], current, map);
+                       match_element(pattern.children[0], current);
             }
             case ScalarPattern::Kind::Bundle:
             {
@@ -383,17 +485,22 @@ namespace hgraph
                     if (arguments.size() != pattern.children.size()) { return false; }
                     for (std::size_t index = 0; index < arguments.size(); ++index)
                     {
-                        if (!scalar_pattern_match(pattern.children[index], arguments[index], map)) { return false; }
+                        if (!match_element(pattern.children[index], arguments[index])) { return false; }
                     }
                 }
                 if (!pattern.schema_var) { return true; }
-                if (const ValueTypeMetaData *bound = map.find_scalar(pattern.name)) { return bound == concrete; }
-                map.bind_scalar(pattern.name, concrete);
+                if (const ValueTypeMetaData *bound = map.find_scalar(pattern.name))
+                {
+                    if (value_schema_without_storage(bound) != concrete) { return false; }
+                }
+                else { map.bind_scalar(pattern.name, concrete); }
+                record_match(pattern, supplied, position, map);
                 return true;
             }
         }
         return false;
     }
+    }  // namespace
 
     bool size_pattern_match(const TypePattern &pattern, std::size_t concrete_size, ResolutionMap &map)
     {
@@ -829,21 +936,12 @@ namespace hgraph
                 else if (general.named_bundle && general.bundle_name != specific.bundle_name) { return false; }
                 // Fields pair by name, in any order (WIR-15).
                 if (general.field_names.size() != specific.field_names.size()) { return false; }
-                ankerl::unordered_dense::map<std::string_view, std::size_t> by_name;
-                for (std::size_t index = 0; index < specific.field_names.size(); ++index)
-                {
-                    by_name.emplace(specific.field_names[index], index);
-                }
-                for (std::size_t index = 0; index < general.children.size(); ++index)
-                {
-                    const auto found = by_name.find(general.field_names[index]);
-                    if (found == by_name.end() ||
-                        !ts_pattern_covers(general.children[index], specific.children[found->second], mode))
-                    {
-                        return false;
-                    }
-                }
-                return true;
+                return detail::pair_fields_by_name(
+                    general.children.size(), [&](std::size_t i) { return std::string_view{general.field_names[i]}; },
+                    specific.children.size(), [&](std::size_t i) { return std::string_view{specific.field_names[i]}; },
+                    [&](std::size_t i, std::size_t j) {
+                        return ts_pattern_covers(general.children[i], specific.children[j], mode);
+                    });
             }
             default: return false;
         }
@@ -915,14 +1013,9 @@ namespace hgraph
                 if (concrete->kind != TSTypeKind::TSB) { return false; }
                 if (pattern.schema_var) { return tsb_schema_var_match(pattern, concrete, map); }
                 if (!named_tsb_pattern_match(pattern, concrete, map)) { return false; }
-                if (concrete->field_count() != pattern.children.size()) { return false; }
-                for (std::size_t i = 0; i < pattern.children.size(); ++i)
-                {
-                    const TSFieldMetaData &field = concrete->fields()[i];
-                    if (field.name == nullptr || pattern.field_names[i] != field.name) { return false; }
-                    if (!input_ts_pattern_match_impl(pattern.children[i], field.type, map, false)) { return false; }
-                }
-                return true;
+                return tsb_fields_match(pattern, *concrete, [&](const TypePattern &child, const TSValueTypeMetaData *field) {
+                    return input_ts_pattern_match_impl(child, field, map, false);
+                });
             case TypePattern::Kind::REF:
                 return input_ts_pattern_match_impl(pattern.children[0],
                                               concrete->kind == TSTypeKind::REF ? concrete->referenced_ts() : concrete,
@@ -1004,7 +1097,8 @@ namespace hgraph
             }
             case TypePattern::Kind::Concrete: return time_series_schema_equivalent(pattern.meta, concrete);
             case TypePattern::Kind::TS:
-                return concrete->kind == TSTypeKind::TS && scalar_pattern_match(pattern.scalar, concrete->value_schema, map);
+                return concrete->kind == TSTypeKind::TS &&
+                       match_scalar(pattern.scalar, concrete->value_schema, map, ScalarPosition::Payload);
             case TypePattern::Kind::TSS:
                 return concrete->kind == TSTypeKind::TSS && concrete->value_schema != nullptr &&
                        scalar_pattern_match(pattern.scalar, concrete->value_schema->element_type, map);
@@ -1031,14 +1125,9 @@ namespace hgraph
                 if (concrete->kind != TSTypeKind::TSB) { return false; }
                 if (pattern.schema_var) { return tsb_schema_var_match(pattern, concrete, map); }
                 if (!named_tsb_pattern_match(pattern, concrete, map)) { return false; }
-                if (concrete->field_count() != pattern.children.size()) { return false; }
-                for (std::size_t i = 0; i < pattern.children.size(); ++i)
-                {
-                    const TSFieldMetaData &field = concrete->fields()[i];
-                    if (field.name == nullptr || pattern.field_names[i] != field.name) { return false; }
-                    if (!ts_pattern_match(pattern.children[i], field.type, map)) { return false; }
-                }
-                return true;
+                return tsb_fields_match(pattern, *concrete, [&](const TypePattern &child, const TSValueTypeMetaData *field) {
+                    return ts_pattern_match(child, field, map);
+                });
             case TypePattern::Kind::REF:
                 return concrete->kind == TSTypeKind::REF && ts_pattern_match(pattern.children[0], concrete->referenced_ts(), map);
             case TypePattern::Kind::Signal: return concrete->kind == TSTypeKind::SIGNAL;
@@ -1118,7 +1207,7 @@ namespace hgraph
     {
         switch (pattern.kind)
         {
-            case ScalarPattern::Kind::Var: return map.find_scalar(pattern.name);
+            case ScalarPattern::Kind::Var: return map.find_stored_scalar(pattern.name);
             case ScalarPattern::Kind::Concrete: return pattern.meta;
             case ScalarPattern::Kind::UnknownTuple: return nullptr;
             case ScalarPattern::Kind::List:
@@ -1198,12 +1287,16 @@ namespace hgraph
                 }
                 return TypeRegistry::instance().array(element, dimensions);
             }
-            case ScalarPattern::Kind::Bundle: return pattern.schema_var ? map.find_scalar(pattern.name) : nullptr;
+            case ScalarPattern::Kind::Bundle: return pattern.schema_var ? map.find_stored_scalar(pattern.name) : nullptr;
         }
         return nullptr;
     }
 
-    const TSValueTypeMetaData *ts_pattern_resolve(const TypePattern &pattern, const ResolutionMap &map)
+    namespace
+    {
+    // ``nested``: the pattern is a time-series inside another, so its payload variable keeps
+    // the storage it was supplied in, as in ``ts_child_resolver``.
+    const TSValueTypeMetaData *resolve_ts_pattern(const TypePattern &pattern, const ResolutionMap &map, bool nested)
     {
         TypeRegistry &registry = TypeRegistry::instance();
         switch (pattern.kind)
@@ -1212,7 +1305,9 @@ namespace hgraph
             case TypePattern::Kind::Concrete: return pattern.meta;
             case TypePattern::Kind::TS:
             {
-                const ValueTypeMetaData *value = scalar_pattern_resolve(pattern.scalar, map);
+                const ValueTypeMetaData *value = !nested && pattern.scalar.kind == ScalarPattern::Kind::Var
+                                                     ? map.find_payload_scalar(pattern.scalar.name)
+                                                     : scalar_pattern_resolve(pattern.scalar, map);
                 return value != nullptr ? registry.ts(value) : nullptr;
             }
             case TypePattern::Kind::TSS:
@@ -1222,7 +1317,7 @@ namespace hgraph
             }
             case TypePattern::Kind::TSL:
             {
-                const TSValueTypeMetaData *element = ts_pattern_resolve(pattern.children[0], map);
+                const TSValueTypeMetaData *element = resolve_ts_pattern(pattern.children[0], map, true);
                 if (element == nullptr) { return nullptr; }
                 std::size_t size = pattern.fixed_size;
                 if (pattern.size_var)
@@ -1236,7 +1331,7 @@ namespace hgraph
             case TypePattern::Kind::TSD:
             {
                 const ValueTypeMetaData   *key   = scalar_pattern_resolve(pattern.scalar, map);
-                const TSValueTypeMetaData *value = ts_pattern_resolve(pattern.children[0], map);
+                const TSValueTypeMetaData *value = resolve_ts_pattern(pattern.children[0], map, true);
                 return (key != nullptr && value != nullptr) ? registry.tsd(key, value) : nullptr;
             }
             case TypePattern::Kind::TSW:
@@ -1254,7 +1349,7 @@ namespace hgraph
                 fields.reserve(pattern.children.size());
                 for (std::size_t i = 0; i < pattern.children.size(); ++i)
                 {
-                    const TSValueTypeMetaData *child = ts_pattern_resolve(pattern.children[i], map);
+                    const TSValueTypeMetaData *child = resolve_ts_pattern(pattern.children[i], map, true);
                     if (child == nullptr) { return nullptr; }
                     fields.emplace_back(pattern.field_names[i], child);
                 }
@@ -1267,7 +1362,7 @@ namespace hgraph
                     if (origin == nullptr) { return nullptr; }
                     std::vector<const ValueTypeMetaData *> parents;
                     for (const auto &parent_pattern : pattern.nominal_parents) {
-                        const auto *parent = ts_pattern_resolve(parent_pattern, map);
+                        const auto *parent = resolve_ts_pattern(parent_pattern, map, true);
                         if (parent == nullptr) { return nullptr; }
                         parents.push_back(parent->value_schema);
                     }
@@ -1285,12 +1380,18 @@ namespace hgraph
             }
             case TypePattern::Kind::REF:
             {
-                const TSValueTypeMetaData *target = ts_pattern_resolve(pattern.children[0], map);
+                const TSValueTypeMetaData *target = resolve_ts_pattern(pattern.children[0], map, true);
                 return target != nullptr ? registry.ref(target) : nullptr;
             }
             case TypePattern::Kind::Signal: return registry.signal();
         }
         return nullptr;
+    }
+    }  // namespace
+
+    const TSValueTypeMetaData *ts_pattern_resolve(const TypePattern &pattern, const ResolutionMap &map)
+    {
+        return resolve_ts_pattern(pattern, map, false);
     }
 
     ScalarPattern substitute_scalar_patterns(
@@ -1376,6 +1477,42 @@ namespace hgraph
             child = substitute_size_patterns(std::move(child), replacements);
         }
         for (TypePattern &parent : pattern.nominal_parents) { parent = substitute_size_patterns(std::move(parent), replacements); }
+        return pattern;
+    }
+
+    ScalarPattern substitute_ts_patterns(
+        ScalarPattern pattern,
+        const std::unordered_map<std::string, TypePattern> &replacements)
+    {
+        for (ScalarPattern &child : pattern.children)
+        {
+            child = substitute_ts_patterns(std::move(child), replacements);
+        }
+        if (pattern.projected)
+        {
+            pattern.projected = std::make_shared<const TypePattern>(
+                substitute_ts_patterns(*pattern.projected, replacements));
+        }
+        return pattern;
+    }
+
+    TypePattern substitute_ts_patterns(
+        TypePattern pattern,
+        const std::unordered_map<std::string, TypePattern> &replacements)
+    {
+        // ``TSB[~S]`` is also a time-series variable, spelt as a bundle.
+        if (pattern.kind == TypePattern::Kind::Var ||
+            (pattern.kind == TypePattern::Kind::TSB && pattern.schema_var))
+        {
+            const auto replacement = replacements.find(pattern.name);
+            if (replacement != replacements.end()) { return replacement->second; }
+        }
+        pattern.scalar = substitute_ts_patterns(std::move(pattern.scalar), replacements);
+        for (TypePattern &child : pattern.children)
+        {
+            child = substitute_ts_patterns(std::move(child), replacements);
+        }
+        for (TypePattern &parent : pattern.nominal_parents) { parent = substitute_ts_patterns(std::move(parent), replacements); }
         return pattern;
     }
 

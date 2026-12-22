@@ -1808,8 +1808,11 @@ def _value_type(scalar):
             return (_hgraph.frame_vt(row) if scalar.metadata is None
                     else _hgraph.frame_vt(row, _value_type(scalar.metadata)))
         except _GenericType as error:
+            children = [_scalar_pattern(scalar.schema)]
+            if scalar.metadata is not None:
+                children.append(_scalar_pattern(scalar.metadata))
             raise _GenericType(
-                repr(scalar), _hgraph.scalar_pattern_frame(error.pattern)) from error
+                repr(scalar), _hgraph.scalar_pattern_frame(*children)) from error
     if scalar is Frame:
         return _hgraph.value_type("frame")    # schema-untyped base
     if isinstance(scalar, str):
@@ -1996,6 +1999,9 @@ def _value_type(scalar):
             (member.name, member.value if use_public_values else index)
             for index, member in enumerate(enum_members)
         ]
+        # The class may take the type over from an earlier declaration. A
+        # cached ``TS[...]`` of that one would skip registering it again.
+        _TS_EXPR_CACHE.clear()
         return _hgraph.enum_vt(enum_name, members, scalar)
     if name is None and isinstance(scalar, type):
         # Any python class is a first-class scalar (hgraph parity): it maps
@@ -3139,44 +3145,15 @@ def _time_series_full_value_type(ts_type):
 
 
 class _TSBMeta(type):
-    def __getitem__(cls, schema):
-        if isinstance(schema, (_TypeVarSentinel, _typing.TypeVar)):
-            return _GenericTsExpr(
-                f"TSB[{schema!r}]",
-                pattern=_hgraph.type_pattern_tsb(_type_var_name(schema)),
-                variables=(schema,),
-            )
-        # hgraph's INLINE schema: TSB["lhs": TS[int], "rhs": TS[int]] - an
-        # un-named structural bundle with the given fields.
-        if isinstance(schema, slice):
-            schema = (schema,)
-        if isinstance(schema, tuple) and schema and all(isinstance(s, slice) for s in schema):
-            fields = [(s.start, _resolve(s.stop)) for s in schema]
-            label = ", ".join(f"{n}: {t!r}" for n, t in fields)
-            return _TsExpr(_hgraph.un_named_tsb_type(fields), f"TSB[{label}]")
-        # ``typing.Generic`` produces an alias rather than a class. Resolve
-        # the origin for MRO/field discovery and specialize its field patterns
-        # through the shared C++ TypePattern substitution primitive.
+    def _schema_replacements(cls, bindings):
+        """(scalar, size, time-series) pattern replacements for (parameter, argument) pairs."""
         import typing
         from ._compat import CompoundScalar as _CS
-
-        origin = typing.get_origin(schema) or schema
-        type_args = tuple(typing.get_args(schema))
-        # Compatibility schemas such as BoolResult manufacture a plain
-        # annotated class. TimeSeriesSchema remains the public authoring base,
-        # but the structural legacy form is intentionally accepted here.
-        if not isinstance(origin, type):
-            raise TypeError(f"TSB expects an annotated schema class, got {schema!r}")
-        parameters = tuple(getattr(origin, "__parameters__", ()))
-        if type_args and len(type_args) != len(parameters):
-            raise TypeError(
-                f"TimeSeriesSchema {origin.__qualname__} expects {len(parameters)} generic arguments, "
-                f"got {len(type_args)}")
 
         scalar_replacements = {}
         size_replacements = {}
         ts_replacements = {}
-        for parameter, argument in zip(parameters, type_args):
+        for parameter, argument in bindings:
             if not _type_var_is_scalar(parameter):
                 if isinstance(argument, (typing.TypeVar, _TypeVarSentinel)):
                     if _type_var_is_scalar(argument):
@@ -3215,7 +3192,8 @@ class _TSBMeta(type):
                     raise TypeError(
                         f"time-series schema parameter {parameter!r} requires a "
                         f"concrete time-series type, got {argument!r}")
-                ts_replacements[_type_var_name(parameter)] = ts_argument.handle
+                ts_replacements[_type_var_name(parameter)] = _hgraph.type_pattern_concrete(
+                    ts_argument.handle)
                 continue
 
             if isinstance(argument, int) and not isinstance(argument, bool):
@@ -3236,6 +3214,87 @@ class _TSBMeta(type):
                         f"specialized with time-series type {argument!r}")
                 replacement = _scalar_pattern(argument)
             scalar_replacements[_type_var_name(parameter)] = replacement
+        return scalar_replacements, size_replacements, ts_replacements
+
+    def _schema_base_replacements(cls, origin, replacements):
+        """For each class in ``origin``'s MRO, the steps that turn its field
+        patterns into ``origin``'s: the arguments given to it as a generic
+        base, then its subclass's, ending with the specialization itself."""
+        import typing
+
+        chains = {origin: [replacements]}
+        for base in origin.__mro__[1:]:
+            children = [child for child in chains if base in child.__bases__]
+            if not children:
+                continue
+            chains[base] = chains[children[0]]
+            if not issubclass(base, TimeSeriesSchema):
+                continue
+            for child in children:
+                alias = next(
+                    (item for item in child.__dict__.get("__orig_bases__", ())
+                     if typing.get_origin(item) is base), None)
+                if alias is None:
+                    continue
+                bindings = [
+                    (parameter, argument)
+                    for parameter, argument in zip(base.__parameters__, typing.get_args(alias))
+                    if parameter is not argument
+                ]
+                # A base's time-series variable may be given a still generic
+                # time series; a specialization may not.
+                generic = [
+                    (parameter, argument) for parameter, argument in bindings
+                    if not _type_var_is_scalar(parameter) and (
+                        isinstance(argument, _GenericTsExpr)
+                        or isinstance(argument, (typing.TypeVar, _TypeVarSentinel))
+                        and not _type_var_is_scalar(argument))
+                ]
+                step = cls._schema_replacements(
+                    [binding for binding in bindings if binding not in generic])
+                step[2].update(
+                    (_type_var_name(parameter), _pattern_of(argument))
+                    for parameter, argument in generic)
+                chains[base] = [step, *chains[child]]
+                break
+        return chains
+
+    def __getitem__(cls, schema):
+        if isinstance(schema, (_TypeVarSentinel, _typing.TypeVar)):
+            return _GenericTsExpr(
+                f"TSB[{schema!r}]",
+                pattern=_hgraph.type_pattern_tsb(_type_var_name(schema)),
+                variables=(schema,),
+            )
+        # hgraph's INLINE schema: TSB["lhs": TS[int], "rhs": TS[int]] - an
+        # un-named structural bundle with the given fields.
+        if isinstance(schema, slice):
+            schema = (schema,)
+        if isinstance(schema, tuple) and schema and all(isinstance(s, slice) for s in schema):
+            fields = [(s.start, _resolve(s.stop)) for s in schema]
+            label = ", ".join(f"{n}: {t!r}" for n, t in fields)
+            return _TsExpr(_hgraph.un_named_tsb_type(fields), f"TSB[{label}]")
+        # ``typing.Generic`` produces an alias rather than a class. Resolve
+        # the origin for MRO/field discovery and specialize its field patterns
+        # through the shared C++ TypePattern substitution primitive.
+        import typing
+        from ._compat import CompoundScalar as _CS
+
+        origin = typing.get_origin(schema) or schema
+        type_args = tuple(typing.get_args(schema))
+        # Compatibility schemas such as BoolResult manufacture a plain
+        # annotated class. TimeSeriesSchema remains the public authoring base,
+        # but the structural legacy form is intentionally accepted here.
+        if not isinstance(origin, type):
+            raise TypeError(f"TSB expects an annotated schema class, got {schema!r}")
+        parameters = tuple(getattr(origin, "__parameters__", ()))
+        if type_args and len(type_args) != len(parameters):
+            raise TypeError(
+                f"TimeSeriesSchema {origin.__qualname__} expects {len(parameters)} generic arguments, "
+                f"got {len(type_args)}")
+
+        replacements = cls._schema_replacements(zip(parameters, type_args))
+        scalar_replacements, size_replacements, ts_replacements = replacements
 
         is_cs = issubclass(origin, _CS)
         is_python_object = _is_python_object_class(origin)
@@ -3268,11 +3327,12 @@ class _TSBMeta(type):
                 _hgraph.register_tsb_compound_class(
                     expression.handle, compound_meta)
                 return expression
+        # (annotation, replacement steps) by field name.
         annotations = {}
         if is_cs or is_python_object:
             substitutions = dict(zip(parameters, type_args))
             annotations = {
-                name: TS[_substitute_typevars(tp, substitutions)]
+                name: (TS[_substitute_typevars(tp, substitutions)], [replacements])
                 for name, tp in (
                     _compound_python_field_types(origin)
                     if is_cs
@@ -3283,22 +3343,25 @@ class _TSBMeta(type):
             # hgraph parity: schema INHERITANCE - base-class fields first
             # (MRO reversed), subclass fields after; later duplicates
             # override.
+            chains = cls._schema_base_replacements(origin, replacements)
             for klass in reversed(origin.__mro__):
-                annotations.update(_evaluated_annotations(klass))
+                for name, ts in _evaluated_annotations(klass).items():
+                    annotations[name] = (ts, chains.get(klass, []))
 
         field_names = []
         field_patterns = []
         fields = []
         generic = False
         scope = _hgraph.ResolutionScope()
-        for name, replacement in ts_replacements.items():
-            scope.bind_ts(name, replacement)
-        for name, ts in annotations.items():
+        for name, (ts, steps) in annotations.items():
             pattern = _pattern_of(ts)
-            if scalar_replacements:
-                pattern = _hgraph.type_pattern_substitute_scalars(pattern, scalar_replacements)
-            if size_replacements:
-                pattern = _hgraph.type_pattern_substitute_sizes(pattern, size_replacements)
+            for scalars, sizes, series in steps:
+                if scalars:
+                    pattern = _hgraph.type_pattern_substitute_scalars(pattern, scalars)
+                if sizes:
+                    pattern = _hgraph.type_pattern_substitute_sizes(pattern, sizes)
+                if series:
+                    pattern = _hgraph.type_pattern_substitute_ts(pattern, series)
             resolved = scope.resolve_ts(pattern)
             field_names.append(name)
             field_patterns.append(pattern)

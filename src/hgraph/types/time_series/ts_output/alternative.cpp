@@ -1056,84 +1056,6 @@ namespace hgraph::detail
             });
         }
 
-        void collect_forwarding_reference_sources(const TimeSeriesReference &reference,
-                                                  std::vector<TSOutputHandle> &sources)
-        {
-            if (reference.is_peered())
-            {
-                const auto &source = TSOutputAlternativeStore::peered_reference_target(reference);
-                if (!source.bound()) { return; }
-                if (!source.view(MIN_DT).forwarding()) { return; }
-                const auto view = source.data_view();
-                if (!view.valid()) { return; }
-                const auto *tracking = &view.tracking();
-                if (std::ranges::none_of(sources, [&](const TSOutputHandle &existing) {
-                        return existing.same_as(source) || handle_tracks(existing, tracking);
-                    }))
-                {
-                    sources.push_back(source);
-                }
-                return;
-            }
-            if (!reference.is_non_peered()) { return; }
-            for (const auto &item : reference.items())
-            {
-                collect_forwarding_reference_sources(item, sources);
-            }
-        }
-
-        void unsubscribe_observed_sources(std::vector<TSOutputHandle> &handles,
-                                          Notifiable *observer,
-                                          bool strict) noexcept
-        {
-            for (const auto &observed : handles)
-            {
-                if (!observed.bound()) { continue; }
-                static_cast<void>(fallback_on_exception(false, [&] {
-                    auto view = observed.data_view();
-                    if (strict || (view.valid() && view.tracking().observers.contains(observer)))
-                    {
-                        view.unsubscribe(observer);
-                    }
-                    return true;
-                }));
-            }
-            handles.clear();
-        }
-
-        void refresh_observed_reference_sources(std::vector<TSOutputHandle> &handles,
-                                                const TSOutputHandle &ref_source,
-                                                Notifiable *observer,
-                                                DateTime time)
-        {
-            std::vector<TSOutputHandle> next;
-            const TSDataTracking *ref_tracking = nullptr;
-            if (ref_source.bound())
-            {
-                const auto ref_view = ref_source.data_view();
-                if (ref_view.valid()) { ref_tracking = &ref_view.tracking(); }
-                const auto current = ref_source.view(time);
-                if (current.valid())
-                {
-                    const auto value = current.value();
-                    collect_forwarding_reference_sources(value.checked_as<TimeSeriesReference>(), next);
-                }
-            }
-            unsubscribe_observed_sources(handles, observer, true);
-            if (next.empty()) { return; }
-            handles.reserve(next.size());
-            auto rollback = make_scope_exit<true>([&]() noexcept {
-                unsubscribe_observed_sources(handles, observer, false);
-            });
-            for (const auto &observed : next)
-            {
-                if (!observed.bound() || handle_tracks(observed, ref_tracking)) { continue; }
-                observed.data_view().subscribe(observer);
-                handles.push_back(observed);
-            }
-            rollback.release();
-        }
-
         /** Tear down each expanded fixed-container subtree that ``reference``
             routes through the peer whose record is ``tracking`` (hgraph#2051).
             A peer reads expired or still names the record, depending on which
@@ -1160,6 +1082,196 @@ namespace hgraph::detail
                                              reference[child_plan.source_index], tracking);
             }
         }
+
+        /**
+         * The live forwarding outputs ("peers") one reference names, each with
+         * its own observer at its position in the reference. A peer's tick
+         * re-applies that position only, from the current reference, so its
+         * cost does not grow with the other peers (hgraph#2357). A peer that
+         * did not move is still bound, and re-applying it does nothing. A peer
+         * named at two positions is observed once for each.
+         */
+        class ReferencePeers
+        {
+          public:
+            ReferencePeers() = default;
+            ReferencePeers(const ReferencePeers &) = delete;
+            ReferencePeers &operator=(const ReferencePeers &) = delete;
+            ~ReferencePeers() noexcept { clear(false); }
+
+            /** Observe the peers of the reference that ``ref_source`` holds now.
+                A peer sharing ``ref_source``'s record is left to the caller,
+                which already observes it (hgraph#2054). */
+            void refresh(const FromRefEndpointPlan &plan, const TSDataView &target,
+                         const TSOutputHandle &ref_source, DateTime time)
+            {
+                std::vector<std::unique_ptr<Peer>> next;
+                if (ref_source.bound())
+                {
+                    const auto current = ref_source.view(time);
+                    if (current.valid())
+                    {
+                        const auto value    = current.value();
+                        const auto ref_data = ref_source.data_view();
+                        std::vector<std::size_t> path;
+                        collect(plan, value.checked_as<TimeSeriesReference>(), &ref_data.tracking(), path, next);
+                    }
+                }
+                clear(true);
+                if (next.empty()) { return; }
+                plan_       = &plan;
+                target_     = target.borrowed_ref();
+                ref_source_ = ref_source;
+                peers_      = std::move(next);
+                auto rollback = make_scope_exit<true>([this]() noexcept { clear(false); });
+                for (const auto &peer : peers_) { peer->observed.data_view().subscribe(peer.get()); }
+                rollback.release();
+            }
+
+            void clear(bool strict) noexcept
+            {
+                for (const auto &peer : peers_)
+                {
+                    if (!peer->observed.bound()) { continue; }
+                    static_cast<void>(fallback_on_exception(false, [&] {
+                        auto view = peer->observed.data_view();
+                        if (strict || (view.valid() && view.tracking().observers.contains(peer.get())))
+                        {
+                            view.unsubscribe(peer.get());
+                        }
+                        return true;
+                    }));
+                }
+                peers_.clear();
+                ref_source_.reset();
+            }
+
+            [[nodiscard]] DynamicStorageMetrics dynamic_storage_metrics() const noexcept
+            {
+                auto result = vector_dynamic_storage_metrics(peers_);
+                for (const auto &peer : peers_)
+                {
+                    result += DynamicStorageMetrics{sizeof(Peer), sizeof(Peer)};
+                    result += vector_dynamic_storage_metrics(peer->path);
+                }
+                return result;
+            }
+
+          private:
+            struct Peer final : Notifiable
+            {
+                Peer(ReferencePeers &owner, std::vector<std::size_t> path, TSOutputHandle observed)
+                    : owner{&owner}, path{std::move(path)}, observed{std::move(observed)}
+                {
+                }
+
+                /** May destroy this peer (a rebind can rewrite the reference); touches nothing after. */
+                void notify(DateTime modified_time) override { owner->reapply(*this, modified_time); }
+                void source_invalidated(const TSDataTracking *tracking) noexcept override
+                {
+                    // The record is about to be destroyed and has already detached this observer.
+                    observed.reset();
+                    owner->detach(*this, tracking);
+                }
+
+                ReferencePeers          *owner;
+                /// Plan child positions from the reference's root to this peer.
+                std::vector<std::size_t> path;
+                TSOutputHandle           observed;
+            };
+
+            struct Position
+            {
+                const FromRefEndpointPlan *plan{nullptr};
+                TSDataView                 target{};
+                const TimeSeriesReference *reference{nullptr};
+            };
+
+            void collect(const FromRefEndpointPlan &plan, const TimeSeriesReference &reference,
+                         const TSDataTracking *ref_tracking, std::vector<std::size_t> &path,
+                         std::vector<std::unique_ptr<Peer>> &next)
+            {
+                if (reference.is_peered())
+                {
+                    const auto &source = TSOutputAlternativeStore::peered_reference_target(reference);
+                    if (!source.bound() || !source.view(MIN_DT).forwarding()) { return; }
+                    const auto view = source.data_view();
+                    if (!view.valid() || &view.tracking() == ref_tracking) { return; }
+                    next.push_back(std::make_unique<Peer>(*this, path, source));
+                    return;
+                }
+                if (!reference.is_non_peered() || reference.items().size() != plan.children.size()) { return; }
+                for (std::size_t index = 0; index < plan.children.size(); ++index)
+                {
+                    const auto &child = plan.children[index];
+                    path.push_back(index);
+                    collect(child, reference[child.source_index], ref_tracking, path, next);
+                    path.pop_back();
+                }
+            }
+
+            /** What ``reference`` designates at ``path`` now; no plan when it no longer has that position. */
+            [[nodiscard]] Position position_at(const std::vector<std::size_t> &path,
+                                               const TimeSeriesReference      &reference) const
+            {
+                Position position{plan_, target_.borrowed_ref(), &reference};
+                for (const std::size_t index : path)
+                {
+                    if (!position.reference->is_non_peered() ||
+                        position.reference->items().size() != position.plan->children.size())
+                    {
+                        return {};
+                    }
+                    const auto &child  = position.plan->children[index];
+                    position.target    = endpoint_child_view(position.target, index);
+                    position.reference = &(*position.reference)[child.source_index];
+                    position.plan      = &child;
+                }
+                return position;
+            }
+
+            void reapply(const Peer &peer, DateTime modified_time)
+            {
+                if (modified_time == MIN_DT || !ref_source_.bound()) { return; }
+                const auto current = ref_source_.view(modified_time);
+                if (!current.valid())
+                {
+                    const auto &plan   = *plan_;
+                    const auto  target = target_.borrowed_ref();
+                    clear(true);
+                    unbind_from_ref_data(plan, target, modified_time);
+                    return;
+                }
+                const auto value    = current.value();
+                const auto position = position_at(peer.path, value.checked_as<TimeSeriesReference>());
+                if (position.plan == nullptr) { return; }
+                // Own the designation: a rebind callback can overwrite the reference (hgraph#2055).
+                const TimeSeriesReference reference = *position.reference;
+                apply_reference_to_from_ref_data(*position.plan, position.target, reference, modified_time);
+            }
+
+            void detach(const Peer &peer, const TSDataTracking *tracking) noexcept
+            {
+                if (!ref_source_.bound()) { return; }
+                static_cast<void>(fallback_on_exception(false, [&] {
+                    const auto current = ref_source_.view(MIN_DT);
+                    // An expired reference detaches the whole endpoint through its own observer.
+                    if (!current.valid()) { return true; }
+                    const auto value    = current.value();
+                    const auto position = position_at(peer.path, value.checked_as<TimeSeriesReference>());
+                    if (position.plan != nullptr)
+                    {
+                        detach_expired_from_ref_peer(*position.plan, position.target, *position.reference, tracking);
+                    }
+                    return true;
+                }));
+            }
+
+            const FromRefEndpointPlan         *plan_{nullptr};
+            TSDataView                         target_{};
+            TSOutputHandle                     ref_source_{};
+            std::vector<std::unique_ptr<Peer>> peers_{};
+        };
 
         // ----- interior from-REF (keyed / structural inverse conversion) -----
 
@@ -2149,9 +2261,11 @@ namespace hgraph::detail
             }
             for (std::size_t i = 0; i < plan.children.size(); ++i)
             {
-                auto source_data = source.data_view().indexed_child_at(i);
+                // As populate_to_ref_* does: a forwarding child is named by its own
+                // endpoint. Its link is bound after the adapters are restored, and a
+                // reference to the producer would not follow the link's next move.
                 restore_to_ref_adapter(plan.children[i], checkpoint_child(target, i),
-                    TSOutputView{source.output(), source_data, time}, image.children[i], time);
+                    source.indexed_child_at(i), image.children[i], time);
             }
             restore_adapter_clock(target, image.last_modified_time);
         }
@@ -2441,7 +2555,7 @@ namespace hgraph::detail
         TSData                                   data{};
         TSOutputHandle                           source{};
         SourceNotifier                           notifier;
-        std::vector<TSOutputHandle>              reference_sources{};
+        ReferencePeers                           reference_peers{};
 
         void bind_for_checkpoint(const TSOutputView &new_source)
         {
@@ -2493,38 +2607,16 @@ namespace hgraph::detail
         }
 
       private:
-        /**
-         * An observed record is about to be destroyed and has already detached
-         * the notifier. Drop every handle naming it so no later unsubscribe
-         * reaches the freed (or reused) storage.
-         */
+        /** The REF's record is about to be destroyed and has already detached the notifier. */
         void source_invalidated(const TSDataTracking *tracking) noexcept
         {
-            const auto expired_peers = std::erase_if(
-                reference_sources, [&](const TSOutputHandle &observed) { return handle_tracks(observed, tracking); });
-            if (handle_tracks(source, tracking))
-            {
-                // hgraph#2051: the REF itself is going. Release the remaining
-                // forwarding peers and the links into what they forward to.
-                unsubscribe_reference_sources(false);
-                source.reset();
-                static_cast<void>(fallback_on_exception(false, [&] {
-                    unbind_from_ref_data(descriptor.plan, data.view(), MIN_DT, true);
-                    return true;
-                }));
-                return;
-            }
-            if (expired_peers == 0 || !source.bound()) { return; }
-            // hgraph#2051: an expanded fixed container binds its child links
-            // past a forwarding peer, to the forwarded container's children, so
-            // the peer's follower expiry does not reach them. The saved REF
-            // may or may not have expired yet: observers hear in list order.
+            if (!handle_tracks(source, tracking)) { return; }
+            // hgraph#2051: the REF itself is going. Release the remaining
+            // forwarding peers and the links into what they forward to.
+            unsubscribe_reference_sources(false);
+            source.reset();
             static_cast<void>(fallback_on_exception(false, [&] {
-                const auto current = source.view(MIN_DT);
-                if (!current.valid()) { return true; }
-                const auto value = current.value();
-                detach_expired_from_ref_peer(descriptor.plan, data.view(),
-                                             value.checked_as<TimeSeriesReference>(), tracking);
+                unbind_from_ref_data(descriptor.plan, data.view(), MIN_DT, true);
                 return true;
             }));
         }
@@ -2556,7 +2648,7 @@ namespace hgraph::detail
 
         void unsubscribe_reference_sources(bool strict = true) noexcept
         {
-            unsubscribe_observed_sources(reference_sources, &notifier, strict);
+            reference_peers.clear(strict);
         }
 
         // Rebinding can invalidate a peer or synchronously refresh this alternative.
@@ -2564,7 +2656,7 @@ namespace hgraph::detail
         // crosses a callback between collection and registration.
         void refresh_reference_sources(DateTime time)
         {
-            refresh_observed_reference_sources(reference_sources, source, &notifier, time);
+            reference_peers.refresh(descriptor.plan, data.view(), source, time);
         }
 
         void refresh(DateTime modified_time)
@@ -2657,29 +2749,9 @@ namespace hgraph::detail
 
         struct LeafNotifier final : Notifiable
         {
-            struct PeerObserver final : Notifiable
-            {
-                explicit PeerObserver(LeafNotifier &owner) noexcept
-                    : owner{&owner}
-                {
-                }
-
-                void notify(DateTime modified_time) override
-                {
-                    if (owner != nullptr) { owner->peer_notified(modified_time); }
-                }
-
-                void source_invalidated(const TSDataTracking *tracking) noexcept override
-                {
-                    if (owner != nullptr) { owner->peer_invalidated(tracking); }
-                }
-
-                LeafNotifier *owner{nullptr};
-            };
-
             LeafNotifier(InteriorFromRefAlternativeState &owner, LeafRoute &route,
                          std::vector<std::size_t> path) noexcept
-                : owner{&owner}, route{&route}, path{std::move(path)}, peer_observer{*this}
+                : owner{&owner}, route{&route}, path{std::move(path)}
             {
             }
 
@@ -2690,26 +2762,12 @@ namespace hgraph::detail
 
             void source_invalidated(const TSDataTracking *) noexcept override
             {
-                unsubscribe_observed_sources(reference_sources, &peer_observer, false);
+                reference_peers.clear(false);
                 subscribed.reset();
                 // A rebuilt bundle or list can occupy the same address, so
                 // an unchanged route does not prove the leaves are observed.
                 route->stale = true;
                 if (owner != nullptr) { owner->unbind_leaf(path); }
-            }
-
-            void peer_notified(DateTime modified_time)
-            {
-                if (owner != nullptr) { owner->refresh_leaf(path, modified_time); }
-            }
-
-            void peer_invalidated(const TSDataTracking *tracking) noexcept
-            {
-                const auto expired_peers = std::erase_if(
-                    reference_sources,
-                    [&](const TSOutputHandle &observed) { return handle_tracks(observed, tracking); });
-                if (expired_peers == 0 || !subscribed.bound() || owner == nullptr) { return; }
-                owner->detach_leaf_peer(path, subscribed, tracking);
             }
 
             InteriorFromRefAlternativeState *owner{nullptr};
@@ -2720,8 +2778,7 @@ namespace hgraph::detail
             /// The leaf's source endpoint this notifier observes.
             TSOutputHandle subscribed{};
             /// Forwarding peers named by this leaf's current TimeSeriesReference.
-            std::vector<TSOutputHandle> reference_sources{};
-            PeerObserver                peer_observer;
+            ReferencePeers reference_peers{};
         };
 
         /**
@@ -2832,9 +2889,7 @@ namespace hgraph::detail
             {
                 if (auto *notifier_leaf = find_leaf_notifier(*leaf_route, path))
                 {
-                    refresh_observed_reference_sources(
-                        notifier_leaf->reference_sources, notifier_leaf->subscribed,
-                        &notifier_leaf->peer_observer, modified_time);
+                    refresh_leaf_peers(*notifier_leaf, modified_time);
                 }
             }
         }
@@ -2862,10 +2917,9 @@ namespace hgraph::detail
                                      route.children.capacity() * sizeof(std::unique_ptr<LeafRoute>);
             for (const auto &leaf : route.leaves)
             {
-                result.live_bytes += sizeof(LeafNotifier) + leaf->path.size() * sizeof(std::size_t) +
-                                     leaf->reference_sources.size() * sizeof(TSOutputHandle);
-                result.reserved_bytes += sizeof(LeafNotifier) + leaf->path.capacity() * sizeof(std::size_t) +
-                                         leaf->reference_sources.capacity() * sizeof(TSOutputHandle);
+                result.live_bytes += sizeof(LeafNotifier) + leaf->path.size() * sizeof(std::size_t);
+                result.reserved_bytes += sizeof(LeafNotifier) + leaf->path.capacity() * sizeof(std::size_t);
+                result += leaf->reference_peers.dynamic_storage_metrics();
             }
             for (const auto &child : route.children)
             {
@@ -2995,26 +3049,10 @@ namespace hgraph::detail
             }));
         }
 
-        void detach_leaf_peer(const std::vector<std::size_t> &path,
-                              const TSOutputHandle &leaf_source,
-                              const TSDataTracking *tracking) noexcept
+        void refresh_leaf_peers(LeafNotifier &leaf, DateTime modified_time)
         {
-            if (!source.bound()) { return; }
-            static_cast<void>(fallback_on_exception(false, [&] {
-                const auto *leaf   = leaf_plan_at(path);
-                auto        target = target_at(path);
-                if (leaf == nullptr || !leaf->endpoint.has_value() || !target.valid()) { return true; }
-                const auto current = leaf_source.view(MIN_DT);
-                if (!current.valid())
-                {
-                    unbind_from_ref_data(*leaf->endpoint, target, MIN_DT, true);
-                    return true;
-                }
-                const auto value = current.value();
-                detach_expired_from_ref_peer(*leaf->endpoint, target,
-                                             value.checked_as<TimeSeriesReference>(), tracking);
-                return true;
-            }));
+            leaf.reference_peers.refresh(*leaf_plan_at(leaf.path)->endpoint, target_at(leaf.path),
+                                         leaf.subscribed, modified_time);
         }
 
         void refresh_route_reference_sources(LeafRoute &route, DateTime modified_time)
@@ -3022,8 +3060,7 @@ namespace hgraph::detail
             if (!source.bound()) { return; }
             for (auto &leaf : route.leaves)
             {
-                refresh_observed_reference_sources(
-                    leaf->reference_sources, leaf->subscribed, &leaf->peer_observer, modified_time);
+                refresh_leaf_peers(*leaf, modified_time);
             }
             for (auto &child : route.children)
             {
@@ -3258,7 +3295,7 @@ namespace hgraph::detail
         {
             for (auto &leaf : route.leaves)
             {
-                unsubscribe_observed_sources(leaf->reference_sources, &leaf->peer_observer, strict);
+                leaf->reference_peers.clear(strict);
                 unsubscribe_observer(leaf->subscribed, leaf.get(), strict);
             }
             route.leaves.clear();
@@ -3376,8 +3413,9 @@ namespace hgraph::detail
         });
         ref_link_alternatives_.for_each([&](const AlternativeKey &, const RefLinkAlternativeState &state) {
             const auto state_size = state.shared_descriptor ? sizeof(state) : sizeof(StandaloneRefLinkAlternative);
-            result.live_bytes += state_size + state.reference_sources.size() * sizeof(TSOutputHandle);
-            result.reserved_bytes += state_size + state.reference_sources.capacity() * sizeof(TSOutputHandle);
+            result.live_bytes += state_size;
+            result.reserved_bytes += state_size;
+            result += state.reference_peers.dynamic_storage_metrics();
             if (!state.shared_descriptor)
             {
                 result += from_ref_endpoint_plan_dynamic_storage_metrics(state.descriptor.plan);

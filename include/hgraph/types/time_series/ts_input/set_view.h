@@ -45,6 +45,12 @@ namespace hgraph
          * than searching ``added()``, which walks the whole slot bank.
          */
         [[nodiscard]] bool was_added(const ValueView &key) const;
+        /** Whether ``key`` is in ``removed()``, in constant time and by the
+         * same rules: nothing is removed when the input is unmodified, and a
+         * member of the source shown before a move is removed unless the new
+         * source holds it (TS-15).
+         */
+        [[nodiscard]] bool was_removed(const ValueView &key) const;
         [[nodiscard]] Range<ValueView> added_values() const;
         [[nodiscard]] Range<ValueView> removed_values() const;
         [[nodiscard]] Range<ValueView>::iterator begin() const;

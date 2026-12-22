@@ -316,6 +316,7 @@ namespace hgraph
         {
             for (const auto &[name, meta] : source.ts_vars) { target.bind_ts(name, meta); }
             for (const auto &[name, meta] : source.scalar_vars) { target.bind_scalar(name, meta); }
+            for (const auto &[name, meta] : source.scalar_storage) { target.record_scalar_storage(name, meta); }
             for (const auto &[name, size] : source.size_vars) { target.bind_size(name, size); }
         }
 
@@ -334,8 +335,10 @@ namespace hgraph
             for (const auto &[name, meta] : target.scalar_vars)
             {
                 if (already_in_path.find_scalar(name) != nullptr) { continue; }
+                // The storage names the path too: it decides the layouts the
+                // service resolves to.
                 std::string value;
-                append_escaped_path_component(value, metadata_name(meta));
+                append_escaped_path_component(value, metadata_name(target.find_stored_scalar(name)));
                 segments.emplace_back(name, std::move(value));
             }
             for (const auto &[name, size] : target.size_vars)
@@ -2018,7 +2021,7 @@ namespace hgraph
                                 // unify from the published port's schema.
                                 ts_unifier<typename graph_wiring_detail::in_param_schema<P>::type>::unify(
                                     graph_wiring_detail::resolve_context_source(w, P::field_name.sv()).schema,
-                                    map);
+                                    map, MatchMode::Input);
                             }
                             else if constexpr (arg_index != call_args_detail::npos ||
                                                default_index != call_args_detail::npos)
@@ -2040,12 +2043,13 @@ namespace hgraph
                                             const auto *inferred =
                                                 graph_wiring_detail::structural_arg_schema_infer<Expected>::infer(
                                                     call_args_detail::payload_at<arg_index>(arg_tuple));
-                                            if (inferred != nullptr) { ts_unifier<Expected>::unify(inferred, map); }
+                                            if (inferred != nullptr) { ts_unifier<Expected>::unify(inferred, map, MatchMode::Input); }
                                         }
                                         else
                                         {
                                             ts_unifier<typename graph_wiring_detail::in_param_schema<P>::type>::unify(
-                                                call_args_detail::payload_at<arg_index>(arg_tuple).erased().schema, map);
+                                                call_args_detail::payload_at<arg_index>(arg_tuple).erased().schema, map,
+                                                MatchMode::Input);
                                         }
                                     }
                                 }

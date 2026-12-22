@@ -173,3 +173,46 @@ def test_dereference_rejects_incompatible_non_peered_tsl_child_references():
 
     with pytest.raises(RuntimeError, match="reference targets schema"):
         eval_node(g, ["wrong"], ["value"])
+
+
+@pytest.mark.parametrize("index", [2, 5, 1_000_000, -3])
+def test_fixed_tsl_index_out_of_range_is_refused_at_wiring(index):
+    @graph
+    def from_ts(a: TS[int], b: TS[int]) -> TS[int]:
+        return TSL.from_ts(a, b)[index]
+
+    @graph
+    def from_ts_getitem(a: TS[int], b: TS[int]) -> TS[int]:
+        return getitem_(TSL.from_ts(a, b), index)
+
+    @graph
+    def from_input(tsl: TSL[TS[int], Size[2]]) -> TS[int]:
+        return tsl[index]
+
+    @graph
+    def from_node(a: TS[int], b: TS[int]) -> TS[int]:
+        return my_tsl_maker(a, b)[index]
+
+    for fn, args in ((from_ts, ([1], [2])), (from_ts_getitem, ([1], [2])),
+                     (from_input, ([(1, 2)],)), (from_node, ([1], [2]))):
+        with pytest.raises(IndexError, match=f"{index} is out of range"):
+            eval_node(fn, *args)
+
+
+@pytest.mark.parametrize("index, expected", [(0, 1), (1, 2), (-1, 2), (-2, 1)])
+def test_fixed_tsl_index_counts_from_either_end(index, expected):
+    @graph
+    def from_ts(a: TS[int], b: TS[int]) -> TS[int]:
+        return TSL.from_ts(a, b)[index]
+
+    @graph
+    def from_ts_getitem(a: TS[int], b: TS[int]) -> TS[int]:
+        return getitem_(TSL.from_ts(a, b), index)
+
+    @graph
+    def from_input(tsl: TSL[TS[int], Size[2]]) -> TS[int]:
+        return tsl[index]
+
+    assert eval_node(from_ts, [1], [2]) == [expected]
+    assert eval_node(from_ts_getitem, [1], [2]) == [expected]
+    assert eval_node(from_input, [(1, 2)]) == [expected]

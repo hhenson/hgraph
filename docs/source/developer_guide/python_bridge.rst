@@ -588,7 +588,9 @@ Value and reference crossings
   ``ToTableMode`` is answered with their native types. A class the bridge has
   not seen registers under ``module.qualname``. A bare class name is never
   looked up, so two classes of one name in two modules are two types, and a
-  user's ``CmpResult`` is not hgraph's.
+  user's ``CmpResult`` is not hgraph's. A class declared again under the same
+  name with the same members takes over the type, and values then read back as
+  its members.
 - **``Optional[T]`` is its payload, or ``Null``** (RFC 0050). Directly under
   ``TS[...]``, ``Optional[T]`` and ``T | None`` become the value type
   ``optional_vt(T)``; ``_TSMeta.__getitem__`` makes that choice, so

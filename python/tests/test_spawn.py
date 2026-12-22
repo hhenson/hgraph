@@ -1,10 +1,12 @@
 """Process isolation and behavioral parity through the public spawn_ API."""
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import os
 from pathlib import Path
 import pickle
 import time
 import threading
+from typing import Optional
 
 import hgraph as hg
 import numpy as np
@@ -511,3 +513,21 @@ def test_decode_budget_reaches_the_stage_process(tmp_path):
         hg.spawn_(trace.stage(), value, __max_decode_work__=1)
     with pytest.raises(RuntimeError, match="decode work limit exceeded"):
         hg.eval_node(app, [1])
+
+
+@dataclass
+class Linked(hg.CompoundScalar, namespace="tests.spawn"):
+    value: int
+    next: Optional["Linked"] = None
+
+
+def test_recursive_compound_scalar_reaches_the_stage(tmp_path):
+    trace = Trace(tmp_path / "trace")
+
+    @hg.graph
+    def app(value: hg.TS[Linked]) -> None:
+        hg.spawn_(trace.stage(), value)
+
+    source = Linked(1, Linked(2, Linked(3)))
+    hg.eval_node(app, [source])
+    assert [value for _, value, _ in trace.values()] == [source]

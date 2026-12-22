@@ -1633,7 +1633,7 @@ namespace hgraph
                                         children = std::move(ordered_children);
                                     }
                                     const auto *aggregate = TypeRegistry::instance().un_named_tsb(fields);
-                                    ts_unifier<pack_schema>::unify(aggregate, map);
+                                    ts_unifier<pack_schema>::unify(aggregate, map, MatchMode::Input);
                                     const auto *expected = ts_resolver<pack_schema>::resolve(map);
                                     WiringPortRef source = WiringPortRef::structural_source(aggregate, std::move(children));
                                     inputs.push_back(graph_wiring_detail::adapt_source_for_input(w, expected, std::move(source)));

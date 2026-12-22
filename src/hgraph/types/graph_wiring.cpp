@@ -1,4 +1,5 @@
 #include "../runtime/checkpoint_signature.h"
+#include "detail/field_pairing.h"
 #include "wiring_scalar_comparison.h"
 #include <hgraph/runtime/map_node.h>
 #include <hgraph/runtime/component_checkpoint.h>
@@ -892,6 +893,11 @@ void collect_output_reader(
     const WiringPortRef &source, bool python_reader,
     const std::unordered_set<const WiringInstance *> &owned,
     std::unordered_map<const WiringInstance *, OutputReaders> &readers) {
+  if (source.is_delayed_source()) {
+    collect_output_reader(resolve_delayed_source(source), python_reader, owned,
+                          readers);
+    return;
+  }
   if (source.is_peered_source()) {
     const WiringInstance *producer = source.peered_node();
     if (!owned.contains(producer) ||
@@ -1621,13 +1627,17 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
                                   std::string{input_schema->name()} + "' (#2166)");
     }
   }
+  // A reference to a base type refers to the converted output: a reference to
+  // the derived one cannot be bound to it. The storage category is not part of
+  // the type, so a derived value held behind one is upcast as well.
   const bool nominal_upcast =
-      input_schema->kind == TSTypeKind::TS && source.schema != nullptr &&
-      input != nullptr && output != nullptr && input->kind == TSTypeKind::TS &&
+      (input_schema->kind == TSTypeKind::TS || input_schema->kind == TSTypeKind::REF) &&
+      source.schema != nullptr && input != nullptr && output != nullptr && input->kind == TSTypeKind::TS &&
       output->kind == TSTypeKind::TS && input->value_schema != nullptr &&
       output->value_schema != nullptr &&
-      TypeRegistry::instance().value_is_a(output->value_schema,
-                                          input->value_schema);
+      TypeRegistry::instance().value_is_a(
+          value_schema_without_storage(output->value_schema),
+          value_schema_without_storage(input->value_schema));
   const bool keyed_nominal_upcast =
       input_schema->kind == TSTypeKind::TSD && source.schema != nullptr &&
       source.schema->kind == TSTypeKind::TSD &&
@@ -1644,7 +1654,7 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
     arg.port = std::move(source);
     std::array<WiringArg, 1> args{std::move(arg)};
     return wire_operator(w, "convert", std::span<const WiringArg>{args}, true,
-                         input_schema)
+                         nominal_upcast ? input : input_schema)
         .output.erased();
   }
 
@@ -1711,10 +1721,25 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
       return source;
     }
     adapted.reserve(source_children.size());
-    for (std::size_t index = 0; index < source_children.size(); ++index) {
-      adapted.push_back(adapt_source_for_input_impl(
-          w, input_schema->fields()[index].type, source_children[index],
-          consumes_value));
+    // The children follow the source's own field order, which can differ from
+    // the input's: fields pair by name (WIR-15).
+    if (const auto &source_fields =
+            source.schema != nullptr && source.schema->kind == TSTypeKind::TSB
+                ? *source.schema
+                : *input_schema;
+        !detail::pair_fields_by_name(
+            input_schema->field_count(),
+            [&](std::size_t i) { return detail::tsb_field_name(*input_schema, i); },
+            source_fields.field_count(),
+            [&](std::size_t i) { return detail::tsb_field_name(source_fields, i); },
+            [&](std::size_t i, std::size_t child) {
+              adapted.push_back(adapt_source_for_input_impl(
+                  w, input_schema->fields()[i].type, source_children[child],
+                  consumes_value));
+              return true;
+            })) {
+      throw std::logic_error(
+          "wire<T>: structural source fields do not match the TSB input");
     }
     return WiringPortRef::structural_source(input_schema, std::move(adapted));
 

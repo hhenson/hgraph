@@ -188,6 +188,19 @@ namespace
         }
     };
 
+    // hgraph#2342: the native reader is known only once the binding resolves.
+    struct DelayedMixedStorageGraph
+    {
+        static void compose(Wiring &w)
+        {
+            auto source  = wire<PythonValueSource>(w);
+            auto delayed = delayed_binding<TS<Int>>(w);
+            wire<PythonValueSink>(w, source);
+            wire<NativeValueSink>(w, delayed());
+            delayed(source);
+        }
+    };
+
     struct PythonTerminalSubGraph
     {
         static Port<TS<Int>> compose(Wiring &w)
@@ -1292,6 +1305,14 @@ TEST_CASE("graph wiring: Python output storage is selected from complete readers
     SECTION("one native reader prevents Python-only storage")
     {
         const GraphBuilder graph = build_graph<MixedStorageGraph>();
+        REQUIRE(graph.node_count() == 3);
+        CHECK(graph.nodes()[0].output_value_storage() ==
+              ValueStorageVariant::NativeWithPythonCache);
+    }
+
+    SECTION("a native reader through a delayed binding prevents Python-only storage")
+    {
+        const GraphBuilder graph = build_graph<DelayedMixedStorageGraph>();
         REQUIRE(graph.node_count() == 3);
         CHECK(graph.nodes()[0].output_value_storage() ==
               ValueStorageVariant::NativeWithPythonCache);

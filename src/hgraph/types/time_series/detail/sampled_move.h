@@ -41,6 +41,8 @@ namespace hgraph::detail
         the reverse. The ranges read ``move``, which must outlive them. */
     [[nodiscard]] HGRAPH_EXPORT Range<ValueView> moved_in(const SampledMove &move);
     [[nodiscard]] HGRAPH_EXPORT Range<ValueView> moved_out(const SampledMove &move);
+    /** Whether ``key`` is in ``moved_out``, by one lookup in each source. */
+    [[nodiscard]] HGRAPH_EXPORT bool key_moved_out(const SampledMove &move, const ValueView &key);
     /** A dictionary's ``moved_out`` keys whose child had published a value. */
     [[nodiscard]] HGRAPH_EXPORT Range<ValueView> withdrawn_keys(const SampledMove &move);
     /** The prior children of ``moved_out``. */

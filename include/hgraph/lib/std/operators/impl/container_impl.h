@@ -6,6 +6,7 @@
 #include <hgraph/lib/std/value_util.h>
 #include <hgraph/lib/std/operators/impl/collection_input_semantics.h>
 #include <hgraph/lib/std/operators/impl/output_elision.h>
+#include <hgraph/lib/std/operators/impl/text_index.h>
 #include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/detail/reference_child_projection.h>
 #include <hgraph/types/operator_dispatch.h>
@@ -358,9 +359,10 @@ struct getitem_string {
   static void eval(In<"ts", TS<Str>> ts, In<"key", TS<Int>> key,
                    Out<TS<Str>> out) {
     const Str value = ts.value();
-    const std::size_t index = container_impl_detail::normalize_item_index(
-        key.value(), value.size(), "string");
-    out.set(value.substr(index, 1));
+    const std::size_t count = text_index::code_point_count(value);
+    const std::size_t index =
+        container_impl_detail::normalize_item_index(key.value(), count, "string");
+    out.set(Str{text_index::code_point_slice(value, count, index, index + 1)});
   }
 };
 
@@ -373,7 +375,7 @@ struct contains_string {
 
 struct len_string {
   static void eval(In<"ts", TS<Str>> ts, Out<TS<Int>> out) {
-    out.set(static_cast<Int>(ts.value().size()));
+    out.set(static_cast<Int>(text_index::code_point_count(ts.value())));
   }
 };
 

@@ -4501,3 +4501,134 @@ TEST_CASE("TimeSeriesReference: interior from-REF observes leaf forwarding peers
         CHECK_FALSE(overwrite.armed);
     }
 }
+
+namespace
+{
+    // hgraph#2357: a forwarding output type that counts writes to its record's
+    // observers (each subscribe and unsubscribe asks for the mutable record).
+    struct CountingForwarding
+    {
+        static inline const hgraph::TSDataOps *wrapped{nullptr};
+        static inline std::size_t              calls{0};
+
+        static hgraph::TSDataTracking *mutable_tracking(const void *context, void *memory)
+        {
+            ++calls;
+            return wrapped->mutable_tracking_impl(context, memory);
+        }
+        static hgraph::TSOutputTypeRef type(const hgraph::TSValueTypeMetaData *schema)
+        {
+            using namespace hgraph;
+            const auto  base = TSOutput{TSEndpointSchema::peered(schema)}.type_ref();
+            static auto ops  = [&] {
+                wrapped       = base.ops();
+                TSDataOps ops = base.ops_ref();
+                ops.mutable_tracking_impl = &mutable_tracking;
+                return ops;
+            }();
+            return TSOutputTypeRef::checked(intern_ts_type(
+                *schema, TypeRole::Output, base.checked_plan(), ops, "test.g2357.counting_fwd"));
+        }
+    };
+}  // namespace
+
+// A reference over n forwarding outputs re-applied and resubscribed all n of
+// them whenever one ticked, so n ticks cost n^2 or more.
+TEST_CASE("A forwarding output's tick leaves the other outputs its reference names alone", "[reference]")
+{
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *scalar   = registry.ts(registry.register_scalar<std::int32_t>("int32"));
+    const auto *triple   = registry.tsl(scalar, 3);
+    const bool  interior = GENERATE(false, true);
+    CAPTURE(interior);
+    const auto *source_schema    = interior ? registry.tsl(registry.ref(triple), 1) : registry.ref(triple);
+    const auto *requested_schema = interior ? registry.tsl(triple, 1) : triple;
+    const auto [t1, t2, t3, t4]  = sequential_times<4>();
+
+    TSOutput first{scalar}, second{scalar}, other{scalar};
+    TSOutput moving{TSEndpointSchema::peered(scalar)};
+    std::optional<TSOutput> sibling{std::in_place, CountingForwarding::type(scalar)};
+    set_output_value(first, 1, t1);
+    set_output_value(second, 2, t1);
+    set_output_value(other, 3, t1);
+    moving.view(t1).bind_forwarding_target(first.view(t1));
+    sibling->view(t1).bind_forwarding_target(other.view(t1));
+
+    TSOutput selected{source_schema};
+    // The sibling is named at two positions.
+    const auto reference = TimeSeriesReference::non_peered(
+        triple, {TimeSeriesReference{moving.view(t1)}, TimeSeriesReference{sibling->view(t1)},
+                 TimeSeriesReference{sibling->view(t1)}});
+    if (interior) { set_list_child_reference(selected, 0, reference, t1); }
+    else { set_output_reference(selected, reference, t1); }
+    const auto handle    = selected.view(t1).binding_for(*requested_schema);
+    const auto projected = [&](std::size_t index, DateTime time) {
+        auto view = handle.view(time);
+        if (interior) { view = view.indexed_child_at(0); }
+        return view.indexed_child_at(index);
+    };
+    REQUIRE(projected(0, t1).value().checked_as<int>() == 1);
+    REQUIRE(projected(2, t1).value().checked_as<int>() == 3);
+
+    CountingForwarding::calls = 0;
+    set_output_value(first, 10, t2);
+    CHECK(CountingForwarding::calls == 0);
+    CHECK(projected(0, t2).value().checked_as<int>() == 10);
+    CHECK(projected(0, t2).modified());
+    CHECK_FALSE(projected(1, t2).modified());
+
+    // A move is followed, still without touching the sibling.
+    moving.view(t3).bind_forwarding_target_sampled(second.view(t3));
+    CHECK(CountingForwarding::calls == 0);
+    CHECK(projected(0, t3).value().checked_as<int>() == 2);
+    CHECK(projected(0, t3).modified());
+
+    // Both of the sibling's positions end with it; the other output stays.
+    sibling.reset();
+    set_output_value(other, 30, t4);
+    set_output_value(second, 20, t4);
+    CHECK_FALSE(projected(1, t4).valid());
+    CHECK_FALSE(projected(2, t4).valid());
+    CHECK(projected(0, t4).value().checked_as<int>() == 20);
+}
+
+// Guardrail (iv): the per-element figure must stay flat as n doubles.
+TEST_CASE("A reference over n forwarding outputs scales linearly", "[.][reference-peer-scaling]")
+{
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *scalar   = registry.ts(registry.register_scalar<std::int32_t>("int32"));
+    for (const std::size_t size : {64, 128, 256, 512})
+    {
+        const auto *list = registry.tsl(scalar, size);
+        std::vector<std::unique_ptr<TSOutput>> producers, forwarding;
+        std::vector<TimeSeriesReference>       items;
+        auto now = MIN_ST;
+        for (std::size_t index = 0; index < size; ++index)
+        {
+            producers.push_back(std::make_unique<TSOutput>(scalar));
+            set_output_value(*producers.back(), 0, now);
+            forwarding.push_back(std::make_unique<TSOutput>(TSEndpointSchema::peered(scalar)));
+            forwarding.back()->view(now).bind_forwarding_target(producers.back()->view(now));
+            items.emplace_back(forwarding.back()->view(now));
+        }
+        TSOutput selected{registry.ref(list)};
+        set_output_reference(selected, TimeSeriesReference::non_peered(list, items), now);
+        const auto handle = selected.view(now).binding_for(*list);
+        const auto time_ticks = [&](std::size_t count) {
+            const auto start = std::chrono::steady_clock::now();
+            for (int cycle = 1; cycle <= 3; ++cycle)
+            {
+                now += MIN_TD;
+                for (std::size_t index = 0; index < count; ++index) { set_output_value(*producers[index], cycle, now); }
+            }
+            return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / 3.0;
+        };
+        const auto one = time_ticks(1);
+        const auto all = time_ticks(size);
+        std::cout << "reference_peers n=" << size << " one_tick_us=" << one
+                  << " all_tick_us_per_element=" << all / static_cast<double>(size) << '\n';
+        REQUIRE(handle.view(now).indexed_child_at(size - 1).value().checked_as<int>() == 3);
+    }
+}

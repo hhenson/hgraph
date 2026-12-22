@@ -1,11 +1,17 @@
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
+#include <hgraph/types/native_bundle.h>
 #include <hgraph/types/time_series/output_mutation.h>
 
+#include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <concepts>
+#include <set>
 #include <stdexcept>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 namespace
 {
@@ -200,4 +206,89 @@ TEST_CASE("functional unbounded TSL mutations provide stack operations") {
 
 TEST_CASE("list push stages a converted value before growing the output") {
     CHECK_OUTPUT(eval_node<FunctionalDynamicListFailedInitialization>(values<Int>(1)), values<Value>(none));
+}
+
+namespace
+{
+    // Members HGraph stores in its own layout, not as the C++ object.
+    struct MutationMember
+    {
+        Int id;
+        Str name;
+        bool operator==(const MutationMember &) const = default;
+    };
+}  // namespace
+
+template <> struct hgraph::native_bundle<MutationMember>
+{
+    using schema = NominalBundle<"test.output_mutation", "MutationMember", false, BundleParents<>, BundleArguments<>,
+                                 Field<"id", Int>, Field<"name", Str>>;
+    static constexpr auto members = std::tuple{&MutationMember::id, &MutationMember::name};
+};
+
+namespace
+{
+    template <typename T> struct MemberSamples;
+    template <> struct MemberSamples<std::pair<Int, Int>>
+    {
+        static std::pair<Int, Int> present() { return {1, 2}; }
+        static std::pair<Int, Int> absent() { return {1, 3}; }
+    };
+    template <> struct MemberSamples<std::tuple<Int, Str>>
+    {
+        static std::tuple<Int, Str> present() { return {1, "a"}; }
+        static std::tuple<Int, Str> absent() { return {1, "b"}; }
+    };
+    template <> struct MemberSamples<std::vector<Int>>
+    {
+        static std::vector<Int> present() { return {1, 2}; }
+        static std::vector<Int> absent() { return {1, 2, 3}; }
+    };
+    template <> struct MemberSamples<std::set<Int>>
+    {
+        static std::set<Int> present() { return {1, 2}; }
+        static std::set<Int> absent() { return {1, 3}; }
+    };
+    template <> struct MemberSamples<MutationMember>
+    {
+        static MutationMember present() { return {1, "a"}; }
+        static MutationMember absent() { return {1, "b"}; }
+    };
+
+    template <typename T> struct ConvertedMemberMutation
+    {
+        static constexpr auto name = "converted_member_mutation";
+
+        static void eval(In<"step", TS<Int>> step, Out<TSS<T>> out)
+        {
+            const T present = MemberSamples<T>::present();
+            const T absent  = MemberSamples<T>::absent();
+            if (step.value() == 1) {
+                insert(out, present);
+                REQUIRE(out.contains(present));
+                REQUIRE_FALSE(out.contains(absent));
+                REQUIRE_THROWS_AS(insert(out, present), std::invalid_argument);
+                upsert(out, present);
+                REQUIRE_THROWS_AS(remove(out, absent), std::out_of_range);
+                discard(out, absent);
+                REQUIRE(out.size() == 1);
+                upsert(out, absent);
+                REQUIRE(out.size() == 2);
+            } else if (step.value() == 2) {
+                remove(out, absent);
+                REQUIRE(out.size() == 1);
+                REQUIRE(out.contains(present));
+            } else {
+                discard(out, present);
+                REQUIRE(out.empty());
+            }
+        }
+    };
+}  // namespace
+
+TEMPLATE_TEST_CASE("functional TSS mutations convert members to the set's own storage", "", (std::pair<Int, Int>),
+                   (std::tuple<Int, Str>), std::vector<Int>, std::set<Int>, MutationMember) {
+    const auto ticks = eval_node<ConvertedMemberMutation<TestType>>(values<Int>(1, 2, 3));
+    REQUIRE(ticks.size() == 3);
+    for (const auto &tick : ticks) { CHECK(tick.has_value()); }
 }
