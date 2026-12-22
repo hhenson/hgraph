@@ -1996,6 +1996,9 @@ def _value_type(scalar):
             (member.name, member.value if use_public_values else index)
             for index, member in enumerate(enum_members)
         ]
+        # The class may take the type over from an earlier declaration. A
+        # cached ``TS[...]`` of that one would skip registering it again.
+        _TS_EXPR_CACHE.clear()
         return _hgraph.enum_vt(enum_name, members, scalar)
     if name is None and isinstance(scalar, type):
         # Any python class is a first-class scalar (hgraph parity): it maps

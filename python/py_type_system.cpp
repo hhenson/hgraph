@@ -1290,7 +1290,8 @@ namespace hgraph::python_bridge
         {
             nb::object member = nb::borrow<nb::object>(
                 python_members[nb::str(member_name.c_str())]);
-            to_python.emplace(value, std::move(member));
+            // A class declared again takes over the type, its members with it.
+            to_python.insert_or_assign(value, std::move(member));
             from_python.emplace(member_name, value);
         }
         python_bridge::enum_type_registry()[
