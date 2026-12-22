@@ -352,7 +352,7 @@ def test_release_workflow_targets_supported_platforms():
     assert '- "3.14"' in test_workflow
     # All extension suites share one interpreter so duplicate test basenames
     # and cross-extension lifecycle contamination are exercised in CI.
-    assert test_workflow.count("uv run --no-sync --no-build") == 6
+    assert test_workflow.count("uv run --no-sync --no-build") == 7
 
 
 def test_platform_wheel_builds_use_stable_cacheable_paths():
