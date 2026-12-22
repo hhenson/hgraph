@@ -13,6 +13,8 @@ namespace hgraph
      * key is removed, the winner is the key that became valid first of those
      * still valid (the smallest key on a tie). A key keeps its place while it
      * stays valid, also when its reference moves to another valid target.
+     * A key unequal to itself (NaN) is known by its slot, and comes after the
+     * ordered keys on a tie.
      *
      * A reference does not tick with its target, so the node subscribes to
      * the target of EVERY candidate, won or not: a change that nobody saw
