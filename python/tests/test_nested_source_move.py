@@ -442,6 +442,51 @@ def test_json_delta_round_trip(tp, first, second, expected):
     assert held == [first, expected]
 
 
+@compute_node
+def _set_list(edits: TS[tuple[tuple[int, frozenset[int]], ...]], size: TS[int], _output=None) -> GROWING_SETS:
+    """Adds members by position under key 7, and gives the list its size."""
+    child = _output.get_or_create(7)
+    if size.modified:
+        child.resize(size.value)
+    if edits.modified:
+        for position, members in edits.value:
+            for member in members:
+                child[position].add(member)
+
+
+@pytest.mark.parametrize(
+    "first, resized, second, change, expected",
+    [
+        ([{1, 2}], 0, ({2, 3},), [({3}, {1})], {7: ({2, 3},)}),
+        ([{1, 2}, {4, 5}], 1, ({2, 3}, {5, 6}), [({3}, {1}), ({6}, {4})], {7: ({2, 3}, {5, 6})}),
+        # The input never showed the position the old list grows.
+        ([{1, 2}], 2, ({2, 3}, {5, 6}), [({3}, {1}), ({5, 6}, set())], {7: ({2, 3}, {5, 6})}),
+    ],
+    ids=["to nothing", "to a shorter list", "to a longer list"],
+)
+def test_the_old_growing_list_resizes_in_the_cycle_of_the_move(first, resized, second, change, expected):
+    seen, held = [], []
+
+    @sink_node
+    def look(ts: GROWING_SETS):
+        seen.append([_set_change(child) for child in ts[7].values()])
+
+    @sink_node
+    def show(ts: GROWING_SETS):
+        held.append(_plain(ts.value))
+
+    @graph
+    def g(first: TS[bool], edits: TS[tuple[tuple[int, frozenset[int]], ...]], size: TS[int], b: GROWING_SETS):
+        moved = _pick(GROWING_SETS)(first, _set_list(edits, size), b)
+        look(moved)
+        show(h.from_json[GROWING_SETS](h.to_json(moved, delta=True)))
+
+    edits = tuple((position, frozenset(members)) for position, members in enumerate(first))
+    eval_node(g, [True, None, False], [edits], [len(first), None, resized], [{7: second}])
+    assert seen[-1] == change
+    assert held[-1] == expected
+
+
 def test_inner_sets_whose_keys_come_in_the_other_order():
     # Slots follow the order the keys arrive in: 7, 8 in one and 8, 7 in the other.
     seen = _reads(SET, lambda ts: {k: _set_change(v) for k, v in ts.items()},
