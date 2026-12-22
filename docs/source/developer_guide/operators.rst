@@ -965,7 +965,10 @@ under ``include/hgraph/lib/std/operators/``, grouped by family and pulled togeth
   ``index_of`` / ``is_empty``;
 - ``collection.h`` — core aggregations (``sum_`` / ``mean``), set ops
   (``union_`` / ``intersection_`` / ``difference_`` / ``symmetric_difference_``) and ``TSD``
-  re-shaping (``keys_`` / ``values_`` / ``rekey`` / ``flip`` / ``partition`` / … );
+  re-shaping (``keys_`` / ``values_`` / ``rekey`` / ``flip`` / ``partition`` / … ). In a union of
+  dictionaries each output child mirrors one operand, the one whose child ticked
+  last (lhs on a tie). A collection child that changes operand takes the new
+  operand's whole current state, so it never holds a mix of the two;
 - ``conversion.h`` — ``const_`` / ``convert`` / ``combine`` / ``collect`` / ``emit`` /
   ``cast_`` / ``downcast_`` / ``downcast_ref`` / ``str_`` / ``type_`` / ``zero_`` /
   ``nothing`` / ``default_``;
