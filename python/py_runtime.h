@@ -1890,9 +1890,7 @@ namespace hgraph::python_bridge
         [[nodiscard]] DateTime last_modified_time() const
         {
             if (!key_set_projection) { return checked().last_modified_time(); }
-            const auto dict = projected_dict();
-            return dict.key_set_sampled() ? checked().evaluation_time()
-                                          : dict.data_view().key_set().base().last_modified_time();
+            return projected_dict().key_set_last_modified_time();
         }
 
         // --- TSS ---

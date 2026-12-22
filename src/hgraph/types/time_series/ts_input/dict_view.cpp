@@ -2,6 +2,7 @@
 
 #include <hgraph/types/time_series/ts_input/view_common.h>
 
+#include <algorithm>
 #include "../detail/sampled_move.h"
 
 #include <stdexcept>
@@ -119,6 +120,13 @@ namespace hgraph
     bool TSDInputView::key_set_sampled() const
     {
         return view_.inherited_sampled_transition() && data_view().key_set().base().has_current_value();
+    }
+
+    DateTime TSDInputView::key_set_last_modified_time() const
+    {
+        const auto keys = data_view().key_set().base();
+        const auto time = keys.last_modified_time();
+        return keys.has_current_value() ? std::max(time, view_.last_sample_time()) : time;
     }
 
     ValueView TSDInputView::key_at_slot(std::size_t slot) const { return data_view().key_at_slot(slot); }

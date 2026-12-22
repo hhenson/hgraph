@@ -34,6 +34,9 @@ namespace hgraph
             ``removed_keys()`` give its change against what the input showed
             before, whatever the producer's own key-set clock says. */
         [[nodiscard]] bool key_set_sampled() const;
+        /** When this input last saw its key set change, including by a move to
+            another source. */
+        [[nodiscard]] DateTime key_set_last_modified_time() const;
         [[nodiscard]] ValueView key_at_slot(std::size_t slot) const;
         [[nodiscard]] TSInputView at_slot(std::size_t slot) const;
         [[nodiscard]] bool contains(const ValueView &key) const;

@@ -887,3 +887,45 @@ def test_valid_ranges_agree_when_the_new_source_holds_an_unset_key():
     assert eval_node(g, [0, 1, 2, 3], [0, 1], [{1: 5}], [1, None, None, 2]) == [
         "[1]|[1]|[1]|[5]", "[1, 2]|[1]|[1]|[10]", "[1, 2]|[1]|[1]|[10]", "[1, 2]|[1, 2]|[1, 2]|[10, 20]",
     ]
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+def test_modification_times_survive_a_reference_move(depth):
+    # A move samples everything below it. That time stays until a later change.
+    shape = Book
+    for _ in range(depth):
+        shape = hg.TSD[str, shape]
+
+    def nest(book, key="x"):
+        for _ in range(depth):
+            book = {key: book}
+        return book
+
+    @hg.compute_node
+    def pick(first: hg.TS[bool], a: hg.REF[shape], b: hg.REF[shape]) -> hg.REF[shape]:
+        return a.value if first.value else b.value
+
+    seen = []
+
+    @hg.compute_node(active=("clock",), valid=("clock", "v"))
+    def observe(clock: hg.TS[int], v: shape) -> hg.TS[bool]:
+        for _ in range(depth):
+            v = v["x"]
+        times = (v.last_modified_time, v.key_set.last_modified_time, v[1].last_modified_time)
+        seen.append(tuple((t - hg.MIN_ST) // hg.MIN_TD for t in times))
+        return True
+
+    @hg.graph
+    def g(clock: hg.TS[int], first: hg.TS[bool], a: shape, b: shape) -> hg.TS[bool]:
+        return observe(clock, pick(first, a, b))
+
+    # The source moves in cycle 2. Cycle 4 ticks another branch (or key 2 when
+    # there is none), cycle 5 the key set and cycle 7 key 1.
+    other = nest({2: 6}, "y")
+    eval_node(g, list(range(9)), [True, None, False], [nest({1: 10})],
+              [nest({1: 20, 2: 5}), None, None, None, other, nest({3: 30}), None, nest({1: 21})])
+    book = 2 if depth else 4
+    assert seen == [
+        (0, 0, 0), (0, 0, 0), (2, 2, 2), (2, 2, 2), (book, 2, 2),
+        (5, 5, 2), (5, 5, 2), (7, 5, 7), (7, 5, 7),
+    ]
