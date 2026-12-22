@@ -328,17 +328,19 @@ namespace hgraph::stdlib
                         "from_data_frame_batches: a new batch arrived before "
                         "the previous batch was consumed");
                 }
-                delete active;
-                active = nullptr;
             }
 
+            // Loading throws on a bad batch. State keeps owning the consumed
+            // plan until its replacement exists, so stop frees it only once.
             const Frame &frame = frames.value();
+            data_frame_detail::FromFramePlan *next = nullptr;
             data_frame_detail::load_from_frame(
                 frame, dt_col.value(), key_col.value(), value_col.value(),
-                offset.value(), now, static_cast<const TSOutputView &>(out), active);
-            state.set(FromDataFrameBatchesState{active});
+                offset.value(), now, static_cast<const TSOutputView &>(out), next);
+            state.set(FromDataFrameBatchesState{next});
+            delete active;
             data_frame_detail::eval_from_frame(
-                *active, now, sched, static_cast<const TSOutputView &>(out));
+                *next, now, sched, static_cast<const TSOutputView &>(out));
         }
 
         static void stop(State<FromDataFrameBatchesState> state)

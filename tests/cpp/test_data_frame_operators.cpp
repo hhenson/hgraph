@@ -9,6 +9,7 @@
 #include <arrow/api.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <array>
 #include <chrono>
@@ -1098,6 +1099,39 @@ TEST_CASE("data frame operators: frame batches stream through one native source"
     CHECK_OUTPUT(eval_node<FromDataFrameBatchesGraph>(
                      values<Frame>(first, none, second)),
                  values<Int>(1, 2, 3));
+}
+
+TEST_CASE("data frame operators: from_data_frame_batches reports a later batch it cannot load")
+{
+    stdlib::register_standard_operators();
+    const auto first = scalar_batch({MIN_ST}, {1});
+
+    SECTION("null date")
+    {
+        arrow::TimestampBuilder dates{
+            arrow::timestamp(arrow::TimeUnit::MICRO), arrow::default_memory_pool()};
+        require_arrow(dates.AppendNull());
+        std::shared_ptr<arrow::Array> null_date;
+        require_arrow(dates.Finish(&null_date));
+        const auto good = scalar_batch({MIN_ST + TimeDelta{1}}, {2});
+        const auto bad  = good.table->SetColumn(
+            0, good.table->schema()->field(0),
+            std::make_shared<arrow::ChunkedArray>(null_date));
+        REQUIRE(bad.ok());
+        CHECK_THROWS_WITH(
+            eval_node<FromDataFrameBatchesGraph>(values<Frame>(first, Frame{*bad})),
+            Catch::Matchers::ContainsSubstring("null value in the date column"));
+    }
+
+    SECTION("no date column")
+    {
+        const auto good = scalar_batch({MIN_ST + TimeDelta{1}}, {2});
+        const auto bad  = good.table->RemoveColumn(0);
+        REQUIRE(bad.ok());
+        CHECK_THROWS_WITH(
+            eval_node<FromDataFrameBatchesGraph>(values<Frame>(first, Frame{*bad})),
+            Catch::Matchers::ContainsSubstring("date"));
+    }
 }
 
 TEST_CASE("data frame operators: throttle forwards Arrow frame values unchanged")
