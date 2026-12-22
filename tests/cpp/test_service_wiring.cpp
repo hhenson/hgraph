@@ -1057,6 +1057,43 @@ namespace
         }
     };
 
+    struct PassInt
+    {
+        static constexpr auto name = "boundary_pass_int";
+        static void eval(In<"in", TS<Int>> in, Out<TS<Int>> out) { out.set(in.value()); }
+    };
+
+    template <bool ClientMatches>
+    struct FloatPathGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "float_path_graph";
+        static Port<TSL<TS<Int>, std::size_t{2}>> compose(Wiring &w)
+        {
+            const auto at = [](Float k) { return service::path("float_path", arg<"k">(k)); };
+            service::register_reference_service<BaseValueService, PassInt>(
+                w, at(1234567.0), wire<stdlib::const_>(w, Int{7}).as<TS<Int>>());
+            if constexpr (ClientMatches)
+            {
+                service::register_reference_service<BaseValueService, PassInt>(
+                    w, at(1234568.0), wire<stdlib::const_>(w, Int{8}).as<TS<Int>>());
+            }
+            return stdlib::to_tsl<TSL<TS<Int>, std::size_t{2}>>(
+                w, wire<BaseValueService>(w, at(1234567.0)), wire<BaseValueService>(w, at(1234568.0)));
+        }
+    };
+
+    struct IntClientOfFloatPathGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "int_client_of_float_path_graph";
+        static Port<TS<Int>> compose(Wiring &w)
+        {
+            service::register_reference_service<BaseValueService, PassInt>(
+                w, service::path("typed_path", arg<"k">(Float{1.0})),
+                wire<stdlib::const_>(w, Int{7}).as<TS<Int>>());
+            return wire<BaseValueService>(w, service::path("typed_path", arg<"k">(Int{1})));
+        }
+    };
+
     struct DuplicateReferenceServiceGraph
     {
         [[maybe_unused]] static constexpr auto name = "duplicate_reference_service_graph";
@@ -2930,6 +2967,31 @@ TEST_CASE("service wiring: scalar-qualified paths keep implementations separate"
     hgraph::stdlib::register_standard_operators();
 
     CHECK_OUTPUT(eval_node<TypedReferencePricePathGraph>(), values<Int>(777));
+}
+
+TEST_CASE("service wiring: float path arguments that differ after six digits name different instances")
+{
+    hgraph::stdlib::register_standard_operators();
+
+    CHECK_OUTPUT(eval_node<FloatPathGraph<true>>(),
+                 values<Value>(list_delta<TS<Int>>({{0, 7}, {1, 8}})));
+    CHECK_THROWS_WITH(eval_node<FloatPathGraph<false>>(),
+                      Catch::Matchers::ContainsSubstring("missing implementation"));
+    CHECK(adaptor::path("p", arg<"k">(Float{0.1234567})).value !=
+          adaptor::path("p", arg<"k">(Float{0.1234568})).value);
+    CHECK(service::path("p", arg<"k">(Float{0.1234567})).value == "p[k=0.1234567]");
+}
+
+TEST_CASE("service wiring: an Int and a Float path argument name different instances")
+{
+    CHECK(service::path("p", arg<"k">(Int{1})).value == "p[k=1]");
+    CHECK(service::path("p", arg<"k">(Float{1.0})).value == "p[k=1.0]");
+    CHECK(adaptor::path("p", arg<"k">(Float{1.0})).value == "p[k=1.0]");
+    CHECK(service::path("p", arg<"k">(Int{1234567})).value != service::path("p", arg<"k">(Float{1234567.0})).value);
+    CHECK(service::path("p", arg<"k">(Float{1e22})).value == "p[k=1e%2B22]");
+
+    hgraph::stdlib::register_standard_operators();
+    CHECK_THROWS_WITH(eval_node<IntClientOfFloatPathGraph>(), Catch::Matchers::ContainsSubstring("missing implementation"));
 }
 
 TEST_CASE("service wiring: duplicate implementation registrations are rejected")

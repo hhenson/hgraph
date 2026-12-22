@@ -15,6 +15,7 @@
 #include <hgraph/types/time_series/ts_output.h>         // TSOutput::binding_compatible
 #include <hgraph/types/type_resolution.h>               // ResolutionMap, ts_resolver, unifiers, ts_type
 #include <hgraph/types/value/value.h>                   // Value (scalar configuration)
+#include <hgraph/types/value/value_ops.h>               // float text for path arguments
 #include <hgraph/types/wiring_observer.h>
 #include <hgraph/util/scope.h>
 
@@ -25,7 +26,6 @@
 #include <initializer_list>
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <stdexcept>
 #include <span>
 #include <string>
@@ -219,9 +219,10 @@ namespace hgraph
             }
             else if constexpr (std::floating_point<V>)
             {
-                std::ostringstream stream;
-                stream << value;
-                append_escaped_path_component(out, stream.str());
+                // The value layer's float text, as ``str_`` writes it: full
+                // precision, and "1.0" rather than the "1" of an Int. Distinct
+                // arguments must give distinct paths.
+                append_escaped_path_component(out, value_ops_detail::to_string_thunk<V>(nullptr, &value));
             }
             else if constexpr (std::same_as<V, const TSValueTypeMetaData *>)
             {

@@ -671,6 +671,9 @@ receives the full qualified value. This is also how **template service
 descriptors** are kept apart: a ``template <typename T> struct Service`` binds
 each instantiation as its own concrete interface, with a qualified path
 carrying the type tag (e.g. ``arg<"T">(Str{"Int"})``).
+The argument's type counts: a float is written as ``str_`` writes it, in full
+precision and always with a point or an exponent, so ``Float{1.0}`` gives
+``[k=1.0]`` and ``Int{1}`` gives ``[k=1]``, two different instances.
 
 Generic schema variables use the same path mechanism. For example,
 ``ScalarVar<"NUMBER", Int, Float>`` is resolved by a client or an explicit
