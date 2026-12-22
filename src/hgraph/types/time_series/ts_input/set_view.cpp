@@ -59,6 +59,12 @@ namespace hgraph
         const auto slot = data.find_slot(key);
         return slot != TS_DATA_NO_CHILD_ID && data.slot_added(slot);
     }
+    bool TSSInputView::was_removed(const ValueView &key) const
+    {
+        if (!modified()) { return false; }
+        if (view_.inherited_sampled_transition()) { return detail::key_moved_out(view_.sampled_move(), key); }
+        return data_view().was_removed(key);
+    }
 
     Range<ValueView> TSSInputView::removed() const
     {

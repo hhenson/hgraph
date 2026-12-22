@@ -154,6 +154,14 @@ namespace hgraph
         return ops.find_stored_slot_impl(ops.context, storage_.data(), key);
     }
 
+    bool TSSDataView::was_removed(const ValueView &key) const
+    {
+        const auto &ops = set_ops();
+        if (ops.key_removed_impl != nullptr) { return ops.key_removed_impl(ops.context, storage_.data(), key); }
+        const auto slot = find_stored_slot(key);
+        return slot != TS_DATA_NO_CHILD_ID && slot_removed(slot);
+    }
+
     Range<ValueView> TSSDataView::values() const
     {
         const auto &ops = set_ops();

@@ -187,6 +187,13 @@ namespace hgraph::detail
                 .predicate = &out_slot, .projector = &prior_member};
     }
 
+    bool key_moved_out(const SampledMove &move, const ValueView &key)
+    {
+        return showed_before(move, key) &&
+               !(keyed(move.current) &&
+                 with_members(move.current, [&](const auto &members) { return members.contains(key); }));
+    }
+
     Range<ValueView> withdrawn_keys(const SampledMove &move)
     {
         return {.context = &move, .memory = nullptr, .limit = capacity(move.prior),

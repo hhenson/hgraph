@@ -219,8 +219,9 @@ TSW intentionally uses ``all_valid`` for minimum-window readiness instead.
     ``Output`` roles. Data and Output select mutable role-specific ops; an
     owned Input selects the corresponding physical plan under a read-only
     role, while peered positions select target-link storage and ops.
-    ``TS_DATA_OPS_ABI_VERSION`` is 32. Rebuild native extensions against TS
-    ABI 32 and value ABI 13. ABI 32 adds ``sample_has_delta``: false for a
+    ``TS_DATA_OPS_ABI_VERSION`` is 33. Rebuild native extensions against TS
+    ABI 33 and value ABI 13. ABI 33 adds ``key_removed_impl`` to the set ops
+    (see "TSS Storage" below). ABI 32 adds ``sample_has_delta``: false for a
     window, whose sample has no delta (TYPE-11, hgraph#2240), so a caller
     chooses a window's sampled read without exporting its value. ABI 31
     added ``current_delta_view_impl``, which supports
@@ -1696,6 +1697,13 @@ by walking the removed slots. Both are O(1). ``TSDDataView`` exposes the same
 pair, and a key-set projection or target link forwards them to the collection
 it reads. Adding the op moved ``TS_DATA_OPS_ABI_VERSION`` (20 → 21); compiled
 extensions must be rebuilt.
+
+``was_removed(key)`` answers membership of ``removed()`` by one lookup. It
+composes ``find_stored_slot()`` with ``slot_removed()`` unless the table sets
+``key_removed_impl`` (ABI 33). A target link sets it: after a change of source
+the removed keys are those only the previous source held, which have no slot in
+the current one. The Python ``was_added`` / ``was_removed`` use these lookups,
+so a loop over the delta stays linear.
 
 TSD Storage
 -----------

@@ -32,6 +32,9 @@ namespace hgraph
         [[nodiscard]] Range<ValueView> values() const;
         [[nodiscard]] Range<ValueView> added() const;
         [[nodiscard]] Range<ValueView> removed() const;
+        /** Whether ``key`` is in ``added()`` / ``removed()``, in constant time. */
+        [[nodiscard]] bool was_added(const ValueView &key) const;
+        [[nodiscard]] bool was_removed(const ValueView &key) const;
         [[nodiscard]] Range<ValueView> added_values() const;
         [[nodiscard]] Range<ValueView> removed_values() const;
         [[nodiscard]] Range<ValueView>::iterator begin() const;

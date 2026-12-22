@@ -38,6 +38,17 @@ namespace hgraph
         if (!modified()) { return detail::empty_output_range<ValueView>(); }
         return data_view().removed();
     }
+    bool TSSOutputView::was_added(const ValueView &key) const
+    {
+        if (!modified()) { return false; }
+        const auto data = data_view();
+        const auto slot = data.find_slot(key);
+        return slot != TS_DATA_NO_CHILD_ID && data.slot_added(slot);
+    }
+    bool TSSOutputView::was_removed(const ValueView &key) const
+    {
+        return modified() && data_view().was_removed(key);
+    }
     Range<ValueView> TSSOutputView::added_values() const
     {
         if (!modified()) { return detail::empty_output_range<ValueView>(); }

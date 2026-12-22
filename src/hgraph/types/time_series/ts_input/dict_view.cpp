@@ -289,6 +289,13 @@ namespace hgraph
         return data_view().key_set().removed_values();
     }
 
+    bool TSDInputView::key_was_removed(const ValueView &key) const
+    {
+        if (!structure_modified()) { return false; }
+        if (view_.inherited_sampled_transition()) { return detail::key_moved_out(view_.sampled_move(), key); }
+        return data_view().key_set().was_removed(key);
+    }
+
     Range<TSInputView> TSDInputView::removed_values() const &
     {
         if (!structure_modified()) { return detail::empty_input_range<TSInputView>(); }

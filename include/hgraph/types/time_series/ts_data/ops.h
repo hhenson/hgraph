@@ -439,6 +439,11 @@ namespace hgraph
             for it, once per key. The key store already answers this by hash. */
         std::size_t (*find_stored_slot_impl)(const void *context, const void *memory,
                                              const ValueView &key) = &ts_data_detail::missing_find_key_slot;
+        /** Whether this cycle's change removed ``key``, the membership of
+            ``make_removed_values_range_impl``. Null when ``slot_removed_impl``
+            answers it for the stored slot; a target link that changed source
+            has no slot for a key only its previous source held. */
+        bool (*key_removed_impl)(const void *context, const void *memory, const ValueView &key) = nullptr;
         Range<ValueView> (*make_values_range_impl)(const void *context,
                                                    const void *memory) = &ts_data_detail::missing_value_range;
         Range<ValueView> (*make_added_values_range_impl)(const void *context,

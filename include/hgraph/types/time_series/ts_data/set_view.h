@@ -61,6 +61,8 @@ namespace hgraph
         [[nodiscard]] std::size_t find_slot(const ValueView &key) const;
         /** As ``find_slot``, but also finds a key removed this cycle and awaiting erase. */
         [[nodiscard]] std::size_t find_stored_slot(const ValueView &key) const;
+        /** Whether ``key`` is in ``removed()``, by one lookup. */
+        [[nodiscard]] bool was_removed(const ValueView &key) const;
 
         /** Live, added, and removed key ranges. */
         [[nodiscard]] Range<ValueView> values() const;

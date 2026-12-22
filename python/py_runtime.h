@@ -515,6 +515,36 @@ namespace hgraph::python_bridge
         All writes go through the native TSOutput mutation API. Child views
         share the callback guard, so Python cannot retain an output cursor
         beyond the evaluation that produced it. */
+    /**
+     * ``item in changes()`` for a set's ``added()`` or ``removed()``, without
+     * building the change. ``lookup`` asks the set by its own key. Python
+     * equality decides: a key converted from an unequal item is not a match,
+     * and an item with no key of the element type (``1.0`` for an ``int`` set)
+     * can still equal one, so only that item searches ``changes``.
+     */
+    template <typename Lookup, typename Changes>
+    [[nodiscard]] bool set_change_contains(nb::handle item, const ValueTypeMetaData *element_type,
+                                           const Lookup &lookup, const Changes &changes)
+    {
+        const auto equal = [](int result) {
+            if (result < 0) { nb::raise_python_error(); }
+            return result != 0;
+        };
+        std::optional<Value> key;
+        try { key.emplace(py_to_value_as(item, element_type)); }
+        catch (const std::exception &) { key.reset(); }
+        if (key.has_value())
+        {
+            if (lookup(key->view()))
+            {
+                return equal(PyObject_RichCompareBool(value_to_py(key->view()).ptr(), item.ptr(), Py_EQ));
+            }
+            // ``object`` keeps the item's own type, so ``1.0`` does not find ``1``.
+            if (element_type->value_kind() != ValueTypeKind::Any) { return false; }
+        }
+        return equal(PySequence_Contains(changes().ptr(), item.ptr()));
+    }
+
     struct PyOutput
     {
         TSOutputHandle handle;
@@ -1250,18 +1280,20 @@ namespace hgraph::python_bridge
 
         [[nodiscard]] bool was_added(nb::handle item) const
         {
-            nb::object changes = set_added();
-            const int result = PySequence_Contains(changes.ptr(), item.ptr());
-            if (result < 0) { nb::raise_python_error(); }
-            return result != 0;
+            auto view = checked();
+            auto set  = view.as_set();
+            return set_change_contains(
+                item, view.schema()->value_schema->element_type,
+                [&](const ValueView &key) { return set.was_added(key); }, [&] { return set_added(); });
         }
 
         [[nodiscard]] bool was_removed(nb::handle item) const
         {
-            nb::object changes = set_removed();
-            const int result = PySequence_Contains(changes.ptr(), item.ptr());
-            if (result < 0) { nb::raise_python_error(); }
-            return result != 0;
+            auto view = checked();
+            auto set  = view.as_set();
+            return set_change_contains(
+                item, view.schema()->value_schema->element_type,
+                [&](const ValueView &key) { return set.was_removed(key); }, [&] { return set_removed(); });
         }
 
         [[nodiscard]] nb::object key_from_value(const PyOutput &value) const
@@ -1934,18 +1966,33 @@ namespace hgraph::python_bridge
 
         [[nodiscard]] bool was_added(nb::handle item) const
         {
-            nb::object changes = added();
-            const int result = PySequence_Contains(changes.ptr(), item.ptr());
-            if (result < 0) { nb::raise_python_error(); }
-            return result != 0;
+            const auto changes = [&] { return added(); };
+            if (key_set_projection)
+            {
+                auto dict = projected_dict();
+                return set_change_contains(item, checked().schema()->key_type(), [&](const ValueView &key) {
+                    const auto slot = dict.find_slot(key);
+                    return slot != TS_DATA_NO_CHILD_ID && dict.slot_added(slot);
+                }, changes);
+            }
+            auto set = checked().as_set();
+            return set_change_contains(item, checked().schema()->value_schema->element_type,
+                                       [&](const ValueView &key) { return set.was_added(key); }, changes);
         }
 
         [[nodiscard]] bool was_removed(nb::handle item) const
         {
-            nb::object changes = removed();
-            const int result = PySequence_Contains(changes.ptr(), item.ptr());
-            if (result < 0) { nb::raise_python_error(); }
-            return result != 0;
+            const auto changes = [&] { return removed(); };
+            if (key_set_projection)
+            {
+                auto dict = projected_dict();
+                return set_change_contains(item, checked().schema()->key_type(), [&](const ValueView &key) {
+                    return dict.key_was_removed(key);
+                }, changes);
+            }
+            auto set = checked().as_set();
+            return set_change_contains(item, checked().schema()->value_schema->element_type,
+                                       [&](const ValueView &key) { return set.was_removed(key); }, changes);
         }
 
         // --- TSD / TSL / TSB children (share the guard) ---
