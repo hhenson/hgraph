@@ -98,6 +98,12 @@ namespace hgraph
 
     std::optional<std::size_t> TSLInputView::size_modified() const {
         if (!view_.is_target_position() || !view_.data_view().valid()) { return std::nullopt; }
+        // Below a link that moved in this cycle the length is news against what
+        // the input showed before, whether or not the new source resized.
+        if (view_.data_view().has_current_value() && schema()->is_unbounded_tsl() && view_.inherited_sampled_transition())
+        {
+            return size();
+        }
         return data_view().size_modified(evaluation_time());
     }
 
