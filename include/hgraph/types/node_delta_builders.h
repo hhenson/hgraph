@@ -155,11 +155,11 @@ namespace hgraph
                 const Int key = static_cast<Int>(index);
                 if constexpr (is_scalar_ts<C>::value)
                 {
-                    builder.set_item_copy(std::addressof(key), std::addressof(input));  // scalar child delta == value
+                    builder.set_item(key, input);  // scalar child delta == value
                 }
                 else
                 {
-                    builder.set_item_copy(std::addressof(key), input.view().data());    // container child delta Value
+                    builder.set_item(Value{key}.view(), input.view());  // container child delta Value
                 }
             }
             return builder.build();
@@ -226,20 +226,20 @@ namespace hgraph
             if (bundle_binding == nullptr) { throw std::logic_error("dict_delta: unresolved bundle binding"); }
 
             SetBuilder removed_set{key_binding};
-            for (const auto &key : removed) { (void)removed_set.insert_copy(std::addressof(key)); }
+            for (const K &key : removed) { (void)removed_set.insert(key); }
             SetBuilder removed_strict_set{key_binding};
-            for (const auto &key : removed_strict) { (void)removed_strict_set.insert_copy(std::addressof(key)); }
+            for (const K &key : removed_strict) { (void)removed_strict_set.insert(key); }
 
             MapBuilder modified_map{key_binding, val_binding};
             for (const auto &[key, input] : modified)
             {
                 if constexpr (is_scalar_ts<V>::value)
                 {
-                    modified_map.set_item_copy(std::addressof(key), std::addressof(input));
+                    modified_map.set_item(key, input);
                 }
                 else
                 {
-                    modified_map.set_item_copy(std::addressof(key), input.view().data());
+                    modified_map.set_item(Value{key}.view(), input.view());
                 }
             }
 

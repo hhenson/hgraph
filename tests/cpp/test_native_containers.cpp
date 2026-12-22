@@ -720,3 +720,25 @@ TEST_CASE("const wiring Scalar exposes read-only views for directly supplied and
 
     CHECK_OUTPUT(eval_node<InspectDirectScalarGraph>(values<Int>(10), sample), values<Int>(12));
 }
+
+TEST_CASE("delta builders convert native containers used as values and keys", "[native-containers]")
+{
+    using Row = std::vector<Int>;
+
+    const Value dict = dict_delta<Str, TS<Row>>({{"a", {1, 2}}});
+    CHECK(dict.view().as_bundle().at("modified").as_map().at(Value{Str{"a"}}.view()).checked_as<Row>() == Row{1, 2});
+
+    const Value list = list_delta<TS<Row>>({{0, {1, 2}}});
+    CHECK(list.view().as_bundle().at("modified").as_map().at(Value{Int{0}}.view()).checked_as<Row>() == Row{1, 2});
+
+    const Value keyed = dict_delta<Row, TS<Int>>({{{1, 2}, 7}}, {{3, 4}});
+    CHECK(keyed.view().as_bundle().at("modified").as_map().at(Value{Row{1, 2}}.view()).checked_as<Int>() == 7);
+    CHECK(keyed.view().as_bundle().at("removed").as_set().contains(Value{Row{3, 4}}.view()));
+}
+
+TEST_CASE("delta builders refuse a child delta of another type", "[native-containers]")
+{
+    CHECK_THROWS_AS((dict_delta<Str, TSS<Int>>({{"a", Value{Int{7}}}})), std::logic_error);
+    CHECK_THROWS_AS((list_delta<TSS<Int>>({{0, Value{Int{7}}}})), std::logic_error);
+    CHECK_NOTHROW((dict_delta<Str, TSS<Int>>({{"a", set_delta<Int>({7}, {})}})));
+}
