@@ -37,6 +37,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace hgraph::stdlib
@@ -825,17 +826,27 @@ namespace hgraph::stdlib
             if (value <= TimeDelta{}) { throw std::invalid_argument(std::string{name} + " must be positive"); }
         }
 
-        /** Forward the source's current tick. A tick that directly follows the
-            last forwarded one is a delta. After skipped ticks, or with nothing
-            published yet (first tick, or a restore without the output), the
-            whole state is due. It is due on another source too: the input can
-            have had none in between, and what the old one held is then in no
-            delta. */
-        inline void forward_tick(const TSOutputView &out, const TSInputView &in, bool consecutive)
+        /** Whether the output holds all that its source has reported. False
+            before the first forwarded tick of a run, and after a tick that was
+            not forwarded or a source that lost its value. */
+        struct ForwardState
         {
-            if (consecutive && out.valid() && !in.delta_is_sampled_rebind()) { forward_delta(out, in); }
-            else { reconcile_current_state(out, in, {TSCurrentReconcileScope::Sample}); }
+            bool in_step{false};
+        };
+
+        /** Forward the source's current tick: its change when the output is in
+            step, else the whole state. The whole state is also due from
+            another source, because what the old one held is in no delta when
+            the input had none in between. */
+        inline void forward_tick(const TSOutputView &out, const TSInputView &in, State<ForwardState> &state)
+        {
+            const bool in_step = std::exchange(state.modify().in_step, in.valid());
+            if (in_step && out.valid() && !in.delta_is_sampled_rebind()) { forward_delta(out, in); }
+            else if (in.valid()) { reconcile_current_state(out, in, {TSCurrentReconcileScope::Sample}); }
         }
+
+        /** Record a tick that is not forwarded. */
+        inline void skip_tick(State<ForwardState> &state) { state.modify().in_step = false; }
 
         /** Net a queue of canonical set deltas ({added, removed} bundles) into
             the change they make to ``out``. The last change to an element
@@ -948,6 +959,12 @@ namespace hgraph::static_schema_detail
     struct scalar_name<stdlib::stream_impl_detail::GateState>
     {
         static constexpr std::string_view value{"stdlib.gate_state"};
+    };
+
+    template <>
+    struct scalar_name<stdlib::stream_impl_detail::ForwardState>
+    {
+        static constexpr std::string_view value{"stdlib.forward_state"};
     };
 
     template <>
@@ -2224,17 +2241,23 @@ namespace hgraph::stdlib
 
         static void eval(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts,
                          In<"reset", SIGNAL, InputValidity::Unchecked> reset,
-                         Scalar<"count", Int> count, RecordableState<TS<Int>> seen, Out<TsVar<"S">> out)
+                         Scalar<"count", Int> count, RecordableState<TS<Int>> seen,
+                         State<stream_impl_detail::ForwardState> forwarded, Out<TsVar<"S">> out)
         {
             const Int limit = count.value();
             if (reset.modified())
             {
                 seen.set(Int{0});
+                stream_impl_detail::skip_tick(forwarded);  // the ticks since the count ran out
                 // Re-arm only when there is something to take: reactivating a
                 // zero-count take resurrects a node that can never emit.
                 if (limit > 0) { ts.make_active(); }
             }
-            if (!ts.modified() || limit <= 0) { return; }
+            if (!ts.modified() || limit <= 0)
+            {
+                if (!ts.valid()) { stream_impl_detail::skip_tick(forwarded); }
+                return;
+            }
             const Int index = stream_impl_detail::recorded_index(seen) + 1;
             if (index > limit)
             {
@@ -2245,7 +2268,7 @@ namespace hgraph::stdlib
             }
             seen.set(index);
             if (index >= limit) { ts.make_passive(); }
-            stream_impl_detail::forward_tick(out, ts.base(), index > 1);
+            stream_impl_detail::forward_tick(out, ts.base(), forwarded);
         }
     };
 
@@ -2269,17 +2292,20 @@ namespace hgraph::stdlib
 
         static void eval(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts,
                          Scalar<"period", TimeDelta> period,
-                         RecordableState<TS<DateTime>> first, NodeScheduler scheduler,
+                         RecordableState<TS<DateTime>> first,
+                         State<stream_impl_detail::ForwardState> forwarded, NodeScheduler scheduler,
                          DateTime now, Out<TsVar<"S">> out)
         {
-            if (!ts.valid()) { return; }
+            if (!ts.valid())
+            {
+                stream_impl_detail::skip_tick(forwarded);
+                return;
+            }
             if (!first.valid()) { first.set(now); }
             const auto opened_at = first.value().checked_as<DateTime>();
             if (now - opened_at > period.value())
             {
-                // Nothing is published while the gate is closed, so the first
-                // publication is the sample that opens it.
-                stream_impl_detail::forward_tick(out, ts.base(), true);
+                stream_impl_detail::forward_tick(out, ts.base(), forwarded);
                 return;
             }
             // The gate is still closed, so make sure we wake at the boundary
@@ -2299,14 +2325,18 @@ namespace hgraph::stdlib
             stream_impl_detail::require_positive(step_size.value(), "step_size");
         }
 
-        static void eval(In<"ts", TsVar<"S">> ts, Scalar<"step_size", Int> step_size,
-                         RecordableState<TS<Int>> seen, Out<TsVar<"S">> out)
+        static void eval(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts, Scalar<"step_size", Int> step_size,
+                         RecordableState<TS<Int>> seen, State<stream_impl_detail::ForwardState> forwarded,
+                         Out<TsVar<"S">> out)
         {
-            const Int index = stream_impl_detail::recorded_index(seen);
-            if (index % step_size.value() == 0)
+            if (!ts.valid())
             {
-                stream_impl_detail::forward_tick(out, ts.base(), step_size.value() == 1);
+                stream_impl_detail::skip_tick(forwarded);
+                return;
             }
+            const Int index = stream_impl_detail::recorded_index(seen);
+            if (index % step_size.value() == 0) { stream_impl_detail::forward_tick(out, ts.base(), forwarded); }
+            else { stream_impl_detail::skip_tick(forwarded); }
             seen.set(index + 1);
         }
     };
@@ -2319,10 +2349,16 @@ namespace hgraph::stdlib
             stream_impl_detail::require_positive(step_size.value(), "step_size");
         }
 
-        static void eval(In<"ts", TsVar<"S">> ts, Scalar<"start", Int> start, Scalar<"stop", Int> stop,
-                         Scalar<"step_size", Int> step_size, RecordableState<TS<Int>> seen,
+        static void eval(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts, Scalar<"start", Int> start,
+                         Scalar<"stop", Int> stop, Scalar<"step_size", Int> step_size,
+                         RecordableState<TS<Int>> seen, State<stream_impl_detail::ForwardState> forwarded,
                          Out<TsVar<"S">> out)
         {
+            if (!ts.valid())
+            {
+                stream_impl_detail::skip_tick(forwarded);
+                return;
+            }
             const Int index = stream_impl_detail::recorded_index(seen);
             seen.set(index + 1);
 
@@ -2331,8 +2367,9 @@ namespace hgraph::stdlib
             if (stop.value() >= 0 && index >= stop.value()) { return; }
             if ((index - start.value()) % step_size.value() == 0)
             {
-                stream_impl_detail::forward_tick(out, ts.base(), step_size.value() == 1);
+                stream_impl_detail::forward_tick(out, ts.base(), forwarded);
             }
+            else { stream_impl_detail::skip_tick(forwarded); }
         }
     };
 
