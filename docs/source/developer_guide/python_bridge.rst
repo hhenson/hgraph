@@ -377,7 +377,8 @@ Private submodules (``hgraph._wiring``, ``hgraph._types``, ``hgraph._compat``,
 from the ``hgraph`` root (which re-exports the full supported surface) or the
 public subpackages. Test code that needs to intercept wiring uses the
 sanctioned seam ``hgraph.test.use_wiring(stub)`` rather than touching the
-stack. (The one recorded exception: the compound-scalar hierarchy tests read
+stack; it and ``hgraph.test.wiring_context()`` hold ``_wiring_lock`` until they
+close, as a top-level run does while it wires. (The one recorded exception: the compound-scalar hierarchy tests read
 the interned value-type metadata via ``hgraph._types._value_type`` — there is
 no public metadata-introspection surface, and adding one sits inside the
 shelved CompoundScalar design space.)
