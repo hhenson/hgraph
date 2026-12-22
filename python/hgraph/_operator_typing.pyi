@@ -5437,7 +5437,7 @@ class _print__Operator(_Protocol):
 print_: _print__Operator
 
 class _race_Operator(_Protocol):
-    """Expose the first valid input in argument order, independently of which input ticks. If the selected input invalidates, the output falls through to the next valid input.
+    """Follow the input that became valid first, independently of which input ticks. When that input invalidates, the output moves to the input that became valid first of those still valid. Argument order breaks a tie.
 
     Parameters
     ~~~~~~~~~~
@@ -5451,7 +5451,7 @@ class _race_Operator(_Protocol):
     Returns
     ~~~~~~~
 
-    The first currently valid candidate.
+    The candidate followed.
 
     Python example
     ~~~~~~~~~~~~~~
@@ -6071,7 +6071,7 @@ class _record_Operator(_Protocol):
 record: _record_Operator
 
 class _reduce_tsd_of_bundles_with_race_Operator(_Protocol):
-    """Bundle-specialized keyed race reduction with the same first-valid and fall-through semantics as ``reduce_tsd_with_race``.
+    """Race keyed bundles field by field. Each field follows the same rule as ``reduce_tsd_with_race``, so fields can come from different keys.
 
     Parameters
     ~~~~~~~~~~
@@ -6080,12 +6080,12 @@ class _reduce_tsd_of_bundles_with_race_Operator(_Protocol):
     are fixed when the graph is built.
 
     ``tsd`` : time-series; ``TSD[K, REF[TIME_SERIES_TYPE]]``
-       Keyed bundle references considered in deterministic key order.
+       Keyed candidate bundle references.
 
     Returns
     ~~~~~~~
 
-    A reference to the first currently valid bundle.
+    A reference to a bundle of the fields followed.
 
     Python example
     ~~~~~~~~~~~~~~
@@ -6109,7 +6109,7 @@ class _reduce_tsd_of_bundles_with_race_Operator(_Protocol):
 reduce_tsd_of_bundles_with_race: _reduce_tsd_of_bundles_with_race_Operator
 
 class _reduce_tsd_with_race_Operator(_Protocol):
-    """Select the first valid referenced value in key iteration order. The output falls through when the selected entry is removed or invalidated.
+    """Follow the entry whose target became valid first. When that entry is removed or invalidated, the output moves to the entry that became valid first of those still valid. The lowest key breaks a tie.
 
     Parameters
     ~~~~~~~~~~
@@ -6118,12 +6118,12 @@ class _reduce_tsd_with_race_Operator(_Protocol):
     are fixed when the graph is built.
 
     ``tsd`` : time-series; ``TSD[K, REF[TIME_SERIES_TYPE]]``
-       Keyed references considered in deterministic key order.
+       Keyed candidate references.
 
     Returns
     ~~~~~~~
 
-    A reference to the first currently valid entry.
+    A reference to the entry followed.
 
     Python example
     ~~~~~~~~~~~~~~
