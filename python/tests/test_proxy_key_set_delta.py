@@ -78,12 +78,13 @@ def test_key_set_input_reports_a_key_without_a_value():
 
 
 def test_dictionary_key_set_delta_reports_a_key_without_a_value():
-    # hgraph#2359
-    assert eval_node(_dict_of_proxy, _CHANGES[:4]) == [
+    # hgraph#2359; the last removal reaches the reader with hgraph#2368
+    assert eval_node(_dict_of_proxy, _CHANGES) == [
         repr(([2], [])),
         repr(([3], [])),
         None,
         repr(([4], [3])),
+        repr(([], [4])),
     ]
 
 
@@ -96,3 +97,30 @@ def test_dictionary_key_set_delta_over_a_forwarding_link():
         repr(([4], [3])),
         repr(([], [4])),
     ]
+
+
+@hg.compute_node(valid=("key", "tick"))
+def _reference_from_ten(key: hg.TS[int], value: hg.REF[hg.TS[int]], tick: hg.TS[int]) -> hg.REF[hg.TS[int]]:
+    if tick.value >= 10:
+        return value.value
+
+
+@hg.graph
+def _from_ten(key: hg.TS[int], value: hg.TS[int]) -> hg.TS[int]:
+    return _reference_from_ten(key, value, value)
+
+
+@hg.compute_node(valid=())
+def _observe_references(value: hg.TSD[int, hg.REF[hg.TS[int]]]) -> hg.TS[str]:
+    return repr((sorted(value.keys()), sorted(value.removed_keys())))
+
+
+@hg.graph
+def _references_of_map(value: hg.TSD[int, hg.TS[int]]) -> hg.TS[str]:
+    return _observe_references(hg.map_(_from_ten, value))
+
+
+def test_reference_reader_learns_of_a_key_added_beside_a_removal():
+    # hgraph#2368: keys 2 and 3 never have a value; key 0 arrives with one as key 2 leaves.
+    result = eval_node(_references_of_map, [{2: 1, 3: 1, 4: 10}, {0: 10, 2: hg.REMOVE}])
+    assert result[-1] == repr(([0, 3, 4], [2]))

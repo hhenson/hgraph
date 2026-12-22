@@ -2042,6 +2042,15 @@ namespace hgraph
 
         auto dict = source_dict();
         bool touched = dict.next_removed_slot() != TS_DATA_NO_CHILD_ID;
+        if (!touched && structure_pending_)
+        {
+            // A key can leave without its value ever being published. Only the
+            // key set's range reports that for every source: a link has no
+            // membership removals by slot (P8).
+            const auto keys    = dict.key_set();
+            const auto removed = keys.removed_values();
+            touched            = removed.begin() != removed.end();
+        }
         // Retry only lifecycle debt. Copy the small pending table because a
         // successful build erases itself and observers may re-enter lifecycle hooks.
         const auto pending = pending_slots_.snapshot();

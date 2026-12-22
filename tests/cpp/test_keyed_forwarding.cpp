@@ -9,6 +9,7 @@
 #include <hgraph/types/time_series/ts_output/forwarding.h>
 #include <hgraph/util/scope.h>
 
+#include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
@@ -1459,6 +1460,96 @@ namespace
             const auto data = dict.data_view();
             CHECK(valid_surfaces(data) == "21|1|1|10,");
         }
+    }
+
+    using Refs = TSD<Int, REF<N>>;
+
+    // Key 1 never has a value. Step 4 adds and removes key 5 in one evaluation.
+    template <typename Dict> struct ChurnUnsetKeys
+    {
+        static void eval(In<"step", N> step, In<"value", REF<N>, InputActivity::Passive> value, Out<Dict> out) {
+            switch (step.value()) {
+                case 1:
+                    static_cast<void>(out.at(Int{1}));
+                    if constexpr (std::is_same_v<Dict, Refs>) {
+                        out.at(Int{2}).set(value.value());
+                    } else {
+                        out.at(Int{2}).set(Int{20});
+                    }
+                    break;
+                case 2: REQUIRE(out.erase(Int{1})); break;
+                case 3: static_cast<void>(out.at(Int{3})); break;
+                default:
+                    static_cast<void>(out.at(Int{5}));
+                    REQUIRE(out.erase(Int{5}));
+                    break;
+            }
+        }
+    };
+
+    template <typename Dict> struct ReadMembership
+    {
+        static void eval(In<"dict", Dict> dict, Out<TS<Str>> out) {
+            const auto  view = dict.base().as_dict();
+            std::string result;
+            for (const auto key : view.added_keys()) { result += "+" + std::to_string(key.template checked_as<Int>()); }
+            for (const auto key : view.removed_keys()) { result += "-" + std::to_string(key.template checked_as<Int>()); }
+            out.set(result);
+        }
+    };
+
+    template <typename Source, typename Read, bool Forwarded> struct ReadChurn
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<N> step, Port<N> value) {
+            Port<Source> dict = wire<ChurnUnsetKeys<Source>>(w, step, value);
+            if constexpr (Forwarded) {
+                dict = ForwardingMux<Source>::compose(w, wire<stdlib::const_, N>(w, Int{0}), dict, dict);
+            }
+            return wire<ReadMembership<Read>>(w, dict);
+        }
+    };
+
+    TEMPLATE_TEST_CASE("A reference reader is told that a key without a value was removed",
+                       "[keyed-forwarding][hgraph#2368]", (ReadChurn<Book, Book, false>), (ReadChurn<Book, Refs, false>),
+                       (ReadChurn<Refs, Book, false>), (ReadChurn<Refs, Book, true>)) {
+        stdlib::register_standard_operators();
+        CHECK_OUTPUT(eval_node<TestType>(values<Int>(1, 2, 3, 4), values<Int>(20)),
+                     values<Str>("+1+2", "-1", "+3", none));
+    }
+
+    TEST_CASE("Removing a key without a reference from a linked source wakes its proxy", "[keyed-forwarding][hgraph#2368]") {
+        // A link has no slot-level removals of its own to offer (P8), so this
+        // erase must not throw out of the source.
+        TSOutput    child{ts_type<N>()}, source{ts_type<Refs>()}, link{TSEndpointSchema::peered(ts_type<Refs>())};
+        const Value one{Int{1}}, two{Int{2}}, reference{TimeSeriesReference::peered(child.view(MIN_ST))};
+        {
+            const auto view     = source.view(MIN_ST);
+            const auto dict     = view.as_dict();
+            auto       mutation = dict.begin_mutation(MIN_ST);
+            static_cast<void>(mutation.at(one.view()));
+            mutation.set(two.view(), reference.view());
+        }
+        link.view(MIN_ST).bind_forwarding_target_sampled(source.view(MIN_ST));
+        const auto handle = link.view(MIN_ST).binding_for(*ts_type<Book>());
+
+        struct Wake : Notifiable
+        {
+            int  count{0};
+            void notify(DateTime) override { ++count; }
+        } wake;
+        const auto first = handle.view(MIN_ST);
+        first.data_view().subscribe(&wake);
+        const auto unsubscribe = make_scope_exit([&] { first.data_view().unsubscribe(&wake); });
+
+        const auto later = MIN_ST + MIN_TD;
+        {
+            const auto view     = source.view(later);
+            const auto dict     = view.as_dict();
+            auto       mutation = dict.begin_mutation(later);
+            CHECK(mutation.erase(one.view()));
+        }
+        CHECK(wake.count == 1);
+        CHECK(handle.view(later).modified());
     }
 
 }  // namespace
