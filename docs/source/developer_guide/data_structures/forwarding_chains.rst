@@ -98,30 +98,40 @@ wakes the consumer if any path on the link is active, even when only a
 descendant is active and both producers are idle. Ordinary ticks still
 follow the individual path subscriptions. If the new producer lacks an
 active position or dictionary key, the path stays active without a
-subscription there. A later move can attach it again. A dictionary slot is
-only an ordinal within one producer, so an active dictionary child is
-identified by its key (hgraph#2115). Each node under a dictionary records the
-key it denotes, and its parent keeps a key index, so a node is found by key in
-one hash probe. Every projection of the path, whether to subscribe, to read a
-held view or to read a prepared reference route, resolves that key against
-the producer in hand (a key removed this cycle keeps its removed slot).
-Nothing re-keys on a retarget and no node moves or is destroyed, so views and
-routes that hold a node stay valid. Two producers holding the same keys in
-reversed slot order therefore leave each path on its own key, and a tick of
-the other key stays silent. A key the producer lacks makes the path wait, as a
-growing list's missing position does: the producer's next ticks retry it,
-including a dictionary that first becomes reachable on a retry (a list
-position that appears), and the arrival of the key reaches the consumer once.
-A producer notifies its observers once per cycle, so a key written after
-another one in the same cycle would be missed. The waiting path therefore also
-subscribes to its own key on that dictionary (``TSInputTargetKeyWatch``), and
-the arrival retries that path alone, however many keys arrive with it. The
-watch is released when the path stops waiting.
-A node is reused for a new key read at its slot when it carries no activity,
-so reading successive keys retains one node per slot, not one per key ever
-read; an active node keeps its key. ``[dict-key-scaling]`` measures the
-per-element cost of activation, retarget and first navigation, and the cost
-and retained bytes of a fresh key per retarget.
+subscription there. A later move can attach it again.
+
+A dictionary slot is only an ordinal within one producer, so an active
+dictionary child is identified by its key (hgraph#2115). Each node under a
+dictionary records the key it denotes, and its parent keeps a key index, so a
+node is found by key in one hash probe. Every projection of the path, whether
+to subscribe, to read a held view or to read a prepared reference route,
+resolves that key against the producer in hand (a key removed this cycle keeps
+its removed slot). No node moves or is destroyed. Two producers holding the
+same keys in reversed slot order therefore leave each path on its own key, and
+a tick of the other key stays silent.
+
+A node may take another key only when nothing can still mean its old one: it
+has no active path, no prepared reference route holds it, and its key is no
+longer on the producer, so no view read in the same evaluation holds it. A view
+is evaluation-scoped; one kept past the loss of its key may read whichever key
+took its node, as a slot-bound view read a slot's new occupant. Reusable nodes
+are found at the new key's slot, or by a sweep each time the parent's index
+doubles past what survived the last one, so retention follows the producer's
+width plus the active and routed paths, not the keys ever read.
+
+An active path whose key the producer lacks waits for it. A producer notifies
+its observers once per cycle, so the path subscribes to its own key on that
+dictionary (``TSInputTargetKeyWatch``), and an arrival retries that path alone,
+however many keys arrive with it. A producer tick therefore does no work for
+the keys still absent. A path whose element was invalidated (an erased slot
+released) takes up its watch at the next producer notification. The release is
+reported once per element, so the link indexes its observing nodes by tracking
+record from the first invalidation on, rather than walking the trie for each.
+``getitem_`` releases the child it observes by key
+(``TSDInputView::make_passive_at``), which also reaches a key the producer has
+lost. ``[dict-key-scaling]`` measures the per-element cost of activation,
+retarget, first navigation, arrival and erase, the cost of a tick while a key
+is awaited, and the cost and retained bytes of a fresh key per retarget.
 
 A repoint of an interior forwarding link, one below the root, does not
 resubscribe the outer input (hgraph#2264): the path keeps its subscription on
@@ -130,6 +140,7 @@ producer's ticks do not. Values are not affected for a dictionary key. An
 active path that reads a key through such a link does not use its observed
 handle; every read resolves the key against the producer the link follows,
 at the cost of one path walk per read. Other active paths keep the handle.
+
 For a growing list,
 the link also marks the branches waiting for a position, including when
 an in-place tail flush invalidates an active position on the same producer.

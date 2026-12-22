@@ -30,7 +30,8 @@ namespace container_impl_detail {
     start-resolved dereferenced element schema (the dereference locks the
     registry, so it must not run per key tick). */
 struct GetItemTsdKeyState {
-  Int pending_slot{0};
+  /** The key whose unbound forwarding position is being observed. */
+  Value pending_key{};
   const TSValueTypeMetaData *target{nullptr};
   ValueTypeRef ref_binding{nullptr};
 };
@@ -1347,19 +1348,17 @@ struct getitem_tsd_by_key {
     const std::size_t slot = dict.find_slot(key.base().value());
 
     const auto release_pending = [&] {
-      if (current.pending_slot <= 0) {
+      if (!current.pending_key.has_value()) {
         return;
       }
-      const auto previous = static_cast<std::size_t>(current.pending_slot - 1);
-      if (dict.slot_occupied(previous)) {
-        auto child = dict.at_slot(previous);
-        child.make_passive();
-      }
-      current.pending_slot = 0;
+      // By key: the producer may have moved it, or lost it.
+      dict.make_passive_at(current.pending_key.view());
+      current.pending_key = Value{};
     };
 
-    if (current.pending_slot > 0 &&
-        static_cast<std::size_t>(current.pending_slot - 1) != slot) {
+    if (current.pending_key.has_value() &&
+        (slot == TS_DATA_NO_CHILD_ID ||
+         !current.pending_key.view().equals(key.base().value()))) {
       release_pending();
     }
 
@@ -1374,11 +1373,10 @@ struct getitem_tsd_by_key {
         auto position = child.bound_output();
         if (position.bound() && position.forwarding()) {
           child.make_active();
-          current.pending_slot = static_cast<Int>(slot + 1);
+          current.pending_key = Value{key.base().value()};
         }
-      } else if (current.pending_slot > 0) {
-        child.make_passive();
-        current.pending_slot = 0;
+      } else {
+        release_pending();
       }
     }
     state.set(current);

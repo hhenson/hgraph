@@ -1327,6 +1327,7 @@ namespace hgraph
                 }
                 // The step holds the stable path node, not the slot it showed:
                 // a dictionary entry follows its key across a retarget.
+                (*position)->held_by_route = true;
                 route.path_.push_back({*position, parent_schema});
                 parent_schema = ops.child_schema(parent_schema, (*position)->slot);
             }

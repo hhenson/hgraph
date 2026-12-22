@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <vector>
 
 namespace hgraph::detail
 {
@@ -32,6 +33,11 @@ namespace hgraph::detail
     struct TSInputTargetEntryIndexDelete
     {
         void operator()(TSInputTargetEntryIndex *index) const noexcept;
+    };
+    struct TSInputTargetObservedIndex;
+    struct TSInputTargetObservedIndexDelete
+    {
+        void operator()(TSInputTargetObservedIndex *index) const noexcept;
     };
 
     /**
@@ -91,6 +97,8 @@ namespace hgraph::detail
          * producer, so reads resolve the key against the producer in hand.
          */
         bool reads_by_key{false};
+        /** A prepared reference route holds this node, so it keeps its key. */
+        mutable bool held_by_route{false};
         /** Number of direct children with ``awaiting_position == true``. */
         std::size_t awaiting_child_count{0};
         /** Root growing-list extent at which ``awaiting_position`` was last
@@ -107,9 +115,9 @@ namespace hgraph::detail
          * producer is bound, and ``slot`` is only the key under which the
          * parent's ``children`` map owns the node (the slot it was created at,
          * or a synthetic key above any slot for an extra node of the same
-         * slot). A node with no activity is relabelled when another key is read
-         * at its slot, so retention follows the dictionary's slots, not the
-         * keys ever read.
+         * slot). A node nothing can still mean (``reusable_child``) is
+         * relabelled for another key, so retention follows the producer's
+         * width and the active and routed paths, not the keys ever read.
          */
         Value entry_key{};
         /** Extra nodes this (TSD) node owns under synthetic ``children`` keys. */
@@ -176,6 +184,9 @@ namespace hgraph::detail
         void source_invalidated(const TSDataTracking *source) noexcept override;
         [[nodiscard]] TSInputTargetActiveNode *active_root() const noexcept;
         [[nodiscard]] TSInputTargetActiveNode &ensure_active_root();
+        /** Reattach the keyed path ``node`` after its key may have changed;
+            true when a subscribed position appeared with a value. */
+        bool retry_key_path(TSInputTargetActiveNode &node);
         /** The watched key of the waiting path ``node`` changed. */
         void key_modified(TSInputTargetActiveNode &node, DateTime modified_time);
         void clear_active_observed() noexcept;
@@ -211,6 +222,14 @@ namespace hgraph::detail
         // A route change can stamp the link at the producer's edit time.
         // Only a notification on this subscription witnesses the edit.
         bool producer_notified{false};
+        /** Keyed paths to reattach at the next producer notification. */
+        std::vector<TSInputTargetActiveNode *> pending_keys{};
+        /** Observing nodes by tracking record. Built at the first source
+            invalidation, so n invalidations cost n lookups rather than n trie
+            walks; entries are checked on use. */
+        std::unique_ptr<TSInputTargetObservedIndex, TSInputTargetObservedIndexDelete> observed_index{};
+        /** Record that ``node`` now observes ``node.resolved.tracking``. */
+        void note_observed(TSInputTargetActiveNode &node) noexcept;
         // True when a nested writer uses the target as its output storage.
         bool writes_parent_output{false};
         SchedulingNotifier  scheduling_notifier;
@@ -277,6 +296,9 @@ namespace hgraph::detail
         void sync_key_set_clock_from_target(DateTime target_key_set_time, DateTime modified_time);
         void key_set_source_invalidated(const TSDataTracking *source) noexcept;
         [[nodiscard]] TSInputTargetActiveNode &root_node();
+        /** A keyed child of ``owner`` that may take a new key, or null. */
+        [[nodiscard]] TSInputTargetActiveNode *reusable_child(TSInputTargetActiveNode &owner,
+                                                              std::size_t slot) const;
         [[nodiscard]] TSInputTargetActiveNode &child_node(TSInputTargetActiveNode *parent, std::size_t slot,
                                                           const ValueView *entry_key = nullptr);
         void make_active(TSInputTargetActiveNode *node, const TSDataView &observed,
@@ -395,6 +417,11 @@ namespace hgraph::detail
     [[nodiscard]] TSDataView target_child_at_node(const TSValueTypeMetaData *parent_schema,
                                                   const TSDataView &parent,
                                                   const TSInputTargetActiveNode &node);
+    /** The keyed child of ``parent`` for ``key``, or null; creates nothing. */
+    [[nodiscard]] TSInputTargetActiveNode *target_link_find_child_node(const TSDataView &view,
+                                                                     TSInputTargetActiveNode *parent,
+                                                                     const ValueView &key) noexcept;
+
     [[nodiscard]] TSInputTargetActiveNode *target_link_child_node(const TSDataView &view,
                                                                   TSInputTargetActiveNode *parent,
                                                                   std::size_t slot,
