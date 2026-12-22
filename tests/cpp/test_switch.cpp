@@ -1070,6 +1070,7 @@ namespace
     //   cmd == 100..199: remove (cmd - 100)
     //   cmd == 200..299: replace whole set with {(cmd - 200), (cmd - 200) + 1}
     //   cmd == 300: clear set via copy_value_from({})
+    //   cmd > 300: add (cmd - 300), remove it again, add (cmd - 300) + 1
     struct WriteSwitchSet
     {
         static void eval(In<"cmd", TS<Int>> cmd, Out<SwitchSet> out)
@@ -1102,6 +1103,13 @@ namespace
             {
                 Value target = make_int_set_value({});
                 static_cast<void>(out.base().begin_mutation(out.evaluation_time()).copy_value_from(target.view()));
+            }
+            if (c > 300)
+            {
+                const auto base = c - Int{300};
+                static_cast<void>(out.add(base));
+                static_cast<void>(out.remove(base));
+                static_cast<void>(out.add(base + Int{1}));
             }
         }
     };
@@ -1491,8 +1499,8 @@ namespace
             };
 
             const bool ok = verify_case({Int{3}, Int{4}}, "{3,4}", "+{3,4}-{1,2}") &&
-                            verify_case({Int{2}, Int{3}}, "{2,3}", "+{3}-{1}") &&
-                            verify_case({Int{1}, Int{2}}, "{1,2}", "+{}-{}") &&
+                            verify_case({Int{2}, Int{3}}, "{2,3}", "+{2,3}-{1}") &&
+                            verify_case({Int{1}, Int{2}}, "{1,2}", "+{1,2}-{}") &&
                             verify_case({}, "{}", "+{}-{1,2}");
             out.set(ok);
         }
@@ -4261,6 +4269,18 @@ TEST_CASE("compiled switch: a set with no prior published members emits no spuri
         CHECK_OUTPUT(eval_node<CompiledSwitchSetDeltaSummary>(
                          values<Int>(1, none, 2, none), values<Int>(1, 101, -1, 3)),
                      values<Str>("+{1}-{}", "+{}-{1}", none, "+{3}-{}"));
+    }
+    SECTION("a silent selection's later publication names every member and what it dropped")
+    {
+        // {7,8}, withdrawn, then {8,9}: readers saw no value in between, so the
+        // surviving 8 is an addition too.
+        CHECK_OUTPUT(eval_node<CompiledSwitchSetDeltaSummary>(values<Int>(1, 2, none, none),
+                                                              values<Int>(207, -1, 208, 108)),
+                     values<Str>("+{7,8}-{}", none, "+{8,9}-{7}", "+{}-{8}"));
+        // Written and removed again in the publishing cycle.
+        CHECK_OUTPUT(eval_node<CompiledSwitchSetDeltaSummary>(values<Int>(1, 2, none),
+                                                              values<Int>(207, -1, 307)),
+                     values<Str>("+{7,8}-{}", none, "+{8}-{7}"));
     }
     SECTION("non-switch invalidate does not carry retired members across cycles")
     {

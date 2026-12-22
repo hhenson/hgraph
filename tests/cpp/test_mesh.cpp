@@ -743,6 +743,110 @@ struct KeyedGroupSizeG {
   }
 };
 
+// Writes the set named by ``cmd``: nothing when negative, one more member below
+// 100, the whole of {base, base + 1} from 200, and from 300 the member ``base``
+// written, removed again and followed by ``base + 1``.
+struct WriteMeshSet {
+  static constexpr auto name = "mesh_write_set";
+  static void eval(In<"cmd", TS<Int>> cmd, Out<TSS<Int>> out) {
+    const Int value = cmd.value();
+    if (value < 0) { return; }
+    if (value < 100) {
+      static_cast<void>(out.add(value));
+      return;
+    }
+    if (value < 300) {
+      const Int base = value - Int{200};
+      SetBuilder members{TypeRegistry::instance().scalar_type<Int>()};
+      members.insert(base);
+      members.insert(base + Int{1});
+      const Value target = members.build();
+      static_cast<void>(out.base().begin_mutation(out.evaluation_time())
+                            .copy_value_from(target.view()));
+      return;
+    }
+    const Int base = value - Int{300};
+    static_cast<void>(out.add(base));
+    static_cast<void>(out.remove(base));
+    static_cast<void>(out.add(base + Int{1}));
+  }
+};
+
+// ``ExprFn`` for a set: the command is ``val`` plus the size of the linked set.
+struct SetExprFn {
+  static constexpr auto name = "mesh_set_expr_fn";
+  static Port<TSS<Int>> compose(Wiring &w, Port<TS<Int>> val,
+                                Port<TS<Int>> link) {
+    using namespace hgraph::stdlib::syntax;
+    auto peer = stdlib::mesh_ref<TSS<Int>>(w, link);
+    auto size = wire<stdlib::default_>(w, wire<stdlib::len_>(w, peer),
+                                       wire<stdlib::const_, TS<Int>>(w, Int{0}))
+                    .as<TS<Int>>();
+    return wire<WriteMeshSet>(w, (val + size).as<TS<Int>>());
+  }
+};
+
+using MeshSets = TSD<Int, TSS<Int>>;
+
+// Holds only what the deltas of ``live`` told it.
+struct ReplayMeshSets {
+  static constexpr auto name = "mesh_replay_sets";
+  static void eval(In<"live", MeshSets, InputActivity::Active,
+                      InputValidity::Unchecked> live,
+                   Out<MeshSets> out) {
+    if (live.valid() && live.modified()) {
+      apply_delta(out.base(), capture_delta(live.base()).view());
+    }
+  }
+};
+
+template <typename Sets> [[nodiscard]] Str mesh_sets_text(const Sets &sets) {
+  std::map<Int, std::vector<Int>> rows;
+  if (sets.valid()) {
+    for (auto &&[key, child] : sets.valid_items()) {
+      auto &row = rows[key.template checked_as<Int>()];
+      for (const auto &member : child.values()) {
+        if constexpr (std::is_same_v<std::decay_t<decltype(member)>, Int>) {
+          row.push_back(member);
+        } else {
+          row.push_back(member.template checked_as<Int>());
+        }
+      }
+      std::ranges::sort(row);
+    }
+  }
+  Str text;
+  for (const auto &[key, row] : rows) {
+    text += (text.empty() ? "" : " ") + std::to_string(key) + ":";
+    for (const Int member : row) { text += "," + std::to_string(member); }
+  }
+  return text;
+}
+
+struct CompareMeshSets {
+  static constexpr auto name = "mesh_compare_sets";
+  static void eval(In<"live", MeshSets, InputActivity::Active,
+                      InputValidity::Unchecked> live,
+                   In<"copy", MeshSets, InputActivity::Active,
+                      InputValidity::Unchecked> copy,
+                   Out<TS<Str>> out) {
+    const Str held = mesh_sets_text(live), replayed = mesh_sets_text(copy);
+    out.set(held == replayed ? held : held + " != " + replayed);
+  }
+};
+
+struct MeshSetReplayG {
+  static constexpr auto name = "mesh_set_replay_g";
+  static Port<TS<Str>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> val,
+                               Port<TSD<Int, TS<Int>>> link,
+                               Port<TSS<Int>> keys) {
+    auto live = wire<stdlib::mesh_>(w, fn<SetExprFn>(), val, link,
+                                    arg<"__keys__">(keys))
+                    .as<MeshSets>();
+    return wire<CompareMeshSets>(w, live, wire<ReplayMeshSets>(w, live));
+  }
+};
+
 // Only ``keys`` are requested; every other link of the chain is created on
 // demand by the instance above it.
 struct TopDownChainG {
@@ -1799,6 +1903,53 @@ TEST_CASE("mesh_: a rebuilt instance does not inherit its predecessor's output",
                  {3, dict_delta<Str, TS<Int>>({{"y"s, 21}})}},
                 {2}),
             none));
+  }
+}
+
+TEST_CASE("mesh_: a rebuilt set that publishes later sends every member",
+          "[hgraph#2509]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+
+  // Reader 2 leaves and reader 3 arrives in cycle 2, so key 1 is rebuilt. Where
+  // the new instance is silent the mesh withdraws key 1, and a copy built from
+  // the deltas drops it with everything it held.
+  const auto link =
+      values<Value>(dict_delta<Int, TS<Int>>({{2, 1}, {3, 1}}), none, none, none);
+  const auto keys = values<Value>(set_delta<Int>({2}, {}),
+                                  set_delta<Int>({3}, {2}), none, none);
+  const auto run = [&](Int first, Int second, Int third, Int fourth) {
+    return eval_node<MeshSetReplayG>(
+        values<Value>(dict_delta<Int, TS<Int>>({{1, first}, {2, 10}, {3, 10}}),
+                      dict_delta<Int, TS<Int>>({{1, second}}),
+                      dict_delta<Int, TS<Int>>({{1, third}}),
+                      dict_delta<Int, TS<Int>>({{1, fourth}})),
+        link, keys);
+  };
+  SECTION("the same member returns") {
+    CHECK_OUTPUT(run(7, -9, 7, 8),
+                 values<Str>("1:,7 2:,11", "3:,10", "1:,7 3:,10,11",
+                             "1:,7,8 3:,10,11,12"));
+  }
+  SECTION("some of the members return") {
+    CHECK_OUTPUT(run(207, -9, 208, 20),
+                 values<Str>("1:,7,8 2:,12", "3:,10", "1:,8,9 3:,10,12",
+                             "1:,8,9,20 3:,10,12,13"));
+  }
+  SECTION("every member returns") {
+    CHECK_OUTPUT(run(207, -9, 207, 20),
+                 values<Str>("1:,7,8 2:,12", "3:,10", "1:,7,8 3:,10,12",
+                             "1:,7,8,20 3:,10,12,13"));
+  }
+  SECTION("a returning member is removed again before the publication") {
+    CHECK_OUTPUT(run(207, -9, 307, 7),
+                 values<Str>("1:,7,8 2:,12", "3:,10", "1:,8 3:,10,11",
+                             "1:,7,8 3:,10,11,12"));
+  }
+  SECTION("publishing in the handover cycle still drops the old members") {
+    CHECK_OUTPUT(run(207, 208, 20, 21),
+                 values<Str>("1:,7,8 2:,12", "1:,8,9 3:,12",
+                             "1:,8,9,20 3:,12,13", "1:,8,9,20,21 3:,12,13,14"));
   }
 }
 

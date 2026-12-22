@@ -233,6 +233,14 @@ namespace hgraph::ts_data_plan_factory_detail
             }
             [[nodiscard]] bool slot_removed(std::size_t slot) const noexcept
             {
+                return slot_retired(slot) && !slot_live(slot);
+            }
+            /** Whether readers last saw the member before this window, and it
+                left in it. A retired member written again after a silent
+                replacement is live and added, and keeps this mark: removing it
+                once more in that window owes the removal again. */
+            [[nodiscard]] bool slot_retired(std::size_t slot) const noexcept
+            {
                 return slot < removed_.size() && removed_.test(slot);
             }
             /** Restore pending-replacement removal mask without opening a delta window. */
@@ -247,7 +255,9 @@ namespace hgraph::ts_data_plan_factory_detail
             }
             [[nodiscard]] std::size_t next_removed_slot(std::size_t previous) const noexcept
             {
-                return next_delta_slot(removed_, previous);
+                auto slot = next_delta_slot(removed_, previous);
+                while (slot != TS_DATA_NO_CHILD_ID && slot_live(slot)) { slot = next_delta_slot(removed_, slot); }
+                return slot;
             }
             [[nodiscard]] const void *key_at_slot(std::size_t slot) const { return keys_[slot]; }
             [[nodiscard]] std::size_t find_slot(const ValueView &key) const
@@ -352,8 +362,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 ensure_delta_capacity();
                 if (!result.inserted) { return {.slot = result.slot, .changed = false}; }
 
-                if (slot_removed(result.slot)) { removed_.reset(result.slot); }
-                else { added_.set(result.slot); }
+                record_inserted(result.slot);
                 return mutation_result(result.slot, result.constructed);
             }
 
@@ -382,8 +391,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 ensure_delta_capacity();
                 if (!result.inserted) { return {.slot = result.slot, .changed = false}; }
 
-                if (slot_removed(result.slot)) { removed_.reset(result.slot); }
-                else { added_.set(result.slot); }
+                record_inserted(result.slot);
                 return mutation_result(result.slot, result.constructed);
             }
 
@@ -433,6 +441,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 added_.reset();
                 removed_.reset();
                 set_replacement_pending(false);
+                carried_replacement_ = false;
                 delta_time_ = MIN_DT;
                 prior_last_modified_time_ = MIN_DT;
             }
@@ -455,7 +464,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 for (std::size_t slot = 0; slot < capacity; ++slot)
                 {
                     if (source.slot_occupied(slot) &&
-                        ((source.slot_live(slot) && !source.slot_added(slot)) || source.slot_removed(slot)))
+                        ((source.slot_live(slot) && !source.slot_added(slot)) || source.slot_retired(slot)))
                     {
                         pre_slots.push_back(slot);
                         in_pre[slot] = 1;
@@ -483,6 +492,16 @@ namespace hgraph::ts_data_plan_factory_detail
             }
 
           protected:
+            void record_inserted(std::size_t slot)
+            {
+                // The first publication after a silent replacement follows a
+                // cycle in which readers saw no value, and an enclosing
+                // dictionary withdrew the key. It adds every member, the ones
+                // the old value held among them (hgraph#2509).
+                if (slot_retired(slot) && !carried_replacement_) { removed_.reset(slot); }
+                else { added_.set(slot); }
+            }
+
             [[nodiscard]] static std::size_t next_delta_slot(const sul::dynamic_bitset<> &slots,
                                                              std::size_t previous) noexcept
             {
@@ -518,8 +537,9 @@ namespace hgraph::ts_data_plan_factory_detail
                     // Withdrawn by a replacement without publishing a delta:
                     // carry the retired slots and removal mask into the first
                     // publication cycle so delta-carried copies drop retired
-                    // members and resurrect surviving ones.
+                    // members. The members that return are additions.
                     added_.reset();
+                    carried_replacement_ = true;
                     delta_time_ = modified_time;
                     prior_last_modified_time_ = tracking_.last_modified_time;
                     ensure_delta_capacity();
@@ -555,6 +575,7 @@ namespace hgraph::ts_data_plan_factory_detail
             DateTime          delta_time_{MIN_DT};
             DateTime          prior_last_modified_time_{MIN_DT};
             bool              replacement_pending_{false};
+            bool              carried_replacement_{false};
         };
 
         class TSDSlotStorage
