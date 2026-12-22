@@ -1,4 +1,5 @@
 #include "../runtime/checkpoint_signature.h"
+#include "detail/field_pairing.h"
 #include "wiring_scalar_comparison.h"
 #include <hgraph/runtime/map_node.h>
 #include <hgraph/runtime/component_checkpoint.h>
@@ -1711,10 +1712,25 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
       return source;
     }
     adapted.reserve(source_children.size());
-    for (std::size_t index = 0; index < source_children.size(); ++index) {
-      adapted.push_back(adapt_source_for_input_impl(
-          w, input_schema->fields()[index].type, source_children[index],
-          consumes_value));
+    // The children follow the source's own field order, which can differ from
+    // the input's: fields pair by name (WIR-15).
+    if (const auto &source_fields =
+            source.schema != nullptr && source.schema->kind == TSTypeKind::TSB
+                ? *source.schema
+                : *input_schema;
+        !detail::pair_fields_by_name(
+            input_schema->field_count(),
+            [&](std::size_t i) { return detail::tsb_field_name(*input_schema, i); },
+            source_fields.field_count(),
+            [&](std::size_t i) { return detail::tsb_field_name(source_fields, i); },
+            [&](std::size_t i, std::size_t child) {
+              adapted.push_back(adapt_source_for_input_impl(
+                  w, input_schema->fields()[i].type, source_children[child],
+                  consumes_value));
+              return true;
+            })) {
+      throw std::logic_error(
+          "wire<T>: structural source fields do not match the TSB input");
     }
     return WiringPortRef::structural_source(input_schema, std::move(adapted));
 

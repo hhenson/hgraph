@@ -6,6 +6,8 @@
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/time_series/endpoint_schema.h>  // time_series_schema_equivalent
 
+#include "detail/field_pairing.h"
+
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
@@ -165,6 +167,17 @@ namespace hgraph
                 }
             }
             return scalar_pattern_match(pattern, concrete, map);
+        }
+
+        template <typename Match>
+        [[nodiscard]] bool tsb_fields_match(const TypePattern &pattern, const TSValueTypeMetaData &concrete, Match &&match)
+        {
+            if (concrete.field_count() != pattern.children.size()) { return false; }
+            return detail::pair_fields_by_name(
+                pattern.children.size(), [&](std::size_t i) { return std::string_view{pattern.field_names[i]}; },
+                concrete.field_count(),
+                [&](std::size_t i) { return detail::tsb_field_name(concrete, i); },
+                [&](std::size_t i, std::size_t j) { return match(pattern.children[i], concrete.fields()[j].type); });
         }
 
         [[nodiscard]] bool named_tsb_pattern_match(const TypePattern &pattern,
@@ -823,21 +836,12 @@ namespace hgraph
                 else if (general.named_bundle && general.bundle_name != specific.bundle_name) { return false; }
                 // Fields pair by name, in any order (WIR-15).
                 if (general.field_names.size() != specific.field_names.size()) { return false; }
-                ankerl::unordered_dense::map<std::string_view, std::size_t> by_name;
-                for (std::size_t index = 0; index < specific.field_names.size(); ++index)
-                {
-                    by_name.emplace(specific.field_names[index], index);
-                }
-                for (std::size_t index = 0; index < general.children.size(); ++index)
-                {
-                    const auto found = by_name.find(general.field_names[index]);
-                    if (found == by_name.end() ||
-                        !ts_pattern_covers(general.children[index], specific.children[found->second], mode))
-                    {
-                        return false;
-                    }
-                }
-                return true;
+                return detail::pair_fields_by_name(
+                    general.children.size(), [&](std::size_t i) { return std::string_view{general.field_names[i]}; },
+                    specific.children.size(), [&](std::size_t i) { return std::string_view{specific.field_names[i]}; },
+                    [&](std::size_t i, std::size_t j) {
+                        return ts_pattern_covers(general.children[i], specific.children[j], mode);
+                    });
             }
             default: return false;
         }
@@ -909,14 +913,9 @@ namespace hgraph
                 if (concrete->kind != TSTypeKind::TSB) { return false; }
                 if (pattern.schema_var) { return tsb_schema_var_match(pattern, concrete, map); }
                 if (!named_tsb_pattern_match(pattern, concrete, map)) { return false; }
-                if (concrete->field_count() != pattern.children.size()) { return false; }
-                for (std::size_t i = 0; i < pattern.children.size(); ++i)
-                {
-                    const TSFieldMetaData &field = concrete->fields()[i];
-                    if (field.name == nullptr || pattern.field_names[i] != field.name) { return false; }
-                    if (!input_ts_pattern_match_impl(pattern.children[i], field.type, map, false)) { return false; }
-                }
-                return true;
+                return tsb_fields_match(pattern, *concrete, [&](const TypePattern &child, const TSValueTypeMetaData *field) {
+                    return input_ts_pattern_match_impl(child, field, map, false);
+                });
             case TypePattern::Kind::REF:
                 return input_ts_pattern_match_impl(pattern.children[0],
                                               concrete->kind == TSTypeKind::REF ? concrete->referenced_ts() : concrete,
@@ -1025,14 +1024,9 @@ namespace hgraph
                 if (concrete->kind != TSTypeKind::TSB) { return false; }
                 if (pattern.schema_var) { return tsb_schema_var_match(pattern, concrete, map); }
                 if (!named_tsb_pattern_match(pattern, concrete, map)) { return false; }
-                if (concrete->field_count() != pattern.children.size()) { return false; }
-                for (std::size_t i = 0; i < pattern.children.size(); ++i)
-                {
-                    const TSFieldMetaData &field = concrete->fields()[i];
-                    if (field.name == nullptr || pattern.field_names[i] != field.name) { return false; }
-                    if (!ts_pattern_match(pattern.children[i], field.type, map)) { return false; }
-                }
-                return true;
+                return tsb_fields_match(pattern, *concrete, [&](const TypePattern &child, const TSValueTypeMetaData *field) {
+                    return ts_pattern_match(child, field, map);
+                });
             case TypePattern::Kind::REF:
                 return concrete->kind == TSTypeKind::REF && ts_pattern_match(pattern.children[0], concrete->referenced_ts(), map);
             case TypePattern::Kind::Signal: return concrete->kind == TSTypeKind::SIGNAL;

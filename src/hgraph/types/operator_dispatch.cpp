@@ -2,6 +2,8 @@
 #include <hgraph/types/record_replay.h>
 #include <hgraph/util/scope.h>
 
+#include "detail/field_pairing.h"
+
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
@@ -296,13 +298,14 @@ namespace hgraph
                     {
                         return false;
                     }
-                    for (std::size_t i = 0; i < pattern.children.size(); ++i)
-                    {
-                        const ValueFieldMetaData &field = value_schema->fields[i];
-                        if (field.name == nullptr || pattern.field_names[i] != field.name) { return false; }
-                        if (!value_schema_matches_ts_pattern(pattern.children[i], field.type, map)) { return false; }
-                    }
-                    return true;
+                    // Fields pair by name, in any order (WIR-15).
+                    return detail::pair_fields_by_name(
+                        pattern.children.size(), [&](std::size_t i) { return std::string_view{pattern.field_names[i]}; },
+                        value_schema->field_count,
+                        [&](std::size_t i) { return detail::bundle_field_name(*value_schema, i); },
+                        [&](std::size_t i, std::size_t j) {
+                            return value_schema_matches_ts_pattern(pattern.children[i], value_schema->fields[j].type, map);
+                        });
                 case TypePattern::Kind::REF:
                     return false;
                 case TypePattern::Kind::Signal:
@@ -768,15 +771,17 @@ namespace hgraph
                     {
                         return false;
                     }
-                    for (std::size_t i = 0; i < pattern.children.size(); ++i)
+                    // As current_value_schema_compatible_bundle: fields pair
+                    // by name, in any order (WIR-15).
+                    if (!detail::pair_fields_by_name(
+                            pattern.children.size(), [&](std::size_t i) { return std::string_view{pattern.field_names[i]}; },
+                            value.field_count, [&](std::size_t i) { return detail::bundle_field_name(value, i); },
+                            [&](std::size_t i, std::size_t j) {
+                                return value.fields[j].type != nullptr &&
+                                       scalar_lifts_into_pattern(pattern.children[i], *value.fields[j].type, map, false);
+                            }))
                     {
-                        const ValueFieldMetaData &field = value.fields[i];
-                        if (field.name == nullptr || field.type == nullptr ||
-                            pattern.field_names[i] != field.name ||
-                            !scalar_lifts_into_pattern(pattern.children[i], *field.type, map, false))
-                        {
-                            return false;
-                        }
+                        return false;
                     }
                     // The generated wiring must be able to construct the
                     // nominal origin of a generic or projected TSB from the

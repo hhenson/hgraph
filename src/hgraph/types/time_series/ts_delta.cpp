@@ -1,5 +1,6 @@
 #include <hgraph/types/time_series/ts_delta.h>
 
+#include "../detail/field_pairing.h"
 #include "detail/sampled_move.h"
 #include "detail/ts_input_seams.h"
 #include "ts_data/collection_materialization.h"
@@ -293,16 +294,6 @@ namespace hgraph
             throw std::logic_error(fmt::format("{} requires a canonical input type record", fn));
         }
 
-        [[nodiscard]] bool field_name_equal(const TSFieldMetaData &ts_field,
-                                            const ValueFieldMetaData &value_field) noexcept
-        {
-            const std::string_view ts_name =
-                ts_field.name != nullptr ? std::string_view{ts_field.name} : std::string_view{};
-            const std::string_view value_name =
-                value_field.name != nullptr ? std::string_view{value_field.name} : std::string_view{};
-            return ts_name == value_name;
-        }
-
         [[nodiscard]] bool current_value_schema_compatible_atomic(
             const TSValueTypeMetaData &schema,
             const ValueTypeMetaData &value_schema) noexcept
@@ -377,24 +368,17 @@ namespace hgraph
             {
                 return false;
             }
-            for (std::size_t index = 0; index < schema.field_count(); ++index)
-            {
-                const auto &ts_field    = schema.fields()[index];
-                const auto &value_field = value_schema.fields[index];
-                if (!field_name_equal(ts_field, value_field) || ts_field.type == nullptr ||
-                    value_field.type == nullptr)
-                {
-                    return false;
-                }
-                const auto &child_ops = ts_current_state_detail::current_state_ops_for(
-                    ts_field.type->kind);
-                if (!child_ops.value_schema_compatible_impl(
-                        *ts_field.type, *value_field.type))
-                {
-                    return false;
-                }
-            }
-            return true;
+            // Fields pair by name, in any order (WIR-15).
+            return detail::pair_fields_by_name(
+                schema.field_count(), [&](std::size_t i) { return detail::tsb_field_name(schema, i); },
+                value_schema.field_count, [&](std::size_t i) { return detail::bundle_field_name(value_schema, i); },
+                [&](std::size_t i, std::size_t j) {
+                    const auto *child = schema.fields()[i].type;
+                    const auto *value = value_schema.fields[j].type;
+                    return child != nullptr && value != nullptr &&
+                           ts_current_state_detail::current_state_ops_for(child->kind)
+                               .value_schema_compatible_impl(*child, *value);
+                });
         }
 
         [[nodiscard]] bool current_ts_schema_compatible(
@@ -607,11 +591,20 @@ namespace hgraph
             }
 
             auto bundle_out = out.as_bundle();
-            for (std::size_t index = 0; index < source_values.size(); ++index)
+            // The value can carry the output's fields in another order: write
+            // each to the output field of its name (WIR-15).
+            const auto &value_schema = *value.schema();
+            if (!detail::pair_fields_by_name(
+                    schema->field_count(), [&](std::size_t i) { return detail::tsb_field_name(*schema, i); },
+                    value_schema.field_count, [&](std::size_t i) { return detail::bundle_field_name(value_schema, i); },
+                    [&](std::size_t i, std::size_t j) {
+                        auto source_child = source_values.at(j);
+                        if (source_child.valid()) { apply_boxed_current_value<Sample>(bundle_out.at(i), source_child); }
+                        else if constexpr (Sample) { invalidate_target(bundle_out.at(i)); }
+                        return true;
+                    }))
             {
-                auto source_child = source_values.at(index);
-                if (source_child.valid()) { apply_boxed_current_value<Sample>(bundle_out.at(index), source_child); }
-                else if constexpr (Sample) { invalidate_target(bundle_out.at(index)); }
+                throw std::invalid_argument("apply_current_value: TSB value fields do not match the output");
             }
         }
 

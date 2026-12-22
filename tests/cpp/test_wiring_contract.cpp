@@ -1004,3 +1004,248 @@ TEST_CASE("wiring contract: finishing a labelled root restores its closed compos
         CHECK(w.current_wiring_path().empty());
     }
 }
+
+namespace
+{
+    // WIR-15 through operator dispatch: the supplied bundle has the declared
+    // fields in another order (hgraph#2319). a * 10 + b is 12.
+    template <typename Element>
+    using ABOf        = UnNamedTSB<Field<"a", TS<Element>>, Field<"b", TS<Element>>>;
+    using GenericAB   = ABOf<ScalarVar<"T">>;
+    using SuppliedBA  = UnNamedTSB<Field<"b", TS<Int>>, Field<"a", TS<Int>>>;
+    using WrongNameBC = UnNamedTSB<Field<"b", TS<Int>>, Field<"c", TS<Int>>>;
+    using WrongTypeBA = UnNamedTSB<Field<"b", TS<Str>>, Field<"a", TS<Int>>>;
+
+    struct reordered_ : Operator<"wiring_contract_reordered", In<"p", TsVar<"S">>, Out<TS<Int>>>
+    {
+    };
+    struct reordered_int_ : Operator<"wiring_contract_reordered_int", In<"p", TsVar<"S">>, Out<TS<Int>>>
+    {
+    };
+
+    template <typename Bundle>
+    Int read_ab(const Bundle &p)
+    {
+        return p.template field<"a">().base().value().template checked_as<Int>() * 10 +
+               p.template field<"b">().base().value().template checked_as<Int>();
+    }
+
+    struct ReorderedInt
+    {
+        static void eval(In<"p", ABOf<Int>> p, Out<TS<Int>> out)
+        {
+            out.set(p.field<"a">().value() * 10 + p.field<"b">().value());
+        }
+    };
+    struct ReorderedGeneric
+    {
+        static void eval(In<"p", GenericAB> p, Out<TS<Int>> out) { out.set(read_ab(p)); }
+    };
+    struct ReorderedNested
+    {
+        static void eval(In<"p", UnNamedTSB<Field<"x", TS<Int>>, Field<"q", GenericAB>>> p, Out<TS<Int>> out)
+        {
+            out.set(p.field<"x">().value() * 100 + read_ab(p.field<"q">()));
+        }
+    };
+    struct ReorderedInList
+    {
+        static void eval(In<"p", TSL<GenericAB, 2>> p, Out<TS<Int>> out) { out.set(read_ab(p[1])); }
+    };
+    struct ReorderedInDict
+    {
+        static void eval(In<"p", TSD<Int, GenericAB>> p, Out<TS<Int>> out) { out.set(read_ab(p[Int{7}])); }
+    };
+
+    template <typename Bundle>
+    struct MakeReordered
+    {
+        static constexpr auto name = "wiring_contract_make_reordered";
+        static void eval(In<"v", TS<Int>> v, Out<Bundle> out)
+        {
+            out.template field<"a">().set(v.value());
+            out.template field<"b">().set(v.value() + 1);
+        }
+    };
+    struct MakeReorderedNested
+    {
+        static constexpr auto name = "wiring_contract_make_reordered_nested";
+        static void eval(In<"v", TS<Int>> v, Out<UnNamedTSB<Field<"q", SuppliedBA>, Field<"x", TS<Int>>>> out)
+        {
+            out.field<"x">().set(Int{3});
+            out.field<"q">().field<"a">().set(v.value());
+            out.field<"q">().field<"b">().set(v.value() + 1);
+        }
+    };
+
+    template <typename Op, typename Make>
+    struct ReorderedGraph
+    {
+        static constexpr auto name = "wiring_contract_reordered_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> v)
+        {
+            return wire<Op>(w, wire<Make>(w, v)).template as<TS<Int>>();
+        }
+    };
+    struct ReorderedListGraph
+    {
+        static constexpr auto name = "wiring_contract_reordered_list_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> v)
+        {
+            const auto item = wire<MakeReordered<SuppliedBA>>(w, v).erased();
+            const Port<void> list{w, WiringPortRef::structural_source(schema_descriptor<TSL<SuppliedBA, 2>>::ts_meta(),
+                                                                      {item, item})};
+            return wire<reordered_>(w, list).as<TS<Int>>();
+        }
+    };
+    // The bundle is a structure of two ports, with no node of its own.
+    template <typename Op>
+    struct ReorderedStructureGraph
+    {
+        static constexpr auto name = "wiring_contract_reordered_structure_graph";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b)
+        {
+            const Port<void> supplied{w, WiringPortRef::structural_source(schema_descriptor<SuppliedBA>::ts_meta(),
+                                                                          {b.erased(), a.erased()})};
+            return wire<Op>(w, supplied).template as<TS<Int>>();
+        }
+    };
+
+    // A scalar Bundle value lifted to the parameter's TSB, its fields in the
+    // other order.
+    template <typename Element>
+    using ValueBA = UnNamedBundle<Field<"b", Element>, Field<"a", Int>>;
+
+    template <typename Schema, typename... Fields>
+    Value bundle_value(Fields &&...fields)
+    {
+        BundleBuilder builder{ValuePlanFactory::instance().type_for(scalar_descriptor<Schema>::value_meta())};
+        std::size_t   index = 0;
+        (builder.set(index++, Value{std::forward<Fields>(fields)}), ...);
+        return builder.build();
+    }
+    Value value_ba() { return bundle_value<ValueBA<Int>>(Int{2}, Int{1}); }
+
+    struct reordered_named_ : Operator<"wiring_contract_reordered_named", In<"p", TsVar<"S">>, Out<TS<Int>>>
+    {
+    };
+    // A named target is matched without interning its name.
+    struct ReorderedNamed
+    {
+        static void eval(In<"p", TSB<"WiringContractReorderedAB", Field<"a", TS<ScalarVar<"T">>>,
+                                     Field<"b", TS<ScalarVar<"T">>>>> p,
+                         Out<TS<Int>> out)
+        {
+            out.set(read_ab(p));
+        }
+    };
+
+    struct reordered_list_ : Operator<"wiring_contract_reordered_list", In<"p", TsVar<"S">>, Out<TS<Int>>>
+    {
+    };
+    struct ReorderedInGrowingList
+    {
+        static void eval(In<"p", TSL<GenericAB>> p, Out<TS<Int>> out) { out.set(read_ab(p[1])); }
+    };
+
+    template <typename Op, Value (*Supplied)()>
+    struct LiftedValueGraph
+    {
+        static constexpr auto name = "wiring_contract_lifted_value_graph";
+        static Port<TS<Int>> compose(Wiring &w) { return wire<Op>(w, Supplied()).template as<TS<Int>>(); }
+    };
+    struct ConstValueGraph
+    {
+        static constexpr auto name = "wiring_contract_const_value_graph";
+        static Port<TS<Int>> compose(Wiring &w)
+        {
+            return wire<ReorderedInt>(w, wire<stdlib::const_>(w, value_ba(), schema_descriptor<ABOf<Int>>::ts_meta()))
+                .as<TS<Int>>();
+        }
+    };
+    Value value_nested()
+    {
+        return bundle_value<UnNamedBundle<Field<"q", ValueBA<Int>>, Field<"x", Int>>>(value_ba(), Int{3});
+    }
+    Value value_list()
+    {
+        const Value item = value_ba();
+        ListBuilder builder{ValuePlanFactory::instance().type_for(scalar_descriptor<ValueBA<Int>>::value_meta())};
+        builder.push_back(item.view());
+        builder.push_back(item.view());
+        return builder.build();
+    }
+    Value value_wrong_name() { return bundle_value<UnNamedBundle<Field<"b", Int>, Field<"c", Int>>>(Int{2}, Int{1}); }
+    Value value_wrong_type() { return bundle_value<ValueBA<Str>>("x"s, Int{1}); }
+
+    void register_reordered_operators()
+    {
+        stdlib::register_standard_operators();
+        register_overload<reordered_, ReorderedGeneric>();
+        register_overload<reordered_, ReorderedNested>();
+        register_overload<reordered_, ReorderedInList>();
+        register_overload<reordered_, ReorderedInDict>();
+        register_overload<reordered_int_, ReorderedInt>();
+        register_overload<reordered_named_, ReorderedNamed>();
+        register_overload<reordered_list_, ReorderedInGrowingList>();
+    }
+}  // namespace
+
+TEST_CASE("wiring contract: a candidate accepts a bundle's fields in any order (WIR-15)", "[hgraph#2319]")
+{
+    register_reordered_operators();
+    CHECK_OUTPUT((eval_node<ReorderedGraph<reordered_, MakeReordered<SuppliedBA>>>(values<Int>(1))), values<Int>(12));
+    CHECK_OUTPUT((eval_node<ReorderedGraph<reordered_int_, MakeReordered<SuppliedBA>>>(values<Int>(1))), values<Int>(12));
+    CHECK_OUTPUT((eval_node<ReorderedGraph<reordered_, MakeReorderedNested>>(values<Int>(1))), values<Int>(312));
+}
+
+TEST_CASE("wiring contract: a reordered bundle inside a list or a dictionary (WIR-15)", "[hgraph#2319]")
+{
+    register_reordered_operators();
+    CHECK_OUTPUT(eval_node<ReorderedListGraph>(values<Int>(1)), values<Int>(12));
+    ResolutionMap map;
+    CHECK(input_ts_pattern_match(to_pattern<TSD<Int, GenericAB>>(), schema_descriptor<TSD<Int, SuppliedBA>>::ts_meta(), map));
+    CHECK(map.find_scalar("T") == scalar_descriptor<Int>::value_meta());
+    ResolutionMap strict;
+    CHECK(ts_pattern_match(to_pattern<TSD<Int, GenericAB>>(), schema_descriptor<TSD<Int, SuppliedBA>>::ts_meta(), strict));
+}
+
+TEST_CASE("wiring contract: a reordered structure of ports reads each field by name (WIR-15)", "[hgraph#2319]")
+{
+    register_reordered_operators();
+    CHECK_OUTPUT((eval_node<ReorderedStructureGraph<reordered_>>(values<Int>(1), values<Int>(2))), values<Int>(12));
+    CHECK_OUTPUT((eval_node<ReorderedStructureGraph<ReorderedInt>>(values<Int>(1), values<Int>(2))), values<Int>(12));
+}
+
+TEST_CASE("wiring contract: a reordered bundle with a wrong field is refused (WIR-15)", "[hgraph#2319]")
+{
+    for (const auto *supplied : {schema_descriptor<WrongNameBC>::ts_meta(), schema_descriptor<WrongTypeBA>::ts_meta()})
+    {
+        for (const auto &pattern : {to_pattern<GenericAB>(), to_pattern<ABOf<Int>>()})
+        {
+            ResolutionMap input, strict;
+            CHECK_FALSE(input_ts_pattern_match(pattern, supplied, input));
+            CHECK_FALSE(ts_pattern_match(pattern, supplied, strict));
+        }
+    }
+}
+
+TEST_CASE("wiring contract: a lifted Bundle value reads each field by name (WIR-15)", "[hgraph#2319]")
+{
+    register_reordered_operators();
+    CHECK_OUTPUT((eval_node<LiftedValueGraph<reordered_, value_ba>>()), values<Int>(12));
+    CHECK_OUTPUT((eval_node<LiftedValueGraph<reordered_int_, value_ba>>()), values<Int>(12));
+    CHECK_OUTPUT((eval_node<LiftedValueGraph<reordered_named_, value_ba>>()), values<Int>(12));
+    CHECK_OUTPUT((eval_node<LiftedValueGraph<reordered_, value_nested>>()), values<Int>(312));
+    CHECK_OUTPUT((eval_node<LiftedValueGraph<reordered_list_, value_list>>()), values<Int>(12));
+    CHECK_OUTPUT(eval_node<ConstValueGraph>(), values<Int>(12));
+}
+
+TEST_CASE("wiring contract: a lifted Bundle value with a wrong field is refused (WIR-15)", "[hgraph#2319]")
+{
+    register_reordered_operators();
+    CHECK_THROWS_AS((eval_node<LiftedValueGraph<reordered_, value_wrong_name>>()), OperatorResolutionError);
+    CHECK_THROWS_AS((eval_node<LiftedValueGraph<reordered_, value_wrong_type>>()), OperatorResolutionError);
+    CHECK_THROWS_AS((eval_node<LiftedValueGraph<reordered_int_, value_wrong_type>>()), OperatorResolutionError);
+    CHECK_THROWS_AS((eval_node<LiftedValueGraph<reordered_named_, value_wrong_name>>()), OperatorResolutionError);
+}
