@@ -378,6 +378,31 @@ namespace hgraph
         {
             std::string_view text;
             std::size_t      pos{0};
+            std::size_t      depth{0};
+
+            /** Open arrays and objects a document may hold. Each one is a
+             *  C++ frame of this reader, so the text must not choose how many.
+             *  A stack of 1 MB, the default of a Windows program, holds this
+             *  many levels of a recursive bundle with room to spare. */
+            static constexpr std::size_t max_depth{512};
+
+            /** One open array or object; closes it on scope exit. */
+            struct Nesting
+            {
+                explicit Nesting(Reader &owner) : reader{owner}
+                {
+                    if (reader.depth >= max_depth)
+                    {
+                        reader.fail(fmt::format("nesting depth limit of {} exceeded", max_depth));
+                    }
+                    ++reader.depth;
+                }
+                Nesting(const Nesting &)            = delete;
+                Nesting &operator=(const Nesting &) = delete;
+                ~Nesting() { --reader.depth; }
+
+                Reader &reader;
+            };
 
             [[noreturn]] void fail(std::string_view message) const
             {
@@ -546,6 +571,7 @@ namespace hgraph
                 switch (c)
                 {
                     case '{': {
+                        const Nesting nesting{*this};
                         ++pos;
                         if (consume_if('}')) { return; }
                         while (true)
@@ -559,6 +585,7 @@ namespace hgraph
                         return;
                     }
                     case '[': {
+                        const Nesting nesting{*this};
                         ++pos;
                         if (consume_if(']')) { return; }
                         while (true)
@@ -2092,7 +2119,8 @@ namespace hgraph
                 return converter.read_(converter, reader);
             }
 
-            Reader probe = reader;
+            Reader                probe = reader;
+            const Reader::Nesting nesting{probe};
             probe.expect('{');
             const std::string discriminator{converter.meta->bundle_discriminator()};
             std::string       requested;
@@ -2187,6 +2215,7 @@ namespace hgraph
                     binding = snapshot->type_for(self.meta);
                 }
             }
+            const Reader::Nesting nesting{reader};
             BundleBuilder builder{binding};
             if (self.names.empty())
             {
@@ -2283,6 +2312,7 @@ namespace hgraph
             // Only a nullable list can hold an unset element. An Optional
             // element reads its own ``null`` instead, as in a composite.
             const bool null_is_unset = self.meta->is_nullable() && !self.children[0]->meta->is_optional();
+            const Reader::Nesting nesting{reader};
             reader.expect('[');
             if (!reader.consume_if(']'))
             {
@@ -2313,6 +2343,7 @@ namespace hgraph
             const auto element_binding =
                 realized_read_binding(*self.children[0]);
             SetBuilder builder{element_binding};
+            const Reader::Nesting nesting{reader};
             reader.expect('[');
             if (!reader.consume_if(']'))
             {
@@ -2338,6 +2369,7 @@ namespace hgraph
             const auto value_binding =
                 realized_read_binding(*self.children[1]);
             MapBuilder builder{key_binding, value_binding};
+            const Reader::Nesting nesting{reader};
             reader.expect('{');
             if (!reader.consume_if('}'))
             {
@@ -2654,7 +2686,7 @@ namespace hgraph
             json_detail::append_escaped(text, quoted);
             text = std::move(quoted);
         }
-        json_detail::Reader key_reader{text};
+        json_detail::Reader key_reader{text, 0, reader.depth};
         Value               key = read(key_reader);
         key_reader.skip_ws();
         if (key_reader.pos != text.size()) { key_reader.fail("trailing content in an object key"); }

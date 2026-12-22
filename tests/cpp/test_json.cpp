@@ -638,3 +638,58 @@ TEST_CASE("json: NaN and the infinities are the three words Python's json uses")
     CHECK_THROWS_AS(parse_json_value<Int>("NaN"), std::invalid_argument);
     CHECK_THROWS_AS(parse_json_value<Int>("Infinity"), std::invalid_argument);
 }
+
+TEST_CASE("json: text nested past the limit is a parse error, not a stack overflow")
+{
+    constexpr std::size_t limit = 512;  // Reader::max_depth
+    const auto repeat = [](std::string_view part, std::size_t count) {
+        std::string out;
+        out.reserve(part.size() * count);
+        for (std::size_t i = 0; i < count; ++i) { out += part; }
+        return out;
+    };
+    const auto brackets = [&](std::size_t depth) { return repeat("[", depth) + repeat("]", depth); };
+    const auto braces = [&](std::size_t depth) { return repeat("{\"a\":", depth) + "1" + repeat("}", depth); };
+    const auto refuses = [](const ValueTypeMetaData *meta, const std::string &text) {
+        CHECK_THROWS_WITH(from_json_string(meta, text),
+                          Catch::Matchers::ContainsSubstring("nesting depth limit of 512 exceeded"));
+        CHECK_THROWS_WITH(from_json_string(bind_json_converter(meta), text),
+                          Catch::Matchers::ContainsSubstring("nesting depth limit of 512 exceeded"));
+    };
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<Int>("int");
+
+    // An unknown field. The object that holds it is one level.
+    const auto *plain = registry.un_named_bundle({{"a", integer}});
+    const auto unknown = [](const std::string &value) { return "{\"a\": 1, \"zzz\": " + value + "}"; };
+    CHECK_NOTHROW(from_json_string(plain, unknown(brackets(limit - 1))));
+    CHECK_NOTHROW(from_json_string(plain, unknown(braces(limit - 1))));
+    refuses(plain, unknown(brackets(limit)));
+    refuses(plain, unknown(braces(limit)));
+    refuses(plain, unknown(brackets(1'000'000)));
+    refuses(plain, unknown(braces(1'000'000)));
+
+    // The scan for a polymorphic type name.
+    const auto *base = registry.bundle("tests.json_depth", "Base", {{"id", integer}}, {}, true);
+    static_cast<void>(registry.bundle("tests.json_depth", "Child", {{"id", integer}, {"n", integer}}, {base}));
+    const auto poly = [](const std::string &value) {
+        return "{\"zzz\": " + value + ", \"__type__\": \"tests.json_depth::Child\", \"id\": 1, \"n\": 2}";
+    };
+    const auto bound = bind_json_converter(base);
+    CHECK_NOTHROW(from_json_string(bound, poly(brackets(limit - 1))));
+    for (const auto &value : {brackets(limit), braces(limit), brackets(1'000'000), braces(1'000'000)})
+    {
+        CHECK_THROWS_WITH(from_json_string(bound, poly(value)),
+                          Catch::Matchers::ContainsSubstring("nesting depth limit of 512 exceeded"));
+    }
+
+    // Values of a recursive bundle nest as deep as the text does.
+    const auto *chain = registry.recursive_bundle("tests.json_depth", "Chain", {{"v", integer}, {"next", nullptr}});
+    const auto linked = [&](std::size_t depth) {
+        return repeat("{\"v\": 1, \"next\": ", depth - 1) + "{\"v\": 1}" + repeat("}", depth - 1);
+    };
+    CHECK(from_json_string(chain, linked(limit)).view().as_bundle().at("v").checked_as<Int>() == Int{1});
+    refuses(chain, linked(limit + 1));
+    refuses(chain, linked(1'000'000));
+}

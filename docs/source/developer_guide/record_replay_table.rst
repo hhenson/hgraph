@@ -280,6 +280,11 @@ Wire-format decisions (vs Python, recorded):
   time-series the canonical delta shape is the wire form rather than
   Python's per-TS-kind ad-hoc delta JSON (reconcile at bridge time if the
   Python tests require byte-identical delta JSON).
+- The reader accepts 512 open arrays and objects and refuses deeper text with a
+  parse error that names the limit (``Reader::max_depth``), in typed values and
+  in skipped fields. Parsing recurses, so without the limit the text could
+  exhaust the stack. A stack of 1 MB, the default of a Windows program, holds
+  512 levels of a recursive bundle with room to spare.
 - ``from_json`` applies the parsed value as the tick's delta — the Python
   support surface (``TS`` over scalars/compounds).
 - ``from_json`` reads each field of a ``TSB`` as a delta of its own shape, so
