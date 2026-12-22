@@ -33,6 +33,7 @@ jobs:
       release-commit: ${{ steps.tag.outputs.commit }}
       run-kafka-integration: ${{ steps.kafka-integration-gate.outputs.run }}
       run-core-integration: ${{ steps.core-integration-gate.outputs.run }}
+      run-web-integration: ${{ steps.web-integration-gate.outputs.run }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -119,6 +120,24 @@ jobs:
           fi
           echo "run=$run_gate" >> "$GITHUB_OUTPUT"
           echo "run-core-integration=$run_gate"
+      - name: Decide web integration tier
+        id: web-integration-gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TRUNCATED: ${{ steps.changed-files.outputs.truncated }}
+        run: |
+          args=(--tier web --event-name "$EVENT_NAME")
+          if [ "$TRUNCATED" = "true" ]; then
+            args+=(--truncated)
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            run_gate="$(python tools/ci_path_gate.py "${args[@]}" --stdin < "$RUNNER_TEMP/changed-files.txt")"
+          else
+            run_gate="$(python tools/ci_path_gate.py "${args[@]}")"
+          fi
+          echo "run=$run_gate" >> "$GITHUB_OUTPUT"
+          echo "run-web-integration=$run_gate"
 
   reuse-build:
     name: Find tested distributions for this commit
@@ -596,6 +615,7 @@ jobs:
     with:
       os: windows-latest
       run-integration: ${{ needs.validate-release.outputs.run-core-integration == 'true' }}
+      run-web-integration: ${{ needs.validate-release.outputs.run-web-integration == 'true' }}
 
   test-macos-wheel:
     name: Test macOS wheel artifacts
@@ -609,6 +629,7 @@ jobs:
     with:
       os: macos-26
       run-integration: ${{ needs.validate-release.outputs.run-core-integration == 'true' }}
+      run-web-integration: ${{ needs.validate-release.outputs.run-web-integration == 'true' }}
 
   test-linux-wheel:
     name: Test Linux wheel artifacts
@@ -622,6 +643,7 @@ jobs:
     with:
       os: ubuntu-latest
       run-integration: ${{ needs.validate-release.outputs.run-core-integration == 'true' }}
+      run-web-integration: ${{ needs.validate-release.outputs.run-web-integration == 'true' }}
 
   test-windows-kafka-integration:
     name: Test Windows Kafka integration

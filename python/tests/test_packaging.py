@@ -386,16 +386,24 @@ def test_core_integration_tier_is_path_gated_and_excluded_from_the_wheel_matrix(
         'python -m pytest python/tests -q -m "not wip and not integration"\n'
     ) in test_workflow
     assert "python -m pytest python/tests -q -m integration\n" in test_workflow
-    assert "--tier core" in workflow_job(release_workflow, "validate-release")
+    assert (
+        "python -m pytest extensions/web/python/tests -q -m integration\n"
+    ) in test_workflow
+    for tier in ("core", "web"):
+        assert f"--tier {tier}" in workflow_job(release_workflow, "validate-release")
     for platform in ("windows", "macos", "linux"):
         assert (
             "run-integration: ${{ needs.validate-release.outputs."
             "run-core-integration == 'true' }}"
         ) in workflow_job(release_workflow, f"test-{platform}-wheel")
+        assert (
+            "run-web-integration: ${{ needs.validate-release.outputs."
+            "run-web-integration == 'true' }}"
+        ) in workflow_job(release_workflow, f"test-{platform}-wheel")
 
-    def runs(path):
+    def runs(path, tier="core"):
         result = subprocess.run(
-            [sys.executable, str(ROOT / "tools/ci_path_gate.py"), "--tier", "core", "--stdin"],
+            [sys.executable, str(ROOT / "tools/ci_path_gate.py"), "--tier", tier, "--stdin"],
             input=path + "\n", capture_output=True, text=True, check=True,
         )
         return result.stdout.strip() == "true"
@@ -404,8 +412,15 @@ def test_core_integration_tier_is_path_gated_and_excluded_from_the_wheel_matrix(
     assert runs("src/hgraph/python/bridge_state.cpp")
     assert runs("python/value_conversion.cpp")
     assert runs("python/tests/test_push_source_queues.py")
+    assert runs("python/hgraph/adaptors/_async.py")
+    assert runs("python/hgraph/adaptors/data_catalogue/catalogue.py")
     assert not runs("docs/source/index.rst")
     assert not runs("extensions/web/src/client.cpp")
+    assert runs("extensions/web/src/asio_server.cpp", "web")
+    assert runs("extensions/web/python/tests/test_bad_input.py", "web")
+    assert runs("src/hgraph/lib/std/operators/json_impl.cpp", "web")
+    assert not runs("extensions/kafka/src/librdkafka_service.cpp", "web")
+    assert not runs("docs/source/index.rst", "web")
 
 
 def test_platform_wheel_tests_start_after_only_their_matching_build():

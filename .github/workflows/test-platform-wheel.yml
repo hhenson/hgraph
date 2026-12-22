@@ -18,6 +18,11 @@ on:
         type: boolean
         default: false
 
+      run-web-integration:
+        description: Also run the integration tier of the web extension.
+        type: boolean
+        default: false
+
 permissions:
   actions: read
   contents: read
@@ -143,6 +148,9 @@ jobs:
           extensions/kafka/python/tests
           extensions/web/python/tests
           -q -m "not wip and not integration"
+      - name: Run web integration tier
+        if: inputs.run-web-integration && inputs.suite != 'core' && matrix.python-version == '3.12'
+        run: uv run --no-sync --no-build python -m pytest extensions/web/python/tests -q -m integration
       - name: Build installed Python extension consumer
         if: matrix.python-version == '3.12'
         run: uv run --no-sync --no-build python tests/python_extension_consumer/check.py
