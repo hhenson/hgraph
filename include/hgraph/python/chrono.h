@@ -19,8 +19,12 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <ctime>
 #include <limits>
+#include <optional>
+
+#include <hgraph/types/primitive_types.h>
 
 #include <nanobind/stl/detail/chrono.h>
 
@@ -33,6 +37,30 @@
     constexpr auto max_value = ch::duration_cast<ch::microseconds>(
         ch::sys_days{ch::year{10000} / ch::January / ch::day{1}}.time_since_epoch());
     return value >= min_value && value < max_value;
+}
+
+// A Python timedelta spans about ten times the range of 64-bit microseconds.
+// Returns nothing for one that does not fit.
+[[nodiscard]] constexpr std::optional<std::chrono::microseconds>
+python_timedelta_microseconds(int days, int seconds, int micros) noexcept {
+    constexpr std::int64_t scale = 1'000'000;
+    constexpr std::int64_t min_value = std::numeric_limits<std::int64_t>::min();
+    constexpr std::int64_t max_value = std::numeric_limits<std::int64_t>::max();
+
+    std::int64_t whole = std::int64_t{days} * 86'400 + seconds;
+    std::int64_t part = micros;
+    // Python floors the days, so give both parts one sign: the whole seconds
+    // of the smallest value that fits do not themselves fit.
+    if (whole < 0) {
+        ++whole;
+        part -= scale;
+    }
+    if (whole < min_value / scale || whole > max_value / scale)
+        return std::nullopt;
+    whole *= scale;
+    if (part < 0 ? part < min_value - whole : part > max_value - whole)
+        return std::nullopt;
+    return std::chrono::microseconds{whole + part};
 }
 
 // hgraph fast path for the stable-ABI datetime unpackers.
@@ -186,15 +214,14 @@ public:
 
         if (!src) return false;
 
-        // support for signed 25 bits is required by the standard
-        using days = ch::duration<int_least32_t, std::ratio<86400> >;
-
         // If invoked with datetime.delta object, unpack it
         int dd, ss, uu;
         try {
             if (hgraph_chrono_detail::unpack_timedelta(src.ptr(), &dd, &ss, &uu)) {
-                value = type(ch::duration_cast<duration_t>(
-                    days(dd) + ch::seconds(ss) + ch::microseconds(uu)));
+                const auto total = python_timedelta_microseconds(dd, ss, uu);
+                if (!total)
+                    return false;
+                value = type(ch::duration_cast<duration_t>(*total));
                 return true;
             }
         } catch (python_error &e) {
@@ -210,8 +237,11 @@ public:
         is_float = PyFloat_Check(src.ptr());
 #endif
         if (is_float) {
-            value = type(ch::duration_cast<duration_t>(
-                ch::duration<double>(PyFloat_AsDouble(src.ptr()))));
+            const ch::duration<double, period> ticks =
+                ch::duration<double>(PyFloat_AsDouble(src.ptr()));
+            if (!hgraph::truncates_to_int(ticks.count()))
+                return false;
+            value = type(ch::duration_cast<duration_t>(ticks));
             return true;
         }
         return false;
