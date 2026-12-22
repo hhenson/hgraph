@@ -13,6 +13,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <iostream>
@@ -254,6 +255,64 @@ namespace
             return DirectBookSwitch::compose(w, fixed, second, b);
         }
     };
+
+    template <typename Parent> struct ReadParentClock
+    {
+        static void eval(In<"items", Parent> items, Out<TS<Str>> out) {
+            const auto view  = items.base().borrowed_ref();
+            const auto child = [&](std::size_t index) {
+                if (view.schema()->kind == TSTypeKind::TSL) {
+                    const auto list = view.as_list();
+                    return list.at(index);
+                }
+                const auto bundle = view.as_bundle();
+                return bundle.at(index);
+            };
+            const auto first  = child(0);
+            const auto second = child(1);
+            CHECK(view.last_modified_time() == std::max(first.last_modified_time(), second.last_modified_time()));
+            const auto mark = [](const TSInputView &position) { return position.modified() ? Str{"M"} : Str{"-"}; };
+            out.set(mark(view) + mark(first) + mark(second));
+        }
+    };
+
+    template <typename T, bool Bundle> struct ReturningChild
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<N> choice, Port<T> a, Port<T> b, Port<T> other) {
+            const auto inner = ForwardingMux<T>::compose(w, choice, a, b);
+            const auto child = ForwardingMux<T>::compose(w, choice, inner, a);
+            if constexpr (Bundle) {
+                using Pair = UnNamedTSB<Field<"child", T>, Field<"other", T>>;
+                return wire<ReadParentClock<Pair>>(w, stdlib::to_tsb<Pair>(w, child, other));
+            } else {
+                using Pair = TSL<T, 2>;
+                return wire<ReadParentClock<Pair>>(w, stdlib::to_tsl<Pair>(w, child, other));
+            }
+        }
+    };
+
+    template <typename T, typename V> void check_returning_child(const V &a, const V &b, const V &x, const V &tick) {
+        const auto check = [&](const auto &a_ticks, const auto &x_ticks, Str second) {
+            const auto choice   = values<Int>(0, 1);
+            const auto expected = values<Str>(Str{"MMM"}, std::move(second));
+            CHECK_OUTPUT((eval_node<ReturningChild<T, true>>(choice, a_ticks, values<V>(b), x_ticks)), expected);
+            CHECK_OUTPUT((eval_node<ReturningChild<T, false>>(choice, a_ticks, values<V>(b), x_ticks)), expected);
+        };
+        check(values<V>(a), values<V>(x), "---");
+        // A real tick in the cycle is kept: the sibling's, or the producer's own.
+        check(values<V>(a), values<V>(x, tick), "M-M");
+        check(values<V>(a, tick), values<V>(x), "MM-");
+    }
+
+    TEST_CASE("A keyed child that returns to its producer leaves its assembled parent unmodified",
+              "[keyed-forwarding][hgraph#2355]") {
+        stdlib::register_standard_operators();
+        check_returning_child<Book, Value>(dict_delta<Int, N>({{1, 10}}), dict_delta<Int, N>({{9, 90}}),
+                                    dict_delta<Int, N>({{5, 50}}), dict_delta<Int, N>({{7, 70}}));
+        check_returning_child<TSS<Int>, Value>(set_delta<Int>({1}, {}), set_delta<Int>({9}, {}), set_delta<Int>({5}, {}),
+                                        set_delta<Int>({7}, {}));
+        check_returning_child<N, Int>(10, 90, 50, 70);
+    }
 
     TEST_CASE("An idle retarget samples overlap through three keyed switches", "[keyed-forwarding]") {
         stdlib::register_standard_operators();

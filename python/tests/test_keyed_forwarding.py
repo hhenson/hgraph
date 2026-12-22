@@ -845,3 +845,21 @@ def test_nested_key_set_reads_agree_when_a_reference_moves(depth):
     assert seen[2] == (True, {2, hg.Removed(1)}, True, {2}, {1})
     assert seen[3][0::3] == (False, set()) and seen[3][1] is None
     assert seen[4] == (True, {3}, True, {3}, set())
+
+
+def test_parent_is_unmodified_when_its_dictionary_returns_to_its_source():
+    # hgraph#2355: the inner switch leaves a, and the outer one returns to it.
+    class Pair(hg.TimeSeriesSchema):
+        book: Book
+        other: Book
+
+    @hg.compute_node
+    def watch(p: hg.TSB[Pair]) -> hg.TS[str]:
+        return f"{p.modified} {p.book.modified} {p.other.modified}"
+
+    @hg.graph
+    def g(choice: hg.TS[int], a: Book, b: Book, x: Book) -> hg.TS[str]:
+        return watch(hg.TSB[Pair].from_ts(book=_book_mux(choice, _book_mux(choice, a, b), a), other=x))
+
+    assert eval_node(g, [0, 1], [{1: 10}], [{9: 90}], [{5: 50}]) == ["True True True", "False False False"]
+    assert eval_node(g, [0, 1], [{1: 10}], [{9: 90}], [{5: 50}, {5: 51}]) == ["True True True", "True False True"]

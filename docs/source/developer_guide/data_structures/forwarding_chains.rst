@@ -227,7 +227,7 @@ Ordinary-to-REF edges sample their initial observation at graph start,
 when the input has no prior cycle. `TS-14`_ and `TS-17`_ apply the
 same-output rule to sampled binds. See `REF-ROUND-TRIP`_.
 
-On cancellation, a non-keyed link restores its last sample time. Its
+On cancellation, a link, keyed or not, restores its last sample time. Its
 assembled parent recomputes its clock from the children's own stamps.
 Cancellation continues up the tree until a sibling still has a change in
 the cycle. This preserves genuine ticks and sibling withdrawals. A consumer
