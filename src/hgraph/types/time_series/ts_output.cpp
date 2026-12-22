@@ -3,6 +3,7 @@
 #include <hgraph/runtime/graph.h>
 #include <hgraph/runtime/node.h>
 #include <hgraph/types/metadata/ts_data_plan_factory.h>
+#include <hgraph/types/metadata/ts_data_plan_factory_detail.h>
 #include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
@@ -103,6 +104,12 @@ realized_output_type_for(const TSValueTypeMetaData *schema,
     if (realized_key && realized_key != canonical_key) {
       return factory.keyed_output_type_for(schema, realized_key);
     }
+  }
+
+  if (ts_data_plan_factory_detail::is_window_ts_data(*schema) ||
+      ts_data_plan_factory_detail::is_dynamic_list_ts_data(*schema)) {
+    return TSOutputTypeRef::checked(
+        ts_data_plan_factory_detail::realized_sequence_output_type(*schema));
   }
 
   return factory.output_type_for(schema, value_storage);

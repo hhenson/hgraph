@@ -95,16 +95,12 @@ namespace hgraph
             return realized == ValuePlanFactory::instance().type_for(part->value_schema) ? ValueTypeRef{} : realized;
         }
 
-        TSRoleTypeRef standalone_ts_storage_type(const TSValueTypeMetaData &schema,
-                                                    TypeRole role,
-                                                    bool embedded)
+        namespace
         {
-            if (role != TypeRole::Data && role != TypeRole::Input && role != TypeRole::Output)
-                throw std::invalid_argument("standalone TSData storage requires a time-series role");
-            if (!is_migrated_ts_root_schema(&schema))
-                throw std::invalid_argument("standalone TSData storage requires a migrated schema");
-
-            if (role == TypeRole::Input)
+            /** A window or growing list over realized elements, for either endpoint role. */
+            [[nodiscard]] TSRoleTypeRef realized_sequence_type(const TSValueTypeMetaData &schema,
+                                                               TypeRole role,
+                                                               bool embedded)
             {
                 if (is_dynamic_list_ts_data(schema))
                 {
@@ -116,28 +112,48 @@ namespace hgraph
                         throw std::logic_error("standalone dynamic TSL storage plan is not resolved");
                     const bool element_embedded = is_dynamic_list_ts_data(*element_schema) ||
                                                   is_window_ts_data(*element_schema);
-                    const auto element_type = standalone_ts_storage_type(
-                        *element_schema, role, element_embedded);
+                    const auto element_type = element_embedded ? realized_sequence_type(*element_schema, role, true)
+                                              : role == TypeRole::Input
+                                                  ? standalone_ts_storage_type(*element_schema, role)
+                                                  : realized_output_storage_type(*element_schema);
                     const auto &ops = dynamic_list_ts_data_ops(
                         schema, *plan, 0, element_type, role, embedded);
                     return TSRoleTypeRef{
                         intern_ts_type(schema, role, *plan, ops, standalone_label(schema, role, embedded))};
                 }
 
-                if (is_window_ts_data(schema))
-                {
-                    const auto element_binding = realized_value_binding(schema.value_type);
-                    const auto *plan = synthesise_window_plan(schema, element_binding);
-                    const auto *window = plan != nullptr ? plan->find_component("window") : nullptr;
-                    const auto *tracking = plan != nullptr ? plan->find_component("tracking") : nullptr;
-                    if (plan == nullptr || window == nullptr || tracking == nullptr)
-                        throw std::logic_error("standalone TSW storage components are not resolved");
-                    const auto &ops = window_ts_data_ops(
-                        schema, *plan, window->offset, tracking->offset,
-                        element_binding, role, embedded);
-                    return TSRoleTypeRef{
-                        intern_ts_type(schema, role, *plan, ops, standalone_label(schema, role, embedded))};
-                }
+                const auto element_binding = realized_value_binding(schema.value_type);
+                const auto *plan = synthesise_window_plan(schema, element_binding);
+                const auto *window = plan != nullptr ? plan->find_component("window") : nullptr;
+                const auto *tracking = plan != nullptr ? plan->find_component("tracking") : nullptr;
+                if (plan == nullptr || window == nullptr || tracking == nullptr)
+                    throw std::logic_error("standalone TSW storage components are not resolved");
+                const auto &ops = window_ts_data_ops(
+                    schema, *plan, window->offset, tracking->offset,
+                    element_binding, role, embedded);
+                return TSRoleTypeRef{
+                    intern_ts_type(schema, role, *plan, ops, standalone_label(schema, role, embedded))};
+            }
+        }  // namespace
+
+        TSRoleTypeRef realized_sequence_output_type(const TSValueTypeMetaData &schema, bool embedded)
+        {
+            return realized_sequence_type(schema, TypeRole::Output, embedded);
+        }
+
+        TSRoleTypeRef standalone_ts_storage_type(const TSValueTypeMetaData &schema,
+                                                    TypeRole role,
+                                                    bool embedded)
+        {
+            if (role != TypeRole::Data && role != TypeRole::Input && role != TypeRole::Output)
+                throw std::invalid_argument("standalone TSData storage requires a time-series role");
+            if (!is_migrated_ts_root_schema(&schema))
+                throw std::invalid_argument("standalone TSData storage requires a migrated schema");
+
+            if (role == TypeRole::Input)
+            {
+                if (is_dynamic_list_ts_data(schema) || is_window_ts_data(schema))
+                    return realized_sequence_type(schema, role, embedded);
 
                 if (is_fixed_structured_ts_data(schema))
                 {

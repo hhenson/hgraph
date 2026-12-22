@@ -138,6 +138,15 @@ namespace hgraph::ts_data_plan_factory_detail
                                                               TypeRole role,
                                                               bool embedded = false);
 
+    /** Output storage whose values carry the active graph's realization. It is
+        the exact storage outside a graph and for a schema with no closed Bundle. */
+    [[nodiscard]] TSRoleTypeRef realized_output_storage_type(const TSValueTypeMetaData &schema);
+
+    /** ``realized_output_storage_type`` for a window or a growing list. The interned plan
+        and operations are keyed by the element binding, so each graph gets its own. */
+    [[nodiscard]] TSRoleTypeRef realized_sequence_output_type(const TSValueTypeMetaData &schema,
+                                                              bool embedded = false);
+
     [[nodiscard]] const TSDataOps &fixed_structured_ts_data_ops(const TSValueTypeMetaData      &schema,
                                                                 const MemoryUtils::StoragePlan &plan,
                                                                 TypeRole role,

@@ -177,6 +177,8 @@ snapshots copy only the type order and immediate inheritance edges; transitive
 closures and realized plans are built lazily for schemas a graph actually uses.
 Dynamic immutable and mutable lists, sets, maps, cyclic buffers, and queues
 retain their existing storage shapes while carrying realized element bindings.
+A ``TSW`` and a growing ``TSL`` do the same in an output as in an input, and the
+stored sample keeps its concrete type.
 Fixed lists also carry realized elements, in an input and in an output, so an
 element keeps its concrete type.
 

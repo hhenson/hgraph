@@ -2260,7 +2260,8 @@ namespace hgraph
         {
             auto window = out.as_window();
             auto mutation = window.begin_mutation(out.evaluation_time());
-            if (delta.schema() == out.schema()->authored_delta_schema)
+            // An authored arrival is a bare element, so it can be a subclass of the element type.
+            if (TypeRegistry::instance().value_is_a(delta.schema(), out.schema()->authored_delta_schema))
             {
                 mutation.push(delta);
                 return;

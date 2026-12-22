@@ -302,12 +302,38 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] ValueTypeRef time_binding() const { return time_binding_; }
             [[nodiscard]] ValueTypeRef element_binding() const { return element_binding_; }
 
+            /** A sample this ring can hold: its element type, or an alternative
+                of the closed Bundle union that the element binding realizes. */
+            [[nodiscard]] bool accepts(const ValueView &source) const noexcept
+            {
+                if (!source.has_value()) { return false; }
+                if (source.schema() == element_binding_.schema()) { return true; }
+                const auto &ops = element_binding_.ops_ref();
+                return ops.concrete_type_impl != nullptr && ops.accepts_source(element_binding_, source.binding());
+            }
+
+            /** Call ``write`` with ``source`` in the ring's own representation.
+                Another representation of an accepted sample is staged first, so
+                a failed conversion leaves the ring unchanged. */
+            template <typename Write>
+            void with_element(const ValueView &source, Write &&write) const
+            {
+                if (!accepts(source) || (source.schema() == element_binding_.schema() &&
+                                         source.binding().plan() == element_binding_.plan()))
+                {
+                    write(source);   // the write itself refuses a source the ring cannot hold
+                    return;
+                }
+                auto retained = stage_element(source);
+                write(ValueView{element_binding_, retained.data()});
+            }
+
             // Value is an escaping owner and may select a different representation.
             // A staged arrival must use the exact binding of the receiver's ring.
             using ElementStorage = MemoryUtils::ErasedOwner<MemoryUtils::InlineStoragePolicy<>, TypeRecord>;
             [[nodiscard]] ElementStorage stage_element(const ValueView &source) const
             {
-                if (!source.has_value() || source.schema() != element_binding_.schema())
+                if (!accepts(source))
                     throw std::invalid_argument("TSW arrival requires the window element type");
                 if (source.binding() == element_binding_)
                     return ElementStorage::owning_copy(*element_binding_.record(), source.data());
@@ -458,7 +484,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 reserve_exact(values.size());
                 for (std::size_t index = 0; index < values.size(); ++index)
                 {
-                    append(values.at(index), times[index]);
+                    with_element(values.at(index), [&](const ValueView &value) { append(value, times[index]); });
                 }
             }
 
@@ -743,7 +769,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 next.append(removed.size(), [&](std::size_t index) {
                     const auto sample = removed.at(index).as_bundle();
                     const auto value = sample.at(0);
-                    if (value.schema() != element_binding_.schema() || !value.has_value())
+                    if (!accepts(value))
                         throw std::invalid_argument("TSW removal requires a live value of its element type");
                     return RemovedWindowSample{Value{element_binding_, value}, sample.at(1).checked_as<DateTime>()};
                 });
@@ -1082,7 +1108,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 begin_replacement(modified_time);
                 for (std::size_t index = 0; index < source_values.size(); ++index)
                 {
-                    push(source_values.at(index), modified_time);
+                    with_element(source_values.at(index), [&](const ValueView &value) { push(value, modified_time); });
                 }
             }
 
@@ -1097,7 +1123,8 @@ namespace hgraph::ts_data_plan_factory_detail
                 begin_replacement(modified_time);
                 for (std::size_t index = 0; index < source_values.size(); ++index)
                 {
-                    append_move(source_values.at(index), modified_time);
+                    with_element(source_values.at(index),
+                                 [&](const ValueView &value) { append_move(value, modified_time); });
                     note_arrival(modified_time);
                 }
             }
@@ -1149,7 +1176,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 begin_replacement(modified_time);
                 for (std::size_t index = 0; index < source_values.size(); ++index)
                 {
-                    push(source_values.at(index), modified_time);
+                    with_element(source_values.at(index), [&](const ValueView &value) { push(value, modified_time); });
                 }
             }
 
@@ -1161,7 +1188,8 @@ namespace hgraph::ts_data_plan_factory_detail
                 ensure_capacity(source_values.size());
                 for (std::size_t index = 0; index < source_values.size(); ++index)
                 {
-                    append_move(source_values.at(index), modified_time);
+                    with_element(source_values.at(index),
+                                 [&](const ValueView &value) { append_move(value, modified_time); });
                     note_arrival(modified_time);
                 }
             }
@@ -1314,6 +1342,9 @@ namespace hgraph::ts_data_plan_factory_detail
             const TSValueTypeMetaData      *schema{nullptr};
             const MemoryUtils::StoragePlan *value_plan{nullptr};
             TSWDataLayout                  *layout{nullptr};
+            /** The owning forms of one sample and of the whole value: both keep the realized element. */
+            ValueTypeRef                    element_owning_binding{nullptr};
+            ValueTypeRef                    value_owning_binding{nullptr};
             TSWDataOps                      ops{};
             IndexedValueOps                 value_ops{};
             /** Which storage this context drives (the seams dispatch on it). */
@@ -1347,6 +1378,8 @@ namespace hgraph::ts_data_plan_factory_detail
 
                 layout->element_binding = element_binding;
                 layout->time_binding    = time_binding;
+                element_owning_binding  = value_owning_type(element_binding);
+                value_owning_binding    = compact_list_type(element_owning_binding, *schema_.value_schema);
                 layout->value_offset    = value_offset;
                 layout->tracking_offset = tracking_offset;
                 layout->canonical_delta_binding = ts_data_detail::canonical_delta_binding_for(schema_);
@@ -1531,8 +1564,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 for (std::size_t index = 0; index < values.size(); ++index)
                 {
                     const auto value = values.at(index);
-                    if (!value.has_value() || value.schema() != self->layout->element_binding.schema() ||
-                        value.binding().plan() != self->layout->element_binding.plan())
+                    if (!storage<Storage>(window_value_memory(self, view.data())).accepts(value))
                         throw std::invalid_argument("window checkpoint sample is invalid or incompatible");
                     const auto time = image.window_times[index];
                     if (time == MIN_DT || time < previous ||
@@ -1565,14 +1597,9 @@ namespace hgraph::ts_data_plan_factory_detail
             }
 
             [[nodiscard]] static ValueTypeRef
-            window_value_owning_binding(const void *, ValueTypeRef view_binding)
+            window_value_owning_binding(const void *context, ValueTypeRef)
             {
-                const auto binding = ValuePlanFactory::instance().type_for(view_binding.schema());
-                if (binding == nullptr)
-                {
-                    throw std::logic_error("TSW value surface has no canonical owning binding");
-                }
-                return binding;
+                return ctx(context)->value_owning_binding;
             }
 
             [[nodiscard]] static const void *advance(const void *memory, std::size_t offset) noexcept
@@ -1693,16 +1720,10 @@ namespace hgraph::ts_data_plan_factory_detail
                                     DateTime modified_time)
             {
                 auto &window = storage<Storage>(window_mutable_value_memory(context, memory));
-                if (source.has_value() && source.schema() == window.element_binding().schema() &&
-                    source.binding().plan() != window.element_binding().plan())
-                {
-                    // Arrivals may use another owning representation of the
-                    // exact payload schema (for example a mutable HGL list).
-                    // Stage before eviction so a failed conversion is atomic.
-                    auto retained = window.stage_element(source);
-                    window.push(ValueView{window.element_binding(), retained.data()}, modified_time);
-                }
-                else { window.push(source, modified_time); }
+                // Arrivals may use another owning representation of the payload
+                // schema (for example a mutable HGL list), or be a subclass of
+                // it. Staging happens before eviction, so a failure is atomic.
+                window.with_element(source, [&](const ValueView &value) { window.push(value, modified_time); });
                 window.track_removals(*window_tracking(context, memory));
             }
 
@@ -1896,30 +1917,22 @@ namespace hgraph::ts_data_plan_factory_detail
                 }
             }
 
-            [[nodiscard]] static ValueTypeRef
-            window_value_element_owning_binding(const TSWContextBase *state, const ValueTypeRef &binding)
-            {
-                const auto element_binding = ValuePlanFactory::instance().type_for(binding.schema()->element_type);
-                if (element_binding == nullptr || element_binding != state->layout->element_binding)
-                {
-                    throw std::logic_error("TSW value copy element binding is not resolved");
-                }
-                return element_binding;
-            }
-
             [[nodiscard]] static ListStorage build_dynamic_list_storage(const void *context,
                                                                         const ValueTypeRef &binding,
                                                                         const void *memory)
             {
                 const auto *state = ctx(context);
-                const auto element_binding = window_value_element_owning_binding(state, binding);
-                ListBuilder builder{element_binding};
+                if (binding.schema() != state->schema->value_schema)
+                    throw std::logic_error("TSW value copy requires the window value schema");
+                ListBuilder builder{state->element_owning_binding};
                 // Exact allocation: the copy never relocates a sample, so
                 // copy-only element types detach as well.
                 builder.reserve(window_value_size(context, memory));
+                const bool same = state->element_owning_binding == state->layout->element_binding;
                 for (const auto element : window_value_make_range(context, memory))
                 {
-                    builder.push_back_copy(element.data());
+                    if (same) { builder.push_back_copy(element.data()); }
+                    else { builder.push_back(element); }
                 }
                 return builder.build_storage();
             }
