@@ -122,6 +122,13 @@ namespace hgraph::detail
          * width and the active and routed paths, not the keys ever read.
          */
         Value entry_key{};
+        /**
+         * Marks the ``children`` key, and so ``slot``, of a TSD child that is
+         * identified by its slot. A key unequal to itself (NaN) is never found
+         * again, so it cannot identify a path; the mark keeps its node apart
+         * from the keyed children.
+         */
+        static constexpr std::size_t by_slot = std::size_t{1} << (std::numeric_limits<std::size_t>::digits - 2);
         /** Extra nodes this (TSD) node owns under synthetic ``children`` keys. */
         std::size_t extra_children{0};
         /** Held while this keyed node, or a descendant, is active. */

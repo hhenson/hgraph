@@ -15,6 +15,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <chrono>
+#include <limits>
 #include <string>
 
 // JSON serialization — step 1 of the record/replay/table design record: the
@@ -333,6 +334,20 @@ TEST_CASE("json operators: to_json serializes per tick")
     CHECK_OUTPUT(eval_node<stdlib::to_json>(values<Str>(Str{"a\"b"})), values<Str>(Str{"\"a\\\"b\""}));
     // The delta of a TS<scalar> IS its value: delta mode matches value mode.
     CHECK_OUTPUT(eval_node<stdlib::to_json>(values<Int>(7), true), values<Str>(Str{"7"}));
+}
+
+// A NaN key is unequal to itself, so it cannot identify a child (hgraph#2115).
+TEST_CASE("json operators: to_json writes a NaN dictionary key")
+{
+    stdlib::register_standard_operators();
+    const Float nan = std::numeric_limits<Float>::quiet_NaN();
+    CHECK_OUTPUT((eval_node<stdlib::to_json, TSD<Float, TS<Int>>>(
+                     values<Value>(dict_delta<Float, TS<Int>>({{nan, 1}})))),
+                 values<Str>(Str{"{\"nan\": 1}"}));
+    // The delta form reads each modified child through the input.
+    CHECK_OUTPUT((eval_node<stdlib::to_json, TSD<Float, TS<Int>>>(
+                     values<Value>(dict_delta<Float, TS<Int>>({{nan, 1}})), true)),
+                 values<Str>(Str{"{\"nan\": 1}"}));
 }
 
 TEST_CASE("json operators: from_json parses into the resolved output type")

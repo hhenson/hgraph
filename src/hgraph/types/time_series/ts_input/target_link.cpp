@@ -1365,11 +1365,15 @@ namespace hgraph::detail
         std::size_t slot = node.slot;
         // A dictionary slot is an ordinal within one producer; the key is the
         // identity of the path, so it is resolved against the producer in hand
-        // (hgraph#2115).
-        if (parent_schema != nullptr && parent_schema->kind == TSTypeKind::TSD && node.entry_key.has_value())
+        // (hgraph#2115). A key that cannot be looked up has only its slot.
+        if (parent_schema != nullptr && parent_schema->kind == TSTypeKind::TSD)
         {
-            if (!parent.valid()) { return {}; }
-            slot = parent.as_dict().find_stored_slot(node.entry_key.view());
+            if (node.entry_key.has_value())
+            {
+                if (!parent.valid()) { return {}; }
+                slot = parent.as_dict().find_stored_slot(node.entry_key.view());
+            }
+            else { slot &= ~TSInputTargetActiveNode::by_slot; }
         }
         return ops.target_child(parent, slot);
     }
@@ -2610,6 +2614,13 @@ namespace hgraph::detail
         // while the producer moves. Ownership never moves, so a held view or
         // route stays valid.
         if (auto *by_key = find_keyed_child(owner, *entry_key); by_key != nullptr) { return *by_key; }
+
+        // A key unequal to itself (NaN) is found neither in the index nor on a
+        // producer, so its path keeps the slot, as a positional child does.
+        if (!Value{*entry_key}.equals(*entry_key))
+        {
+            return owner.ensure_child(TSInputTargetActiveNode::by_slot | slot);
+        }
 
         if (auto *spare = reusable_child(owner, slot); spare != nullptr)
         {

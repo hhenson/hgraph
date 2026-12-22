@@ -6778,6 +6778,103 @@ TEST_CASE("an active dictionary key survives its dictionary's release from a gro
     CHECK_FALSE(recorder.notified.empty());
 }
 
+TEST_CASE("a NaN dictionary key that cannot be found again keeps its path by slot",
+          "[ts][input][dict-key-identity]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *real     = registry.register_scalar<double>("double");
+    const auto *dict     = registry.tsd(real, registry.ts(integer));
+    const auto  endpoint = TSEndpointSchema::peered(dict);
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    const Value nan{std::numeric_limits<double>::quiet_NaN()};
+    const Value seven{7.0};
+    const auto  put = [](TSOutput &out, DateTime time, const Value &key, int value) {
+        const Value stored{value};
+        auto        view = out.view(time);
+        view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+    };
+    // A NaN entry cannot be written by key twice, so tick its element.
+    const auto tick = [](TSOutput &out, DateTime time, int value) {
+        auto view     = out.view(time);
+        auto entries  = view.as_dict();
+        auto element  = entries.at_slot(0);
+        auto mutation = element.begin_mutation(time);
+        REQUIRE(mutation.copy_value_from(Value{value}.view()));
+    };
+
+    SECTION("a child is one path however often it is navigated")
+    {
+        TSOutput producer{dict};
+        put(producer, at(0), nan, 1);
+        RecordingNotifiable recorder;
+        TSInput             input{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+        input.view().bind_output(producer.view());
+        const auto child = [&](int step) {
+            auto root    = input.view(&recorder, at(step));
+            auto entries = root.as_dict();
+            return entries.at_slot(0);
+        };
+        child(0).make_active();
+        CHECK(child(0).active());
+        CHECK(child(0).value().checked_as<int>() == 1);
+
+        recorder.notified.clear();
+        tick(producer, at(1), 2);
+        CHECK(recorder.notified == std::vector<DateTime>{at(1)});
+        CHECK(child(1).value().checked_as<int>() == 2);
+
+        child(1).make_passive();
+        CHECK_FALSE(child(1).active());
+        recorder.notified.clear();
+        tick(producer, at(2), 3);
+        CHECK(recorder.notified.empty());
+    }
+
+    SECTION("a retarget keeps the slot, as for a positional child")
+    {
+        TSOutput first{dict}, second{dict}, relay{endpoint};
+        put(first, at(0), nan, 1);
+        put(second, at(0), nan, 2);
+        relay.view().bind_forwarding_target(first.view());
+        RecordingNotifiable recorder;
+        TSInput             input{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+        input.view().bind_output(relay.view());
+        auto root    = input.view(&recorder, at(0));
+        auto entries = root.as_dict();
+        auto held    = entries.at_slot(0);
+        held.make_active();
+        relay.view(at(1)).bind_forwarding_target_sampled(second.view(at(1)));
+        CHECK(held.borrowed_ref(at(1)).value().checked_as<int>() == 2);
+        recorder.notified.clear();
+        tick(second, at(2), 3);
+        CHECK(recorder.notified == std::vector<DateTime>{at(2)});
+    }
+
+    SECTION("it is not taken for the key that held its slot before")
+    {
+        TSOutput first{dict}, second{dict}, relay{endpoint};
+        put(first, at(0), seven, 70);
+        put(second, at(0), nan, 5);
+        relay.view().bind_forwarding_target(first.view());
+        RecordingNotifiable recorder;
+        TSInput             input{TSInputBuilderFactory::checked_builder_for(*dict, endpoint)};
+        input.view().bind_output(relay.view());
+        auto root    = input.view(&recorder, at(0));
+        auto entries = root.as_dict();
+        entries.at(seven.view()).make_active();
+        relay.view(at(1)).bind_forwarding_target_sampled(second.view(at(1)));
+        auto later       = input.view(&recorder, at(1));
+        auto now_entries = later.as_dict();
+        auto child       = now_entries.at_slot(0);
+        REQUIRE(child.valid());
+        CHECK(child.value().checked_as<int>() == 5);
+        CHECK_FALSE(child.active());
+    }
+}
+
 TEST_CASE("Erasing active dictionary keys costs a flat amount per key", "[.][dict-key-scaling]")
 {
     using namespace hgraph;

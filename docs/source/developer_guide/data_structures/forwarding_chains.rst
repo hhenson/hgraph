@@ -110,6 +110,11 @@ its removed slot). No node moves or is destroyed. Two producers holding the
 same keys in reversed slot order therefore leave each path on its own key, and
 a tick of the other key stays silent.
 
+A key unequal to itself (a NaN, or a composite holding one) is never found by
+key, in the index or on a producer. Its path has no key identity: it keeps its
+slot, as a positional child does, in a node apart from the keyed ones, and a
+retarget reads whatever that slot holds on the new producer.
+
 A node may take another key only when nothing can still mean its old one: it
 has no active path, no prepared reference route holds it, and its key is no
 longer on the producer, so no view read in the same evaluation holds it. A view
