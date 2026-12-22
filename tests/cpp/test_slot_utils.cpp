@@ -1577,6 +1577,57 @@ TEST_CASE("key slot store resurrects removed keys before erase and reuses slots 
     REQUIRE(*store.try_key<std::int32_t>(reused.slot) == 9);
 }
 
+TEST_CASE("key slot store can give a removed key a fresh slot while the old one is pending",
+          "[v2 slot utils][hgraph#2373]") {
+    const Value       key{std::int64_t{3}};
+    const Value       other{std::int64_t{4}};
+    KeySlotStore      store{key.binding()};
+    RecordingObserver observer;
+    store.add_slot_observer(&observer);
+
+    const auto live = store.insert_fresh(key.view());
+    REQUIRE(live.constructed);
+    REQUIRE_FALSE(store.insert_fresh(key.view()).inserted);
+    const auto kept = store.insert(other.view());
+
+    REQUIRE(store.remove_slot(live.slot));
+    const auto fresh = store.insert_fresh(key.view());
+    CHECK(fresh.inserted);
+    CHECK(fresh.constructed);
+    REQUIRE(fresh.slot != live.slot);
+    CHECK(store.slot_pending_erase(live.slot));
+    CHECK(store.find_slot(key.view()) == fresh.slot);
+    CHECK(store.find_stored_slot(key.view()) == fresh.slot);
+
+    // Removed again in the same batch: two slots are now pending for one key.
+    REQUIRE(store.remove_slot(fresh.slot));
+    const auto last = store.insert_fresh(key.view());
+    CHECK(store.pending_erase_count() == 2);
+    CHECK(store.size() == 2);
+
+    SECTION("the flush erases the old slots and keeps the new one") {
+        observer.events.clear();
+        store.erase_pending();
+        CHECK(observer.events == std::vector<std::string>{"erase:" + std::to_string(live.slot),
+                                                          "erase:" + std::to_string(fresh.slot)});
+    }
+    SECTION("so does erasing them one at a time") {
+        store.erase_pending_slot(live.slot);
+        CHECK(store.find_slot(key.view()) == last.slot);
+        store.erase_pending_slot(fresh.slot);
+    }
+    CHECK_FALSE(store.slot_constructed(live.slot));
+    CHECK_FALSE(store.slot_constructed(fresh.slot));
+    CHECK_FALSE(store.has_pending_erase());
+    CHECK(store.find_slot(key.view()) == last.slot);
+    CHECK(store.find_slot(other.view()) == kept.slot);
+
+    REQUIRE(store.remove_slot(last.slot));
+    store.erase_pending();
+    CHECK(store.find_stored_slot(key.view()) == KeySlotStore::npos);
+    CHECK(store.size() == 1);
+}
+
 TEST_CASE("key slot store bracket accessor reads constructed slots and throws after erase", "[v2 slot utils]") {
     KeySlotStore store(MemoryUtils::plan_for<std::int32_t>(), key_slot_store_ops_for<std::int32_t>());
 

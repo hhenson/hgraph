@@ -1504,6 +1504,42 @@ TEST_CASE("mesh_: a re-ticked link to a quiescent dependency re-reads its "
       values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 1}, {2, 3}}), none));
 }
 
+TEST_CASE("mesh_: an instance removed and requested again in one cycle is "
+          "rebuilt",
+          "[hgraph#2373]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+
+  const auto val =
+      values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 1}, {3, 1}}), none,
+                    dict_delta<Int, TS<Int>>({{1, 20}}));
+  SECTION("on demand: its only reader leaves as another arrives") {
+    CHECK_OUTPUT(
+        (eval_node<KeyedExprG>(
+            val,
+            values<Value>(dict_delta<Int, TS<Int>>({{2, 1}, {3, 1}}), none,
+                          none),
+            values<Value>(set_delta<Int>({2}, {}), set_delta<Int>({3}, {2}),
+                          none))),
+        values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 11}}),
+                      dict_delta<Int, TS<Int>>({{1, 10}, {3, 11}}, {2}),
+                      dict_delta<Int, TS<Int>>({{1, 20}, {3, 21}})));
+  }
+  SECTION("requested: it leaves __keys__ as another instance starts reading "
+          "it") {
+    CHECK_OUTPUT(
+        (eval_node<KeyedExprG>(
+            val,
+            values<Value>(dict_delta<Int, TS<Int>>({}),
+                          dict_delta<Int, TS<Int>>({{2, 1}}), none),
+            values<Value>(set_delta<Int>({1, 2}, {}), set_delta<Int>({}, {1}),
+                          none))),
+        values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 1}}),
+                      dict_delta<Int, TS<Int>>({{1, 10}, {2, 11}}),
+                      dict_delta<Int, TS<Int>>({{1, 20}, {2, 21}})));
+  }
+}
+
 TEST_CASE("mesh_: a user overload may select on the wired function identity") {
   using namespace hgraph;
   stdlib::register_standard_operators();

@@ -519,6 +519,24 @@ namespace hgraph
             return {.slot = slot, .inserted = true, .constructed = true};
         }
 
+        /**
+         * Insert a key that is not live into a slot of its own.
+         *
+         * ``insert`` resurrects the slot of a key that is pending erase. An
+         * owner whose per-slot payload cannot be resurrected (a stopped nested
+         * graph is terminal) uses this instead: the removed key keeps its slot,
+         * constructed and pending, until the ordinary flush erases it, and the
+         * lookups by key find the new slot from here on.
+         */
+        [[nodiscard]] InsertResult insert_fresh(const ValueView &key) {
+            require_value_binding();
+            if (!key.has_value()) { throw std::invalid_argument("KeySlotStore insert requires a live key"); }
+            if (const size_t existing = find_stored_slot(key); existing != npos && !slot_live(existing)) {
+                m_index->erase(existing);
+            }
+            return insert(key);
+        }
+
         /** Plan a complete fresh checkpoint import in O(capacity) time.
          *
          * Each subsequent restore_key_at_slot must follow live_slots order.
@@ -715,8 +733,9 @@ namespace hgraph
             void *memory = key_storage.non_live_slot_memory(slot);
             if (memory == nullptr) { return; }
 
+            const bool every_slot_indexed = all_constructed_slots_indexed();
             observers.notify_erase(slot);
-            m_index->erase(slot);
+            unindex_slot(slot, every_slot_indexed);
             m_key_plan->destroy(memory);
             key_storage.mark_free(slot);
             m_free_slots.push_back(slot);
@@ -736,12 +755,13 @@ namespace hgraph
         void erase_pending() noexcept {
             if (m_key_plan == nullptr || m_pending_erase_count == 0) { return; }
 
+            const bool every_slot_indexed = all_constructed_slots_indexed();
             for (const size_t slot : m_pending_erase_slots) {
                 void *memory = key_storage.non_live_slot_memory(slot);
                 if (memory == nullptr) { continue; }
 
                 observers.notify_erase(slot);
-                m_index->erase(slot);
+                unindex_slot(slot, every_slot_indexed);
                 m_key_plan->destroy(memory);
                 key_storage.mark_free(slot);
                 m_free_slots.push_back(slot);
@@ -928,6 +948,20 @@ namespace hgraph
             ++m_size;
             observers.notify_insert(slot);
             return {.slot = slot, .inserted = true, .constructed = false};
+        }
+
+        /** False once ``insert_fresh`` has left a pending slot out of the index. */
+        [[nodiscard]] bool all_constructed_slots_indexed() const noexcept {
+            return m_index->size() == m_size + m_pending_erase_count;
+        }
+
+        /** Drop ``slot`` from the index, unless its key now belongs to a newer slot. */
+        void unindex_slot(size_t slot, bool every_slot_indexed) {
+            if (every_slot_indexed) {
+                m_index->erase(slot);
+                return;
+            }
+            if (const auto it = m_index->find(slot); it != m_index->end() && *it == slot) { m_index->erase(it); }
         }
 
         [[nodiscard]] size_t acquire_free_slot() {

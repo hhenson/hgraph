@@ -939,10 +939,13 @@ MeshEntry &create_instance(const NodeView &view, const MeshNodeContext &context,
     throw std::logic_error("mesh_ instance storage is not initialized");
   }
 
-  const auto inserted = storage.instance_keys->insert(key_view);
+  // A key removed earlier in this cycle still holds its slot, with its stopped
+  // graph readable until the slot is erased. A stopped graph is terminal, so
+  // the key gets a new slot and a new graph rather than the old ones back.
+  const auto inserted = storage.instance_keys->insert_fresh(key_view);
   const std::size_t slot = inserted.slot;
-  MeshEntry *existing = storage.entries.entry_at(slot);
   if (!inserted.inserted) {
+    MeshEntry *existing = storage.entries.entry_at(slot);
     if (existing == nullptr) {
       throw std::logic_error("mesh_ live key has no instance entry");
     }
@@ -951,15 +954,10 @@ MeshEntry &create_instance(const NodeView &view, const MeshNodeContext &context,
 
   auto key_rollback =
       UnwindCleanupGuard([&] { storage.retire_slot(slot, evaluation_time); });
-  auto &entry = existing != nullptr
-                    ? *existing
-                    : storage.entries.construct_at(
-                          slot, value_impl::graph_local_value(key_view));
+  auto &entry = storage.entries.construct_at(
+      slot, value_impl::graph_local_value(key_view));
   entry.rank = rank;
   entry.paused = true;
-  entry.settled_time = MIN_DT;
-  entry.awaiting_slot = KeySlotStore::npos;
-  entry.waiters.clear();
 
   auto output = view.output(evaluation_time);
   auto output_dict = output.as_dict();
@@ -975,11 +973,9 @@ MeshEntry &create_instance(const NodeView &view, const MeshNodeContext &context,
   });
   key_rollback.release();
 
-  if (!entry.graph.has_value()) {
-    entry.graph = spec.child.graph_builder.make_nested_graph(
-        view.pointer(), storage.entries.graph_memory(slot),
-        context.graph_layout);
-  }
+  entry.graph = spec.child.graph_builder.make_nested_graph(
+      view.pointer(), storage.entries.graph_memory(slot),
+      context.graph_layout);
   if (spec.key_output_schema != nullptr) {
     entry.key_source.bind(*spec.key_output_schema, entry.key, evaluation_time);
   }

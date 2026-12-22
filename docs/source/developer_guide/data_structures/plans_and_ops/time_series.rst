@@ -1539,6 +1539,12 @@ do not use the slot stores.
     slot's last value during the tick of its removal without making the
     utility store track mutation epochs.
 
+    ``insert()`` of a key that is pending erase resurrects its slot and
+    payload. ``insert_fresh()`` is for an owner whose per-slot payload cannot
+    be resurrected, such as a stopped nested graph: the key takes a new slot,
+    lookups by key find that one, and the old slot stays constructed and
+    pending until the same ``erase_pending()``. ``mesh_`` uses it.
+
     Free slots are handed out last-in first-out, and keys iterate in slot
     order, so the free order decides what every later consumer observes.
     Two rules keep it a function of the key history alone. ``erase_pending()``
