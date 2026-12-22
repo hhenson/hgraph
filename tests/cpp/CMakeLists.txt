@@ -284,6 +284,7 @@ hgraph_add_test_objects(hgraph_wiring_test_objects
     test_service_runtime.cpp
     test_service_wiring.cpp
     test_static_node.cpp
+    test_storage_category_resolution.cpp
     test_native_bundle.cpp
     test_native_containers.cpp
     test_runtime_spec_conformance.cpp

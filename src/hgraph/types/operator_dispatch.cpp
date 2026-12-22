@@ -877,7 +877,7 @@ namespace hgraph
             if (graph_wiring_detail::binding_adapts_to_optional(expected, actual)) { return 1; }
 
             const auto distance = registry.value_inheritance_distance(
-                actual->value_schema, expected->value_schema);
+                value_schema_without_storage(actual->value_schema), value_schema_without_storage(expected->value_schema));
             return distance.has_value() ? static_cast<int>(*distance) : 0;
         }
 

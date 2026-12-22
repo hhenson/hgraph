@@ -1132,6 +1132,148 @@ TEST_CASE("wiring: a requested output is matched exactly", "[hgraph#2284]")
 
 namespace
 {
+    // The storage category takes no part in type resolution, through wire<X>
+    // and dispatch alike (hgraph#2285). The nodes are those of hgraph#2284.
+    template <typename T>
+    using Box2285 = NominalBundle<"tests.hgraph2285", "Box", false, BundleParents<>, BundleArguments<T>, Field<"v", T>>;
+
+    template <typename Declared>
+    struct Takes2285
+    {
+        static constexpr auto name = "takes_2285";
+        static void eval(In<"a", Declared>, Out<TS<Int>>) {}
+    };
+    template <typename Declared>
+    struct TakesBoth2285
+    {
+        static constexpr auto name = "takes_both_2285";
+        static void eval(In<"a", Declared>, In<"b", TS<ScalarVar<"U">>>, Out<TS<Int>>) {}
+    };
+    struct Unbox2285
+    {
+        static constexpr auto name = "unbox_2285";
+        static void eval(In<"a", TS<Box2285<ScalarVar<"T">>>>, Out<TS<ScalarVar<"T">>>) {}
+    };
+    template <typename Schema>
+    struct Pass2285
+    {
+        static constexpr auto name = "pass_2285";
+        static void eval(In<"a", Schema> a, Out<Schema> out) { apply_delta(out, capture_delta(a.base()).view()); }
+    };
+    struct ReadX2285
+    {
+        static constexpr auto name = "read_x_2285";
+        static void eval(In<"a", TS<Base2284>> a, Out<TS<Int>> out)
+        {
+            out.set(a.base().value().as_bundle().at(0).checked_as<Int>());
+        }
+    };
+    struct Rank2285 : Operator<"rank_2285", In<"a", TsVar<"A">>, Out<TsVar<"O">>> {};
+    struct RankBase2285
+    {
+        static constexpr auto name = "rank_base_2285";
+        static void eval(In<"a", TS<Base2284>>, Out<TS<Base2284>>) {}
+    };
+    struct RankMiddle2285
+    {
+        static constexpr auto name = "rank_middle_2285";
+        static void eval(In<"a", TS<Middle2284>>, Out<TS<Middle2284>>) {}
+    };
+    template <typename Declared>
+    struct EmitX2285
+    {
+        static constexpr auto name = "emit_x_2285";
+        static void eval(In<"v", TS<Int>> v, Out<TS<Declared>> out)
+        {
+            auto         &plans = ValuePlanFactory::instance();
+            BundleBuilder builder{plans.type_for(scalar_descriptor<Base2284>::value_meta())};
+            builder.set("x", Value{Int{v.value()}});
+            const Value plain = builder.build();
+            apply_delta(out, Value{plans.type_for(scalar_descriptor<Declared>::value_meta()), plain.view()}.view());
+        }
+    };
+    template <typename Declared>
+    struct ReadStored2285
+    {
+        static auto compose(Wiring &w, Port<TS<Int>> v) -> Port<TS<Int>>
+        {
+            const Port<void> stored{w, wire<EmitX2285<Declared>>(w, v).erased()};
+            const Port<void> passed{w, wire<Pass2285<TS<ScalarVar<"T">>>>(w, stored).erased()};
+            return wire<ReadX2285>(w, passed);
+        }
+    };
+
+    template <std::size_t A, std::size_t B>
+    consteval fixed_string<A + B - 1> row_name(const fixed_string<A> &prefix, const char (&suffix)[B])
+    {
+        char joined[A + B - 1]{};
+        for (std::size_t i = 0; i + 1 < A; ++i) { joined[i] = prefix.value[i]; }
+        for (std::size_t i = 0; i < B; ++i) { joined[A - 1 + i] = suffix[i]; }
+        return fixed_string<A + B - 1>{joined};
+    }
+    template <template <typename> typename Stored, fixed_string Row>
+    void check_storage_is_not_compared()
+    {
+        const auto *integer = ts_type<TS<Int>>();
+        const auto *base    = ts_type<TS<Base2284>>();
+        const auto *middle  = ts_type<TS<Middle2284>>();
+        // A repeated variable, in both orders, and one that is used once.
+        check_both<row_name(Row, "_plain_stored"), Repeated2284, TS<Base2284>, TS<Stored<Base2284>>>(base);
+        check_both<row_name(Row, "_stored_plain"), Repeated2284, TS<Stored<Base2284>>, TS<Base2284>>(base);
+        check_both<row_name(Row, "_stored_stored"), Repeated2284, TS<Stored<Base2284>>, TS<Stored<Base2284>>>(base);
+        check_both<row_name(Row, "_single"), Bounded2284<>, TS<Stored<Base2284>>>(base);
+        // Concrete, generic nominal and constrained parameters, derived payloads included.
+        check_both<row_name(Row, "_concrete"), Takes2285<TS<Base2284>>, TS<Stored<Base2284>>>(integer);
+        check_both<row_name(Row, "_generic_node"), Generic2284, TS<Stored<Derived2284>>, TS<Int>>(integer);
+        check_both<row_name(Row, "_box"), Unbox2285, TS<Stored<Box2285<Int>>>>(integer);
+        check_both<row_name(Row, "_nearest"), Bounded2284<Base2284, Middle2284>, TS<Stored<Derived2284>>>(middle);
+        // The parameter can name the category itself.
+        check_both<row_name(Row, "_declared"), TakesBoth2285<TS<Stored<Base2284>>>, TS<Stored<Base2284>>, TS<Int>>(integer);
+        check_both<row_name(Row, "_declared_plain"), TakesBoth2285<TS<Stored<Base2284>>>, TS<Base2284>, TS<Int>>(integer);
+        check_both<row_name(Row, "_constraint"), Bounded2284<Stored<Base2284>>, TS<Base2284>>(base);
+        check_neither<row_name(Row, "_other"), Generic2284, TS<Stored<Other2284>>, TS<Int>>();
+        check_neither<row_name(Row, "_wider"), Repeated2284, TS<Stored<Derived2284>>, TS<Base2284>>();
+    }
+}  // namespace
+
+TEST_CASE("wiring: a storage category takes no part in type resolution", "[hgraph#2285]")
+{
+    stdlib::register_standard_operators();
+    check_storage_is_not_compared<Owned, "owned_2285">();
+    check_storage_is_not_compared<Shared, "shared_2285">();
+}
+
+TEST_CASE("wiring: wire<X> keeps a storage category below another scalar", "[hgraph#2285]")
+{
+    stdlib::register_standard_operators();
+    // The category is part of the container's schema here, so binding the bare
+    // element type would resolve an input that the port does not match.
+    const auto *integer = ts_type<TS<Int>>();
+    CHECK((wired<Takes2285<TS<Set<ScalarVar<"T">>>>, TS<Set<Owned<Int>>>>()) == integer);
+    CHECK((wired<Takes2285<TS<Map<Int, ScalarVar<"T">>>>, TS<Map<Int, Owned<Base2284>>>>()) == integer);
+    CHECK((wired<Takes2285<TS<HomogeneousTuple<ScalarVar<"T">>>>, TS<HomogeneousTuple<Owned<Base2284>>>>()) == integer);
+}
+
+TEST_CASE("wiring: a stored payload ranks candidates as its type does", "[hgraph#2285]")
+{
+    stdlib::register_standard_operators();
+    register_overload<Rank2285, RankBase2285>();
+    register_overload<Rank2285, RankMiddle2285>();
+    CHECK((wired<Rank2285, TS<Derived2284>>()) == ts_type<TS<Middle2284>>());
+    CHECK((wired<Rank2285, TS<Owned<Derived2284>>>()) == ts_type<TS<Middle2284>>());
+    CHECK((wired<Rank2285, TS<Shared<Derived2284>>>()) == ts_type<TS<Middle2284>>());
+}
+
+TEST_CASE("wiring: a stored payload reaches a generic node's output", "[hgraph#2285]")
+{
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT((eval_node<ReadStored2285<Base2284>>(values<Int>(7, 8))), values<Int>(7, 8));
+    CHECK_OUTPUT((eval_node<ReadStored2285<Owned<Base2284>>>(values<Int>(7, 8))), values<Int>(7, 8));
+    CHECK_OUTPUT((eval_node<ReadStored2285<Shared<Base2284>>>(values<Int>(7, 8))), values<Int>(7, 8));
+}
+
+namespace
+{
     // WIR-15 through operator dispatch: the supplied bundle has the declared
     // fields in another order (hgraph#2319). a * 10 + b is 12.
     template <typename Element>

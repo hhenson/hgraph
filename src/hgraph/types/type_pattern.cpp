@@ -35,13 +35,13 @@ namespace hgraph
         {
             if (!pattern.constraints.empty() &&
                 !std::ranges::any_of(pattern.constraints, [concrete](const ValueTypeMetaData *constraint) {
-                    return constraint != nullptr && constraint == concrete;
+                    return constraint != nullptr && value_schema_without_storage(constraint) == concrete;
                 }))
             {
                 return false;
             }
             if (pattern.bound == nullptr) { return true; }
-            return TypeRegistry::instance().value_is_a(concrete, pattern.bound);
+            return TypeRegistry::instance().value_is_a(concrete, value_schema_without_storage(pattern.bound));
         }
 
         [[nodiscard]] const ValueTypeMetaData *matching_input_constraint(
@@ -53,6 +53,7 @@ namespace hgraph
             auto &registry = TypeRegistry::instance();
             for (const ValueTypeMetaData *constraint : constraints)
             {
+                constraint = value_schema_without_storage(constraint);
                 if (constraint == nullptr) { continue; }
                 const auto distance = registry.value_inheritance_distance(concrete, constraint);
                 if (distance.has_value() && (!best_distance.has_value() || *distance < *best_distance))
@@ -116,9 +117,10 @@ namespace hgraph
             const ValueTypeMetaData *concrete,
             ResolutionMap &map)
         {
+            // As in scalar_pattern_match: the storage category is not compared.
+            concrete = value_schema_without_storage(concrete);
             if (pattern.kind == ScalarPattern::Kind::HomogeneousTuple)
             {
-                concrete = value_schema_without_storage(concrete);
                 const ValueTypeMetaData *element = nullptr;
                 if (concrete != nullptr && concrete->value_kind() == ValueTypeKind::List)
                 {
@@ -146,7 +148,7 @@ namespace hgraph
             }
             if (pattern.kind == ScalarPattern::Kind::Concrete)
             {
-                return TypeRegistry::instance().value_is_a(concrete, pattern.meta);
+                return TypeRegistry::instance().value_is_a(concrete, value_schema_without_storage(pattern.meta));
             }
             if (pattern.kind == ScalarPattern::Kind::Var &&
                 (!pattern.constraints.empty() || map.find_scalar(pattern.name) != nullptr))
@@ -229,7 +231,12 @@ namespace hgraph
                                     ResolutionMap &map)
     {
         const auto &registry = TypeRegistry::instance();
-        if (const auto *prior = map.find_scalar(name)) { return registry.value_is_a(concrete, prior); }
+        concrete             = value_schema_without_storage(concrete);
+        bound                = value_schema_without_storage(bound);
+        if (const auto *prior = map.find_scalar(name))
+        {
+            return registry.value_is_a(concrete, value_schema_without_storage(prior));
+        }
         const ValueTypeMetaData *constraint = matching_input_constraint(constraints, concrete);
         if (constraint == nullptr || (bound != nullptr && !registry.value_is_a(constraint, bound))) { return false; }
         map.bind_scalar(name, constraint);
@@ -249,13 +256,14 @@ namespace hgraph
             {
                 if (const ValueTypeMetaData *bound = map.find_scalar(pattern.name))
                 {
-                    return bound == concrete && scalar_allowed_by_constraints(pattern, concrete);
+                    return value_schema_without_storage(bound) == concrete && scalar_allowed_by_constraints(pattern, concrete);
                 }
                 if (!scalar_allowed_by_constraints(pattern, concrete)) { return false; }
                 map.bind_scalar(pattern.name, concrete);
                 return true;
             }
-            case ScalarPattern::Kind::Concrete: return pattern.meta == concrete;  // interned: pointer identity
+            case ScalarPattern::Kind::Concrete:
+                return value_schema_without_storage(pattern.meta) == concrete;  // interned: pointer identity
             case ScalarPattern::Kind::UnknownTuple:
                 if (concrete->value_kind() == ValueTypeKind::List)
                 {

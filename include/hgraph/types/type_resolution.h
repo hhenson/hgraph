@@ -91,7 +91,8 @@ namespace hgraph
         {
             if (meta == nullptr) { throw std::logic_error(fmt::format("scalar variable '{}' resolved to null", name)); }
             auto [it, inserted] = scalar_vars.try_emplace(std::string{name}, meta);
-            if (!inserted && it->second != meta)
+            // The category a value is stored behind is not part of its type.
+            if (!inserted && value_schema_without_storage(it->second) != value_schema_without_storage(meta))
             {
                 throw std::logic_error(fmt::format("scalar variable '{}' resolved inconsistently", name));
             }
@@ -527,6 +528,18 @@ namespace hgraph
         static void unify(const ValueTypeMetaData *, ResolutionMap &, MatchMode = MatchMode::Strict) noexcept {}
     };
 
+    /**
+     * Unify a time-series payload, a key, an element or a type argument. The
+     * storage category it arrives behind (``Owned`` / ``Shared``) takes no part
+     * in type resolution, as in the runtime matcher. A category below another
+     * scalar (``Set<Owned<B>>``) is part of that scalar's schema and is kept.
+     */
+    template <typename T>
+    void unify_scalar(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
+    {
+        scalar_unifier<T>::unify(value_schema_without_storage(concrete), m, mode);
+    }
+
     template <fixed_string Namespace, fixed_string LocalName, bool Abstract, typename TParents,
               typename... TArguments, typename... TFields>
     struct scalar_unifier<NominalBundle<Namespace, LocalName, Abstract, TParents,
@@ -574,7 +587,7 @@ namespace hgraph
             }
             if constexpr (sizeof...(C) > 0)
             {
-                if (!((concrete == scalar_descriptor<C>::value_meta()) || ...))
+                if (!((concrete == value_schema_without_storage(scalar_descriptor<C>::value_meta())) || ...))
                 {
                     throw std::logic_error(
                         fmt::format("scalar variable '{}' resolved outside its constraints", Name.sv()));
@@ -830,7 +843,7 @@ namespace hgraph
         static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
             c = unify_dereference(c);
-            scalar_unifier<V>::unify(c != nullptr ? c->value_schema : nullptr, m, mode);
+            unify_scalar<V>(c != nullptr ? c->value_schema : nullptr, m, mode);
         }
     };
 
@@ -841,7 +854,7 @@ namespace hgraph
         {
             c = unify_dereference(c);
             const ValueTypeMetaData *elem = (c != nullptr && c->value_schema != nullptr) ? c->value_schema->element_type : nullptr;
-            scalar_unifier<V>::unify(elem, m);
+            unify_scalar<V>(elem, m);
         }
     };
 
@@ -867,7 +880,7 @@ namespace hgraph
         static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
             c = unify_dereference(c);
-            scalar_unifier<K>::unify(c != nullptr ? c->key_type() : nullptr, m);
+            unify_scalar<K>(c != nullptr ? c->key_type() : nullptr, m);
             ts_unifier<V>::unify(c != nullptr ? c->element_ts() : nullptr, m, mode);
         }
     };
@@ -888,7 +901,7 @@ namespace hgraph
         static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
             c = unify_dereference(c);
-            scalar_unifier<V>::unify(c != nullptr && c->kind == TSTypeKind::TSW ? c->value_type : nullptr, m);
+            unify_scalar<V>(c != nullptr && c->kind == TSTypeKind::TSW ? c->value_type : nullptr, m);
         }
     };
 
@@ -897,7 +910,7 @@ namespace hgraph
     {
         static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode = MatchMode::Strict) {
             c = unify_dereference(c);
-            scalar_unifier<V>::unify(c != nullptr && c->kind == TSTypeKind::TSW ? c->value_type : nullptr, m);
+            unify_scalar<V>(c != nullptr && c->kind == TSTypeKind::TSW ? c->value_type : nullptr, m);
         }
     };
 
@@ -906,7 +919,7 @@ namespace hgraph
         static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
             c = unify_dereference(c);
-            scalar_unifier<V>::unify(c != nullptr && c->kind == TSTypeKind::TSW ? c->value_type : nullptr, m);
+            unify_scalar<V>(c != nullptr && c->kind == TSTypeKind::TSW ? c->value_type : nullptr, m);
         }
     };
 
@@ -1010,7 +1023,7 @@ namespace hgraph
                 if (origin != nullptr && origin->bundle_hierarchy != nullptr && origin->bundle_hierarchy->ordinary_origin != nullptr) {
                     origin = origin->bundle_hierarchy->ordinary_origin;
                 }
-                scalar_unifier<typename ValueBundle::ordinary_origin>::unify(origin, m);
+                unify_scalar<typename ValueBundle::ordinary_origin>(origin, m);
             }
             (type_resolution_detail::unify_tsb_field<Fields>(c, m, mode), ...);
         }

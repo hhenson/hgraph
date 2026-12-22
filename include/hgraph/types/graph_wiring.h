@@ -758,7 +758,7 @@ namespace hgraph
             if constexpr (std::is_same_v<Arg, TypeCarrier>)
             {
                 if (argument.ts() != nullptr) { ts_unifier<Pattern>::unify(argument.ts(), map); }
-                else if (argument.scalar() != nullptr) { scalar_unifier<Pattern>::unify(argument.scalar(), map); }
+                else if (argument.scalar() != nullptr) { unify_scalar<Pattern>(argument.scalar(), map); }
                 else { throw std::invalid_argument("wire<T>: a size type argument resolves only through the registry"); }
             }
             else if constexpr (std::is_convertible_v<Arg, const TSValueTypeMetaData *>)
@@ -767,7 +767,7 @@ namespace hgraph
             }
             else if constexpr (std::is_convertible_v<Arg, const ValueTypeMetaData *>)
             {
-                scalar_unifier<Pattern>::unify(argument, map);
+                unify_scalar<Pattern>(argument, map);
             }
             else
             {
@@ -2055,12 +2055,12 @@ namespace hgraph
                                     using ST = typename graph_wiring_detail::scalar_param_schema<P>::type;
                                     if constexpr (arg_index != call_args_detail::npos)
                                     {
-                                        scalar_unifier<ST>::unify(graph_wiring_detail::scalar_argument_meta(
+                                        unify_scalar<ST>(graph_wiring_detail::scalar_argument_meta(
                                             call_args_detail::payload_at<arg_index>(arg_tuple)), map);
                                     }
                                     else
                                     {
-                                        scalar_unifier<ST>::unify(graph_wiring_detail::scalar_argument_meta(
+                                        unify_scalar<ST>(graph_wiring_detail::scalar_argument_meta(
                                             call_args_detail::payload_at<default_index>(default_args)), map);
                                     }
                                 }

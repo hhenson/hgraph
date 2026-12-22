@@ -244,6 +244,12 @@ change to one side is made to the other in the same change:
        type argument and a requested output are matched exactly
      - the same function, in ``MatchMode::Input``; every other use is
        ``MatchMode::Strict``
+   * - A payload, key or element is held behind ``Owned`` or ``Shared``
+     - the category is stripped from both sides before they are compared or
+       bound (``value_schema_without_storage``)
+     - the same (``unify_scalar``). A category below another scalar
+       (``Set<Owned<B>>``) stays part of that scalar's schema; the matcher
+       binds the bare element type, and the call is then refused
 
 An earlier binding is compared as the runtime matcher compares it: a bare
 variable by identity, a ``TSB`` schema variable and a requested output
