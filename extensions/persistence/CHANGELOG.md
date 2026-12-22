@@ -6,6 +6,9 @@
   in more than one Arrow chunk. It could return a value recorded after the
   requested time. A recording with a null value time or as-of is now an error.
 - `record` refuses a `Frame` that holds no table. It dropped it silently before.
+- `record` no longer stops on a `Frame` with no rows, alone or under a `TSD`
+  key. The empty frame is not written, so a replay keeps the rows from before
+  it. A warning says so once for each recording, with its name and the time.
 - Requires hgraph 0.9.38 or newer: the extension calls two core functions that
   are new in that release, so it cannot load with an older core.
 

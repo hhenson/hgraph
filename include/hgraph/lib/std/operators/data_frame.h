@@ -204,7 +204,7 @@ namespace hgraph::stdlib
 
         /** Concatenate every currently valid frame in a keyed collection.
             @param ts Keyed collection of same-schema frames.
-            @return One frame containing rows from all valid keyed values.
+            @return One frame containing rows from all valid keyed values; a frame of the row schema with no rows when there are none.
             @par Python example
             @code{.py}
             rows = hg.ungroup(rows_by_symbol)

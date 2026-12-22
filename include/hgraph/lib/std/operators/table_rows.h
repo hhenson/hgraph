@@ -92,10 +92,23 @@ namespace hgraph::stdlib
          * ``emit_removals`` is false when the recording omits removals: a
          * removal then does nothing at all, rather than producing a row whose
          * removed flag has nowhere to go.
+         *
+         * A ``Frame`` with no rows emits no row, alone or under a TSD key. The
+         * rows cannot show it, so a caller that must know asks
+         * ``has_empty_frame``. ``reject_empty_frames`` raises instead; the
+         * persistence extension passed it before 0.9.38.
          */
         HGRAPH_EXPORT void emit_rows_to(const TsTableLayout &layout, const TSInputView &ts,
                                         Int mode, DateTime now, DateTime as_of, bool emit_removals,
                                         const RowSink &sink, bool reject_empty_frames = false);
+
+        /**
+         * Whether this tick holds a ``Frame`` with no rows, alone or under any
+         * TSD key that ``emit_rows_to`` visits in the same ``mode``. False for a
+         * layout that is not frame-valued.
+         */
+        [[nodiscard]] HGRAPH_EXPORT bool has_empty_frame(const TsTableLayout &layout,
+                                                         const TSInputView &ts, Int mode);
 
         /** Emit this tick's rows into ``out`` (TS<row> or TS<rows>). */
         HGRAPH_EXPORT void emit_rows(const TsTableLayout &layout, const TSInputView &ts, Int mode, DateTime now,
