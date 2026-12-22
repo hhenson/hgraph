@@ -36,6 +36,99 @@ namespace hgraph::python_bridge
             return size == unbounded_tsl_size ? -1 : static_cast<std::int64_t>(size);
         }
 
+        /** Whether the bundle ``meta`` is, or refers to, is observed under a
+            generated name. ``dereference`` names the values of ``X`` ``X_deref``
+            when ``X`` has reference fields; a port can carry either schema. */
+        bool loses_bundle_name(const TSValueTypeMetaData *meta)
+        {
+            while (meta != nullptr && meta->kind == TSTypeKind::REF) { meta = meta->referenced_ts(); }
+            if (meta == nullptr || meta->kind != TSTypeKind::TSB) { return false; }
+            if (TypeRegistry::contains_ref(meta)) { return true; }
+            constexpr std::string_view suffix{"_deref"};
+            const std::string_view     name = meta->is_named_tsb() ? meta->bundle_name() : "";
+            if (!name.ends_with(suffix)) { return false; }
+            auto       &registry = TypeRegistry::instance();
+            const auto *source   = registry.named_tsb(name.substr(0, name.size() - suffix.size()));
+            return source != nullptr && source != meta && registry.dereference(source) == meta;
+        }
+
+        /** ``pattern`` with a variable of its own at each ``object``, at any
+            depth, or nothing when it has none. Everything else about the type
+            stays: the length of a fixed tuple, the shape of an array, and the
+            variables the annotation declares. */
+        std::optional<ScalarPattern> accept_object(const ScalarPattern &pattern, const std::string &prefix,
+                                                   std::size_t &sites)
+        {
+            const auto child = [&](const ValueTypeMetaData *meta) {
+                return ScalarPattern::concrete(value_schema_without_storage(meta));
+            };
+            ScalarPattern open = pattern;
+            if (pattern.kind == ScalarPattern::Kind::Concrete)
+            {
+                const auto *meta = value_schema_without_storage(pattern.meta);
+                if (meta == nullptr) { return std::nullopt; }
+                if (meta == TypeRegistry::instance().any())
+                {
+                    return ScalarPattern::var(prefix + '_' + std::to_string(sites++));
+                }
+                switch (meta->value_kind())
+                {
+                    case ValueTypeKind::List:
+                        if (TypeRegistry::is_array(meta))
+                        {
+                            std::vector<DimensionPattern> shape;
+                            for (const auto size : TypeRegistry::array_dimensions(meta))
+                            {
+                                shape.push_back(DimensionPattern::fixed(size));
+                            }
+                            open = ScalarPattern::array(child(TypeRegistry::array_element(meta)), std::move(shape));
+                        }
+                        else if (!meta->is_variadic_tuple())
+                        {
+                            open = ScalarPattern::list(child(meta->element_type),
+                                                       meta->is_fixed_size() ? std::optional{meta->fixed_size}
+                                                                             : std::nullopt);
+                        }
+                        else if (value_schema_without_storage(meta->element_type) == TypeRegistry::instance().any())
+                        {
+                            // The elements of a fixed tuple need not share a
+                            // type to be objects.
+                            return ScalarPattern::unknown_tuple();
+                        }
+                        else { open = ScalarPattern::homogeneous_tuple(child(meta->element_type)); }
+                        break;
+                    case ValueTypeKind::Tuple: {
+                        std::vector<ScalarPattern> elements;
+                        for (std::size_t index = 0; index < meta->field_count; ++index)
+                        {
+                            elements.push_back(child(meta->fields[index].type));
+                        }
+                        open = ScalarPattern::fixed_tuple(std::move(elements));
+                        break;
+                    }
+                    case ValueTypeKind::Set: open = ScalarPattern::set(child(meta->element_type)); break;
+                    case ValueTypeKind::Map:
+                        open = ScalarPattern::map(child(meta->key_type), child(meta->element_type));
+                        break;
+                    default: return std::nullopt;
+                }
+            }
+            else if (pattern.kind == ScalarPattern::Kind::Bundle || pattern.kind == ScalarPattern::Kind::Frame)
+            {
+                return std::nullopt;  // compared by its declared fields
+            }
+            bool found = false;
+            for (auto &element : open.children)
+            {
+                if (auto accepted = accept_object(element, prefix, sites))
+                {
+                    element = std::move(*accepted);
+                    found   = true;
+                }
+            }
+            return found ? std::optional{std::move(open)} : std::nullopt;
+        }
+
         /** A Python pattern as the carried pattern of a ``TypeArg`` parameter:
             a ``TypePattern`` (time-series form), a ``ScalarPattern`` (scalar
             form) or a ``SizePattern`` (size form). */
@@ -1099,6 +1192,10 @@ namespace hgraph::python_bridge
         "True when a time-series type declares a reference at any level: the declaration asks for "
         "references, so its ports are bound as supplied (RFC 0036).");
     m.def(
+        "loses_bundle_name", [](PyTsType ts) { return loses_bundle_name(ts.meta); },
+        "True when a type is, or refers to, a bundle with reference fields: the schema a value consumer "
+        "observes there has a generated name, so only its fields can be compared.");
+    m.def(
         "value_ts", [](PyTsType ts) { return PyTsType{TypeRegistry::instance().dereference(ts.meta)}; },
         "The schema a value consumer observes for a time-series type: every reference followed (RFC 0036). "
         "ref_target is the same lookup asked of a reference explicitly.");
@@ -1386,6 +1483,12 @@ namespace hgraph::python_bridge
         }
         return PyScalarPattern{ScalarPattern::array(std::move(element.pattern), std::move(shape))};
     });
+    m.def("scalar_pattern_accepting_object", [](PyScalarPattern pattern, const std::string &prefix) -> nb::object {
+        std::size_t sites = 0;
+        auto accepted = accept_object(pattern.pattern, prefix, sites);
+        return accepted ? nb::cast(PyScalarPattern{std::move(*accepted)}) : nb::none();
+    }, nb::arg("pattern"), nb::arg("prefix"),
+       "The pattern with a variable of its own, prefix_N, at each object; None when it has none.");
     m.def("scalar_pattern_bundle", [] {
         return PyScalarPattern{ScalarPattern::bundle()};
     });

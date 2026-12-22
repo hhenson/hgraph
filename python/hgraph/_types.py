@@ -2476,76 +2476,55 @@ _ACCEPTED_PREFIX = "~accepted_"
 _ACCEPTED_NAMES = itertools.count()
 
 
-def _fresh_scalar_pattern(bound=None):
-    """A scalar variable of its own for one site: no annotation can spell its
-    name, and no other site shares it."""
-    name = f"{_ACCEPTED_PREFIX}{next(_ACCEPTED_NAMES)}"
-    return (_hgraph.scalar_pattern_var(name) if bound is None
-            else _hgraph.scalar_pattern_var_bound(name, bound))
+def _accepted_name():
+    """A name of its own for one site: no annotation can spell it, and no
+    other site shares it."""
+    return f"{_ACCEPTED_PREFIX}{next(_ACCEPTED_NAMES)}"
 
 
-@functools.lru_cache(maxsize=1)
-def _container_value_kinds():
-    """The value kinds of ``tuple[E, ...]``, a set and a map."""
-    int_vt = _hgraph.value_type("int")
-    return tuple(_hgraph.vt_kind(vt) for vt in (
-        _hgraph.tuple_vt(int_vt), _value_type(frozenset[int]), _value_type(dict[int, int])))
+def _accepted_scalar_pattern(pattern):
+    """``pattern`` with any type accepted where it says ``object``, at any
+    depth; ``None`` where it says ``object`` nowhere."""
+    return _hgraph.scalar_pattern_accepting_object(pattern, _accepted_name())
 
 
-def _accepted_scalar_pattern(value_type):
-    if value_type == _hgraph.value_type("object"):
-        return _fresh_scalar_pattern()
-    tuple_kind, set_kind, map_kind = _container_value_kinds()
-    kind = _hgraph.vt_kind(value_type)
-    if kind not in (tuple_kind, set_kind, map_kind):
-        return None
-    element_type = _hgraph.vt_element(value_type)
-    element = _accepted_scalar_pattern(element_type)
-    if kind == map_kind:
-        key_type = _hgraph.vt_key(value_type)
-        key = _accepted_scalar_pattern(key_type)
-        if key is None and element is None:
-            return None
-        return _hgraph.scalar_pattern_map(
-            key or _hgraph.scalar_pattern_value(key_type),
-            element or _hgraph.scalar_pattern_value(element_type))
-    if element is None:
-        return None
-    if kind == set_kind:
-        return _hgraph.scalar_pattern_set(element)
-    if element_type == _hgraph.value_type("object"):
-        # The elements of a fixed tuple need not share a type to be objects.
-        return _hgraph.scalar_pattern_unknown_tuple()
-    return _hgraph.scalar_pattern_homogeneous_tuple(element)
+def _accepted_value_pattern(value_type):
+    return _accepted_scalar_pattern(_hgraph.scalar_pattern_value(value_type))
 
 
-def _accepted_dict_pattern(key_type, key, element, accepted_element):
-    accepted_key = None if key_type is None else _accepted_scalar_pattern(key_type)
+def _accepted_payload(scalar, build):
+    accepted = _accepted_scalar_pattern(_scalar_pattern(scalar))
+    return None if accepted is None else build(accepted)
+
+
+def _accepted_dict_pattern(key, element, accepted_element):
+    accepted_key = _accepted_scalar_pattern(key)
     if accepted_key is None and accepted_element is None:
         return None
-    return _hgraph.type_pattern_tsd(accepted_key or key(), accepted_element or element())
+    return _hgraph.type_pattern_tsd(accepted_key or key, accepted_element or element())
 
 
 def _accepted_handle_pattern(handle):
     if handle.is_tsd:
-        key_type, element = _hgraph.tsd_key_vt(handle), _hgraph.tsd_element_ts(handle)
+        element = _hgraph.tsd_element_ts(handle)
         return _accepted_dict_pattern(
-            key_type, lambda: _hgraph.scalar_pattern_value(key_type),
+            _hgraph.scalar_pattern_value(_hgraph.tsd_key_vt(handle)),
             lambda: _hgraph.type_pattern_concrete(element), _accepted_handle_pattern(element))
     if handle.is_tsl:
         element = _accepted_handle_pattern(_hgraph.tsl_element_ts(handle))
         return None if element is None else _hgraph.type_pattern_tsl(
             element, _hgraph.size_pattern_value(handle.fixed_size))
     if handle.is_ts:
-        payload = _accepted_scalar_pattern(_hgraph.ts_value_vt(handle))
+        payload = _accepted_value_pattern(_hgraph.ts_value_vt(handle))
         return None if payload is None else _hgraph.type_pattern_ts(payload)
     if handle.is_tss:
-        payload = _accepted_scalar_pattern(_hgraph.vt_element(_hgraph.ts_value_vt(handle)))
+        payload = _accepted_value_pattern(_hgraph.vt_element(_hgraph.ts_value_vt(handle)))
         return None if payload is None else _hgraph.type_pattern_tss(payload)
     if handle.kind == TSW[int].handle.kind:
         element_type = _hgraph.vt_element(_hgraph.ts_value_vt(handle))
         return _hgraph.type_pattern_tsw(
-            _accepted_scalar_pattern(element_type) or _fresh_scalar_pattern(element_type))
+            _accepted_value_pattern(element_type)
+            or _hgraph.scalar_pattern_var_bound(_accepted_name(), element_type))
     return None   # a bundle is compared by its declared fields
 
 
@@ -2589,13 +2568,8 @@ def _accepted_around(child, build):
 
 
 def _accepted_generic_dict(key, value):
-    try:
-        key_type = _value_type(key)
-    except _GenericType:
-        key_type = None
     return _accepted_dict_pattern(
-        key_type, lambda: _scalar_pattern(key), lambda: _type_pattern(value),
-        _accepted_pattern_of(value))
+        _scalar_pattern(key), lambda: _type_pattern(value), _accepted_pattern_of(value))
 
 
 def _size_pattern(size):
@@ -2679,7 +2653,7 @@ class _TSMeta(type):
                 f"TS[{scalar!r}]",
                 pattern=_hgraph.type_pattern_ts(e.pattern),
                 variables=_type_variables_of(scalar),
-                accepted=lambda: None,
+                accepted=lambda: _accepted_payload(scalar, _hgraph.type_pattern_ts),
             )
             try:
                 _TS_EXPR_CACHE[scalar] = expr
@@ -2739,7 +2713,7 @@ class _TSSMeta(type):
                 f"TSS[{scalar!r}]",
                 pattern=_hgraph.type_pattern_tss(_scalar_pattern(scalar)),
                 variables=_type_variables_of(scalar),
-                accepted=lambda: None,
+                accepted=lambda: _accepted_payload(scalar, _hgraph.type_pattern_tss),
             )
 
 
@@ -2878,6 +2852,7 @@ class _TSWMeta(type):
                 label,
                 pattern=_hgraph.type_pattern_tsw(element),
                 variables=_type_variables_of(items),
+                accepted=lambda: _accepted_payload(value, _hgraph.type_pattern_tsw),
             )
         resolved_sizes = (sizes[0], sizes[0]) if len(sizes) == 1 else sizes
         try:
@@ -2900,7 +2875,8 @@ class _TSWMeta(type):
             )
             return _GenericTsExpr(
                 label, pattern=pattern, variables=_type_variables_of(items),
-                accepted=lambda: _hgraph.type_pattern_tsw(_scalar_pattern(value)),
+                accepted=lambda: _accepted_payload(value, _hgraph.type_pattern_tsw)
+                or _hgraph.type_pattern_tsw(_scalar_pattern(value)),
             )
         if any(isinstance(size, datetime.timedelta) for size in resolved_sizes):
             return _TsExpr(_hgraph.tsw_duration(value_type, *resolved_sizes), label)

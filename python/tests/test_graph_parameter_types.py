@@ -6,18 +6,22 @@ noticed.
 """
 from dataclasses import dataclass
 
+import numpy as np
 import pytest
 
-from hgraph import (CompoundScalar, IncorrectTypeBinding, REF, SCALAR, SIGNAL,
-                    SIZE, Size, TIME_SERIES_TYPE, TS, TSB, TSD, TSL, TSS,
-                    TSW, TimeSeriesSchema, WindowSize, WiringError, component,
+from hgraph import (Array, CompoundScalar, IncorrectTypeBinding,
+                    KEYABLE_SCALAR, REF, SCALAR, SIGNAL, SIZE, Size,
+                    TIME_SERIES_TYPE, TS, TSB, TSD, TSL, TSS, TSW,
+                    TimeSeriesSchema, WINDOW_SIZE, WINDOW_SIZE_MIN, WindowSize,
+                    WiringError, component,
                     compute_node, const, graph, map_, switch_, to_window)
 from hgraph.test import eval_node
 
 
 @compute_node
 def show(x: TIME_SERIES_TYPE) -> TS[str]:
-    return repr(x.value)
+    # The text of an array names its element type on some platforms only.
+    return (str if isinstance(x.value, np.ndarray) else repr)(x.value)
 
 
 @graph
@@ -80,6 +84,12 @@ def _call(declared, supplied, value):
     (TSB[ValuePair], TSB[SamePair], {"left": 1, "right": 2}),
     (REF[TS[int]], TS[float], 1.5),
     (TS[SCALAR], TSS[int], {1}),
+    (TS[tuple[object, int]], TS[tuple[str, str]], ("a", "b")),
+    (TS[tuple[object, int]], TS[tuple[str, int, int]], ("a", 1, 2)),
+    (TS[dict[KEYABLE_SCALAR, object]], TS[tuple[int, ...]], (1,)),
+    (TS[Array[object, Size[2]]], TS[tuple[int, str, int]], (1, "a", 2)),
+    (TS[Array[object, Size[2]]], TS[Array[int, Size[3]]], np.array([1, 2, 3])),
+    (REF[TS[object]] | TSS[int], TSS[str], {"a"}),
 ], ids=str)
 def test_graph_parameter_refuses_another_type(declared, supplied, value):
     with pytest.raises(IncorrectTypeBinding, match="inner: 'x' expects"):
@@ -94,9 +104,48 @@ def test_graph_parameter_refuses_another_type(declared, supplied, value):
      "ParameterDerived(a=1, b=2)"),
     (REF[TS[int]], TS[int], 1, "1"),
     (TS[SCALAR], TS[int], 1, "1"),
+    # ``object`` is any type at its own place only, at any depth.
+    (TS[tuple[object, int]], TS[tuple[str, int]], ("a", 1), "('a', 1)"),
+    (TS[tuple[KEYABLE_SCALAR, object]], TS[tuple[str, int]], ("a", 1), "('a', 1)"),
+    (TS[dict[KEYABLE_SCALAR, object]], TS[dict[str, int]], {"a": 1}, "{'a': 1}"),
+    (TS[dict[str, tuple[object, int]]], TS[dict[str, tuple[str, int]]],
+     {"a": ("b", 1)}, "{'a': ('b', 1)}"),
+    (TS[Array[object, Size[2]]], TS[Array[int, Size[2]]], np.array([1, 2]), "[1 2]"),
+    # A ``REF`` in a union is held to the rule of a ``REF`` parameter.
+    (REF[TS[object]] | TSS[int], TS[int], 1, "1"),
+    (REF[TS[object]] | TSS[int], TSS[int], {1}, "{1}"),
 ], ids=str)
 def test_graph_parameter_accepts_what_a_node_input_does(declared, supplied, value, expected):
     assert _call(declared, supplied, value) == [expected]
+
+
+@pytest.mark.parametrize("declared", [
+    TSW[object, WINDOW_SIZE, WINDOW_SIZE_MIN],
+    TSW[int, WINDOW_SIZE, WINDOW_SIZE_MIN] | TS[str],
+], ids=str)
+def test_graph_parameter_takes_a_window_of_any_size(declared):
+    @graph
+    def inner(x: declared) -> TS[str]:
+        return show(x)
+
+    @graph
+    def g(x: TS[int]) -> TS[str]:
+        return inner(to_window(x, 3, 1))
+
+    assert eval_node(g, [1]) == ["[1]"]
+
+
+def test_a_union_with_a_window_refuses_a_window_of_another_type():
+    @graph
+    def inner(x: TSW[int, WINDOW_SIZE, WINDOW_SIZE_MIN] | TS[str]) -> TS[str]:
+        return show(x)
+
+    @graph
+    def g(x: TS[float]) -> TS[str]:
+        return inner(to_window(x, 3, 1))
+
+    with pytest.raises(IncorrectTypeBinding, match="inner: 'x' expects one of"):
+        eval_node(g, [1.5])
 
 
 def test_graph_parameter_checks_a_source_that_travels_as_a_reference():
