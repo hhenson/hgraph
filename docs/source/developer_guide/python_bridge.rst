@@ -924,6 +924,12 @@ Semantics are unchanged: a type attribute still wins, and a missing bundle
 field or any unknown attribute on a non-bundle view raises the generic
 ``AttributeError``.
 
+**TS[object] accepts any payload, however it travels.** ``binding_matches``
+compares the outer shape a value consumer observes, so a ``TS[object]`` input
+takes ``REF[TS[float]]`` (``tsd[key]``, a pass-through ``switch_`` branch) as it
+takes ``TS[float]``, and receives the values. ``REF[TSS[int]]`` is refused, as
+``TSS[int]`` is.
+
 **A union input is one time-series input.** ``x: TS[int] | TS[str]`` on a
 Python node, a ``None`` member aside, is validated, lifted and dereferenced as
 any other time-series input. ``_union_member_shape`` picks the member that
