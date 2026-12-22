@@ -93,6 +93,64 @@ holds for nested compositions: ``TSD<Str, TSL<TS<Float>>>`` is a
 single interned schema, and the registry never re-synthesises any of
 its components on subsequent lookups.
 
+Registration probes
+-------------------
+
+A named schema is published when it is interned: ``bundle``, ``tsb``
+and ``projected_bundle`` add the name to the registry's lookups, link a
+child under its parents and advance ``bundle_hierarchy_generation``, and
+each refuses a name already registered with another schema
+(``std::invalid_argument``). Wiring-time code that must know whether such
+a registration *would* succeed, without making it, runs the same
+factories inside ``TypeRegistry::probe(fn)`` (hgraph#2251). There is one
+set of rules; the probe changes only where a result is kept:
+
+- A schema already registered is answered with itself.
+- A new named ``Bundle``, named ``TSB`` or projected ``Bundle`` is
+  *staged* in a probe table and never published: ``value_type``,
+  ``time_series_type``, ``named_bundle``, ``named_tsb``, ``named_bundles``,
+  the hierarchy snapshot and later registrations never see it. Its name is
+  visible to the rest of the same probe only, so two requests in one probe
+  conflict exactly as they would at wiring.
+- A refusal is the same ``std::invalid_argument`` the factory throws
+  outside a probe.
+- No published hierarchy changes: no child is linked under a published
+  parent and ``bundle_hierarchy_generation`` does not advance, so type
+  realizations captured around a probe stay valid.
+- Structural schemas are interned as usual; they carry no name.
+- ``projected_bundle`` looks a staged projection up by its origin and held
+  fields, as wiring does, so the same request answers with the same
+  staged schema and other held parents are refused.
+- ``dereference`` inside a probe may stage a ``<name>_deref`` TSB, so its
+  result is kept for that probe only and never in the registry's
+  dereference cache; a dereference asked after the probe computes and
+  publishes its own.
+- A scalar (``register_scalar``, and the synthetic atomics behind it, such
+  as the ``TimeSeriesReference`` value schema the first ``REF`` builds) is
+  published with its name even inside a probe: the schema is its C++
+  type's identity and its plan is bound as it is registered, so there is
+  nothing to stage. The memoized ``SIGNAL`` and ``JSON`` singletons are
+  published the same way, since a name staged for them would never be
+  registered again. A name the probe staged for another schema still
+  refuses any of them.
+- A probe table is keyed by everything its factory reads, so probing the
+  same request again answers with the same staged schema, and memory grows
+  only with the distinct requests probed. A schema registered after a
+  probe is what the next probe answers.
+- A registration the probe cannot stage without publishing it (an enum,
+  an opaque Python type, a batch of recursive Bundles) throws
+  ``RegistrationProbeUnsupported``, which is not a refusal.
+
+The probe holds the registry lock for its duration, so no other thread
+sees its staged names, and probes nest: an inner probe forgets only the
+names it staged. A staged schema is a valid schema for comparison, but it
+is not the schema the wiring will register, and must not be wired.
+
+The operator dispatcher is the client: it runs a native candidate's
+generated input resolvers in one probe while matching, so a candidate
+whose wiring the registry would refuse steps aside and a candidate that
+loses publishes nothing (``operators.rst``).
+
 Out-of-scope topics
 -------------------
 
