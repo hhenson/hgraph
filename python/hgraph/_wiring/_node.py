@@ -332,6 +332,9 @@ def _resolve_signature_aliases(sig):
 _LAYOUT_LETTERS = {(True, True): "t", (True, False): "u",
                    (False, True): "T", (False, False): "U"}
 _INPUT_MARKERS = "tuaCTUAP"
+_ACTIVE_MARKERS = "tuaC"
+# The passive form of each active input marker: the validity rule is kept.
+_PASSIVE_MARKER = {"t": "T", "u": "U", "a": "A", "C": "P"}
 
 
 _CONTAINS_REF_CACHE = [None, {}]   # [registry generation, {handle: bool}]
@@ -785,6 +788,25 @@ class _PyNode:
         required = valid_policy is None or name in valid_policy
         is_active = active_policy is None or name in active_policy
         return _LAYOUT_LETTERS[(is_active, required)]
+
+    def _apply_passive_usages(self, layout, ports):
+        """Give each input wired through ``passive(...)`` its passive marker.
+
+        The packed inputs reach the native node as one passive argument, so
+        ``NodeBuilder::with_passive_inputs`` never sees these ports: a Python
+        node's activity is its layout. The layout is part of node identity,
+        so a passive and an active use of one node stay separate."""
+        if not any(port.is_passive for port in ports):
+            return
+        slots = [slot for slot, marker in enumerate(layout) if marker in _INPUT_MARKERS]
+        was_active = any(layout[slot] in _ACTIVE_MARKERS for slot in slots)
+        for slot, port in zip(slots, ports, strict=True):
+            if port.is_passive:
+                layout[slot] = _PASSIVE_MARKER.get(layout[slot], layout[slot])
+        if was_active and not any(layout[slot] in _ACTIVE_MARKERS for slot in slots):
+            raise WiringError(
+                f"{self.__name__}: passive would deactivate every input of the node "
+                "- it could never evaluate")
 
     def _config_for(self, layout):
         """The native config string and input index map for ``layout`` when
@@ -1301,6 +1323,7 @@ class _PyNode:
             if verdict is not True:
                 reason = verdict if isinstance(verdict, str) else "requirements not met"
                 raise RequirementsNotMetWiringError(f"{self.__name__}: {reason}")
+        self._apply_passive_usages(layout, ports)
         packed = WiringPort(_hgraph.bundle_port(ports, reference_shapes))
         if fixed:
             config, input_index_by_name = self._config_for(layout)

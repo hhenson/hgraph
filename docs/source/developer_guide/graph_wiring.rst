@@ -245,7 +245,9 @@ adjustment happens in ``Wiring::add_node`` via
 native nodes only). The rebind does not change the node's resolved schemas, so
 the interning key records the tag of each input: ``a + passive(b)`` and
 ``a + b`` are two nodes, while two equal ``a + passive(b)`` expressions share
-one. Marking every input passive throws (the node could
+one. A Python node packs its arguments into one input, so its wiring gives the
+tagged argument the passive marker of the layout string instead; the layout is
+part of node identity too. Marking every input passive throws (the node could
 never fire). The motivating idiom is the feedback read —
 ``add_(ts, passive(fb()))`` — which lets a bound feedback loop quiesce
 instead of re-ticking forever.
