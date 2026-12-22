@@ -710,6 +710,18 @@ TEST_CASE("json operators: a message a window refuses changes nothing")
             values<Str>(Str{R"({"a": [1]})"}, Str{R"({"a": [5], "b": [1, 2, 3]})"}, Str{R"({"b": [9]})"})),
         values<Str>(Str{R"({"a": [1]})"}, none, Str{R"({"a": [1], "b": [9]})"}));
 
+    using Fields = TSB<"tests.JsonGuardedWindows", Field<"n", TS<Int>>, Field<"w", Window>>;
+    CHECK_OUTPUT(
+        eval_node<GuardedHeldGraph<Fields>>(
+            values<Str>(Str{R"({"n": 7, "w": [1, 2, 3]})"}, Str{R"({"w": [2]})"}, Str{R"({"n": 7, "w": [1, 2, 3]})"},
+                        Str{R"({"w": 3})"})),
+        values<Str>(none, Str{"{n: -, w: [2]}"}, none, Str{"{n: -, w: [2, 3]}"}));
+    // The same below a dictionary, where the parent does not hold the field yet.
+    CHECK_OUTPUT(
+        eval_node<GuardedHeldGraph<TSD<Str, Fields>>>(
+            values<Str>(Str{R"({"a": {"n": 7}, "b": {"w": [1, 2, 3]}})"}, Str{R"({"b": {"n": 8}})"})),
+        values<Str>(none, Str{R"({"b": {n: 8, w: []}})"}));
+
     // A recorded event names the samples it drops: this one drops one, and
     // only a window that holds one takes it. The good entry comes first.
     const auto event = [](const char *removed) {
