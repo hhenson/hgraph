@@ -1103,8 +1103,9 @@ namespace
         const auto out = restored_outer.view(later);
         CHECK(out.forwarding_target().same_as(restored_inner.view(later).handle()));
         CHECK(resolve_forwarding_source(out.borrowed_ref()).handle().same_as(b.view(later).handle()));
-        CHECK(set_keys(out.as_dict().removed_keys()) == std::set<Int>{1});
-        CHECK(set_keys(out.as_dict().added_keys()) == std::set<Int>{2});
+        const auto out_dict = out.as_dict();
+        CHECK(set_keys(out_dict.removed_keys()) == std::set<Int>{1});
+        CHECK(set_keys(out_dict.added_keys()) == std::set<Int>{2});
     }
 
     TEST_CASE("Producer destruction clears the value while followers retain live endpoints", "[keyed-forwarding][lifetime]") {
@@ -1232,8 +1233,9 @@ namespace
         const auto after = outer.view(move);
         CHECK(after.modified() == ticked);
         CHECK(after.as_dict().key_set().modified() == ticked);
-        CHECK(set_keys(after.as_dict().removed_keys()).empty());
-        CHECK(set_keys(after.as_dict().added_keys()) == (ticked ? std::set<Int>{5} : std::set<Int>{}));
+        const auto after_dict = after.as_dict();
+        CHECK(set_keys(after_dict.removed_keys()).empty());
+        CHECK(set_keys(after_dict.added_keys()) == (ticked ? std::set<Int>{5} : std::set<Int>{}));
         const auto insertions = observer.insertions;
         set_book(b, move + MIN_TD, 3, 30);
         CHECK(observer.insertions == insertions);

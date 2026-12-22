@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace
@@ -1438,3 +1439,67 @@ TEST_CASE("static node: a second write in one evaluation replaces the first and 
     CHECK_OUTPUT((eval_node<CountNodeTicks<TickSignalTwice, SIGNAL>>(values<Int>(1, 5))), values<Int>(1, 2));
     CHECK_OUTPUT((eval_node<CountNodeTicks<TickThenApplySignal, SIGNAL>>(values<Int>(1, 5))), values<Int>(1, 2));
 }
+
+// A range keeps a pointer to the view it came from, so it is taken from a named
+// view and refused on a temporary.
+namespace
+{
+    template <typename T> concept named_values = requires(const T &view) { view.values(); };
+    template <typename T> concept temporary_values = requires { std::declval<T>().values(); };
+    template <typename T> concept named_items = requires(const T &view) { view.items(); };
+    template <typename T> concept temporary_items = requires { std::declval<T>().items(); };
+    template <typename T> concept named_valid_values = requires(const T &view) { view.valid_values(); };
+    template <typename T> concept temporary_valid_values = requires { std::declval<T>().valid_values(); };
+    template <typename T> concept named_valid_items = requires(const T &view) { view.valid_items(); };
+    template <typename T> concept temporary_valid_items = requires { std::declval<T>().valid_items(); };
+    template <typename T> concept named_modified_values = requires(const T &view) { view.modified_values(); };
+    template <typename T> concept temporary_modified_values = requires { std::declval<T>().modified_values(); };
+    template <typename T> concept named_modified_items = requires(const T &view) { view.modified_items(); };
+    template <typename T> concept temporary_modified_items = requires { std::declval<T>().modified_items(); };
+    template <typename T> concept named_added_values = requires(const T &view) { view.added_values(); };
+    template <typename T> concept temporary_added_values = requires { std::declval<T>().added_values(); };
+    template <typename T> concept named_added_items = requires(const T &view) { view.added_items(); };
+    template <typename T> concept temporary_added_items = requires { std::declval<T>().added_items(); };
+    template <typename T> concept named_removed_values = requires(const T &view) { view.removed_values(); };
+    template <typename T> concept temporary_removed_values = requires { std::declval<T>().removed_values(); };
+    template <typename T> concept named_removed_items = requires(const T &view) { view.removed_items(); };
+    template <typename T> concept temporary_removed_items = requires { std::declval<T>().removed_items(); };
+    template <typename T> concept named_added_keys = requires(const T &view) { view.added_keys(); };
+    template <typename T> concept temporary_added_keys = requires { std::declval<T>().added_keys(); };
+    template <typename T> concept named_keys = requires(const T &view) { view.keys(); };
+    template <typename T> concept temporary_keys = requires { std::declval<T>().keys(); };
+
+    template <typename T> inline constexpr bool ranges_need_a_named_view =
+        named_values<T> && !temporary_values<T> &&
+        named_items<T> && !temporary_items<T> &&
+        named_valid_values<T> && !temporary_valid_values<T> &&
+        named_valid_items<T> && !temporary_valid_items<T> &&
+        named_modified_values<T> && !temporary_modified_values<T> &&
+        named_modified_items<T> && !temporary_modified_items<T> &&
+        named_added_values<T> && !temporary_added_values<T> &&
+        named_added_items<T> && !temporary_added_items<T> &&
+        named_removed_values<T> && !temporary_removed_values<T> &&
+        named_removed_items<T> && !temporary_removed_items<T>;
+    template <typename T> inline constexpr bool bundle_ranges_need_a_named_view =
+        named_keys<T> && !temporary_keys<T> &&
+        named_values<T> && !temporary_values<T> &&
+        named_items<T> && !temporary_items<T> &&
+        named_valid_values<T> && !temporary_valid_values<T> &&
+        named_valid_items<T> && !temporary_valid_items<T> &&
+        named_modified_values<T> && !temporary_modified_values<T> &&
+        named_modified_items<T> && !temporary_modified_items<T>;
+
+    static_assert(ranges_need_a_named_view<In<"d", TSD<Str, TS<Int>>>>);
+    static_assert(ranges_need_a_named_view<In<"d", TSD<Str, TSD<Str, TS<Int>>>>>);
+    static_assert(ranges_need_a_named_view<Out<TSD<Str, TS<Int>>>>);
+    static_assert(ranges_need_a_named_view<Out<TSD<Str, TSD<Str, TS<Int>>>>>);
+    static_assert(ranges_need_a_named_view<Out<TSL<TS<Int>, 2>>>);
+    static_assert(ranges_need_a_named_view<TSDInputView>);
+    static_assert(ranges_need_a_named_view<TSDOutputView>);
+    static_assert(ranges_need_a_named_view<TSLOutputView>);
+    static_assert(bundle_ranges_need_a_named_view<TSBOutputView>);
+    static_assert(named_added_keys<TSDOutputView> && !temporary_added_keys<TSDOutputView>);
+    static_assert(named_added_keys<Out<TSD<Str, TS<Int>>>> && !temporary_added_keys<Out<TSD<Str, TS<Int>>>>);
+    // These delegate to the storage and keep no pointer to the view.
+    static_assert(temporary_keys<TSDOutputView>);
+}  // namespace

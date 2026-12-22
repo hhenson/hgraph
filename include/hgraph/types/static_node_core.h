@@ -547,41 +547,50 @@ namespace hgraph
         }
         [[nodiscard]] In<"", TValueSchema> operator[](const TKey &key) const { return at(key); }
 
-        [[nodiscard]] Range<In<"", TValueSchema>> values() const
+        Range<In<"", TValueSchema>> values() && = delete;
+        [[nodiscard]] Range<In<"", TValueSchema>> values() const &
         {
             return typed_values(&live_slot);
         }
-        [[nodiscard]] KeyValueRange<ValueView, In<"", TValueSchema>> items() const
+        KeyValueRange<ValueView, In<"", TValueSchema>> items() && = delete;
+        [[nodiscard]] KeyValueRange<ValueView, In<"", TValueSchema>> items() const &
         {
             return typed_items(&live_slot);
         }
-        [[nodiscard]] Range<In<"", TValueSchema>> valid_values() const
+        Range<In<"", TValueSchema>> valid_values() && = delete;
+        [[nodiscard]] Range<In<"", TValueSchema>> valid_values() const &
         {
             return typed_values(&valid_slot);
         }
-        [[nodiscard]] KeyValueRange<ValueView, In<"", TValueSchema>> valid_items() const
+        KeyValueRange<ValueView, In<"", TValueSchema>> valid_items() && = delete;
+        [[nodiscard]] KeyValueRange<ValueView, In<"", TValueSchema>> valid_items() const &
         {
             return typed_items(&valid_slot);
         }
-        [[nodiscard]] Range<In<"", TValueSchema>> modified_values() const
+        Range<In<"", TValueSchema>> modified_values() && = delete;
+        [[nodiscard]] Range<In<"", TValueSchema>> modified_values() const &
         {
             if (!modified()) { return empty_values(); }
             return typed_values(&modified_slot);
         }
-        [[nodiscard]] KeyValueRange<ValueView, In<"", TValueSchema>> modified_items() const
+        KeyValueRange<ValueView, In<"", TValueSchema>> modified_items() && = delete;
+        [[nodiscard]] KeyValueRange<ValueView, In<"", TValueSchema>> modified_items() const &
         {
             if (!modified()) { return empty_items(); }
             return typed_items(&modified_slot);
         }
-        [[nodiscard]] Range<In<"", TValueSchema>> added_values() const
+        Range<In<"", TValueSchema>> added_values() && = delete;
+        [[nodiscard]] Range<In<"", TValueSchema>> added_values() const &
         {
             return typed_values(&added_slot);
         }
-        [[nodiscard]] KeyValueRange<ValueView, In<"", TValueSchema>> added_items() const
+        KeyValueRange<ValueView, In<"", TValueSchema>> added_items() && = delete;
+        [[nodiscard]] KeyValueRange<ValueView, In<"", TValueSchema>> added_items() const &
         {
             return typed_items(&added_slot);
         }
-        [[nodiscard]] Range<In<"", TValueSchema>> removed_values() const
+        Range<In<"", TValueSchema>> removed_values() && = delete;
+        [[nodiscard]] Range<In<"", TValueSchema>> removed_values() const &
         {
             const auto source = TSDInputView::removed_values();
             return Range<In<"", TValueSchema>>{.context = this, .memory = nullptr, .limit = source.limit,
@@ -593,7 +602,8 @@ namespace hgraph
                     return In<"", TValueSchema>{source.projector(source.context, source.memory, slot)};
                 }};
         }
-        [[nodiscard]] KeyValueRange<ValueView, In<"", TValueSchema>> removed_items() const
+        KeyValueRange<ValueView, In<"", TValueSchema>> removed_items() && = delete;
+        [[nodiscard]] KeyValueRange<ValueView, In<"", TValueSchema>> removed_items() const &
         {
             const auto source = TSDInputView::removed_items();
             return KeyValueRange<ValueView, In<"", TValueSchema>>{.context = this, .memory = nullptr, .limit = source.limit,
@@ -1262,28 +1272,34 @@ namespace hgraph
         /** Remove every live entry while retaining slots until normal end-of-cycle cleanup. */
         void clear() const { this->mutation().clear(); }
 
-        [[nodiscard]] Range<Out<TValueSchema>> values() const
+        Range<Out<TValueSchema>> values() && = delete;
+        [[nodiscard]] Range<Out<TValueSchema>> values() const &
         {
             return typed_values(&live_slot);
         }
-        [[nodiscard]] KeyValueRange<ValueView, Out<TValueSchema>> items() const
+        KeyValueRange<ValueView, Out<TValueSchema>> items() && = delete;
+        [[nodiscard]] KeyValueRange<ValueView, Out<TValueSchema>> items() const &
         {
             return typed_items(&live_slot);
         }
-        [[nodiscard]] Range<Out<TValueSchema>> valid_values() const
+        Range<Out<TValueSchema>> valid_values() && = delete;
+        [[nodiscard]] Range<Out<TValueSchema>> valid_values() const &
         {
             return typed_values(&valid_slot);
         }
-        [[nodiscard]] KeyValueRange<ValueView, Out<TValueSchema>> valid_items() const
+        KeyValueRange<ValueView, Out<TValueSchema>> valid_items() && = delete;
+        [[nodiscard]] KeyValueRange<ValueView, Out<TValueSchema>> valid_items() const &
         {
             return typed_items(&valid_slot);
         }
-        [[nodiscard]] Range<Out<TValueSchema>> modified_values() const
+        Range<Out<TValueSchema>> modified_values() && = delete;
+        [[nodiscard]] Range<Out<TValueSchema>> modified_values() const &
         {
             if (!modified()) { return empty_values(); }
             return typed_values(&modified_slot);
         }
-        [[nodiscard]] KeyValueRange<ValueView, Out<TValueSchema>> modified_items() const
+        KeyValueRange<ValueView, Out<TValueSchema>> modified_items() && = delete;
+        [[nodiscard]] KeyValueRange<ValueView, Out<TValueSchema>> modified_items() const &
         {
             if (!modified()) { return empty_items(); }
             return typed_items(&modified_slot);

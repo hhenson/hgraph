@@ -99,27 +99,27 @@ namespace hgraph
         return data_view().empty();
     }
 
-    Range<TSOutputView> TSLOutputView::values() const
+    Range<TSOutputView> TSLOutputView::values() const &
     {
         return Range<TSOutputView>{.context = this, .memory = nullptr, .limit = size(), .predicate = nullptr,
                                    .projector = &tsl_output_project_value};
     }
 
-    Range<TSOutputView> TSLOutputView::valid_values() const
+    Range<TSOutputView> TSLOutputView::valid_values() const &
     {
         return Range<TSOutputView>{.context = this, .memory = nullptr, .limit = size(),
                                    .predicate = &tsl_output_valid_child,
                                    .projector = &tsl_output_project_value};
     }
 
-    Range<TSOutputView> TSLOutputView::modified_values() const
+    Range<TSOutputView> TSLOutputView::modified_values() const &
     {
         return Range<TSOutputView>{.context = this, .memory = nullptr, .limit = size(),
                                    .predicate = &tsl_output_modified_child,
                                    .projector = &tsl_output_project_value};
     }
 
-    KeyValueRange<std::size_t, TSOutputView> TSLOutputView::items() const
+    KeyValueRange<std::size_t, TSOutputView> TSLOutputView::items() const &
     {
         return KeyValueRange<std::size_t, TSOutputView>{.context = this,
                                                         .memory = nullptr,
@@ -128,7 +128,7 @@ namespace hgraph
                                                         .projector = &tsl_output_project_item};
     }
 
-    KeyValueRange<std::size_t, TSOutputView> TSLOutputView::valid_items() const
+    KeyValueRange<std::size_t, TSOutputView> TSLOutputView::valid_items() const &
     {
         return KeyValueRange<std::size_t, TSOutputView>{.context = this,
                                                         .memory = nullptr,
@@ -137,7 +137,7 @@ namespace hgraph
                                                         .projector = &tsl_output_project_item};
     }
 
-    KeyValueRange<std::size_t, TSOutputView> TSLOutputView::modified_items() const
+    KeyValueRange<std::size_t, TSOutputView> TSLOutputView::modified_items() const &
     {
         return KeyValueRange<std::size_t, TSOutputView>{.context = this,
                                                         .memory = nullptr,
@@ -158,21 +158,21 @@ namespace hgraph
         return data_view().removed_indices(view_.evaluation_time());
     }
 
-    Range<TSOutputView> TSLOutputView::added_values() const
+    Range<TSOutputView> TSLOutputView::added_values() const &
     {
         return Range<TSOutputView>{.context = this, .memory = nullptr,
                                    .limit = added_indices().limit, .predicate = nullptr,
                                    .projector = &tsl_output_project_added};
     }
 
-    Range<TSOutputView> TSLOutputView::removed_values() const
+    Range<TSOutputView> TSLOutputView::removed_values() const &
     {
         return Range<TSOutputView>{.context = this, .memory = nullptr,
                                    .limit = removed_indices().limit, .predicate = nullptr,
                                    .projector = &tsl_output_project_removed};
     }
 
-    KeyValueRange<std::size_t, TSOutputView> TSLOutputView::added_items() const
+    KeyValueRange<std::size_t, TSOutputView> TSLOutputView::added_items() const &
     {
         return KeyValueRange<std::size_t, TSOutputView>{.context = this,
                                                         .memory = nullptr,
@@ -181,7 +181,7 @@ namespace hgraph
                                                         .projector = &tsl_output_project_added_item};
     }
 
-    KeyValueRange<std::size_t, TSOutputView> TSLOutputView::removed_items() const
+    KeyValueRange<std::size_t, TSOutputView> TSLOutputView::removed_items() const &
     {
         return KeyValueRange<std::size_t, TSOutputView>{.context = this,
                                                         .memory = nullptr,
