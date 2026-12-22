@@ -644,9 +644,11 @@ namespace hgraph::python_bridge
                             nb::borrow<nb::object>(key));
                     }
                     const auto index = nb::cast<std::size_t>(key);
-                    const auto &field = view.schema()->fields()[index];
+                    // ``at`` owns the bounds check, so it runs before the
+                    // field name is read.
+                    auto child = bundle.at(index).handle();
                     return collection_child(
-                        bundle.at(index).handle(), nb::str(field.name));
+                        std::move(child), nb::str(view.schema()->fields()[index].name));
                 }
                 default: throw nb::type_error("this output kind has no children");
             }
@@ -1965,9 +1967,11 @@ namespace hgraph::python_bridge
                             nb::borrow<nb::object>(key));
                     }
                     const auto index = nb::cast<std::size_t>(key);
-                    const auto &field = ts.schema()->fields()[index];
+                    // ``at`` owns the bounds check, so it runs before the
+                    // field name is read.
+                    auto child = bundle.at(index);
                     return collection_child(
-                        bundle[index], nb::str(field.name));
+                        std::move(child), nb::str(ts.schema()->fields()[index].name));
                 }
                 default: throw nb::type_error("this time-series kind has no children");
             }
