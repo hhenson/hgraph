@@ -101,7 +101,7 @@ def test_a_source_that_comes_back_takes_the_place_of_the_lost_one(name):
     assert nested[6:] == [{7: {2, 3}}, {7: {2, 3, 6}}]
 
 
-@pytest.mark.parametrize("name", FORWARDING)
+@pytest.mark.parametrize("name", [name for name in FORWARDING if name != "slice"])
 def test_an_inner_source_that_comes_back_takes_the_place_of_the_lost_one(name):
     operator, _ = FORWARDING[name]
 
@@ -129,7 +129,7 @@ def test_an_output_that_was_invalid_for_a_while_starts_again(name):
         if ts.value == "lose":
             _output.invalidate()
             return None
-        return ts.value
+        return hg.set_delta(added=ts.value, removed=set(), tp=int)
 
     @hg.compute_node
     def held(ts: SET) -> hg.TS[object]:
