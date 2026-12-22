@@ -11,6 +11,7 @@
 #include <hgraph/util/scope.h>
 
 #include "reduce_capture_bindings.h"
+#include "failed_child_graph.h"
 
 #include <algorithm>
 #include <array>
@@ -192,6 +193,10 @@ namespace hgraph
             bool published{false};
             bool sample_tail_after_retarget{false};
             std::size_t resume_index_plus_one{0};
+            // The link being evaluated. Still set when the next pass starts,
+            // it names a link an exception interrupted after it left the due
+            // heap; that pass re-admits it (hgraph#2252).
+            std::size_t evaluating_index_plus_one{0};
         };
 
         constexpr std::size_t unvalidated = static_cast<std::size_t>(-1);
@@ -671,6 +676,11 @@ namespace hgraph
                 storage.destroy_retired_before(evaluation_time);
                 reconcile_chain(view, context, storage, evaluation_time);
                 storage.admit_due(evaluation_time);
+                if (storage.evaluating_index_plus_one != 0)
+                {
+                    storage.note_schedule(storage.evaluating_index_plus_one - 1, evaluation_time);
+                    storage.evaluating_index_plus_one = 0;
+                }
             }
             else
             {
@@ -692,7 +702,10 @@ namespace hgraph
                     storage.set_future(index, child.next_scheduled_time());
                     continue;
                 }
-                if (!child.evaluate(evaluation_time))
+                storage.evaluating_index_plus_one = index + 1;
+                const bool completed = child.evaluate(evaluation_time);
+                storage.evaluating_index_plus_one = 0;
+                if (!completed)
                 {
                     storage.resume_index_plus_one = index + 1;
                     return false;
@@ -867,6 +880,7 @@ namespace hgraph
         {
             auto &storage = *MemoryUtils::cast<OrderedReduceStorage>(view.as<OrderedReduceNodeView>().internal_storage());
             storage.evaluating_time = time;
+            storage.evaluating_index_plus_one = 0;
             storage.due.clear();
             storage.future.clear();
             for (std::size_t index = 0; index < storage.live_count; ++index)
@@ -997,6 +1011,16 @@ namespace hgraph
     std::size_t OrderedReduceNodeView::child_graph_count() const noexcept
     {
         return MemoryUtils::cast<OrderedReduceStorage>(storage_)->live_count;
+    }
+
+    GraphView OrderedReduceNodeView::failed_child_graph() const
+    {
+        const auto &storage = *MemoryUtils::cast<OrderedReduceStorage>(storage_);
+        if (storage.evaluating_index_plus_one == 0) { return {}; }
+        const auto *entry = storage.entries.entry_at(storage.evaluating_index_plus_one - 1);
+        return entry != nullptr && entry->graph.has_value()
+                   ? runtime_detail::failed_child_of(view_, entry->graph.view())
+                   : GraphView{};
     }
 
     bool OrderedReduceNodeView::child_graphs_use_in_place_storage() const noexcept

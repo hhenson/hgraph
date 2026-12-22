@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -337,6 +338,12 @@ struct NestedGraphRuntimeStorage : GraphRuntimeBaseStorage {
   [[nodiscard]] NodeView parent_node() { return NodeView{parent_node_ptr}; }
 
   NodePtr parent_node_ptr{};
+  /** This graph's shape, set once at construction. With the header's own
+      address it locates the graph's memory (nested_graph_memory), so code
+      holding only the header reaches the graph: a parent's failure cleanup
+      from a wake registration (hgraph#2252) and the root's retired-graph
+      expiry. The context is interned and outlives every instance. */
+  const GraphRuntimeContext *runtime_context{nullptr};
   std::optional<ChildWakes::iterator> parent_wake{};
   // Retain the tree allocation across idle periods and same-cycle deliveries.
   ChildWakes::node_type detached_parent_wake{};
@@ -349,8 +356,6 @@ struct NestedGraphRuntimeStorage : GraphRuntimeBaseStorage {
   RootGraphRuntimeStorage *retired_root{nullptr};
   NestedGraphRuntimeStorage *retired_prev{nullptr};
   NestedGraphRuntimeStorage *retired_next{nullptr};
-  const GraphRuntimeContext *retired_context{nullptr};
-  void *retired_memory{nullptr};
   DateTime retired_at{MIN_DT};
 };
 
@@ -537,6 +542,12 @@ template <typename Header>
                                          const void *memory) {
   return *MemoryUtils::cast<Header>(
       MemoryUtils::advance(memory, context.layout.header_offset));
+}
+
+/** The memory of the graph whose header this is: the header lies at the
+    context's ``header_offset`` within it, and graph storage never moves. */
+[[nodiscard]] void *nested_graph_memory(NestedGraphRuntimeStorage &header) noexcept {
+  return static_cast<std::byte *>(static_cast<void *>(&header)) - header.runtime_context->layout.header_offset;
 }
 
 [[nodiscard]] void *graph_node_memory(const GraphRuntimeContext &context,
@@ -804,6 +815,9 @@ void construct_graph_storage(GraphTypeRef type, const GraphBuilder &builder,
 
   std::construct_at(&graph_header<Header>(context, memory));
   header_constructed = true;
+  if constexpr (std::is_same_v<Header, NestedGraphRuntimeStorage>) {
+    graph_header<Header>(context, memory).runtime_context = &context;
+  }
   std::forward<InitHeader>(init_header)(graph_header<Header>(context, memory));
 
   for (std::size_t index = 0; index < context.layout.node_count; ++index) {
@@ -918,10 +932,46 @@ NodeView failed_node_impl(const void *context, void *memory) noexcept {
              : NodeView{};
 }
 
-template <typename Storage>
-void finish_failed_evaluation_impl(const void *context, void *memory) noexcept {
-  const auto &runtime = graph_context(context);
-  auto &state = graph_header<Storage>(runtime, memory);
+void retire_failed_pass(const GraphRuntimeContext &runtime, GraphRuntimeBaseStorage &state, void *memory,
+                        DateTime now) noexcept;
+
+/** Retire the due children of a node that a failed pass did not finish
+    (hgraph#2252). Each child that was due at ``now`` gives up that work
+    without evaluating, then registers its next deadline with this graph
+    again, so a later wake of a child the pass never reached is kept. A node
+    with no due child costs nothing: its cached earliest child deadline says
+    so. Otherwise each due child costs one extraction and at most one
+    reinsertion, which lies after ``now`` and so after every due entry the
+    walk has still to visit. Keyed hosts keep their own record of which child
+    is due (nested_graphs.rst, "A failed pass"), so no observer is called
+    here: cleanup runs ``noexcept`` and an observer may allocate. */
+void retire_due_children(GraphRuntimeBaseStorage &state, GraphNodeSchedule &schedule, std::size_t index,
+                         DateTime now) noexcept {
+  if (schedule.children > now || !state.child_wakes) { return; }
+  auto &wakes = *state.child_wakes;
+  DateTime earliest = MAX_DT;
+  auto it = wakes.lower_bound({index, MIN_DT});
+  while (it != wakes.end() && it->first.first == index && it->first.second <= now) {
+    auto &child = *it->second;
+    child.parent_wake.reset();
+    child.detached_parent_wake = wakes.extract(it++);
+    retire_failed_pass(*child.runtime_context, child, nested_graph_memory(child), now);
+    const DateTime next = child.started && !child.stopping ? child.next_scheduled_time : MAX_DT;
+    if (next == MAX_DT) { continue; }
+    child.detached_parent_wake.key().second = next;
+    child.parent_wake = wakes.insert(std::move(child.detached_parent_wake));
+    earliest = std::min(earliest, next);
+  }
+  const DateTime remaining = it != wakes.end() && it->first.first == index ? it->first.second : MAX_DT;
+  schedule.children = std::min(earliest, remaining);
+}
+
+/** End a pass at ``now`` that a failure stopped, in this graph and in every
+    nested graph it left with work due: nodes the pass never reached lose
+    their due alarms and notifications without running, keep their later
+    ones, and the graph's next wake is rebuilt from what remains. */
+void retire_failed_pass(const GraphRuntimeContext &runtime, GraphRuntimeBaseStorage &state, void *memory,
+                        DateTime now) noexcept {
   state.evaluation_cursor = 0;
   state.evaluation_failed = false;
   state.next_scheduled_time = MAX_DT;
@@ -929,14 +979,22 @@ void finish_failed_evaluation_impl(const void *context, void *memory) noexcept {
     auto &scheduled = graph_schedule(runtime, memory, index);
     auto node = graph_node_view(runtime, memory, index);
     if (node.has_scheduler()) {
-      NodeScheduler scheduler{node.scheduler_state(), nullptr, index, state.evaluation_time};
+      NodeScheduler scheduler{node.scheduler_state(), nullptr, index, now};
       scheduler.advance();
       scheduled.scheduler = scheduler.next_scheduled_time();
     }
-    consume_node_wake(state, scheduled, index);
+    if (scheduled.notification <= now) { scheduled.notification = MIN_DT; }
+    retire_due_children(state, scheduled, index, now);
     state.next_scheduled_time = std::min(state.next_scheduled_time,
-        next_node_wake(state, scheduled, index, state.evaluation_time + MIN_TD));
+        next_node_wake(state, scheduled, index, now + MIN_TD));
   }
+}
+
+template <typename Storage>
+void finish_failed_evaluation_impl(const void *context, void *memory) noexcept {
+  const auto &runtime = graph_context(context);
+  auto &state = graph_header<Storage>(runtime, memory);
+  retire_failed_pass(runtime, state, memory, state.evaluation_time);
 }
 
 template <typename Storage>
@@ -1234,9 +1292,10 @@ void expire_retired_nested_graphs(GraphPtr root_ptr) {
     state.retired_cursor = entry->retired_next;
     if (entry->retired_at < now) {
       unlink_retired(*entry);
-      for (const auto &[index, kind] : entry->retired_context->owned_outputs) {
-        auto output = edge_source_root(graph_node_view(*entry->retired_context, entry->retired_memory, index),
-                                       entry->retired_at, kind);
+      const auto &runtime = *entry->runtime_context;
+      void *memory = nested_graph_memory(*entry);
+      for (const auto &[index, kind] : runtime.owned_outputs) {
+        auto output = edge_source_root(graph_node_view(runtime, memory, index), entry->retired_at, kind);
         // Owned-tree invalidation also releases followers of forwarding
         // endpoints whose producers survived the stopped graph.
         detail::invalidate_owned_ts_data_tree(output.data_view().borrowed_ref());
@@ -1468,8 +1527,6 @@ void stop_impl(const void *context, const GraphView &graph,
       const auto engine = root.executor().engine_control();
       if (engine.valid() && !root.is_stopping() && state.retired_root == nullptr) {
           auto &root_state = graph_header<RootGraphRuntimeStorage>(graph_context(root.type().ops_ref().context), root.data());
-          state.retired_context = &runtime;
-          state.retired_memory  = graph.data();
           state.retired_at      = stop_time;
           state.retired_prev    = root_state.retired_tail;
           state.retired_next    = nullptr;

@@ -1,4 +1,5 @@
 #include "checkpoint_signature.h"
+#include "failed_child_graph.h"
 #include <hgraph/runtime/tsl_map_node.h>
 
 #include <hgraph/runtime/nested_graph_storage.h>
@@ -56,6 +57,10 @@ namespace hgraph
             std::vector<TSOutputHandle>        outer_sources{};
             std::vector<std::size_t>           multiplexed_sizes{};
             std::size_t                        live_count{0};
+            // The child being evaluated. Still set after an exception, it
+            // names the child that raised so a capture can report that
+            // child's failing node rather than this host (hgraph#2259).
+            std::size_t                        evaluating_index_plus_one{0};
 
             static constexpr std::size_t npos = static_cast<std::size_t>(-1);
             std::size_t                  resume_index{npos};
@@ -594,7 +599,10 @@ namespace hgraph
                 auto       child       = entry->graph.view();
                 const bool resume_this = resuming && index == storage.resume_index;
                 if (child.next_scheduled_time() <= evaluation_time || resume_this) {
-                    if (!child.evaluate(evaluation_time)) {
+                    storage.evaluating_index_plus_one = index + 1;
+                    const bool completed = child.evaluate(evaluation_time);
+                    storage.evaluating_index_plus_one = 0;
+                    if (!completed) {
                         storage.resume_index = index;
                         return false;
                     }
@@ -1028,6 +1036,15 @@ namespace hgraph
 
     std::size_t TslMapNodeView::child_slot_block_count() const noexcept {
         return MemoryUtils::cast<TslMapNodeStorage>(storage_)->entries.block_count();
+    }
+
+    GraphView TslMapNodeView::failed_child_graph() const {
+        const auto &storage = *MemoryUtils::cast<TslMapNodeStorage>(storage_);
+        if (storage.evaluating_index_plus_one == 0) { return {}; }
+        const auto *entry = storage.entries.entry_at(storage.evaluating_index_plus_one - 1);
+        return entry != nullptr && entry->graph.has_value()
+                   ? runtime_detail::failed_child_of(view_, entry->graph.view())
+                   : GraphView{};
     }
 
     bool TslMapNodeView::child_graphs_use_in_place_storage() const noexcept {

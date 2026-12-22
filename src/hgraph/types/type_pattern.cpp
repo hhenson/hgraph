@@ -276,7 +276,20 @@ namespace hgraph
                 // A projection need not be invertible (an atomic payload can
                 // also be an ordinary composite). A bound source determines
                 // its value directly without inventing another source shape.
-                if (const auto *bound_source = ts_pattern_resolve(*pattern.projected, map)) {
+                // Matching only compares it, so it is resolved in a
+                // registration probe: no name is published, and a source the
+                // registry refuses does not match (hgraph#2251).
+                const TSValueTypeMetaData *bound_source = nullptr;
+                try
+                {
+                    auto &registry = TypeRegistry::instance();
+                    bound_source   = registry.probe([&] { return ts_pattern_resolve(*pattern.projected, map); });
+                }
+                catch (const std::invalid_argument &)
+                {
+                    return false;
+                }
+                if (bound_source != nullptr) {
                     return pattern.project_value(bound_source) == concrete &&
                            output_ts_pattern_match(*pattern.projected, bound_source, map);
                 }

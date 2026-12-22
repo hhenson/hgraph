@@ -2,6 +2,7 @@
 
 #include <hgraph/runtime/nested_bindings.h>
 #include <hgraph/runtime/node_error.h>
+#include <hgraph/runtime/raising_node.h>
 #include <hgraph/runtime/canonical_error.h>
 #include <hgraph/types/metadata/ts_value_type_meta_data.h>
 #include <hgraph/types/time_series/ts_output/bundle_view.h>
@@ -74,7 +75,7 @@ namespace hgraph
                 [&](const char *) { active = std::current_exception(); });
             if (active) {
                 const auto *schema = view.schema();
-                const auto failed = nested.child_graph().failed_node();
+                const auto failed = raising_node(nested.child_graph().failed_node(), evaluation_time);
                 const bool canonical = schema && schema->error_capture.canonical_errors;
                 struct ObservedFailure {
                     std::string message;

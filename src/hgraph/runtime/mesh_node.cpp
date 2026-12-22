@@ -17,6 +17,7 @@
 
 #include "mapped_child_bindings.h"
 #include "mapped_key_source.h"
+#include "failed_child_graph.h"
 
 #include <ankerl/unordered_dense.h>
 
@@ -202,6 +203,10 @@ struct MeshNodeStorage final : SlotObserver {
   // The instance whose child graph is currently being evaluated; a
   // mesh_subscribe inside it reads this as its "my_key" (the requester).
   ValuePtr current_eval_key{};
+  // The slot of the instance being evaluated. Still set after an exception,
+  // it names the instance that raised so a capture can report that child's
+  // failing node rather than the mesh (hgraph#2259).
+  std::size_t evaluating_slot_plus_one{0};
   DateTime retirement_time{MIN_DT};
   FirstExceptionRecorder removal_exceptions{};
 
@@ -1295,7 +1300,10 @@ bool mesh_evaluate_impl(const void *, const NodeView &view,
           [&storage]() noexcept { storage.current_eval_key = {}; });
       entry->paused = false;
       storage.pause_dependency_slot = KeySlotStore::npos;
-      if (child.evaluate(evaluation_time)) {
+      storage.evaluating_slot_plus_one = ranked.second + 1;
+      const bool completed = child.evaluate(evaluation_time);
+      storage.evaluating_slot_plus_one = 0;
+      if (completed) {
         entry->settled_time = evaluation_time;
         // Settled instances are skipped for the rest of the cycle, so stop
         // offering them: every later pass re-sorted and re-visited them.
@@ -2145,6 +2153,15 @@ const NodeView &MeshNodeView::node() const noexcept { return view_; }
 
 std::size_t MeshNodeView::active_count() const noexcept {
   return MemoryUtils::cast<MeshNodeStorage>(storage_)->active_count();
+}
+
+GraphView MeshNodeView::failed_child_graph() const {
+  const auto &storage = *MemoryUtils::cast<MeshNodeStorage>(storage_);
+  if (storage.evaluating_slot_plus_one == 0) { return {}; }
+  const auto *entry = storage.entries.entry_at(storage.evaluating_slot_plus_one - 1);
+  return entry != nullptr && entry->graph.has_value()
+             ? runtime_detail::failed_child_of(view_, entry->graph.view())
+             : GraphView{};
 }
 
 std::size_t MeshNodeView::child_graph_count() const noexcept {

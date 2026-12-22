@@ -340,23 +340,26 @@ candidate is only being matched:
   accept the source the generated resolver would build. A source that
   interns no name, such as a variable another input binds, is resolved
   (structure only). A named source keeps its named identity without
-  publishing its name (``ts_pattern_probe``, ``TypeRegistry::tsb_prototype``).
-  A name already registered with exactly the probed fields answers with
-  that schema. A fresh name answers with an unpublished named prototype:
-  ``is_named_tsb()`` holds and ``bundle_name()`` is the name, but
-  ``named_tsb`` and later registrations never see it. A provider that
+  publishing its name: ``ts_pattern_probe`` runs ``tsb`` inside a
+  registration probe (``TypeRegistry::probe``, *Registration probes* in the
+  schema overview). A name already registered with exactly the probed
+  fields answers with that schema. A fresh name answers with a staged named
+  ``TSB``: ``is_named_tsb()`` holds and ``bundle_name()`` is the name, but
+  ``named_tsb`` and later registrations never see it. A name the registry
+  refuses (registered with other fields, or a value ``Bundle`` of other
+  fields) makes the candidate step aside (hgraph#2251). A provider that
   accepts only named, or only structural, sources therefore decides as it
   will at wiring, for a fresh or a registered name. A projection that only
   projects ``TS`` sources leaves the origin without an argument for a
   ``TSS<Int>`` port, so that candidate steps aside, whether its source is a
   variable or a named ``TSB<"Source", Field<"a", U>>``, fresh or registered.
-  As ``tsb`` does, a prototype pairs the named ``TSB`` with a named value
+  As ``tsb`` does, a staged ``TSB`` pairs the named ``TSB`` with a named value
   ``Bundle``: the ``Bundle`` registered under the name with these fields
-  when one exists at the time of the probe, otherwise an unpublished named
-  ``Bundle`` prototype (``TypeRegistry::bundle_prototype``). A provider that
+  when one exists at the time of the probe, otherwise the named ``Bundle``
+  the same probe stages. A provider that
   compares the two identities, or accepts only a structural value ``Bundle``,
   decides as it will at wiring. A ``Bundle`` registered after an earlier
-  probe is the next probe's value schema, and a prototype is keyed by the
+  probe is the next probe's value schema, and a staged ``TSB`` is keyed by the
   requested name too, so probing one name of an aliased ``Bundle`` does not
   change what another name answers. A probe therefore changes no later
   selection. It also leaves ``bundle_hierarchy_generation`` alone, so it
@@ -391,12 +394,71 @@ candidate is only being matched:
   ``PairBox[Int]`` and ``PairBox[Float]``, while two ``PairBox<X>`` inputs must
   agree on ``X``.
 
-Matching does not predict whether the wiring can *intern* the names of a target
-that interns names. ``TypeRegistry`` refuses a name already registered with
-another schema, and the generated wiring resolves a fixed input's target the
-same way for a port as for a scalar (``wiring_input_ref``). Predicting that
-belongs to one registry-owned, non-publishing probe shared by matching and
-wiring, not to a copy of the registry's rules in the matcher (hgraph#2251).
+**Registering an input's target (hgraph#2251).** The checks above decide
+whether a value fits a target; they do not decide whether the registry will
+*intern* the target's names. ``TypeRegistry`` refuses a name already
+registered with another schema, and the generated wiring resolves a fixed
+input's target the same way for a port as for a scalar (``wiring_input_ref``),
+so a candidate could win and then throw while wiring instead of stepping aside
+for a wider overload. Matching therefore asks the registry, not a copy of its
+rules. The native reflectors record, on each input ``ParamPattern``, the
+resolver its generated wiring uses (``target_resolver``,
+``ts_resolver<Schema>::resolve``):
+
+- a static node's fixed input, for a supplied port or scalar;
+- each argument of an ``Args<>`` node pack, at the element schema;
+- a graph ``Port<S>`` or ``NamedPort`` with a declared schema
+  (``make_graph_port_arg``);
+- a graph ``VarIn`` with a concrete schema, for a tail scalar only
+  (``target_resolved_for_ports`` is false: a tail port binds as supplied).
+
+A target the wiring resolves that no supplied argument maps to is recorded
+on the candidate instead (``OperatorImpl::bound_target_resolvers``): a static
+node's whole pack schema, ``Args<>`` (also with no tail arguments) or a typed
+or untyped ``Kwargs<>`` (also ``KeywordOnly``, whose pack has no
+``ParamPattern``), and each context input.
+
+Once the candidate's bindings are complete, after the default resolvers and
+deferred type arguments and before the auto-const checks and the ``requires``
+predicate, ``input_targets_intern`` runs those resolvers, per-argument in
+argument order and then the candidate's, inside one registration probe
+(``TypeRegistry::probe``). Where the wiring binds a source to the target
+(``adapt_source_for_input``: a supplied port, the pack aggregate, a context
+input) the probe dereferences the target too, as that does, so a refused
+``<name>_deref`` of a ``REF``-bearing target also makes the candidate step
+aside. An untyped ``Kwargs<>`` target that needs the supplied keywords to
+resolve is unbound at matching and left to the wiring. The registry applies
+the rules it applies at wiring and stages, rather than publishes, every name
+it would intern, so a later input sees an earlier input's names as it would
+at wiring. A refusal (``std::invalid_argument``) makes the candidate step
+aside, reported as ``input N target cannot be registered``. Any other failure
+(an unbound variable, a registration the probe cannot stage) is not a
+refusal and leaves the decision to the wiring, as before. The cases this
+covers include a named ``TSB`` input whose name is registered with other
+fields (a ``REF`` field, say) or as a value ``Bundle`` of other fields; a
+nested named ``TSB``, directly or through an ``UnNamedTSB`` wrapper, whose
+outer value ``Bundle`` has other fields; a generic nominal input whose
+instantiation is registered with other fields or without its generic
+arguments, in a namespace or the empty one; and a projected nominal input
+whose ordinary origin is registered with other fields. A compatible
+registration and a free name still select the narrow candidate.
+
+Because a probe publishes nothing, a candidate that loses (to its
+``requires`` predicate, a later input, or a better-ranked overload) leaves
+every name its *input targets* would have interned free, nested and
+projected names included. The same holds for two other places matching
+resolves a declared input pattern only to compare it: the port adaptation
+rank (``input_adaptation_rank``), which also dereferences and compares the
+target inside its probe, so a ``REF``-bearing target's ``<name>_deref`` stays
+free, and a bound schema-projection source in ``scalar_pattern_match``. Both
+resolve inside a probe; a refused target ranks nothing and a refused
+projection source does not match. A Python candidate has no recorded
+resolver: its wiring resolves its own targets.
+
+This covers inputs only. Matching still resolves a candidate's declared
+output (``materialise_pass``) and its deferred carriers
+(``materialise_deferred_carrier``) by publishing, so a losing candidate can
+still register the names in those; that is the open follow-up hgraph#2255.
 
 Leaves (``TS``, ``TSS``, ``TSW``, ``SIGNAL``) resolve to their structural
 schemas. Consequently a ``MutableList<T>`` or ``MutableSet<T>`` does not match an

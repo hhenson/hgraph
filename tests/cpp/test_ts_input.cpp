@@ -1299,6 +1299,31 @@ TEST_CASE("TSInput projected bundle snapshots own canonical storage and preserve
     REQUIRE_FALSE(delta_bundle.at("hole").has_value());
 }
 
+TEST_CASE("TSInput bundle value and delta text write <null> for an unset or unmodified field (#2244)")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *int_meta = registry.register_scalar<std::int32_t>("int32");
+    const auto *ts_int = registry.ts(int_meta);
+    const auto *root = registry.tsb("TSInputNullTextBundle", {{"a", ts_int}, {"b", ts_int}});
+    const auto annotation = TSEndpointSchema::non_peered(
+        root, {TSEndpointSchema::peered(ts_int), TSEndpointSchema::peered(ts_int)});
+
+    TSOutput output{*ts_int};
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*root, annotation)};
+    const auto t1 = MIN_ST + TimeDelta{45};
+    set_output(output, 1, t1);
+
+    auto root_view = input.view(nullptr, t1);
+    auto bundle = root_view.as_bundle();
+    bundle.field("a").bind_output(output.view(t1));
+
+    // Field "b" is never bound: the borrowed value and delta text name it <null>, not nothing.
+    REQUIRE(root_view.value().to_string() == "{'a': 1, 'b': <null>}");
+    REQUIRE(root_view.delta_value().to_string() == "{'a': 1, 'b': <null>}");
+}
+
 TEST_CASE("TSInput projected fixed-list and delta snapshots own canonical storage")
 {
     using namespace hgraph;

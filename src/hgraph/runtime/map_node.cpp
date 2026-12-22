@@ -4,6 +4,7 @@
 #include <hgraph/runtime/nested_graph_storage.h>
 #include <hgraph/runtime/node_checkpoint.h>
 #include <hgraph/runtime/node_error.h>
+#include <hgraph/runtime/raising_node.h>
 #include <hgraph/manifest/canonical.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/utils/slot_bitmap.h>
@@ -11,6 +12,7 @@
 #include <hgraph/util/scope.h>
 
 #include "deferred_composition.h"
+#include "failed_child_graph.h"
 #include "mapped_child_bindings.h"
 #include "mapped_key_source.h"
 #include "retired_map_generation.h"
@@ -171,6 +173,10 @@ namespace hgraph
             SlotBitmap              evaluation_candidates{};
             std::vector<std::size_t> evaluation_slots{};
             std::size_t              resume_position_plus_one{0};
+            // The child being evaluated. Still set after an exception, it
+            // names the child that raised so a capture can report that
+            // child's failing node rather than this host (hgraph#2259).
+            std::size_t              evaluating_slot_plus_one{0};
             // Priority queue of (when, slot) child schedules — a min-heap
             // popped for due slots each evaluation, fed by the nested
             // out-of-band hook and the evaluation loop's future schedules.
@@ -1189,7 +1195,12 @@ namespace hgraph
                                           MapNodeStorage &storage, DateTime evaluation_time,
                                           bool was_primed)
         {
-            storage.clear_evaluation_slots();
+            // A completed pass clears its candidates and a paused one resumes
+            // without preparing, so candidates left here belong to a pass an
+            // exception interrupted. Keep them: that pass drained their due
+            // queue entries, and a child it never reached has its later
+            // deadline only in the graph (hgraph#2252). A kept slot whose
+            // child is not due is only re-queued at its deadline.
             storage.evaluation_candidates.resize(storage.entries.slot_capacity());
             storage.resume_position_plus_one = 0;
 
@@ -1385,12 +1396,13 @@ namespace hgraph
                 const bool resume_this = resuming && position == start_position;
                 if (child.next_scheduled_time() <= evaluation_time || resume_this)
                 {
+                    storage.evaluating_slot_plus_one = slot + 1;
                     const bool completed = captures_errors
                                                ? fallback_on_exception(
                                                      true,
                                                      [&] { return child.evaluate(evaluation_time); },
                                                      [&](const char *error) {
-                                                         NodeView failed = child.failed_node();
+                                                         NodeView failed = raising_node(child.failed_node(), evaluation_time);
                                                          write_map_error(view, failed, entry->key.view(),
                                                                          evaluation_time, error);
                                                          // Rebuild the schedule, including nodes the failed scan did not reach.
@@ -1398,6 +1410,7 @@ namespace hgraph
                                                          child.as_nested().propagate_schedule();
                                                      })
                                                : child.evaluate(evaluation_time);
+                    storage.evaluating_slot_plus_one = 0;
                     if (!completed)
                     {
                         storage.resume_position_plus_one = position + 1;
@@ -2059,6 +2072,16 @@ namespace hgraph
     std::size_t MapNodeView::child_graph_count() const noexcept
     {
         return MemoryUtils::cast<MapNodeStorage>(storage_)->child_graph_count();
+    }
+
+    GraphView MapNodeView::failed_child_graph() const
+    {
+        const auto &storage = *MemoryUtils::cast<MapNodeStorage>(storage_);
+        if (storage.evaluating_slot_plus_one == 0) { return {}; }
+        const auto *entry = storage.entries.entry_at(storage.evaluating_slot_plus_one - 1);
+        return entry != nullptr && entry->graph.has_value()
+                   ? runtime_detail::failed_child_of(view_, entry->graph.view())
+                   : GraphView{};
     }
 
     bool MapNodeView::child_graphs_use_in_place_storage() const noexcept
