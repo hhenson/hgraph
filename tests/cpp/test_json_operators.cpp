@@ -717,8 +717,9 @@ TEST_CASE("json operators: a message a window refuses changes nothing")
                         Str{R"({"w": 3})"})),
         values<Str>(none, Str{"{n: -, w: [2]}"}, none, Str{"{n: -, w: [2, 3]}"}));
     // The same below a dictionary, where the parent does not hold the field yet.
+    using Keyed = TSD<Str, Fields>;
     CHECK_OUTPUT(
-        eval_node<GuardedHeldGraph<TSD<Str, Fields>>>(
+        eval_node<GuardedHeldGraph<Keyed>>(
             values<Str>(Str{R"({"a": {"n": 7}, "b": {"w": [1, 2, 3]}})"}, Str{R"({"b": {"n": 8}})"})),
         values<Str>(none, Str{R"({"b": {n: 8, w: []}})"}));
 
