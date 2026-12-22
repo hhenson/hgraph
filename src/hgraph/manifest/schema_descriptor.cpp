@@ -13,6 +13,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace hgraph::manifest
 {
@@ -94,6 +98,7 @@ namespace hgraph::manifest
         constexpr std::uint32_t k_tag_fixed_size = 7;
         constexpr std::uint32_t k_tag_fields = 8;
         constexpr std::uint32_t k_tag_nominal = 9;
+        constexpr std::uint32_t k_tag_described = 10;  // alone in its scope: a back-reference
 
         // Nominal (named-bundle) scope tags.
         constexpr std::uint32_t k_tag_namespace = 1;
@@ -125,35 +130,125 @@ namespace hgraph::manifest
             writer.tag(tag);
             writer.string_field(text == nullptr ? std::string_view{} : std::string_view{text});
         }
-    }  // namespace
 
-    void append_value_descriptor(CanonicalWriter &writer, const ValueTypeMetaData *meta)
-    {
-        CanonicalWriter scope;
-        if (meta == nullptr)
+        // Whether ``owner`` can be reached from the schemas it is built from.
+        bool refers_to_itself(const ValueTypeMetaData *owner)
         {
-            writer.scope(scope);  // empty scope = absent schema
-            return;
+            std::unordered_set<const ValueTypeMetaData *> seen;
+            std::vector<const ValueTypeMetaData *>        pending{owner};
+            while (!pending.empty())
+            {
+                const auto *meta = pending.back();
+                pending.pop_back();
+                const auto visit = [&](const ValueTypeMetaData *next) {
+                    if (next != nullptr && seen.insert(next).second) { pending.push_back(next); }
+                };
+                visit(meta->element_type);
+                visit(meta->key_type);
+                if (meta->value_kind() != ValueTypeKind::Atomic && meta->fields != nullptr)
+                {
+                    for (std::size_t i = 0; i < meta->field_count; ++i) { visit(meta->fields[i].type); }
+                }
+                if (meta->is_named_bundle() && meta->bundle_hierarchy != nullptr)
+                {
+                    for (const auto *argument : meta->bundle_hierarchy->generic_arguments) { visit(argument); }
+                }
+                if (seen.contains(owner)) { return true; }
+            }
+            return false;
         }
 
-        const auto kind = meta->value_kind();
-        scope.tag(k_tag_kind);
-        scope.varint(static_cast<std::uint64_t>(kind));
-        scope.tag(k_tag_flags);
-        scope.varint(descriptor_flags(meta->flags));
-
-        if (kind == ValueTypeKind::Atomic)
+        // The self-referring ``Owned`` schemas one descriptor has written, by
+        // their order in it. Every recursive edge is an ``Owned`` schema
+        // (``TypeRegistry::recursive_bundles``), so writing each of these once
+        // ends the walk, and a schema without one keeps its bytes.
+        class DescribedOwners
         {
-            const auto atomic = wire_atomic_for(meta);
-            scope.tag(k_tag_atomic);
-            scope.varint(static_cast<std::uint64_t>(atomic));
-            if (atomic == WireAtomic::Unknown)
+          public:
+            // The position ``meta`` was written at, or nothing on its first visit.
+            [[nodiscard]] std::optional<std::size_t> written(const ValueTypeMetaData *meta)
             {
-                // Registered (extension/python) scalar: nominal identity by
-                // registered name, following the named-bundle rule.
-                append_string(scope, k_tag_atomic_name, meta->header.label);
+                if (!meta->is_owned()) { return std::nullopt; }
+                if (const auto found = positions_.find(meta); found != positions_.end()) { return found->second; }
+                const bool recursive = refers_to_itself(meta);
+                positions_.emplace(meta, recursive ? std::optional{count_++} : std::nullopt);
+                return std::nullopt;
             }
-            if (has_flag(meta->flags, ValueTypeFlags::Enum) && meta->fields != nullptr)
+
+          private:
+            std::unordered_map<const ValueTypeMetaData *, std::optional<std::size_t>> positions_{};
+            std::size_t                                                               count_{0};
+        };
+
+        void append_value(CanonicalWriter &writer, const ValueTypeMetaData *meta, DescribedOwners &described)
+        {
+            CanonicalWriter scope;
+            if (meta == nullptr)
+            {
+                writer.scope(scope);  // empty scope = absent schema
+                return;
+            }
+            if (const auto position = described.written(meta))
+            {
+                scope.tag(k_tag_described);
+                scope.varint(*position);
+                writer.scope(scope);
+                return;
+            }
+
+            const auto kind = meta->value_kind();
+            scope.tag(k_tag_kind);
+            scope.varint(static_cast<std::uint64_t>(kind));
+            scope.tag(k_tag_flags);
+            scope.varint(descriptor_flags(meta->flags));
+
+            if (kind == ValueTypeKind::Atomic)
+            {
+                const auto atomic = wire_atomic_for(meta);
+                scope.tag(k_tag_atomic);
+                scope.varint(static_cast<std::uint64_t>(atomic));
+                if (atomic == WireAtomic::Unknown)
+                {
+                    // Registered (extension/python) scalar: nominal identity by
+                    // registered name, following the named-bundle rule.
+                    append_string(scope, k_tag_atomic_name, meta->header.label);
+                }
+                if (has_flag(meta->flags, ValueTypeFlags::Enum) && meta->fields != nullptr)
+                {
+                    scope.tag(k_tag_fields);
+                    scope.varint(meta->field_count);
+                    for (std::size_t i = 0; i < meta->field_count; ++i)
+                    {
+                        const auto &field = meta->fields[i];
+                        CanonicalWriter field_scope;
+                        append_string(field_scope, k_tag_field_name, field.name);
+                        field_scope.tag(k_tag_field_enum_value);
+                        field_scope.svarint(field.enum_value);
+                        scope.scope(field_scope);
+                    }
+                }
+            }
+
+            if (meta->element_type != nullptr)
+            {
+                scope.tag(k_tag_element);
+                append_value(scope, meta->element_type, described);
+            }
+            if (meta->key_type != nullptr)
+            {
+                scope.tag(k_tag_key);
+                append_value(scope, meta->key_type, described);
+            }
+            // A typed frame has no fixed size, and its descriptor writes one of
+            // zero: while ``Frame`` shared ``FixedEmpty``'s bit a frame read here
+            // as a fixed empty List, and stored descriptors hold that. See
+            // ``descriptor_flags``.
+            if (meta->is_fixed_size() || has_flag(meta->flags, ValueTypeFlags::Frame))
+            {
+                scope.tag(k_tag_fixed_size);
+                scope.varint(meta->fixed_size);
+            }
+            if (kind != ValueTypeKind::Atomic && meta->fields != nullptr && meta->field_count != 0)
             {
                 scope.tag(k_tag_fields);
                 scope.varint(meta->field_count);
@@ -161,80 +256,52 @@ namespace hgraph::manifest
                 {
                     const auto &field = meta->fields[i];
                     CanonicalWriter field_scope;
-                    append_string(field_scope, k_tag_field_name, field.name);
-                    field_scope.tag(k_tag_field_enum_value);
-                    field_scope.svarint(field.enum_value);
+                    if (field.name != nullptr)
+                    {
+                        append_string(field_scope, k_tag_field_name, field.name);
+                    }
+                    field_scope.tag(k_tag_field_type);
+                    append_value(field_scope, field.type, described);
                     scope.scope(field_scope);
                 }
             }
-        }
-
-        if (meta->element_type != nullptr)
-        {
-            scope.tag(k_tag_element);
-            append_value_descriptor(scope, meta->element_type);
-        }
-        if (meta->key_type != nullptr)
-        {
-            scope.tag(k_tag_key);
-            append_value_descriptor(scope, meta->key_type);
-        }
-        // A typed frame has no fixed size, and its descriptor writes one of
-        // zero: while ``Frame`` shared ``FixedEmpty``'s bit a frame read here
-        // as a fixed empty List, and stored descriptors hold that. See
-        // ``descriptor_flags``.
-        if (meta->is_fixed_size() || has_flag(meta->flags, ValueTypeFlags::Frame))
-        {
-            scope.tag(k_tag_fixed_size);
-            scope.varint(meta->fixed_size);
-        }
-        if (kind != ValueTypeKind::Atomic && meta->fields != nullptr && meta->field_count != 0)
-        {
-            scope.tag(k_tag_fields);
-            scope.varint(meta->field_count);
-            for (std::size_t i = 0; i < meta->field_count; ++i)
+            if (meta->is_named_bundle() && meta->bundle_hierarchy != nullptr)
             {
-                const auto &field = meta->fields[i];
-                CanonicalWriter field_scope;
-                if (field.name != nullptr)
+                const auto &nominal = *meta->bundle_hierarchy;
+                CanonicalWriter nominal_scope;
+                append_string(nominal_scope, k_tag_namespace, nominal.namespace_name);
+                append_string(nominal_scope, k_tag_local_name, nominal.local_name);
+                if (!nominal.generic_arguments.empty())
                 {
-                    append_string(field_scope, k_tag_field_name, field.name);
+                    nominal_scope.tag(k_tag_generic_arguments);
+                    nominal_scope.varint(nominal.generic_arguments.size());
+                    for (const auto *argument : nominal.generic_arguments)
+                    {
+                        append_value(nominal_scope, argument, described);
+                    }
                 }
-                field_scope.tag(k_tag_field_type);
-                append_value_descriptor(field_scope, field.type);
-                scope.scope(field_scope);
-            }
-        }
-        if (meta->is_named_bundle() && meta->bundle_hierarchy != nullptr)
-        {
-            const auto &nominal = *meta->bundle_hierarchy;
-            CanonicalWriter nominal_scope;
-            append_string(nominal_scope, k_tag_namespace, nominal.namespace_name);
-            append_string(nominal_scope, k_tag_local_name, nominal.local_name);
-            if (!nominal.generic_arguments.empty())
-            {
-                nominal_scope.tag(k_tag_generic_arguments);
-                nominal_scope.varint(nominal.generic_arguments.size());
-                for (const auto *argument : nominal.generic_arguments)
+                if (nominal.is_abstract)
                 {
-                    append_value_descriptor(nominal_scope, argument);
+                    nominal_scope.tag(k_tag_abstract);
+                    nominal_scope.varint(1);
                 }
+                append_string(nominal_scope, k_tag_discriminator, nominal.discriminator);
+                if (nominal.discriminator_value != nullptr)
+                {
+                    append_string(nominal_scope, k_tag_discriminator_value, nominal.discriminator_value);
+                }
+                scope.tag(k_tag_nominal);
+                scope.scope(nominal_scope);
             }
-            if (nominal.is_abstract)
-            {
-                nominal_scope.tag(k_tag_abstract);
-                nominal_scope.varint(1);
-            }
-            append_string(nominal_scope, k_tag_discriminator, nominal.discriminator);
-            if (nominal.discriminator_value != nullptr)
-            {
-                append_string(nominal_scope, k_tag_discriminator_value, nominal.discriminator_value);
-            }
-            scope.tag(k_tag_nominal);
-            scope.scope(nominal_scope);
-        }
 
-        writer.scope(scope);
+            writer.scope(scope);
+        }
+    }  // namespace
+
+    void append_value_descriptor(CanonicalWriter &writer, const ValueTypeMetaData *meta)
+    {
+        DescribedOwners described;
+        append_value(writer, meta, described);
     }
 
     void append_ts_descriptor(CanonicalWriter &writer, const TSValueTypeMetaData *meta)
@@ -341,63 +408,75 @@ namespace hgraph::manifest
         return writer.take();
     }
 
+    namespace
+    {
+        bool scalar_encodable(const ValueTypeMetaData *meta, std::string *reason,
+                              std::unordered_set<const ValueTypeMetaData *> &visited)
+        {
+            if (meta == nullptr)
+            {
+                if (reason != nullptr) { *reason = "value has no schema"; }
+                return false;
+            }
+            // An ``Owned`` schema already being checked adds nothing of its own.
+            if (meta->is_owned() && !visited.insert(meta).second) { return true; }
+            const auto kind = meta->try_value_kind();
+            if (!kind.has_value())
+            {
+                if (reason != nullptr) { *reason = "value kind is not a manifest value kind"; }
+                return false;
+            }
+            switch (*kind)
+            {
+            case ValueTypeKind::Atomic: {
+                if (has_flag(meta->flags, ValueTypeFlags::Enum)) { return true; }
+                if (wire_atomic_for(meta) != WireAtomic::Unknown) { return true; }
+                // Wired callables encode as registered identity; anonymous ones
+                // are refused per VALUE at encode time (the schema alone cannot
+                // tell).
+                if (meta == scalar_descriptor<WiredFn>::value_meta()) { return true; }
+                if (reason != nullptr)
+                {
+                    *reason = fmt::format(
+                        "scalar type '{}' has no canonical manifest encoding",
+                        meta->name());
+                }
+                return false;
+            }
+            case ValueTypeKind::Tuple:
+            case ValueTypeKind::Bundle: {
+                for (std::size_t i = 0; i < meta->field_count; ++i)
+                {
+                    if (!scalar_encodable(meta->fields[i].type, reason, visited)) { return false; }
+                }
+                return true;
+            }
+            case ValueTypeKind::List:
+            case ValueTypeKind::Set:
+            case ValueTypeKind::Optional:  // as its payload is (RFC 0050)
+                return scalar_encodable(meta->element_type, reason, visited);
+            case ValueTypeKind::Map:
+                return scalar_encodable(meta->key_type, reason, visited) &&
+                       scalar_encodable(meta->element_type, reason, visited);
+            case ValueTypeKind::CyclicBuffer:
+            case ValueTypeKind::Queue:
+            case ValueTypeKind::Any:
+                if (reason != nullptr)
+                {
+                    *reason = fmt::format(
+                        "value kind of '{}' has no canonical manifest encoding (runtime container)",
+                        meta->name());
+                }
+                return false;
+            }
+            return false;
+        }
+    }  // namespace
+
     bool manifest_scalar_encodable(const ValueTypeMetaData *meta, std::string *reason)
     {
-        if (meta == nullptr)
-        {
-            if (reason != nullptr) { *reason = "value has no schema"; }
-            return false;
-        }
-        const auto kind = meta->try_value_kind();
-        if (!kind.has_value())
-        {
-            if (reason != nullptr) { *reason = "value kind is not a manifest value kind"; }
-            return false;
-        }
-        switch (*kind)
-        {
-        case ValueTypeKind::Atomic: {
-            if (has_flag(meta->flags, ValueTypeFlags::Enum)) { return true; }
-            if (wire_atomic_for(meta) != WireAtomic::Unknown) { return true; }
-            // Wired callables encode as registered identity; anonymous ones
-            // are refused per VALUE at encode time (the schema alone cannot
-            // tell).
-            if (meta == scalar_descriptor<WiredFn>::value_meta()) { return true; }
-            if (reason != nullptr)
-            {
-                *reason = fmt::format(
-                    "scalar type '{}' has no canonical manifest encoding",
-                    meta->name());
-            }
-            return false;
-        }
-        case ValueTypeKind::Tuple:
-        case ValueTypeKind::Bundle: {
-            for (std::size_t i = 0; i < meta->field_count; ++i)
-            {
-                if (!manifest_scalar_encodable(meta->fields[i].type, reason)) { return false; }
-            }
-            return true;
-        }
-        case ValueTypeKind::List:
-        case ValueTypeKind::Set:
-        case ValueTypeKind::Optional:  // as its payload is (RFC 0050)
-            return manifest_scalar_encodable(meta->element_type, reason);
-        case ValueTypeKind::Map:
-            return manifest_scalar_encodable(meta->key_type, reason) &&
-                   manifest_scalar_encodable(meta->element_type, reason);
-        case ValueTypeKind::CyclicBuffer:
-        case ValueTypeKind::Queue:
-        case ValueTypeKind::Any:
-            if (reason != nullptr)
-            {
-                *reason = fmt::format(
-                    "value kind of '{}' has no canonical manifest encoding (runtime container)",
-                    meta->name());
-            }
-            return false;
-        }
-        return false;
+        std::unordered_set<const ValueTypeMetaData *> visited;
+        return scalar_encodable(meta, reason, visited);
     }
 
     namespace

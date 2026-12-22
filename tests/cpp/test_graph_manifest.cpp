@@ -1,4 +1,9 @@
+#include <hgraph/lib/std/component.h>
 #include <hgraph/lib/std/std_operators.h>
+#include <hgraph/lib/testing/check_output.h>
+#include <hgraph/lib/testing/eval_node.h>
+#include <hgraph/runtime/component_checkpoint.h>
+#include <hgraph/types/value/value_builder.h>
 #include <hgraph/manifest/canonical.h>
 #include <hgraph/manifest/graph_manifest.h>
 #include <hgraph/manifest/schema_descriptor.h>
@@ -446,6 +451,203 @@ TEST_CASE("manifest: a typed Frame and a fixed empty List keep the descriptors s
           ((1u << 14) | static_cast<std::uint32_t>(ValueTypeFlags::Hashable)));
     CHECK(manifest::descriptor_flags(ValueTypeFlags::FixedEmpty) == (1u << 14));
     CHECK(manifest::descriptor_flags(ValueTypeFlags::Hashable) == static_cast<std::uint32_t>(ValueTypeFlags::Hashable));
+}
+
+TEST_CASE("manifest: a recursive bundle has a finite descriptor that tells recursive shapes apart (hgraph#2362)",
+          "[manifest]")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.value_type("int");
+    const auto *text = registry.value_type("str");
+    REQUIRE(integer != nullptr);
+    REQUIRE(text != nullptr);
+
+    const auto *node = registry.recursive_bundle("tests.recursive_descriptor", "Node",
+                                                 {{"value", integer}, {"next", nullptr}});
+    const auto descriptor = manifest::value_descriptor(node);
+    CHECK(descriptor == manifest::value_descriptor(node));
+    CHECK(descriptor != manifest::value_descriptor(registry.owned(node)));
+
+    // A mutually recursive pair, from either end; ``Tail`` differs from
+    // ``Head`` in its name and in the type of one field.
+    const auto pair = [&](const char *head, const char *tail, const ValueTypeMetaData *tail_value) {
+        std::vector<RecursiveBundleDefinition> batch(2);
+        batch[0].bundle_namespace = batch[1].bundle_namespace = "tests.recursive_descriptor";
+        batch[0].local_name = head;
+        batch[0].fields = {{.name = "value", .type = integer}, {.name = "peer", .owned_target = 1}};
+        batch[1].local_name = tail;
+        batch[1].fields = {{.name = "value", .type = tail_value}, {.name = "peer", .owned_target = 0}};
+        return registry.recursive_bundles(batch);
+    };
+    const auto ends = pair("Head", "Tail", text);
+    CHECK(manifest::value_descriptor(ends[0]) != manifest::value_descriptor(ends[1]));
+
+    // Two shapes that differ only in which member one repeated edge owns. The
+    // namespaces have one length, so naming them alike leaves that edge.
+    const auto edges = [&](std::string bundle_namespace, std::size_t last_target) {
+        std::vector<RecursiveBundleDefinition> batch(2);
+        batch[0].bundle_namespace = batch[1].bundle_namespace = bundle_namespace;
+        batch[0].local_name = "Left";
+        batch[0].fields = {{.name = "a", .owned_target = 0}, {.name = "b", .owned_target = 1},
+                           {.name = "c", .owned_target = last_target}};
+        batch[1].local_name = "Right";
+        batch[1].fields = {{.name = "a", .owned_target = 0}};
+        const auto bytes = manifest::value_descriptor(registry.recursive_bundles(batch)[0]);
+        std::string result{reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+        for (auto at = result.find(bundle_namespace); at != std::string::npos; at = result.find(bundle_namespace))
+        {
+            result.replace(at, bundle_namespace.size(), bundle_namespace.size(), '*');
+        }
+        return result;
+    };
+    const auto first = edges("tests.recursive_edges_1", 0);
+    CHECK(first == edges("tests.recursive_edges_2", 0));
+    CHECK(first != edges("tests.recursive_edges_3", 1));
+}
+
+TEST_CASE("manifest: densely recursive bundles have a descriptor linear in their edges (hgraph#2362)", "[manifest]")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    // Every member owns every member. Writing a member again on each path
+    // that reaches it would be factorial in the batch.
+    const auto bytes = [&](std::size_t count, const std::string &prefix) {
+        std::vector<RecursiveBundleDefinition> batch(count);
+        for (std::size_t member = 0; member < count; ++member)
+        {
+            batch[member].bundle_namespace = "tests.dense_descriptor";
+            batch[member].local_name = prefix + std::to_string(member);
+            for (std::size_t target = 0; target < count; ++target)
+            {
+                batch[member].fields.push_back({.name = "f" + std::to_string(target), .owned_target = target});
+            }
+        }
+        return manifest::value_descriptor(registry.recursive_bundles(batch).front()).size();
+    };
+    const auto ten = bytes(10, "A"), twenty = bytes(20, "B");
+    CHECK(twenty < ten * 5);
+}
+
+TEST_CASE("manifest: a recursive bundle is described inside a TSD (hgraph#2362)", "[manifest]")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.value_type("int");
+    REQUIRE(integer != nullptr);
+    const auto *node = registry.recursive_bundle("tests.recursive_dict", "Node", {{"value", integer}, {"next", nullptr}});
+    const auto *other = registry.recursive_bundle("tests.recursive_dict", "Other", {{"value", integer}, {"next", nullptr}});
+    const auto *dict = registry.tsd(integer, registry.ts(node));
+    CHECK(manifest::ts_descriptor(dict) == manifest::ts_descriptor(dict));
+    CHECK(manifest::ts_descriptor(dict) != manifest::ts_descriptor(registry.tsd(integer, registry.ts(other))));
+    std::string reason;
+    CHECK(manifest::manifest_scalar_encodable(node, &reason));
+}
+
+namespace
+{
+    const ValueTypeMetaData *recursive_checkpoint_node()
+    {
+        auto &registry = TypeRegistry::instance();
+        const auto *node = registry.value_type("tests.recursive_checkpoint::Node");
+        return node != nullptr ? node
+                               : registry.recursive_bundle("tests.recursive_checkpoint", "Node",
+                                                           {{"value", registry.value_type("int")}, {"next", nullptr}});
+    }
+
+    // Ticks a two-level value once, for the input ``1``; only a restored output
+    // can supply it afterwards.
+    struct RecursiveSource
+    {
+        static constexpr auto name = "manifest_recursive_source";
+        static void resolve_default_types(ResolutionMap &resolution)
+        {
+            if (resolution.find_ts("O") != nullptr) { return; }
+            resolution.bind_ts("O", TypeRegistry::instance().ts(recursive_checkpoint_node()));
+        }
+        static void eval(In<"ts", TS<Int>> ts, Out<TsVar<"O">> out)
+        {
+            if (ts.value() != 1) { return; }
+            const auto type = ValuePlanFactory::instance().type_for(recursive_checkpoint_node());
+            BundleBuilder inner{type};
+            inner.set("value", Value{Int{7}});
+            BundleBuilder outer{type};
+            outer.set("value", Value{Int{1}});
+            outer.set("next", inner.build());
+            const auto value = outer.build();
+            out.apply(value.view());
+        }
+    };
+
+    struct RecursiveHolder
+    {
+        static constexpr auto name = "manifest_recursive_holder";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> ts)
+        {
+            const auto *str = TypeRegistry::instance().value_type("str");
+            auto held = wire<RecursiveSource>(w, ts);
+            auto next = call_operator(w, "getattr_",
+                                      {ts_arg(held.erased()), scalar_arg(Value{Str{"next"}}, str)}, true);
+            auto value = call_operator(w, "getattr_",
+                                       {ts_arg(next.output.erased()), scalar_arg(Value{Str{"value"}}, str)}, true);
+            return call_operator(w, "add_", {ts_arg(ts.erased()), ts_arg(value.output.erased())}, true)
+                .output.as<TS<Int>>();
+        }
+    };
+
+    struct RecursiveHolderComponent
+    {
+        static constexpr auto name = "manifest_recursive_holder_component";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> ts)
+        {
+            return stdlib::component<RecursiveHolder>(w, "recursive_strategy", ts);
+        }
+    };
+}  // namespace
+
+TEST_CASE("manifest: a component holding a recursive bundle recovers from its checkpoint (hgraph#2362)", "[manifest]")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    GlobalContext context;
+    std::optional<ComponentCheckpoint> image;
+    configure_component_recovery(context.state().view(), ComponentRecoveryConfig{
+        .component_id = "recursive_strategy",
+        .load = [&image] { return image; },
+        .commit = [&image](const ComponentCheckpoint &completed) { image = completed; }});
+    CHECK_OUTPUT(eval_node_with_options<RecursiveHolderComponent>({.start_time = MIN_ST, .end_time = MIN_ST + MIN_TD},
+                                                                  values<Int>(1)),
+                 values<Int>(8));
+    REQUIRE(image.has_value());
+    CHECK_OUTPUT(eval_node_with_options<RecursiveHolderComponent>(
+                     {.start_time = MIN_ST + MIN_TD, .end_time = MIN_ST + 3 * MIN_TD}, values<Int>(none, 3)),
+                 values<Int>(none, 10));
+}
+
+TEST_CASE("manifest: an owned schema that is not recursive is written in full each time it appears (hgraph#2362)",
+          "[manifest]")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.value_type("int");
+    REQUIRE(integer != nullptr);
+    // These are the bytes written before recursive schemas had a descriptor.
+    const auto *owned = registry.owned(registry.bundle("tests.repeated_owned", "Leaf", {{"id", integer}}, {}, true));
+    std::string hex;
+    for (const std::byte b : manifest::value_descriptor(registry.un_named_bundle({{"a", owned}, {"b", owned}})))
+    {
+        static constexpr char digits[] = "0123456789abcdef";
+        hex.push_back(digits[std::to_integer<unsigned>(b) >> 4]);
+        hex.push_back(digits[std::to_integer<unsigned>(b) & 0xf]);
+    }
+    CHECK(hex ==
+          "f00101020238080274010161036f010202b81005590102027f08010c0102696403060100027f03020944011474657374"
+          "732e72657065617465645f6f776e656402044c656166040105085f5f747970655f5f061a74657374732e726570656174"
+          "65645f6f776e65643a3a4c65616608010c0102696403060100027f030274010162036f010202b81005590102027f0801"
+          "0c0102696403060100027f03020944011474657374732e72657065617465645f6f776e656402044c656166040105085f"
+          "5f747970655f5f061a74657374732e72657065617465645f6f776e65643a3a4c65616608010c0102696403060100027f"
+          "0302");
 }
 
 TEST_CASE("manifest: RFC 0022 v1 descriptors preserve storage-category bytes and exact restore checks", "[manifest]")
