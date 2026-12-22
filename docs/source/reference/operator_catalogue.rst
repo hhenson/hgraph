@@ -4395,7 +4395,7 @@ Accepted native overloads
 ``merge``
 ---------
 
-Forward the first input modified in each evaluation cycle. Input order is the tie-breaker when several streams tick together. For keyed dictionaries, distinct keys from all ticking inputs are combined; the leftmost input wins a same-key conflict. When a source disappears without another valid source ticking, select the most recently modified original source still valid, breaking ties by input order. An equal fallback value does not tick; explicit equal writes do.
+Forward the first input modified in each evaluation cycle. Input order is the tie-breaker when several streams tick together. For keyed dictionaries, distinct keys from all ticking inputs are combined; the leftmost input wins a same-key conflict. Bundles select per field and fixed lists per position in the same way. Sets publish the union of the inputs instead: a member leaves when no input holds it, and the set is empty, not invalid, when the last valid input goes away. To switch between sets, select one with ``switch_`` or ``if_then_else``. When a source disappears without another valid source ticking, select the most recently modified original source still valid, breaking ties by input order. An equal fallback value does not tick; explicit equal writes do.
 
 Python exposure: lazy native operator proxy.
 
@@ -4405,7 +4405,7 @@ Parameters
 Time-series inputs are live graph edges. Wiring-time scalar choices
 are fixed when the graph is built.
 
-``*tsl`` : time-series; ``TIME_SERIES_TYPE``, ``TSD[K, V]``
+``*tsl`` : time-series; ``TIME_SERIES_TYPE``, ``TSD[K, V]``, ``TSS[K]``
    Ordered input streams.
 
 ``disjoint`` : scalar; ``bool``
@@ -4430,6 +4430,7 @@ Accepted native overloads
 
    merge(*tsl: TIME_SERIES_TYPE) -> OUT
    merge(*tsl: TSD[K, V]) -> OUT
+   merge(*tsl: TSS[K]) -> OUT
    merge(*tsl: TSD[K, V], disjoint: bool = ...) -> OUT
    merge(tsl: TIME_SERIES_TYPE) -> OUT
 
