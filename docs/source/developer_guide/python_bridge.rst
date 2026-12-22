@@ -351,8 +351,8 @@ Serialized wiring, concurrent execution
 ---------------------------------------
 
 Wiring state is a module-level stack (``_wiring/_core.py::_wiring_stack``),
-*not* a thread-local. Top-level ``run_graph`` / ``evaluate_graph`` authoring is
-serialized by ``_wiring_lock`` because both that stack and native operator
+*not* a thread-local. Top-level ``run_graph`` / ``evaluate_graph`` /
+``eval_node`` authoring is serialized by ``_wiring_lock`` because both that stack and native operator
 registration are process-wide. The lock remains held through
 ``Wiring::finish()`` and service materialization, where C++ can re-enter Python
 wiring, and is released as soon as the native executor has been constructed.
