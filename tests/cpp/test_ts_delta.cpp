@@ -37,6 +37,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -2843,6 +2844,35 @@ namespace
         }
     };
 
+    /** The members under each key of a copy built from each tick's captured change. */
+    struct ShowCopiedSets
+    {
+        static constexpr auto name = "show_copied_sets";
+        static void eval(hgraph::In<"d", SetByKey> d, hgraph::State<std::map<Int, std::set<Int>>> copy,
+                         hgraph::Out<hgraph::TS<hgraph::Str>> out)
+        {
+            auto held = copy.get();
+            const auto delta = hgraph::capture_delta(d.base());
+            const auto fields = delta.view().as_bundle();
+            const auto gone = fields.at("removed").as_set();
+            const auto changes = fields.at("modified").as_map();
+            for (const auto &key : gone) { held.erase(key.template checked_as<Int>()); }
+            for (const auto &[key, change] : changes)
+            {
+                auto &members = held[key.template checked_as<Int>()];
+                const auto change_fields = change.as_bundle();
+                const auto added = change_fields.at("added").as_set();
+                const auto removed = change_fields.at("removed").as_set();
+                for (const auto &value : added) { members.insert(value.template checked_as<Int>()); }
+                for (const auto &value : removed) { members.erase(value.template checked_as<Int>()); }
+            }
+            std::string text;
+            for (const auto &[key, members] : held) { text += fmt::format("{}:[{}] ", key, fmt::join(members, ",")); }
+            copy.set(std::move(held));
+            out.set(text);
+        }
+    };
+
     struct ReadInnerDicts
     {
         static constexpr auto name = "read_inner_dicts";
@@ -2897,6 +2927,22 @@ TEST_CASE("ts delta: a set or dictionary under a key reports its change when the
         CHECK_OUTPUT((eval_node<ReadSelected<SetByKey, ReadInnerSets>>(values<Bool>(true, none, false, none), a, b)),
                      values<Str>(Str{"7:+[1,2] -[] n22 "}, none, Str{"7:+[3] -[1] n11 8:+[1] -[] n11 "},
                                  Str{"7:+[4] -[3] n11 "}));
+    }
+
+    SECTION("sets, the new source holds the keys in the other order")
+    {
+        using Change = std::pair<Int, Value>;
+        const auto tick = [](std::initializer_list<Change> changes) { return dict_delta<Int, TSS<Int>>(changes); };
+        const auto one = set_delta<Int>({1}, {}), both = set_delta<Int>({1, 2}, {});
+        // One key a tick, so each source gives its slots in the order written.
+        const auto a = values<Value>(tick({{7, one}}), tick({{8, both}}));
+        const auto b = values<Value>(tick({{8, both}}), tick({{7, both}}));
+        const auto first = values<Bool>(true, none, none, false);
+        CHECK_OUTPUT((eval_node<ReadSelected<SetByKey, ReadInnerSets>>(first, a, b)),
+                     values<Str>(Str{"7:+[1] -[] n11 "}, Str{"8:+[1,2] -[] n22 "}, none,
+                                 Str{"7:+[2] -[] n11 8:+[] -[] n00 "}));
+        CHECK_OUTPUT((eval_node<ReadSelected<SetByKey, ShowCopiedSets>>(first, a, b)),
+                     values<Str>(Str{"7:[1] "}, Str{"7:[1] 8:[1,2] "}, none, Str{"7:[1,2] 8:[1,2] "}));
     }
 
     SECTION("dictionaries")

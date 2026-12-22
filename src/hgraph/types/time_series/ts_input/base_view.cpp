@@ -1896,32 +1896,36 @@ namespace hgraph
         }
 
         // Follow the path from the root link in the data it shows now and in
-        // the data it showed before. A dictionary's slot belongs to the first,
-        // so the second is followed by key.
+        // the data it showed before. A dictionary's slot is an ordinal within
+        // one producer, and the path node can keep the one of an earlier
+        // producer, so both are followed by the node's key.
         const auto *root_schema = detail::target_link_schema(data_.raw_data);
         if (root_schema == nullptr) { return move; }
-        std::vector<std::size_t> slots;
+        std::vector<const detail::TSInputTargetActiveNode *> path;
         for (const auto *node = data_.target_path_node(); node != nullptr && node->parent != nullptr; node = node->parent)
         {
-            slots.push_back(node->slot);
+            path.push_back(node);
         }
         detail::SampledMove at{.current = root_link->producer_view(),
                                .prior = detail::shown_before(data_.raw_data, evaluation_time_),
                                .time = evaluation_time_};
         const auto *at_schema = root_schema;
-        for (auto slot = slots.rbegin(); slot != slots.rend(); ++slot)
+        for (auto step = path.rbegin(); step != path.rend(); ++step)
         {
+            const auto &node = **step;
             const auto &ops = detail::input_endpoint_ops_for(at_schema);
             if (!at.current.valid() || ops.target_child == nullptr || ops.child_schema == nullptr) { return move; }
             const bool by_key = at.current.ops().kind == TSTypeKind::TSD;
-            if (by_key && !at.current.as_dict().slot_occupied(*slot)) { return move; }
-            auto child = ops.target_child(at.current, *slot);
+            // A key that cannot be looked up (NaN) showed nothing before.
+            if (by_key && !node.entry_key.has_value()) { return move; }
+            const auto child = detail::target_child_at_node(at_schema, at.current, node);
+            if (by_key && !child.valid()) { return move; }
             // The link of a forwarded child knows whether that child moved by
             // itself, below an ancestor that did not.
-            auto next = by_key ? detail::keyed_child_move(at, at.current.as_dict().key_at_slot(*slot), child.borrowed_ref())
-                               : detail::indexed_child_move(at, *slot, child.borrowed_ref());
+            auto next = by_key ? detail::keyed_child_move(at, node.entry_key.view(), child.borrowed_ref())
+                               : detail::indexed_child_move(at, node.slot, child.borrowed_ref());
             at = std::move(next);
-            at_schema = ops.child_schema(at_schema, *slot);
+            at_schema = ops.child_schema(at_schema, node.slot);
             if (at_schema == nullptr) { return move; }
         }
         move.prior = std::move(at.prior);
