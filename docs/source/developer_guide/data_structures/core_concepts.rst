@@ -233,6 +233,8 @@ is ASSEMBLED or APPLIED honours the filter):
   skipped (the dense whole-plan fast path is gone for TSB).
 - Fixed-structured TSData whole-value copy/move: UNSET source fields
   skip (with region-bitset marking on child writes).
+- ``TSDDataMutationView::copy_value_from``: an UNSET source entry keeps
+  its key, and the target child is invalidated (TS-19).
 - ``switch_`` mixed value/REF branches: value terminals forward into a
   dedicated value backing; the switch output publishes a peered
   reference to it; branch teardown publishes EMPTY and destroys the

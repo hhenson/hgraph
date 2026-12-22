@@ -457,6 +457,12 @@ namespace hgraph
         // payload, copy the concrete value without moving out of its owner.
         void replace_child(TSDataMutationView child, const ValueView &value, bool move)
         {
+            // A present key can have no published child value (TS-19).
+            if (!value.has_value())
+            {
+                static_cast<void>(child.invalidate());
+                return;
+            }
             const auto target = child.view().layout().value_binding;
             if (value.schema() != target.schema() &&
                 key_schemas_storage_equivalent(value.schema(), target.schema()))
@@ -508,7 +514,8 @@ namespace hgraph
         }
         for (const auto &key : removals) { static_cast<void>(erase(key.view())); }
 
-        return newly_touched;
+        // A key that was already present and unset changes nothing.
+        return newly_touched && modified(current_mutation_time());
     }
 
     bool TSDDataMutationView::move_value_from(Value &&source)

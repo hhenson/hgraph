@@ -2794,6 +2794,54 @@ TEST_CASE("fixed TSL of size zero: empty publication, quiet repeats, invalidatio
   CHECK_THROWS_AS(out.begin_mutation(MIN_ST).move_value_from(std::move(bad_copy)), std::invalid_argument);
 }
 
+namespace {
+using CopyInner = TSD<Int, TS<Int>>;
+
+TSDataView copy_entry(const TSDataView &dict, Int key, DateTime now) {
+  auto view = dict.as_dict();
+  auto mutation = view.begin_mutation(now);
+  return mutation.at(Value{key}.view());
+}
+
+void copy_put(const TSDataView &dict, Int key, Int value, DateTime now) {
+  static_cast<void>(copy_entry(dict, key, now).begin_mutation(now).copy_value_from(Value{value}.view()));
+}
+} // namespace
+
+TEST_CASE("whole dictionary copy keeps a key whose value is unset (hgraph#2369)") {
+  const auto *schema = schema_descriptor<CopyInner>::ts_meta();
+  TSOutput source{schema}, target{schema};
+  const auto from = source.data_view(), to = target.data_view();
+  const auto copy = [&](DateTime now) { return to.begin_mutation(now).copy_value_from(from.value()); };
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD, t4 = t3 + MIN_TD, t5 = t4 + MIN_TD;
+
+  copy_put(from, 7, 1, t1);
+  CHECK(copy(t1));
+
+  copy_put(from, 7, 2, t2);
+  static_cast<void>(copy_entry(from, 8, t2));
+  CHECK(copy(t2));
+  CHECK(to.value().equals(from.value()));
+  CHECK(to.as_dict().contains(Value{Int{8}}.view()));
+  CHECK_FALSE(copy_entry(to, 8, t2).has_current_value());
+
+  copy_put(from, 8, 5, t3);
+  CHECK(copy(t3));
+  CHECK(copy_entry(to, 8, t3).value().checked_as<Int>() == 5);
+
+  CHECK(copy_entry(from, 8, t4).begin_mutation(t4).invalidate());
+  CHECK(copy(t4));
+  CHECK(to.as_dict().contains(Value{Int{8}}.view()));
+  CHECK_FALSE(copy_entry(to, 8, t4).has_current_value());
+
+  // A key that is held and unset on both sides publishes nothing.
+  TSOutput hole{schema}, held{schema};
+  static_cast<void>(copy_entry(hole.data_view(), 8, t4));
+  CHECK(held.data_view().begin_mutation(t4).copy_value_from(hole.data_view().value()));
+  CHECK_FALSE(held.data_view().begin_mutation(t5).copy_value_from(hole.data_view().value()));
+  CHECK_FALSE(held.data_view().modified(t5));
+}
+
 namespace
 {
     using hgraph::Int;

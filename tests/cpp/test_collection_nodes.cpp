@@ -1340,3 +1340,72 @@ TEST_CASE("collections: the TSD key-set view is read-only but reports the owner'
     // The view itself can never mutate.
     REQUIRE_THROWS_AS(keys.begin_mutation(t1), std::logic_error);
 }
+
+namespace
+{
+    using CopyInner = TSD<Int, TS<Int>>;
+
+    /** Entry "x" holds {7: ts}; key 8 joins without a value at 2 and gets one at 3. */
+    struct DictWithUnsetKey
+    {
+        static constexpr auto name = "dict_with_unset_key";
+
+        static void eval(In<"ts", TS<Int>> ts, Out<TSD<Str, CopyInner>> out)
+        {
+            const auto now      = out.base().evaluation_time();
+            auto       mutation = out.base().as_dict().begin_mutation(now);
+            auto       entry    = mutation.at(Value{Str{"x"}}.view());
+            auto       inner    = entry.as_dict().begin_mutation(now);
+            inner.set(Value{Int{7}}.view(), Value{ts.value()}.view());
+            if (ts.value() == 2) { static_cast<void>(inner.at(Value{Int{8}}.view())); }
+            if (ts.value() == 3) { inner.set(Value{Int{8}}.view(), Value{ts.value()}.view()); }
+        }
+    };
+
+    template <typename Source, typename Target>
+    struct CollectFrom
+    {
+        static Port<Target> compose(Wiring &w, Port<TS<Int>> ts)
+        {
+            return wire<stdlib::collect, Target>(w, wire<Source>(w, ts));
+        }
+    };
+
+    template <typename Source, typename Target>
+    struct RekeyFrom
+    {
+        static Port<Target> compose(Wiring &w, Port<TS<Int>> ts, Port<TSD<Str, TS<Str>>> keys)
+        {
+            return wire<stdlib::rekey>(w, wire<Source>(w, ts), keys).template as<Target>();
+        }
+    };
+
+    void check_entries(const std::vector<std::optional<Value>> &actual, const Str &key,
+                       const std::vector<Value> &expected)
+    {
+        REQUIRE(actual.size() == expected.size());
+        for (std::size_t index = 0; index < expected.size(); ++index)
+        {
+            CAPTURE(key, index);
+            REQUIRE(actual[index].has_value());
+            const auto entry = actual[index]->view().as_bundle().at("modified").as_map().at(Value{key}.view());
+            CHECK(entry.equals(expected[index].view()));
+        }
+    }
+}  // namespace
+
+TEST_CASE("collections: collect[TSD] and rekey keep a nested key that has no value (hgraph#2369)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    const auto keys = values<Value>(dict_delta<Str, TS<Str>>({{Str{"x"}, Str{"y"}}}), none, none);
+
+    const auto inner = [] {
+        return std::vector<Value>{dict_delta<Int, TS<Int>>({{7, 1}}), dict_delta<Int, TS<Int>>({{7, 2}}),
+                                  dict_delta<Int, TS<Int>>({{7, 3}, {8, 3}})};
+    };
+    using Dicts = TSD<Str, CopyInner>;
+    check_entries(eval_node<CollectFrom<DictWithUnsetKey, Dicts>>(values<Int>(1, 2, 3)), "x", inner());
+    check_entries(eval_node<RekeyFrom<DictWithUnsetKey, Dicts>>(values<Int>(1, 2, 3), keys), "y", inner());
+}
