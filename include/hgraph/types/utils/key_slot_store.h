@@ -494,7 +494,9 @@ namespace hgraph
 
         [[nodiscard]] InsertResult insert(const ValueView &key) {
             require_value_binding();
-            if (!key.has_value()) { throw std::invalid_argument("KeySlotStore insert requires a live key"); }
+            if (!key.has_value()) {
+                throw std::invalid_argument("KeySlotStore insert requires a live key, not an unset element");
+            }
             if (const size_t existing = find_stored_slot(key); existing != npos) {
                 return reuse_existing_slot(existing);
             }

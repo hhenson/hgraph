@@ -610,8 +610,8 @@ namespace hgraph::stdlib
                 ListBuilder builder{resolved.primary, *container_out_schema(out)};
                 const auto lhs_values = lhs.base().value().as_list();
                 const auto rhs_values = rhs.base().value().as_list();
-                for (const ValueView &element : lhs_values) { builder.push_back(element); }
-                for (const ValueView &element : rhs_values) { builder.push_back(element); }
+                for (const ValueView &element : lhs_values) { push_back_or_unset(builder, element); }
+                for (const ValueView &element : rhs_values) { push_back_or_unset(builder, element); }
                 out.apply(finish_list(builder, resolved).view());
             }
         };
@@ -672,7 +672,7 @@ namespace hgraph::stdlib
                         matches = result.view().checked_as<Bool>();
                     }
                     else { matches = element.equals(rhs_value); }
-                    if (!matches) { builder.push_back(element); }
+                    if (!matches) { push_back_or_unset(builder, element); }
                 }
                 out.apply(finish_list(builder, resolved).view());
             }

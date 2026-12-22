@@ -3447,7 +3447,7 @@ namespace hgraph::stdlib
                 {
                     for (std::size_t index = 0; index < items.size(); ++index)
                     {
-                        builder.push_back(items.at(index));
+                        push_back_or_unset(builder, items.at(index));
                     }
                 }
                 const auto &erased = static_cast<const TSOutputView &>(out);
@@ -3783,7 +3783,7 @@ namespace hgraph::stdlib
                     auto items = value.as_indexed_view();
                     for (std::size_t index = 0; index < items.size(); ++index)
                     {
-                        builder.push_back(items.at(index));
+                        push_back_or_unset(builder, items.at(index));
                     }
                 };
                 if (lhs.valid()) { push_all(lhs.base().value()); }
@@ -3828,7 +3828,7 @@ namespace hgraph::stdlib
                 ListBuilder builder{resolved.primary, *value.schema()};
                 for (std::size_t index = 0; index < items.size(); ++index)
                 {
-                    builder.push_back(items.at(index));
+                    push_back_or_unset(builder, items.at(index));
                 }
                 builder.push_back(rhs.base().value());
                 const auto &erased = static_cast<const TSOutputView &>(out);
@@ -3872,7 +3872,7 @@ namespace hgraph::stdlib
                 ListBuilder builder{resolved.primary, *value.schema()};
                 for (std::size_t index = 0; index < items.size(); ++index)
                 {
-                    if (!items.at(index).equals(needle)) { builder.push_back(items.at(index)); }
+                    if (!items.at(index).equals(needle)) { push_back_or_unset(builder, items.at(index)); }
                 }
                 const auto &erased = static_cast<const TSOutputView &>(out);
                 auto mutation = erased.data_view().begin_mutation(erased.evaluation_time());

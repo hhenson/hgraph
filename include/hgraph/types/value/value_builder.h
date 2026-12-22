@@ -791,6 +791,7 @@ namespace hgraph
         bool insert(const ValueView &value)
         {
             ensure_not_built();
+            if (!value.has_value()) { throw std::invalid_argument("SetBuilder cannot insert an unset element"); }
             const auto slot = accumulator_.size();
             accumulator_.push_back_from(element_binding_, value);
             auto rollback = make_scope_exit([&]() noexcept { accumulator_.pop_back(); });

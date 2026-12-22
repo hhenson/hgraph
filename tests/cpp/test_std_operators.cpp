@@ -274,7 +274,7 @@ namespace
         return builder.build();
     }
 
-    [[nodiscard]] Value nullable_int_tuple(std::initializer_list<std::optional<Int>> values)
+    [[nodiscard]] Value nullable_int_tuple(const std::vector<std::optional<Int>> &values)
     {
         const auto *meta = scalar_descriptor<HomogeneousTuple<Int>>::value_meta();
         const auto binding = ValuePlanFactory::instance().type_for(scalar_descriptor<Int>::value_meta());
@@ -5013,6 +5013,81 @@ TEST_CASE("std operators: convert copies an Arrow Series into a native variadic 
                                     int_series({Int{2}, std::nullopt, Int{3}}))),
                  values<Value>(int_tuple({}), int_tuple({Int{1}}),
                                nullable_int_tuple({Int{2}, std::nullopt, Int{3}})));
+}
+
+namespace
+{
+    using IntTuple = TS<HomogeneousTuple<Int>>;
+
+    template <typename From, typename To>
+    struct ConvertGraph
+    {
+        static constexpr auto name = "convert_graph";
+
+        static Port<To> compose(Wiring &w, Port<From> ts) { return wire<stdlib::convert, To>(w, ts); }
+    };
+
+    template <typename From, typename To>
+    struct CollectGraph
+    {
+        static constexpr auto name = "collect_graph";
+
+        static Port<To> compose(Wiring &w, Port<From> ts) { return wire<stdlib::collect, To>(w, ts); }
+    };
+}  // namespace
+
+TEST_CASE("std operators: tuple operators keep an unset element unset")
+{
+    stdlib::register_standard_operators();
+
+    using Elements = std::vector<std::optional<Int>>;
+    const auto joined = [](Elements lhs, const Elements &rhs) {
+        lhs.insert(lhs.end(), rhs.begin(), rhs.end());
+        return lhs;
+    };
+
+    for (const Elements &elements : {Elements{std::nullopt, 1, 2}, Elements{1, std::nullopt, 2},
+                                     Elements{1, 2, std::nullopt}})
+    {
+        const auto input = values<Value>(nullable_int_tuple(elements));
+        CHECK_OUTPUT((eval_node<stdlib::add_, IntTuple>(input, values<Int>(9))),
+                     values<Value>(nullable_int_tuple(joined(elements, {9}))));
+        CHECK_OUTPUT((eval_node<stdlib::add_, IntTuple, IntTuple>(input, values<Value>(nullable_int_tuple({9})))),
+                     values<Value>(nullable_int_tuple(joined(elements, {9}))));
+        CHECK_OUTPUT((eval_node<stdlib::mul_, IntTuple>(input, values<Int>(2))),
+                     values<Value>(nullable_int_tuple(joined(elements, elements))));
+        // An unset element equals no scalar, so subtraction keeps it.
+        Elements without_one = elements;
+        std::erase(without_one, std::optional<Int>{1});
+        CHECK_OUTPUT((eval_node<stdlib::sub_, IntTuple>(input, values<Int>(1))),
+                     values<Value>(nullable_int_tuple(without_one)));
+        CHECK_OUTPUT((eval_node<CollectGraph<IntTuple, IntTuple>>(
+                         values<Value>(nullable_int_tuple(elements), nullable_int_tuple({3})))),
+                     values<Value>(nullable_int_tuple(elements), nullable_int_tuple(joined(elements, {3}))));
+        CHECK_THROWS_WITH((eval_node<ConvertGraph<IntTuple, TS<Set<Int>>>>(input)),
+                          Catch::Matchers::ContainsSubstring("unset element"));
+        CHECK_THROWS_WITH((eval_node<ConvertGraph<IntTuple, TSS<Int>>>(input)),
+                          Catch::Matchers::ContainsSubstring("unset element"));
+    }
+
+    // The non-strict concatenation and the fixed-to-variadic conversion are
+    // their own implementations.
+    struct LenientConcatGraph
+    {
+        static Port<IntTuple> compose(Wiring &w, Port<IntTuple> lhs, Port<IntTuple> rhs)
+        {
+            return wire<stdlib::add_>(w, lhs, rhs, arg<"__strict__">(false)).as<IntTuple>();
+        }
+    };
+    CHECK_OUTPUT(eval_node<LenientConcatGraph>(values<Value>(nullable_int_tuple({1, std::nullopt}), none),
+                                               values<Value>(none, nullable_int_tuple({std::nullopt, 9}))),
+                 values<Value>(nullable_int_tuple({1, std::nullopt}),
+                               nullable_int_tuple({1, std::nullopt, std::nullopt, 9})));
+
+    BundleBuilder half{ValuePlanFactory::instance().type_for(scalar_descriptor<Tuple<Int, Int>>::value_meta())};
+    half.set(1, Value{Int{5}});
+    CHECK_OUTPUT(eval_node<FixedToVariadicTupleGraph>(values<Value>(half.build())),
+                 values<Value>(nullable_int_tuple({std::nullopt, 5})));
 }
 
 TEST_CASE("std operators: tuple conversion retains scalar set support")

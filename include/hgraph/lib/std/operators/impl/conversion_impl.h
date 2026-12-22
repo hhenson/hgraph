@@ -1129,7 +1129,7 @@ namespace hgraph::stdlib
                 ListBuilder builder{resolved.primary, *meta};
                 for (std::size_t index = 0; index < items.size(); ++index)
                 {
-                    builder.push_back(items.at(index));
+                    push_back_or_unset(builder, items.at(index));
                 }
                 ListStorage storage = builder.build_storage();
                 result = Value{resolved.result, &storage};
@@ -2589,7 +2589,7 @@ namespace hgraph::stdlib
         }
         static void add_one(ListBuilder &builder, const ValueView &value)
         {
-            builder.push_back(value);
+            push_back_or_unset(builder, value);
         }
     };
 
