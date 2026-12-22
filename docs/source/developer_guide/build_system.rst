@@ -45,8 +45,9 @@ Starting with hgraph 0.8.39, Python wheels require PyArrow 26
 Arrow 26 C++ ABI; widening the Python dependency range to include Arrow 25
 would not make those native libraries compatible. Upgrade the installed
 extension packages alongside core. Extension builds require the hgraph 0.8.39
-SDK or newer, and the wheel's installed CMake package rejects an interpreter
-whose PyArrow ABI differs from the producer's.
+SDK or newer (0.9.38 for ``hgraph-persistence``, which uses table codec
+functions added in that release), and the wheel's installed CMake package
+rejects an interpreter whose PyArrow ABI differs from the producer's.
 
 Standalone native builds can still use the separately pinned Conan Arrow
 dependency. All libraries linked into one process must use one Arrow ABI.

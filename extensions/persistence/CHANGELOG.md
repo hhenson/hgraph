@@ -5,6 +5,9 @@
 - `replay_const` returns the right value for a recording that its store returns
   in more than one Arrow chunk. It could return a value recorded after the
   requested time. A recording with a null value time or as-of is now an error.
+- `record` refuses a `Frame` that holds no table. It dropped it silently before.
+- Requires hgraph 0.9.38 or newer: the extension calls two core functions that
+  are new in that release, so it cannot load with an older core.
 
 - Component checkpoint image format 4 saves pending native node scheduler
   deadlines and tags independently of recordable state. Restore re-arms graph
