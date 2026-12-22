@@ -17,7 +17,9 @@ The following upstream workflows are retained:
   ``Frame`` TSD values, with scalar, fixed-tuple or compound-scalar keys;
 * ``publish_table_editable`` creates an editable table and returns the typed
   ``TSB[TableEdits[K, V]]`` feedback stream.  Its subscription is acquired and
-  released with graph lifecycle;
+  released with graph lifecycle.  Only updates written on a port from
+  ``Table.make_port()`` are edits, as upstream: Perspective reports an update
+  without a port on port 0, the same as the graph's own;
 * ``empty_row=True`` preserves the upstream synthetic ``_id`` protocol for row
   insertion, deletion and key edits;
 * ``publish_multitable`` is a sink-only service adaptor.  It combines clients
@@ -63,6 +65,9 @@ branch for Perspective 2.10 is not restored.  The manager may additionally be
 given an injected compatible client through ``client=`` for deterministic
 tests; this is an extension carried through ``**kwargs`` and does not change
 the upstream constructor signature.
+
+``subscribe_table_updates(..., self_updates=True)`` adds the graph's own updates
+to the edits.  Upstream delivers only the graph's own updates in that case.
 
 ``TableEdits`` is a wiring annotation, not a scalar value class.  Its synthetic
 constructor signature and ``to_scalar_schema`` helper are therefore not part

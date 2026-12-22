@@ -223,6 +223,25 @@ def test_manager_edit_callbacks_do_not_require_perspective_to_be_installed():
     assert updates == [([{"id": 1, "value": 2}], [3])]
 
 
+def test_manager_separates_the_graphs_own_updates_from_user_edits():
+    pytest.importorskip("perspective")
+    manager = PerspectiveTablesManager()
+    edits, everything = [], []
+    table = manager.create_table(
+        {"id": int, "value": float}, index="id", name="rows", editable=True)
+    manager.subscribe_table_updates(
+        "rows", lambda rows, removals: edits.extend(rows))
+    manager.subscribe_table_updates(
+        "rows", lambda rows, removals: everything.extend(rows), self_updates=True)
+
+    manager.update_table("rows", [{"id": 1, "value": 10.0}])
+    table.update([{"id": 1, "value": 25.0}], port_id=table.make_port())
+    manager.close()
+
+    assert edits == [{"id": 1, "value": 25.0}]
+    assert everything == [{"id": 1, "value": 10.0}, {"id": 1, "value": 25.0}]
+
+
 def test_manager_current_honours_an_empty_injected_global_state():
     state = hg.GlobalState()
     manager = PerspectiveTablesManager(_Client())
@@ -535,3 +554,79 @@ def test_editable_table_emits_typed_feedback_and_unsubscribes_on_stop(empty_row)
 
     assert received == [({1: _Row("edited", 2)}, {3})]
     assert not manager._subscribers["editable"]
+
+
+@pytest.mark.parametrize("empty_row", [False, True])
+def test_editable_table_reports_only_the_user_edit(empty_row):
+    pytest.importorskip("perspective")
+    manager = PerspectiveTablesManager()
+    published = threading.Semaphore(0)
+    edited = threading.Event()
+    received = []
+    senders = {}
+    update_table = manager.update_table
+
+    def observed_update_table(name, data, removals=None):
+        update_table(name, data, removals)
+        published.release()
+
+    manager.update_table = observed_update_table
+
+    @hg.push_queue(hg.TSD[int, hg.TS[float]])
+    def rows(sender):
+        senders["rows"] = sender
+        sender({2: 20.0})
+
+    @hg.push_queue(hg.TS[bool])
+    def finished(sender):
+        senders["finished"] = sender
+
+    @hg.sink_node
+    def capture(value: hg.TSB[TableEdits[int, hg.TS[float]]]):
+        received.append((
+            {key: child.value for key, child in value.edits.modified_items()},
+            set(value.removes.added()) if value.removes.modified else set(),
+        ))
+        if received[-1][0].get(2) == 25.0:
+            edited.set()
+
+    @hg.sink_node
+    def stop(value: hg.TS[bool], engine: hg.EvaluationEngineApi = None):
+        engine.request_engine_stop()
+
+    @hg.graph
+    def app():
+        register_perspective_adaptors()
+        capture(publish_table_editable(
+            "rows", rows(), index_col_name="id", empty_row=empty_row))
+        stop(finished())
+
+    def user():
+        try:
+            published.acquire(timeout=10)
+            senders["rows"]({1: 10.0})
+            published.acquire(timeout=10)
+            table = manager.get_table("rows")
+            row = {"id": 2, "value": 25.0}
+            if empty_row:
+                row["_id"] = 1
+            table.update([row], port_id=table.make_port())
+            # The edit comes after both rows, so it is the last to arrive.
+            edited.wait(10)
+        finally:
+            senders["finished"](True)
+
+    thread = threading.Thread(target=user)
+    with hg.GlobalContext(hg.GlobalState()):
+        PerspectiveTablesManager.set_current(manager)
+        thread.start()
+        hg.run_graph(
+            app,
+            run_mode=hg.EvaluationMode.REAL_TIME,
+            end_time=datetime.now(timezone.utc).replace(tzinfo=None)
+            + timedelta(seconds=30),
+        )
+    thread.join()
+    manager.close()
+
+    assert received == [({2: 25.0}, set())]
