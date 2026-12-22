@@ -469,6 +469,54 @@ TEST_CASE("json operators: a message that raises changes nothing")
                                dict_delta<Str, Pair>({{Str{"a"}, list_delta<TS<Int>>({{1, 3}})}})));
 }
 
+namespace
+{
+    // The whole held value after each message that ticks, so a write that was
+    // left behind without a tick shows in the next one.
+    template <typename Out>
+    struct GuardedHeldGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "guarded_held_graph";
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Str>> text)
+        {
+            return wire<stdlib::to_json>(w, wire<GuardedFromJsonGraph<Out>>(w, text)).template as<TS<Str>>();
+        }
+    };
+}  // namespace
+
+TEST_CASE("json operators: a message a window refuses changes nothing")
+{
+    stdlib::register_standard_operators();
+    using Window  = TSW<Int, 2, 1>;
+    using Windows = TSL<Window, 2>;
+    using ByKey   = TSD<Str, Window>;
+    // The first window has room, the second does not.
+    CHECK_OUTPUT(
+        eval_node<GuardedHeldGraph<Windows>>(
+            values<Str>(Str{"[[7], [1, 2, 3]]"}, Str{"[null, [2]]"}, Str{"[[1, 2, 3], [4]]"}, Str{"[[7], null]"})),
+        values<Str>(none, Str{"[null, [2]]"}, none, Str{"[[7], [2]]"}));
+    CHECK_OUTPUT(
+        eval_node<GuardedHeldGraph<ByKey>>(
+            values<Str>(Str{R"({"a": [1]})"}, Str{R"({"a": [5], "b": [1, 2, 3]})"}, Str{R"({"b": [9]})"})),
+        values<Str>(Str{R"({"a": [1]})"}, none, Str{R"({"a": [1], "b": [9]})"}));
+
+    // A recorded event names the samples it drops: this one drops one, and
+    // only a window that holds one takes it. The good entry comes first.
+    const auto event = [](const char *removed) {
+        return fmt::format(R"({{"$hgraph.window": 1, "event": {{"removed": [], "modified": {{"a": )"
+                           R"({{"cleared": false, "added": [5], "removed": [], "replacement": null}}, "b": )"
+                           R"({{"cleared": false, "added": [6], "removed": [{}], "replacement": null}}}}}}}})",
+                           removed);
+    };
+    const char *sample = R"({"value": 1, "time": "1970-01-01 00:00:00.000001"})";
+    CHECK_OUTPUT(eval_node<GuardedHeldGraph<ByKey>>(
+                     values<Str>(Str{event(sample)}, Str{R"({"b": [1]})"}, Str{event(sample)}, Str{event("")},
+                                 Str{event("")})),
+                 values<Str>(none, Str{R"({"b": [1]})"}, Str{R"({"b": [6], "a": [5]})"},
+                             Str{R"({"b": [6, 6], "a": [5, 5]})"}, none));
+}
+
 TEST_CASE("json operators: write a list length or clear one position")
 {
     stdlib::register_standard_operators();

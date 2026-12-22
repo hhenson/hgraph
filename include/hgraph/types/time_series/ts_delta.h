@@ -91,11 +91,25 @@ namespace hgraph
         value and original evaluation time, in oldest-first order. */
     HGRAPH_EXPORT void validate_window_delta(const TSValueTypeMetaData &schema, const ValueView &delta);
 
+    /** The position a change is checked against before any of it is written. */
+    struct DeltaTarget
+    {
+        const TSOutputView *out{nullptr};    ///< null where the change creates the position
+        DateTime            now{MIN_DT};     ///< the cycle the change is for
+        bool                changed{false};  ///< an earlier part of the same change writes it
+    };
+
     /** Raise for a canonical delta of ``schema`` that ``apply_delta`` would
-        refuse whatever the output holds: a list position outside the declared
-        size, or a malformed window delta, at any depth. A caller that must
-        change nothing on failure asks before it applies the first change. */
-    HGRAPH_EXPORT void validate_delta(const TSValueTypeMetaData &schema, const ValueView &delta);
+        refuse at ``target``: a list position outside the declared size, or a
+        window delta that is malformed or does not fit what the window holds,
+        at any depth. A caller that must change nothing on failure asks before
+        it applies the first change. */
+    HGRAPH_EXPORT void validate_delta(const TSValueTypeMetaData &schema, const ValueView &delta,
+                                      const DeltaTarget &target);
+
+    /** The same question for a whole value of ``schema`` and
+        ``apply_current_value``: a window's value can be longer than the window. */
+    HGRAPH_EXPORT void validate_current_value(const TSValueTypeMetaData &schema, const ValueView &value);
 
     /**
      * True when ``apply_delta`` cannot merge ``delta`` into the changes ``out``

@@ -80,8 +80,9 @@ namespace hgraph::stdlib
         void write_ts_delta(const TSInputView &ts, const TsJsonPlan &plan, std::string &out);
 
         /** The inverse: parse ``cursor`` per the OUTPUT's TS shape and apply
-            it as that shape's tick delta. The whole message is parsed before
-            the output changes, so one that raises changes nothing. */
+            it as that shape's tick delta. The whole message is parsed, and
+            checked against what the output holds, before the output changes,
+            so one that raises changes nothing. */
         void apply_ts_json(const TSOutputView &out, const TsJsonPlan &plan,
                            json_fragment::Cursor &cursor);
     }  // namespace json_ts_detail
