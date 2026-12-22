@@ -3341,14 +3341,10 @@ namespace hgraph::ts_data_plan_factory_detail
                 return storage<TSDSlotStorage>(memory).slot_live(slot);
             }
 
-            [[nodiscard]] static bool valid_slot_predicate(const void *context, const void *memory, std::size_t slot)
+            [[nodiscard]] static bool valid_slot_predicate(const void *, const void *memory, std::size_t slot)
             {
-                const auto *state = ctxd(context);
                 const auto &store = storage<TSDSlotStorage>(memory);
-                if (!store.slot_live(slot)) { return false; }
-                const auto &child_ops = state->dict_layout.element_type.ops_ref();
-                const auto *child_memory = store.child_at_slot(slot);
-                return child_ops.tracking_impl(child_ops.context, child_memory)->last_modified_time != MIN_DT;
+                return store.slot_live(slot) && store.child_has_current_value(slot);
             }
 
             [[nodiscard]] static bool modified_slot_predicate(const void *, const void *memory, std::size_t slot)

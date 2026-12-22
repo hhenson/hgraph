@@ -35,6 +35,7 @@
 
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -2914,6 +2915,67 @@ TEST_CASE("whole list and bundle writes skip a position that is unset in the sou
       CHECK(to.indexed_child_at(1).modified(t3));
     }
   }
+}
+
+namespace {
+// Keys named by the live, then by each ``valid_*`` range of a dictionary, on
+// the input and on the data view beneath it, as digits.
+template <typename List> struct ObserveValidRanges {
+  static constexpr auto name = "observe_valid_ranges";
+  static void eval(In<"d", TSD<Int, List>, InputValidity::Unchecked> d,
+                   Out<TS<Str>> out) {
+    const auto dict = d.base().as_dict();
+    const auto &data = dict.data_view();
+    std::string text;
+    const auto close = [&](std::vector<Int> keys) {
+      std::ranges::sort(keys);
+      for (const Int key : keys) { text += std::to_string(key); }
+      text += '|';
+    };
+    const auto keys = [&](auto range) {
+      std::vector<Int> found;
+      for (const auto &key : range) { found.push_back(key.template checked_as<Int>()); }
+      close(std::move(found));
+    };
+    const auto items = [&](auto range) {
+      std::vector<Int> found;
+      for (const auto &[key, child] : range) { found.push_back(key.template checked_as<Int>()); }
+      close(std::move(found));
+    };
+    const auto count = [&](auto range) {
+      Int found = 0;
+      for ([[maybe_unused]] const auto &child : range) { ++found; }
+      close({found});
+    };
+    keys(dict.keys());
+    keys(dict.valid_keys());
+    items(dict.valid_items());
+    count(dict.valid_values());
+    keys(data.valid_keys());
+    items(data.valid_items());
+    count(data.valid_values());
+    out.set(text);
+  }
+};
+
+template <typename List> void check_valid_ranges() {
+  // Two list children; child 1 loses every element, then regains one.
+  std::optional<std::size_t> size;
+  if constexpr (std::same_as<List, TSL<TS<Int>>>) { size = 2; }
+  CHECK_OUTPUT((eval_node<ObserveValidRanges<List>>(
+                   testing::values<Value>(
+                       dict_delta<Int, List>({{1, list_delta<TS<Int>>({{0, 10}, {1, 20}}, {}, size)},
+                                              {2, list_delta<TS<Int>>({{0, 1}, {1, 2}}, {}, size)}}),
+                       dict_delta<Int, List>({{1, list_delta<TS<Int>>({}, {0, 1})}}),
+                       dict_delta<Int, List>({{1, list_delta<TS<Int>>({{1, 5}})}})))),
+               testing::values<Str>(Str{"12|12|12|2|12|12|2|"}, Str{"12|2|2|1|2|2|1|"},
+                                    Str{"12|12|12|2|12|12|2|"}));
+}
+} // namespace
+
+TEST_CASE("ts_data: a dictionary's valid ranges agree once a list child loses every element (hgraph#2324)") {
+  check_valid_ranges<TSL<TS<Int>, 2>>();
+  check_valid_ranges<TSL<TS<Int>>>();
 }
 
 namespace
