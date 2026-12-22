@@ -6990,6 +6990,36 @@ TEST_CASE("std operators: a reset on its own clears collect[TSD] (hgraph#2351)")
                  values<Value>(put(a, 1), put(b, 2), dict_delta<Str, TS<Int>>({}, {a, b}), put(b, 3)));
 }
 
+TEST_CASE("std operators: string length and positions count code points")
+{
+    stdlib::register_standard_operators();
+
+    // One character each of one, two, three and four bytes: a, é, 日, 😀.
+    const Str text{"a\xC3\xA9\xE6\x97\xA5\xF0\x9F\x98\x80"};
+    const Str e_acute{"\xC3\xA9"}, day{"\xE6\x97\xA5"}, face{"\xF0\x9F\x98\x80"};
+
+    CHECK_OUTPUT(eval_node<stdlib::len_>(values<Str>(text, e_acute, day, face, Str{"abc"}, Str{})),
+                 values<Int>(4, 1, 1, 1, 3, 0));
+
+    CHECK_OUTPUT(eval_node<stdlib::getitem_>(values<Str>(text, text, text, text), values<Int>(0, 1, 2, 3)),
+                 values<Str>(Str{"a"}, e_acute, day, face));
+    CHECK_OUTPUT(eval_node<stdlib::getitem_>(values<Str>(text, text, text, text), values<Int>(-1, -2, -3, -4)),
+                 values<Str>(face, day, e_acute, Str{"a"}));
+    CHECK_THROWS(eval_node<stdlib::getitem_>(values<Str>(text), values<Int>(4)));
+    CHECK_THROWS(eval_node<stdlib::getitem_>(values<Str>(text), values<Int>(-5)));
+
+    const auto slice = [&](Int start, Int end) {
+        return eval_node<stdlib::substr>(values<Str>(text), values<Int>(start), values<Int>(end));
+    };
+    CHECK_OUTPUT(slice(0, 2), values<Str>("a" + e_acute));
+    CHECK_OUTPUT(slice(1, 3), values<Str>(e_acute + day));
+    CHECK_OUTPUT(slice(-2, 4), values<Str>(day + face));
+    CHECK_OUTPUT(slice(-3, -1), values<Str>(e_acute + day));
+    CHECK_OUTPUT(slice(-99, 99), values<Str>(text));
+    CHECK_OUTPUT(slice(4, 99), values<Str>(Str{}));
+    CHECK_OUTPUT(slice(3, 1), values<Str>(Str{}));
+}
+
 namespace source_gap
 {
     // The input is the element at key 0, which goes away and comes back.

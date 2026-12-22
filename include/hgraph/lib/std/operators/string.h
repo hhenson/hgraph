@@ -51,8 +51,8 @@ namespace hgraph::stdlib
 
     /** Extract the slice ``s[start:end]`` using live start and end positions.
         @param s Source string.
-        @param start Inclusive starting index.
-        @param end Exclusive ending index.
+        @param start Inclusive starting index, in code points.
+        @param end Exclusive ending index, in code points.
         @return The selected substring.
         @par Python example
         @code{.py}
