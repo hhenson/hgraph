@@ -372,6 +372,30 @@ def test_from_json_round_trips_the_ticks_of_a_bundle():
     assert eval_node(through_json, ticks) == expected
 
 
+@pytest.mark.parametrize(
+    ["tp", "wrap", "text"],
+    [
+        [TSL[TS[int], Size[2]], lambda v: v, "%s"],
+        [TSD[str, TSL[TS[int], Size[2]]], lambda v: fd({"k": v}), '{"k": %s}'],
+        [TSB[JsonFields], lambda v: {"l": v}, '{"l": %s}'],
+    ],
+)
+def test_to_json_writes_a_list_element_that_has_not_ticked_as_null(tp, wrap, text: str):
+    """hgraph#2314: the writer raised until every element had a value."""
+    @graph
+    def write(ts: tp) -> TS[str]:
+        return to_json(ts)
+
+    @graph
+    def read(ts: TS[str]) -> tp:
+        return from_json[tp](ts)
+
+    texts = eval_node(write, [wrap(fd({0: 1})), wrap(fd({1: 2}))], resolution_dict={"ts": tp})
+    assert texts == [text % "[1, null]", text % "[1, 2]"]
+    # The null element does not tick.
+    assert eval_node(read, texts[:1]) == [wrap(fd({0: 1}))]
+
+
 def test_from_json_reads_a_null_optional_field_as_its_unset_value():
     @graph
     def g(ts: TS[str]) -> TS[str]:

@@ -1667,7 +1667,11 @@ namespace hgraph
                 for (std::size_t i = 0; i < list.size(); ++i)
                 {
                     if (!std::exchange(first, false)) { out += ", "; }
-                    self.children[0]->write(list.at(i), out);
+                    // An UNSET element (a TSL position that has not ticked, a
+                    // None in a nullable tuple) is JSON null.
+                    const auto element = list.at(i);
+                    if (!element.has_value()) { out += "null"; }
+                    else { self.children[0]->write(element, out); }
                 }
             }
             else
@@ -2204,11 +2208,20 @@ namespace hgraph
             const auto element_binding =
                 realized_read_binding(*self.children[0]);
             ListBuilder builder{element_binding, *self.meta};
+            // Only a nullable list can hold an unset element. An Optional
+            // element reads its own ``null`` instead, as in a composite.
+            const bool null_is_unset = self.meta->is_nullable() && !self.children[0]->meta->is_optional();
             reader.expect('[');
             if (!reader.consume_if(']'))
             {
                 while (true)
                 {
+                    if (null_is_unset && reader.consume_keyword("null"))
+                    {
+                        builder.push_back_unset();
+                        if (!reader.consume_if(',')) { break; }
+                        continue;
+                    }
                     Value element = self.children[0]->read(reader);
                     builder.push_back(element.view());
                     if (!reader.consume_if(',')) { break; }

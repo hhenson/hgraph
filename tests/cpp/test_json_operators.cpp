@@ -454,6 +454,21 @@ TEST_CASE("json operators: a TSB below another shape is read as a delta (hgraph#
                  values<Str>(R"({"inner": {"d": {"a": 1}}, "n": 1})", R"({"inner": {"d": {"a": 1, "b": 2}}, "n": 1})"));
 }
 
+TEST_CASE("json operators: an element that has not ticked is written as null (hgraph#2314)")
+{
+    stdlib::register_standard_operators();
+    using List    = RereadJson<TSL<TS<Int>, 2>, false>;
+    using InDict  = RereadJson<TSD<Str, TSL<TS<Int>, 2>>, false>;
+    using InField = RereadJson<JsonFields, false>;
+    // The text read back is the text written, and its null does not tick.
+    CHECK_OUTPUT(eval_node<List>(values<Str>("[1, null]", "[null, 2]", "[3, null]")),
+                 values<Str>("[1, null]", "[1, 2]", "[3, 2]"));
+    CHECK_OUTPUT(eval_node<InDict>(values<Str>(R"({"k": [1, null]})", R"({"k": [null, 2]})")),
+                 values<Str>(R"({"k": [1, null]})", R"({"k": [1, 2]})"));
+    CHECK_OUTPUT(eval_node<InField>(values<Str>(R"({"l": [1, null]})", R"({"l": [null, 2]})")),
+                 values<Str>(R"({"l": [1, null]})", R"({"l": [1, 2]})"));
+}
+
 TEST_CASE("json operators: a dynamic TSL array sets the list length")
 {
     // RFC 0031: the array IS the list, so a shorter array truncates it and the

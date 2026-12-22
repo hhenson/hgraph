@@ -480,6 +480,35 @@ TEST_CASE("json: ad-hoc binding captures polymorphism outside a graph scope")
     CHECK(type_system_lock_count() == before);
 }
 
+TEST_CASE("json: a nullable tuple keeps its unset element (hgraph#2314)")
+{
+    auto       &registry = TypeRegistry::instance();
+    const auto  element  = registry.scalar_type<Int>();
+    const auto *nullable = registry.nullable_tuple(element.schema());
+    ListBuilder builder{element, *nullable};
+    builder.push_back(Int{1});
+    builder.push_back_unset();
+    const Value value = builder.build();
+
+    CHECK(to_json_string(value.view()) == "[1, null]");
+    const Value back = from_json_string(nullable, "[1, null]");
+    CHECK(back.view().as_list().at(0).checked_as<Int>() == Int{1});
+    CHECK_FALSE(back.view().as_list().at(1).has_value());
+    CHECK(back.equals(value));
+    CHECK(to_json_string(from_json_string(nullable, "[null, 2, null]").view()) == "[null, 2, null]");
+    CHECK_THROWS(from_json_string(nullable, "[1, null"));
+    CHECK_THROWS(from_json_string(nullable, "[1, nullx]"));
+
+    // An Optional element reads its own null: the element is set, and holds nothing.
+    const auto *optionals = registry.nullable_tuple(registry.optional(element.schema()));
+    const Value held      = from_json_string(optionals, "[1, null]");
+    CHECK(held.view().as_list().at(1).has_value());
+    CHECK(to_json_string(held.view()) == "[1, null]");
+
+    // A list that is not nullable still refuses null.
+    CHECK_THROWS(from_json_string(registry.list(element.schema()), "[1, null]"));
+}
+
 TEST_CASE("json: unset bundle fields are omitted on write and null on read")
 {
     auto &registry = TypeRegistry::instance();
