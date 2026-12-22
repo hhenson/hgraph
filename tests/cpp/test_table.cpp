@@ -15,6 +15,7 @@
 #include <arrow/api.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <cstdint>
 #include <type_traits>
@@ -334,6 +335,29 @@ TEST_CASE("table codec: schema-declared legacy Instant reads but version 2 "
                     std::invalid_argument);
 }
 
+TEST_CASE("table codec: a timezone-free Instant Series stores as UTC in a version-2 frame")
+{
+    arrow::TimestampBuilder builder{
+        arrow::timestamp(arrow::TimeUnit::MICRO), arrow::default_memory_pool()};
+    REQUIRE(builder.Append(42).ok());
+    std::shared_ptr<arrow::Array> naive;
+    REQUIRE(builder.Finish(&naive).ok());
+
+    const auto *instant   = scalar_descriptor<Instant>::value_meta();
+    const auto  unmarked  = arrow::schema({arrow::field("value", naive->type())});
+    const auto  versioned = unmarked->WithMetadata(
+        arrow::key_value_metadata({"hgraph.temporal.version"}, {"2"}));
+
+    const auto stored = series_column(Series{naive}, instant, *versioned);
+    CHECK(stored->type()->Equals(arrow::timestamp(arrow::TimeUnit::MICRO, "UTC")));
+    CHECK(array_cell(*stored, instant, 0).view().checked_as<Instant>() ==
+          Instant{std::chrono::microseconds{42}});
+
+    CHECK(series_column(Series{naive}, instant, *unmarked) == naive);
+    CHECK(series_column(Series{naive}, scalar_descriptor<CivilDateTime>::value_meta(), *versioned) ==
+          naive);
+}
+
 TEST_CASE("table codec: Arrow utf8_view arrays decode as native strings")
 {
     arrow::StringViewBuilder builder;
@@ -346,6 +370,27 @@ TEST_CASE("table codec: Arrow utf8_view arrays decode as native strings")
 
     const Value decoded = array_cell(*values, scalar_descriptor<Str>::value_meta(), 0);
     CHECK(decoded.view().checked_as<Str>() == expected);
+}
+
+TEST_CASE("table codec: ZoneId decodes from every Arrow string layout")
+{
+    const auto check_layout = [](auto builder, arrow::Type::type layout) {
+        // View arrays store text of up to 12 bytes inline and longer text apart.
+        REQUIRE(builder.Append("UTC").ok());
+        REQUIRE(builder.AppendNull().ok());
+        REQUIRE(builder.Append("America/New_York").ok());
+        std::shared_ptr<arrow::Array> zones;
+        REQUIRE(builder.Finish(&zones).ok());
+        REQUIRE(zones->type_id() == layout);
+
+        const auto *meta = scalar_descriptor<ZoneId>::value_meta();
+        CHECK(array_cell(*zones, meta, 0).view().checked_as<ZoneId>() == ZoneId{"UTC"});
+        CHECK_FALSE(array_cell(*zones, meta, 1).has_value());
+        CHECK(array_cell(*zones, meta, 2).view().checked_as<ZoneId>() == ZoneId{"America/New_York"});
+    };
+    check_layout(arrow::StringBuilder{}, arrow::Type::STRING);
+    check_layout(arrow::LargeStringBuilder{}, arrow::Type::LARGE_STRING);
+    check_layout(arrow::StringViewBuilder{}, arrow::Type::STRING_VIEW);
 }
 
 TEST_CASE("table codec: Arrow numeric widths widen to Python-compatible native "
@@ -527,6 +572,8 @@ namespace
     using NestedExtensionDict = TSD<Str, TS<ExtensionTableScalar>>;
     using PolymorphicTableEvent = polymorphic_table_repro::Event;
     using PolymorphicTableDict = TSD<Str, TS<PolymorphicTableEvent>>;
+
+    using TableFrameRow = Bundle<"tests.table::FrameRow", Field<"a", Int>>;
 
     template <typename Schema>
     struct NestedExtensionTableRoundTripGraph
@@ -722,6 +769,52 @@ TEST_CASE("table operators: to_table -> from_table round-trips through a graph")
     stdlib::register_standard_operators();
     CHECK_OUTPUT(eval_node<TableRoundTripGraph>(values<Float>(1.5, none, -0.25)),
                  values<Float>(1.5, none, -0.25));
+}
+
+TEST_CASE("table operators: a frame with no rows round-trips, and is refused under a TSD (hgraph#2364)")
+{
+    stdlib::register_standard_operators();
+    const auto frame = [](std::vector<std::int64_t> cells) {
+        arrow::Int64Builder           builder;
+        std::shared_ptr<arrow::Array> column;
+        REQUIRE(builder.AppendValues(cells).ok());
+        REQUIRE(builder.Finish(&column).ok());
+        return Frame{arrow::Table::Make(arrow::schema({arrow::field("a", arrow::int64())}), {column})};
+    };
+    const Frame full = frame({1, 2});
+    const Frame empty = frame({});
+    const Frame no_table{};
+    using Catch::Matchers::ContainsSubstring;
+
+    using Plain = TS<FrameOf<TableFrameRow>>;
+    const auto out = eval_node<NestedExtensionTableRoundTripGraph<Plain>>(
+        values<Frame>(full, empty, none, empty, full));
+    REQUIRE(out.size() == 5);
+    CHECK_FALSE(out[2].has_value());
+    for (const std::size_t index : {0, 1, 3, 4})
+    {
+        CAPTURE(index);
+        REQUIRE(out[index].has_value());
+        const Frame &result = *out[index];
+        REQUIRE(result.has_value());
+        CHECK(result.table->Equals(*(index % 4 == 0 ? full : empty).table));
+    }
+    CHECK_THROWS_WITH(eval_node<NestedExtensionTableRoundTripGraph<Plain>>(values<Frame>(full, no_table)),
+                      ContainsSubstring("to_table: the Frame holds no table"));
+
+    using Keyed = TSD<Str, Plain>;
+    CHECK_THROWS_WITH(eval_node<NestedExtensionTableRoundTripGraph<Keyed>>(values<Value>(
+                          dict_delta<Str, Plain>({{Str{"p"}, full}}),
+                          dict_delta<Str, Plain>({{Str{"p"}, empty}, {Str{"q"}, full}}))),
+                      ContainsSubstring("to_table: the Frame under key 'p' has no rows"));
+    CHECK_THROWS_WITH(eval_node<NestedExtensionTableRoundTripGraph<Keyed>>(
+                          values<Value>(dict_delta<Str, Plain>({{Str{"p"}, no_table}}))),
+                      ContainsSubstring("to_table: the Frame under key 'p' holds no table"));
+
+    using Nested = TSD<Str, TSD<Int, Plain>>;
+    CHECK_THROWS_WITH(eval_node<NestedExtensionTableRoundTripGraph<Nested>>(values<Value>(
+                          dict_delta<Str, TSD<Int, Plain>>({{Str{"p"}, dict_delta<Int, Plain>({{Int{7}, empty}})}}))),
+                      ContainsSubstring("under key 'p' / 7 has no rows"));
 }
 
 TEST_CASE("table operators materialise polymorphic row lists through the active realization")

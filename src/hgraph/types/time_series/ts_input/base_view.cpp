@@ -4,6 +4,7 @@
 #include <hgraph/types/time_series/ts_input/impl/reference_publication.h>
 
 #include "target_link_ops.h"
+#include "../detail/sampled_move.h"
 
 #include <hgraph/runtime/graph.h>
 #include "../ts_data/ownership.h"
@@ -937,7 +938,7 @@ namespace hgraph
 
     bool TSInputView::modified() const
     {
-        return data_.modified(evaluation_time_);
+        return data_.modified(evaluation_time_) && !moved_to_vacant_structure();
     }
 
     bool TSInputView::invalidated() const
@@ -1872,6 +1873,86 @@ namespace hgraph
         if (!data_.is_target_position() || data_.is_target_root() || evaluation_time_ == MIN_DT) { return false; }
         return ancestor_structural_sample_time(data_.raw_data, data_.link_storage(), data_.target_path_node()) ==
                evaluation_time_;
+    }
+
+    detail::SampledMove TSInputView::sampled_move() const
+    {
+        detail::SampledMove move{.current = data_view().borrowed_ref(), .prior = {}, .time = evaluation_time_};
+        const auto *root_link = data_.link_storage();
+        if (!data_.is_target_position() || root_link == nullptr || evaluation_time_ == MIN_DT) { return move; }
+        if (data_.is_target_root())
+        {
+            move.prior = detail::link_move(*root_link, evaluation_time_).prior;
+            return move;
+        }
+        if (!inherited_sampled_transition())
+        {
+            const auto endpoint = data_.resolved_endpoint_data(evaluation_time_);
+            if (const auto *link = detail::target_link_storage(endpoint); link != nullptr)
+            {
+                move.prior = detail::link_move(*link, evaluation_time_).prior;
+            }
+            return move;
+        }
+
+        // Follow the path from the root link in the data it shows now and in
+        // the data it showed before. A dictionary's slot is an ordinal within
+        // one producer, and the path node can keep the one of an earlier
+        // producer, so both are followed by the node's key.
+        const auto *root_schema = detail::target_link_schema(data_.raw_data);
+        if (root_schema == nullptr) { return move; }
+        std::vector<const detail::TSInputTargetActiveNode *> path;
+        for (const auto *node = data_.target_path_node(); node != nullptr && node->parent != nullptr; node = node->parent)
+        {
+            path.push_back(node);
+        }
+        detail::SampledMove at{.current = root_link->producer_view(),
+                               .prior = detail::shown_before(data_.raw_data, evaluation_time_),
+                               .time = evaluation_time_};
+        const auto *at_schema = root_schema;
+        for (auto step = path.rbegin(); step != path.rend(); ++step)
+        {
+            const auto &node = **step;
+            const auto &ops = detail::input_endpoint_ops_for(at_schema);
+            if (!at.current.valid() || ops.target_child == nullptr || ops.child_schema == nullptr) { return move; }
+            const bool by_key = at.current.ops().kind == TSTypeKind::TSD;
+            // A key that cannot be looked up (NaN) showed nothing before.
+            if (by_key && !node.entry_key.has_value()) { return move; }
+            const auto child = detail::target_child_at_node(at_schema, at.current, node);
+            if (by_key && !child.valid()) { return move; }
+            // The link of a forwarded child knows whether that child moved by
+            // itself, below an ancestor that did not.
+            auto next = by_key ? detail::keyed_child_move(at, node.entry_key.view(), child.borrowed_ref())
+                               : detail::indexed_child_move(at, node.slot, child.borrowed_ref());
+            at = std::move(next);
+            at_schema = ops.child_schema(at_schema, node.slot);
+            if (at_schema == nullptr) { return move; }
+        }
+        move.prior = std::move(at.prior);
+        return move;
+    }
+
+    bool TSInputView::moved_to_vacant_structure() const
+    {
+        const auto &data = data_view();
+        if ((data.valid() && data.has_current_value()) || !inherited_sampled_transition()) { return false; }
+        return detail::vacant_structure(data) || detail::vacant_structure(parent_input().data_view());
+    }
+
+    const detail::SampledMove &TSInputView::retained_sampled_move() const
+    {
+        const auto *link = data_.link_storage();
+        if (link == nullptr) { throw std::logic_error("retained_sampled_move requires a target-link position"); }
+        auto &cache = link->sampled_delta_;
+        if (cache == nullptr) { cache = std::make_unique<detail::TSInputTargetLinkStorage::SampledDeltaCache>(); }
+        if (cache->moves_time != evaluation_time_)
+        {
+            cache->moves.clear();
+            cache->moves_time = evaluation_time_;
+        }
+        auto &entry = cache->moves[data_.target_path_node()];
+        entry = sampled_move();
+        return entry;
     }
 
     bool TSInputView::sampled_structural_transition() const noexcept

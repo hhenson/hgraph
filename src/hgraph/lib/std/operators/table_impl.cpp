@@ -914,19 +914,37 @@ namespace hgraph::stdlib
                 }
             }
 
+            /** `` under key 'a' / 7``, outermost first; empty for no TSD. */
+            [[nodiscard]] std::string key_text(const KeyChain *chain)
+            {
+                if (chain == nullptr) { return {}; }
+                return fmt::format("{}{}",
+                                   chain->parent == nullptr ? " under key " : key_text(chain->parent) + " / ",
+                                   chain->key->to_string());
+            }
+
             void emit_frame_rows(const TsTableLayout &layout, const TSInputView &leaf,
                                  const RowScalars &scalars, const KeyChain *chain,
                                  const RowSink &sink, bool reject_empty_frames)
             {
                 const ValueView view = leaf.value();
-                const Frame    &frame = view.checked_as<Frame>();
+                const Frame     frame = contiguous_frame(view.checked_as<Frame>());
                 if (!frame.has_value())
                 {
-                    return;
+                    // The rows could not tell it from a frame with no rows.
+                    throw std::invalid_argument(fmt::format(
+                        "{}: the Frame{} holds no table", reject_empty_frames ? "record" : "to_table",
+                        key_text(chain)));
                 }
                 if (frame_rows(frame) == 0 && reject_empty_frames)
                 {
                     throw std::invalid_argument("record: zero-row Frame ticks cannot be recorded");
+                }
+                if (frame_rows(frame) == 0 && chain != nullptr)
+                {
+                    throw std::invalid_argument(fmt::format(
+                        "to_table: the Frame{} has no rows, and the table has no row to say so",
+                        key_text(chain)));
                 }
                 for (std::int64_t r = 0; r < frame_rows(frame); ++r)
                 {
@@ -1231,7 +1249,9 @@ namespace hgraph::stdlib
                 apply_current_value(out, rows.front().view());
                 return;
             }
-            if (rows.empty())
+            // No rows from a lone Frame is a frame with no rows, which from_table
+            // reads back. Under a TSD it means that no key had anything to emit.
+            if (rows.empty() && (layout.partitioned() || layout.frame_converter == nullptr))
             {
                 return;
             }

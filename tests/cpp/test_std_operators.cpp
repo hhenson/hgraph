@@ -709,6 +709,16 @@ namespace
         }
     };
 
+    struct ScheduleFromStart
+    {
+        static constexpr auto name = "schedule_from_start";
+
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<TimeDelta>> delay, Port<TS<DateTime>> start)
+        {
+            return wire<stdlib::schedule, TS<Bool>>(w, delay, start, Bool{true}, Int{6});
+        }
+    };
+
     struct ScheduleWithClearableStart
     {
         static Port<TS<Bool>> compose(Wiring &w, Port<TS<TimeDelta>> delay, Port<TS<Int>> offset)
@@ -2292,6 +2302,27 @@ namespace
         }
     };
 
+    struct FloatToIntGraph
+    {
+        static constexpr auto name = "float_to_int_graph";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Float>> ts)
+        {
+            return wire<stdlib::convert, TS<Int>>(w, ts).as<TS<Int>>();
+        }
+    };
+
+    struct AnyFloatToIntGraph
+    {
+        static constexpr auto name = "any_float_to_int_graph";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Float>> ts)
+        {
+            auto boxed = wire<stdlib::convert, TS<AnyValue>>(w, ts);
+            return wire<stdlib::convert, TS<Int>>(w, boxed);
+        }
+    };
+
     struct AnyDateRoundTripGraph
     {
         static constexpr auto name = "any_date_round_trip_graph";
@@ -2300,6 +2331,27 @@ namespace
         {
             auto boxed = wire<stdlib::convert, TS<AnyValue>>(w, ts);
             return wire<stdlib::convert, TS<DateTime>>(w, boxed);
+        }
+    };
+
+    struct DateTimeToDateGraph
+    {
+        static constexpr auto name = "date_time_to_date_graph";
+
+        static Port<TS<Date>> compose(Wiring &w, Port<TS<DateTime>> ts)
+        {
+            return wire<stdlib::convert, TS<Date>>(w, ts).as<TS<Date>>();
+        }
+    };
+
+    struct AnyDateTimeToDateGraph
+    {
+        static constexpr auto name = "any_date_time_to_date_graph";
+
+        static Port<TS<Date>> compose(Wiring &w, Port<TS<DateTime>> ts)
+        {
+            auto boxed = wire<stdlib::convert, TS<AnyValue>>(w, ts);
+            return wire<stdlib::convert, TS<Date>>(w, boxed);
         }
     };
 
@@ -2635,6 +2687,25 @@ TEST_CASE("std operators: identity conversion follows reference rebinding and va
                      values<Int>(1, 2, none, none, none),
                      values<Int>(10, none, none, 20, none)),
                  values<Int>(1, 2, 10, 20, 2));
+}
+
+TEST_CASE("std operators: float to int conversion raises when the value does not fit")
+{
+    stdlib::register_standard_operators();
+
+    constexpr Float two_63 = 0x1p63;
+    const auto fits = values<Float>(2.7, -2.7, -two_63, std::nextafter(two_63, 0.0));
+    const auto ints = values<Int>(2, -2, std::numeric_limits<Int>::min(), Int{9'223'372'036'854'774'784});
+    CHECK_OUTPUT(eval_node<FloatToIntGraph>(fits), ints);
+    CHECK_OUTPUT(eval_node<AnyFloatToIntGraph>(fits), ints);
+
+    const Float inf = std::numeric_limits<Float>::infinity();
+    for (const Float bad : {std::numeric_limits<Float>::quiet_NaN(), inf, -inf, 1e30, -1e30, two_63})
+    {
+        INFO(bad);
+        CHECK_THROWS(eval_node<FloatToIntGraph>(values<Float>(bad)));
+        CHECK_THROWS(eval_node<AnyFloatToIntGraph>(values<Float>(bad)));
+    }
 }
 
 TEST_CASE("std operators: convert parses a string into a number")
@@ -3609,6 +3680,69 @@ TEST_CASE("std operators: date and timedelta arithmetic matches Python normalize
             values<Date>(ymd(2020, 1, 2), ymd(2020, 1, 2)),
             values<TimeDelta>(hours{23}, microseconds{-1})),
         values<Date>(ymd(2020, 1, 2), ymd(2020, 1, 3)));
+}
+
+TEST_CASE("std operators: date and timedelta arithmetic raises outside years 1 to 9999")
+{
+    stdlib::register_standard_operators();
+    for (const int count : {23'936'532, 24'000'000})
+    {
+        INFO(count);
+        const TimeDelta delta = duration_cast<TimeDelta>(days{count});
+        CHECK_THROWS(eval_node<stdlib::add_>(values<Date>(ymd(2026, 1, 1)), values<TimeDelta>(delta)));
+        CHECK_THROWS(eval_node<stdlib::sub_>(values<Date>(ymd(2026, 1, 1)), values<TimeDelta>(delta)));
+    }
+}
+
+TEST_CASE("std operators: combining a year, month and day raises when there is no such date")
+{
+    stdlib::register_standard_operators();
+    const auto combined = [](Int year, Int month, Int day) {
+        return eval_node<stdlib::combine_date_impl>(values<Int>(year), values<Int>(month), values<Int>(day));
+    };
+    CHECK_OUTPUT(combined(1, 1, 1), values<Date>(ymd(1, 1, 1)));
+    CHECK_OUTPUT(combined(2024, 2, 29), values<Date>(ymd(2024, 2, 29)));
+    CHECK_OUTPUT(combined(9999, 12, 31), values<Date>(ymd(9999, 12, 31)));
+
+    // The last four are ordinary dates once a 16-bit year or an 8-bit month or day wraps.
+    constexpr Int two_32 = Int{1} << 32;
+    for (const auto &[year, month, day] :
+         {std::array<Int, 3>{2024, 2, 31}, {2023, 2, 29}, {2024, 0, 1}, {2024, 13, 1}, {2024, 1, 0},
+          {2024, 1, -1}, {0, 1, 1}, {-1, 1, 1}, {10000, 1, 1}, {100000, 1, 1},
+          {67562, 1, 1}, {2024, 257, 1}, {2024, 2, 257}, {two_32 + 2024, two_32 + 1, two_32 + 1}})
+    {
+        INFO(year << "-" << month << "-" << day);
+        CHECK_THROWS(combined(year, month, day));
+    }
+}
+
+TEST_CASE("std operators: a datetime outside years 1 to 9999 has no date, text or date parts")
+{
+    stdlib::register_standard_operators();
+
+    const DateTime first{sys_days{ymd(1, 1, 1)}};
+    const DateTime last = DateTime{sys_days{ymd(9999, 12, 31)}} + hours{24} - microseconds{1};
+    CHECK_OUTPUT(eval_node<DateTimeToDateGraph>(values<DateTime>(first, last)),
+                 values<Date>(ymd(1, 1, 1), ymd(9999, 12, 31)));
+    CHECK_OUTPUT(eval_node<AnyDateTimeToDateGraph>(values<DateTime>(first, last)),
+                 values<Date>(ymd(1, 1, 1), ymd(9999, 12, 31)));
+    CHECK_OUTPUT(eval_node<stdlib::str_>(values<DateTime>(first, last)),
+                 values<Str>(Str{"0001-01-01 00:00:00"}, Str{"9999-12-31 23:59:59.999999"}));
+    CHECK_OUTPUT(eval_node<stdlib::year>(values<DateTime>(first, last)), values<Int>(1, 9999));
+
+    // 23'936'532 days is 65'536 years: a 16-bit year wraps back to 2026.
+    const DateTime start{sys_days{ymd(2026, 1, 1)}};
+    for (const DateTime when : {first - microseconds{1}, last + microseconds{1},
+                                start + days{23'936'532}, start - days{23'936'532}})
+    {
+        INFO(when.time_since_epoch().count());
+        CHECK_THROWS(eval_node<DateTimeToDateGraph>(values<DateTime>(when)));
+        CHECK_THROWS(eval_node<AnyDateTimeToDateGraph>(values<DateTime>(when)));
+        CHECK_THROWS(eval_node<stdlib::str_>(values<DateTime>(when)));
+        CHECK_THROWS(eval_node<stdlib::year>(values<DateTime>(when)));
+        CHECK_THROWS(eval_node<stdlib::month>(values<DateTime>(when)));
+        CHECK_THROWS(eval_node<stdlib::day>(values<DateTime>(when)));
+    }
 }
 
 TEST_CASE("std operators: div_ produces a different result type (int / int -> float)")
@@ -5064,6 +5198,13 @@ TEST_CASE("std operators: stream operators cover sampling filtering slicing and 
     // schedules. Real-time executors still supply an explicit wall clock.
     CHECK_OUTPUT(eval_node<stdlib::lag>(values<Int>(1), MIN_TD, Bool{true}),
                  values<Int>(none, 1));
+    // A shorter period applies to the values already waiting. Overdue values
+    // come out one in each cycle, in arrival order.
+    CHECK_OUTPUT(eval_node<stdlib::lag>(values<Int>(1, 2), values<TimeDelta>(10 * MIN_TD, 2 * MIN_TD)),
+                 values<Int>(none, none, 1, 2));
+    CHECK_OUTPUT(eval_node<stdlib::lag>(values<Int>(1, 2, 3),
+                                        values<TimeDelta>(10 * MIN_TD, none, none, none, none, MIN_TD)),
+                 values<Int>(none, none, none, none, none, 1, 2, 3));
     CHECK_OUTPUT(eval_node<stdlib::schedule>(MIN_TD, Bool{true}, Int{1}, Bool{true}),
                  values<Bool>(none, true));
     CHECK_OUTPUT(eval_node<stdlib::schedule>(values<TimeDelta>(MIN_TD),
@@ -5327,6 +5468,29 @@ TEST_CASE("std operators: clearing the optional start preserves scheduled alarms
     CHECK(offsets(values<Int>(0, none, none, none, none, -1)) == original);
     CHECK(offsets(values<Int>(0, none, 2)) == std::vector<std::size_t>{7, 12, 17, 22});
     CHECK(offsets(values<Int>(0, none, -1, none, none, none, 6)) == std::vector<std::size_t>{5, 11, 16, 21, 26});
+}
+
+TEST_CASE("std operators: a new schedule delay replaces the pending alarm")
+{
+    stdlib::register_standard_operators();
+    using Offsets = std::vector<std::size_t>;
+    const auto offsets = [](const auto &ticks) {
+        Offsets result;
+        for (std::size_t i = 0; i < ticks.size(); ++i) { if (ticks[i]) { result.push_back(i); } }
+        return result;
+    };
+    const auto run = [&](std::vector<std::optional<TimeDelta>> delays, bool initial_delay = true) {
+        return offsets(eval_node<stdlib::schedule>(delays, Bool{initial_delay}, Int{6}));
+    };
+    CHECK(run(values<TimeDelta>(MIN_TD * 5, none, MIN_TD * 10)) == Offsets{12, 22, 32, 42, 52, 62});
+    CHECK(run(values<TimeDelta>(MIN_TD * 10, none, MIN_TD * 5)) == Offsets{7, 12, 17, 22, 27, 32});
+    // Two changes before the first alarm leave one chain.
+    CHECK(run(values<TimeDelta>(MIN_TD * 5, MIN_TD * 7, MIN_TD * 10)) == Offsets{12, 22, 32, 42, 52, 62});
+    CHECK(run(values<TimeDelta>(MIN_TD * 5, none, MIN_TD * 10), false) == Offsets{0, 2, 12, 22, 32, 42});
+    // Unchanged today: the change lands on the cycle the alarm is due.
+    CHECK(run(values<TimeDelta>(MIN_TD * 5, none, none, none, none, MIN_TD * 10)) == Offsets{15, 25, 35, 45, 55, 65});
+    CHECK(offsets(eval_node<ScheduleFromStart>(values<TimeDelta>(MIN_TD * 5, none, MIN_TD * 10),
+                                               values<DateTime>(MIN_ST))) == Offsets{10, 20, 30, 40, 50, 60});
 }
 
 TEST_CASE("std operators: schedule is bounded by executor end time")
@@ -6006,6 +6170,33 @@ TEST_CASE("std operators: div_ without a policy defaults to Error and raises on 
 {
     stdlib::register_standard_operators();
     REQUIRE_THROWS(eval_node<stdlib::div_>(values<Int>(1), values<Int>(0)));
+}
+
+TEST_CASE("std operators: div_ of two timedeltas applies the divide-by-zero policy")
+{
+    using DBZ = stdlib::DivideByZero;
+    stdlib::register_standard_operators();
+
+    const Float inf  = std::numeric_limits<Float>::infinity();
+    const auto  lhs  = values<TimeDelta>(microseconds{1}, microseconds{1}, microseconds{0});
+    const auto  rhs  = values<TimeDelta>(microseconds{2}, microseconds{0}, microseconds{0});
+
+    CHECK_OUTPUT(eval_node<stdlib::div_>(values<TimeDelta>(microseconds{3}), values<TimeDelta>(microseconds{2})),
+                 values<Float>(1.5));
+    CHECK_THROWS(eval_node<stdlib::div_>(values<TimeDelta>(microseconds{1}), values<TimeDelta>(microseconds{0})));
+    CHECK_THROWS(eval_node<stdlib::div_>(values<TimeDelta>(microseconds{0}), values<TimeDelta>(microseconds{0})));
+    CHECK_THROWS(eval_node<stdlib::div_>(lhs, rhs, DBZ::Error));
+
+    CHECK_OUTPUT(eval_node<stdlib::div_>(lhs, rhs, DBZ::Inf), values<Float>(0.5, inf, inf));
+    CHECK_OUTPUT(eval_node<stdlib::div_>(lhs, rhs, DBZ::Zero), values<Float>(0.5, 0.0, 0.0));
+    CHECK_OUTPUT(eval_node<stdlib::div_>(lhs, rhs, DBZ::One), values<Float>(0.5, 1.0, 1.0));
+    CHECK_OUTPUT(eval_node<stdlib::div_>(lhs, rhs, DBZ::NoTick), values<Float>(0.5, none, none));
+
+    const auto nan = eval_node<stdlib::div_>(lhs, rhs, DBZ::Nan);
+    REQUIRE(nan.size() == 3);
+    REQUIRE((nan[1].has_value() && nan[2].has_value()));
+    CHECK(std::isnan(nan[1]->view().checked_as<Float>()));
+    CHECK(std::isnan(nan[2]->view().checked_as<Float>()));
 }
 
 TEST_CASE("std operators: request_id uses the native service identifier allocator")

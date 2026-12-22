@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from enum import Enum
 import inspect
-from typing import Any, Mapping, Set
+from typing import Any, Mapping, Optional, Set
 
 import pytest
 import json
@@ -10,6 +10,7 @@ from frozendict import frozendict as fd
 
 from hgraph import (
     TIME_SERIES_TYPE,
+    TimeSeriesSchema,
     TS,
     to_json,
     CompoundScalar,
@@ -24,6 +25,7 @@ from hgraph import (
     WiringError,
     to_json_builder,
     from_json_builder,
+    graph,
     register_json_datetime_format,
 )
 from hgraph.test import eval_node
@@ -309,6 +311,100 @@ def test_from_json_treats_a_null_tsl_element_as_no_tick():
     ) == [{0: 1, 1: 2}, {1: 9}]
 
 
+class JsonFields(TimeSeriesSchema):
+    d: TSD[str, TS[int]]
+    s: TSS[int]
+    l: TSL[TS[int], Size[2]]
+    n: TS[int]
+
+
+class JsonOuter(TimeSeriesSchema):
+    inner: TSB[JsonFields]
+    by_key: TSD[str, TSB[JsonFields]]
+
+
+class JsonOptionalField(TimeSeriesSchema):
+    o: TS[Optional[int]]
+    n: TS[int]
+
+
+@pytest.mark.parametrize(
+    ["first", "second", "expected"],
+    [
+        ['{"d": {"a": 1}}', '{"d": {"b": 2}}', {"d": fd({"b": 2})}],
+        ['{"d": {"a": 1, "b": 2}}', '{"d": {"a": null}}', {"d": fd({"a": REMOVE})}],
+        ['{"s": [1, 2]}', '{"s": [3]}', {"s": {3}}],
+        ['{"s": [1, 2]}', '{"s": {"added": [3], "removed": [1]}}', {"s": {3, Removed(1)}}],
+        ['{"l": [1, 2]}', '{"l": {"0": 5}}', {"l": fd({0: 5})}],
+        ['{"l": [1, 2]}', '{"l": [null, 9]}', {"l": fd({1: 9})}],
+    ],
+)
+def test_from_json_reads_a_bundle_field_as_its_own_delta(first: str, second: str, expected: dict):
+    """hgraph#2360: each message replaced the bundle's collections."""
+    @graph
+    def g(ts: TS[str]) -> TSB[JsonFields]:
+        return from_json[TSB[JsonFields]](ts)
+
+    assert eval_node(g, [first, second])[1] == expected
+
+
+def test_from_json_round_trips_the_ticks_of_a_bundle():
+    """hgraph#2360: ``from_json`` is the inverse of the delta writer, at any depth."""
+    ticks = [
+        {"d": {}, "s": set(), "n": 1},
+        {"d": {"a": 1, "b": 2}, "s": {1, 2}, "l": {0: 1}},
+        {"d": {"a": REMOVE, "c": 3}, "s": {Removed(1), 3}, "l": {1: 2}},
+        None,
+        {"n": 2},
+    ]
+    ticks = [t and {"inner": t, "by_key": {"k": t}} for t in ticks] + [{"by_key": {"k": REMOVE}}]
+
+    @graph
+    def direct(ts: TSB[JsonOuter]) -> TSB[JsonOuter]:
+        return ts
+
+    @graph
+    def through_json(ts: TSB[JsonOuter]) -> TSB[JsonOuter]:
+        return from_json[TSB[JsonOuter]](to_json(ts, delta=True))
+
+    expected = eval_node(direct, ticks)
+    assert expected[0]["inner"]["d"] == {}
+    assert eval_node(through_json, ticks) == expected
+
+
+@pytest.mark.parametrize(
+    ["tp", "wrap", "text"],
+    [
+        [TSL[TS[int], Size[2]], lambda v: v, "%s"],
+        [TSD[str, TSL[TS[int], Size[2]]], lambda v: fd({"k": v}), '{"k": %s}'],
+        [TSB[JsonFields], lambda v: {"l": v}, '{"l": %s}'],
+    ],
+)
+def test_to_json_writes_a_list_element_that_has_not_ticked_as_null(tp, wrap, text: str):
+    """hgraph#2314: the writer raised until every element had a value."""
+    @graph
+    def write(ts: tp) -> TS[str]:
+        return to_json(ts)
+
+    @graph
+    def read(ts: TS[str]) -> tp:
+        return from_json[tp](ts)
+
+    texts = eval_node(write, [wrap(fd({0: 1})), wrap(fd({1: 2}))], resolution_dict={"ts": tp})
+    assert texts == [text % "[1, null]", text % "[1, 2]"]
+    # The null element does not tick.
+    assert eval_node(read, texts[:1]) == [wrap(fd({0: 1}))]
+
+
+def test_from_json_reads_a_null_optional_field_as_its_unset_value():
+    @graph
+    def g(ts: TS[str]) -> TS[str]:
+        return to_json(from_json[TSB[JsonOptionalField]](ts), delta=True)
+
+    ticks = ['{"o": 1, "n": 1}', '{"o": null}', '{"n": null}']
+    assert eval_node(g, ticks) == [ticks[0], ticks[1], None]
+
+
 def test_to_json_builder_serializes_none_mapping_value_as_null():
     expected = MyNullableMappingCS(data={"Key": None})
 
@@ -317,3 +413,69 @@ def test_to_json_builder_serializes_none_mapping_value_as_null():
 
     assert payload_dict == {"data": {"Key": None}}
     assert from_json_builder(type(expected))(payload_dict) == expected
+
+
+@dataclass(frozen=True)
+class MyKey(CompoundScalar):
+    s: str
+    n: int
+
+
+@pytest.mark.parametrize("delta", [False, True])
+@pytest.mark.parametrize(
+    ["key_tp", "key"],
+    [
+        [str, 'a"b\\c'],
+        [int, 1],
+        [float, 1.5],
+        [bool, True],
+        [date, date(2024, 6, 13)],
+        [datetime, datetime(2024, 6, 13, 10, 15, 30, 42)],
+        [time, time(10, 15, 30)],
+        [timedelta, timedelta(seconds=15, microseconds=42)],
+        [ExpEnum, ExpEnum.E2],
+        [tuple[str, int], ('a"b\\c', 1)],
+        [MyKey, MyKey(s='a"b\\c', n=1)],
+    ],
+)
+def test_json_object_keys_round_trip(key_tp, key, delta):
+    text = eval_node(to_json[TSD[key_tp, TS[int]]], [{key: 5}], delta=delta)
+    assert list(json.loads(text[0]).values()) == [5]
+    assert eval_node(from_json[TSD[key_tp, TS[int]]], text) == [{key: 5}]
+
+    text = eval_node(to_json[TS[Mapping[key_tp, int]]], [{key: 5}], delta=delta)
+    assert list(json.loads(text[0]).values()) == [5]
+    assert eval_node(from_json[TS[Mapping[key_tp, int]]], text) == [{key: 5}]
+
+
+def test_json_delta_removes_a_structured_key():
+    tp = TSD[tuple[str, int], TS[int]]
+    ticks = [{("a", 1): 5}, {("a", 1): REMOVE}]
+    text = eval_node(to_json[tp], ticks, delta=True)
+    assert [list(json.loads(t).values()) for t in text] == [[5], [None]]
+    assert eval_node(from_json[tp], text) == ticks
+
+
+def test_from_json_reads_what_json_dumps_writes_for_an_emoji():
+    text = json.dumps("\U0001f600")
+    assert text == '"\\ud83d\\ude00"'
+    assert eval_node(from_json[TS[str]], [text]) == ["\U0001f600"]
+    assert eval_node(from_json[TSD[str, TS[int]]], ["{" + text + ": 1}"]) == [{"\U0001f600": 1}]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_json_non_finite_floats_round_trip_as_python_writes_them(value):
+    def same(tp, tick):
+        (text,) = eval_node(to_json[tp], [tick])
+        assert text == json.dumps(tick)
+        assert repr(json.loads(text)) == repr(tick)
+        assert repr(eval_node(from_json[tp], [text])) == repr([tick])
+
+    same(TS[float], value)
+    same(TSD[str, TS[float]], {"a": value})
+    (text,) = eval_node(to_json[TS[tuple[float, ...]]], [(1.5, value)])
+    assert text == json.dumps([1.5, value])
+    assert repr(eval_node(from_json[TS[tuple[float, ...]]], [text])) == repr([(1.5, value)])
+    (text,) = eval_node(to_json[TSD[float, TS[int]]], [{value: 1}])
+    assert text == json.dumps({value: 1})
+    assert repr(eval_node(from_json[TSD[float, TS[int]]], [text])) == repr([{value: 1}])

@@ -212,6 +212,12 @@ children of ``current`` (`TS-17`_). Every test for "was this link showing
 published state" is made on the recorded prior producer, not on whatever the
 link holds after the move. See `TS-15`_ and `REF-CHAINED`_.
 
+A position below the link is found on both producers by the same path: a
+dictionary step by its key, a list or bundle step by its index. A slot is never
+carried from one producer to the other. A growing list below the link reports
+its length (``size_modified``) in that cycle even when the current producer did
+not resize, so a copy of a longer prior list drops its tail.
+
 **P6. Ending the cycle where it began is not a move.** If the current
 producer equals the recorded prior producer, the record is dropped. The link
 restores its own stamp and its key set's stamp to what they were before the

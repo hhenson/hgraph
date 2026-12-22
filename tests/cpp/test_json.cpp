@@ -15,7 +15,10 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <string>
+#include <string_view>
 
 // JSON serialization — step 1 of the record/replay/table design record: the
 // interned per-schema JsonConverter (serializer-ops pattern) plus the
@@ -157,6 +160,34 @@ TEST_CASE("json: temporal version 2 scalar and range forms round-trip")
           "\"upper\": \"open\"}]");
 }
 
+TEST_CASE("json: civil dates in datetimes and ranges reject fields out of range")
+{
+    // Year 67562 and month or day 257 fit ``std::chrono`` types only by wrapping.
+    for (const std::string text : {"67562-01-01", "10000-01-01", "0000-12-31", "2026-257-01",
+                                   "2026-01-257", "2026-02-30", "99999999999999999999-01-01"})
+    {
+        INFO(text);
+        CHECK_THROWS_AS(from_json_string(scalar_descriptor<CivilDateTime>::value_meta(),
+                                         "\"" + text + "T00:00:00\""),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(from_json_string(scalar_descriptor<CivilDateRange>::value_meta(),
+                                         "{\"start\": \"" + text + "\", \"end\": null, "
+                                         "\"lower\": \"closed\", \"upper\": \"open\"}"),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(from_json_string(scalar_descriptor<InstantRange>::value_meta(),
+                                         "{\"start\": \"" + text + "T00:00:00Z\", \"end\": null, "
+                                         "\"lower\": \"closed\", \"upper\": \"open\"}"),
+                        std::invalid_argument);
+    }
+    for (const std::string text : {"0001-01-01", "2024-02-29", "9999-12-31"})
+    {
+        INFO(text);
+        CHECK(to_json_string(from_json_string(scalar_descriptor<CivilDateTime>::value_meta(),
+                                              "\"" + text + "T00:00:00\"").view()) ==
+              "\"" + text + "T00:00:00\"");
+    }
+}
+
 TEST_CASE("json: schema-directed temporal reads accept legacy version 1 text")
 {
     using namespace std::chrono;
@@ -169,6 +200,12 @@ TEST_CASE("json: schema-directed temporal reads accept legacy version 1 text")
     CHECK(instant.view().checked_as<DateTime>() == expected_instant);
     CHECK(to_json_string(instant.view()) ==
           "\"2024-06-13T10:15:30.000042Z\"");
+    CHECK_THROWS_AS(to_json_string(Value{Instant{Duration{2'069'883'590'400'000'000}}}.view()),
+                    std::overflow_error);
+    CHECK(from_json_string(scalar_descriptor<Date>::value_meta(), "\"0001-01-01\"")
+              .view().checked_as<Date>() == Date{year{1}, month{1}, day{1}});
+    CHECK_THROWS_AS(from_json_string(scalar_descriptor<Date>::value_meta(), "\"0000-12-31\""),
+                    std::overflow_error);
 
     const Value positive_duration = from_json_string(
         scalar_descriptor<TimeDelta>::value_meta(),
@@ -480,6 +517,35 @@ TEST_CASE("json: ad-hoc binding captures polymorphism outside a graph scope")
     CHECK(type_system_lock_count() == before);
 }
 
+TEST_CASE("json: a nullable tuple keeps its unset element (hgraph#2314)")
+{
+    auto       &registry = TypeRegistry::instance();
+    const auto  element  = registry.scalar_type<Int>();
+    const auto *nullable = registry.nullable_tuple(element.schema());
+    ListBuilder builder{element, *nullable};
+    builder.push_back(Int{1});
+    builder.push_back_unset();
+    const Value value = builder.build();
+
+    CHECK(to_json_string(value.view()) == "[1, null]");
+    const Value back = from_json_string(nullable, "[1, null]");
+    CHECK(back.view().as_list().at(0).checked_as<Int>() == Int{1});
+    CHECK_FALSE(back.view().as_list().at(1).has_value());
+    CHECK(back.equals(value));
+    CHECK(to_json_string(from_json_string(nullable, "[null, 2, null]").view()) == "[null, 2, null]");
+    CHECK_THROWS(from_json_string(nullable, "[1, null"));
+    CHECK_THROWS(from_json_string(nullable, "[1, nullx]"));
+
+    // An Optional element reads its own null: the element is set, and holds nothing.
+    const auto *optionals = registry.nullable_tuple(registry.optional(element.schema()));
+    const Value held      = from_json_string(optionals, "[1, null]");
+    CHECK(held.view().as_list().at(1).has_value());
+    CHECK(to_json_string(held.view()) == "[1, null]");
+
+    // A list that is not nullable still refuses null.
+    CHECK_THROWS(from_json_string(registry.list(element.schema()), "[1, null]"));
+}
+
 TEST_CASE("json: unset bundle fields are omitted on write and null on read")
 {
     auto &registry = TypeRegistry::instance();
@@ -498,4 +564,216 @@ TEST_CASE("json: unset bundle fields are omitted on write and null on read")
     auto        bundle = back.view().as_bundle();
     CHECK(bundle.at("count").checked_as<Int>() == Int{5});
     CHECK_FALSE(bundle.at("label").has_value());
+}
+
+TEST_CASE("json: every key type reads back the object key it writes")
+{
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<Int>("int");
+    const auto *text = registry.register_scalar<Str>("str");
+    const auto *side = registry.enum_type("tests.json_key.Side", {{"BUY", 1}, {"SELL", 2}});
+    const auto *pair = registry.tuple({integer, text});
+    const auto *bundle = registry.un_named_bundle({{"n", integer}, {"s", text}});
+
+    const auto check = [&](const ValueTypeMetaData *key, std::string_view json) {
+        CAPTURE(json);
+        const auto *meta = registry.map(key, integer);
+        CHECK(to_json_string(from_json_string(meta, json).view()) == json);
+        const auto bound = bind_json_converter(meta);
+        std::string out;
+        bound.write(from_json_string(bound, json).view(), out);
+        CHECK(out == json);
+    };
+    check(text, R"({"a\"b\\c": 1})");
+    check(integer, R"({"42": 1})");
+    check(scalar_descriptor<Bool>::value_meta(), R"({"true": 1})");
+    check(scalar_descriptor<Float>::value_meta(), R"({"1.5": 1})");
+    check(scalar_descriptor<Date>::value_meta(), R"({"2024-06-13": 1})");
+    check(scalar_descriptor<DateTime>::value_meta(), R"({"2024-06-13T10:15:30.000042Z": 1})");
+    check(scalar_descriptor<Time>::value_meta(), R"({"10:15:30": 1})");
+    check(scalar_descriptor<TimeDelta>::value_meta(), R"({"15000042us": 1})");
+    check(side, R"({"SELL": 1})");
+    check(pair, R"({"[1, \"a\\\"b\"]": 1})");
+    check(bundle, R"({"{\"n\": 1, \"s\": \"a\\\\b\"}": 1})");
+
+    CHECK_THROWS_AS(from_json_string(registry.map(integer, integer), R"({"1x": 1})"), std::invalid_argument);
+}
+
+TEST_CASE("json: a surrogate pair is one character and half a pair is an error")
+{
+    const Str face{"\xF0\x9F\x98\x80"};  // U+1F600
+    CHECK(parse_json_value<Str>(R"("\ud83d\ude00")") == face);
+    CHECK(parse_json_value<Str>(R"("\uD83D\uDE00")") == face);
+    CHECK(parse_json_value<Str>("\"" + face + "\"") == face);
+    CHECK(parse_json_value<Str>(R"("\ud800\udc00\udbff\udfff")") == Str{"\xF0\x90\x80\x80\xF4\x8F\xBF\xBF"});
+    // Below U+10000 nothing changes, on either side of the surrogates.
+    CHECK(parse_json_value<Str>(R"("\u0041\u00e9\ud7ff\ue000\uffff")") ==
+          Str{"A\xC3\xA9\xED\x9F\xBF\xEE\x80\x80\xEF\xBF\xBF"});
+
+    for (const std::string_view text :
+         {R"("\ud83d")", R"("\ude00")", R"("\ude00\ud83d")", R"("\ud83d\ud83d")", R"("\ud83dx")", R"("\ud83d\n")",
+          R"("\ud83d\u0041")", R"("\ud83d\ude0")", R"("\ud83d\u)"})
+    {
+        CAPTURE(text);
+        CHECK_THROWS_AS(parse_json_value<Str>(text), std::invalid_argument);
+    }
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<Int>("int");
+    const auto *string = registry.register_scalar<Str>("str");
+    const Value map = from_json_string(registry.map(string, integer), R"({"\ud83d\ude00": 1})");
+    CHECK((*map.view().as_map().begin()).first.checked_as<Str>() == face);
+    const auto *bundle = registry.un_named_bundle({{"s", string}});
+    const Value read = from_json_string(bundle, R"({"zzz": "\ud83d\ude00", "s": "\ud83d\ude00"})");
+    CHECK(read.view().as_bundle().at("s").checked_as<Str>() == face);
+    CHECK_THROWS_AS(from_json_string(bundle, R"({"zzz": "\ud83d", "s": "a"})"), std::invalid_argument);
+}
+
+TEST_CASE("json: NaN and the infinities are the three words Python's json uses")
+{
+    constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+    constexpr double inf = std::numeric_limits<double>::infinity();
+    CHECK(round_trip(Float{inf}) == "Infinity");
+    CHECK(round_trip(Float{-inf}) == "-Infinity");
+    CHECK(to_json_string(Value{Float{nan}}.view()) == "NaN");
+    CHECK(to_json_string(Value{Float{std::copysign(nan, -1.0)}}.view()) == "NaN");
+    CHECK(std::isnan(parse_json_value<Float>(" NaN ")));
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<Int>("int");
+    const auto *number = registry.register_scalar<Float>("float");
+    const auto same = [](const ValueTypeMetaData *meta, std::string_view text) {
+        CAPTURE(text);
+        CHECK(to_json_string(from_json_string(meta, text).view()) == text);
+        const auto  bound = bind_json_converter(meta);
+        std::string out;
+        bound.write(from_json_string(bound, text).view(), out);
+        CHECK(out == text);
+    };
+    same(registry.list(number), "[NaN, 1.5, -Infinity, Infinity]");
+    same(registry.un_named_bundle({{"a", number}, {"b", number}}), R"({"a": NaN, "b": -Infinity})");
+    for (const std::string_view key : {R"({"NaN": 1})", R"({"Infinity": 1})", R"({"-Infinity": 1})"})
+    {
+        same(registry.map(number, integer), key);
+    }
+
+    // In a field the schema does not have.
+    const auto *plain = registry.un_named_bundle({{"a", integer}});
+    CHECK(from_json_string(plain, R"({"z": [NaN, {"y": -Infinity}], "x": Infinity, "a": 1})")
+              .view().as_bundle().at("a").checked_as<Int>() == Int{1});
+
+    for (const std::string_view text : {"nan", "inf", "-inf", "infinity", "INFINITY", "NAN", "-NaN", "+Infinity",
+                                        "--Infinity", "- Infinity", "NaNx", "Infinity1", "1NaN", "Inf", "N"})
+    {
+        CAPTURE(text);
+        CHECK_THROWS_AS(parse_json_value<Float>(text), std::invalid_argument);
+        CHECK_THROWS_AS(from_json_string(plain, "{\"a\": 1, \"z\": " + std::string{text} + "}"), std::invalid_argument);
+    }
+    CHECK_THROWS_AS(parse_json_value<Int>("NaN"), std::invalid_argument);
+    CHECK_THROWS_AS(parse_json_value<Int>("Infinity"), std::invalid_argument);
+}
+
+TEST_CASE("json: the depth limit can be lowered, and a bad value keeps the last good one")
+{
+    struct Restore
+    {
+        ~Restore() { set_json_depth_limit(json_depth_ceiling); }
+    } restore;
+    auto       &registry = TypeRegistry::instance();
+    const auto *plain    = registry.un_named_bundle({{"a", registry.register_scalar<Int>("int")}});
+    const auto  bound    = bind_json_converter(plain);
+
+    CHECK(json_depth_limit() == 512);
+    CHECK_NOTHROW(from_json_string(bound, R"({"a": 1, "z": [[]]})"));
+    set_json_depth_limit(2);
+    CHECK_NOTHROW(from_json_string(bound, R"({"a": 1, "z": []})"));
+    CHECK_THROWS_WITH(from_json_string(bound, R"({"a": 1, "z": [[]]})"),
+                      Catch::Matchers::ContainsSubstring("nesting depth limit of 2 exceeded"));
+    for (const std::size_t bad : {std::size_t{0}, std::size_t{513}})
+    {
+        CHECK_THROWS_WITH(set_json_depth_limit(bad), Catch::Matchers::ContainsSubstring("it stays 2"));
+        CHECK(json_depth_limit() == 2);
+    }
+}
+
+TEST_CASE("json: an unset optional key and the text null are two keys")
+{
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<Int>("int");
+    const auto  round_trip = [&](const ValueTypeMetaData *key, std::string_view text) {
+        const auto *map = registry.map(registry.optional(key), integer);
+        CHECK(to_json_string(from_json_string(map, text).view()) == text);
+        CHECK(to_json_string(from_json_string(bind_json_converter(map), text).view()) == text);
+        return from_json_string(map, text).view().as_map().size();
+    };
+    const auto *str = registry.register_scalar<Str>("str");
+    CHECK(round_trip(str, R"({"null": 1})") == 1);
+    CHECK(round_trip(str, R"({"\"null\"": 1})") == 1);
+    CHECK(round_trip(str, R"({"\"\\\"quoted\"": 1})") == 1);
+    CHECK(round_trip(str, R"({"plain": 1})") == 1);
+    CHECK(round_trip(registry.register_scalar<Date>("date"), R"({"null": 1})") == 1);
+    CHECK(round_trip(registry.register_scalar<Date>("date"), R"({"2026-12-22": 1})") == 1);
+    CHECK(round_trip(integer, R"({"null": 1})") == 1);
+    CHECK(round_trip(integer, R"({"7": 1})") == 1);
+
+    // Together they are two entries, and the order does not matter.
+    const auto *map  = registry.map(registry.optional(str), integer);
+    const auto  both = from_json_string(map, R"({"null": 1, "\"null\"": 2, "x": 3})");
+    CHECK(both.view().as_map().size() == 3);
+    CHECK(from_json_string(map, to_json_string(both.view())).view().equals(both.view()));
+}
+
+TEST_CASE("json: text nested past the limit is a parse error, not a stack overflow")
+{
+    constexpr std::size_t limit = json_depth_ceiling;
+    const auto repeat = [](std::string_view part, std::size_t count) {
+        std::string out;
+        out.reserve(part.size() * count);
+        for (std::size_t i = 0; i < count; ++i) { out += part; }
+        return out;
+    };
+    const auto brackets = [&](std::size_t depth) { return repeat("[", depth) + repeat("]", depth); };
+    const auto braces = [&](std::size_t depth) { return repeat("{\"a\":", depth) + "1" + repeat("}", depth); };
+    const auto refuses = [](const ValueTypeMetaData *meta, const std::string &text) {
+        CHECK_THROWS_WITH(from_json_string(meta, text),
+                          Catch::Matchers::ContainsSubstring("nesting depth limit of 512 exceeded"));
+        CHECK_THROWS_WITH(from_json_string(bind_json_converter(meta), text),
+                          Catch::Matchers::ContainsSubstring("nesting depth limit of 512 exceeded"));
+    };
+
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<Int>("int");
+
+    // An unknown field. The object that holds it is one level.
+    const auto *plain = registry.un_named_bundle({{"a", integer}});
+    const auto unknown = [](const std::string &value) { return "{\"a\": 1, \"zzz\": " + value + "}"; };
+    CHECK_NOTHROW(from_json_string(plain, unknown(brackets(limit - 1))));
+    CHECK_NOTHROW(from_json_string(plain, unknown(braces(limit - 1))));
+    refuses(plain, unknown(brackets(limit)));
+    refuses(plain, unknown(braces(limit)));
+    refuses(plain, unknown(brackets(1'000'000)));
+    refuses(plain, unknown(braces(1'000'000)));
+
+    // The scan for a polymorphic type name.
+    const auto *base = registry.bundle("tests.json_depth", "Base", {{"id", integer}}, {}, true);
+    static_cast<void>(registry.bundle("tests.json_depth", "Child", {{"id", integer}, {"n", integer}}, {base}));
+    const auto poly = [](const std::string &value) {
+        return "{\"zzz\": " + value + ", \"__type__\": \"tests.json_depth::Child\", \"id\": 1, \"n\": 2}";
+    };
+    const auto bound = bind_json_converter(base);
+    CHECK_NOTHROW(from_json_string(bound, poly(brackets(limit - 1))));
+    for (const auto &value : {brackets(limit), braces(limit), brackets(1'000'000), braces(1'000'000)})
+    {
+        CHECK_THROWS_WITH(from_json_string(bound, poly(value)),
+                          Catch::Matchers::ContainsSubstring("nesting depth limit of 512 exceeded"));
+    }
+
+    // Values of a recursive bundle nest as deep as the text does.
+    const auto *chain = registry.recursive_bundle("tests.json_depth", "Chain", {{"v", integer}, {"next", nullptr}});
+    const auto linked = [&](std::size_t depth) {
+        return repeat("{\"v\": 1, \"next\": ", depth - 1) + "{\"v\": 1}" + repeat("}", depth - 1);
+    };
+    CHECK(from_json_string(chain, linked(limit)).view().as_bundle().at("v").checked_as<Int>() == Int{1});
+    refuses(chain, linked(limit + 1));
+    refuses(chain, linked(1'000'000));
 }

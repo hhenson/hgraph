@@ -1492,7 +1492,7 @@ class _div__Operator(_Protocol):
     - ``div_(lhs: TIME_SERIES_TYPE, rhs: TIME_SERIES_TYPE_1) -> OUT``
     - ``div_(lhs: TS[timedelta], rhs: TS[int]) -> TS[timedelta]``
     - ``div_(lhs: TS[timedelta], rhs: TS[float]) -> TS[timedelta]``
-    - ``div_(lhs: TS[timedelta], rhs: TS[timedelta]) -> TS[float]``
+    - ``div_(lhs: TS[timedelta], rhs: TS[timedelta], divide_by_zero: DivideByZero = ...) -> TS[float]``
 
     Time-series parameters accept wiring ports and compatible plain
     values that can be lifted to constant sources. Generic names use
@@ -1522,7 +1522,7 @@ class _div__Operator(_Protocol):
     @_overload
     def __call__(self, lhs: _WiringPort | _timedelta, rhs: _WiringPort | float) -> _WiringPort: ...
     @_overload
-    def __call__(self, lhs: _WiringPort | _timedelta, rhs: _WiringPort | _timedelta) -> _WiringPort: ...
+    def __call__(self, lhs: _WiringPort | _timedelta, rhs: _WiringPort | _timedelta, divide_by_zero: _DivideByZero = ...) -> _WiringPort: ...
     def __getitem__(self, item: _Any, /) -> _Self: ...
 
 div_: _div__Operator
@@ -2192,7 +2192,7 @@ class _from_data_frame_Operator(_Protocol):
        Key column used by keyed output schemas. Optional in overloads that show ``= ...``.
 
     ``value_col`` : scalar; ``str``
-       Value column used by scalar output schemas. Optional in overloads that show ``= ...``.
+       Value column used by scalar output schemas, and by keyed output with one scalar per key. If the frame has no column of this name, or it is the key column, that keyed output reads the first column that is neither ``dt_col`` nor ``key_col``. Optional in overloads that show ``= ...``.
 
     ``offset`` : scalar; ``timedelta``
        Duration added to every replay timestamp. Optional in overloads that show ``= ...``.
@@ -2242,7 +2242,7 @@ class _from_data_frame_batches_Operator(_Protocol):
        Key column used by keyed output schemas. Optional in overloads that show ``= ...``.
 
     ``value_col`` : scalar; ``str``
-       Value column used by scalar output schemas. Optional in overloads that show ``= ...``.
+       Value column used by scalar output schemas, and by keyed output with one scalar per key. If the frame has no column of this name, or it is the key column, that keyed output reads the first column that is neither ``dt_col`` nor ``key_col``. Optional in overloads that show ``= ...``.
 
     ``offset`` : scalar; ``timedelta``
        Duration added to every replay timestamp. Optional in overloads that show ``= ...``.
@@ -2277,6 +2277,10 @@ class _from_json_Operator(_Protocol):
     """Parse JSON text directly into an explicitly selected time-series schema. Each parsed value is applied as that tick's delta, so collection removals and structural updates follow the target type's normal delta semantics.
 
     Being a delta, an absent member is UNCHANGED rather than removed: a bare ``[..]`` for a ``TSS`` adds its members, and removal needs the explicit ``{"added": [..], "removed": [..]}`` form. A ``null`` element of a ``TSL`` array means that element does not tick. A growing list takes its length from the array. Both kinds accept a delta object with a ``modified`` index map and ``removed`` indices. Supply ``size_modified`` to resize a growing list. A window recording publishes only at its recorded rows. Versioned events retain sample timestamps. Historical held arrays use the row time, and untagged scalar arrivals prune the window when the next arrival is read.
+
+    Each field of a ``TSB`` is read as a delta of its own type. A field that is absent or ``null`` is unchanged, and an unknown field is skipped. ``null`` for a ``TS[Optional[T]]`` field is that field's unset value.
+
+    The words ``NaN``, ``Infinity`` and ``-Infinity`` are read as floats, as Python's ``json`` module reads them. No other spelling is.
 
     Parameters
     ~~~~~~~~~~
@@ -3444,6 +3448,8 @@ json_as_str: _json_as_str_Operator
 class _json_decode_Operator(_Protocol):
     """Parse JSON text into hgraph's dynamic JSON-tree value.
 
+    The words ``NaN``, ``Infinity`` and ``-Infinity`` are read as floats, as Python's ``json`` module reads them. No other spelling is.
+
     Parameters
     ~~~~~~~~~~
 
@@ -3484,7 +3490,9 @@ class _json_decode_Operator(_Protocol):
 json_decode: _json_decode_Operator
 
 class _json_encode_Operator(_Protocol):
-    """Encode a dynamic JSON-tree value as standards-compliant JSON text.
+    """Encode a dynamic JSON-tree value as JSON text.
+
+    NaN and the infinities are written as ``NaN``, ``Infinity`` and ``-Infinity``, as Python's ``json`` module writes them. RFC 8259 has no such numbers, so a strict JSON reader refuses the text.
 
     Parameters
     ~~~~~~~~~~
@@ -3566,7 +3574,7 @@ class _keys__Operator(_Protocol):
 keys_: _keys__Operator
 
 class _lag_Operator(_Protocol):
-    """Delay every input tick by a tick count or elapsed duration. Tick-count lag replays the value after that many later source ticks; duration lag schedules it for ``input_time + period``. @note Cost: O(delta) per tick; retains up to ``period`` pending deltas.
+    """Delay every input tick by a tick count or elapsed duration. Tick-count lag replays the value after that many later source ticks; duration lag schedules it for ``input_time + period``. Duration lag loses no value and keeps arrival order: at most one value comes out in each cycle, and overdue values follow in the next cycles. When a ``TS[timedelta]`` period changes, waiting values take the new period. @note Cost: O(delta) per tick; retains up to ``period`` pending deltas.
 
     Parameters
     ~~~~~~~~~~
@@ -7785,6 +7793,8 @@ to_instant: _to_instant_Operator
 class _to_json_Operator(_Protocol):
     """Serialize each time-series tick as JSON text. Full-value mode encodes the current value; delta mode encodes the canonical per-tick delta used by record/replay and preserves removals explicitly. If the time series contains a window, delta mode wraps the event in a versioned object. Removed and replaced samples retain their original times.
 
+    NaN and the infinities are written as ``NaN``, ``Infinity`` and ``-Infinity``, as Python's ``json`` module writes them. RFC 8259 has no such numbers, so a strict JSON reader refuses the text.
+
     Parameters
     ~~~~~~~~~~
 
@@ -7825,6 +7835,8 @@ to_json: _to_json_Operator
 
 class _to_table_Operator(_Protocol):
     """Table serialization operators (design record: *Record/replay, tables and const_fn*, P4 + step 6). ``to_table`` is the Python-parity TUPLE-ROW protocol: each tick converts to bitemporal row values ``[date, as_of, {removed, *keys}(per TSD level), *value columns]`` — ``TS<tuple[...]>`` for single-row types, ``TS<tuple[tuple[...], ...]>`` for partitioned (TSD) or multi-row (``Frame``-valued) types; unset cells are tuple field validity (Python ``None``). The output schema is computed from the resolved input at wiring. ``mode`` is a ``ToTableMode`` enum time-series (Tick/Sample/Snap) defaulting to Tick.
+
+    A ``Frame`` with no rows is an empty tuple of rows. Under a TSD it is an error, because no row can say that a key's frame is empty. A ``Frame`` that holds no table is always an error.
 
     ``from_table`` reverses it, applying each row as the tick's delta at the resolved output (supplied at the wiring site: ``wire<from_table, TS<MySchema>>(w, ts)``); removed flags map to TSD key removals. The record/replay backends bypass tuple materialisation and drive the selected ``TableTypeOps`` into Arrow builders directly.
 

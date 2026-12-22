@@ -87,6 +87,7 @@ set(HGRAPH_RUNTIME_SOURCES
     hgraph/types/time_series/ts_input/bundle_view.cpp
     hgraph/types/time_series/ts_input/dict_view.cpp
     hgraph/types/time_series/ts_input/list_view.cpp
+    hgraph/types/time_series/ts_input/sampled_move.cpp
     hgraph/types/time_series/ts_input/set_view.cpp
     hgraph/types/time_series/ts_input/target_link.cpp
     hgraph/types/time_series/ts_input/target_link_forwarding.cpp

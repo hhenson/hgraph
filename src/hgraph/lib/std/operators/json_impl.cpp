@@ -20,6 +20,9 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 #include <ostream>
 #include <span>
 #include <stdexcept>
@@ -87,12 +90,16 @@ namespace hgraph::stdlib::json_tree
 
     struct JsonValue::Document
     {
-        explicit Document(Str text)
+        explicit Document(std::string_view text)
             : padded(text)
             , parser(std::make_unique<simdjson::dom::parser>())
+            , error(parser->parse(padded).get(root))
         {
-            auto parsed = parser->parse(padded);
-            if (auto error = parsed.get(root))
+        }
+
+        void require_parsed() const
+        {
+            if (error != simdjson::SUCCESS)
             {
                 throw std::invalid_argument(fmt::format("json_decode: {}", simdjson::error_message(error)));
             }
@@ -101,6 +108,7 @@ namespace hgraph::stdlib::json_tree
         simdjson::padded_string                padded;
         std::unique_ptr<simdjson::dom::parser> parser;
         simdjson::dom::element                 root;
+        simdjson::error_code                   error;
     };
 
     struct JsonValue::Access
@@ -219,7 +227,9 @@ namespace hgraph::stdlib::json_tree
                     }
                     else if (key_meta == scalar_descriptor<Float>::value_meta())
                     {
-                        key_text = Value{Str{fmt::format("{}", key.checked_as<Float>())}};
+                        std::string number;
+                        json_detail::append_float(key.checked_as<Float>(), number);
+                        key_text = Value{Str{std::move(number)}};
                     }
                     else if (key_meta == scalar_descriptor<Bool>::value_meta())
                     {
@@ -346,7 +356,7 @@ namespace hgraph::stdlib::json_tree
         }
         if (meta == scalar_descriptor<Float>::value_meta())
         {
-            out += fmt::format("{}", inner.checked_as<Float>());
+            json_detail::append_float(inner.checked_as<Float>(), out);
             return;
         }
         if (meta == scalar_descriptor<Str>::value_meta())
@@ -387,12 +397,63 @@ namespace hgraph::stdlib::json_tree
         throw std::invalid_argument("JSON tree: unsupported node content");
     }
 
-    [[nodiscard]] Value value_from_simdjson(simdjson::dom::element element)
+    /** JSON text that holds NaN or an infinity, in a form simdjson can parse:
+        ``null`` stands in for each word, and ``nulls`` says what every bare
+        ``null`` of the text stands for, in document order. simdjson still
+        judges the grammar, so a word is accepted exactly where a value is. */
+    struct NonFiniteText
+    {
+        explicit NonFiniteText(std::string_view source)
+        {
+            constexpr std::string_view null{"null"};
+            text.reserve(source.size() + null.size());
+            for (std::size_t pos = 0; pos < source.size();)
+            {
+                const std::string_view rest = source.substr(pos);
+                std::size_t            size = 1;
+                if (rest.front() == '"')
+                {
+                    while (size < rest.size() && rest[size] != '"') { size += rest[size] == '\\' ? 2 : 1; }
+                    size = std::min(size + 1, rest.size());
+                }
+                else if (const auto *word = json_detail::non_finite_word_at(rest))
+                {
+                    text += null;
+                    nulls.emplace_back(word->value);
+                    found = true;
+                    pos += word->text.size();
+                    continue;
+                }
+                else if (rest.starts_with(null))
+                {
+                    nulls.emplace_back(std::nullopt);
+                    size = null.size();
+                }
+                text += rest.substr(0, size);
+                pos += size;
+            }
+        }
+
+        /** The value of the next ``null`` of the document. */
+        [[nodiscard]] Value next()
+        {
+            const std::optional<double> value = nulls.at(position++);
+            return value ? Value{Float{*value}} : Value{};
+        }
+
+        std::string                        text;
+        std::vector<std::optional<double>> nulls;
+        std::size_t                        position{0};
+        bool                               found{false};
+    };
+
+    /** ``substituted`` is given when the element was parsed from its text. */
+    [[nodiscard]] Value value_from_simdjson(simdjson::dom::element element, NonFiniteText *substituted = nullptr)
     {
         switch (element.type())
         {
             case simdjson::dom::element_type::NULL_VALUE:
-                return box(Value{});
+                return box(substituted != nullptr ? substituted->next() : Value{});
             case simdjson::dom::element_type::BOOL:
                 return box(Value{Bool{static_cast<bool>(element)}});
             case simdjson::dom::element_type::INT64:
@@ -413,7 +474,7 @@ namespace hgraph::stdlib::json_tree
                 ListBuilder items{json_value_binding()};
                 for (simdjson::dom::element child : simdjson::dom::array(element))
                 {
-                    Value node = value_from_simdjson(child);
+                    Value node = value_from_simdjson(child, substituted);
                     items.push_back_copy(node.view().data());
                 }
                 return box(items.build());
@@ -425,7 +486,7 @@ namespace hgraph::stdlib::json_tree
                 for (simdjson::dom::key_value_pair field : simdjson::dom::object(element))
                 {
                     Value key{Str{std::string_view(field.key)}};
-                    Value node = value_from_simdjson(field.value);
+                    Value node = value_from_simdjson(field.value, substituted);
                     entries.set_item_copy(key.view().data(), node.view().data());
                 }
                 return box(entries.build());
@@ -453,7 +514,7 @@ namespace hgraph::stdlib::json_tree
                 out += fmt::format("{}", static_cast<std::uint64_t>(element));
                 return;
             case simdjson::dom::element_type::DOUBLE:
-                out += fmt::format("{}", static_cast<double>(element));
+                json_detail::append_float(static_cast<double>(element), out);
                 return;
             case simdjson::dom::element_type::STRING:
                 json_detail::append_escaped(std::string_view(element), out);
@@ -547,9 +608,23 @@ namespace hgraph::stdlib::json_tree
         return false;
     }
 
-    JsonValue JsonValue::parse(Str text)
+    Value JsonValue::decode(std::string_view text)
     {
-        return Access::make(std::make_shared<Document>(std::move(text)), std::string{});
+        auto document = std::make_shared<Document>(text);
+        if (document->error != simdjson::SUCCESS)
+        {
+            // simdjson has no NaN and no infinity. Only a text it refused pays
+            // for the search.
+            NonFiniteText substituted{text};
+            if (substituted.found)
+            {
+                const Document parsed{substituted.text};
+                parsed.require_parsed();
+                return value_from_simdjson(parsed.root, &substituted);
+            }
+        }
+        document->require_parsed();
+        return box(lazy_value(Access::make(std::move(document), std::string{})));
     }
 
     Value JsonValue::materialize() const
@@ -726,10 +801,11 @@ namespace hgraph::stdlib
             std::vector<ParsedChange> changes{};
         };
 
-        /** One entry of a dictionary, set or list message. */
+        /** One entry of a dictionary, set, list or bundle message. */
         struct ParsedChange
         {
             Value       key{};           ///< the TSD key or TSS member
+            std::size_t field{0};        ///< the TSB field
             bool        is_null{false};  ///< a TSD removal, or a TSL position that does not tick
             bool        removes{false};  ///< a TSS member to remove
             ParsedDelta delta{};         ///< the child's own change
@@ -763,12 +839,11 @@ namespace hgraph::stdlib
             };
             std::unique_ptr<WindowRecord> window_record;
             std::unique_ptr<LegacyList> legacy_list;
-            BoundJsonConverter        value{};    // leaf / whole-value
+            BoundJsonConverter        value{};    // leaf / held collection
             BoundJsonConverter        element{};  // TSS element
             BoundJsonConverter        delta{};    // TSL positional delta
             BoundJsonConverter        list_indices{};  // legacy fixed-list JSON
             BoundJsonConverter        key{};      // TSD key
-            const ValueTypeMetaData  *key_meta{nullptr};
             std::vector<std::unique_ptr<TsJsonPlan>> children{};
         };
 
@@ -843,8 +918,7 @@ namespace hgraph::stdlib
             {
                 case TSTypeKind::TSD: {
                     const auto *dict = time_series_schema_as<AnyTSD>(schema);
-                    plan->key_meta   = dict->key_type();
-                    plan->key        = bind_json_converter(plan->key_meta);
+                    plan->key        = bind_json_converter(dict->key_type());
                     plan->children.emplace_back(build_friendly_plan(dict->element_ts()));
                     break;
                 }
@@ -874,10 +948,9 @@ namespace hgraph::stdlib
                     break;
                 }
                 case TSTypeKind::TSB: {
-                    // write_ts_delta recurses the fields; apply_ts_json
-                    // treats a TSB as a whole-value leaf — carry both.
+                    // Both directions recurse the fields: each one is a
+                    // delta of its own shape.
                     const auto *bundle = time_series_schema_as<AnyTSB>(schema);
-                    plan->value = bind_json_converter(schema->value_schema);
                     for (std::size_t index = 0; index < bundle->field_count(); ++index)
                     {
                         plan->children.emplace_back(
@@ -920,23 +993,6 @@ namespace hgraph::stdlib
 
         namespace
         {
-            void write_json_key(const BoundJsonConverter &converter,
-                                const ValueView &key,
-                                std::string &out)
-            {
-                // Keys are STRINGIFIED (python json.dumps): a Str renders as
-                // its JSON string; other scalars render then quote.
-                std::string rendered;
-                converter.write(key, rendered);
-                if (!rendered.empty() && rendered.front() == '"') { out += rendered; }
-                else
-                {
-                    out.push_back('"');
-                    out += rendered;
-                    out.push_back('"');
-                }
-            }
-
             void write_separator(bool &first, std::string &out)
             {
                 if (!first) { out += ", "; }
@@ -954,13 +1010,13 @@ namespace hgraph::stdlib
                     for (const ValueView key : dict.removed_keys())
                     {
                         write_separator(first, out);
-                        write_json_key(plan.key, key, out);
+                        plan.key.write_key(key, out);
                         out += ": null";
                     }
                     for (auto &&[key, child] : dict.modified_items())
                     {
                         write_separator(first, out);
-                        write_json_key(plan.key, key, out);
+                        plan.key.write_key(key, out);
                         out += ": ";
                         write_friendly(child, *plan.children[0], out);
                     }
@@ -1003,6 +1059,13 @@ namespace hgraph::stdlib
                     out.push_back('}');
                 },
                 [&](TSLInputView list) {
+                    // Below a source that moved in this cycle the native read is
+                    // the whole value, which has no removals.
+                    if (list.base().inherited_sampled_transition())
+                    {
+                        plan.delta.write(capture_delta(list.base()).view(), out);
+                        return;
+                    }
                     const auto delta = list.base().delta_value();
                     if (delta.has_value() && delta.schema() == list.schema()->delta_value_schema) plan.delta.write(delta, out);
                     else
@@ -1029,12 +1092,9 @@ namespace hgraph::stdlib
             if (!json_fragment::consume(cursor, '{')) { json_fragment::fail(cursor, "expected '{' for a TSD"); }
             ParsedDelta parsed;
             if (json_fragment::consume(cursor, '}')) { return parsed; }
-            const bool string_key = plan.key_meta == scalar_descriptor<Str>::value_meta();
             while (true)
             {
-                const std::string key_text = json_fragment::parse_string(cursor);
-                ParsedChange      change{
-                         .key = string_key ? Value{Str{key_text}} : from_json_string(plan.key, key_text)};
+                ParsedChange change{.key = json_fragment::parse_key(plan.key, cursor)};
                 if (!json_fragment::consume(cursor, ':'))
                 {
                     json_fragment::fail(cursor, "expected ':' after a TSD key");
@@ -1156,6 +1216,40 @@ namespace hgraph::stdlib
             return parsed;
         }
 
+        static ParsedDelta parse_bundle(const TsJsonPlan &plan, json_fragment::Cursor &cursor)
+        {
+            if (!json_fragment::consume(cursor, '{')) { json_fragment::fail(cursor, "expected '{' for a TSB"); }
+            ParsedDelta parsed;
+            if (json_fragment::consume(cursor, '}')) { return parsed; }
+            const auto *fields = plan.schema->fields();
+            while (true)
+            {
+                const std::string name = json_fragment::parse_string(cursor);
+                if (!json_fragment::consume(cursor, ':'))
+                {
+                    json_fragment::fail(cursor, "expected ':' after a TSB field name");
+                }
+                std::size_t index = 0;
+                while (index < plan.children.size() && name != fields[index].name) { ++index; }
+                if (index == plan.children.size()) { json_fragment::skip_value(cursor); }
+                else
+                {
+                    // A null field is unchanged. A TS[Optional[T]] field reads
+                    // its own null: the unset state is its value (RFC 0050).
+                    const auto &field     = *fields[index].type;
+                    const bool  owns_null = field.kind == TSTypeKind::TS && field.value_schema->is_optional();
+                    if (owns_null || !json_fragment::consume_null(cursor))
+                    {
+                        parsed.changes.push_back(ParsedChange{
+                            .field = index, .delta = parse_friendly(*plan.children[index], cursor)});
+                    }
+                }
+                if (json_fragment::consume(cursor, ',')) { continue; }
+                if (json_fragment::consume(cursor, '}')) { return parsed; }
+                json_fragment::fail(cursor, "expected ',' or '}' in a TSB object");
+            }
+        }
+
         static ParsedDelta parse_friendly(const TsJsonPlan &plan, json_fragment::Cursor &cursor)
         {
             switch (plan.schema->kind)
@@ -1163,6 +1257,7 @@ namespace hgraph::stdlib
                 case TSTypeKind::TSD: return parse_dict(plan, cursor);
                 case TSTypeKind::TSS: return parse_set(plan, cursor);
                 case TSTypeKind::TSL: return parse_list(plan, cursor);
+                case TSTypeKind::TSB: return parse_bundle(plan, cursor);
                 case TSTypeKind::TSW:
                     // The old JSON writer emitted its held list on each recorded
                     // tick. Bare scalar arrival records use prune-on-push.
@@ -1190,14 +1285,15 @@ namespace hgraph::stdlib
             }
             // A set refuses nothing, and only a window's own state decides.
             if (schema.kind == TSTypeKind::TSS) { return; }
-            const auto &element  = *schema.element_ts();
-            const bool  stateful = element.contains_window();
-            const auto  child    = [&](const ParsedChange &change, const std::optional<TSOutputView> &held, bool changed) {
-                validate_parsed(element,
+            const bool  is_bundle = schema.kind == TSTypeKind::TSB;
+            const bool  stateful  = schema.contains_window();
+            const auto  child     = [&](const ParsedChange &change, const std::optional<TSOutputView> &held, bool changed) {
+                validate_parsed(is_bundle ? *schema.fields()[change.field].type : *schema.element_ts(),
                                 {.out = held ? &*held : nullptr, .now = target.now, .changed = target.changed || changed},
                                 change.delta);
             };
             ankerl::unordered_dense::set<Value, ValueHash, ValueEqual> named;
+            std::vector<bool>                                          written(is_bundle ? schema.field_count() : 0);
             for (std::size_t index = 0; index < parsed.changes.size(); ++index)
             {
                 const ParsedChange         &change = parsed.changes[index];
@@ -1210,6 +1306,16 @@ namespace hgraph::stdlib
                     {
                         const auto dict = target.out->as_dict();
                         if (dict.contains(change.key.view())) { held.emplace(dict.at_slot(dict.find_slot(change.key.view()))); }
+                    }
+                }
+                else if (stateful && is_bundle)
+                {
+                    repeated              = written[change.field];
+                    written[change.field] = true;
+                    if (target.out != nullptr)
+                    {
+                        const auto bundle = target.out->as_bundle();
+                        held.emplace(bundle.at(change.field));
                     }
                 }
                 else if (stateful && target.out != nullptr)
@@ -1233,6 +1339,8 @@ namespace hgraph::stdlib
                 out,
                 [&](TSDOutputView dict) {
                     auto mutation = dict.begin_mutation(dict.evaluation_time());
+                    // The writer's form of an empty dictionary's first tick.
+                    if (parsed.changes.empty() && !dict.valid()) { mutation.touch(); }
                     for (const ParsedChange &change : parsed.changes)
                     {
                         if (change.is_null)
@@ -1247,6 +1355,8 @@ namespace hgraph::stdlib
                 },
                 [&](TSSOutputView set) {
                     auto mutation = set.begin_mutation(set.evaluation_time());
+                    // The writer's form of an empty set's first tick.
+                    if (parsed.changes.empty() && !set.valid()) { mutation.touch(); }
                     for (const ParsedChange &change : parsed.changes)
                     {
                         if (change.removes) { static_cast<void>(mutation.remove(change.key.view())); }
@@ -1267,6 +1377,12 @@ namespace hgraph::stdlib
                     // list's: a shorter array truncates it, an empty one
                     // empties it (RFC 0031).
                     if (dynamic && (count == 0 || count < list.size())) { list.resize(count); }
+                },
+                [&](TSBOutputView bundle) {
+                    for (const ParsedChange &change : parsed.changes)
+                    {
+                        apply_parsed(bundle.at(change.field), change.delta);
+                    }
                 },
                 [&](TSOutputView) { throw std::logic_error("from_json: this output has no named children"); });
         }
@@ -1339,6 +1455,10 @@ namespace hgraph::stdlib
         void apply_ts_json(const TSOutputView &out, const TsJsonPlan &plan, json_fragment::Cursor &cursor)
         {
             const ParsedDelta parsed = plan.parse(plan, cursor);
+            if (json_fragment::peek(cursor) != '\0' || cursor.offset != cursor.text.size())
+            {
+                json_fragment::fail(cursor, "trailing content");
+            }
             validate_parsed(*plan.schema, {.out = &out, .now = out.evaluation_time()}, parsed);
             apply_parsed(out, parsed);
         }

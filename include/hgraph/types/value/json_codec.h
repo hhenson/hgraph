@@ -22,7 +22,36 @@ namespace hgraph
          *  string. THE one escaper: the operator encoder shares it so the
          *  two paths cannot drift on which characters need escaping. */
         HGRAPH_EXPORT void append_escaped(std::string_view text, std::string &out);
+
+        /** A float that RFC 8259 has no number for, and the word for it. */
+        struct NonFiniteWord
+        {
+            std::string_view text;
+            double           value;
+        };
+
+        /** The first word of ``text``, if it is ``NaN``, ``Infinity`` or
+         *  ``-Infinity``, as Python's ``json`` module writes and reads them.
+         *  Null for anything else, a longer word such as ``NaNx`` included. THE one list of words, shared by the codec
+         *  and the dynamic JSON tree. */
+        [[nodiscard]] HGRAPH_EXPORT const NonFiniteWord *non_finite_word_at(std::string_view text) noexcept;
+
+        /** Append ``value`` to ``out`` as a JSON number, or as its word when it
+         *  is not finite. THE one float writer. */
+        HGRAPH_EXPORT void append_float(double value, std::string &out);
     }  // namespace json_detail
+
+    /** The most open arrays and objects JSON text may hold, and the default.
+     *  Reading recurses once for each, and the stack of a Windows program
+     *  (1 MB) holds this many levels of a recursive bundle. */
+    inline constexpr std::size_t json_depth_ceiling{512};
+
+    /** The limit in force, for the whole process. */
+    [[nodiscard]] HGRAPH_EXPORT std::size_t json_depth_limit() noexcept;
+
+    /** Set the limit, from the next array or object read on. A limit of 0 or
+     *  above ``json_depth_ceiling`` raises and leaves the limit as it was. */
+    HGRAPH_EXPORT void set_json_depth_limit(std::size_t limit);
 
     /**
      * Interned per-schema JSON converter — the serializer-ops pattern from the
@@ -46,6 +75,16 @@ namespace hgraph
 
         void write(const ValueView &view, std::string &out) const { write_(*this, view, out); }
         [[nodiscard]] Value read(json_detail::Reader &reader) const;
+
+        /** Write ``view`` as a JSON object key. THE one key rule, shared with
+         *  the TS-shaped operator encoder: a value whose own form is a JSON
+         *  string is the key as it stands; any other form is escaped and
+         *  quoted. An unset optional key is ``"null"``. A set one that would
+         *  read as that, or that starts with a quote, keeps its own quotes
+         *  inside the key: ``"\"null\""``. */
+        void write_key(const ValueView &view, std::string &out) const;
+        /** Read an object key ``write_key`` wrote. */
+        [[nodiscard]] Value read_key(json_detail::Reader &reader) const;
 
         /** Which atomic wire form this converter uses (Atomic kinds only). */
         enum class AtomicTag : unsigned char
@@ -117,6 +156,8 @@ namespace hgraph
         [[nodiscard]] const ValueTypeMetaData *schema() const noexcept;
         void write(const ValueView &view, std::string &out) const;
         [[nodiscard]] Value read(json_detail::Reader &reader) const;
+        void write_key(const ValueView &view, std::string &out) const;
+        [[nodiscard]] Value read_key(json_detail::Reader &reader) const;
 
       private:
         struct Impl;
@@ -176,9 +217,11 @@ namespace hgraph
         {
             std::string_view text{};
             std::size_t      offset{0};
+            std::size_t      depth{0};  ///< arrays and objects open at ``offset``
         };
 
-        /** True (and advances) when the next non-whitespace char is ``token``. */
+        /** True (and advances) when the next non-whitespace char is ``token``.
+            A bracket or brace opens or closes a level of ``depth``. */
         HGRAPH_EXPORT bool consume(Cursor &cursor, char token);
         /** True (and advances) on a ``null`` keyword. */
         HGRAPH_EXPORT bool consume_null(Cursor &cursor);
@@ -193,6 +236,9 @@ namespace hgraph
         /** Parse one value through a run-bound conversion plan. */
         HGRAPH_EXPORT Value parse_value(const BoundJsonConverter &converter,
                                         Cursor &cursor);
+        /** Parse one object key through a run-bound conversion plan. */
+        HGRAPH_EXPORT Value parse_key(const BoundJsonConverter &converter,
+                                      Cursor &cursor);
         /** Throw a parse error at the cursor position. */
         [[noreturn]] HGRAPH_EXPORT void fail(Cursor &cursor, std::string_view message);
     }  // namespace json_fragment

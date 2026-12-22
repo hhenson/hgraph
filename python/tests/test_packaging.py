@@ -52,8 +52,12 @@ def test_pyarrow_build_and_runtime_requirements_share_the_supported_abi():
 
 
 def test_extension_builds_share_the_core_arrow_abi_and_sdk_floor():
+    # The first core release that an extension can load with, and the one before
+    # it. Persistence calls table codec functions that are new in 0.9.38.
+    floors = {"persistence": ("0.9.38", "0.9.37")}
     for path in sorted((ROOT / "extensions").glob("*/pyproject.toml")):
         project = tomllib.loads(path.read_text())
+        floor, too_old = floors.get(path.parent.name, ("0.8.39", "0.8.38"))
         assert PYARROW_REQUIREMENT in project["build-system"]["requires"], path
         for requirements in (
             project["build-system"]["requires"],
@@ -61,8 +65,8 @@ def test_extension_builds_share_the_core_arrow_abi_and_sdk_floor():
         ):
             core = next(Requirement(item) for item in requirements
                         if Requirement(item).name == "hgraph")
-            assert "0.8.39" in core.specifier, path
-            assert "0.8.38" not in core.specifier, path
+            assert floor in core.specifier, path
+            assert too_old not in core.specifier, path
 
 
 def test_conan_sdk_propagates_public_native_dependency_usage_requirements():

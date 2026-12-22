@@ -550,7 +550,10 @@ Recorded divergences / gaps (the morning-summary list):
   their origin class, so a published ``TSB[Price[float]]`` satisfies a context
   requested through a non-generic base class of ``Price``; the resolved
   context VALUE is entered (context-manager protocol) around each
-  eval, exactly hgraph's semantics. The C++-design-record API also stands:
+  eval and the application of its result, as in released hgraph. ``__exit__``
+  receives the error of a failed evaluation, captured or not, and its return
+  value does not suppress it; both differ from released hgraph (see
+  :doc:`parity_matrix`). The C++-design-record API also stands:
   ``with hg.context("name", port)`` + ``hg.context.get/has`` over the
   string-keyed scope stack. Underpinning both: **arbitrary python objects
   are first-class scalars** — ``TS[AnyClass]`` maps onto the new

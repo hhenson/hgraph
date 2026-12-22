@@ -526,11 +526,6 @@ namespace hgraph::stdlib
 
     namespace datetime_parts_detail
     {
-        [[nodiscard]] inline Date civil_date(DateTime when)
-        {
-            return Date{std::chrono::floor<std::chrono::days>(when)};
-        }
-
         [[nodiscard]] inline std::int64_t microseconds_of_day(DateTime when)
         {
             return time_of_day(when).microseconds;
@@ -541,7 +536,7 @@ namespace hgraph::stdlib
     {
         static void eval(In<"ts", TS<DateTime>> ts, Out<TS<Int>> out)
         {
-            out.set(static_cast<Int>(static_cast<int>(datetime_parts_detail::civil_date(ts.value()).year())));
+            out.set(static_cast<Int>(static_cast<int>(date_of(ts.value()).year())));
         }
     };
 
@@ -549,7 +544,7 @@ namespace hgraph::stdlib
     {
         static void eval(In<"ts", TS<DateTime>> ts, Out<TS<Int>> out)
         {
-            out.set(static_cast<Int>(static_cast<unsigned>(datetime_parts_detail::civil_date(ts.value()).month())));
+            out.set(static_cast<Int>(static_cast<unsigned>(date_of(ts.value()).month())));
         }
     };
 
@@ -557,7 +552,7 @@ namespace hgraph::stdlib
     {
         static void eval(In<"ts", TS<DateTime>> ts, Out<TS<Int>> out)
         {
-            out.set(static_cast<Int>(static_cast<unsigned>(datetime_parts_detail::civil_date(ts.value()).day())));
+            out.set(static_cast<Int>(static_cast<unsigned>(date_of(ts.value()).day())));
         }
     };
 
@@ -629,7 +624,7 @@ namespace hgraph::stdlib
 
         static void eval(In<"ts", TS<DateTime>> ts, Scalar<"attr", Str>, Out<TS<Date>> out)
         {
-            out.set(datetime_parts_detail::civil_date(ts.value()));
+            out.set(date_of(ts.value()));
         }
     };
 

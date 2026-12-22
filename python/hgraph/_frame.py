@@ -115,6 +115,15 @@ def _schema_type_from_frame(frame):
     })
 
 
+def _naive_utc_type(arrow_type):
+    """The user-facing form of an Arrow type: a UTC timestamp loses its timezone."""
+    import pyarrow as pa
+
+    if pa.types.is_timestamp(arrow_type) and arrow_type.tz == "UTC":
+        return pa.timestamp(arrow_type.unit)
+    return arrow_type
+
+
 def _strip_utc_timestamps(table):
     """Naive-UTC presentation of a table's timestamp columns.
 
@@ -132,12 +141,7 @@ def _strip_utc_timestamps(table):
     import pyarrow as pa
 
     metadata = dict(table.schema.metadata or {})
-    fields = [
-        field.with_type(pa.timestamp(field.type.unit))
-        if pa.types.is_timestamp(field.type) and field.type.tz == "UTC"
-        else field
-        for field in table.schema
-    ]
+    fields = [field.with_type(_naive_utc_type(field.type)) for field in table.schema]
     target = pa.schema(fields, metadata=table.schema.metadata)
     if target == table.schema:
         return table
@@ -183,7 +187,12 @@ def _present_store_frame(table):
 
 
 def _present_series(array):
-    """Bridge hook: the outbound series presentation (called by series_to_py)."""
+    """Bridge hook: the outbound series presentation (called by series_to_py).
+
+    Timestamps present naive UTC, as in the frame's own columns."""
+    presented = _naive_utc_type(array.type)
+    if presented != array.type:
+        array = array.cast(presented)
     if not _hgraph.polars_frames():
         return array
     try:

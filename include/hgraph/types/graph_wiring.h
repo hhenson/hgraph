@@ -1125,47 +1125,6 @@ namespace hgraph
             }
         };
 
-        template <fixed_string Name, typename... Fields>
-        struct structural_arg_schema_infer<TSB<Name, Fields...>>
-        {
-            [[nodiscard]] static const TSValueTypeMetaData *infer(const WiringStructuralSourceArg &arg)
-            {
-                if (arg.children.size() != sizeof...(Fields)) { return nullptr; }
-                auto fields = structural_arg_detail::inferred_tsb_fields<Fields...>(
-                    arg, std::index_sequence_for<Fields...>{});
-                for (const auto &field : fields)
-                {
-                    if (field.second == nullptr) { return nullptr; }
-                }
-                return TypeRegistry::instance().tsb(Name.sv(), fields);
-            }
-            [[nodiscard]] static const TSValueTypeMetaData *infer(const WiringNamedStructuralSourceArg &arg)
-            {
-                auto fields = structural_arg_detail::inferred_named_tsb_fields(arg);
-                if (fields.empty()) { return nullptr; }
-                return TypeRegistry::instance().tsb(Name.sv(), fields);
-            }
-        };
-
-        template <typename ValueBundle, typename... Fields> struct structural_arg_schema_infer<NominalTSB<ValueBundle, Fields...>>
-        {
-            [[nodiscard]] static const TSValueTypeMetaData *infer(const WiringStructuralSourceArg &arg) {
-                if (arg.children.size() != sizeof...(Fields)) { return nullptr; }
-                auto fields = structural_arg_detail::inferred_tsb_fields<Fields...>(arg, std::index_sequence_for<Fields...>{});
-                for (const auto &field : fields) {
-                    if (field.second == nullptr) { return nullptr; }
-                }
-                const auto *value = value_schema_descriptor<ValueBundle>::value_meta();
-                return TypeRegistry::instance().tsb(value, fields);
-            }
-            [[nodiscard]] static const TSValueTypeMetaData *infer(const WiringNamedStructuralSourceArg &arg) {
-                auto fields = structural_arg_detail::inferred_named_tsb_fields(arg);
-                if (fields.empty()) { return nullptr; }
-                const auto *value = value_schema_descriptor<ValueBundle>::value_meta();
-                return TypeRegistry::instance().tsb(value, fields);
-            }
-        };
-
         template <fixed_string VarName, typename... TConstraints>
         struct structural_arg_schema_infer<UnNamedTSB<TsVar<VarName, TConstraints...>>>
         {
@@ -1213,6 +1172,41 @@ namespace hgraph
         {
         };
 
+
+        /** The pattern a structural initializer is inferred and unified against.
+            The initializer supplies fields, never a bundle: a declared named or
+            nominal bundle is matched field by field, and its name is resolved
+            only from the declaration (``ts_resolver``). Inferring it under the
+            declared name would register that name with the caller's order,
+            subset and ``REF`` fields (hgraph#2275). */
+        template <typename Expected>
+        struct structural_arg_pattern
+        {
+            using type = Expected;
+        };
+
+        template <fixed_string Name, typename... Fields>
+        struct structural_arg_pattern<TSB<Name, Fields...>>
+        {
+            using type = UnNamedTSB<Fields...>;
+        };
+
+        template <fixed_string Name, fixed_string VarName, typename... TConstraints>
+        struct structural_arg_pattern<TSB<Name, TsVar<VarName, TConstraints...>>>
+        {
+            using type = TSB<Name, TsVar<VarName, TConstraints...>>;
+        };
+
+        template <typename ValueBundle, typename... Fields>
+        struct structural_arg_pattern<NominalTSB<ValueBundle, Fields...>>
+        {
+            using type = UnNamedTSB<Fields...>;
+        };
+
+        template <typename Schema>
+        struct structural_arg_pattern<REF<Schema>> : structural_arg_pattern<Schema>
+        {
+        };
 
         /** The structural-REF node over ``source``: it publishes
             ``REF<value of schema>`` (``schema`` may itself be a ``REF``) for
@@ -2041,7 +2035,8 @@ namespace hgraph
                                                       "wire<T>: a time-series input expects a Port argument or structural initializer");
                                         if constexpr (graph_wiring_detail::is_structural_source_arg<A>::value)
                                         {
-                                            using Expected = typename graph_wiring_detail::in_param_schema<P>::type;
+                                            using Expected = typename graph_wiring_detail::structural_arg_pattern<
+                                                typename graph_wiring_detail::in_param_schema<P>::type>::type;
                                             const auto *inferred =
                                                 graph_wiring_detail::structural_arg_schema_infer<Expected>::infer(
                                                     call_args_detail::payload_at<arg_index>(arg_tuple));

@@ -51,7 +51,8 @@ from hgraph import (
     WindowSize,
     Array,
     ts_schema,
-    WINDOW_SIZE, WINDOW_SIZE_MIN, set_delta, Frame
+    WINDOW_SIZE, WINDOW_SIZE_MIN, set_delta, Frame,
+    NodeError, exception_time_series,
 )
 from hgraph.stream import combine_status_messages
 from hgraph.stream.stream import register_status_message_pattern
@@ -597,6 +598,26 @@ def test_schedule_ts_with_start():
            ]
 
 
+@pytest.mark.parametrize("with_start", [False, True])
+@pytest.mark.parametrize(
+    "delays",
+    [[MIN_TD * 0], [MIN_TD * -5], [MIN_TD * 5, None, MIN_TD * 0]],
+    ids=["zero", "negative", "zero-with-a-pending-alarm"],
+)
+def test_schedule_rejects_a_delay_that_is_not_positive(delays, with_start):
+    @compute_node
+    def message(error: TS[NodeError]) -> TS[str]:
+        return error.value.error_msg
+
+    @graph
+    def g(delay: TS[timedelta], start: TS[datetime]) -> TS[str]:
+        ticks = schedule(delay, start=start, max_ticks=3) if with_start else schedule(delay, max_ticks=3)
+        return message(exception_time_series(ticks))
+
+    # One error, at the bad tick: it also replaces the pending alarm (#2292).
+    assert eval_node(g, delays, [MIN_ST]) == [None] * (len(delays) - 1) + ["delay must be positive"]
+
+
 @pytest.mark.parametrize(
     ("starts", "expected"),
     [
@@ -620,6 +641,26 @@ def test_schedule_start_withdrawal(starts, expected):
         return schedule(const(MIN_TD * 5), start=start_at(offset), max_ticks=4)
 
     assert [i for i, tick in enumerate(eval_node(clock, starts)) if tick] == expected
+
+
+@pytest.mark.parametrize(
+    ("delays", "with_start", "expected"),
+    [
+        ([5, None, 10], False, [12, 22, 32, 42, 52, 62]),
+        ([10, None, 5], False, [7, 12, 17, 22, 27, 32]),
+        ([5, 7, 10], False, [12, 22, 32, 42, 52, 62]),
+        ([5, None, 10], True, [10, 20, 30, 40, 50, 60]),
+        # The change lands on the cycle the alarm is due.
+        ([5, None, None, None, None, 10], False, [15, 25, 35, 45, 55, 65]),
+    ],
+)
+def test_schedule_new_delay_replaces_the_pending_alarm(delays, with_start, expected):
+    @graph
+    def clock(delay: TS[timedelta], start: TS[datetime]) -> TS[bool]:
+        return schedule(delay, start=start, max_ticks=6) if with_start else schedule(delay, max_ticks=6)
+
+    delays = [None if delay is None else MIN_TD * delay for delay in delays]
+    assert [i for i, tick in enumerate(eval_node(clock, delays, [MIN_ST])) if tick] == expected
 
 
 def test_drop_dups():

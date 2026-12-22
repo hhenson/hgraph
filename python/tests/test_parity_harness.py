@@ -3946,7 +3946,7 @@ def test_parity_matrix_states_the_number_of_accepted_deviations_it_lists():
         "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17,
         "eighteen": 18, "nineteen": 19, "twenty": 20, "twenty-one": 21,
         "twenty-two": 22, "twenty-three": 23, "twenty-four": 24,
-        "twenty-five": 25,
+        "twenty-five": 25, "twenty-six": 26,
     }
     stated = re.search(r"The ([\w-]+) accepted here are", text)
     assert stated is not None, "the matrix no longer states a count"

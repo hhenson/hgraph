@@ -1,4 +1,5 @@
 #include "target_link_ops.h"
+#include "../detail/sampled_move.h"
 #include "../ts_data/ownership.h"
 #include "../../metadata/detail/list_delta_projection.h"
 #include "../../metadata/detail/ts_data_seams.h"
@@ -426,18 +427,19 @@ namespace hgraph::detail
             }
             else if (target.valid())
             {
-                captured = detail::capture_current_delta(target, evaluation_time);
+                captured = detail::capture_move_delta(detail::link_move(link, evaluation_time));
             }
             else
             {
                 return {};
             }
 
-            link.sampled_delta_ = std::make_unique<TSInputTargetLinkStorage::SampledDeltaCache>(
-                TSInputTargetLinkStorage::SampledDeltaCache{
-                    .time  = evaluation_time,
-                    .delta = std::move(captured),
-                });
+            if (link.sampled_delta_ == nullptr)
+            {
+                link.sampled_delta_ = std::make_unique<TSInputTargetLinkStorage::SampledDeltaCache>();
+            }
+            link.sampled_delta_->time  = evaluation_time;
+            link.sampled_delta_->delta = std::move(captured);
             return link.sampled_delta_->delta.view();
         }
 
@@ -1362,6 +1364,13 @@ namespace hgraph::detail
             link->remove_slot_observer(observer);
         }
 
+        /** A moved dictionary shows every child it holds as modified, except a
+            bundle or list with no value, which has nothing to report (TS-17). */
+        [[nodiscard]] bool sampled_slot_modified(const TSDDataView &dict, std::size_t slot)
+        {
+            return dict.slot_live(slot) && !vacant_structure(dict.at_slot(slot));
+        }
+
         [[nodiscard]] bool target_link_dict_slot_modified(const void *context,
                                                           const void *memory,
                                                           std::size_t slot)
@@ -1370,7 +1379,7 @@ namespace hgraph::detail
             const auto *link = target_link_for(context, memory);
             if (link != nullptr && link->sampled_structural_transition())
             {
-                return target.as_dict().slot_live(slot);
+                return sampled_slot_modified(target.as_dict(), slot);
             }
             return target.as_dict().slot_modified(slot);
         }
@@ -1390,7 +1399,7 @@ namespace hgraph::detail
             for (std::size_t slot = previous == TS_DATA_NO_CHILD_ID ? 0 : previous + 1;
                  slot < std::min(limit, dict.slot_capacity()); ++slot)
             {
-                if (dict.slot_live(slot)) { return slot; }
+                if (sampled_slot_modified(dict, slot)) { return slot; }
             }
             return TS_DATA_NO_CHILD_ID;
         }

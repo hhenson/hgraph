@@ -242,6 +242,11 @@ namespace hgraph::python_bridge
             endpoint.valid() && !endpoint.ops().sample_has_delta && endpoint.has_current_value();
         if (view.sampled_through_ancestor())
         {
+            if (view.inherited_sampled_transition())
+            {
+                auto delta = sampled_move_delta_to_python(view.sampled_move());
+                return delta.is_valid() ? delta : nb::none();
+            }
             if (!data.ops().is_target_link) { return value_as_delta_to_python(data); }
             if (sampled_without_delta) { return nb::none(); }
         }

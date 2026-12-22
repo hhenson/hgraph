@@ -39,7 +39,7 @@ Accepted deviations (decision list, 2026-09-09)
 
 The differential parity campaign (``tools/parity``) reported 47 outstanding
 discrepancies against released hgraph 0.5.41. Each was decided individually on
-issue #810 as *accept*, *fix* or *discuss*. The twenty-five accepted here are
+issue #810 as *accept*, *fix* or *discuss*. The twenty-six accepted here are
 permanent: released behaviour this runtime deliberately does not reproduce.
 Thirteen came from #810; ``if_`` over an already-empty TSD joined them on
 2026-09-15 under the same no-change ruling as ``index_of``, and issue #819's
@@ -55,6 +55,8 @@ day, by the owner's rulings, as did ``compare`` outside a component (#818
 item 5.4). ``unpartition``'s removal of a removed partition's keys joined on
 2026-09-26 by the owner's ruling, when PR #1651 introduced it (runtime spec
 OP-12).
+What a context's ``__exit__`` receives from a failed node joined on
+2026-12-22 (issue #2331).
 Every one of them is either bounded in
 ``tools/parity/known_divergences.json``, so the campaign exercises it and stops
 reporting it, or recorded below as out of the corpus's reach.
@@ -219,6 +221,15 @@ fingerprinted.
   released hgraph rejects at wiring. Ruling 2026-09-24 (issue #818 item 5.4,
   option A of the question in PR #1635); pinned by ``tests/cpp/test_component.cpp``,
   "compare: recordable_id defaults to the enclosing recordable id".
+- **What a context's ``__exit__`` receives when the node inside it fails, and
+  what its return value does.** Here ``__exit__`` receives the exception
+  whether or not ``exception_time_series`` captures it, so a context that
+  commits on ``None`` never commits failed work. Released hgraph 0.5.42
+  captures inside the contexts, so with capture they see ``None``. A true
+  return does not suppress the error here: the run fails, or the captured
+  error publishes. In 0.5.42 it suppresses an uncaptured error and the node
+  publishes nothing. Ruling 2026-12-22 (issue #2331); pinned by
+  ``python/tests/test_context_exit.py``.
 - **``setattr_`` with an attribute the schema does not declare.** Released
   hgraph succeeds and leaves the value unchanged; this runtime raises a
   ``WiringError``. Rejecting a write to an undeclared field is the better

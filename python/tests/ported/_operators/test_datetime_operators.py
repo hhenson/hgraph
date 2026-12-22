@@ -2,7 +2,7 @@ from datetime import date, datetime, time, timedelta
 
 import pytest
 
-from hgraph import sub_, add_, WiringError, mul_, div_, floordiv_, lt_, graph, TS, SCALAR
+from hgraph import DivideByZero, sub_, add_, WiringError, mul_, div_, floordiv_, lt_, graph, TS, SCALAR
 from hgraph.test import eval_node
 
 import pytest
@@ -61,6 +61,13 @@ def test_div_timedelta_number():
 )
 def test_floordiv_timedeltas(lhs, rhs, expected):
     assert eval_node(floordiv_, lhs, rhs) == [expected]
+
+
+@pytest.mark.parametrize("lhs", [timedelta(seconds=1), timedelta(0)])
+def test_div_timedeltas_by_zero(lhs):
+    with pytest.raises(Exception, match="division by zero"):
+        eval_node(div_, lhs, timedelta(0))
+    assert eval_node(div_, lhs, timedelta(0), DivideByZero.ZERO) == [0.0]
 
 
 def test_lt_timedelta():

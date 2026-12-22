@@ -17,9 +17,7 @@ namespace hgraph::stdlib
         template <typename From, typename To>
         Value numeric_value_conversion(const ValueView &source)
         {
-            const From value = source.checked_as<From>();
-            if constexpr (std::same_as<To, Bool>) { return Value{value != From{}}; }
-            else { return Value{static_cast<To>(value)}; }
+            return Value{conversion_detail::convert_numeric<From, To>(source.checked_as<From>())};
         }
 
         Value str_to_bytes_value_conversion(const ValueView &source)
@@ -64,7 +62,7 @@ namespace hgraph::stdlib
 
         Value datetime_to_date_value_conversion(const ValueView &source)
         {
-            return Value{Date{std::chrono::floor<std::chrono::days>(source.checked_as<DateTime>())}};
+            return Value{date_of(source.checked_as<DateTime>())};
         }
 
         template <typename From, typename To>

@@ -85,11 +85,6 @@ namespace hgraph::python_bridge
         friend bool operator==(const PyStateRef &, const PyStateRef &) noexcept = default;
     };
 
-    struct PyScheduler
-    {
-        NodeScheduler scheduler;
-    };
-
     [[nodiscard]] inline nb::object py_state_value(PyStateRef &state,
                                                    nb::handle factory)
     {
@@ -440,6 +435,9 @@ namespace hgraph::python_bridge
         }
     };
 
+    [[nodiscard]] inline NodeScheduler
+    py_scheduler_for_node(const NodeView &node, DateTime now);
+
     /** Callback-scoped Python projection over the current native node. */
     struct PyNode
     {
@@ -464,8 +462,13 @@ namespace hgraph::python_bridge
 
         void notify_next_cycle() const
         {
-            static_cast<void>(checked());
-            scheduler.schedule(MIN_TD);
+            const NodeView current = checked();
+            // A generator keeps this view across cycles, but a scheduler view
+            // fixes its evaluation time: take a fresh one. A view of another
+            // node has no scheduler, and scheduling through it still raises.
+            const NodeScheduler live =
+                scheduler.valid() ? py_scheduler_for_node(current, current.graph().evaluation_time()) : scheduler;
+            live.schedule(MIN_TD);
         }
     };
 
@@ -481,6 +484,25 @@ namespace hgraph::python_bridge
             node.scheduler_state(), node.graph_value(), node.node_index(), now,
             node.started(), node.evaluation_clock(), supports_wall_clock};
     }
+
+    /** Callback-scoped Python projection over the current node's scheduler.
+
+        The native view fixes the evaluation time it was made at, while a
+        generator keeps its arguments, and their lease, across cycles. Each
+        access therefore takes a fresh view at the node's current time. */
+    struct PyScheduler
+    {
+        NodePtr   node;
+        PyTsLease lease;
+
+        [[nodiscard]] NodeScheduler checked() const
+        {
+            lease.require_alive(
+                "a Scheduler view was accessed outside its node's evaluation");
+            const NodeView view{node};
+            return py_scheduler_for_node(view, view.graph().evaluation_time());
+        }
+    };
 
     /**
      * The hgraph TimeSeries object handed to python user nodes: a LAZY,
@@ -622,9 +644,11 @@ namespace hgraph::python_bridge
                             nb::borrow<nb::object>(key));
                     }
                     const auto index = nb::cast<std::size_t>(key);
-                    const auto &field = view.schema()->fields()[index];
+                    // ``at`` owns the bounds check, so it runs before the
+                    // field name is read.
+                    auto child = bundle.at(index).handle();
                     return collection_child(
-                        bundle.at(index).handle(), nb::str(field.name));
+                        std::move(child), nb::str(view.schema()->fields()[index].name));
                 }
                 default: throw nb::type_error("this output kind has no children");
             }
@@ -1943,9 +1967,11 @@ namespace hgraph::python_bridge
                             nb::borrow<nb::object>(key));
                     }
                     const auto index = nb::cast<std::size_t>(key);
-                    const auto &field = ts.schema()->fields()[index];
+                    // ``at`` owns the bounds check, so it runs before the
+                    // field name is read.
+                    auto child = bundle.at(index);
                     return collection_child(
-                        bundle[index], nb::str(field.name));
+                        std::move(child), nb::str(ts.schema()->fields()[index].name));
                 }
                 default: throw nb::type_error("this time-series kind has no children");
             }

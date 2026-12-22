@@ -4,15 +4,19 @@
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/static_schema.h>
+#include <hgraph/types/table_config.h>
 #include <hgraph/types/value/value_builder.h>
 
 #include <arrow/api.h>
+#include <arrow/compute/api.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,6 +30,8 @@ namespace
     using Row = Bundle<"tests.data_frame::Row", Field<"a", Int>, Field<"b", Int>>;
     using StringViewRow = Bundle<"tests.data_frame::StringViewRow",
                                  Field<"name", Str>, Field<"rank", Int>>;
+    using KeyedStringViewRow = Bundle<"tests.data_frame::KeyedStringViewRow",
+                                      Field<"name", Str>, Field<"rank", Int>, Field<"key", Str>>;
     using FixedRows = Tuple<Row, Row>;
     using MixedFixedRows = Tuple<Row, Int>;
     using FrameMetaDetails = Bundle<"tests.data_frame::FrameMetaDetails",
@@ -44,6 +50,9 @@ namespace
     using CivilPredicateTSB = UnNamedTSB<Field<"timestamp", TS<CivilDateTime>>>;
     using BColumnTSB = UnNamedTSB<Field<"b", TS<Int>>>;
     using CColumnTSB = UnNamedTSB<Field<"c", TS<Int>>>;
+    using BCColumnsTSB = UnNamedTSB<Field<"b", TS<Int>>, Field<"c", TS<Int>>>;
+    using WideRow = Bundle<"tests.data_frame::WideRow", Field<"a", Int>,
+                           Field<"b", Int>, Field<"c", Int>>;
     using CSeriesColumnTSB = UnNamedTSB<Field<"c", TS<SeriesOf<Int>>>>;
     using FrameSeriesColumnsTSB =
         UnNamedTSB<Field<"a", TS<SeriesOf<Int>>>, Field<"b", TS<SeriesOf<Int>>>>;
@@ -97,6 +106,33 @@ namespace
             arrow::schema({arrow::field("name", arrow::utf8_view()),
                            arrow::field("rank", arrow::int64())}),
             {std::move(name_array), std::move(rank_array)})};
+    }
+
+    /** Rows (1, 10), (1, null), (2, 20), (null, 30), (2, 40), as one chunk or as five with an empty one. */
+    [[nodiscard]] Frame nullable_rows(bool chunked)
+    {
+        const std::vector<std::vector<std::array<std::optional<std::int64_t>, 2>>> chunks{
+            {{{1, 10}}}, {{{1, std::nullopt}}}, {}, {{{2, 20}}, {{std::nullopt, 30}}}, {{{2, 40}}}};
+        std::array<arrow::ArrayVector, 2> columns;
+        for (std::size_t column = 0; column < columns.size(); ++column)
+        {
+            arrow::Int64Builder builder;
+            const auto finish = [&] {
+                std::shared_ptr<arrow::Array> array;
+                require_arrow(builder.Finish(&array));
+                columns[column].push_back(std::move(array));
+            };
+            for (const auto &chunk : chunks)
+            {
+                for (const auto &row : chunk) { require_arrow(builder.AppendOrNull(row[column])); }
+                if (chunked) { finish(); }
+            }
+            if (!chunked) { finish(); }
+        }
+        return Frame{arrow::Table::Make(
+            arrow::schema({arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64())}),
+            {std::make_shared<arrow::ChunkedArray>(std::move(columns[0])),
+             std::make_shared<arrow::ChunkedArray>(std::move(columns[1]))})};
     }
 
     [[nodiscard]] bool equals(const Frame &lhs, const Frame &rhs)
@@ -215,6 +251,15 @@ namespace
         std::shared_ptr<arrow::Array> array;
         require_arrow(builder.Finish(&array));
         return Series{std::move(array)};
+    }
+
+    [[nodiscard]] std::shared_ptr<arrow::Array> string_array(const std::vector<std::string> &values)
+    {
+        arrow::StringBuilder builder;
+        require_arrow(builder.AppendValues(values));
+        std::shared_ptr<arrow::Array> array;
+        require_arrow(builder.Finish(&array));
+        return array;
     }
 
     [[nodiscard]] Frame temporal_frame(
@@ -348,6 +393,32 @@ namespace
         }
     };
 
+    /** One row at MIN_ST: "date", then the Int columns given, in order. */
+    [[nodiscard]] Frame int_columns_frame(const std::vector<std::pair<std::string, Int>> &columns)
+    {
+        const Frame                                 dates = scalar_batch({MIN_ST}, {0});
+        arrow::FieldVector                          fields{dates.table->schema()->field(0)};
+        std::vector<std::shared_ptr<arrow::Array>> arrays{dates.table->column(0)->chunk(0)};
+        for (const auto &[name, value] : columns)
+        {
+            fields.push_back(arrow::field(name, arrow::int64()));
+            arrays.push_back(int_series({value}).array);
+        }
+        return Frame{arrow::Table::Make(arrow::schema(std::move(fields)), arrays)};
+    }
+
+    struct KeyedFromDataFrameBatchesGraph
+    {
+        static constexpr auto name = "keyed_from_data_frame_batches_graph";
+
+        static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TS<Frame>> frames, Scalar<"key_col", Str> key_col,
+                                               Scalar<"value_col", Str> value_col)
+        {
+            return wire<stdlib::from_data_frame_batches, TSD<Int, TS<Int>>>(
+                w, frames, Str{"date"}, key_col.value(), value_col.value(), TimeDelta{});
+        }
+    };
+
     struct SortFrameGraph
     {
         static constexpr auto name = "sort_frame_graph";
@@ -426,6 +497,39 @@ namespace
         }
     };
 
+    struct ConcatNamedFrameGraph
+    {
+        static constexpr auto name = "concat_named_frame_graph";
+
+        static Port<TS<FrameOf<StringViewRow>>> compose(
+            Wiring &w, Port<TS<FrameOf<StringViewRow>>> lhs, Port<TS<FrameOf<StringViewRow>>> rhs)
+        {
+            return wire<stdlib::concat>(w, lhs, rhs).as<TS<FrameOf<StringViewRow>>>();
+        }
+    };
+
+    struct UngroupNamedFrameGraph
+    {
+        static constexpr auto name = "ungroup_named_frame_graph";
+
+        static Port<TS<FrameOf<StringViewRow>>> compose(
+            Wiring &w, Port<TSD<Str, TS<FrameOf<StringViewRow>>>> ts)
+        {
+            return wire<stdlib::data_frame::ungroup>(w, ts).as<TS<FrameOf<StringViewRow>>>();
+        }
+    };
+
+    struct UngroupNamedKeyedFrameGraph
+    {
+        static constexpr auto name = "ungroup_named_keyed_frame_graph";
+
+        static Port<TS<FrameOf<KeyedStringViewRow>>> compose(
+            Wiring &w, Port<TSD<Str, TS<FrameOf<StringViewRow>>>> ts)
+        {
+            return wire<stdlib::data_frame::ungroup_with_keys, TS<FrameOf<KeyedStringViewRow>>>(w, ts, Str{"key"});
+        }
+    };
+
     struct GroupFrameGraph
     {
         static constexpr auto name = "group_frame_graph";
@@ -435,6 +539,18 @@ namespace
                                                         Scalar<"by", Str> by)
         {
             return wire<stdlib::group_by>(w, ts, by).as<TSD<Int, TS<FrameOf<Row>>>>();
+        }
+    };
+
+    struct FrameRowsGraph
+    {
+        static constexpr auto name = "frame_rows_graph";
+
+        using Rows = TS<HomogeneousTuple<Tuple<DateTime, DateTime, Int, Int>>>;
+
+        static Port<Rows> compose(Wiring &w, Port<TS<FrameOf<Row>>> ts)
+        {
+            return wire<stdlib::to_table>(w, ts).as<Rows>();
         }
     };
 
@@ -544,6 +660,30 @@ namespace
             auto columns = stdlib::to_tsb<CColumnTSB>(w, c);
             return wire<stdlib::data_frame::with_columns,
                         TS<FrameOf<ProjectedRow>>>(w, ts, columns);
+        }
+    };
+
+    struct AddColumnsGraph
+    {
+        static constexpr auto name = "add_columns_graph";
+
+        static Port<TS<FrameOf<WideRow>>> compose(
+            Wiring &w, Port<TS<FrameOf<Row>>> ts, Port<TS<Int>> b, Port<TS<Int>> c)
+        {
+            auto columns = stdlib::to_tsb<BCColumnsTSB>(w, b, c);
+            return wire<stdlib::data_frame::with_columns, TS<FrameOf<WideRow>>>(w, ts, columns);
+        }
+    };
+
+    struct AddMetadataColumnsGraph
+    {
+        static constexpr auto name = "add_metadata_columns_graph";
+
+        static Port<TS<FrameOf<WideRow, FrameMeta>>> compose(
+            Wiring &w, Port<TS<FrameOf<Row, FrameMeta>>> ts, Port<TS<Int>> b, Port<TS<Int>> c)
+        {
+            auto columns = stdlib::to_tsb<BCColumnsTSB>(w, b, c);
+            return wire<stdlib::data_frame::with_columns, TS<FrameOf<WideRow, FrameMeta>>>(w, ts, columns);
         }
     };
 
@@ -883,17 +1023,18 @@ TEST_CASE("data frame operators: Arrow schema metadata survives row-preserving o
     CHECK(frame_metadata_equal(*result[0], input));
     CHECK(result[0]->table->Equals(*frame({1, 2}, {10, 20}).table));
 
+    const auto *row_meta = scalar_descriptor<Row>::value_meta();
     const Frame same_revision = metadata_frame({3}, {30}, 7);
-    const Frame combined = stdlib::data_frame_detail::concat_frames(input, same_revision);
+    const Frame combined = stdlib::data_frame_detail::concat_frames(input, same_revision, row_meta);
     CHECK(frame_metadata_equal(combined, input));
     CHECK(frame_rows(combined) == 3);
     const Frame markerless_combined =
-        stdlib::data_frame_detail::concat_frames(markerless, same_revision);
+        stdlib::data_frame_detail::concat_frames(markerless, same_revision, row_meta);
     CHECK(frame_metadata_equal(markerless_combined, input));
     CHECK(frame_rows(markerless_combined) == 3);
 
     const Frame other_revision = metadata_frame({3}, {30}, 8);
-    CHECK_THROWS_AS(stdlib::data_frame_detail::concat_frames(input, other_revision),
+    CHECK_THROWS_AS(stdlib::data_frame_detail::concat_frames(input, other_revision, row_meta),
                     std::invalid_argument);
     const Frame stripped = without_frame_metadata(input);
     CHECK_FALSE(stripped.has_metadata());
@@ -912,6 +1053,79 @@ TEST_CASE("data frame operators: concat appends rows through the native wiring p
     REQUIRE(result.size() == 1);
     REQUIRE(result[0].has_value());
     CHECK(equals(*result[0], expected));
+}
+
+TEST_CASE("data frame operators: concat and ungroup join frames of one row schema (hgraph#2363)")
+{
+    stdlib::register_standard_operators();
+    const auto cast_frame = [](const Frame &source, int column, const std::shared_ptr<arrow::DataType> &type) {
+        auto cast = arrow::compute::Cast(arrow::Datum{source.table->column(column)}, type);
+        require_arrow(cast.status());
+        auto table = source.table->SetColumn(
+            column, arrow::field(source.table->field(column)->name(), type), cast->chunked_array());
+        require_arrow(table.status());
+        return Frame{*table};
+    };
+    const Frame first  = string_view_frame({"x", "y"}, {1, 2});
+    const Frame utf8   = cast_frame(first, 0, arrow::utf8());
+    const Frame narrow = cast_frame(utf8, 1, arrow::int32());
+    const Frame large  = cast_frame(utf8, 0, arrow::large_utf8());
+    const auto  swapped = utf8.table->SelectColumns({1, 0});
+    require_arrow(swapped.status());
+    const auto extra = utf8.table->AddColumn(0, arrow::field("extra", arrow::int64()), utf8.table->column(1));
+    require_arrow(extra.status());
+    const auto required = utf8.table->SetColumn(
+        1, arrow::field("rank", arrow::int64(), /*nullable=*/false), utf8.table->column(1));
+    require_arrow(required.status());
+
+    const auto doubled = arrow::ConcatenateTables({utf8.table, utf8.table});
+    require_arrow(doubled.status());
+    const auto keyed_expected = (*doubled)->AddColumn(
+        2, arrow::field("key", arrow::utf8()),
+        std::make_shared<arrow::ChunkedArray>(string_array({"one", "one", "two", "two"})));
+    require_arrow(keyed_expected.status());
+
+    for (const Frame &second : {utf8, first, large, narrow, Frame{*swapped}, Frame{*extra}, Frame{*required}})
+    {
+        CAPTURE(second.table->schema()->ToString());
+        const auto joined = eval_node<ConcatNamedFrameGraph>(values<Frame>(utf8), values<Frame>(second));
+        REQUIRE(joined.size() == 1);
+        REQUIRE(joined[0].has_value());
+        CHECK(joined[0]->table->Equals(**doubled));
+
+        const auto input = values<Value>(dict_delta<Str, TS<FrameOf<StringViewRow>>>(
+            {{Str{"one"}, utf8}, {Str{"two"}, second}}));
+        const auto plain = eval_node<UngroupNamedFrameGraph>(input);
+        REQUIRE(plain.size() == 1);
+        REQUIRE(plain[0].has_value());
+        CHECK(plain[0]->table->Equals(**doubled));
+        const auto keyed = eval_node<UngroupNamedKeyedFrameGraph>(input);
+        REQUIRE(keyed.size() == 1);
+        REQUIRE(keyed[0].has_value());
+        CHECK(keyed[0]->table->Equals(**keyed_expected));
+    }
+
+    // Frames that agree keep their types and their buffers.
+    const auto *row  = scalar_descriptor<StringViewRow>::value_meta();
+    const auto  kept = stdlib::data_frame_detail::concat_frames(large, large, row);
+    CHECK(kept.table->column(0)->chunk(1) == large.table->column(0)->chunk(0));
+    // Only the column that differs is cast.
+    const auto mixed = stdlib::data_frame_detail::concat_frames(utf8, large, row);
+    CHECK(mixed.table->column(0)->chunk(0) == utf8.table->column(0)->chunk(0));
+    CHECK(mixed.table->column(1)->chunk(1) == large.table->column(1)->chunk(0));
+
+    // A value that does not fit, and a type the codec does not read, are errors.
+    arrow::UInt64Builder builder;
+    require_arrow(builder.Append(std::numeric_limits<std::uint64_t>::max()));
+    std::shared_ptr<arrow::Array> too_big;
+    require_arrow(builder.Finish(&too_big));
+    const auto one_row = utf8.table->Slice(0, 1);
+    const auto overflow = one_row->SetColumn(1, arrow::field("rank", arrow::uint64()),
+                                             std::make_shared<arrow::ChunkedArray>(too_big));
+    require_arrow(overflow.status());
+    CHECK_THROWS(stdlib::data_frame_detail::concat_frames(utf8, Frame{*overflow}, row));
+    CHECK_THROWS_AS(stdlib::data_frame_detail::concat_frames(utf8, cast_frame(utf8, 1, arrow::utf8()), row),
+                    std::invalid_argument);
 }
 
 TEST_CASE("data frame operators: group_by publishes groups and removed keys natively")
@@ -937,6 +1151,65 @@ TEST_CASE("data frame operators: group_by publishes groups and removed keys nati
     const auto second_modified = second_delta["modified"].as_map();
     CHECK(second_modified.size() == 1);
     CHECK(equals(second_modified[one.view()].checked_as<Frame>(), frame({1}, {12})));
+}
+
+TEST_CASE("data frame operators: a frame of many chunks reads as the same frame in one chunk (hgraph#2311)")
+{
+    stdlib::register_standard_operators();
+    GlobalContext context;
+    table::set_config(context.state().view(), table::TableConfig{.as_of = MIN_ST});
+    const Frame one  = nullable_rows(false);
+    const Frame many = nullable_rows(true);
+    REQUIRE(many.table->column(0)->num_chunks() == 5);
+    REQUIRE(equals(one, many));
+
+    // Reading a cell copies no column.
+    const auto *pool   = arrow::default_memory_pool();
+    const auto  before = pool->num_allocations();
+    const auto &converter = table_converter(scalar_descriptor<Row>::value_meta());
+    for (std::int64_t row = 0; row < frame_rows(one); ++row)
+    {
+        CAPTURE(row);
+        CHECK(frame_cell(many, "b", scalar_descriptor<Int>::value_meta(), row) ==
+              frame_cell(one, "b", scalar_descriptor<Int>::value_meta(), row));
+        CHECK(frame_cell_at(many, 0, scalar_descriptor<Int>::value_meta(), row) ==
+              frame_cell_at(one, 0, scalar_descriptor<Int>::value_meta(), row));
+        CHECK(read_row(converter, many, row) == read_row(converter, one, row));
+    }
+    CHECK(pool->num_allocations() == before);
+    CHECK_THROWS_AS(frame_cell(many, "b", scalar_descriptor<Int>::value_meta(), 5), std::out_of_range);
+    CHECK_THROWS_AS(frame_cell(many, "b", scalar_descriptor<Int>::value_meta(), -1), std::out_of_range);
+
+    // A loop joins the chunks once; one chunk is used as it is.
+    CHECK(contiguous_frame(one).table == one.table);
+    CHECK(contiguous_frame(many).table->column(0)->num_chunks() == 1);
+
+    const auto grouped = eval_node<GroupFrameGraph>(values<Frame>(many), Str{"a"});
+    REQUIRE(grouped.size() == 1);
+    REQUIRE(grouped[0].has_value());
+    const auto  delta  = grouped[0]->as_bundle();
+    const auto  groups = delta["modified"].as_map();
+    CHECK(groups.size() == 2);   // the row with a null key is in no group
+    CHECK(equals(groups[Value{Int{1}}.view()].checked_as<Frame>(), Frame{one.table->Slice(0, 2)}));
+    CHECK(equals(groups[Value{Int{2}}.view()].checked_as<Frame>(), frame({2, 2}, {20, 40})));
+    CHECK(eval_node<FrameRowsGraph>(values<Frame>(many)) == eval_node<FrameRowsGraph>(values<Frame>(one)));
+}
+
+TEST_CASE("data frame operators: from_data_frame reads a frame of many chunks (hgraph#2311)")
+{
+    stdlib::register_standard_operators();
+    auto joined = arrow::ConcatenateTables({scalar_batch({MIN_ST}, {1}).table, scalar_batch({}, {}).table,
+                                            scalar_batch({MIN_ST + TimeDelta{1}, MIN_ST + TimeDelta{2}}, {2, 3}).table});
+    require_arrow(joined.status());
+    REQUIRE((*joined)->column(0)->num_chunks() > 1);
+    const auto result = eval_node<stdlib::from_data_frame, TS<Int>>(
+        Frame{*joined}, Str{"date"}, Str{"key"}, Str{"value"}, TimeDelta{});
+    REQUIRE(result.size() == 3);
+    for (std::size_t index = 0; index < result.size(); ++index)
+    {
+        REQUIRE(result[index].has_value());
+        CHECK(result[index]->view().checked_as<Int>() == static_cast<Int>(index + 1));
+    }
 }
 
 TEST_CASE("data frame operators: join resolves and executes through native C++ wiring")
@@ -1080,6 +1353,28 @@ TEST_CASE("data frame operators: from_data_frame preserves shaped array bindings
     CHECK(matrix[0]->as_list().at(1).as_list().at(1).checked_as<Int>() == Int{4});
 }
 
+TEST_CASE("data frame operators: a keyed from_data_frame reads the column value_col names (hgraph#2453)")
+{
+    stdlib::register_standard_operators();
+    const auto check = [](const Frame &input, const char *value_col, Int expected, const char *key_col = "key") {
+        CAPTURE(value_col, key_col);
+        const auto output = values<Value>(dict_delta<Int, TS<Int>>({{Int{1}, expected}}));
+        CHECK_OUTPUT((eval_node<stdlib::from_data_frame, TSD<Int, TS<Int>>>(
+                         input, Str{"date"}, Str{key_col}, Str{value_col}, TimeDelta{})),
+                     output);
+        CHECK_OUTPUT(eval_node<KeyedFromDataFrameBatchesGraph>(values<Frame>(input), Str{key_col}, Str{value_col}),
+                     output);
+    };
+    const Frame quotes = int_columns_frame({{"key", 1}, {"bid", 10}, {"ask", 20}});
+    check(quotes, "ask", 20);
+    check(quotes, "bid", 10);
+    check(quotes, "value", 10);   // no such column: the first that is neither date nor key
+    check(int_columns_frame({{"key", 1}, {"bid", 10}, {"value", 30}}), "value", 30);
+    check(int_columns_frame({{"bid", 10}, {"key", 1}}), "value", 10);
+    // the key column has the name: never the keys as values
+    check(int_columns_frame({{"value", 1}, {"bid", 10}, {"ask", 20}}), "value", 10, "value");
+}
+
 TEST_CASE("data frame operators: SQL-width integers feed native bundle outputs")
 {
     stdlib::register_standard_operators();
@@ -1098,6 +1393,39 @@ TEST_CASE("data frame operators: frame batches stream through one native source"
     CHECK_OUTPUT(eval_node<FromDataFrameBatchesGraph>(
                      values<Frame>(first, none, second)),
                  values<Int>(1, 2, 3));
+}
+
+TEST_CASE("data frame operators: from_data_frame_batches reports a later batch it cannot load")
+{
+    stdlib::register_standard_operators();
+    const auto first = scalar_batch({MIN_ST}, {1});
+
+    SECTION("null date")
+    {
+        arrow::TimestampBuilder dates{
+            arrow::timestamp(arrow::TimeUnit::MICRO), arrow::default_memory_pool()};
+        require_arrow(dates.AppendNull());
+        std::shared_ptr<arrow::Array> null_date;
+        require_arrow(dates.Finish(&null_date));
+        const auto good = scalar_batch({MIN_ST + TimeDelta{1}}, {2});
+        const auto bad  = good.table->SetColumn(
+            0, good.table->schema()->field(0),
+            std::make_shared<arrow::ChunkedArray>(null_date));
+        REQUIRE(bad.ok());
+        CHECK_THROWS_WITH(
+            eval_node<FromDataFrameBatchesGraph>(values<Frame>(first, Frame{*bad})),
+            Catch::Matchers::ContainsSubstring("null value in the date column"));
+    }
+
+    SECTION("no date column")
+    {
+        const auto good = scalar_batch({MIN_ST + TimeDelta{1}}, {2});
+        const auto bad  = good.table->RemoveColumn(0);
+        REQUIRE(bad.ok());
+        CHECK_THROWS_WITH(
+            eval_node<FromDataFrameBatchesGraph>(values<Frame>(first, Frame{*bad})),
+            Catch::Matchers::ContainsSubstring("date"));
+    }
 }
 
 TEST_CASE("data frame operators: throttle forwards Arrow frame values unchanged")
@@ -1154,6 +1482,30 @@ TEST_CASE("data frame operators: with_columns replaces and projects through C++ 
     INFO("actual:\n" << series[0]->table->ToString()
                        << "\nexpected:\n" << (*series_expected)->ToString());
     CHECK(series[0]->table->Equals(**series_expected));
+}
+
+TEST_CASE("data frame operators: with_columns waits until every column is valid (hgraph#2348)")
+{
+    stdlib::register_standard_operators();
+    const auto check = [](const auto &result, std::size_t ticks_at) {
+        REQUIRE(result.size() == ticks_at + 1);
+        for (std::size_t index = 0; index < ticks_at; ++index) { CHECK_FALSE(result[index].has_value()); }
+        REQUIRE(result[ticks_at].has_value());
+        const auto expected = joined_frame({1, 2}, {8, 8}, {9, 9}).table->RenameColumns({"a", "b", "c"});
+        require_arrow(expected.status());
+        CHECK(result[ticks_at]->table->Equals(**expected));
+    };
+    const Frame plain = frame({1, 2}, {10, 20});
+    const Frame meta  = metadata_frame({1, 2}, {10, 20}, 7);
+
+    // The frame first, then the frame between the two columns.
+    check(eval_node<AddColumnsGraph>(values<Frame>(plain, none), values<Int>(8, none), values<Int>(none, 9)), 1);
+    check(eval_node<AddColumnsGraph>(values<Frame>(none, plain, none), values<Int>(8, none, none),
+                                     values<Int>(none, none, 9)), 2);
+    check(eval_node<AddMetadataColumnsGraph>(values<Frame>(meta, none), values<Int>(8, none),
+                                             values<Int>(none, 9)), 1);
+    check(eval_node<AddMetadataColumnsGraph>(values<Frame>(none, meta, none), values<Int>(8, none, none),
+                                             values<Int>(none, none, 9)), 2);
 }
 
 TEST_CASE("data frame operators: Frame column and row access use the declared row schema")

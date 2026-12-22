@@ -32,6 +32,14 @@ namespace hgraph
         return static_cast<Float>(value);
     }
 
+    /** Whether ``value``, truncated toward zero, fits ``Int``; false for NaN
+        and the infinities. The upper bound is 2^63 itself: ``Int``'s maximum
+        is not a double and rounds up to it. */
+    [[nodiscard]] constexpr bool truncates_to_int(Float value) noexcept
+    {
+        return value >= -0x1p63 && value < 0x1p63;
+    }
+
     [[nodiscard]] inline Str str_(std::string_view value) { return Str{value}; }
     [[nodiscard]] inline Str str_(const char *value) { return Str{value}; }
     [[nodiscard]] inline Str str_(Str value) { return value; }

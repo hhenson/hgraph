@@ -33,8 +33,9 @@ namespace hgraph
         [[nodiscard]] Range<ValueView> added() const;
         [[nodiscard]] Range<ValueView> removed() const;
         /** Whether ``key`` is in ``added()``, in constant time. It follows the
-         * same rules: nothing is added when the input is unmodified, and every
-         * live key is when the input was sampled this cycle. Ask this rather
+         * same rules: nothing is added when the input is unmodified, and when
+         * the input was sampled this cycle a live key is added unless the
+         * input showed it before (TS-15). Ask this rather
          * than searching ``added()``, which walks the whole slot bank.
          */
         [[nodiscard]] bool was_added(const ValueView &key) const;

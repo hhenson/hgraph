@@ -13,7 +13,10 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <string>
+#include <type_traits>
+#include <vector>
 
 // Step 5 of the record/replay/table design record: component<G> - Python's
 // @component as a wiring function over the mode scope + the record/replay
@@ -614,4 +617,184 @@ TEST_CASE("component: a duplicate recordable id in one wiring throws (python par
     // concern (upstream raises on the duplicate wiring itself).
     CHECK_THROWS_AS((void)eval_node<DuplicateIdHarness>(values<Int>(1), values<Int>(2)),
                     std::invalid_argument);
+}
+
+namespace
+{
+    // Two commands drive one component input of each shape: a positive command
+    // publishes on its side and a negative one clears that side.
+    using RecoveredPair = TSB<"RecoveredPair", Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
+    using RecoveredDict = TSD<Int, TS<Int>>;
+
+    void drive(const TSOutputView &out, const TSInputView &command)
+    {
+        if (!command.modified()) { return; }
+        const Int value    = command.value().checked_as<Int>();
+        auto      mutation = out.begin_mutation(out.evaluation_time());
+        if (value < 0) { static_cast<void>(mutation.invalidate()); }
+        else { static_cast<void>(mutation.move_value_from(Value{value})); }
+    }
+
+    struct OwnedPair
+    {
+        static void eval(In<"a", TS<Int>, InputValidity::Unchecked> a, In<"b", TS<Int>, InputValidity::Unchecked> b,
+                         Out<RecoveredPair> out)
+        {
+            drive(out.base().indexed_child_at(0), a.base());
+            drive(out.base().indexed_child_at(1), b.base());
+        }
+    };
+
+    struct OwnedDict
+    {
+        static void eval(In<"a", TS<Int>, InputValidity::Unchecked> a, In<"b", TS<Int>, InputValidity::Unchecked> b,
+                         Out<RecoveredDict> out)
+        {
+            auto       mutation = out.base().as_dict().begin_mutation(out.evaluation_time());
+            const auto put      = [&](Int key, const TSInputView &command) {
+                if (!command.modified()) { return; }
+                const Value held{key};
+                drive(TSOutputView{out.base().output(), mutation.at(held.view()), out.evaluation_time()}, command);
+            };
+            put(1, a.base());
+            put(2, b.base());
+        }
+    };
+
+    struct ScalarSource
+    {
+        using schema = TS<Int>;
+        static Port<schema> compose(Wiring &w, Port<TS<Int>> a, Port<TS<Int>>) { return wire<ClearOnNegative>(w, a); }
+    };
+    struct OwnedPairSource
+    {
+        using schema = RecoveredPair;
+        static Port<schema> compose(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b) { return wire<OwnedPair>(w, a, b); }
+    };
+    struct AssembledPairSource
+    {
+        using schema = RecoveredPair;
+        static Port<schema> compose(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b)
+        {
+            return stdlib::to_tsb<schema>(w, wire<ClearOnNegative>(w, a), wire<ClearOnNegative>(w, b));
+        }
+    };
+    struct DictSource
+    {
+        using schema = RecoveredDict;
+        static Port<schema> compose(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b) { return wire<OwnedDict>(w, a, b); }
+    };
+
+    /** What the body sees each cycle: ``-`` for a part without a value. */
+    template <typename S> struct DescribeInput
+    {
+        static std::string text(const TSInputView &view)
+        {
+            return view.valid() ? std::to_string(view.value().checked_as<Int>()) : std::string{"-"};
+        }
+        static void eval(In<"ts", S, InputValidity::Unchecked> ts, In<"cycle", TS<Int>>, Out<TS<Str>> out)
+        {
+            const auto &view = ts.base();
+            if constexpr (std::is_same_v<S, TS<Int>>) { out.set(Str{text(view)}); }
+            else if constexpr (std::is_same_v<S, RecoveredDict>)
+            {
+                const auto dict = view.as_dict();
+                std::string seen;
+                for (const Int key : {Int{1}, Int{2}})
+                {
+                    const Value held{key};
+                    seen += dict.contains(held.view()) ? text(dict.at(held.view())) : std::string{"."};
+                }
+                out.set(Str{seen});
+            }
+            else { out.set(Str{text(view.indexed_child_at(0)) + text(view.indexed_child_at(1))}); }
+        }
+    };
+    template <typename S> struct DescribeBody
+    {
+        static Port<TS<Str>> compose(Wiring &w, NamedPort<"ts", S> ts, NamedPort<"cycle", TS<Int>> cycle)
+        {
+            return wire<DescribeInput<S>>(w, ts, cycle);
+        }
+    };
+    template <typename Source, Mode Selected> struct DescribeHarness
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b, Port<TS<Int>> cycle)
+        {
+            auto ts = Source::compose(w, a, b);
+            record_replay::scope mode{Selected};
+            return stdlib::component<DescribeBody<typename Source::schema>>(w, "calc", ts, cycle);
+        }
+    };
+
+    using Commands = std::vector<std::optional<Int>>;
+
+    void use_memory(GlobalContext &context)
+    {
+        record_replay::set_config(context.state().view(),
+                                  record_replay::RecordReplayConfig{.backend = std::string{record_replay::MEMORY}});
+    }
+    Commands every_cycle(std::size_t count)
+    {
+        Commands cycles;
+        for (std::size_t i = 0; i < count; ++i) { cycles.emplace_back(static_cast<Int>(i)); }
+        return cycles;
+    }
+
+    template <typename Source> void check_recover_matches_plain(const Commands &a, const Commands &b)
+    {
+        const auto cycles = every_cycle(a.size());
+        constexpr auto recording = static_cast<Mode>(static_cast<int>(Mode::Recover) | static_cast<int>(Mode::Record));
+        std::vector<std::optional<Str>> plain;
+        Value plain_recording;
+        {
+            GlobalContext context;
+            use_memory(context);
+            plain = eval_node<DescribeHarness<Source, Mode::Record>>(a, b, cycles);
+            plain_recording = Value{context.state().view().get(":memory:calc.ts")};
+        }
+        GlobalContext context;
+        use_memory(context);
+        CHECK(eval_node<DescribeHarness<Source, Mode::Recover>>(a, b, cycles) == plain);
+        CHECK(eval_node<DescribeHarness<Source, recording>>(a, b, cycles) == plain);
+        CHECK(context.state().view().get(":memory:calc.ts").equals(plain_recording.view()));
+    }
+
+    /** Record a day that publishes 5 and 6, then recover on a later one. */
+    template <typename Source> std::vector<std::optional<Str>> recover_seeded(const Commands &a, const Commands &b)
+    {
+        GlobalContext context;
+        use_memory(context);
+        (void)eval_node<DescribeHarness<Source, Mode::Record>>(values<Int>(5), values<Int>(6), every_cycle(1));
+        const EvalNodeRunOptions later{.start_time = MIN_ST + MIN_TD * 10,
+                                       .end_time   = MIN_ST + MIN_TD * static_cast<Int>(10 + a.size())};
+        return eval_node_with_options<DescribeHarness<Source, Mode::Recover>>(later, a, b, every_cycle(a.size()));
+    }
+}  // namespace
+
+TEST_CASE("component: Recover shows the body what the live producer cleared", "[component][recover]")
+{
+    stdlib::register_standard_operators();
+    const auto a = values<Int>(5, none, -1, none, 8, none);
+    const auto b = values<Int>(6, none, none, -1, none, 9);
+    SECTION("scalar") { check_recover_matches_plain<ScalarSource>(a, b); }
+    SECTION("owned bundle") { check_recover_matches_plain<OwnedPairSource>(a, b); }
+    SECTION("assembled bundle") { check_recover_matches_plain<AssembledPairSource>(a, b); }
+    SECTION("dictionary") { check_recover_matches_plain<DictSource>(a, b); }
+}
+
+TEST_CASE("component: a clear overrides the recorded seed only where the live input ticked", "[component][recover]")
+{
+    stdlib::register_standard_operators();
+    const auto quiet = values<Int>(none, none, none, none);
+    const auto clear = values<Int>(none, 7, -1, none);
+    CHECK(recover_seeded<ScalarSource>(quiet, quiet) == values<Str>("5", "5", "5", "5"));
+    CHECK(recover_seeded<ScalarSource>(clear, quiet) == values<Str>("5", "7", "-", "-"));
+    CHECK(recover_seeded<ScalarSource>(values<Int>(7, -1), values<Int>(none, none)) == values<Str>("7", "-"));
+    CHECK(recover_seeded<OwnedPairSource>(quiet, quiet) == values<Str>("56", "56", "56", "56"));
+    CHECK(recover_seeded<OwnedPairSource>(clear, quiet) == values<Str>("56", "76", "-6", "-6"));
+    CHECK(recover_seeded<AssembledPairSource>(quiet, quiet) == values<Str>("56", "56", "56", "56"));
+    CHECK(recover_seeded<AssembledPairSource>(clear, quiet) == values<Str>("56", "76", "-6", "-6"));
+    CHECK(recover_seeded<DictSource>(quiet, quiet) == values<Str>("56", "56", "56", "56"));
+    CHECK(recover_seeded<DictSource>(clear, quiet) == values<Str>("56", "76", "-6", "-6"));
 }

@@ -148,18 +148,18 @@ namespace hgraph::stdlib
                              Scalar<"fq_key", Str> fq_key, GlobalStateView gs,
                              State<Bool> initialized, Out<TsVar<"S">> out)
             {
-                if (!initialized.get())
+                const auto &erased = static_cast<const TSOutputView &>(out);
+                const bool  first  = !initialized.get();
+                if (first)
                 {
-                    const auto &erased = static_cast<const TSOutputView &>(out);
                     record_replay::publish_recorded_seed(gs, fq_key.value(), erased,
                         ts.modified() ? record_replay::SeedPublication::BeforeLive : record_replay::SeedPublication::AtStart);
                     initialized.set(true);
                 }
-                if (ts.modified())
-                {
-                    const Value delta = capture_delta(ts.base());
-                    apply_delta(out, delta.view());
-                }
+                // An input that lost its value wakes this node and reads
+                // unmodified. In the first evaluation there was no earlier live
+                // value to lose, so the seed stands.
+                if (ts.modified() || (!first && !ts.valid())) { forward_delta(erased, ts.base()); }
             }
         };
 

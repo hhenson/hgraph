@@ -11,7 +11,6 @@
 #include <arrow/type.h>
 #include <arrow/util/key_value_metadata.h>
 
-#include <chrono>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -187,26 +186,25 @@ namespace hgraph::persistence
         const table::TableConfig cfg = table::config(state);
         const auto              &converter = table_converter(meta, cfg.date_key, cfg.as_of_key);
         Value                    result;
-        for_each_recording_frame(state, fq_key, [&](const Frame &frame) {
-            const auto as_of_column = frame.table->GetColumnByName(converter.as_of_key);
+        for_each_recording_frame(state, fq_key, [&](const Frame &stored) {
+            // A store may return a recording in several chunks.
+            const Frame  frame = contiguous_frame(stored);
+            const bool   has_as_of = frame.table->GetColumnByName(converter.as_of_key) != nullptr;
+            std::int64_t last = -1;
             for (std::int64_t row = 0; row < frame_rows(frame); ++row)
             {
-                if (frame_value_time(converter, frame, row) > tm)
+                if (frame_value_time(converter, frame, row) > tm ||
+                    (has_as_of && frame_time(frame, converter.as_of_key, row) > as_of))
                 {
                     continue;
                 }
-                if (as_of_column != nullptr)
-                {
-                    const auto &array =
-                        static_cast<const arrow::TimestampArray &>(*as_of_column->chunk(0));
-                    if (DateTime{std::chrono::microseconds{array.Value(row)}} > as_of)
-                    {
-                        continue;
-                    }
-                }
-                // Segments and their rows are monotonic, so assignment keeps
-                // the last qualifying value across the whole recording.
-                result = read_row(converter, frame, row);
+                last = row;
+            }
+            // Segments and their rows are monotonic, so assignment keeps the
+            // last qualifying value across the whole recording.
+            if (last >= 0)
+            {
+                result = read_row(converter, frame, last);
             }
         });
         return result;
