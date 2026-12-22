@@ -2796,6 +2796,7 @@ TEST_CASE("fixed TSL of size zero: empty publication, quiet repeats, invalidatio
 
 namespace {
 using CopyInner = TSD<Int, TS<Int>>;
+using CopyRow = TSB<"CopyRow", Field<"a", TS<Int>>, Field<"d", CopyInner>>;
 
 TSDataView copy_entry(const TSDataView &dict, Int key, DateTime now) {
   auto view = dict.as_dict();
@@ -2840,6 +2841,79 @@ TEST_CASE("whole dictionary copy keeps a key whose value is unset (hgraph#2369)"
   CHECK(held.data_view().begin_mutation(t4).copy_value_from(hole.data_view().value()));
   CHECK_FALSE(held.data_view().begin_mutation(t5).copy_value_from(hole.data_view().value()));
   CHECK_FALSE(held.data_view().modified(t5));
+}
+
+TEST_CASE("whole bundle and list copies replace a nested dictionary (hgraph#2325)") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
+  auto &registry = TypeRegistry::instance();
+  const auto *inner = schema_descriptor<CopyInner>::ts_meta();
+  for (const auto *schema : {schema_descriptor<CopyRow>::ts_meta(), registry.tsl(inner, 2), registry.tsl(inner)}) {
+    CAPTURE(schema->name());
+    TSData source{TSDataPlanFactory::instance().data_type_for(schema)};
+    TSData target{TSDataPlanFactory::instance().data_type_for(schema)};
+    const auto from = source.view(), to = target.view();
+    if (schema->is_unbounded_tsl()) { from.as_list().resize(2, t1); }
+    copy_put(from.indexed_child_at(1), 7, 1, t1);
+    copy_put(from.indexed_child_at(1), 9, 9, t1);
+
+    CHECK(to.begin_mutation(t1).copy_value_from(from.value()));
+    CHECK(to.modified(t1));
+    CHECK(to.indexed_child_at(1).modified(t1));
+    CHECK(to.value().equals(from.value()));
+
+    copy_put(from.indexed_child_at(1), 7, 2, t2);
+    {
+      const auto child = from.indexed_child_at(1);
+      auto dict = child.as_dict();
+      CHECK(dict.begin_mutation(t2).erase(Value{Int{9}}.view()));
+    }
+    CHECK(to.begin_mutation(t2).copy_value_from(from.value()));
+    CHECK(to.value().equals(from.value()));
+    const auto copied = to.indexed_child_at(1);
+    CHECK_FALSE(copied.as_dict().contains(Value{Int{9}}.view()));
+  }
+}
+
+TEST_CASE("whole list and bundle writes skip a position that is unset in the source (hgraph#2325)") {
+  using Pair = TSB<"CopyPair", Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD;
+  auto &registry = TypeRegistry::instance();
+  const auto *element = schema_descriptor<TS<Int>>::ts_meta();
+  for (const auto *schema : {schema_descriptor<Pair>::ts_meta(), registry.tsl(element, 2), registry.tsl(element)}) {
+    for (const bool move : {false, true}) {
+      CAPTURE(schema->name(), move);
+      TSData source{TSDataPlanFactory::instance().data_type_for(schema)};
+      TSData target{TSDataPlanFactory::instance().data_type_for(schema)};
+      const auto from = source.view(), to = target.view();
+      const auto put = [&](std::size_t index, Int value, DateTime now) {
+        static_cast<void>(from.indexed_child_at(index).begin_mutation(now).copy_value_from(Value{value}.view()));
+      };
+      const auto write = [&](DateTime now) {
+        if (!move) { return to.begin_mutation(now).copy_value_from(from.value()); }
+        return to.begin_mutation(now).move_value_from(Value{from.value()});
+      };
+      if (schema->is_unbounded_tsl()) { from.as_list().resize(2, t1); }
+
+      // A position that neither side has set stays unset.
+      put(1, 1, t1);
+      CHECK(write(t1));
+      CHECK_FALSE(to.indexed_child_at(0).has_current_value());
+      CHECK(to.value().equals(from.value()));
+
+      put(0, 2, t2);
+      CHECK(write(t2));
+      CHECK(to.value().equals(from.value()));
+
+      // A position that the source has lost keeps its value and does not tick.
+      CHECK(from.indexed_child_at(0).begin_mutation(t3).invalidate());
+      put(1, 3, t3);
+      CHECK(write(t3));
+      CHECK(to.indexed_child_at(0).value().checked_as<Int>() == 2);
+      CHECK_FALSE(to.indexed_child_at(0).modified(t3));
+      CHECK(to.indexed_child_at(1).value().checked_as<Int>() == 3);
+      CHECK(to.indexed_child_at(1).modified(t3));
+    }
+  }
 }
 
 namespace

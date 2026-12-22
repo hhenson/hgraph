@@ -1344,6 +1344,7 @@ TEST_CASE("collections: the TSD key-set view is read-only but reports the owner'
 namespace
 {
     using CopyInner = TSD<Int, TS<Int>>;
+    using CopyRow   = TSB<"CollectCopyRow", Field<"a", TS<Int>>, Field<"d", CopyInner>>;
 
     /** Entry "x" holds {7: ts}; key 8 joins without a value at 2 and gets one at 3. */
     struct DictWithUnsetKey
@@ -1359,6 +1360,44 @@ namespace
             inner.set(Value{Int{7}}.view(), Value{ts.value()}.view());
             if (ts.value() == 2) { static_cast<void>(inner.at(Value{Int{8}}.view())); }
             if (ts.value() == 3) { inner.set(Value{Int{8}}.view(), Value{ts.value()}.view()); }
+        }
+    };
+
+    struct DictOfRows
+    {
+        static constexpr auto name = "dict_of_rows";
+
+        static void eval(In<"ts", TS<Int>> ts, Out<TSD<Str, CopyRow>> out)
+        {
+            const auto now      = out.base().evaluation_time();
+            auto       mutation = out.base().as_dict().begin_mutation(now);
+            auto       entry    = mutation.at(Value{Str{"x"}}.view());
+            const Value value{ts.value()};
+            static_cast<void>(entry.indexed_child_at(0).begin_mutation(now).copy_value_from(value.view()));
+            const auto  inner = entry.indexed_child_at(1);
+            inner.as_dict().begin_mutation(now).set(Value{Int{7}}.view(), value.view());
+        }
+    };
+
+    /** Entry "x" is a growing list {0: ts, 2: ts}; position 1 is set at 2 only. */
+    struct DictOfGappedLists
+    {
+        static constexpr auto name = "dict_of_gapped_lists";
+
+        static void eval(In<"ts", TS<Int>> ts, Out<TSD<Str, TSL<TS<Int>>>> out)
+        {
+            const auto now      = out.base().evaluation_time();
+            auto       mutation = out.base().as_dict().begin_mutation(now);
+            auto       entry    = mutation.at(Value{Str{"x"}}.view());
+            const Value value{ts.value()};
+            entry.as_list().resize(3, now);
+            for (const std::size_t index : {0, 2})
+            {
+                static_cast<void>(entry.indexed_child_at(index).begin_mutation(now).copy_value_from(value.view()));
+            }
+            auto middle = entry.indexed_child_at(1).begin_mutation(now);
+            if (ts.value() == 2) { static_cast<void>(middle.copy_value_from(value.view())); }
+            if (ts.value() == 3) { static_cast<void>(middle.invalidate()); }
         }
     };
 
@@ -1408,4 +1447,38 @@ TEST_CASE("collections: collect[TSD] and rekey keep a nested key that has no val
     using Dicts = TSD<Str, CopyInner>;
     check_entries(eval_node<CollectFrom<DictWithUnsetKey, Dicts>>(values<Int>(1, 2, 3)), "x", inner());
     check_entries(eval_node<RekeyFrom<DictWithUnsetKey, Dicts>>(values<Int>(1, 2, 3), keys), "y", inner());
+}
+
+TEST_CASE("collections: collect[TSD] and rekey copy a bundle that holds a dictionary (hgraph#2325)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    const auto keys = values<Value>(dict_delta<Str, TS<Str>>({{Str{"x"}, Str{"y"}}}), none, none);
+
+    const auto rows = [] {
+        std::vector<Value> out;
+        for (Int value : {1, 2, 3}) { out.push_back(tsb_delta<CopyRow>(value, dict_delta<Int, TS<Int>>({{7, value}}))); }
+        return out;
+    };
+    using Rows = TSD<Str, CopyRow>;
+    check_entries(eval_node<CollectFrom<DictOfRows, Rows>>(values<Int>(1, 2, 3)), "x", rows());
+    check_entries(eval_node<RekeyFrom<DictOfRows, Rows>>(values<Int>(1, 2, 3), keys), "y", rows());
+}
+
+TEST_CASE("collections: collect[TSD] and rekey copy a growing list that has a gap (hgraph#2325)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    const auto keys = values<Value>(dict_delta<Str, TS<Str>>({{Str{"x"}, Str{"y"}}}), none, none);
+
+    // Position 1 is set at 2 and lost at 3; the output keeps it without a tick.
+    const auto lists = [] {
+        return std::vector<Value>{list_delta<TS<Int>>({{0, 1}, {2, 1}}, {}, 3), list_delta<TS<Int>>({{0, 2}, {1, 2}, {2, 2}}),
+                                  list_delta<TS<Int>>({{0, 3}, {2, 3}})};
+    };
+    using Lists = TSD<Str, TSL<TS<Int>>>;
+    check_entries(eval_node<CollectFrom<DictOfGappedLists, Lists>>(values<Int>(1, 2, 3)), "x", lists());
+    check_entries(eval_node<RekeyFrom<DictOfGappedLists, Lists>>(values<Int>(1, 2, 3), keys), "y", lists());
 }

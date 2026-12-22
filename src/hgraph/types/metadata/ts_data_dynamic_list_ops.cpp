@@ -1821,21 +1821,17 @@ namespace hgraph::ts_data_plan_factory_detail
                 // retained for the rest of the cycle by the storage.
                 target.resize(source_values.size(), state->element_type, modified_time);
 
-                const auto &ops = child_ops(state->element_type);
                 for (std::size_t index = 0; index < source_values.size(); ++index)
                 {
-                    void *data = target.child_memory(index);
-                    if (!ops.copy_value_from_impl(ops.context, data, source_values.at(index), modified_time))
+                    // An unset source child is skipped: the target keeps its value.
+                    const auto source_value = source_values.at(index);
+                    if (!source_value.has_value()) { continue; }
+                    // The mutation view chooses the writer for the child's kind.
+                    TSDataView child{state->element_type, target.child_memory(index)};
+                    if (child.begin_mutation(modified_time).copy_value_from(source_value))
                     {
-                        continue;
+                        target.record_child_modified(index, modified_time);
                     }
-                    auto *tracking = ops.mutable_tracking_impl(ops.context, data);
-                    if (tracking == nullptr) { throw std::logic_error("dynamic TSL child has no tracking record"); }
-                    if (!tracking->record_modified(modified_time))
-                    {
-                        throw std::logic_error("dynamic TSL child reported a duplicate modification");
-                    }
-                    target.record_child_modified(index, modified_time);
                 }
 
                 return first_for_parent;
@@ -1875,22 +1871,14 @@ namespace hgraph::ts_data_plan_factory_detail
                 {
                     throw std::logic_error("dynamic TSL move requires the child to support move_value_from");
                 }
-                for (std::size_t index = 0; index < source_values.size(); ++index)
-                {
-                    auto source_value = source_values.at(index);
-                    if (!source_value.valid())
-                    {
-                        throw std::invalid_argument("dynamic TSL move requires live child source values");
-                    }
-                }
-
                 const bool first_for_parent = target.tracking().last_modified_time != modified_time;
                 target.resize(source_values.size(), state->element_type, modified_time);
 
                 for (std::size_t index = 0; index < source_values.size(); ++index)
                 {
+                    auto source_value = source_values.at(index);
+                    if (!source_value.has_value()) { continue; }
                     void *data = target.child_memory(index);
-                    auto  source_value = source_values.at(index);
                     ValueView source_child{source_value.binding(), const_cast<void *>(source_value.data())};
                     if (!ops.move_value_from_impl(ops.context, data, std::move(source_child), modified_time))
                     {
