@@ -71,6 +71,9 @@ struct InputKey {
   SourceKey source{};
   std::vector<std::size_t> target_path{};
   bool rank_dependency{true};
+  // ``passive(ts)`` changes when the node runs, not its schema, so the key
+  // records it per input.
+  bool passive{false};
 
   bool operator==(const InputKey &) const noexcept = default;
 };
@@ -118,6 +121,7 @@ struct InstanceKeyHash {
         combine(h, std::hash<std::size_t>{}(p));
       }
       combine(h, std::hash<bool>{}(input.rank_dependency));
+      combine(h, std::hash<bool>{}(input.passive));
       combine(h, 0xA7A7A7A7ULL); // target-path separator
     }
     combine(h, key.scalars.has_value() ? key.scalars.hash() : std::size_t{0});
@@ -196,6 +200,7 @@ private:
                            ? std::vector<std::size_t>{index}
                            : input.target_path,
         .rank_dependency = input.rank_dependency,
+        .passive = input.source.arg_tag == WiringPortRef::ArgTag::Passive,
     });
   }
   return key;
@@ -2732,7 +2737,7 @@ WiringPortRef Wiring::add_node(std::type_index def, NodeBuilder builder,
   auto add = [&]() -> WiringPortRef {
   // The passive marker (Python's ``passive(ts)``): a Passive-tagged
   // source removes the receiving slot from THIS node's active list.
-  // Adjusted before schema resolution so node identity reflects it.
+  // The resolved schema does not show this; ``make_key`` records the tag.
   std::vector<std::size_t> passive_slots;
   for (std::size_t slot = 0; slot < inputs.size(); ++slot) {
     if (inputs[slot].source.arg_tag == WiringPortRef::ArgTag::Passive) {
