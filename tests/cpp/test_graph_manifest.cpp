@@ -14,6 +14,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <fmt/format.h>
+
 #include <limits>
 #include <optional>
 #include <span>
@@ -351,6 +353,55 @@ TEST_CASE("temporal scalar arguments have canonical encodings", "[manifest]")
 
     const auto range_set = encode(Value{InstantRangeSet{}});
     CHECK_FALSE(range_set.empty());
+}
+
+TEST_CASE("an unset part of a scalar value has a canonical encoding", "[manifest]")
+{
+    const auto encode = [](const Value &value) {
+        manifest::CanonicalWriter writer;
+        manifest::encode_manifest_scalar(writer, value.view());
+        std::string bytes;
+        for (const std::byte b : writer.bytes()) { bytes += fmt::format("{:02x}", std::to_integer<unsigned>(b)); }
+        return bytes;
+    };
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<Int>("int");
+    const auto type_of = [](const ValueTypeMetaData *meta) { return ValuePlanFactory::instance().type_for(meta); };
+    const std::string unset = "ffffffffffffffffff01";
+
+    // A field an input leaves out is unset. ``0`` is a value, not the lack of one.
+    const auto record = [&](const ValueTypeMetaData *meta, std::optional<Int> a, std::optional<Int> b) {
+        BundleBuilder builder{type_of(meta)};
+        if (a) { builder.set(0, Value{*a}); }
+        if (b) { builder.set(1, Value{*b}); }
+        return builder.build();
+    };
+    const auto *bundle = registry.bundle("tests.manifest_unset", "Pair", {{"a", integer}, {"b", integer}});
+    for (const auto *meta : {bundle, registry.tuple({integer, integer})})
+    {
+        // The bytes of a complete value are those written before.
+        CHECK(encode(record(meta, 1, 0)) == "020200");
+        CHECK(encode(record(meta, 1, {})) == unset + "02" "0101" "02");
+        CHECK(encode(record(meta, {}, 1)) == unset + "02" "0102" "02");
+        CHECK(encode(record(meta, {}, {})) == unset + "02" "0100");
+    }
+
+    // An unset field inside a set one.
+    const auto *outer = registry.bundle("tests.manifest_unset", "Outer", {{"pair", bundle}, {"n", integer}});
+    BundleBuilder nested{type_of(outer)};
+    nested.set("pair", record(bundle, 1, {}));
+    nested.set("n", Value{Int{3}});
+    CHECK(encode(nested.build()) == "02" + encode(record(bundle, 1, {})) + "06");
+
+    ListBuilder holed{type_of(integer)};
+    holed.push_back(Int{1});
+    holed.push_back_unset();
+    CHECK(encode(holed.build()) == unset + "02" "0101" "02");
+
+    MapBuilder map{type_of(integer), type_of(integer)};
+    map.set_item(Int{1}, Int{2});
+    map.set_item_unset(Value{Int{2}}.view());
+    CHECK(encode(map.build()) == "02" "0102" "0104" "0104" "00");
 }
 
 TEST_CASE("error-capture options participate in node identity", "[manifest]")

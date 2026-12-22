@@ -645,6 +645,30 @@ namespace hgraph::manifest
                     "scalar type '{}' has no canonical manifest encoding", meta->name()));
             }
         }
+
+        // Written before the size of a tuple, bundle or list with an unset
+        // part. No size reaches it, so a complete value keeps the bytes it was
+        // written with before unset parts had an encoding.
+        constexpr std::uint64_t k_unset_parts_follow = ~std::uint64_t{0};
+
+        void encode_indexed(CanonicalWriter &writer, const IndexedValueView &value)
+        {
+            const std::size_t size = value.size();
+            std::vector<std::byte> present((size + 7) / 8);
+            bool complete = true;
+            for (std::size_t i = 0; i < size; ++i)
+            {
+                if (value.at(i).valid()) { present[i / 8] |= std::byte{1} << (i % 8); }
+                else { complete = false; }
+            }
+            if (!complete) { writer.varint(k_unset_parts_follow); }
+            writer.varint(size);
+            if (!complete) { writer.bytes_field(present); }
+            for (std::size_t i = 0; i < size; ++i)
+            {
+                if (const auto part = value.at(i); part.valid()) { encode_manifest_scalar(writer, part); }
+            }
+        }
     }  // namespace
 
     void encode_manifest_scalar(CanonicalWriter &writer, const ValueView &value)
@@ -652,27 +676,9 @@ namespace hgraph::manifest
         visit(
             value,
             [&](const AtomicView &atomic) { encode_atomic(writer, atomic, atomic.schema()); },
-            [&](const TupleView &tuple) {
-                writer.varint(tuple.size());
-                for (std::size_t i = 0; i < tuple.size(); ++i)
-                {
-                    encode_manifest_scalar(writer, tuple.at(i));
-                }
-            },
-            [&](const BundleView &bundle) {
-                writer.varint(bundle.size());
-                for (std::size_t i = 0; i < bundle.size(); ++i)
-                {
-                    encode_manifest_scalar(writer, bundle.at(i));
-                }
-            },
-            [&](const ListView &list) {
-                writer.varint(list.size());
-                for (std::size_t i = 0; i < list.size(); ++i)
-                {
-                    encode_manifest_scalar(writer, list.at(i));
-                }
-            },
+            [&](const TupleView &tuple) { encode_indexed(writer, tuple); },
+            [&](const BundleView &bundle) { encode_indexed(writer, bundle); },
+            [&](const ListView &list) { encode_indexed(writer, list); },
             [&](const SetView &set) {
                 std::vector<std::vector<std::byte>> encoded;
                 encoded.reserve(set.size());
@@ -693,8 +699,10 @@ namespace hgraph::manifest
                 {
                     CanonicalWriter key_writer;
                     encode_manifest_scalar(key_writer, key);
+                    // An unset value is an empty field; no value encodes to
+                    // nothing.
                     CanonicalWriter value_writer;
-                    encode_manifest_scalar(value_writer, mapped);
+                    if (mapped.valid()) { encode_manifest_scalar(value_writer, mapped); }
                     encoded.emplace_back(key_writer.take(), value_writer.take());
                 }
                 std::sort(encoded.begin(), encoded.end(),

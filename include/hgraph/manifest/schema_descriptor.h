@@ -100,7 +100,8 @@ namespace hgraph::manifest
      * Supported: the core atomic scalars (bool/int/float/str and the
      * engine date/time family), enums, and tuples/bundles/lists/sets/maps
      * of supported values (set and map content is emitted in canonical
-     * encoded-key order). Throws ``UnsupportedManifestValue`` otherwise.
+     * encoded-key order). An unset field, element or map value is encoded as
+     * unset, never as a default. Throws ``UnsupportedManifestValue`` otherwise.
      */
     HGRAPH_EXPORT void encode_manifest_scalar(CanonicalWriter &writer, const ValueView &value);
 
