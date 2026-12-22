@@ -4,8 +4,8 @@ from dataclasses import dataclass
 import pytest
 
 from hgraph import (CompoundScalar, IncorrectTypeBinding, REF, TIME_SERIES_TYPE,
-                    TS, TSD, TSW, WindowSize, WiringError, compute_node, graph,
-                    map_, to_window)
+                    TS, TSD, TSW, WINDOW_SIZE, WINDOW_SIZE_MIN, WindowSize,
+                    WiringError, compute_node, graph, map_, to_window)
 from hgraph.test import eval_node
 
 
@@ -17,6 +17,10 @@ class WindowBase(CompoundScalar):
 @dataclass(frozen=True)
 class WindowDerived(WindowBase):
     b: int
+
+
+class Payload:
+    """A class hgraph knows nothing of."""
 
 
 @compute_node
@@ -57,6 +61,7 @@ REFUSED = [
     (int, bool, True),
     (int, object, 1),
     (WindowDerived, WindowBase, WindowBase(1)),
+    (Payload, int, 1),
 ]
 
 
@@ -112,6 +117,24 @@ def test_union_member_window_is_checked_by_its_element():
 
     with pytest.raises(IncorrectTypeBinding, match="expects one of"):
         _run(read, float, [1.5])
+
+
+def test_union_member_reference_to_a_window_stays_a_reference():
+    @compute_node
+    def read(x: REF[TSW[int, WINDOW_SIZE, WINDOW_SIZE_MIN]] | TS[str]) -> TS[bool]:
+        return x.value.is_valid
+
+    @graph
+    def g(x: TS[int]) -> TS[bool]:
+        return read(as_reference(to_window(x, 3, 1)))
+
+    @graph
+    def other(x: TS[float]) -> TS[bool]:
+        return read(as_reference(to_window(x, 3, 1)))
+
+    assert eval_node(g, [1]) == [True]
+    with pytest.raises(IncorrectTypeBinding, match="expects one of"):
+        eval_node(other, [1.5])
 
 
 def test_graph_result_window_is_checked_by_its_element():
