@@ -698,6 +698,74 @@ TEST_CASE("collections: flip swaps TSD scalar values into keys")
                                dict_delta<Str, TS<Int>>({}, {"b"s})));
 }
 
+// hgraph#2345: a target one source leaves may be the target another takes.
+TEST_CASE("collections: rekey keeps every live entry when target keys swap or shift")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    using Source      = TSD<Int, TS<Int>>;
+    const auto source = values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 20}}), none);
+    const auto first  = dict_delta<Str, TS<Int>>({{"x"s, 10}, {"y"s, 20}});
+    const auto swap   = values<Value>(first, dict_delta<Str, TS<Int>>({{"x"s, 20}, {"y"s, 10}}));
+    const auto shift  = values<Value>(first, dict_delta<Str, TS<Int>>({{"y"s, 10}, {"z"s, 20}}, {"x"s}));
+
+    const auto by_key = [&](Value change) {
+        return eval_node<stdlib::rekey, Source, TSD<Int, TS<Str>>>(
+            source, values<Value>(dict_delta<Int, TS<Str>>({{1, "x"s}, {2, "y"s}}), std::move(change)));
+    };
+    CHECK_OUTPUT(by_key(dict_delta<Int, TS<Str>>({{1, "y"s}, {2, "x"s}})), swap);
+    CHECK_OUTPUT(by_key(dict_delta<Int, TS<Str>>({{1, "y"s}, {2, "z"s}})), shift);
+
+    const auto by_set = [&](Value change) {
+        return eval_node<stdlib::rekey, Source, TSD<Int, TSS<Str>>>(
+            source, values<Value>(dict_delta<Int, TSS<Str>>({{1, set_delta<Str>({"x"s}, {})},
+                                                             {2, set_delta<Str>({"y"s}, {})}}),
+                                  std::move(change)));
+    };
+    CHECK_OUTPUT(by_set(dict_delta<Int, TSS<Str>>({{1, set_delta<Str>({"y"s}, {"x"s})},
+                                                   {2, set_delta<Str>({"x"s}, {"y"s})}})),
+                 swap);
+    CHECK_OUTPUT(by_set(dict_delta<Int, TSS<Str>>({{1, set_delta<Str>({"y"s}, {"x"s})},
+                                                   {2, set_delta<Str>({"z"s}, {"y"s})}})),
+                 shift);
+}
+
+TEST_CASE("collections: rekey swaps targets that hold dictionaries")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    using Inner  = TSD<Int, TS<Int>>;
+    using Source = TSD<Int, Inner>;
+    // Key 5 holds the same value on both sides; 1 and 2 are on one side only.
+    const auto a = dict_delta<Int, TS<Int>>({{1, 10}, {5, 50}});
+    const auto b = dict_delta<Int, TS<Int>>({{2, 20}, {5, 50}});
+    CHECK_OUTPUT((eval_node<stdlib::rekey, Source, TSD<Int, TS<Str>>>(
+                     values<Value>(dict_delta<Int, Inner>({{1, a}, {2, b}}), none),
+                     values<Value>(dict_delta<Int, TS<Str>>({{1, "x"s}, {2, "y"s}}),
+                                   dict_delta<Int, TS<Str>>({{1, "y"s}, {2, "x"s}})))),
+                 values<Value>(dict_delta<Str, Inner>({{"x"s, a}, {"y"s, b}}),
+                               dict_delta<Str, Inner>({{"x"s, dict_delta<Int, TS<Int>>({{2, 20}}, {1})},
+                                                       {"y"s, dict_delta<Int, TS<Int>>({{1, 10}}, {2})}})));
+}
+
+TEST_CASE("collections: unique flip keeps every live entry when values swap or shift")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    const auto flipped = [](Value change) {
+        return eval_node<stdlib::flip, TSD<Int, TS<Str>>>(
+            values<Value>(dict_delta<Int, TS<Str>>({{1, "a"s}, {2, "b"s}}), std::move(change)));
+    };
+    const auto first = dict_delta<Str, TS<Int>>({{"a"s, 1}, {"b"s, 2}});
+    CHECK_OUTPUT(flipped(dict_delta<Int, TS<Str>>({{1, "b"s}, {2, "a"s}})),
+                 values<Value>(first, dict_delta<Str, TS<Int>>({{"a"s, 2}, {"b"s, 1}})));
+    CHECK_OUTPUT(flipped(dict_delta<Int, TS<Str>>({{1, "b"s}, {2, "c"s}})),
+                 values<Value>(first, dict_delta<Str, TS<Int>>({{"b"s, 1}, {"c"s, 2}}, {"a"s})));
+}
+
 TEST_CASE("collections: partition splits a TSD by scalar partition keys")
 {
     using namespace hgraph;

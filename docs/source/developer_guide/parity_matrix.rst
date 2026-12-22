@@ -39,7 +39,7 @@ Accepted deviations (decision list, 2026-09-09)
 
 The differential parity campaign (``tools/parity``) reported 47 outstanding
 discrepancies against released hgraph 0.5.41. Each was decided individually on
-issue #810 as *accept*, *fix* or *discuss*. The twenty-seven accepted here are
+issue #810 as *accept*, *fix* or *discuss*. The twenty-eight accepted here are
 permanent: released behaviour this runtime deliberately does not reproduce.
 Thirteen came from #810; ``if_`` over an already-empty TSD joined them on
 2026-09-15 under the same no-change ruling as ``index_of``, and issue #819's
@@ -59,6 +59,8 @@ What a context's ``__exit__`` receives from a failed node joined on
 2026-12-22 (issue #2331).
 The first result of a TSS and a later scalar joined with the fix of
 issue #2350.
+``rekey`` and unique ``flip`` with swapped or shifted targets joined
+with the fix of issue #2345.
 Every one of them is either bounded in
 ``tools/parity/known_divergences.json``, so the campaign exercises it and stops
 reporting it, or recorded below as out of the corpus's reach.
@@ -241,6 +243,17 @@ fingerprinted.
   operator's ruling, 2026-12-22. Later cycles agree: a member an earlier scalar
   added stays until the set removes it. Pinned by ``test_tss_scalar_arriving_after_the_set`` in
   ``python/tests/ported/_operators/test_tss_operators.py``.
+- **``rekey`` and unique ``flip`` when targets swap or shift in one cycle.**
+  Released hgraph removes each old target just before it writes the new one,
+  source by source, so it can remove an entry that an earlier source has just
+  written: ``{a: 1, b: 2}`` with keys going from ``{a: x, b: y}`` to
+  ``{a: y, b: x}`` leaves ``{x: 2}``. This runtime removes every old target
+  first and publishes ``{x: 2, y: 1}`` (issue #2345). Losing a live entry is a
+  defect of the released version. The generator keeps ``rekey`` targets
+  constant and ``flip`` values disjoint, so no campaign reaches it. Pinned by
+  ``test_rekey_swap_and_shift_keep_every_live_entry`` and
+  ``test_flip_swap_and_shift_keep_every_live_entry`` in
+  ``python/tests/ported/_operators/test_tsd_operators.py``.
 - **``setattr_`` with an attribute the schema does not declare.** Released
   hgraph succeeds and leaves the value unchanged; this runtime raises a
   ``WiringError``. Rejecting a write to an undeclared field is the better

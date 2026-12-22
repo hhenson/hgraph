@@ -1199,23 +1199,24 @@ namespace hgraph::stdlib
                     (void)prev_mutation.erase(source_key);
                 }
 
+                // Every old target goes before any new one is written: a key
+                // one source leaves may be the key another source takes.
                 for (const auto [source_key, new_key] : new_keys.modified_items())
                 {
-                    if (!new_key.valid())
-                    {
-                        TSOutputView mapped_key = prev.at(source_key);
-                        if (mapped_key.valid()) { (void)out_mutation.erase(mapped_key.value()); }
-                        (void)prev_mutation.erase(source_key);
-                        continue;
-                    }
-
-                    const TSInputView &new_key_base = new_key.base();
                     TSOutputView mapped_key = prev.at(source_key);
-                    if (mapped_key.valid() && !mapped_key.value().equals(new_key_base.value()))
+                    if (mapped_key.valid() &&
+                        (!new_key.valid() || !mapped_key.value().equals(new_key.base().value())))
                     {
                         (void)out_mutation.erase(mapped_key.value());
                     }
+                    if (!new_key.valid()) { (void)prev_mutation.erase(source_key); }
+                }
 
+                for (const auto [source_key, new_key] : new_keys.modified_items())
+                {
+                    if (!new_key.valid()) { continue; }
+
+                    const TSInputView &new_key_base = new_key.base();
                     prev_mutation.set(source_key, new_key_base.value());
                     TSInputView source = static_cast<const TSDInputView &>(ts).at(source_key);
                     adopt_tsd_child(out_mutation, out_dict, new_key_base.value(), source);
@@ -1751,7 +1752,8 @@ namespace hgraph::stdlib
                     (void)prev_mutation.erase(source_key);
                 }
 
-                const TSDInputView &source_dict = ts;
+                // Every key a mapping drops goes before any new one is written,
+                // as in rekey_tsd_scalar.
                 for (const auto [source_key, mapping] : new_keys.modified_items())
                 {
                     if (!mapping.valid())
@@ -1765,7 +1767,6 @@ namespace hgraph::stdlib
                     const auto         new_set      = mapping_base.value();
                     auto               new_view     = new_set.as_set();
 
-                    // Output keys dropped from the mapping erase.
                     TSOutputView mapped = prev.at(source_key);
                     if (mapped.valid())
                     {
@@ -1775,6 +1776,16 @@ namespace hgraph::stdlib
                             if (!new_view.contains(old_key)) { (void)out_mutation.erase(old_key); }
                         }
                     }
+                }
+
+                const TSDInputView &source_dict = ts;
+                for (const auto [source_key, mapping] : new_keys.modified_items())
+                {
+                    if (!mapping.valid()) { continue; }
+
+                    const TSInputView &mapping_base = mapping.base();
+                    const auto         new_set      = mapping_base.value();
+                    auto               new_view     = new_set.as_set();
 
                     prev_mutation.set(source_key, new_set);
                     TSInputView source = source_dict.at(source_key);
@@ -1823,22 +1834,23 @@ namespace hgraph::stdlib
                     if (old_value != previous.end()) { (void)out_mutation.erase(old_value->second.view()); }
                 }
 
+                // Every old value goes before any new one is written: a value
+                // one key leaves may be the value another key takes.
                 for (const auto [source_key, value] : ts.modified_items())
                 {
-                    if (!value.valid())
-                    {
-                        auto old_value = previous.find(Value{source_key});
-                        if (old_value != previous.end()) { (void)out_mutation.erase(old_value->second.view()); }
-                        continue;
-                    }
-
-                    const TSInputView &value_base = value.base();
                     auto old_value = previous.find(Value{source_key});
-                    if (old_value != previous.end() && !old_value->second.equals(value_base.value()))
+                    if (old_value != previous.end() &&
+                        (!value.valid() || !old_value->second.equals(value.base().value())))
                     {
                         (void)out_mutation.erase(old_value->second.view());
                     }
+                }
 
+                for (const auto [source_key, value] : ts.modified_items())
+                {
+                    if (!value.valid()) { continue; }
+
+                    const TSInputView &value_base = value.base();
                     copy_value_if_changed(out_mutation, out_dict, value_base.value(), source_key);
                 }
             }

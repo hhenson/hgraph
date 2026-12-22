@@ -511,6 +511,71 @@ def test_flip():
     ]
 
 
+@pytest.mark.parametrize(
+    ("change", "delta", "value"),
+    [
+        ({1: "y", 2: "x"}, {"x": 20, "y": 10}, {"x": 20, "y": 10}),
+        ({1: "y", 2: "z"}, {"x": REMOVE, "y": 10, "z": 20}, {"y": 10, "z": 20}),
+    ],
+    ids=["swap", "shift"],
+)
+@pytest.mark.parametrize("set_valued", [False, True])
+def test_rekey_swap_and_shift_keep_every_live_entry(set_valued, change, delta, value):
+    """A key one source leaves may be the key another takes (hgraph#2345)."""
+    first = {1: "x", 2: "y"}
+    if set_valued:
+        change = {k: set_delta(added={new}, removed={first[k]}, tp=str) for k, new in change.items()}
+        first = {k: {target} for k, target in first.items()}
+
+    @compute_node
+    def whole(ts: TSD[str, TS[int]]) -> TS[frozendict[str, int]]:
+        return frozendict(ts.value)
+
+    @graph
+    def g(ts: TSD[int, TS[int]], new_keys: TSD[int, TSS[str] if set_valued else TS[str]]) -> TSD[str, TS[int]]:
+        return rekey(ts, new_keys)
+
+    @graph
+    def h(
+        ts: TSD[int, TS[int]], new_keys: TSD[int, TSS[str] if set_valued else TS[str]]
+    ) -> TS[frozendict[str, int]]:
+        return whole(rekey(ts, new_keys))
+
+    inputs = [{1: 10, 2: 20}, None], [first, change]
+    before = fd({"x": 10, "y": 20})
+    assert eval_node(g, *inputs) == [before, fd(delta)]
+    assert eval_node(h, *inputs) == [before, fd(value)]
+
+
+@pytest.mark.parametrize(
+    ("change", "delta", "value"),
+    [
+        ({1: "b", 2: "a"}, {"a": 2, "b": 1}, {"a": 2, "b": 1}),
+        ({1: "b", 2: "c"}, {"a": REMOVE, "b": 1, "c": 2}, {"b": 1, "c": 2}),
+    ],
+    ids=["swap", "shift"],
+)
+def test_flip_swap_and_shift_keep_every_live_entry(change, delta, value):
+    """A value one key leaves may be the value another takes (hgraph#2345)."""
+
+    @compute_node
+    def whole(ts: TSD[str, TS[int]]) -> TS[frozendict[str, int]]:
+        return frozendict(ts.value)
+
+    @graph
+    def g(ts: TSD[int, TS[str]]) -> TSD[str, TS[int]]:
+        return flip(ts)
+
+    @graph
+    def h(ts: TSD[int, TS[str]]) -> TS[frozendict[str, int]]:
+        return whole(flip(ts))
+
+    inputs = [{1: "a", 2: "b"}, change]
+    before = fd({"a": 1, "b": 2})
+    assert eval_node(g, inputs) == [before, fd(delta)]
+    assert eval_node(h, inputs) == [before, fd(value)]
+
+
 def test_flip_tsd_non_unique():
     @graph
     def g(ts: TSD[int, TS[str]]) -> TSD[str, TSS[int]]:
