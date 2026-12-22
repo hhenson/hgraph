@@ -1863,6 +1863,7 @@ TEST_CASE("mesh_: a chain created and removed from its top scales linearly",
                                 std::chrono::steady_clock::now() - started)
                                 .count();
     REQUIRE(result.size() == 2);
+    REQUIRE(result[1].has_value());
     CHECK(result[1]->view().as_bundle().at("removed").as_set().size() ==
           static_cast<std::size_t>(depth) + 1);
     std::cout << "mesh_chain_create_and_remove depth=" << depth
