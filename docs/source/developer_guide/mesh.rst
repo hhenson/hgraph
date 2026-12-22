@@ -387,12 +387,16 @@ multi-cycle-settle ordering:
   one parks until it is offered again. Marking only the instance that became due
   let a reader that moved onto one further up publish its old value
   (hgraph#2372). Each reader of a reopened instance checks that one dependency
-  again and keeps the rest of its count.
+  again and keeps the rest of its count. A reader that drops a dependency keeps
+  its count too: the last key takes the place of the dropped one, and only that
+  key is checked again.
 
-  Each pass expands its candidates through the dependencies they read, but not
-  through an instance that has settled. A chain that ticks from its base settles
-  one instance per pass, and walking down the settled part each time was
-  quadratic in its depth.
+  Each pass expands its candidates through the dependencies they read. It leaves
+  out an instance already resolved in this cycle, settled or quiescent, and does
+  not look below it; an instance leaves the candidate set once it is resolved. A
+  chain that ticks from its base settles one instance per pass, so offering the
+  resolved instances again in each pass was quadratic. Leaving out a quiescent
+  one is safe because it is reopened if anything below it becomes due.
 
   An instance still parked when the loop runs dry is waiting for a dependency
   that never settled; that raises the same ``mesh_ failed to settle within the

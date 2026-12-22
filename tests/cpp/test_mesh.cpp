@@ -25,6 +25,7 @@
 #include <chrono>
 #include <array>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -1637,6 +1638,37 @@ TEST_CASE("mesh_: a reader waits for an idle dependency when something further "
               {{0, 7}, {1, 7}, {2, 7}, {3, 0}, {5, 7}, {6, 7}, {9, 0}})));
 }
 
+TEST_CASE("mesh_: a reader that moves its links one at a time reads every new "
+          "target",
+          "[hgraph#2372]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+
+  // Instance 0 moves four links in cycle 2. 5 and 7 tick, so they have settled
+  // by then. 6 looks idle but reads 9, which ticks, and 8 is idle.
+  using Group = TSD<Str, TS<Int>>;
+  CHECK_OUTPUT(
+      (eval_node<KeyedMapInMeshG>(
+          values<Value>(
+              dict_delta<Int, TS<Int>>({{0, 1}, {1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5},
+                                        {6, 6}, {7, 7}, {8, 8}, {9, 9}}),
+              dict_delta<Int, TS<Int>>({{5, 50}, {7, 70}, {9, 90}})),
+          values<Value>(
+              dict_delta<Int, Group>(
+                  {{0, dict_delta<Str, TS<Int>>(
+                           {{"a"s, 1}, {"b"s, 2}, {"c"s, 3}, {"d"s, 4}})},
+                   {6, dict_delta<Str, TS<Int>>({{"p"s, 9}})}}),
+              dict_delta<Int, Group>(
+                  {{0, dict_delta<Str, TS<Int>>(
+                           {{"a"s, 5}, {"b"s, 6}, {"c"s, 7}, {"d"s, 8}})}})),
+          values<Value>(set_delta<Int>({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, {}), none))),
+      values<Value>(
+          dict_delta<Int, TS<Int>>({{0, 11}, {1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5},
+                                    {6, 15}, {7, 7}, {8, 8}, {9, 9}}),
+          dict_delta<Int, TS<Int>>(
+              {{0, 225}, {5, 50}, {6, 96}, {7, 70}, {9, 90}})));
+}
+
 TEST_CASE("mesh_: retargeting onto an existing quiescent instance settles "
           "without a pause loop") {
   using namespace hgraph;
@@ -1923,7 +1955,9 @@ TEST_CASE("mesh_: an instance that reads many others settles in linear time",
   };
 
   const Int reader = -1, wide = -2;
-  const auto run = [&](std::string_view shape, bool leaves_exist, auto cycle1, auto cycle2) {
+  const auto no_base = [](Int) { return std::optional<Value>{}; };
+  const auto run = [&](std::string_view shape, bool leaves_exist, auto cycle1, auto cycle2,
+                       auto later_base) {
     for (const Int width : {Int{250}, Int{500}, Int{1000}, Int{2000}}) {
       std::vector<Int> requested{reader, wide};
       if (leaves_exist) {
@@ -1937,9 +1971,12 @@ TEST_CASE("mesh_: an instance that reads many others settles in linear time",
       keys.set("added", added.build());
       const Value key_delta = keys.build();
 
+      auto base = values<Value>(dict_delta<Int, TS<Int>>({{reader, 1}, {wide, 1}}), none);
+      if (auto later = later_base(width); later.has_value()) { base[1] = std::move(*later); }
+
       WallClockProbe::ticks.clear();
       const auto result = eval_node<KeyedMapInMeshG>(
-          values<Value>(dict_delta<Int, TS<Int>>({{reader, 1}, {wide, 1}}), none),
+          base,
           values<Value>(cycle1(width), cycle2(width)),
           values<Value>(key_delta, none));
       REQUIRE(result.size() == 2);
@@ -1962,22 +1999,45 @@ TEST_CASE("mesh_: an instance that reads many others settles in linear time",
   SECTION("another instance moves onto it") {
     run("reader_moves", true,
         [&](Int width) { return one(wide, group_of(1, width, 0)); },
-        [&](Int) { return one(reader, dict_delta<Str, TS<Int>>({{"p"s, wide}})); });
+        [&](Int) { return one(reader, dict_delta<Str, TS<Int>>({{"p"s, wide}})); },
+        no_base);
   }
   SECTION("it starts to read them") {
     run("reads_existing", true,
         [&](Int) { return one(wide, group_of(1, 1, 0)); },
-        [&](Int width) { return one(wide, group_of(2, width, 0)); });
+        [&](Int width) { return one(wide, group_of(2, width, 0)); },
+        no_base);
   }
   SECTION("it replaces all of them") {
     run("replaces", true,
         [&](Int width) { return one(wide, group_of(1, width, 0)); },
-        [&](Int width) { return one(wide, group_of(width + 1, width, width)); });
+        [&](Int width) { return one(wide, group_of(width + 1, width, width)); },
+        no_base);
+  }
+  // Every other new one has ticked and settled before the reader asks for it.
+  // The rest are idle, so the reader waits for each of those in turn.
+  SECTION("it moves each of its links to another, settled and idle in turn") {
+    const auto links = [](Int width, Int offset) {
+      std::map<Str, Int> items;
+      for (Int key = 1; key <= width; ++key) {
+        items[std::to_string(1'000'000 + key)] = key + offset;
+      }
+      return static_node_detail::build_dict_delta<Str, TS<Int>>(items, {});
+    };
+    run("moves_links", true, [&](Int width) { return one(wide, links(width, 0)); },
+        [&](Int width) { return one(wide, links(width, width)); },
+        [](Int width) {
+          std::map<Int, Int> ticks;
+          for (Int key = 1; key <= width; key += 2) { ticks[width + key] = 1; }
+          return std::optional<Value>{
+              static_node_detail::build_dict_delta<Int, TS<Int>>(ticks, {})};
+        });
   }
   SECTION("it creates them on demand") {
     run("creates", false,
         [&](Int) { return one(wide, group_of(1, 1, 0)); },
-        [&](Int width) { return one(wide, group_of(2, width, 0)); });
+        [&](Int width) { return one(wide, group_of(2, width, 0)); },
+        no_base);
   }
 }
 
@@ -2055,5 +2115,11 @@ TEST_CASE("mesh_: a deep chain beside an instance that reads many others settles
   SECTION("only the base of the chain is selected") {
     run("base_ticks", [&](Int) { return IntItems{{chain + 1, 3}}; },
         [&](Int) { return GroupItems{{reader, reads(1)}}; });
+  }
+  // The wide instance and all it reads are found idle in the first pass, and the
+  // chain then takes a pass for each link.
+  SECTION("the base of the chain ticks as a reader moves onto the wide instance") {
+    run("base_ticks_beside_idle", [&](Int) { return IntItems{{chain + 1, 3}}; },
+        [&](Int) { return GroupItems{{reader, reads(wide)}}; });
   }
 }
