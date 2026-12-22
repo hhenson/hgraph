@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cctype>
@@ -333,13 +334,21 @@ namespace hgraph
             constexpr NonFiniteWord not_a_number{"NaN", std::numeric_limits<double>::quiet_NaN()};
             constexpr NonFiniteWord infinity{"Infinity", std::numeric_limits<double>::infinity()};
             constexpr NonFiniteWord minus_infinity{"-Infinity", -std::numeric_limits<double>::infinity()};
+
+            /** Whether a word can end before ``rest``. */
+            [[nodiscard]] constexpr bool ends_token(std::string_view rest) noexcept
+            {
+                return rest.empty() || std::string_view{" \t\n\r,:]}"}.contains(rest.front());
+            }
+
+            std::atomic<std::size_t> g_depth_limit{json_depth_ceiling};
         }  // namespace
 
         const NonFiniteWord *non_finite_word_at(std::string_view text) noexcept
         {
             for (const NonFiniteWord *word : {&not_a_number, &infinity, &minus_infinity})
             {
-                if (text.starts_with(word->text)) { return word; }
+                if (text.starts_with(word->text) && ends_token(text.substr(word->text.size()))) { return word; }
             }
             return nullptr;
         }
@@ -380,23 +389,19 @@ namespace hgraph
             std::size_t      pos{0};
             std::size_t      depth{0};
 
-            /** Open arrays and objects a document may hold. Each one is a
-             *  C++ frame of this reader, so the text must not choose how many.
-             *  A stack of 1 MB, the default of a Windows program, holds this
-             *  many levels of a recursive bundle with room to spare. */
-            static constexpr std::size_t max_depth{512};
+            /** Open one more array or object. Each one is a C++ frame of this
+             *  reader, so the text must not choose how many. */
+            void open()
+            {
+                const std::size_t limit = g_depth_limit.load(std::memory_order_relaxed);
+                if (depth >= limit) { fail(fmt::format("nesting depth limit of {} exceeded", limit)); }
+                ++depth;
+            }
 
             /** One open array or object; closes it on scope exit. */
             struct Nesting
             {
-                explicit Nesting(Reader &owner) : reader{owner}
-                {
-                    if (reader.depth >= max_depth)
-                    {
-                        reader.fail(fmt::format("nesting depth limit of {} exceeded", max_depth));
-                    }
-                    ++reader.depth;
-                }
+                explicit Nesting(Reader &owner) : reader{owner} { reader.open(); }
                 Nesting(const Nesting &)            = delete;
                 Nesting &operator=(const Nesting &) = delete;
                 ~Nesting() { --reader.depth; }
@@ -2668,11 +2673,25 @@ namespace hgraph
 
     Value JsonConverter::read(json_detail::Reader &reader) const { return read_realized(*this, reader); }
 
+    namespace
+    {
+        [[nodiscard]] bool is_optional_key(const JsonConverter &converter) noexcept
+        {
+            const auto *key = &converter;
+            while (key->meta->is_indirect()) { key = key->children[0]; }
+            return key->meta->is_optional();
+        }
+    }  // namespace
+
     void JsonConverter::write_key(const ValueView &view, std::string &out) const
     {
         std::string text;
         write(view, text);
-        if (!text.empty() && text.front() == '"') { out += text; }
+        const bool is_string = !text.empty() && text.front() == '"';
+        // ``null`` is the unset key, and a quote starts a key that kept its own.
+        const bool keeps_quotes =
+            is_string && is_optional_key(*this) && (text == "\"null\"" || text.starts_with("\"\\\""));
+        if (is_string && !keeps_quotes) { out += text; }
         else { json_detail::append_escaped(text, out); }
     }
 
@@ -2680,7 +2699,8 @@ namespace hgraph
     {
         std::string text = reader.parse_string();
         if (atomic_tag == AtomicTag::Str) { return read_bound_atomic(*this, Str{std::move(text)}); }
-        if (has_string_form(*this))
+        const bool is_own_form = is_optional_key(*this) && (text == "null" || text.starts_with('"'));
+        if (has_string_form(*this) && !is_own_form)
         {
             // The key type's reader expects the quotes the key lost.
             std::string quoted;
@@ -2807,14 +2827,32 @@ namespace hgraph
         return from_json_string(json_converter(meta), text);
     }
 
+    std::size_t json_depth_limit() noexcept
+    {
+        return json_detail::g_depth_limit.load(std::memory_order_relaxed);
+    }
+
+    void set_json_depth_limit(std::size_t limit)
+    {
+        if (limit == 0 || limit > json_depth_ceiling)
+        {
+            throw std::invalid_argument(fmt::format("the JSON depth limit must be from 1 to {}, not {}; it stays {}",
+                                                    json_depth_ceiling, limit, json_depth_limit()));
+        }
+        json_detail::g_depth_limit.store(limit, std::memory_order_relaxed);
+    }
+
     namespace json_fragment
     {
         bool consume(Cursor &cursor, char token)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             reader.skip_ws();
             if (reader.pos < cursor.text.size() && cursor.text[reader.pos] == token)
             {
+                if (token == '{' || token == '[') { reader.open(); }
+                else if ((token == '}' || token == ']') && reader.depth > 0) { --reader.depth; }
+                cursor.depth  = reader.depth;
                 cursor.offset = reader.pos + 1;
                 return true;
             }
@@ -2824,7 +2862,7 @@ namespace hgraph
 
         bool consume_null(Cursor &cursor)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             reader.skip_ws();
             if (cursor.text.substr(reader.pos, 4) == "null")
             {
@@ -2837,7 +2875,7 @@ namespace hgraph
 
         char peek(Cursor &cursor)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             reader.skip_ws();
             cursor.offset = reader.pos;
             return reader.pos < cursor.text.size() ? cursor.text[reader.pos] : '\0';
@@ -2845,7 +2883,7 @@ namespace hgraph
 
         std::string parse_string(Cursor &cursor)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             std::string         result = reader.parse_string();
             cursor.offset              = reader.pos;
             return result;
@@ -2853,14 +2891,14 @@ namespace hgraph
 
         void skip_value(Cursor &cursor)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             reader.skip_value();
             cursor.offset = reader.pos;
         }
 
         Value parse_value(const JsonConverter &converter, Cursor &cursor)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             Value               result = converter.read(reader);
             cursor.offset              = reader.pos;
             return result;
@@ -2868,7 +2906,7 @@ namespace hgraph
 
         Value parse_value(const BoundJsonConverter &converter, Cursor &cursor)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             Value               result = converter.read(reader);
             cursor.offset              = reader.pos;
             return result;
@@ -2876,7 +2914,7 @@ namespace hgraph
 
         Value parse_key(const BoundJsonConverter &converter, Cursor &cursor)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             Value               result = converter.read_key(reader);
             cursor.offset              = reader.pos;
             return result;
@@ -2884,7 +2922,7 @@ namespace hgraph
 
         void fail(Cursor &cursor, std::string_view message)
         {
-            json_detail::Reader reader{cursor.text, cursor.offset};
+            json_detail::Reader reader{cursor.text, cursor.offset, cursor.depth};
             reader.fail(message);
         }
     }  // namespace json_fragment

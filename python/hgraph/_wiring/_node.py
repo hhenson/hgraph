@@ -58,7 +58,9 @@ def binding_matches(annotation, port_tp, scope, pattern=None):
     load-bearing -- each was falsified by a test when the check was first
     written as handle equality:
 
-    * ``TS[object]``/``TS[Any]`` widens over any payload (the py-any rule),
+    * ``TS[object]``/``TS[Any]`` widens over any payload (the py-any rule). A
+      ``TS`` of a plain Python class takes any direct ``TS`` too, and through a
+      reference its own class, a subclass, or an ``object``,
     * a ``TSW`` is compared by its element type, under the rules a ``TS`` of
       that element has. Its sizes are not compared: the producer sets them, and
       an input reads whichever window it is given,
@@ -67,11 +69,10 @@ def binding_matches(annotation, port_tp, scope, pattern=None):
     * ``tuple[E, ...]`` widens over fixed tuples of ``E``,
     * a concrete ``CompoundScalar`` annotation accepts SUBCLASS ports, which is
       the covariance ``dispatch`` relies on,
-    * a bundle that travels as references (a ``REF`` of it, or ``REF`` fields)
-      is compared by the field types a value consumer observes. The observed
-      schema of a bundle with ``REF`` fields has a generated name, which no
+    * a bundle with ``REF`` fields is compared by the field types a value
+      consumer observes. Its observed schema has a generated name, which no
       annotation can spell and which nothing here can tell from another
-      bundle's.
+      bundle's. Any other bundle keeps its name, a ``REF`` of one included.
 
     ``scope`` is mutated by pattern matching: type variables bind into it.
     Callers that must not bind should pass a throwaway scope. ``pattern`` is
@@ -91,17 +92,22 @@ def binding_matches(annotation, port_tp, scope, pattern=None):
         # admit (issue #811 review). The shape is the one a value consumer
         # observes, so TS[object] takes a source that travels as a reference
         # (``tsd[key]``) as it takes a direct one (TS-18, #2471).
-        if (handle.is_ts and port_tp is not None and _hgraph.value_ts(port_tp).is_ts and
-                _is_object_vt(_hgraph.ts_value_vt(handle))):
-            return True
+        if handle.is_ts and port_tp is not None and _hgraph.value_ts(port_tp).is_ts:
+            declared = _hgraph.ts_value_vt(handle)
+            untyped = _hgraph.value_type("object")
+            if declared == untyped or _is_object_vt(declared) and (
+                    port_tp.is_ts or
+                    _hgraph.ts_value_vt(_hgraph.value_ts(port_tp)) == untyped):
+                return True
         if (handle.kind == _tsw_kind() and port_tp is not None and
                 _hgraph.value_ts(port_tp).kind == _tsw_kind()):
             element, produced = (
                 _hgraph.ts(_hgraph.vt_element(_hgraph.ts_value_vt(window)))
                 for window in (handle, _hgraph.value_ts(port_tp)))
             return binding_matches(_TsExpr(element, f"TS[{element!r}]"), produced, scope)
-        if (handle.is_tsb and port_tp is not None and _hgraph.contains_ref(port_tp) and
+        if (handle.is_tsb and port_tp is not None and
                 _hgraph.value_ts(port_tp).is_tsb and
+                _hgraph.loses_bundle_name(port_tp) and
                 _hgraph.ts_field_types(_hgraph.value_ts(port_tp)) ==
                 _hgraph.ts_field_types(_hgraph.value_ts(handle))):
             return True
@@ -163,8 +169,10 @@ def _union_member_shape(members, port_tp, scope):
     A member that is exactly the port's type wins, then one that is the type
     a value consumer observes there (the member decides whether the input
     follows a reference, as for every other input: TS-18), then the first one
-    ``binding_matches`` accepts. A failed match can leave variables bound, so
-    each is tried on a copy of ``scope``.
+    ``binding_matches`` accepts. A member whose pattern names no one type, as a
+    window of any size does, takes the shape the port shows a value consumer.
+    A failed match can leave variables bound, so each is tried on a copy of
+    ``scope``.
     """
     concrete = [member.handle for member in members if isinstance(member, _TsExpr)]
     observed = _hgraph.value_ts(port_tp)
@@ -181,7 +189,7 @@ def _union_member_shape(members, port_tp, scope):
         if binding_matches(member, port_tp, trial):
             binding_matches(member, port_tp, scope)
             return (member.handle if isinstance(member, _TsExpr)
-                    else scope.resolve_ts(_pattern_of(member)))
+                    else scope.resolve_ts(_pattern_of(member)) or observed)
     return None
 
 
@@ -204,12 +212,19 @@ def _check_port_binding(owner, name, annotation, port, scope):
 
 def _check_graph_port_binding(owner, name, annotation, port, scope):
     """``_check_port_binding`` for a graph parameter. A graph only passes the
-    port on, so a parameter declared with ``REF`` accepts what the type a value
-    consumer observes there accepts; the node in the body that takes the
-    reference is held to its own declaration."""
-    observed = _observed_annotation(annotation)
-    if observed is None or not binding_matches(observed, _unwrap(port).ts_type, scope):
-        _check_port_binding(owner, name, annotation, port, scope)
+    port on, so a parameter declared with ``REF``, or a union with such a
+    member, accepts what the type a value consumer observes there accepts; the
+    node in the body that takes the reference is held to its own declaration."""
+    port_tp = _unwrap(port).ts_type
+    members = _ts_union_members(annotation)
+    if not members or _union_member_shape(members, port_tp, _copy_scope(scope)) is None:
+        for member in members or (annotation,):
+            observed = _observed_annotation(member)
+            if (observed is not None
+                    and binding_matches(observed, port_tp, _copy_scope(scope))):
+                binding_matches(observed, port_tp, scope)
+                return
+    _check_port_binding(owner, name, annotation, port, scope)
 
 
 def _signature_registry_generation(signature):

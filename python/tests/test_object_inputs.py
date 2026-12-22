@@ -11,9 +11,10 @@ from dataclasses import dataclass
 import pytest
 
 from hgraph import (CompoundScalar, IncorrectTypeBinding, K, REF, REMOVE, Removed,
-                    SCALAR, SIZE, Size, TIME_SERIES_TYPE, TS, TSD, TSL, TSS, TSW, WindowSize,
-                    WiringError, compute_node, graph, map_, mesh_, sink_node,
-                    switch_, to_window)
+                    SCALAR, SIZE, Size, TIME_SERIES_TYPE, TS, TSB, TSD, TSL, TSS,
+                    TSW, TimeSeriesSchema, WindowSize, WiringError,
+                    compute_node, graph, map_, mesh_, sink_node, switch_,
+                    to_window)
 from hgraph.test import eval_node
 
 
@@ -216,6 +217,11 @@ ACCEPTED = [
     (TS[tuple[object, ...]], TS[tuple[int, ...]], (1, 2), "(1, 2)"),
     (TS[tuple[object, ...]], TS[tuple[int, str]], (1, "a"), "(1, 'a')"),
     (TS[Mapping[str, object]], TS[Mapping[str, int]], {"a": 1}, "{'a': 1}"),
+    (TS[Mapping[K, object]], TS[Mapping[str, int]], {"a": 1}, "{'a': 1}"),
+    (TS[tuple[object, int]], TS[tuple[str, int]], ("a", 1), "('a', 1)"),
+    (TS[tuple[K, object]], TS[tuple[str, int]], ("a", 1), "('a', 1)"),
+    (TSD[K, TS[tuple[object, int]]], TSD[str, TS[tuple[str, int]]], {"a": ("b", 1)},
+     "{'a': ('b', 1)}"),
 ]
 
 REFUSED = [
@@ -225,6 +231,7 @@ REFUSED = [
     (TSD[str, TS[int]], TSD[str, TS[object]], {"a": 1}),
     (TSL[TS[object], Size[2]], TSL[TS[int], Size[3]], {0: 1}),
     (TS[tuple[int, ...]], TS[tuple[str, ...]], ("a",)),
+    (TS[tuple[object, int]], TS[tuple[str, str]], ("a", "b")),
 ]
 
 
@@ -364,3 +371,54 @@ def test_windows_inside_a_dictionary_take_the_sizes_of_their_producer():
     assert eval_node(windows(int), [{"a": 1}]) == [{"a": "[1]"}]
     with pytest.raises(WiringError):
         eval_node(windows(float), [{"a": 1.5}])
+
+
+class Payload:
+    pass
+
+
+class SpecialPayload(Payload):
+    pass
+
+
+def _through_a_reference(declared, element, value):
+    @compute_node
+    def read(x: declared) -> TS[str]:
+        return type(x.value).__name__
+
+    @graph
+    def g(d: TSD[str, element]) -> TS[str]:
+        return read(d["a"])
+
+    return eval_node(g, [{"a": value}])
+
+
+@pytest.mark.parametrize("element, value", [
+    (TS[Payload], Payload()),
+    (TS[SpecialPayload], SpecialPayload()),
+    (TS[object], Payload()),
+], ids=str)
+def test_a_python_class_takes_its_own_values_through_a_reference(element, value):
+    assert _through_a_reference(TS[Payload], element, value) == [type(value).__name__]
+
+
+def test_a_python_class_refuses_another_type_through_a_reference():
+    with pytest.raises(IncorrectTypeBinding, match=r"read: 'x' expects TS\[Payload\]"):
+        _through_a_reference(TS[Payload], TS[int], 1)
+
+
+class NamedPair(TimeSeriesSchema):
+    left: TS[int]
+    right: TS[int]
+
+
+class OtherPair(TimeSeriesSchema):
+    left: TS[int]
+    right: TS[int]
+
+
+def test_a_named_bundle_keeps_its_name_through_a_reference():
+    value = {"left": 1, "right": 2}
+    assert _through_a_reference(TSB[NamedPair], TSB[NamedPair], value) == ["dict"]
+    with pytest.raises(IncorrectTypeBinding, match="read: 'x' expects TSB"):
+        _through_a_reference(TSB[NamedPair], TSB[OtherPair], value)

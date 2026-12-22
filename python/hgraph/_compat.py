@@ -122,6 +122,32 @@ def register_json_datetime_format(fmt: str, *, time_only: bool = False) -> None:
     _hgraph.register_json_datetime_format(fmt, time_only)
 
 
+def json_depth_limit() -> int:
+    """How many open arrays and objects JSON text may hold when it is read.
+
+    The default is 512, which is also the most :func:`set_json_depth_limit`
+    accepts. Deeper text is a parse error that names the limit in force.
+    """
+    import _hgraph
+
+    return _hgraph.json_depth_limit()
+
+
+def set_json_depth_limit(limit: int) -> None:
+    """Set :func:`json_depth_limit` for this process, running graphs included.
+
+    :param limit: From 1 to 512. Any other value raises ``ValueError`` and
+        leaves the limit as it was.
+    """
+    import _hgraph
+
+    if not isinstance(limit, int) or not 1 <= limit <= 512:
+        raise ValueError(
+            f"the JSON depth limit must be from 1 to 512, not {limit!r}; "
+            f"it stays {_hgraph.json_depth_limit()}")
+    _hgraph.set_json_depth_limit(limit)
+
+
 def _window_result():
     """hgraph's window() result schema {buffer, index} (generic over the
     element type; resolves when the window operator lands). Built lazily -

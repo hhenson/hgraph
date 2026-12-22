@@ -30,9 +30,9 @@ namespace hgraph
             double           value;
         };
 
-        /** The word ``text`` starts with: ``NaN``, ``Infinity`` or
+        /** The first word of ``text``, if it is ``NaN``, ``Infinity`` or
          *  ``-Infinity``, as Python's ``json`` module writes and reads them.
-         *  Null for anything else. THE one list of words, shared by the codec
+         *  Null for anything else, a longer word such as ``NaNx`` included. THE one list of words, shared by the codec
          *  and the dynamic JSON tree. */
         [[nodiscard]] HGRAPH_EXPORT const NonFiniteWord *non_finite_word_at(std::string_view text) noexcept;
 
@@ -40,6 +40,18 @@ namespace hgraph
          *  is not finite. THE one float writer. */
         HGRAPH_EXPORT void append_float(double value, std::string &out);
     }  // namespace json_detail
+
+    /** The most open arrays and objects JSON text may hold, and the default.
+     *  Reading recurses once for each, and the stack of a Windows program
+     *  (1 MB) holds this many levels of a recursive bundle. */
+    inline constexpr std::size_t json_depth_ceiling{512};
+
+    /** The limit in force, for the whole process. */
+    [[nodiscard]] HGRAPH_EXPORT std::size_t json_depth_limit() noexcept;
+
+    /** Set the limit, from the next array or object read on. A limit of 0 or
+     *  above ``json_depth_ceiling`` raises and leaves the limit as it was. */
+    HGRAPH_EXPORT void set_json_depth_limit(std::size_t limit);
 
     /**
      * Interned per-schema JSON converter — the serializer-ops pattern from the
@@ -67,7 +79,9 @@ namespace hgraph
         /** Write ``view`` as a JSON object key. THE one key rule, shared with
          *  the TS-shaped operator encoder: a value whose own form is a JSON
          *  string is the key as it stands; any other form is escaped and
-         *  quoted. */
+         *  quoted. An unset optional key is ``"null"``. A set one that would
+         *  read as that, or that starts with a quote, keeps its own quotes
+         *  inside the key: ``"\"null\""``. */
         void write_key(const ValueView &view, std::string &out) const;
         /** Read an object key ``write_key`` wrote. */
         [[nodiscard]] Value read_key(json_detail::Reader &reader) const;
@@ -203,9 +217,11 @@ namespace hgraph
         {
             std::string_view text{};
             std::size_t      offset{0};
+            std::size_t      depth{0};  ///< arrays and objects open at ``offset``
         };
 
-        /** True (and advances) when the next non-whitespace char is ``token``. */
+        /** True (and advances) when the next non-whitespace char is ``token``.
+            A bracket or brace opens or closes a level of ``depth``. */
         HGRAPH_EXPORT bool consume(Cursor &cursor, char token);
         /** True (and advances) on a ``null`` keyword. */
         HGRAPH_EXPORT bool consume_null(Cursor &cursor);

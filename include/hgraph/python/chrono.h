@@ -47,8 +47,14 @@ python_timedelta_microseconds(int days, int seconds, int micros) noexcept {
     constexpr std::int64_t min_value = std::numeric_limits<std::int64_t>::min();
     constexpr std::int64_t max_value = std::numeric_limits<std::int64_t>::max();
 
-    std::int64_t whole = std::int64_t{days} * 86'400 + seconds;
-    std::int64_t part = micros;
+    // A timedelta subclass can report fields that are not normalised, so carry
+    // the whole seconds first: ``part`` is then at least 0 and below a second.
+    std::int64_t whole = std::int64_t{days} * 86'400 + seconds + micros / scale;
+    std::int64_t part = micros % scale;
+    if (part < 0) {
+        --whole;
+        part += scale;
+    }
     // Python floors the days, so give both parts one sign: the whole seconds
     // of the smallest value that fits do not themselves fit.
     if (whole < 0) {

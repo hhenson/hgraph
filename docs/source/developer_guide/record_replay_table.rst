@@ -268,7 +268,9 @@ Wire-format decisions (vs Python, recorded):
 - An object key has one writer and one reader, ``JsonConverter::write_key`` and
   ``read_key``, for ``Mapping`` values and for ``TSD`` in both modes. A key
   whose own form is a JSON string is written as it stands; any other form is
-  escaped and quoted as a string.
+  escaped and quoted as a string. An unset optional key is ``"null"``. A set
+  optional string that is ``null``, or that starts with a quote, keeps its own
+  quotes inside the key (``"\"null\""``), so the two do not meet.
 - A float that is not finite is written as ``NaN``, ``Infinity`` or
   ``-Infinity``, and exactly those three words are read back, by ``from_json``
   and by ``json_decode``. Python's ``json`` module does the same. They are not
@@ -281,16 +283,27 @@ Wire-format decisions (vs Python, recorded):
   Python's per-TS-kind ad-hoc delta JSON (reconcile at bridge time if the
   Python tests require byte-identical delta JSON).
 - The reader accepts 512 open arrays and objects and refuses deeper text with a
-  parse error that names the limit (``Reader::max_depth``), in typed values and
-  in skipped fields. Parsing recurses, so without the limit the text could
-  exhaust the stack. A stack of 1 MB, the default of a Windows program, holds
-  512 levels of a recursive bundle with room to spare.
+  parse error that names the limit, in typed values and in skipped fields.
+  Parsing recurses, so without the limit the text could exhaust the stack. A
+  stack of 1 MB, the default of a Windows program, holds 512 levels of a
+  recursive bundle with room to spare. ``set_json_depth_limit`` (Python:
+  ``hgraph.set_json_depth_limit``) sets a lower limit for the process, and
+  running graphs use it from the next message on. A value outside 1 to 512
+  raises and leaves the limit as it was. ``json_depth_limit`` shows it.
+  ``json_fragment::Cursor`` carries the open levels, so the levels that an
+  operator reads itself count too.
 - ``from_json`` applies the parsed value as the tick's delta — the Python
   support surface (``TS`` over scalars/compounds).
 - ``from_json`` reads each field of a ``TSB`` as a delta of its own shape, so
   text from ``to_json(delta=True)`` reproduces the tick, removals included. An
   empty ``TSD`` or ``TSS`` makes an output with no value yet valid and empty,
   because that is how the writer records such a tick.
+- ``from_json`` reads a message to its end before it writes any of it. A message
+  that raises changes nothing, so under error capture the output still holds
+  what the last good message left, and the next message starts from there.
+  Text after the value is an error.
+  ``ParsedDelta`` holds the parsed message; ``validate_delta`` checks what only
+  the output's schema can refuse (a list position, a length).
 - Not yet serialisable (throw at converter synthesis): ``bytes`` (no Python
   JSON form either), enum names (needs the runtime enum name table),
   ``Any``/CyclicBuffer/Queue.
