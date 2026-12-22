@@ -12,7 +12,7 @@ import polars as pl
 
 from hgraph import GlobalState, set_record_replay_model, record, TS, set_as_of, MIN_ST, MIN_TD, replay, replay_const, \
     TSD, set_table_schema_date_key
-from hgraph.adaptors.data_frame import DATA_FRAME_RECORD_REPLAY, MemoryDataFrameStorage, replay_data_frame, \
+from hgraph.adaptors.data_frame import DATA_FRAME_RECORD_REPLAY, MemoryDataFrameStorage, WriteMode, replay_data_frame, \
     set_data_frame_overrides
 from hgraph.test import eval_node
 
@@ -56,6 +56,23 @@ def test_data_frame_record_replay_const():
         assert eval_node(replay_const[TS[int]], key="ts", recordable_id="test", __start_time__=MIN_ST + MIN_TD) == [
             2,
         ]
+
+
+def test_replay_const_reads_a_recording_written_with_extend():
+    """Each EXTEND write adds an Arrow chunk to the stored frame (hgraph#2310)."""
+    with GlobalState(), MemoryDataFrameStorage() as ds:
+        set_record_replay_model(DATA_FRAME_RECORD_REPLAY)
+        set_as_of(MIN_ST + MIN_TD * 30)
+        eval_node(record[TS[int]], ts=[1, 2, 3], key="ts", recordable_id="src")
+        rows = ds.load("src.ts").combine_chunks()
+        ds.write_frame("test.ts", rows.take([0]))
+        ds.write_frame("test.ts", rows.take([1]), mode=WriteMode.EXTEND)
+        ds.write_frame("test.ts", rows.take([2]), mode=WriteMode.EXTEND)
+
+        for index in range(3):
+            assert eval_node(
+                replay_const[TS[int]], key="ts", recordable_id="test", __start_time__=MIN_ST + MIN_TD * index
+            ) == [index + 1]
 
 
 def test_data_frame_record_replay_overrides_ts():

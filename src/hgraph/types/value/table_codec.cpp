@@ -1354,19 +1354,20 @@ namespace hgraph
         return ops.read(column, array, row);
     }
 
+    DateTime frame_time(const Frame &frame, std::string_view column, std::int64_t row)
+    {
+        const Value time = frame_cell(frame, column, scalar_descriptor<DateTime>::value_meta(), row);
+        if (!time.has_value())
+        {
+            throw std::invalid_argument(
+                fmt::format("table codec: time column '{}' is null at row {}", column, row));
+        }
+        return time.view().checked_as<DateTime>();
+    }
+
     DateTime frame_value_time(const TableConverter &converter, const Frame &frame, std::int64_t row)
     {
-        const auto chunked = frame.table->GetColumnByName(converter.date_key);
-        if (chunked == nullptr)
-        {
-            throw std::invalid_argument("table codec: frame is missing its value-time column");
-        }
-        validate_versioned_array_type(
-            *chunked->chunk(0),
-            scalar_descriptor<DateTime>::value_meta(),
-            *frame.table->schema(), "value-time column");
-        const auto &array = static_cast<const arrow::TimestampArray &>(*chunked->chunk(0));
-        return DateTime{std::chrono::microseconds{array.Value(row)}};
+        return frame_time(frame, converter.date_key, row);
     }
 
     const TableConverter &table_converter(const ValueTypeMetaData *meta, std::string_view date_key,

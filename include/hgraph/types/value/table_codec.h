@@ -195,6 +195,13 @@ namespace hgraph
                                                      const arrow::Array &array,
                                                      const arrow::Schema &schema, std::int64_t row);
 
+    /**
+     * The time at ``row`` of a recording's time column, found by name. A null
+     * is an error: a row with no time has no place in a recording.
+     */
+    [[nodiscard]] HGRAPH_EXPORT DateTime frame_time(const Frame &frame, std::string_view column,
+                                                    std::int64_t row);
+
     /** The ``date_key`` (value-time) column entry for ``row``. */
     [[nodiscard]] HGRAPH_EXPORT DateTime frame_value_time(const TableConverter &converter, const Frame &frame,
                                                           std::int64_t row);
