@@ -1555,7 +1555,7 @@ namespace hgraph::stdlib
 
     // ----- combine over date/time scalars ---------------------------------
 
-    /** combine[TS[date]](year=, month=, day=). */
+    /** combine[TS[date]](year=, month=, day=). Raises when there is no such date. */
     struct combine_date_impl
     {
         static constexpr auto name = "combine_date";
@@ -1563,9 +1563,13 @@ namespace hgraph::stdlib
         static void eval(In<"year", TS<Int>> year, In<"month", TS<Int>> month, In<"day", TS<Int>> day,
                          Out<TS<Date>> out)
         {
-            out.set(Date{std::chrono::year{static_cast<int>(year.value())},
-                         std::chrono::month{static_cast<unsigned>(month.value())},
-                         std::chrono::day{static_cast<unsigned>(day.value())}});
+            const std::optional<Date> date = date_from_fields(year.value(), month.value(), day.value());
+            if (!date)
+            {
+                throw std::invalid_argument(fmt::format("combine: year {}, month {}, day {} is not a date",
+                                                        year.value(), month.value(), day.value()));
+            }
+            out.set(*date);
         }
     };
 

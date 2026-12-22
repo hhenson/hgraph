@@ -3694,6 +3694,28 @@ TEST_CASE("std operators: date and timedelta arithmetic raises outside years 1 t
     }
 }
 
+TEST_CASE("std operators: combining a year, month and day raises when there is no such date")
+{
+    stdlib::register_standard_operators();
+    const auto combined = [](Int year, Int month, Int day) {
+        return eval_node<stdlib::combine_date_impl>(values<Int>(year), values<Int>(month), values<Int>(day));
+    };
+    CHECK_OUTPUT(combined(1, 1, 1), values<Date>(ymd(1, 1, 1)));
+    CHECK_OUTPUT(combined(2024, 2, 29), values<Date>(ymd(2024, 2, 29)));
+    CHECK_OUTPUT(combined(9999, 12, 31), values<Date>(ymd(9999, 12, 31)));
+
+    // The last four are ordinary dates once a 16-bit year or an 8-bit month or day wraps.
+    constexpr Int two_32 = Int{1} << 32;
+    for (const auto &[year, month, day] :
+         {std::array<Int, 3>{2024, 2, 31}, {2023, 2, 29}, {2024, 0, 1}, {2024, 13, 1}, {2024, 1, 0},
+          {2024, 1, -1}, {0, 1, 1}, {-1, 1, 1}, {10000, 1, 1}, {100000, 1, 1},
+          {67562, 1, 1}, {2024, 257, 1}, {2024, 2, 257}, {two_32 + 2024, two_32 + 1, two_32 + 1}})
+    {
+        INFO(year << "-" << month << "-" << day);
+        CHECK_THROWS(combined(year, month, day));
+    }
+}
+
 TEST_CASE("std operators: a datetime outside years 1 to 9999 has no date, text or date parts")
 {
     stdlib::register_standard_operators();

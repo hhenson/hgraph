@@ -775,6 +775,18 @@ namespace hgraph
             std::chrono::floor<std::chrono::days>(when).time_since_epoch().count());
     }
 
+    std::optional<Date> date_from_fields(std::int64_t year, std::int64_t month, std::int64_t day)
+    {
+        if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31)
+        {
+            return std::nullopt;
+        }
+        const Date date{std::chrono::year{static_cast<int>(year)},
+                        std::chrono::month{static_cast<unsigned>(month)},
+                        std::chrono::day{static_cast<unsigned>(day)}};
+        return date.ok() ? std::optional{date} : std::nullopt;
+    }
+
     CivilDate checked_add_days(CivilDate value, std::int64_t days)
     {
         require_valid_date(value);
