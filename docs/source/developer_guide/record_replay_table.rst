@@ -531,7 +531,10 @@ wraps per its mode:
   start time from its own ``start`` (the P7 seed — Python's
   ``merge(ts, replay_const(...))`` fused into one node; **no graph-level
   seed state** — only recovering components pay, per Howard's review);
-  live ticks override thereafter. ``Recover | Record`` continues
+  live ticks override thereafter, and so does a clear of what the live
+  input published: the pass-through uses ``forward_delta``, so the body sees
+  the same withdrawal as without Recover. A part of the input that has not
+  ticked keeps its recorded value. ``Recover | Record`` continues
   recording; ``Recover`` combined with replay modes is rejected.
 - **Compare** — inputs are replaced by their recordings, the output is
   recomputed, and per-tick equality against the recorded ``__out__`` lands

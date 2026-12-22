@@ -47,7 +47,8 @@ namespace hgraph
 
     /** Forward this cycle's live changes between matching time-series endpoints.
         An explicitly withdrawn child is distinguishable from an omitted sparse
-        edit while the source endpoint is available. */
+        edit while the source endpoint is available. A root that lost its value
+        reads unmodified and is forwarded as a withdrawal too. */
     HGRAPH_EXPORT void forward_delta(const TSOutputView &out, const TSInputView &in);
 
     /** Capture the portable change directly from owned or bound window storage.

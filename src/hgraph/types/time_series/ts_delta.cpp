@@ -2444,6 +2444,20 @@ namespace hgraph
                         invalidate_target(destination());
                     }
                 }
+                // An assembled bundle or list reads unmodified when its last
+                // child clears. The clear is recorded on the child.
+                else if (!in.valid() && in.schema()->kind == TSTypeKind::TSL) { forward_changes(destination(), in); }
+                else if (!in.valid() && in.schema()->kind == TSTypeKind::TSB)
+                {
+                    const auto dest = destination();
+                    forward_changes(dest, in);
+                    // It holds a value only through its fields; an owned bundle
+                    // stays valid without them.
+                    const auto fields = dest.as_bundle();
+                    bool       held   = false;
+                    for (std::size_t i = 0; i < fields.size() && !held; ++i) { held = fields.at(i).valid(); }
+                    if (!held) { invalidate_target(dest); }
+                }
                 return;
             }
             if (ts_data_detail::child_delta_worth_capturing(in)) { forward_changes(destination(), in); }
@@ -2531,7 +2545,9 @@ namespace hgraph
         {
             throw std::invalid_argument("forward_delta requires matching time-series endpoints and a bound output");
         }
-        forward_changes(out, in);
+        // A root that lost its value reads unmodified, as a child does.
+        if (!in.modified() && !in.valid()) { forward_child(in, [&] { return out.borrowed_ref(); }); }
+        else { forward_changes(out, in); }
     }
 
     Value capture_dict_delta_where(const TSInputView &in, DeltaKeySelector selects,
