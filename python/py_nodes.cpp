@@ -618,7 +618,7 @@ struct PyFastComputeStateRef {
       call_args.append(nb::cast(PyEvalClock{engine.evaluation_clock(), lease}));
       break;
     case 'd':
-      call_args.append(nb::cast(PyScheduler{scheduler}));
+      call_args.append(nb::cast(PyScheduler{node.pointer(), lease}));
       break;
     case 'e':
       call_args.append(nb::cast(PyEvaluationEngineApi{engine, lease}));
@@ -796,7 +796,7 @@ void py_assemble_lifecycle_args(std::string_view layout,
       call_args.append(nb::cast(PyEvalClock{engine.evaluation_clock(), lease}));
       break;
     case 'd':
-      call_args.append(nb::cast(PyScheduler{scheduler}));
+      call_args.append(nb::cast(PyScheduler{node.pointer(), lease}));
       break;
     case 'e':
       call_args.append(nb::cast(PyEvaluationEngineApi{engine, lease}));

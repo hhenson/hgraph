@@ -85,11 +85,6 @@ namespace hgraph::python_bridge
         friend bool operator==(const PyStateRef &, const PyStateRef &) noexcept = default;
     };
 
-    struct PyScheduler
-    {
-        NodeScheduler scheduler;
-    };
-
     [[nodiscard]] inline nb::object py_state_value(PyStateRef &state,
                                                    nb::handle factory)
     {
@@ -481,6 +476,25 @@ namespace hgraph::python_bridge
             node.scheduler_state(), node.graph_value(), node.node_index(), now,
             node.started(), node.evaluation_clock(), supports_wall_clock};
     }
+
+    /** Callback-scoped Python projection over the current node's scheduler.
+
+        The native view fixes the evaluation time it was made at, while a
+        generator keeps its arguments, and their lease, across cycles. Each
+        access therefore takes a fresh view at the node's current time. */
+    struct PyScheduler
+    {
+        NodePtr   node;
+        PyTsLease lease;
+
+        [[nodiscard]] NodeScheduler checked() const
+        {
+            lease.require_alive(
+                "a Scheduler view was accessed outside its node's evaluation");
+            const NodeView view{node};
+            return py_scheduler_for_node(view, view.graph().evaluation_time());
+        }
+    };
 
     /**
      * The hgraph TimeSeries object handed to python user nodes: a LAZY,
