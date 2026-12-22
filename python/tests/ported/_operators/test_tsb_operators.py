@@ -390,6 +390,28 @@ def test_mean_tsb_unary():
     assert (eval_node(g, [{"a": 7, "b": 8, "c": 9}])) == [8.0]
 
 
+@pytest.mark.parametrize(
+    "op, out, ticks, expected",
+    [
+        (min_, int, [{"a": 7}, {"b": 8}, {"c": 3}], [7, 7, 3]),
+        (max_, int, [{"a": -8}, {"b": -7}, {"c": 3}], [-8, -7, 3]),
+        (sum_, int, [{"a": 7}, {"b": 8}, {"c": 3}], [7, 15, 18]),
+        (mean, float, [{"a": 7}, {"b": 8}, {"c": 3}], [7.0, 7.5, 6.0]),
+    ],
+)
+def test_tsb_unary_aggregates_skip_a_field_that_has_never_ticked(op, out, ticks, expected):
+    class ABSchema(TimeSeriesSchema):
+        a: TS[int]
+        b: TS[int]
+        c: TS[int]
+
+    @graph
+    def g(ts: TSB[ABSchema]) -> TS[out]:
+        return op(ts)
+
+    assert eval_node(g, ticks) == expected
+
+
 def test_mean_tsbs_multi():
     class ABSchema(TimeSeriesSchema):
         a: TS[float]

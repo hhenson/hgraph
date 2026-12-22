@@ -121,6 +121,9 @@ def test_time_series_collection_dispersion_preserves_shape():
         math.sqrt(2.0)
     ]
     assert hg.eval_node(bundle_unary_var, [{"a": 1.0, "b": 3.0}]) == [2.0]
+    # A field that has never ticked is not counted (hgraph#2346).
+    assert hg.eval_node(bundle_unary_std, [{"a": 1.0}, {"b": 3.0}]) == [0.0, math.sqrt(2.0)]
+    assert hg.eval_node(bundle_unary_var, [{"a": 1.0}, {"b": 3.0}]) == [0.0, 2.0]
 
 
 def test_rolling_mean_supports_tick_and_duration_periods():

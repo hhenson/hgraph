@@ -4189,8 +4189,9 @@ namespace hgraph::stdlib
             Max,
         };
 
-        /** min_/max_ over a HOMOGENEOUS bundle: fully ERASED via
-            Value::compare - no numeric kernel needed. */
+        /** min_/max_ over the VALID fields of a HOMOGENEOUS bundle: fully
+            ERASED via Value::compare - no numeric kernel needed. A field that
+            has never ticked has no value and takes no part. */
         template <TsbAggregate Op>
         struct tsb_extremum_impl
         {
@@ -4220,21 +4221,25 @@ namespace hgraph::stdlib
                 std::optional<Value> best;
                 for (std::size_t index = 0; index < count; ++index)
                 {
-                    const auto value  = bundle.indexed_child_at(index).value();
-                    const bool better = !best.has_value() ||
-                                        (Op == TsbAggregate::Min
-                                             ? value.compare(best->view()) == std::partial_ordering::less
-                                             : value.compare(best->view()) == std::partial_ordering::greater);
+                    auto child = bundle.indexed_child_at(index);
+                    if (!child.valid()) { continue; }
+                    const ValueView value  = child.value();
+                    const bool      better = !best.has_value() ||
+                                             (Op == TsbAggregate::Min
+                                                  ? value.compare(best->view()) == std::partial_ordering::less
+                                                  : value.compare(best->view()) == std::partial_ordering::greater);
                     if (better) { best.emplace(value); }
                 }
+                if (!best.has_value()) { return; }
                 auto mutation = erased.data_view().begin_mutation(erased.evaluation_time());
                 static_cast<void>(mutation.move_value_from(std::move(*best)));
             }
         };
 
-        /** sum_/mean/std over a HOMOGENEOUS NUMERIC bundle. The element type
-            is a TEMPLATE parameter selected at node-selection time
-            (requires_ gates on the element meta) - the per-tick path never
+        /** sum_/mean/std over the VALID fields of a HOMOGENEOUS NUMERIC
+            bundle: a field that has never ticked is neither added nor counted.
+            The element type is a TEMPLATE parameter selected at node-selection
+            time (requires_ gates on the element meta) - the per-tick path never
             branches on type. */
         template <TsbAggregate Op, typename T>
         struct tsb_numeric_aggregate_impl
@@ -4276,28 +4281,34 @@ namespace hgraph::stdlib
                     static_cast<void>(mutation.move_value_from(std::move(value)));
                 };
 
-                T total{};
+                T           total{};
+                std::size_t valid_count = 0;
                 for (std::size_t index = 0; index < count; ++index)
                 {
-                    total += bundle.indexed_child_at(index).value().checked_as<T>();
+                    auto child = bundle.indexed_child_at(index);
+                    if (!child.valid()) { continue; }
+                    total += child.value().checked_as<T>();
+                    ++valid_count;
                 }
+                if (valid_count == 0) { return; }
                 if constexpr (Op == TsbAggregate::Sum) { publish(Value{total}); }
                 else if constexpr (Op == TsbAggregate::Mean)
                 {
-                    publish(Value{static_cast<Float>(total) / static_cast<Float>(count)});
+                    publish(Value{static_cast<Float>(total) / static_cast<Float>(valid_count)});
                 }
                 else
                 {
-                    const Float mean     = static_cast<Float>(total) / static_cast<Float>(count);
+                    const Float mean     = static_cast<Float>(total) / static_cast<Float>(valid_count);
                     Float       variance = 0.0;
                     for (std::size_t index = 0; index < count; ++index)
                     {
-                        const auto x =
-                            static_cast<Float>(bundle.indexed_child_at(index).value().checked_as<T>());
+                        auto child = bundle.indexed_child_at(index);
+                        if (!child.valid()) { continue; }
+                        const auto x = static_cast<Float>(child.value().checked_as<T>());
                         variance += (x - mean) * (x - mean);
                     }
                     // hgraph uses the SAMPLE standard deviation (ddof=1).
-                    publish(Value{count > 1 ? std::sqrt(variance / static_cast<Float>(count - 1)) : 0.0});
+                    publish(Value{valid_count > 1 ? std::sqrt(variance / static_cast<Float>(valid_count - 1)) : 0.0});
                 }
             }
         };

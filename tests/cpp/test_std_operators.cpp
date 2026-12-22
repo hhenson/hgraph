@@ -1158,6 +1158,18 @@ namespace
     using IntTslPairReferences  = TSL<REF<TS<Int>>, 2>;
     using IntTsd                = TSD<Int, TS<Int>>;
 
+    template <typename Op, typename R>
+    struct TsbAggregateGraph
+    {
+        static constexpr auto name = "tsb_aggregate_graph";
+
+        static Port<TS<R>> compose(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b, Port<TS<Int>> c)
+        {
+            using Fields = UnNamedTSB<Field<"a", TS<Int>>, Field<"b", TS<Int>>, Field<"c", TS<Int>>>;
+            return wire<Op, TS<R>>(w, stdlib::to_tsb<Fields>(w, a, b, c));
+        }
+    };
+
     Value handler_response_value(Int response, Str audit)
     {
         BundleBuilder builder{ValuePlanFactory::instance().type_for(
@@ -4628,6 +4640,22 @@ TEST_CASE("std operators: TSB len and is_empty are schema metadata")
     stdlib::register_standard_operators();
 
     CHECK_OUTPUT(eval_node<TsbContainerMetadataGraph>(values<Int>(1), values<Str>(Str{"x"})), values<Bool>(true));
+}
+
+TEST_CASE("std operators: TSB aggregates skip a field that has never ticked (hgraph#2346)")
+{
+    stdlib::register_standard_operators();
+
+    // c ticks for the first time in the third cycle.
+    const auto a       = values<Int>(7, none, none);
+    const auto b       = values<Int>(none, 8, none);
+    const auto minus_a = values<Int>(-8, none, none);
+    const auto minus_b = values<Int>(none, -7, none);
+    const auto c       = values<Int>(none, none, 3);
+    CHECK_OUTPUT((eval_node<TsbAggregateGraph<stdlib::min_, Int>>(a, b, c)), values<Int>(7, 7, 3));
+    CHECK_OUTPUT((eval_node<TsbAggregateGraph<stdlib::max_, Int>>(minus_a, minus_b, c)), values<Int>(-8, -7, 3));
+    CHECK_OUTPUT((eval_node<TsbAggregateGraph<stdlib::sum_, Int>>(a, b, c)), values<Int>(7, 15, 18));
+    CHECK_OUTPUT((eval_node<TsbAggregateGraph<stdlib::mean, Float>>(a, b, c)), values<Float>(7.0, 7.5, 6.0));
 }
 
 TEST_CASE("std operators: TSB itemwise arithmetic maps each field through the scalar operators")
