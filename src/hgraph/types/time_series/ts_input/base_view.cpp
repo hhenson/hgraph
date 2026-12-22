@@ -1801,6 +1801,17 @@ namespace hgraph
             auto child = detail::has_input_children(parent)
                              ? detail::target_child_from_input_storage(parent, index)
                              : parent.indexed_child_at(index);
+            // A dictionary child is identified by its key, however it is reached.
+            if (const auto *schema = parent.schema();
+                schema != nullptr && schema->kind == TSTypeKind::TSD && child.valid())
+            {
+                const auto dict = parent.as_dict();
+                if (dict.slot_occupied(index))
+                {
+                    const auto key = dict.key_at_slot(index);
+                    return child_from_target(std::move(child), index, &key);
+                }
+            }
             return child_from_target(std::move(child), index);
         }
         return child_from_input(index);

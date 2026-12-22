@@ -27,6 +27,13 @@ namespace hgraph::detail
     struct TSInputTargetLinkStructuralStorage;
     struct TSInputTargetLinkForwardingStorage;
 
+    struct TSInputTargetActiveNode;
+    struct TSInputTargetEntryIndex;
+    struct TSInputTargetEntryIndexDelete
+    {
+        void operator()(TSInputTargetEntryIndex *index) const noexcept;
+    };
+
     /**
      * Non-pruning invariant (RFC 0008 stage 5): an active-trie node, once
      * created, lives until its owning ``TSInputTargetLinkStorage`` is
@@ -64,14 +71,19 @@ namespace hgraph::detail
         /**
          * The dictionary key this node denotes when its parent is a TSD
          * (hgraph#2115), empty for every other parent. A dictionary slot is
-         * only an ordinal within one producer, so a retarget re-resolves the
-         * slot of each keyed child from this key (``reslot_dict_children``).
-         * A key the new producer lacks leaves ``slot`` at
-         * ``TS_DATA_NO_CHILD_ID`` until a producer holding it returns.
+         * only an ordinal within one producer, so the key, not the slot, is
+         * the identity of the path: ``slot`` is where the key sits on the
+         * current producer, or ``TS_DATA_NO_CHILD_ID`` while that producer
+         * lacks it (a detached node, kept in the parent's ``children`` under a
+         * synthetic key ``detached_token`` so several can coexist). A TSD
+         * node holds at most one child per key and per slot.
          */
         Value entry_key{};
-        /** Children whose ``entry_key`` is absent from the current producer. */
-        std::size_t detached_children{0};
+        std::size_t detached_token{0};
+        /** Next ``detached_token`` of this node's detached children. */
+        std::size_t next_detached_token{0};
+        /** Key index of this (TSD) node's keyed children, attached or detached. */
+        std::unique_ptr<TSInputTargetEntryIndex, TSInputTargetEntryIndexDelete> entry_index{};
         /**
          * Resolved facts of ``observed`` (RFC 0008 stage 6), recomputed by
          * ``refresh_resolved`` at every write of ``observed`` and cleared
@@ -91,13 +103,13 @@ namespace hgraph::detail
         [[nodiscard]] TSInputTargetActiveNode *child_at(std::size_t slot_index) const noexcept;
         [[nodiscard]] bool has_any_active() const noexcept;
         [[nodiscard]] DynamicStorageMetrics dynamic_storage_metrics() const noexcept;
-        /** ``entry_key`` names the dictionary key a TSD child denotes (hgraph#2115). */
-        TSInputTargetActiveNode &ensure_child(std::size_t slot_index, const ValueView *entry_key = nullptr);
+        TSInputTargetActiveNode &ensure_child(std::size_t slot_index);
         /**
          * Re-resolve the slot of every keyed child of this TSD node against
          * ``dict`` (the producer's dictionary at this node) and re-key the
-         * children map. Nodes keep their addresses, so views holding them
-         * stay valid (hgraph#2115).
+         * children map. Nodes are moved, never destroyed, so their addresses
+         * and subscriptions stay valid; a key the producer lacks leaves a
+         * detached node (hgraph#2115).
          */
         void reslot_dict_children(const TSDDataView &dict);
         void clear_observed() noexcept;
@@ -232,7 +244,8 @@ namespace hgraph::detail
         void key_set_source_invalidated(const TSDataTracking *source) noexcept;
         [[nodiscard]] TSInputTargetActiveNode &root_node();
         [[nodiscard]] TSInputTargetActiveNode &child_node(TSInputTargetActiveNode *parent, std::size_t slot,
-                                                          const ValueView *entry_key = nullptr);
+                                                          const ValueView *entry_key = nullptr,
+                                                          const TSValueTypeMetaData *schema = nullptr);
         void make_active(TSInputTargetActiveNode *node, const TSDataView &observed,
                          TSInputObservationKind observation_kind, Notifiable *target_notifier);
         void make_key_active(TSInputTargetActiveNode *node, const TSDataView &observed,
