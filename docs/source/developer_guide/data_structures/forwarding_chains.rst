@@ -115,6 +115,13 @@ key, in the index or on a producer. Its path has no key identity: it keeps its
 slot, as a positional child does, in a node apart from the keyed ones, and a
 retarget reads whatever that slot holds on the new producer.
 
+A slot path and a key path can therefore reach one element after a retarget,
+and so can the paths below them. The paths of a link share one scheduling
+observer, which a producer registers once, so a path that finds it already
+registered where it wants to observe registers its own forwarding observer
+(``TSInputTargetPathObserver``). Releasing either path leaves the other
+observing. Both wake the consumer for one tick, which schedules it once.
+
 A node may take another key only when nothing can still mean its old one: it
 has no active path, no prepared reference route holds it, and its key is no
 longer on the producer, so no view read in the same evaluation holds it. A view

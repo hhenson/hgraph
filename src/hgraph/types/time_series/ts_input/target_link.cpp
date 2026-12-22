@@ -194,22 +194,25 @@ namespace hgraph::detail
                 node.resolved = {};
             });
             if (!node.scheduling_subscribed) { return; }
+            Notifiable *const observer = node.own_observer != nullptr
+                                             ? static_cast<Notifiable *>(node.own_observer.get())
+                                             : &notifier;
             auto view = node.observed.data_view();
             if (node.observation_kind == TSInputObservationKind::Key)
             {
                 // The key bucket is gone once the source invalidated or the
                 // key was never registered: nothing to release then.
-                if (view.valid() && view.tracking().observers.contains_key(node.key.view(), &notifier))
+                if (view.valid() && view.tracking().observers.contains_key(node.key.view(), observer))
                 {
                     [[maybe_unused]] auto unsubscribe_observer =
-                        make_scope_exit<true>([&] { view.unsubscribe_key(node.key.view(), &notifier); });
+                        make_scope_exit<true>([&] { view.unsubscribe_key(node.key.view(), observer); });
                 }
                 return;
             }
-            if (view.valid() && view.tracking().observers.contains(&notifier))
+            if (view.valid() && view.tracking().observers.contains(observer))
             {
                 [[maybe_unused]] auto unsubscribe_observer =
-                    make_scope_exit<true>([&] { view.unsubscribe(&notifier); });
+                    make_scope_exit<true>([&] { view.unsubscribe(observer); });
             }
         }
 
@@ -277,7 +280,9 @@ namespace hgraph::detail
                                     TSInputTargetLinkState                     &state) noexcept
         {
             if (node.key_watch != nullptr) { node.key_watch->state = &state; }
-            if (node.scheduling_subscribed)
+            // A path's own observer moves with its node; only its state changes.
+            if (node.own_observer != nullptr) { node.own_observer->state = &state; }
+            else if (node.scheduling_subscribed)
             {
                 if (node.observation_kind == TSInputObservationKind::Key)
                     node.observed.data_view().replace_key_observer(
@@ -964,16 +969,26 @@ namespace hgraph::detail
                 return;
             }
 
-            if (node.observation_kind == TSInputObservationKind::Key)
+            const bool keyed = node.observation_kind == TSInputObservationKind::Key;
+            // The root's key is observed through the state's own keyed
+            // tracking subscription, unless a non-peered parent keeps that
+            // subscription on the whole producer (hgraph#2061).
+            if (keyed && state.active_root() == &node && state.may_narrow_tracking()) { return; }
+
+            auto        view     = node.observed.data_view();
+            Notifiable *observer = &state.scheduling_notifier;
+            // Two paths can reach one element (TSInputTargetPathObserver). One
+            // registration would serve both and leave with the first of them.
+            if (node.own_observer == nullptr && view.valid() &&
+                (keyed ? view.tracking().observers.contains_key(node.key.view(), observer)
+                       : view.tracking().observers.contains(observer)))
             {
-                // The root's key is observed through the state's own keyed
-                // tracking subscription, unless a non-peered parent keeps
-                // that subscription on the whole producer (hgraph#2061).
-                if (state.active_root() == &node && state.may_narrow_tracking()) { return; }
-                node.observed.data_view().subscribe_key(
-                    node.key.view(), &state.scheduling_notifier);
+                node.own_observer = std::make_unique<TSInputTargetPathObserver>(state);
             }
-            else { node.observed.data_view().subscribe(&state.scheduling_notifier); }
+            if (node.own_observer != nullptr) { observer = node.own_observer.get(); }
+
+            if (keyed) { view.subscribe_key(node.key.view(), observer); }
+            else { view.subscribe(observer); }
             node.scheduling_subscribed = true;
         }
 
@@ -1306,6 +1321,10 @@ namespace hgraph::detail
             result += DynamicStorageMetrics{sizeof(TSInputTargetKeyWatch), sizeof(TSInputTargetKeyWatch)};
             result += key_watch->key.dynamic_storage_metrics();
         }
+        if (own_observer != nullptr)
+        {
+            result += DynamicStorageMetrics{sizeof(TSInputTargetPathObserver), sizeof(TSInputTargetPathObserver)};
+        }
         children.for_each([&](std::size_t, const TSInputTargetActiveNode &child) {
             result.live_bytes += sizeof(TSInputTargetActiveNode);
             result.reserved_bytes += sizeof(TSInputTargetActiveNode);
@@ -1442,6 +1461,16 @@ namespace hgraph::detail
             }
         }
         resolved.set_walk_free(walk_free);
+    }
+
+    void TSInputTargetPathObserver::notify(DateTime modified_time)
+    {
+        state->scheduling_notifier.notify(modified_time);
+    }
+
+    void TSInputTargetPathObserver::source_invalidated(const TSDataTracking *source) noexcept
+    {
+        state->scheduling_notifier.source_invalidated(source);
     }
 
     void TSInputTargetLinkState::SchedulingNotifier::set_target(Notifiable *target) noexcept

@@ -6875,6 +6875,119 @@ TEST_CASE("a NaN dictionary key that cannot be found again keeps its path by slo
     }
 }
 
+TEST_CASE("dictionary paths that meet on one element after a retarget each keep observing it",
+          "[ts][input][dict-key-identity]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<int>("int32");
+    const auto *real     = registry.register_scalar<double>("double");
+    const auto  at       = [](int step) { return MIN_ST + step * MIN_TD; };
+    // A NaN key is followed by slot, any other key by key, so the retarget
+    // brings both paths to slot 0. Only the views held from before it reach
+    // both: navigating to slot 0 afterwards finds the path of the key there.
+    const Value nan{std::numeric_limits<double>::quiet_NaN()};
+    const Value seven{7.0}, eight{8.0};
+    const bool  release_keyed_first = GENERATE(true, false);
+    CAPTURE(release_keyed_first);
+    RecordingNotifiable recorder;
+
+    SECTION("value observation")
+    {
+        const auto *dict = registry.tsd(real, registry.ts(integer));
+        const auto  put  = [](TSOutput &out, DateTime time, const Value &key, int value) {
+            const Value stored{value};
+            auto        view = out.view(time);
+            view.as_dict().begin_mutation(time).set(key.view(), stored.view());
+        };
+        const auto tick = [](TSOutput &out, DateTime time, int value) {
+            auto view     = out.view(time);
+            auto entries  = view.as_dict();
+            auto element  = entries.at_slot(0);
+            auto mutation = element.begin_mutation(time);
+            REQUIRE(mutation.copy_value_from(Value{value}.view()));
+        };
+        TSOutput first{dict}, second{dict};
+        put(first, at(0), nan, 1);
+        put(first, at(0), seven, 70);
+        put(second, at(0), seven, 71);
+        put(second, at(0), eight, 80);
+        TSInput input{TSInputBuilderFactory::checked_builder_for(*dict, TSEndpointSchema::peered(dict))};
+        input.view().bind_output(first.view());
+        auto root       = input.view(&recorder, at(0));
+        auto entries    = root.as_dict();
+        auto positional = entries.at_slot(0);
+        auto keyed      = entries.at(seven.view());
+        positional.make_active();
+        keyed.make_active();
+        input.view(&recorder, at(1)).bind_output(second.view(at(1)));
+        CHECK(positional.borrowed_ref(at(1)).value().checked_as<int>() == 71);
+        CHECK(keyed.borrowed_ref(at(1)).value().checked_as<int>() == 71);
+
+        auto &released  = release_keyed_first ? keyed : positional;
+        auto &remaining = release_keyed_first ? positional : keyed;
+        released.make_passive();
+        CHECK_FALSE(released.active());
+        CHECK(remaining.active());
+        recorder.notified.clear();
+        tick(second, at(2), 72);
+        CHECK(recorder.notified == std::vector<DateTime>{at(2)});
+
+        remaining.make_passive();
+        recorder.notified.clear();
+        tick(second, at(3), 73);
+        CHECK(recorder.notified.empty());
+    }
+
+    SECTION("key observation")
+    {
+        const auto *inner = registry.tsd(integer, registry.ts(integer));
+        const auto *dict  = registry.tsd(real, inner);
+        const Value one{1}, two{2};
+        const auto  put = [](TSOutput &out, DateTime time, const Value &outer, const Value &key) {
+            const Value stored{1};
+            auto        view     = out.view(time);
+            auto        mutation = view.as_dict().begin_mutation(time);
+            auto        element  = mutation.at(outer.view());
+            element.as_dict().begin_mutation(time).set(key.view(), stored.view());
+        };
+        TSOutput first{dict}, second{dict};
+        put(first, at(0), nan, two);
+        put(first, at(0), seven, two);
+        put(second, at(0), seven, two);
+        put(second, at(0), eight, two);
+        TSInput input{TSInputBuilderFactory::checked_builder_for(*dict, TSEndpointSchema::peered(dict))};
+        input.view().bind_output(first.view());
+        auto root       = input.view(&recorder, at(0));
+        auto entries    = root.as_dict();
+        auto positional = entries.at_slot(0);
+        auto keyed      = entries.at(seven.view());
+        positional.make_key_active(one.view());
+        keyed.make_key_active(one.view());
+        input.view(&recorder, at(1)).bind_output(second.view(at(1)));
+
+        auto &released  = release_keyed_first ? keyed : positional;
+        auto &remaining = release_keyed_first ? positional : keyed;
+        released.make_passive();
+        CHECK_FALSE(released.active());
+        CHECK(remaining.active());
+        recorder.notified.clear();
+        put(second, at(2), seven, one);
+        CHECK(recorder.notified == std::vector<DateTime>{at(2)});
+
+        remaining.make_passive();
+        recorder.notified.clear();
+        {
+            auto view     = second.view(at(3));
+            auto mutation = view.as_dict().begin_mutation(at(3));
+            auto element  = mutation.at(seven.view());
+            REQUIRE(element.as_dict().begin_mutation(at(3)).erase(one.view()));
+        }
+        CHECK(recorder.notified.empty());
+    }
+}
+
 TEST_CASE("Erasing active dictionary keys costs a flat amount per key", "[.][dict-key-scaling]")
 {
     using namespace hgraph;

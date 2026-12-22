@@ -67,6 +67,24 @@ namespace hgraph::detail
     };
 
     /**
+     * A path's own registration, used when the link's shared scheduling
+     * notifier is already registered where the path wants to observe. A path
+     * followed by slot (a NaN key) and one followed by key can meet on one
+     * element after a retarget, and each must be removable without silencing
+     * the other. It forwards to the shared notifier.
+     */
+    struct TSInputTargetPathObserver final : Notifiable
+    {
+        explicit TSInputTargetPathObserver(TSInputTargetLinkState &state_) noexcept : state(&state_) {}
+        TSInputTargetPathObserver(const TSInputTargetPathObserver &) = delete;
+        TSInputTargetPathObserver &operator=(const TSInputTargetPathObserver &) = delete;
+        void notify(DateTime modified_time) override;
+        void source_invalidated(const TSDataTracking *source) noexcept override;
+
+        TSInputTargetLinkState *state;
+    };
+
+    /**
      * Non-pruning invariant (RFC 0008 stage 5): an active-trie node, once
      * created, lives until its owning ``TSInputTargetLinkStorage`` is
      * destroyed or assigned over. Deactivation (``make_passive``) resets
@@ -82,9 +100,10 @@ namespace hgraph::detail
         std::size_t              slot{0};
         bool locally_active{false};
         TSInputObservationKind observation_kind{TSInputObservationKind::Value};
-        /** True only when ``scheduling_notifier`` has its own observer entry.
-            Value observation at the exact target root is coalesced through
-            the target-link state observer instead. */
+        /** True only when this node has its own observer entry, registered as
+            ``scheduling_notifier`` or, once one has been needed, as
+            ``own_observer``. Value observation at the exact target root is
+            coalesced through the target-link state observer instead. */
         bool scheduling_subscribed{false};
         static constexpr std::size_t no_awaiting_extent = std::numeric_limits<std::size_t>::max();
         /** True when this node itself is an active path waiting for a list to grow. */
@@ -133,6 +152,9 @@ namespace hgraph::detail
         std::size_t extra_children{0};
         /** Held while this keyed node, or a descendant, is active. */
         std::unique_ptr<TSInputTargetKeyWatch> key_watch{};
+        /** Registered in place of ``scheduling_notifier`` by a node that found
+            the notifier already registered; kept with the node from then on. */
+        std::unique_ptr<TSInputTargetPathObserver> own_observer{};
         /** Key index of this (TSD) node's keyed children. */
         std::unique_ptr<TSInputTargetEntryIndex, TSInputTargetEntryIndexDelete> entry_index{};
         /**
