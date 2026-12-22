@@ -143,6 +143,11 @@ namespace hgraph
         /** Rebuild a canonical delta from a live TSDataView's current state. */
         [[nodiscard]] HGRAPH_EXPORT Value capture_current_delta(const TSDataView &data, DateTime evaluation_time);
 
+        struct SampledMove;
+        /** The delta of a position whose link re-pointed in this cycle, against
+            what it showed before. */
+        [[nodiscard]] Value capture_move_delta(const SampledMove &move);
+
         /** Rebuild a canonical delta for a keyed target link at ``evaluation_time``. */
         [[nodiscard]] Value capture_target_link_keyed_delta(const TSDataView &link_view, DateTime evaluation_time,
                                                             bool sampled);

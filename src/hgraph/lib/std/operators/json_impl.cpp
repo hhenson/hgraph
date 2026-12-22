@@ -1057,6 +1057,13 @@ namespace hgraph::stdlib
                     out.push_back('}');
                 },
                 [&](TSLInputView list) {
+                    // Below a source that moved in this cycle the native read is
+                    // the whole value, which has no removals.
+                    if (list.base().inherited_sampled_transition())
+                    {
+                        plan.delta.write(capture_delta(list.base()).view(), out);
+                        return;
+                    }
                     const auto delta = list.base().delta_value();
                     if (delta.has_value() && delta.schema() == list.schema()->delta_value_schema) plan.delta.write(delta, out);
                     else

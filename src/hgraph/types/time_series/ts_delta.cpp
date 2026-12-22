@@ -1,5 +1,6 @@
 #include <hgraph/types/time_series/ts_delta.h>
 
+#include "detail/sampled_move.h"
 #include "detail/ts_input_seams.h"
 #include "ts_data/collection_materialization.h"
 #include "../metadata/detail/window_change.h"
@@ -30,6 +31,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -665,6 +667,10 @@ namespace hgraph
         [[nodiscard]] Value capture_current_data_delta(const TSDataView &data, DateTime evaluation_time,
                                                        bool sampled = false);
 
+        /** The same against what the position showed before the cycle: a set or
+            dictionary at any depth reports its change (TS-15). */
+        [[nodiscard]] Value capture_move(const detail::SampledMove &move, bool sampled);
+
         [[nodiscard]] Value build_set_delta_from_ranges(ValueTypeRef canonical, Range<ValueView> added_values,
                                                         Range<ValueView> removed_values, const char *fn)
         {
@@ -691,36 +697,41 @@ namespace hgraph
             return bundle.build();
         }
 
-        [[nodiscard]] Value capture_current_data_delta(const TSDataView &data, DateTime evaluation_time, bool sampled)
+        /** A child's part of a sampled collection's delta, or none: a window has
+            no delta there, and a child without a value has one only for the
+            members it no longer shows (hgraph#2462). */
+        [[nodiscard]] std::optional<Value> capture_child_move(const detail::SampledMove &move, bool sampled)
         {
+            const auto &child = move.current;
+            if (!child.valid()) { return std::nullopt; }
+            if (!child.has_current_value() && !detail::owes_removals(move)) { return std::nullopt; }
+            if (sampled && child.ops().kind == TSTypeKind::TSW) { return std::nullopt; }
+            return capture_move(move, sampled);
+        }
+
+        [[nodiscard]] Value capture_move(const detail::SampledMove &move, bool sampled)
+        {
+            const auto &data = move.current;
             const auto &schema = require_schema(data.schema(), "capture_current_delta");
-            const auto omitted = [sampled](const TSDataView &child) {
-                return sampled && child.ops().kind == TSTypeKind::TSW;
+            const auto canonical_delta = [&] {
+                return require_canonical_delta(data.layout().canonical_delta_binding, &schema, "capture_current_delta");
             };
             switch (schema.kind)
             {
                 case TSTypeKind::TS:
                 case TSTypeKind::REF:
-                    return capture_delta_ts_value(
-                        data.value(), &schema,
-                        require_canonical_delta(data.layout().canonical_delta_binding, &schema, "capture_current_delta"),
-                        "capture_current_delta");
+                    return capture_delta_ts_value(data.value(), &schema, canonical_delta(), "capture_current_delta");
                 case TSTypeKind::SIGNAL:
                     return Value{true};
                 case TSTypeKind::TSW:
-                    return build_window_delta(data.as_window(), evaluation_time, true);
+                    return build_window_delta(data.as_window(), move.time, true);
                 case TSTypeKind::TSS:
-                {
-                    const auto canonical = require_canonical_delta(
-                        data.layout().canonical_delta_binding, &schema, "capture_current_delta");
-                    return build_set_delta_from_ranges(canonical, data.as_set().values(), Range<ValueView>{},
-                                                       "capture_current_delta");
-                }
+                    return build_set_delta_from_ranges(
+                        canonical_delta(), move.prior.valid() ? detail::moved_in(move) : data.as_set().values(),
+                        detail::moved_out(move), "capture_current_delta");
                 case TSTypeKind::TSD:
                 {
-                    const auto canonical = require_canonical_delta(
-                        data.layout().canonical_delta_binding, &schema, "capture_current_delta");
-                    BundleBuilder bundle{canonical};
+                    BundleBuilder bundle{canonical_delta()};
                     const auto removed_type             = bundle.field_binding(tsd_delta_removed);
                     const auto modified_type            = bundle.field_binding(tsd_delta_modified);
                     const auto key_binding              = compact_element_binding(removed_type);
@@ -730,14 +741,20 @@ namespace hgraph
                         throw std::logic_error("capture_current_delta: TSD delta key bindings disagree");
                     }
                     SetBuilder removed{key_binding};
+                    for (const auto &key : detail::withdrawn_keys(move))
+                    {
+                        const BorrowedOperand borrowed{key_binding, key, "capture_current_delta"};
+                        static_cast<void>(removed.insert_copy(borrowed.data()));
+                    }
                     MapBuilder modified{key_binding, delta_binding};
                     const auto dict = data.as_dict();
-                    for (const auto &[key, child] : dict.valid_items())
+                    for (const auto &[key, child] : dict.items())
                     {
-                        if (!child.valid() || !child.has_current_value() || omitted(child)) { continue; }
-                        detail::set_projected_item(
-                            modified, key_binding, delta_binding, key,
-                            capture_current_data_delta(child, evaluation_time, sampled).view(), schema.element_ts());
+                        const auto change =
+                            capture_child_move(detail::keyed_child_move(move, key, child.borrowed_ref()), sampled);
+                        if (!change) { continue; }
+                        detail::set_projected_item(modified, key_binding, delta_binding, key, change->view(),
+                                                   schema.element_ts());
                     }
                     SetStorage removed_storage  = removed.build_storage();
                     MapStorage modified_storage = modified.build_storage();
@@ -747,20 +764,18 @@ namespace hgraph
                 }
                 case TSTypeKind::TSL:
                 {
-                    const auto canonical = require_canonical_delta(
-                        data.layout().canonical_delta_binding, &schema, "capture_current_delta");
-                    BundleBuilder bundle{canonical};
+                    BundleBuilder bundle{canonical_delta()};
                     set_empty_surface(bundle, tsl_delta_removed);
                     const auto map_type = bundle.field_binding(tsl_delta_modified);
                     const auto [key_binding, delta_binding] = compact_map_bindings(map_type);
                     MapBuilder builder{key_binding, delta_binding};
                     const auto list = data.as_list();
-                    for (const auto &[index, child] : list.valid_items())
+                    for (std::size_t index = 0; index < list.size(); ++index)
                     {
-                        if (!child.valid() || !child.has_current_value() || omitted(child)) { continue; }
+                        const auto change = capture_child_move(detail::indexed_child_move(move, index, list.at(index)), sampled);
+                        if (!change) { continue; }
                         const std::int64_t key = static_cast<std::int64_t>(index);
-                        Value child_delta = capture_current_data_delta(child, evaluation_time, sampled);
-                        builder.set_item(ValueView{key_binding, std::addressof(key)}, child_delta.view());
+                        builder.set_item(ValueView{key_binding, std::addressof(key)}, change->view());
                     }
                     MapStorage storage = builder.build_storage();
                     bundle.set(tsl_delta_modified, ValueView{map_type, &storage});
@@ -769,9 +784,7 @@ namespace hgraph
                 }
                 case TSTypeKind::TSB:
                 {
-                    const auto canonical = require_canonical_delta(
-                        data.layout().canonical_delta_binding, &schema, "capture_current_delta");
-                    BundleBuilder builder{canonical};
+                    BundleBuilder builder{canonical_delta()};
                     const auto bundle = data.as_bundle();
                     std::vector<std::optional<Value>> captured(bundle.size());
                     std::vector<ValueTypeRef> field_bindings;
@@ -780,9 +793,8 @@ namespace hgraph
                     for (std::size_t index = 0; index < bundle.size(); ++index)
                     {
                         field_bindings.push_back(builder.field_binding(index));
-                        auto child = bundle.at(index);
-                        if (!child.valid() || !child.has_current_value() || omitted(child)) { continue; }
-                        captured[index].emplace(capture_current_data_delta(child, evaluation_time, sampled));
+                        captured[index] = capture_child_move(detail::indexed_child_move(move, index, bundle.at(index)), sampled);
+                        if (!captured[index]) { continue; }
                         const auto child_binding = captured[index]->binding();
                         if (field_bindings[index] != child_binding)
                         {
@@ -807,6 +819,11 @@ namespace hgraph
                 }
             }
             throw std::logic_error("capture_current_delta: unsupported TSData kind");
+        }
+
+        [[nodiscard]] Value capture_current_data_delta(const TSDataView &data, DateTime evaluation_time, bool sampled)
+        {
+            return capture_move({.current = data.borrowed_ref(), .prior = {}, .time = evaluation_time}, sampled);
         }
 
         [[nodiscard]] Value capture_current_atomic(const TSInputView &input)
@@ -851,7 +868,8 @@ namespace hgraph
                 time_series_schema_equivalent(child.schema(), data.schema()))
             {
                 if (current || child.delta_is_sampled_rebind())
-                    return capture_current_data_delta(data, child.evaluation_time());
+                    return current ? capture_current_data_delta(data, child.evaluation_time())
+                                   : capture_move(child.sampled_move(), false);
                 return Value{detail::dictionary_child_view<false>(data)};
             }
             return current ? capture_current_delta(child) : capture_delta(child);
@@ -1767,6 +1785,7 @@ namespace hgraph
         [[nodiscard]] bool child_delta_worth_capturing(const TSInputView &child)
         {
             if (child.valid() || has_list_edit(child)) { return true; }
+            if (child.inherited_sampled_transition() && detail::owes_removals(child.sampled_move())) { return true; }
             // Reaching the policy is itself conditional. A child with no
             // canonical type record cannot answer -- and an invalid child is
             // exactly the case where the data view has no ops to fall back on,
@@ -1867,7 +1886,13 @@ namespace hgraph
                 const BorrowedOperand borrowed{key_binding, key, "capture_delta"};
                 (void)removed.insert_copy(borrowed.data());
             }
-            const auto removed_keys = dict.structure_modified() ? data.removed_keys() : Range<ValueView>{};
+            // Below a link that moved in this cycle the removals are against what
+            // the input showed before, not the new source's own.
+            const bool inherited = in.inherited_sampled_transition();
+            const auto move = inherited ? in.sampled_move() : detail::SampledMove{};
+            const auto removed_keys = inherited                   ? detail::withdrawn_keys(move)
+                                      : dict.structure_modified() ? data.removed_keys()
+                                                                  : Range<ValueView>{};
             for (const auto &key : removed_keys)
             {
                 if (selects != nullptr && !selects(context, key)) { continue; }
@@ -2937,6 +2962,8 @@ namespace hgraph
             return capture_current_data_delta(data, evaluation_time);
         }
 
+        Value capture_move_delta(const SampledMove &move) { return capture_move(move, false); }
+
         Value capture_target_link_keyed_delta(const TSDataView &link_view, DateTime evaluation_time, bool sampled)
         {
             const auto &schema = require_schema(link_view.schema(), "capture_target_link_keyed_delta");
@@ -2984,15 +3011,13 @@ namespace hgraph
                     // A sampled window has no delta, even for a value arriving
                     // in this cycle, so a sampled dictionary has no update for
                     // a window at any depth (TYPE-11, hgraph#2240).
-                    for (const auto &[key, child] : dict.valid_items())
+                    const auto move = link != nullptr ? link_move(*link, evaluation_time) : SampledMove{};
+                    for (const auto &[key, child] : dict.items())
                     {
-                        if (!child.valid() || !child.has_current_value() || child.ops().kind == TSTypeKind::TSW)
-                        {
-                            continue;
-                        }
-                        detail::set_projected_item(
-                            modified, key_binding, delta_binding, key,
-                            capture_current_data_delta(child, evaluation_time, true).view(), schema.element_ts());
+                        const auto change = capture_child_move(keyed_child_move(move, key, child.borrowed_ref()), true);
+                        if (!change) { continue; }
+                        detail::set_projected_item(modified, key_binding, delta_binding, key, change->view(),
+                                                   schema.element_ts());
                     }
                 }
                 else if (has_transition)

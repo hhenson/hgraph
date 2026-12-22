@@ -21,6 +21,7 @@ namespace hgraph
 
     namespace detail
     {
+        struct SampledMove;
         struct TSInputChildProjection;
         struct TSInputTargetActiveNode;
         struct TSInputTargetLinkStorage;
@@ -165,6 +166,17 @@ namespace hgraph
          * directly bound endpoint answers false.
          */
         [[nodiscard]] bool sampled_through_ancestor() const noexcept;
+
+        /** True when a link above this position re-pointed in this cycle. */
+        [[nodiscard]] bool inherited_sampled_transition() const noexcept;
+
+        /**
+         * This position's data now and what the input showed there before the
+         * cycle, when a link above it or its own re-pointed in the cycle.
+         * Without such a move there is no prior data. Implementation detail
+         * of the delta captures; not a stable extension API.
+         */
+        [[nodiscard]] detail::SampledMove sampled_move() const;
 
         /**
          * True when this view is a position inside a target-bound
@@ -405,8 +417,11 @@ namespace hgraph
 
         [[nodiscard]] bool is_target_position() const noexcept;
         [[nodiscard]] bool is_retained_position() const noexcept { return !data_.raw_data.valid() && data_.value_data.valid(); }
-        [[nodiscard]] bool inherited_sampled_transition() const noexcept;
         [[nodiscard]] bool sampled_structural_transition() const noexcept;
+        /** ``sampled_move`` in the link's own storage, for ranges that outlive the view. */
+        [[nodiscard]] const detail::SampledMove &retained_sampled_move() const;
+        /** A bundle or list that a link above moved to no value, or a position in one (TS-17). */
+        [[nodiscard]] bool moved_to_vacant_structure() const;
         [[nodiscard]] const TSValueTypeMetaData *target_path_schema() const noexcept;
 
         [[nodiscard]] TSDataView resolve_target_data_view() const noexcept;
