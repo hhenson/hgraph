@@ -161,6 +161,7 @@ namespace hgraph
         {
             std::size_t storage_offset{0};
             std::size_t field_count{1};
+            bool        bundle{false};   // OUT is a TSB, raced field by field (one field included)
         };
 
         void subscribe_output_tree(RaceTsdStorage &storage, RaceTsdEntry &entry,
@@ -264,13 +265,9 @@ namespace hgraph
             child; non-peered refs index their items. Whole (non-bundle)
             mode passes the reference through. */
         [[nodiscard]] TimeSeriesReference field_item(const TimeSeriesReference &reference, std::size_t field,
-                                                     std::size_t field_count)
+                                                     bool bundle)
         {
-            if (field_count == 1 && (reference.target_schema() == nullptr ||
-                                     reference.target_schema()->kind != TSTypeKind::TSB))
-            {
-                return reference;
-            }
+            if (!bundle) { return reference; }
             if (reference.is_empty()) { return TimeSeriesReference{}; }
             if (reference.is_non_peered())
             {
@@ -300,8 +297,9 @@ namespace hgraph
         }
 
         bool race_tsd_evaluate(const NodeView &view, DateTime evaluation_time, RaceTsdStorage &storage,
-                               std::size_t field_count)
+                               const RaceTsdContext &context)
         {
+            const std::size_t field_count = context.field_count;
             auto  root    = view.input(evaluation_time);
             auto  bundle  = root.as_bundle();
             auto  tsd_ts  = bundle[0];
@@ -329,7 +327,7 @@ namespace hgraph
                     entry.seen  = true;
                     entry.source = reference;
 
-                    const TimeSeriesReference item = field_item(reference, f, field_count);
+                    const TimeSeriesReference item = field_item(reference, f, context.bundle);
                     const bool item_valid = !item.is_empty() && item.is_valid(evaluation_time);
                     if (item_valid)
                     {
@@ -417,7 +415,7 @@ namespace hgraph
                     {
                         auto &field = storage.fields[f];
                         if (field.winner.has_value()) { continue; }
-                        const TimeSeriesReference item = field_item(reference, f, f_count);
+                        const TimeSeriesReference item = field_item(reference, f, context.bundle);
                         if (item.is_empty() || item.is_valid(evaluation_time)) { continue; }
                         auto &entry = field.entries[Value{key}];
                         if (entry.subscribed.empty())
@@ -432,7 +430,7 @@ namespace hgraph
             // Assemble + publish (same-reference dedup: an unchanged assembly
             // must not re-tick consumers - rebinds sample every field).
             TimeSeriesReference assembled{};
-            if (field_count == 1)
+            if (!context.bundle)
             {
                 auto &field = storage.fields[0];
                 if (field.winner.has_value()) { assembled = field.entries[field.winner].last_item; }
@@ -467,16 +465,20 @@ namespace hgraph
             return true;
         }
 
-        // Contexts intern by (offset, field-count) - node builders are
+        // Contexts intern by (offset, field-count, bundle) - node builders are
         // long-lived registry artifacts (immortal).
-        const RaceTsdContext &intern_race_context(std::size_t offset, std::size_t field_count)
+        const RaceTsdContext &intern_race_context(std::size_t offset, std::size_t field_count, bool bundle)
         {
             static auto *contexts = new std::vector<RaceTsdContext *>{};
             for (const auto *context : *contexts)
             {
-                if (context->storage_offset == offset && context->field_count == field_count) { return *context; }
+                if (context->storage_offset == offset && context->field_count == field_count &&
+                    context->bundle == bundle)
+                {
+                    return *context;
+                }
             }
-            auto *context = new RaceTsdContext{offset, field_count};
+            auto *context = new RaceTsdContext{offset, field_count, bundle};
             contexts->push_back(context);
             return *context;
         }
@@ -486,7 +488,7 @@ namespace hgraph
             auto typed = view.as<RaceTsdView>();
             const auto &context = *static_cast<const RaceTsdContext *>(typed.context);
             return race_tsd_evaluate(view, evaluation_time, *MemoryUtils::cast<RaceTsdStorage>(typed.storage),
-                                     context.field_count);
+                                     context);
         }
 
         void race_tsd_start(const NodeView &view, DateTime)
@@ -542,10 +544,10 @@ namespace hgraph
         }};
         descriptor.storage_plan = &node_storage_plan_for(descriptor.schema, fields);
 
-        const std::size_t field_count =
-            out_target != nullptr && out_target->kind == TSTypeKind::TSB ? out_target->field_count() : 1;
+        const bool        bundle      = out_target != nullptr && out_target->kind == TSTypeKind::TSB;
+        const std::size_t field_count = bundle ? out_target->field_count() : 1;
         const auto &context = intern_race_context(
-            descriptor.storage_plan->component(race_tsd_storage_field_name).offset, field_count);
+            descriptor.storage_plan->component(race_tsd_storage_field_name).offset, field_count, bundle);
 
         descriptor.callbacks.start          = &race_tsd_start;
         descriptor.callbacks.stop           = &race_tsd_stop;

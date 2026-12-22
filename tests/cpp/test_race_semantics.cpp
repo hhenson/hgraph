@@ -264,6 +264,35 @@ TEST_CASE("race over a TSD of direct bundles exposes bundle references")
                       tsb_delta<PairBundle>(Int{21}, Int{22})));
 }
 
+namespace
+{
+    /** hgraph#2344: one field is still a bundle, raced and published as one. */
+    struct RaceOneFieldBundleGraph
+    {
+        static constexpr auto name = "race_one_field_bundle_graph";
+        using OneField = UnNamedTSB<Field<"a", TS<Int>>>;
+
+        static Port<OneField> compose(Wiring &w, Port<TSD<Int, OneField>> tsd)
+        {
+            return wire<stdlib::reduce_tsd_of_bundles_with_race>(w, tsd).template as<OneField>();
+        }
+    };
+}  // namespace
+
+TEST_CASE("race over a TSD of one-field bundles publishes a bundle reference", "[hgraph#2344]")
+{
+    stdlib::register_standard_operators();
+    using namespace hgraph::testing;
+    using OneField = RaceOneFieldBundleGraph::OneField;
+
+    CHECK_OUTPUT(
+        eval_node<RaceOneFieldBundleGraph>(
+            values<Value>(dict_delta<Int, OneField>(
+                              {{1, tsb_delta<OneField>(Int{11})}, {2, tsb_delta<OneField>(Int{21})}}),
+                          dict_delta<Int, OneField>({}, {1}))),
+        values<Value>(tsb_delta<OneField>(Int{11}), tsb_delta<OneField>(Int{21})));
+}
+
 TEST_CASE("race over mapped switches falls back when the winning bundle becomes invalid")
 {
     stdlib::register_standard_operators();

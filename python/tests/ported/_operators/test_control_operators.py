@@ -488,6 +488,18 @@ def test_race_tsd_of_bundles_all_free_bundles():
     # deterministic.
 
 
+def test_race_tsd_of_one_field_bundles():
+    """hgraph#2344: one field is still a bundle."""
+    class S(TimeSeriesSchema):
+        a: TS[int]
+
+    @graph
+    def g(ts: TSD[int, TS[int]]) -> TSB[S]:
+        return reduce_tsd_of_bundles_with_race(tsd=map_(lambda v: combine[TSB[S]](a=v), ts))
+
+    assert eval_node(g, [{1: 5, 2: 6}, {1: 7}, {1: REMOVE}, {2: 8}]) == [{"a": 5}, {"a": 7}, {"a": 6}, {"a": 8}]
+
+
 def test_race_tsd_of_bundles_switch_bundle_types():
     class S(TimeSeriesSchema):
         a: TS[int]
