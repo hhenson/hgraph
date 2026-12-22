@@ -72,9 +72,10 @@ python_timedelta_microseconds(int days, int seconds, int micros) noexcept {
 // about a fifth of the tick in the engine bake-off profiles. These helpers
 // keep the attribute names as interned ``str`` objects and look them up with
 // ``PyObject_GetAttr``, which hits the type's method cache. Type checks,
-// results and overflow errors are identical to nanobind's versions. Outside
-// the limited API nanobind already uses the ``datetime`` C API macros, so the
-// helpers simply forward.
+// results and overflow errors are identical to nanobind's versions, with one
+// exception: ``unpack_datetime`` refuses a ``time``, which nanobind reads as
+// that time on 1 January 1970. Outside the limited API nanobind already uses
+// the ``datetime`` C API macros, so the helpers forward to it.
 namespace hgraph_chrono_detail {
 
 #if defined(Py_LIMITED_API) || defined(PYPY_VERSION)
@@ -170,17 +171,6 @@ inline bool unpack_datetime(PyObject *o, int *year, int *month, int *day,
             raise_python_error();
         return true;
     }
-    if (PyType_IsSubtype(tp, (PyTypeObject *) datetime_types.time.ptr())) {
-        *day = 1;
-        *month = 1;
-        *year = 1970;
-        if (!int_attr(usec, o, keys.microsecond, "microsecond") ||
-            !int_attr(second, o, keys.second, "second") ||
-            !int_attr(minute, o, keys.minute, "minute") ||
-            !int_attr(hour, o, keys.hour, "hour"))
-            raise_python_error();
-        return true;
-    }
     return false;
 }
 
@@ -192,8 +182,10 @@ inline bool unpack_timedelta(PyObject *o, int *days, int *secs, int *usecs) {
 
 inline bool unpack_datetime(PyObject *o, int *year, int *month, int *day,
                             int *hour, int *minute, int *second, int *usec) {
+    // nanobind imports the datetime C API, which ``PyTime_Check`` needs.
     return ::nanobind::detail::unpack_datetime(o, year, month, day, hour,
-                                               minute, second, usec);
+                                               minute, second, usec) &&
+           !PyTime_Check(o);
 }
 
 #endif
@@ -290,7 +282,7 @@ public:
 };
 
 // Cast between times on the system clock and datetime.datetime instances
-// (also supports datetime.date and datetime.time for Python->C++ conversions)
+// (also supports datetime.date for Python->C++ conversions)
 template<typename Duration>
 class type_caster<std::chrono::time_point<std::chrono::system_clock, Duration> > {
 public:
@@ -413,12 +405,12 @@ public:
                              microseconds);
     }
 #if PY_VERSION_HEX < 0x03090000
-    NB_TYPE_CASTER(type, io_name ("typing.Union[datetime.datetime, datetime.date, datetime.time]",
+    NB_TYPE_CASTER(type, io_name ("typing.Union[datetime.datetime, datetime.date]",
                                      "datetime.datetime")
 
     )
 #else
-    NB_TYPE_CASTER(type, io_name ("datetime.datetime | datetime.date | datetime.time",
+    NB_TYPE_CASTER(type, io_name ("datetime.datetime | datetime.date",
                                      "datetime.datetime"))
 #endif
 };
@@ -495,12 +487,12 @@ public:
 #endif
     }
 #if PY_VERSION_HEX < 0x03090000
-    NB_TYPE_CASTER(type, io_name ("typing.Union[datetime.datetime, datetime.date, datetime.time]",
+    NB_TYPE_CASTER(type, io_name ("typing.Union[datetime.datetime, datetime.date]",
                                      "datetime.datetime")
 
     )
 #else
-    NB_TYPE_CASTER(type, io_name ("datetime.datetime | datetime.date | datetime.time",
+    NB_TYPE_CASTER(type, io_name ("datetime.datetime | datetime.date",
                                      "datetime.datetime"))
 #endif
 };
