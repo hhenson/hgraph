@@ -930,6 +930,21 @@ takes ``REF[TS[float]]`` (``tsd[key]``, a pass-through ``switch_`` branch) as it
 takes ``TS[float]``, and receives the values. ``REF[TSS[int]]`` is refused, as
 ``TSS[int]`` is.
 
+**object is any type at any depth.** An input declared ``TSD[str, TS[object]]``
+takes ``TSD[str, TS[int]]``; so do ``TSL``, ``TSS``, ``TSD`` keys and container
+payloads. ``_accepted_pattern_of`` states what such an input accepts
+as a native type pattern, with a variable of its own at each ``object``.
+``binding_matches`` matches it for a direct call, and ``_wrap_graph_fn`` hands
+it to native callers (``map_``, ``mesh_``, ``switch_``), so both ask one
+question. It is a rule of the Python boundary, where the node reads whichever
+representation it is given, and not of the native matcher. A native caller gets
+no concrete schema for such an input, and builds the child's input from the
+port; ``lower()`` has no port and keeps the declared schema. Two declarations
+are not widened. A bundle is compared by its fields, so ``TSB[AnyFields]``
+refuses ``TSB[IntFields]``. An input that observes a ``REF`` may hand the
+reference on, and an output cannot bind a reference to another type, so
+``REF[TS[object]]`` refuses ``TS[int]``.
+
 **A window is compared by its element type.** ``TSW[int, ...]`` refuses a
 window of floats, and accepts a window of ints of any size, direct or through
 a reference: the producer sets the size, and ``min_size`` with it, and the

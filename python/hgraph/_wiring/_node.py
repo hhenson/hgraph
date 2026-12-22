@@ -14,8 +14,8 @@ from .._types import (AUTO_RESOLVE, SIGNAL, TS,
                       default_type_var_of as _default_type_var_of,
                       wiring_signature_of as _wiring_signature_of,
                       _ContextExpr, _GenericTsExpr, _Required, _TsExpr,
-                      _TypeVarSentinel, _evaluated_annotations,
-                      _observed_annotation,
+                      _TypeVarSentinel, _ACCEPTED_PREFIX, _accepted_pattern_of,
+                      _evaluated_annotations, _observed_annotation,
                       _is_ts_annotation, _pattern_of, _ts_union_members,
                       _type_var_name, _value_type)
 from ._core import (IncorrectTypeBinding, RequirementsNotMetWiringError,
@@ -112,6 +112,8 @@ def binding_matches(annotation, port_tp, scope, pattern=None):
             return True   # non-ts annotation reached with a port: leave to the runtime
     if scope.match(pattern, port_tp):
         return True
+    if _matches_accepted(annotation, port_tp, scope):
+        return True
     if isinstance(annotation, _TsExpr) and annotation.handle.is_ts:
         vt = _hgraph.ts_value_vt(annotation.handle)
         if _hgraph.vt_kind(vt) == _unbounded_tuple_kind():
@@ -129,6 +131,29 @@ def binding_matches(annotation, port_tp, scope, pattern=None):
             if TS[candidate].handle == port_tp:
                 return True   # subtype binding (auto-cast)
     return False
+
+
+def _copy_scope(scope):
+    copied = _hgraph.ResolutionScope()
+    for name, resolved in scope.bindings.items():
+        _bind_resolution(copied, name, resolved)
+    return copied
+
+
+def _matches_accepted(annotation, port_tp, scope):
+    """Does an input declared ``annotation`` take the port by
+    ``_accepted_pattern_of``? The declaration's own type variables bind into
+    ``scope``; the variables of its ``object`` sites do not."""
+    pattern = None if port_tp is None else _accepted_pattern_of(annotation)
+    if pattern is None:
+        return False
+    trial = _copy_scope(scope)
+    if not trial.match(pattern, port_tp):
+        return False
+    for name, resolved in trial.bindings.items():
+        if not name.startswith(_ACCEPTED_PREFIX):
+            _bind_resolution(scope, name, resolved)
+    return True
 
 
 def _union_member_shape(members, port_tp, scope):
@@ -152,9 +177,7 @@ def _union_member_shape(members, port_tp, scope):
     for member in sorted(members, key=lambda member: not (
             isinstance(member, _TsExpr)
             and _hgraph.ts_value_vt(member.handle) == value_type)):
-        trial = _hgraph.ResolutionScope()
-        for name, resolved in scope.bindings.items():
-            _bind_resolution(trial, name, resolved)
+        trial = _copy_scope(scope)
         if binding_matches(member, port_tp, trial):
             binding_matches(member, port_tp, scope)
             return (member.handle if isinstance(member, _TsExpr)

@@ -7,7 +7,8 @@ from collections.abc import Mapping
 import _hgraph
 
 from .._types import (SIGNAL, _ContextExpr, _GenericTsExpr, _TsExpr,
-                      _TypeVarSentinel, _pattern_of, _type_var_name)
+                      _TypeVarSentinel, _accepted_pattern_of, _pattern_of,
+                      _type_var_name)
 from ._core import (IncorrectTypeBinding, ParseError,
                     RequirementsNotMetWiringError, WiringError, WiringPort,
                     _current_wiring, _graph_scope, _resolve_context, _unwrap,
@@ -224,11 +225,13 @@ def _graph_result_port(raw, declared_expr):
 
 
 def _wrap_graph_fn(gfn, *, input_names=None, scalar_bindings=None,
-                   signature=None):
+                   signature=None, declared_inputs=False):
     """Erase a Python @graph function into a WiredFn: the wrapper runs the
     function against whatever Wiring the C++ side supplies (inline OR a
     fresh child during sub-graph compilation), pushing it as the active
-    wiring context. Identity is the user function object."""
+    wiring context. Identity is the user function object.
+    ``declared_inputs`` states the declared input schemas even where the
+    function accepts more: ``lower`` builds its inputs from them."""
     if isinstance(gfn, (_GraphFn, _PyNode)):
         _ensure_current_signature(gfn)
     user_fn = gfn.fn if isinstance(gfn, _GraphFn) else gfn
@@ -307,10 +310,14 @@ def _wrap_graph_fn(gfn, *, input_names=None, scalar_bindings=None,
     input_patterns = []
     for name in names:
         annotation = sig.parameters[name].annotation
+        # Native callers bind to the declared schema where there is one. An
+        # input that accepts more states only the pattern of what it accepts;
+        # its shape is then that of the port it is given.
+        accepted = None if declared_inputs else _accepted_pattern_of(annotation)
         input_handles.append(
-            annotation.handle if isinstance(annotation, _TsExpr) else None)
+            annotation.handle if accepted is None and isinstance(annotation, _TsExpr) else None)
         try:
-            input_patterns.append(_pattern_of(annotation))
+            input_patterns.append(accepted or _pattern_of(annotation))
         except TypeError:
             input_patterns.append(None)
     identity = wrapper if input_names is not None or scalar_bindings else gfn

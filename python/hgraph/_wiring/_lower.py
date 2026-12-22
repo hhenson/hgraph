@@ -74,7 +74,8 @@ def lower(fn, /, date_col="date", as_of_col="as_of", no_as_of_support=True):
                 scalar_bindings[parameter.name] = value
 
         wired = _wrap_graph_fn(
-            fn, input_names=input_names, scalar_bindings=scalar_bindings)
+            fn, input_names=input_names, scalar_bindings=scalar_bindings,
+            declared_inputs=True)
         # lower() wires and runs a graph, so like the other runner entry points
         # it opens a state for the run and closes it afterwards.
         with _global_state_scope() as state:

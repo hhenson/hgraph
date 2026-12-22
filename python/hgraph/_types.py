@@ -3,6 +3,7 @@ TSD[str, TS[int]], TSL[TS[int], Size[3]], TSB[Schema]. Each subscription
 resolves to an interned C++ type handle via the _hgraph registry."""
 import datetime
 import functools
+import itertools
 
 import _hgraph
 
@@ -2471,6 +2472,132 @@ def _pattern_of(annotation):
     raise TypeError(f"not a time-series annotation: {annotation!r}")
 
 
+_ACCEPTED_PREFIX = "~accepted_"
+_ACCEPTED_NAMES = itertools.count()
+
+
+def _fresh_scalar_pattern(bound=None):
+    """A scalar variable of its own for one site: no annotation can spell its
+    name, and no other site shares it."""
+    name = f"{_ACCEPTED_PREFIX}{next(_ACCEPTED_NAMES)}"
+    return (_hgraph.scalar_pattern_var(name) if bound is None
+            else _hgraph.scalar_pattern_var_bound(name, bound))
+
+
+@functools.lru_cache(maxsize=1)
+def _container_value_kinds():
+    """The value kinds of ``tuple[E, ...]``, a set and a map."""
+    int_vt = _hgraph.value_type("int")
+    return tuple(_hgraph.vt_kind(vt) for vt in (
+        _hgraph.tuple_vt(int_vt), _value_type(frozenset[int]), _value_type(dict[int, int])))
+
+
+def _accepted_scalar_pattern(value_type):
+    if value_type == _hgraph.value_type("object"):
+        return _fresh_scalar_pattern()
+    tuple_kind, set_kind, map_kind = _container_value_kinds()
+    kind = _hgraph.vt_kind(value_type)
+    if kind not in (tuple_kind, set_kind, map_kind):
+        return None
+    element_type = _hgraph.vt_element(value_type)
+    element = _accepted_scalar_pattern(element_type)
+    if kind == map_kind:
+        key_type = _hgraph.vt_key(value_type)
+        key = _accepted_scalar_pattern(key_type)
+        if key is None and element is None:
+            return None
+        return _hgraph.scalar_pattern_map(
+            key or _hgraph.scalar_pattern_value(key_type),
+            element or _hgraph.scalar_pattern_value(element_type))
+    if element is None:
+        return None
+    if kind == set_kind:
+        return _hgraph.scalar_pattern_set(element)
+    if element_type == _hgraph.value_type("object"):
+        # The elements of a fixed tuple need not share a type to be objects.
+        return _hgraph.scalar_pattern_unknown_tuple()
+    return _hgraph.scalar_pattern_homogeneous_tuple(element)
+
+
+def _accepted_dict_pattern(key_type, key, element, accepted_element):
+    accepted_key = None if key_type is None else _accepted_scalar_pattern(key_type)
+    if accepted_key is None and accepted_element is None:
+        return None
+    return _hgraph.type_pattern_tsd(accepted_key or key(), accepted_element or element())
+
+
+def _accepted_handle_pattern(handle):
+    if handle.is_tsd:
+        key_type, element = _hgraph.tsd_key_vt(handle), _hgraph.tsd_element_ts(handle)
+        return _accepted_dict_pattern(
+            key_type, lambda: _hgraph.scalar_pattern_value(key_type),
+            lambda: _hgraph.type_pattern_concrete(element), _accepted_handle_pattern(element))
+    if handle.is_tsl:
+        element = _accepted_handle_pattern(_hgraph.tsl_element_ts(handle))
+        return None if element is None else _hgraph.type_pattern_tsl(
+            element, _hgraph.size_pattern_value(handle.fixed_size))
+    if handle.is_ts:
+        payload = _accepted_scalar_pattern(_hgraph.ts_value_vt(handle))
+        return None if payload is None else _hgraph.type_pattern_ts(payload)
+    if handle.is_tss:
+        payload = _accepted_scalar_pattern(_hgraph.vt_element(_hgraph.ts_value_vt(handle)))
+        return None if payload is None else _hgraph.type_pattern_tss(payload)
+    if handle.kind == TSW[int].handle.kind:
+        element_type = _hgraph.vt_element(_hgraph.ts_value_vt(handle))
+        return _hgraph.type_pattern_tsw(
+            _accepted_scalar_pattern(element_type) or _fresh_scalar_pattern(element_type))
+    return None   # a bundle is compared by its declared fields
+
+
+def _accepted_pattern_of(annotation):
+    """What a Python input declared ``annotation`` accepts beyond
+    ``_pattern_of(annotation)``, as a pattern; ``None`` when that says it all.
+
+    A Python node reads whichever representation it is given, so an input
+    declared with ``object`` takes any type there, at any depth of ``TSD``,
+    ``TSL``, ``TSS`` and container payloads, and a ``TSW`` takes the sizes of
+    its producer. A native input does neither, so this is a rule of the Python
+    boundary and not of the native matcher. It is a pattern for
+    ``binding_matches`` and native ``map_`` to ask the same question.
+
+    A declaration that observes a ``REF`` accepts nothing beyond its pattern:
+    the node may hand the reference on as its declared type, and an output
+    cannot bind a reference to another one.
+
+    Every site has its own variable, unique in the process, because the
+    patterns of several inputs are matched into one resolution map.
+    """
+    annotation = resolve_type_alias(annotation)
+    if isinstance(annotation, _TsExpr):
+        return (None if _hgraph.contains_ref(annotation.handle)
+                else _accepted_handle_pattern(annotation.handle))
+    if isinstance(annotation, _GenericTsExpr) and annotation.accepted is not None:
+        return annotation.accepted()
+    return None
+
+
+def _may_observe_reference(annotation):
+    annotation = resolve_type_alias(annotation)
+    if isinstance(annotation, _TsExpr):
+        return _hgraph.contains_ref(annotation.handle)
+    return isinstance(annotation, _GenericTsExpr) and annotation.accepted is None
+
+
+def _accepted_around(child, build):
+    accepted = _accepted_pattern_of(child)
+    return None if accepted is None else build(accepted)
+
+
+def _accepted_generic_dict(key, value):
+    try:
+        key_type = _value_type(key)
+    except _GenericType:
+        key_type = None
+    return _accepted_dict_pattern(
+        key_type, lambda: _scalar_pattern(key), lambda: _type_pattern(value),
+        _accepted_pattern_of(value))
+
+
 def _size_pattern(size):
     if isinstance(size, _TypeVarSentinel):
         return _hgraph.size_pattern_var(_type_var_name(size))
@@ -2552,6 +2679,7 @@ class _TSMeta(type):
                 f"TS[{scalar!r}]",
                 pattern=_hgraph.type_pattern_ts(e.pattern),
                 variables=_type_variables_of(scalar),
+                accepted=lambda: None,
             )
             try:
                 _TS_EXPR_CACHE[scalar] = expr
@@ -2611,6 +2739,7 @@ class _TSSMeta(type):
                 f"TSS[{scalar!r}]",
                 pattern=_hgraph.type_pattern_tss(_scalar_pattern(scalar)),
                 variables=_type_variables_of(scalar),
+                accepted=lambda: None,
             )
 
 
@@ -2647,6 +2776,8 @@ class _TSDMeta(type):
                 f"TSD[{key!r}, {value!r}]",
                 pattern=_hgraph.type_pattern_tsd(_scalar_pattern(key), _type_pattern(value)),
                 variables=_type_variables_of((key, value)),
+                accepted=None if _may_observe_reference(value)
+                else lambda: _accepted_generic_dict(key, value),
             )
 
 
@@ -2768,7 +2899,8 @@ class _TSWMeta(type):
                 else _hgraph.type_pattern_tsw(e.pattern)
             )
             return _GenericTsExpr(
-                label, pattern=pattern, variables=_type_variables_of(items)
+                label, pattern=pattern, variables=_type_variables_of(items),
+                accepted=lambda: _hgraph.type_pattern_tsw(_scalar_pattern(value)),
             )
         if any(isinstance(size, datetime.timedelta) for size in resolved_sizes):
             return _TsExpr(_hgraph.tsw_duration(value_type, *resolved_sizes), label)
@@ -2826,6 +2958,8 @@ class _TSLMeta(type):
                 f"TSL[{element!r}, {size!r}]",
                 pattern=_hgraph.type_pattern_tsl(_type_pattern(element), _size_pattern(size)),
                 variables=_type_variables_of((element, size)),
+                accepted=None if _may_observe_reference(element) else lambda: _accepted_around(
+                    element, lambda child: _hgraph.type_pattern_tsl(child, _size_pattern(size))),
             )
 
 
@@ -3443,14 +3577,18 @@ class _GenericTsExpr:
     sample values. ``is_ref``/``inner`` carry REF[TYPEVAR] structure so
     generic py nodes can resolve from actual arguments."""
 
-    __slots__ = ("label", "is_ref", "inner", "pattern", "variables")
+    __slots__ = ("label", "is_ref", "inner", "pattern", "variables", "accepted")
 
-    def __init__(self, label, is_ref=False, inner=None, pattern=None, variables=()):
+    def __init__(self, label, is_ref=False, inner=None, pattern=None, variables=(),
+                 accepted=None):
         self.label = label
         self.is_ref = is_ref
         self.inner = inner
         self.pattern = pattern
         self.variables = tuple(variables)
+        # Builds what ``_accepted_pattern_of`` returns; ``None`` on a kind that
+        # is never widened (``REF``, ``TSB``) and on a collection of one.
+        self.accepted = accepted
 
     def __repr__(self):
         return self.label
