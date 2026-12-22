@@ -6,6 +6,7 @@
 #include <hgraph/lib/std/operators/impl/higher_order_impl.h>
 #include <hgraph/lib/std/operators/impl/collection_impl.h>
 #include <hgraph/lib/std/operators/impl/output_elision.h>
+#include <hgraph/lib/std/operators/impl/tsb_itemwise_impl.h>
 #include <hgraph/types/operator_type_resolution.h>
 #include <hgraph/types/subgraph_wiring.h>
 #include <hgraph/runtime/race_tsd_node.h>
@@ -344,14 +345,62 @@ namespace hgraph::stdlib
         }
     };
 
+    /** merge over bundles or fixed lists is PER-FIELD / PER-POSITION
+        (hgraph's merge_tsb / merge_tsl), as merge over dictionaries is per
+        key: each child selects among the original sources' same child, so a
+        tick of one field publishes that field only. */
+    struct merge_items_graph_impl
+    {
+        static constexpr auto name = "merge_items";
+
+        [[nodiscard]] static bool applies(OperatorCallContext context)
+        {
+            return context.args.size() > 1 && (time_series_schema_at_as<AnyTSB>(context, 0) != nullptr ||
+                                               fixed_tsl_arg(context, 0) != nullptr);
+        }
+
+        static bool requires_(const ResolutionMap &, OperatorCallContext context) { return applies(context); }
+
+        static void resolve_default_types(ResolutionMap &resolution, OperatorCallContext context)
+        {
+            if (output_bound(resolution)) { return; }
+            bind_output_like_arg(resolution, context, 0, "S");
+        }
+
+        static WiringPortRef compose(Wiring &w, VarIn<"tsl", TsVar<"S">> ts)
+        {
+            const TSValueTypeMetaData *schema = ts[0].schema;
+            const bool        bundle = schema->kind == TSTypeKind::TSB;
+            const std::size_t size   = bundle ? schema->field_count() : schema->fixed_size();
+            std::vector<WiringPortRef> children;
+            children.reserve(size);
+            for (std::size_t index = 0; index < size; ++index)
+            {
+                std::vector<WiringPortRef> sources;
+                sources.reserve(ts.size());
+                for (const WiringPortRef &source : ts)
+                {
+                    WiringPortRef item =
+                        bundle ? tsb_itemwise_impl_detail::project_field(w, source, *schema, index)
+                               : subgraph_wiring_detail::tsl_element_ref(source, index, schema->element_ts());
+                    sources.push_back(item.with_arg_tag(source.arg_tag));
+                }
+                children.push_back(wire_erased_operator(w, "merge", {sources.data(), sources.size()}, true));
+            }
+            return WiringPortRef::structural_source(schema, std::move(children));
+        }
+    };
+
     struct merge_graph_impl
     {
         static constexpr auto name = "merge";
 
         static bool requires_(const ResolutionMap &, OperatorCallContext context)
         {
-            // TSD arguments merge PER-KEY (merge_tsd_graph_impl); ONE fixed
-            // TSL argument is the *tsl collection shape (merge_tsl_graph_impl).
+            // TSD arguments merge PER-KEY (merge_tsd_graph_impl), bundles and
+            // fixed TSLs PER-ITEM (merge_items_graph_impl); ONE fixed TSL
+            // argument is the *tsl collection shape (merge_tsl_graph_impl).
+            if (merge_items_graph_impl::applies(context)) { return false; }
             const TSValueTypeMetaData *schema = time_series_schema_at(context, 0);
             if (schema == nullptr) { return true; }
             if (time_series_schema_as<AnyTSD>(schema) != nullptr) { return false; }

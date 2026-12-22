@@ -5718,6 +5718,45 @@ TEST_CASE("std operators: merge fallback uses original source ages")
                                dict_delta<Str, TS<Int>>({{"k", 40}})));
 }
 
+// A bundle and a fixed list select per child, as a dictionary does per key:
+// the whole value of one source published fields that had not ticked, and lost
+// a tick of another source's field.
+TEST_CASE("std operators: merge selects each bundle field and list position on its own")
+{
+    stdlib::register_standard_operators();
+    const auto pair = [](std::optional<Int> a, std::optional<Int> b) { return tsb_delta<IntTsbBundle>(a, b); };
+    const auto x    = values<Value>(pair(1, 2), pair(3, std::nullopt), none, pair(5, std::nullopt));
+    const auto y    = values<Value>(pair(10, 20), none, pair(std::nullopt, 21), pair(std::nullopt, 22));
+    const auto xy   = values<Value>(pair(1, 2), pair(3, std::nullopt), pair(std::nullopt, 21), pair(5, 22));
+    CHECK_OUTPUT((eval_node<stdlib::merge, IntTsbBundle, IntTsbBundle>(x, y)), xy);
+
+    // Under a key; the last cycle removes the leading source's key.
+    using Dict     = TSD<Str, IntTsbBundle>;
+    const auto key = [](Value inner) { return dict_delta<Str, IntTsbBundle>({{Str{"p"}, std::move(inner)}}); };
+    const auto off = dict_delta<Str, IntTsbBundle>({}, {Str{"p"}});
+    CHECK_OUTPUT((eval_node<stdlib::merge, Dict, Dict>(
+                     values<Value>(key(pair(1, 2)), key(pair(3, std::nullopt)), none, off),
+                     values<Value>(key(pair(10, 20)), none, key(pair(std::nullopt, 21)), none))),
+                 values<Value>(key(pair(1, 2)), key(pair(3, std::nullopt)), key(pair(std::nullopt, 21)),
+                               key(pair(10, std::nullopt))));
+
+    // A dictionary field keeps its own per-key merge.
+    using Inner  = TSD<Str, TS<Int>>;
+    using Nested = UnNamedTSB<Field<"n", TS<Int>>, Field<"d", Inner>>;
+    const auto d = [](Str name, Int value) { return Value{dict_delta<Str, TS<Int>>({{std::move(name), value}})}; };
+    CHECK_OUTPUT((eval_node<stdlib::merge, Nested, Nested>(
+                     values<Value>(tsb_delta<Nested>(1, d(Str{"i"}, 1)), none, tsb_delta<Nested>(2, std::nullopt)),
+                     values<Value>(none, tsb_delta<Nested>(std::nullopt, d(Str{"k"}, 7)), none))),
+                 values<Value>(tsb_delta<Nested>(1, d(Str{"i"}, 1)), tsb_delta<Nested>(std::nullopt, d(Str{"k"}, 7)),
+                               tsb_delta<Nested>(2, std::nullopt)));
+
+    using List = TSL<TS<Int>, 2>;
+    CHECK_OUTPUT((eval_node<stdlib::merge, List, List>(
+                     values<Value>(list_delta<TS<Int>>({1, 2}), list_delta<TS<Int>>({{0, 3}})),
+                     values<Value>(list_delta<TS<Int>>({10, 20}), list_delta<TS<Int>>({{1, 21}})))),
+                 values<Value>(list_delta<TS<Int>>({1, 2}), list_delta<TS<Int>>({3, 21})));
+}
+
 TEST_CASE("std operators: fixed TSL REF composition flips through an empty reference")
 {
     stdlib::register_standard_operators();
