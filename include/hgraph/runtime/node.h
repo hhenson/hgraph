@@ -166,6 +166,11 @@ namespace hgraph
         std::optional<std::vector<std::size_t>> active_inputs{};
         // Inputs subscribed to collection membership rather than child-value ticks.
         std::vector<std::size_t>                structural_inputs{};
+        // Positions below an active input that stay passive, each as a path
+        // from the input root (slot first): a variadic call packs its
+        // arguments into one input, and passive(...) can mark one of them.
+        // Sorted, and no path is below another.
+        std::vector<std::vector<std::size_t>>   passive_members{};
         std::optional<std::vector<std::size_t>> valid_inputs{};
         std::vector<std::size_t>                all_valid_inputs{};
 
@@ -470,6 +475,15 @@ namespace hgraph
         storage_type storage_{};
     };
 
+    /** True when ``path`` (slot first) is, or is below, a passive member. */
+    [[nodiscard]] HGRAPH_EXPORT bool in_passive_member(const NodeTypeMetaData &schema,
+                                                       std::span<const std::size_t> path);
+
+    /** Activate the input at ``path`` (slot first), except its
+        ``NodeTypeMetaData::passive_members``. */
+    HGRAPH_EXPORT void activate_input_position(TSInputView input, const NodeTypeMetaData &schema,
+                                               std::vector<std::size_t> path);
+
     /**
      * Reusable builder for node values.
      *
@@ -580,6 +594,10 @@ namespace hgraph
          */
         [[nodiscard]] NodeBuilder with_passive_inputs(std::span<const std::size_t> slots) const;
 
+        /** A rebound builder which keeps ``members`` (paths, slot first)
+            passive inside inputs that stay active. */
+        [[nodiscard]] NodeBuilder with_passive_members(std::vector<std::vector<std::size_t>> members) const;
+
         [[nodiscard]] NodeTypeRef type() const;
         [[nodiscard]] const TSEndpointSchema &input_endpoint() const noexcept;
         /**
@@ -603,6 +621,8 @@ namespace hgraph
       private:
         friend class GraphBuilder;
         friend class NodeValue;
+
+        [[nodiscard]] NodeBuilder rebound_input_activity(NodeTypeMetaData schema) const;
 
         [[nodiscard]] static NodeBuilder
         from_descriptor_impl(NodeTypeDescriptor descriptor,

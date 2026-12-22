@@ -61,6 +61,7 @@ struct SourceKey {
   std::size_t boundary_arg{static_cast<std::size_t>(-1)};
   std::vector<std::size_t> boundary_path{};
   bool captured_boundary{false};
+  bool passive_member{false}; // a structural child tagged by passive()
   const WiringDelayedBindingState *delayed_state{nullptr};
   std::vector<std::size_t> delayed_path{};
 
@@ -158,6 +159,7 @@ private:
       combine(h, std::hash<std::size_t>{}(p));
     }
     combine(h, 0xD3D3D3D3ULL); // delayed-path separator
+    combine(h, std::hash<bool>{}(source.passive_member));
   }
 };
 
@@ -173,6 +175,8 @@ private:
     key.structural_children.reserve(children.size());
     for (const WiringPortRef &child : children) {
       key.structural_children.push_back(source_key_for(child));
+      key.structural_children.back().passive_member =
+          child.arg_tag == WiringPortRef::ArgTag::Passive;
     }
   } else if (source.is_boundary_source()) {
     key.boundary_arg = source.is_captured_boundary_source()
@@ -185,6 +189,21 @@ private:
     key.delayed_path = source.delayed_path();
   }
   return key;
+}
+
+void collect_passive_members(const WiringPortRef &source,
+                             std::vector<std::size_t> path,
+                             std::vector<std::vector<std::size_t>> &members) {
+  if (source.is_passive_usage()) {
+    members.push_back(std::move(path));
+    return;
+  }
+  if (!source.is_structural_source()) { return; }
+  path.push_back(0);
+  for (const WiringPortRef &child : source.structural_children()) {
+    collect_passive_members(child, path, members);
+    ++path.back();
+  }
 }
 
 [[nodiscard]] InstanceKey make_key(std::type_index def, WiringNodeSchema schema,
@@ -2219,6 +2238,15 @@ NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std
   for (auto slot : schema->all_valid_inputs) { signature.varint(slot); }
   signature.varint(schema->structural_inputs.size());
   for (auto slot : schema->structural_inputs) { signature.varint(slot); }
+  // Written only when present: every other signature stays as it was.
+  if (!schema->passive_members.empty()) {
+    signature.string_field("passive_members");
+    signature.varint(schema->passive_members.size());
+    for (const auto &path : schema->passive_members) {
+      signature.varint(path.size());
+      for (auto index : path) { signature.varint(index); }
+    }
+  }
   // Concrete nested owners carry runtime-only scalar handles; their child
   // plans and typed custom checkpoint contract validate those independently.
   if (builder.scalars().has_value() && !builder.type().ops_ref().checkpoint_ops->supported) {
@@ -2738,15 +2766,23 @@ WiringPortRef Wiring::add_node(std::type_index def, NodeBuilder builder,
   // The passive marker (Python's ``passive(ts)``): a Passive-tagged
   // source removes the receiving slot from THIS node's active list.
   // The resolved schema does not show this; ``make_key`` records the tag.
+  // A tagged MEMBER of an assembled input (a variadic argument) leaves the
+  // slot active and is excluded on its own.
   std::vector<std::size_t> passive_slots;
+  std::vector<std::vector<std::size_t>> passive_members;
   for (std::size_t slot = 0; slot < inputs.size(); ++slot) {
-    if (inputs[slot].source.arg_tag == WiringPortRef::ArgTag::Passive) {
+    if (inputs[slot].source.is_passive_usage()) {
       passive_slots.push_back(slot);
+    } else {
+      collect_passive_members(inputs[slot].source, {slot}, passive_members);
     }
   }
   if (!passive_slots.empty()) {
     builder = builder.with_passive_inputs(
         {passive_slots.data(), passive_slots.size()});
+  }
+  if (!passive_members.empty()) {
+    builder = builder.with_passive_members(std::move(passive_members));
   }
 
   const WiringNodeSchema schema = resolved_schema_of(builder);

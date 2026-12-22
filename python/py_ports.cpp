@@ -75,7 +75,7 @@ void bind_ports(nb::module_ &m) {
       // Tagged by passive(): this usage must not schedule its receiver.
       .def_prop_ro("is_passive",
                    [](const PyPort &self) {
-                     return self.ref.arg_tag == WiringPortRef::ArgTag::Passive;
+                     return self.ref.is_passive_usage();
                    })
       .def_prop_ro(
           "node_type_info",

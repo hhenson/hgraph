@@ -68,11 +68,13 @@ namespace hgraph::stdlib
                                  InputValidity::Unchecked> tsl)
             {
                 // Observe each original binding directly: root-only list
-                // activation receives value ticks but not child unbinding.
+                // activation receives value ticks but not child unbinding. An
+                // argument marked passive() stays passive.
+                const auto consumer = tsl.base().consumer_node();
                 for (std::size_t index = 0; index < tsl.size(); ++index)
                 {
                     auto input = tsl[index];
-                    input.make_active();
+                    activate_input_position(input.base().borrowed_ref(), *consumer.schema(), {0, index});
                 }
             }
 
@@ -444,6 +446,13 @@ namespace hgraph::stdlib
             WiringPortRef packed = WiringPortRef::structural_source(
                 registry.tsl(ts[0].schema, ts.size()),
                 std::vector<WiringPortRef>{ts.begin(), ts.end()});
+            // merge_list activates its arguments itself, so wiring cannot
+            // tell that none would be left.
+            if (packed.is_passive_usage())
+            {
+                throw std::invalid_argument(
+                    "passive would deactivate every input of the node — it could never evaluate");
+            }
             return wire<control_impl_detail::merge_list>(
                 w, Port<void>{w, std::move(packed)}).erased();
         }

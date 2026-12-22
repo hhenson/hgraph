@@ -227,6 +227,46 @@ namespace hgraph
         return restored;
     }
 
+    bool in_passive_member(const NodeTypeMetaData &schema, std::span<const std::size_t> path)
+    {
+        // The last member not after ``path`` is the only one that can hold it.
+        const auto &members = schema.passive_members;
+        const auto  next    = std::ranges::upper_bound(
+            members, path, [](const auto &lhs, const auto &rhs) { return std::ranges::lexicographical_compare(lhs, rhs); });
+        if (next == members.begin()) { return false; }
+        const auto &member = *std::prev(next);
+        return member.size() <= path.size() && std::ranges::equal(member, path.first(member.size()));
+    }
+
+    void activate_input_position(TSInputView input, const NodeTypeMetaData &schema, std::vector<std::size_t> path)
+    {
+        if (in_passive_member(schema, path)) { return; }
+        const auto &members = schema.passive_members;
+        const auto  member  = std::ranges::lower_bound(members, path);
+        if (member == members.end() || member->size() < path.size() ||
+            !std::equal(path.begin(), path.end(), member->begin()))
+        {
+            input.make_active();
+            return;
+        }
+        // Only an assembled bundle or fixed list has members of its own.
+        const auto visit = [&](auto &&view, std::size_t count) {
+            path.push_back(0);
+            for (; path.back() < count; ++path.back()) { activate_input_position(view[path.back()], schema, path); }
+        };
+        const auto *shape = input.schema();
+        if (shape->kind == TSTypeKind::TSL)
+        {
+            auto list = input.as_list();
+            visit(list, shape->fixed_size());
+        }
+        else
+        {
+            auto bundle = input.as_bundle();
+            visit(bundle, shape->field_count());
+        }
+    }
+
     namespace wiring_input_activity_detail
     {
         bool schema_activity(const NodeBuilder &builder, std::span<const std::size_t> path)
@@ -235,6 +275,7 @@ namespace hgraph
             const auto *schema = builder.type().schema();
             const auto &active = schema->active_inputs;
             const auto &structural = schema->structural_inputs;
+            if (in_passive_member(*schema, path)) { return false; }
             return !active || std::find(active->begin(), active->end(), path.front()) != active->end() ||
                 std::find(structural.begin(), structural.end(), path.front()) != structural.end();
         }
@@ -915,14 +956,17 @@ namespace hgraph
             const auto &slots = view.schema()->active_inputs;
             if (!slots.has_value())
             {
-                for (std::size_t slot = 0; slot < schema->field_count(); ++slot) { bundle[slot].make_active(); }
+                for (std::size_t slot = 0; slot < schema->field_count(); ++slot)
+                {
+                    activate_input_position(bundle[slot], *view.schema(), {slot});
+                }
                 return;
             }
 
             for (const std::size_t slot : *slots)
             {
                 if (slot >= schema->field_count()) { throw std::out_of_range("Node active input selector is out of range"); }
-                bundle[slot].make_active();
+                activate_input_position(bundle[slot], *view.schema(), {slot});
             }
             for (const std::size_t slot : view.schema()->structural_inputs)
             {
@@ -1420,6 +1464,7 @@ namespace hgraph
                    lhs.error_capture == rhs.error_capture &&
                    lhs.active_inputs == rhs.active_inputs &&
                    lhs.structural_inputs == rhs.structural_inputs &&
+                   lhs.passive_members == rhs.passive_members &&
                    lhs.valid_inputs == rhs.valid_inputs &&
                    lhs.all_valid_inputs == rhs.all_valid_inputs;
           }
@@ -2550,7 +2595,6 @@ namespace hgraph
         {
             throw std::invalid_argument("passive inputs are only supported on native nodes");
         }
-        const auto &origin = *static_cast<const NodeRuntimeContext *>(node_ops.context);
 
         NodeTypeMetaData schema = *type_.schema();
         const std::size_t input_count =
@@ -2579,6 +2623,13 @@ namespace hgraph
         }
         schema.active_inputs = std::move(active);
 
+        return rebound_input_activity(std::move(schema));
+    }
+
+    NodeBuilder NodeBuilder::rebound_input_activity(NodeTypeMetaData schema) const
+    {
+        const NodeOps &node_ops = type_.ops_ref();
+        const auto &origin = *static_cast<const NodeRuntimeContext *>(node_ops.context);
         // Preserve non-standard planned fields (see with_error_capture).
         const std::vector<NodeStorageField> extra_fields = relayed_extra_fields(origin.plan);
         const auto &plan = node_storage_plan_for(schema, extra_fields);
@@ -2593,6 +2644,20 @@ namespace hgraph
         result.metadata_fields_ = metadata_fields_;
         result.scalars_         = scalars_;
         return result;
+    }
+
+    NodeBuilder NodeBuilder::with_passive_members(std::vector<std::vector<std::size_t>> members) const
+    {
+        if (!type_) { throw std::logic_error("NodeBuilder has no type"); }
+        if (members.empty()) { return *this; }
+        const NodeOps &node_ops = type_.ops_ref();
+        if (node_ops.start_impl != &start_impl || node_ops.stop_impl != &stop_impl || node_ops.context == nullptr)
+        {
+            throw std::invalid_argument("passive inputs are only supported on native nodes");
+        }
+        NodeTypeMetaData schema = *type_.schema();
+        schema.passive_members = std::move(members);
+        return rebound_input_activity(std::move(schema));
     }
 
     const TSEndpointSchema &NodeBuilder::input_endpoint() const noexcept

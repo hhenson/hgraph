@@ -146,6 +146,7 @@ bool py_wiring_input_is_active(const NodeBuilder &builder, std::span<const std::
   for (char marker : parse_py_call_shape(config).layout) {
     if (std::string_view{"tuaCTUAP"}.find(marker) == std::string_view::npos) { continue; }
     if (index++ == path[1]) {
+      if (in_passive_member(*builder.type().schema(), path)) { return false; }
       return std::string_view{"tuaC"}.find(marker) != std::string_view::npos;
     }
   }
@@ -272,7 +273,9 @@ void py_apply_input_activity(std::string_view layout,
     case 'u':
     case 'a':
     case 'C':
-      bundle[ts_index++].make_active();
+      // A marked member of a variadic group stays passive on its own.
+      activate_input_position(bundle[ts_index], *args.consumer_node().schema(), {0, ts_index});
+      ++ts_index;
       break;
     case 'T':
     case 'U':
