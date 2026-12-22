@@ -20,6 +20,7 @@ from hgraph.adaptors.perspective import (
     register_perspective_adaptors,
 )
 from hgraph.adaptors.perspective._perspective import _workspace_layout_target
+from hgraph.adaptors.perspective._perspective_publish import _publish_table
 
 
 @dataclass(frozen=True)
@@ -121,6 +122,74 @@ def test_publish_table_operates_against_the_supported_perspective_client():
     finally:
         view.delete()
         manager.close()
+
+
+def _publish_empty_row_table(ts_type, ticks, columns):
+    """Publish ``ticks`` with ``empty_row`` to a real table.
+
+    Returns the rows without the blank one, and the logical indexes that still
+    have a row id.
+    """
+    pytest.importorskip("perspective")
+    manager = PerspectiveTablesManager()
+
+    @hg.graph
+    def app(rows: ts_type):
+        _publish_table(
+            "rows", rows, editable=True, empty_row=True, index_col_name=columns)
+
+    with hg.GlobalContext(hg.GlobalState()) as state:
+        PerspectiveTablesManager.set_current(manager)
+        hg.eval_node(app, ticks)
+        mapped = set(state["perspective_table_index_to_id_rows"]["mapping"])
+
+    view = manager.get_table("rows").view()
+    try:
+        rows = [row for row in view.to_records() if row.pop("_id") != 0]
+    finally:
+        view.delete()
+        manager.close()
+    return rows, mapped
+
+
+@pytest.mark.parametrize("key_tp,columns,kept,removed", [
+    pytest.param(int, "id", 2, 1, id="int"),
+    pytest.param(str, "id", "b", "a", id="str"),
+    pytest.param(tuple[str, int], "desk,book", ("b", 2), ("a", 1), id="tuple"),
+])
+def test_empty_row_table_removes_the_row_of_the_removed_key(
+        key_tp, columns, kept, removed):
+    rows, mapped = _publish_empty_row_table(
+        hg.TSD[key_tp, hg.TS[float]],
+        [{kept: 20.0}, {removed: 10.0}, {removed: hg.REMOVE}],
+        columns,
+    )
+
+    assert [row["value"] for row in rows] == [20.0]
+    assert mapped == {kept if isinstance(kept, tuple) else (kept,)}
+
+
+def test_empty_row_table_publishes_a_key_again_after_its_removal():
+    rows, mapped = _publish_empty_row_table(
+        hg.TSD[str, hg.TS[float]],
+        [{"a": 1.0}, {"a": hg.REMOVE}, {"a": 2.0}],
+        "id",
+    )
+
+    assert rows == [{"id": "a", "value": 2.0}]
+    assert mapped == {("a",)}
+
+
+def test_empty_row_table_replaces_a_row_that_moves_to_a_new_index():
+    rows, mapped = _publish_empty_row_table(
+        hg.TSD[int, hg.TS[_Row]],
+        [{2: _Row("a", 20)}, {1: _Row("a", 10)}, {1: _Row("b", 11)}],
+        "id,name",
+    )
+
+    assert sorted((row["id"], row["name"], row["value"]) for row in rows) == [
+        (1, "b", 11), (2, "a", 20)]
+    assert mapped == {(1, "b"), (2, "a")}
 
 
 def test_publish_table_clamps_history_to_perspective_limit_range():
