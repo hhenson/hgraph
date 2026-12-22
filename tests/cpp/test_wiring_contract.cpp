@@ -1007,6 +1007,131 @@ TEST_CASE("wiring contract: finishing a labelled root restores its closed compos
 
 namespace
 {
+    // wire<X> of a generic node and dispatch to it as a candidate take the
+    // same derived payloads (hgraph#2284).
+    using Base2284 = NominalBundle<"tests.hgraph2284", "Base", false, BundleParents<>, BundleArguments<>, Field<"x", Int>>;
+    using Middle2284 = NominalBundle<"tests.hgraph2284", "Middle", false, BundleParents<Base2284>, BundleArguments<>, Field<"x", Int>>;
+    using Derived2284 = NominalBundle<"tests.hgraph2284", "Derived", false, BundleParents<Middle2284>, BundleArguments<>, Field<"x", Int>>;
+    using Other2284 = NominalBundle<"tests.hgraph2284", "Other", false, BundleParents<>, BundleArguments<>, Field<"x", Int>>;
+
+    template <typename Schema>
+    struct Make2284
+    {
+        static constexpr auto name = "make_2284";
+        static void eval(In<"v", TS<Int>>, Out<Schema>) {}
+    };
+    struct Plain2284
+    {
+        static constexpr auto name = "plain_2284";
+        static void eval(In<"a", TS<Base2284>>, Out<TS<Int>>) {}
+    };
+    struct Generic2284
+    {
+        static constexpr auto name = "generic_2284";
+        static void eval(In<"a", TS<Base2284>>, In<"b", TS<ScalarVar<"T">>>, Out<TS<Int>>) {}
+    };
+    template <typename... Constraints>
+    struct Bounded2284
+    {
+        static constexpr auto name = "bounded_2284";
+        static void eval(In<"a", TS<ScalarVar<"T", Constraints...>>>, Out<TS<ScalarVar<"T", Constraints...>>>) {}
+    };
+    struct Repeated2284
+    {
+        static constexpr auto name = "repeated_2284";
+        static void eval(In<"a", TS<ScalarVar<"T">>>, In<"b", TS<ScalarVar<"T">>>, Out<TS<ScalarVar<"T">>>) {}
+    };
+    template <typename Key>
+    struct Keyed2284
+    {
+        static constexpr auto name = "keyed_2284";
+        static void eval(In<"a", TSD<Key, TS<Base2284>>>, In<"b", TS<ScalarVar<"T">>>, Out<TS<Int>>) {}
+    };
+    struct Set2284
+    {
+        static constexpr auto name = "set_2284";
+        static void eval(In<"a", TSS<Base2284>>, In<"b", TS<ScalarVar<"T">>>, Out<TS<Int>>) {}
+    };
+    template <typename Declared>
+    struct Produces2284
+    {
+        static constexpr auto name = "produces_2284";
+        static void eval(In<"b", TS<ScalarVar<"U">>>, Out<Declared>) {}
+    };
+
+    // One operator per row, so each has a single candidate.
+    template <fixed_string Name>
+    struct Op2284 : Operator<Name, In<"a", TsVar<"A">>, Out<TsVar<"O">>> {};
+    template <fixed_string Name>
+    struct Op2284B : Operator<Name, In<"a", TsVar<"A">>, In<"b", TsVar<"B">>, Out<TsVar<"O">>> {};
+
+    /** The output schema the call wires with; it throws when it is refused. */
+    template <typename X, typename... Supplied>
+    const TSValueTypeMetaData *wired()
+    {
+        Wiring w;
+        const auto v = wire<stdlib::const_>(w, Int{1}).template as<TS<Int>>();
+        // Erased ports, so the call is checked when it is wired and not when it is compiled.
+        return wire<X>(w, Port<void>{w, wire<Make2284<Supplied>>(w, v).erased()}...).erased().schema;
+    }
+    template <fixed_string Row, typename X, typename... Supplied>
+    void check_both(const TSValueTypeMetaData *expected)
+    {
+        using Op = std::conditional_t<sizeof...(Supplied) == 1, Op2284<Row>, Op2284B<Row>>;
+        register_overload<Op, X>();
+        CHECK((wired<X, Supplied...>()) == expected);
+        CHECK((wired<Op, Supplied...>()) == expected);
+    }
+    template <fixed_string Row, typename X, typename... Supplied>
+    void check_neither()
+    {
+        using Op = std::conditional_t<sizeof...(Supplied) == 1, Op2284<Row>, Op2284B<Row>>;
+        register_overload<Op, X>();
+        CHECK_THROWS((wired<X, Supplied...>()));
+        CHECK_THROWS((wired<Op, Supplied...>()));
+    }
+}  // namespace
+
+TEST_CASE("wiring: wire<X> and dispatch accept the same derived bundles", "[hgraph#2284]")
+{
+    stdlib::register_standard_operators();
+    const auto *integer = ts_type<TS<Int>>();
+    const auto *base    = ts_type<TS<Base2284>>();
+    const auto *middle  = ts_type<TS<Middle2284>>();
+    CHECK((wired<Plain2284, TS<Derived2284>>()) == integer);
+    check_both<"accept_2284_generic", Generic2284, TS<Derived2284>, TS<Int>>(integer);
+    check_both<"accept_2284_bounded", Bounded2284<Base2284>, TS<Derived2284>>(base);
+    // The nearest constraint wins, whatever the declaration order.
+    check_both<"accept_2284_nearest", Bounded2284<Base2284, Middle2284>, TS<Derived2284>>(middle);
+    check_both<"accept_2284_nearest_reversed", Bounded2284<Middle2284, Base2284>, TS<Derived2284>>(middle);
+    // A repeated variable accepts what derives from its first binding.
+    check_both<"accept_2284_repeated", Repeated2284, TS<Base2284>, TS<Derived2284>>(base);
+    check_both<"accept_2284_keyed", Keyed2284<Int>, TSD<Int, TS<Derived2284>>, TS<Int>>(integer);
+}
+
+TEST_CASE("wiring: wire<X> and dispatch refuse the same bundles", "[hgraph#2284]")
+{
+    stdlib::register_standard_operators();
+    check_neither<"refuse_2284_generic", Generic2284, TS<Other2284>, TS<Int>>();
+    check_neither<"refuse_2284_bounded", Bounded2284<Base2284>, TS<Other2284>>();
+    check_neither<"refuse_2284_repeated", Repeated2284, TS<Derived2284>, TS<Base2284>>();
+    // Keys and set elements are exact.
+    check_neither<"refuse_2284_key", Keyed2284<Base2284>, TSD<Derived2284, TS<Base2284>>, TS<Int>>();
+    check_neither<"refuse_2284_set", Set2284, TSS<Derived2284>, TS<Int>>();
+}
+
+TEST_CASE("wiring: a requested output is matched exactly", "[hgraph#2284]")
+{
+    stdlib::register_standard_operators();
+    Wiring     w;
+    const auto v = wire<stdlib::const_>(w, Int{1}).as<TS<Int>>();
+    CHECK_THROWS((wire<Produces2284<TS<Base2284>>, TS<Derived2284>>(w, v)));
+    CHECK_THROWS((wire<Produces2284<TS<ScalarVar<"T", Base2284>>>, TS<Derived2284>>(w, v)));
+    CHECK_NOTHROW((wire<Produces2284<TS<ScalarVar<"T", Base2284>>>, TS<Base2284>>(w, v)));
+}
+
+namespace
+{
     // WIR-15 through operator dispatch: the supplied bundle has the declared
     // fields in another order (hgraph#2319). a * 10 + b is 12.
     template <typename Element>

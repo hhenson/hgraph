@@ -237,6 +237,13 @@ change to one side is made to the other in the same change:
    * - A variable nested in a structural requested output
      - binds dereferenced, as an input's does
      - the same (``ts_output_unifier`` falls back to ``ts_unifier``)
+   * - An input's payload derives from the declared bundle, from the variable's
+       earlier binding or from one of its constraints
+     - accepted; a constrained variable binds the nearest constraint
+       (``bind_input_scalar_variable``). A key, a set or window element, a
+       type argument and a requested output are matched exactly
+     - the same function, in ``MatchMode::Input``; every other use is
+       ``MatchMode::Strict``
 
 An earlier binding is compared as the runtime matcher compares it: a bare
 variable by identity, a ``TSB`` schema variable and a requested output

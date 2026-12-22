@@ -2018,7 +2018,7 @@ namespace hgraph
                                 // unify from the published port's schema.
                                 ts_unifier<typename graph_wiring_detail::in_param_schema<P>::type>::unify(
                                     graph_wiring_detail::resolve_context_source(w, P::field_name.sv()).schema,
-                                    map);
+                                    map, MatchMode::Input);
                             }
                             else if constexpr (arg_index != call_args_detail::npos ||
                                                default_index != call_args_detail::npos)
@@ -2040,12 +2040,13 @@ namespace hgraph
                                             const auto *inferred =
                                                 graph_wiring_detail::structural_arg_schema_infer<Expected>::infer(
                                                     call_args_detail::payload_at<arg_index>(arg_tuple));
-                                            if (inferred != nullptr) { ts_unifier<Expected>::unify(inferred, map); }
+                                            if (inferred != nullptr) { ts_unifier<Expected>::unify(inferred, map, MatchMode::Input); }
                                         }
                                         else
                                         {
                                             ts_unifier<typename graph_wiring_detail::in_param_schema<P>::type>::unify(
-                                                call_args_detail::payload_at<arg_index>(arg_tuple).erased().schema, map);
+                                                call_args_detail::payload_at<arg_index>(arg_tuple).erased().schema, map,
+                                                MatchMode::Input);
                                         }
                                     }
                                 }

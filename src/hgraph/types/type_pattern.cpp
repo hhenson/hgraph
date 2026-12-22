@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <ankerl/unordered_dense.h>
 #include <optional>
+#include <span>
 
 namespace hgraph
 {
@@ -44,13 +45,13 @@ namespace hgraph
         }
 
         [[nodiscard]] const ValueTypeMetaData *matching_input_constraint(
-            const ScalarPattern &pattern,
+            std::span<const ValueTypeMetaData *const> constraints,
             const ValueTypeMetaData *concrete)
         {
             const ValueTypeMetaData *best = nullptr;
             std::optional<std::size_t> best_distance;
             auto &registry = TypeRegistry::instance();
-            for (const ValueTypeMetaData *constraint : pattern.constraints)
+            for (const ValueTypeMetaData *constraint : constraints)
             {
                 if (constraint == nullptr) { continue; }
                 const auto distance = registry.value_inheritance_distance(concrete, constraint);
@@ -147,24 +148,10 @@ namespace hgraph
             {
                 return TypeRegistry::instance().value_is_a(concrete, pattern.meta);
             }
-            if (pattern.kind == ScalarPattern::Kind::Var)
+            if (pattern.kind == ScalarPattern::Kind::Var &&
+                (!pattern.constraints.empty() || map.find_scalar(pattern.name) != nullptr))
             {
-                if (const auto *bound = map.find_scalar(pattern.name); bound != nullptr)
-                {
-                    return concrete != nullptr && TypeRegistry::instance().value_is_a(concrete, bound);
-                }
-                if (!pattern.constraints.empty())
-                {
-                    const ValueTypeMetaData *constraint = matching_input_constraint(pattern, concrete);
-                    if (constraint == nullptr ||
-                        (pattern.bound != nullptr &&
-                         !TypeRegistry::instance().value_is_a(constraint, pattern.bound)))
-                    {
-                        return false;
-                    }
-                    map.bind_scalar(pattern.name, constraint);
-                    return true;
-                }
+                return bind_input_scalar_variable(pattern.name, pattern.constraints, pattern.bound, concrete, map);
             }
             return scalar_pattern_match(pattern, concrete, map);
         }
@@ -236,6 +223,18 @@ namespace hgraph
             return true;
         }
     }  // namespace
+
+    bool bind_input_scalar_variable(std::string_view name, std::span<const ValueTypeMetaData *const> constraints,
+                                    const ValueTypeMetaData *bound, const ValueTypeMetaData *concrete,
+                                    ResolutionMap &map)
+    {
+        const auto &registry = TypeRegistry::instance();
+        if (const auto *prior = map.find_scalar(name)) { return registry.value_is_a(concrete, prior); }
+        const ValueTypeMetaData *constraint = matching_input_constraint(constraints, concrete);
+        if (constraint == nullptr || (bound != nullptr && !registry.value_is_a(constraint, bound))) { return false; }
+        map.bind_scalar(name, constraint);
+        return true;
+    }
 
     bool scalar_pattern_match(const ScalarPattern &pattern, const ValueTypeMetaData *concrete, ResolutionMap &map)
     {

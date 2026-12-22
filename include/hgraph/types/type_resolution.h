@@ -1,6 +1,7 @@
 #ifndef HGRAPH_TYPES_TYPE_RESOLUTION_H
 #define HGRAPH_TYPES_TYPE_RESOLUTION_H
 
+#include <hgraph/hgraph_export.h>
 #include <hgraph/types/metadata/ts_value_type_meta_data.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_type_meta_data.h>
@@ -11,7 +12,9 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -491,11 +494,37 @@ namespace hgraph
     // pattern schema type against a concrete runtime meta (e.g. a connected
     // input port's schema). A concrete leaf is a no-op (structural match is
     // already enforced at compile time on the concrete wiring path).
+    //
+    // ``Input`` is the rule for a supplied time-series input, where a payload
+    // may derive from the declared one: the static form of the runtime
+    // matcher's ``input_ts_pattern_match``. ``Strict`` is everything else --
+    // a requested output, a type argument, a key, a set or window element --
+    // and is ``ts_pattern_match``. The two must agree (writing_nodes.rst,
+    // "The matcher and unifier contract").
     // -----------------------------------------------------------------
+    enum class MatchMode : std::uint8_t
+    {
+        Strict,
+        Input,
+    };
+
+    /**
+     * Bind scalar variable ``name`` from an input's payload, for the runtime
+     * matcher and the static unifier alike. A variable already bound accepts a
+     * payload that derives from its binding; an unbound one binds the nearest
+     * of its ``constraints`` by inheritance, which must itself satisfy
+     * ``bound`` when there is one. False when none fits.
+     */
+    [[nodiscard]] HGRAPH_EXPORT bool bind_input_scalar_variable(std::string_view name,
+                                                                std::span<const ValueTypeMetaData *const> constraints,
+                                                                const ValueTypeMetaData *bound,
+                                                                const ValueTypeMetaData *concrete,
+                                                                ResolutionMap &map);
+
     template <typename T>
     struct scalar_unifier
     {
-        static void unify(const ValueTypeMetaData *, ResolutionMap &) noexcept {}
+        static void unify(const ValueTypeMetaData *, ResolutionMap &, MatchMode = MatchMode::Strict) noexcept {}
     };
 
     template <fixed_string Namespace, fixed_string LocalName, bool Abstract, typename TParents,
@@ -503,8 +532,15 @@ namespace hgraph
     struct scalar_unifier<NominalBundle<Namespace, LocalName, Abstract, TParents,
                                         BundleArguments<TArguments...>, TFields...>>
     {
-        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m)
+        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
+            using bundle = NominalBundle<Namespace, LocalName, Abstract, TParents, BundleArguments<TArguments...>, TFields...>;
+            if constexpr (scalar_descriptor<bundle>::is_concrete())
+            {
+                // Nothing to bind, and a derived payload is accepted: the
+                // input's own schema check decides (input_binds_output_schema).
+                if (mode == MatchMode::Input) { return; }
+            }
             const std::string origin = qualified_bundle_name(Namespace.sv(), LocalName.sv());
             const auto name = concrete ? concrete->name() : std::string_view{};
             if (!concrete || concrete->try_value_kind() != ValueTypeKind::Bundle ||
@@ -523,8 +559,19 @@ namespace hgraph
     template <fixed_string Name, typename... C>
     struct scalar_unifier<ScalarVar<Name, C...>>
     {
-        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m)
+        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
+            if (mode == MatchMode::Input && (sizeof...(C) > 0 || m.find_scalar(Name.sv()) != nullptr))
+            {
+                const std::vector<const ValueTypeMetaData *> constraints{scalar_descriptor<C>::value_meta()...};
+                const bool repeated = m.find_scalar(Name.sv()) != nullptr;
+                if (!bind_input_scalar_variable(Name.sv(), constraints, nullptr, concrete, m))
+                {
+                    throw std::logic_error(fmt::format("scalar variable '{}' resolved {}", Name.sv(),
+                                                       repeated ? "inconsistently" : "outside its constraints"));
+                }
+                return;
+            }
             if constexpr (sizeof...(C) > 0)
             {
                 if (!((concrete == scalar_descriptor<C>::value_meta()) || ...))
@@ -540,7 +587,7 @@ namespace hgraph
     template <typename TElement>
     struct scalar_unifier<SeriesOf<TElement>>
     {
-        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m)
+        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
             auto &registry = TypeRegistry::instance();
             if (!registry.is_series(concrete) || concrete->element_type == nullptr)
@@ -554,14 +601,14 @@ namespace hgraph
     template <typename TSchema, typename TMetadata>
     struct scalar_unifier<FrameOf<TSchema, TMetadata>>
     {
-        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m)
+        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
             auto &registry = TypeRegistry::instance();
             if (!registry.is_frame(concrete) || concrete->element_type == nullptr)
             {
                 throw std::logic_error("expected a typed Frame scalar");
             }
-            scalar_unifier<TSchema>::unify(concrete->element_type, m);
+            scalar_unifier<TSchema>::unify(concrete->element_type, m, mode);
             if constexpr (std::is_void_v<TMetadata>)
             {
                 if (concrete->key_type != nullptr)
@@ -583,7 +630,7 @@ namespace hgraph
     template <typename TElement, auto... TDimensions>
     struct scalar_unifier<ArrayOf<TElement, TDimensions...>>
     {
-        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m)
+        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
             if (!TypeRegistry::is_array(concrete))
             {
@@ -632,13 +679,13 @@ namespace hgraph
     template <>
     struct scalar_unifier<UnknownTuple<>>
     {
-        static void unify(const ValueTypeMetaData *, ResolutionMap &) noexcept {}
+        static void unify(const ValueTypeMetaData *, ResolutionMap &, MatchMode = MatchMode::Strict) noexcept {}
     };
 
     template <typename TElement>
     struct scalar_unifier<UnknownTuple<TElement>>
     {
-        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m)
+        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
             const ValueTypeMetaData *element = nullptr;
             if (concrete != nullptr && concrete->value_kind() == ValueTypeKind::List) { element = concrete->element_type; }
@@ -650,19 +697,19 @@ namespace hgraph
     template <typename TElement>
     struct scalar_unifier<HomogeneousTuple<TElement>>
     {
-        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m)
+        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
             const ValueTypeMetaData *element = nullptr;
             if (concrete != nullptr && concrete->value_kind() == ValueTypeKind::List) { element = concrete->element_type; }
             else { element = type_resolution_detail::homogeneous_tuple_element(concrete); }
-            scalar_unifier<TElement>::unify(element, m);
+            scalar_unifier<TElement>::unify(element, m, mode);
         }
     };
 
     template <typename... TElements>
     struct scalar_unifier<FixedTuple<TElements...>>
     {
-        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m)
+        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
             if (concrete == nullptr || concrete->value_kind() != ValueTypeKind::Tuple ||
                 concrete->field_count != sizeof...(TElements))
@@ -677,7 +724,7 @@ namespace hgraph
     template <typename TElement>
     struct scalar_unifier<Set<TElement>>
     {
-        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m)
+        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
             if (concrete == nullptr || concrete->value_kind() != ValueTypeKind::Set) { return; }
             scalar_unifier<TElement>::unify(concrete->element_type, m);
@@ -687,7 +734,7 @@ namespace hgraph
     template <typename TKey, typename TValue>
     struct scalar_unifier<Map<TKey, TValue>>
     {
-        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m)
+        static void unify(const ValueTypeMetaData *concrete, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
             if (concrete == nullptr || concrete->value_kind() != ValueTypeKind::Map) { return; }
             scalar_unifier<TKey>::unify(concrete->key_type, m);
@@ -729,13 +776,13 @@ namespace hgraph
     template <typename S>
     struct ts_unifier
     {
-        static void unify(const TSValueTypeMetaData *, ResolutionMap &) noexcept {}
+        static void unify(const TSValueTypeMetaData *, ResolutionMap &, MatchMode = MatchMode::Strict) noexcept {}
     };
 
     template <fixed_string Name, typename... C>
     struct ts_unifier<TsVar<Name, C...>>
     {
-        static void unify(const TSValueTypeMetaData *concrete, ResolutionMap &m)
+        static void unify(const TSValueTypeMetaData *concrete, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
             // Resolving a generic dereferences everything, at every depth
             // (owner ruling 2026-09-24, #847); a REF binds only where the
@@ -780,17 +827,17 @@ namespace hgraph
     template <typename V>
     struct ts_unifier<TS<V>>
     {
-        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m)
+        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
             c = unify_dereference(c);
-            scalar_unifier<V>::unify(c != nullptr ? c->value_schema : nullptr, m);
+            scalar_unifier<V>::unify(c != nullptr ? c->value_schema : nullptr, m, mode);
         }
     };
 
     template <typename V>
     struct ts_unifier<TSS<V>>
     {
-        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m)
+        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
             c = unify_dereference(c);
             const ValueTypeMetaData *elem = (c != nullptr && c->value_schema != nullptr) ? c->value_schema->element_type : nullptr;
@@ -801,11 +848,11 @@ namespace hgraph
     template <typename C, auto N>
     struct ts_unifier<TSL<C, N>>
     {
-        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m)
+        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
             c = unify_dereference(c);
             size_unifier<N>::unify(c != nullptr ? c->fixed_size() : 0, m);
-            ts_unifier<C>::unify(c != nullptr ? c->element_ts() : nullptr, m);
+            ts_unifier<C>::unify(c != nullptr ? c->element_ts() : nullptr, m, mode);
         }
     };
 
@@ -817,28 +864,28 @@ namespace hgraph
     template <typename K, typename V>
     struct ts_unifier<TSD<K, V>>
     {
-        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m)
+        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
             c = unify_dereference(c);
             scalar_unifier<K>::unify(c != nullptr ? c->key_type() : nullptr, m);
-            ts_unifier<V>::unify(c != nullptr ? c->element_ts() : nullptr, m);
+            ts_unifier<V>::unify(c != nullptr ? c->element_ts() : nullptr, m, mode);
         }
     };
 
     template <typename S>
     struct ts_unifier<REF<S>>
     {
-        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m)
+        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
             if (c != nullptr && c->kind == TSTypeKind::REF) { c = c->referenced_ts(); }
-            ts_unifier<S>::unify(c, m);
+            ts_unifier<S>::unify(c, m, mode);
         }
     };
 
     template <typename V, std::size_t Period, std::size_t MinPeriod>
     struct ts_unifier<TSW<V, Period, MinPeriod>>
     {
-        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m)
+        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
             c = unify_dereference(c);
             scalar_unifier<V>::unify(c != nullptr && c->kind == TSTypeKind::TSW ? c->value_type : nullptr, m);
@@ -848,7 +895,7 @@ namespace hgraph
     template <typename V, std::int64_t PeriodMicros, std::int64_t MinPeriodMicros>
     struct ts_unifier<TSWDuration<V, PeriodMicros, MinPeriodMicros>>
     {
-        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m) {
+        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode = MatchMode::Strict) {
             c = unify_dereference(c);
             scalar_unifier<V>::unify(c != nullptr && c->kind == TSTypeKind::TSW ? c->value_type : nullptr, m);
         }
@@ -856,7 +903,7 @@ namespace hgraph
 
     template <typename V> struct ts_unifier<TSWAny<V>>
     {
-        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m)
+        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
             c = unify_dereference(c);
             scalar_unifier<V>::unify(c != nullptr && c->kind == TSTypeKind::TSW ? c->value_type : nullptr, m);
@@ -911,7 +958,7 @@ namespace hgraph
         }
 
         template <typename Field>
-        void unify_tsb_field(const TSValueTypeMetaData *c, ResolutionMap &m)
+        void unify_tsb_field(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode mode)
         {
             c = unify_dereference(c);
             if (c == nullptr || c->kind != TSTypeKind::TSB) { return; }
@@ -921,7 +968,7 @@ namespace hgraph
                 const TSFieldMetaData &field = c->fields()[i];
                 if (field.name != nullptr && expected_name == field.name)
                 {
-                    ts_unifier<typename ts_field_descriptor<Field>::schema>::unify(field.type, m);
+                    ts_unifier<typename ts_field_descriptor<Field>::schema>::unify(field.type, m, mode);
                     return;
                 }
             }
@@ -931,16 +978,16 @@ namespace hgraph
     template <typename... Fields>
     struct ts_unifier<UnNamedTSB<Fields...>>
     {
-        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m)
+        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
-            (type_resolution_detail::unify_tsb_field<Fields>(c, m), ...);
+            (type_resolution_detail::unify_tsb_field<Fields>(c, m, mode), ...);
         }
     };
 
     template <fixed_string VarName, typename... C>
     struct ts_unifier<UnNamedTSB<TsVar<VarName, C...>>>
     {
-        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m)
+        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
             type_resolution_detail::unify_tsb_field_pack<VarName>(c, m);
         }
@@ -948,14 +995,14 @@ namespace hgraph
 
     template <fixed_string Name, typename... Fields> struct ts_unifier<TSB<Name, Fields...>>
     {
-        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m) {
-            (type_resolution_detail::unify_tsb_field<Fields>(c, m), ...);
+        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode mode = MatchMode::Strict) {
+            (type_resolution_detail::unify_tsb_field<Fields>(c, m, mode), ...);
         }
     };
 
     template <typename ValueBundle, typename... Fields> struct ts_unifier<NominalTSB<ValueBundle, Fields...>>
     {
-        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m)
+        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode mode = MatchMode::Strict)
         {
             if constexpr (requires { typename ValueBundle::ordinary_origin; }) {
                 const auto *source = TypeRegistry::instance().dereference(c);
@@ -965,14 +1012,14 @@ namespace hgraph
                 }
                 scalar_unifier<typename ValueBundle::ordinary_origin>::unify(origin, m);
             }
-            (type_resolution_detail::unify_tsb_field<Fields>(c, m), ...);
+            (type_resolution_detail::unify_tsb_field<Fields>(c, m, mode), ...);
         }
     };
 
     template <fixed_string Name, fixed_string VarName, typename... C>
     struct ts_unifier<TSB<Name, TsVar<VarName, C...>>>
     {
-        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m)
+        static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
             type_resolution_detail::unify_tsb_field_pack<VarName>(c, m);
         }
