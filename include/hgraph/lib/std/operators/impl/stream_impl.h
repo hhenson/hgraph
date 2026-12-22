@@ -828,10 +828,12 @@ namespace hgraph::stdlib
         /** Forward the source's current tick. A tick that directly follows the
             last forwarded one is a delta. After skipped ticks, or with nothing
             published yet (first tick, or a restore without the output), the
-            whole state is due. */
+            whole state is due. It is due on another source too: the input can
+            have had none in between, and what the old one held is then in no
+            delta. */
         inline void forward_tick(const TSOutputView &out, const TSInputView &in, bool consecutive)
         {
-            if (consecutive && out.valid()) { forward_delta(out, in); }
+            if (consecutive && out.valid() && !in.delta_is_sampled_rebind()) { forward_delta(out, in); }
             else { reconcile_current_state(out, in, {TSCurrentReconcileScope::Sample}); }
         }
 
