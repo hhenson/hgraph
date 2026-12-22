@@ -39,7 +39,7 @@ Accepted deviations (decision list, 2026-09-09)
 
 The differential parity campaign (``tools/parity``) reported 47 outstanding
 discrepancies against released hgraph 0.5.41. Each was decided individually on
-issue #810 as *accept*, *fix* or *discuss*. The twenty-six accepted here are
+issue #810 as *accept*, *fix* or *discuss*. The twenty-seven accepted here are
 permanent: released behaviour this runtime deliberately does not reproduce.
 Thirteen came from #810; ``if_`` over an already-empty TSD joined them on
 2026-09-15 under the same no-change ruling as ``index_of``, and issue #819's
@@ -57,6 +57,8 @@ item 5.4). ``unpartition``'s removal of a removed partition's keys joined on
 OP-12).
 What a context's ``__exit__`` receives from a failed node joined on
 2026-12-22 (issue #2331).
+The first result of a TSS and a later scalar joined with the fix of
+issue #2350.
 Every one of them is either bounded in
 ``tools/parity/known_divergences.json``, so the campaign exercises it and stops
 reporting it, or recorded below as out of the corpus's reach.
@@ -230,6 +232,15 @@ fingerprinted.
   error publishes. In 0.5.42 it suppresses an uncaptured error and the node
   publishes nothing. Ruling 2026-12-22 (issue #2331); pinned by
   ``python/tests/test_context_exit.py``.
+- **``TSS + scalar`` and ``TSS - scalar`` when the scalar first ticks after the
+  set.** Released hgraph reads only the set's delta, so the members the set
+  already holds never reach the result: ``{1, 2} + 3`` publishes ``{3}`` and
+  ``{1, 2} - 3`` publishes nothing. This runtime starts the first result from
+  the whole set, so it does not depend on which input ticked first (issue
+  #2350). Losing the members is a defect of the released version; the
+  operator's ruling, 2026-12-22. Later cycles agree: a member an earlier scalar
+  added stays until the set removes it. Pinned by ``test_tss_scalar_arriving_after_the_set`` in
+  ``python/tests/ported/_operators/test_tss_operators.py``.
 - **``setattr_`` with an attribute the schema does not declare.** Released
   hgraph succeeds and leaves the value unchanged; this runtime raises a
   ``WiringError``. Rejecting a write to an undeclared field is the better

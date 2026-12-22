@@ -1007,12 +1007,14 @@ namespace hgraph::stdlib
                 // hgraph parity (add_tss_and_scalar / sub_tss_and_scalar):
                 // forward lhs's DELTA, adjusted for the scalar - elements
                 // added by PAST scalar ticks persist unless lhs removes them.
+                // The first result has no past: it starts from all of lhs,
+                // which may have ticked before the scalar did.
                 const auto          scalar = rhs.base().value();
                 const TSSInputView &set    = lhs;   // erased delta accessors
 
                 std::vector<Value> added;
                 std::vector<Value> removed;
-                for (const ValueView &key : set.added())
+                for (const ValueView &key : out.valid() ? set.added() : set.values())
                 {
                     // The scalar's membership is decided below, not by lhs.
                     if (key.equals(scalar)) { continue; }

@@ -4782,6 +4782,30 @@ TEST_CASE("growing list selection becomes invalid outside the live extent and re
     CHECK_OUTPUT(eval_node<GrowingListSelection>(input, values<Int>(-2), clock), values<Int>(2, -1, -1, 1));
 }
 
+TEST_CASE("std operators: a set and a scalar combine whichever ticks first")
+{
+    stdlib::register_standard_operators();
+
+    const auto set = values<Value>(set_delta<Int>({1, 2, 3}, {}), none, none);
+    // A later scalar still adds to, or takes from, what the output holds.
+    CHECK_OUTPUT((eval_node<stdlib::add_, TSS<Int>>(set, values<Int>(none, 4, 5))),
+                 values<Value>(none, set_delta<Int>({1, 2, 3, 4}, {}), set_delta<Int>({5}, {})));
+    CHECK_OUTPUT((eval_node<stdlib::sub_, TSS<Int>>(set, values<Int>(none, 3, 1))),
+                 values<Value>(none, set_delta<Int>({1, 2}, {}), set_delta<Int>({}, {1})));
+
+    // The set ticks again in the cycle the scalar arrives.
+    const auto moving = values<Value>(set_delta<Int>({1, 2}, {}), set_delta<Int>({3}, {1}));
+    CHECK_OUTPUT((eval_node<stdlib::add_, TSS<Int>>(moving, values<Int>(none, 9))),
+                 values<Value>(none, set_delta<Int>({2, 3, 9}, {})));
+    CHECK_OUTPUT((eval_node<stdlib::sub_, TSS<Int>>(moving, values<Int>(none, 3))),
+                 values<Value>(none, set_delta<Int>({2}, {})));
+
+    // Nothing left is a published empty set.
+    CHECK_OUTPUT((eval_node<stdlib::sub_, TSS<Int>>(values<Value>(set_delta<Int>({3}, {}), none),
+                                                    values<Int>(none, 3))),
+                 values<Value>(none, set_delta<Int>({}, {})));
+}
+
 TEST_CASE("std operators: index_of waits for a list with something in it")
 {
     stdlib::register_standard_operators();
