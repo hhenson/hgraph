@@ -930,6 +930,13 @@ takes ``REF[TS[float]]`` (``tsd[key]``, a pass-through ``switch_`` branch) as it
 takes ``TS[float]``, and receives the values. ``REF[TSS[int]]`` is refused, as
 ``TSS[int]`` is.
 
+**A window is compared by its element type.** ``TSW[int, ...]`` refuses a
+window of floats, and accepts a window of ints of any size, direct or through
+a reference: the producer sets the size, and ``min_size`` with it, and the
+input reads the window it is given. The element follows the rules of a ``TS``
+payload, so ``TSW[object, ...]`` takes any window and ``TSW[Base, ...]`` takes
+a window of a subclass.
+
 **A union input is one time-series input.** ``x: TS[int] | TS[str]`` on a
 Python node, a ``None`` member aside, is validated, lifted and dereferenced as
 any other time-series input. ``_union_member_shape`` picks the member that

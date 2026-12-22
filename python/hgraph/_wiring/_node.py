@@ -58,8 +58,9 @@ def binding_matches(annotation, port_tp, scope, pattern=None):
     written as handle equality:
 
     * ``TS[object]``/``TS[Any]`` widens over any payload (the py-any rule),
-    * ``TSW`` is deferred while min-period defaults are applied at wiring, so
-      handle equality over-rejects,
+    * a ``TSW`` is compared by its element type, under the rules a ``TS`` of
+      that element has. Its sizes are not compared: the producer sets them, and
+      an input reads whichever window it is given,
     * the C++ pattern matcher owns type-variable binding and structural
       matching,
     * ``tuple[E, ...]`` widens over fixed tuples of ``E``,
@@ -92,8 +93,12 @@ def binding_matches(annotation, port_tp, scope, pattern=None):
         if (handle.is_ts and port_tp is not None and _hgraph.value_ts(port_tp).is_ts and
                 _is_object_vt(_hgraph.ts_value_vt(handle))):
             return True
-        if handle.kind == _tsw_kind() and port_tp is not None and port_tp.kind == _tsw_kind():
-            return True
+        if (handle.kind == _tsw_kind() and port_tp is not None and
+                _hgraph.value_ts(port_tp).kind == _tsw_kind()):
+            element, produced = (
+                _hgraph.ts(_hgraph.vt_element(_hgraph.ts_value_vt(window)))
+                for window in (handle, _hgraph.value_ts(port_tp)))
+            return binding_matches(_TsExpr(element, f"TS[{element!r}]"), produced, scope)
         if (handle.is_tsb and port_tp is not None and _hgraph.contains_ref(port_tp) and
                 _hgraph.value_ts(port_tp).is_tsb and
                 _hgraph.ts_field_types(_hgraph.value_ts(port_tp)) ==
@@ -140,7 +145,7 @@ def _union_member_shape(members, port_tp, scope):
     for handle in (port_tp, observed):
         if handle in concrete:
             return handle
-    # ``binding_matches`` accepts a window of any element type, so a member
+    # ``binding_matches`` accepts wider types than the port's own, so a member
     # with the port's own value type is asked before the others.
     value_type = _hgraph.ts_value_vt(observed)
     for member in sorted(members, key=lambda member: not (
