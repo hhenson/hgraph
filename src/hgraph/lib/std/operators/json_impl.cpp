@@ -705,10 +705,38 @@ namespace hgraph::stdlib
 {
     namespace json_ts_detail
     {
+        struct ParsedChange;
+
+        /** A message read against the output's shape and not applied yet. The
+            whole message is read first, so one that cannot be read to its end
+            leaves the output as it was. */
+        struct ParsedDelta
+        {
+            enum class Form : unsigned char
+            {
+                Current,  ///< ``value`` is what the output holds next
+                Delta,    ///< ``value`` is a canonical delta
+                Changes,  ///< ``changes``, one for each child or member named
+            };
+
+            Form                      form{Form::Changes};
+            Value                     value{};
+            std::vector<ParsedChange> changes{};
+        };
+
+        /** One entry of a dictionary, set or list message. */
+        struct ParsedChange
+        {
+            Value       key{};           ///< the TSD key or TSS member
+            bool        is_null{false};  ///< a TSD removal, or a TSL position that does not tick
+            bool        removes{false};  ///< a TSS member to remove
+            ParsedDelta delta{};         ///< the child's own change
+        };
+
         static void write_friendly(const TSInputView &, const TsJsonPlan &, std::string &);
-        static void read_friendly(const TSOutputView &, const TsJsonPlan &, json_fragment::Cursor &);
+        static ParsedDelta parse_friendly(const TsJsonPlan &, json_fragment::Cursor &);
         static void write_window_event(const TSInputView &, const TsJsonPlan &, std::string &);
-        static void read_window_event(const TSOutputView &, const TsJsonPlan &, json_fragment::Cursor &);
+        static ParsedDelta parse_window_event(const TsJsonPlan &, json_fragment::Cursor &);
 
         /** One node per TS-shape level: every converter the walkers need,
             resolved once at start (converter lookup takes the counted
@@ -717,7 +745,8 @@ namespace hgraph::stdlib
         struct TsJsonPlan
         {
             decltype(&write_friendly) write{write_friendly};
-            decltype(&read_friendly) read{read_friendly};
+            decltype(&parse_friendly) parse{parse_friendly};
+            const TSValueTypeMetaData *schema{nullptr};
             struct WindowRecord
             {
                 std::string marker;
@@ -807,6 +836,7 @@ namespace hgraph::stdlib
         static std::unique_ptr<TsJsonPlan> build_friendly_plan(const TSValueTypeMetaData *schema)
         {
             auto plan = std::make_unique<TsJsonPlan>();
+            plan->schema = schema;
             switch (schema->kind)
             {
                 case TSTypeKind::TSD: {
@@ -879,7 +909,7 @@ namespace hgraph::stdlib
                     std::move(key), bind_json_converter(scalar_descriptor<Int>::value_meta()));
                 plan->delta = bind_json_converter(schema->delta_value_schema);
                 plan->write = write_window_event;
-                plan->read = read_window_event;
+                plan->parse = parse_window_event;
             }
             return plan.release();
         }
@@ -992,198 +1022,211 @@ namespace hgraph::stdlib
                 [&](TSInputView leaf) { plan.value.write(leaf.value(), out); });
         }
 
-        static void read_friendly(const TSOutputView &out, const TsJsonPlan &plan,
-                           json_fragment::Cursor &cursor)
+        static ParsedDelta parse_dict(const TsJsonPlan &plan, json_fragment::Cursor &cursor)
         {
+            if (!json_fragment::consume(cursor, '{')) { json_fragment::fail(cursor, "expected '{' for a TSD"); }
+            ParsedDelta parsed;
+            if (json_fragment::consume(cursor, '}')) { return parsed; }
+            const bool string_key = plan.key_meta == scalar_descriptor<Str>::value_meta();
+            while (true)
+            {
+                const std::string key_text = json_fragment::parse_string(cursor);
+                ParsedChange      change{
+                         .key = string_key ? Value{Str{key_text}} : from_json_string(plan.key, key_text)};
+                if (!json_fragment::consume(cursor, ':'))
+                {
+                    json_fragment::fail(cursor, "expected ':' after a TSD key");
+                }
+                if (json_fragment::consume_null(cursor)) { change.is_null = true; }
+                else { change.delta = parse_friendly(*plan.children[0], cursor); }
+                parsed.changes.push_back(std::move(change));
+                if (json_fragment::consume(cursor, ',')) { continue; }
+                if (json_fragment::consume(cursor, '}')) { return parsed; }
+                json_fragment::fail(cursor, "expected ',' or '}' in a TSD object");
+            }
+        }
+
+        /** The members of an array whose ``[`` has been read. */
+        static void parse_members(const TsJsonPlan &plan, json_fragment::Cursor &cursor, bool removes,
+                                  std::vector<ParsedChange> &changes)
+        {
+            if (json_fragment::consume(cursor, ']')) { return; }
+            while (true)
+            {
+                changes.push_back(ParsedChange{.key     = json_fragment::parse_value(plan.element, cursor),
+                                               .removes = removes});
+                if (json_fragment::consume(cursor, ',')) { continue; }
+                if (json_fragment::consume(cursor, ']')) { return; }
+                json_fragment::fail(cursor, "expected ',' or ']' in a TSS array");
+            }
+        }
+
+        static ParsedDelta parse_set(const TsJsonPlan &plan, json_fragment::Cursor &cursor)
+        {
+            ParsedDelta parsed;
+            if (json_fragment::consume(cursor, '['))
+            {
+                // A bare array ADDS its members (release/0.5 parity): it is a
+                // delta, not a whole-set replace, so members absent from the
+                // payload are left alone. The explicit {"added": [...],
+                // "removed": [...]} form below is the only way to remove.
+                parse_members(plan, cursor, false, parsed.changes);
+                return parsed;
+            }
+            if (!json_fragment::consume(cursor, '{'))
+            {
+                json_fragment::fail(cursor, "expected '{' or '[' for a TSS");
+            }
+            if (json_fragment::consume(cursor, '}')) { return parsed; }
+            while (true)
+            {
+                const std::string part = json_fragment::parse_string(cursor);
+                if (!json_fragment::consume(cursor, ':') || !json_fragment::consume(cursor, '['))
+                {
+                    json_fragment::fail(cursor, "expected an added/removed array");
+                }
+                parse_members(plan, cursor, part != "added", parsed.changes);
+                if (json_fragment::consume(cursor, ',')) { continue; }
+                if (json_fragment::consume(cursor, '}')) { return parsed; }
+                json_fragment::fail(cursor, "expected ',' or '}' in a set delta");
+            }
+        }
+
+        static ParsedDelta parse_list(const TsJsonPlan &plan, json_fragment::Cursor &cursor)
+        {
+            const auto &schema = *plan.schema;
+            if (json_fragment::consume(cursor, '['))
+            {
+                // Element-wise, because a null means "this element does not
+                // tick" (release/0.5 parity). Parsing the array as one value
+                // cannot express that: the whole-array converter rejects null
+                // against a typed element.
+                ParsedDelta parsed;
+                if (json_fragment::consume(cursor, ']')) { return parsed; }
+                while (true)
+                {
+                    if (!schema.is_unbounded_tsl() && parsed.changes.size() >= schema.fixed_size())
+                    {
+                        json_fragment::fail(cursor, "too many elements for a TSL");
+                    }
+                    ParsedChange change;
+                    if (json_fragment::consume_null(cursor)) { change.is_null = true; }
+                    else { change.delta = parse_friendly(*plan.children[0], cursor); }
+                    parsed.changes.push_back(std::move(change));
+                    if (json_fragment::consume(cursor, ',')) { continue; }
+                    if (json_fragment::consume(cursor, ']')) { return parsed; }
+                    json_fragment::fail(cursor, "expected ',' or ']' in a TSL array");
+                }
+            }
+            auto probe      = cursor;
+            bool positional = false;
+            if (json_fragment::consume(probe, '{') && json_fragment::peek(probe) == '"') {
+                const auto key = json_fragment::parse_string(probe);
+                positional     = !key.empty() && key.front() >= '0' && key.front() <= '9';
+            }
+            const auto &current = positional ? plan.list_indices : plan.delta;
+            ParsedDelta parsed{.form = ParsedDelta::Form::Delta};
+            if (!plan.legacy_list) { parsed.value = json_fragment::parse_value(current, cursor); }
+            else
+            {
+                // Before RFC 0007 modified children carried bare arrivals.
+                // Stage 1/2 writers emitted canonical deltas in the same
+                // untagged list patch.
+                auto candidate = cursor;
+                try
+                {
+                    parsed.value = json_fragment::parse_value(current, candidate);
+                }
+                catch (const std::invalid_argument &)
+                {
+                    // Scalar arrivals can have a different JSON token type.
+                }
+                if (parsed.value.has_value() && has_window_event_fields(schema, parsed.value.view()))
+                {
+                    cursor = candidate;
+                }
+                else
+                {
+                    const auto &legacy = positional ? plan.legacy_list->indices : plan.legacy_list->patch;
+                    parsed.value       = json_fragment::parse_value(legacy, cursor);
+                }
+            }
+            validate_delta(schema, parsed.value.view());
+            return parsed;
+        }
+
+        static ParsedDelta parse_friendly(const TsJsonPlan &plan, json_fragment::Cursor &cursor)
+        {
+            switch (plan.schema->kind)
+            {
+                case TSTypeKind::TSD: return parse_dict(plan, cursor);
+                case TSTypeKind::TSS: return parse_set(plan, cursor);
+                case TSTypeKind::TSL: return parse_list(plan, cursor);
+                case TSTypeKind::TSW:
+                    // The old JSON writer emitted its held list on each recorded
+                    // tick. Bare scalar arrival records use prune-on-push.
+                    if (json_fragment::peek(cursor) != '[')
+                    {
+                        return {.form  = ParsedDelta::Form::Delta,
+                                .value = json_fragment::parse_value(plan.element, cursor)};
+                    }
+                    [[fallthrough]];
+                default:
+                    return {.form  = ParsedDelta::Form::Current,
+                            .value = json_fragment::parse_value(plan.value, cursor)};
+            }
+        }
+
+        static void apply_parsed(const TSOutputView &out, const ParsedDelta &parsed)
+        {
+            switch (parsed.form)
+            {
+                case ParsedDelta::Form::Current: apply_current_value(out, parsed.value.view()); return;
+                case ParsedDelta::Form::Delta: apply_delta(out, parsed.value.view()); return;
+                case ParsedDelta::Form::Changes: break;
+            }
             visit(
                 out,
                 [&](TSDOutputView dict) {
-                    if (!json_fragment::consume(cursor, '{'))
-                    {
-                        json_fragment::fail(cursor, "expected '{' for a TSD");
-                    }
                     auto mutation = dict.begin_mutation(dict.evaluation_time());
-                    if (json_fragment::consume(cursor, '}')) { return; }
-                    const bool string_key =
-                        plan.key_meta == scalar_descriptor<Str>::value_meta();
-                    while (true)
+                    for (const ParsedChange &change : parsed.changes)
                     {
-                        const std::string key_text = json_fragment::parse_string(cursor);
-                        const Value       key =
-                            string_key ? Value{Str{key_text}}
-                                       : from_json_string(plan.key, key_text);
-                        if (!json_fragment::consume(cursor, ':'))
+                        if (change.is_null)
                         {
-                            json_fragment::fail(cursor, "expected ':' after a TSD key");
+                            static_cast<void>(mutation.erase(change.key.view()));
+                            continue;
                         }
-                        if (json_fragment::consume_null(cursor)) { static_cast<void>(mutation.erase(key.view())); }
-                        else
-                        {
-                            auto element = mutation.at(key.view());
-                            read_friendly(
-                                TSOutputView{dict.base().output(), element, dict.evaluation_time()},
-                                *plan.children[0], cursor);
-                        }
-                        if (json_fragment::consume(cursor, ',')) { continue; }
-                        if (json_fragment::consume(cursor, '}')) { break; }
-                        json_fragment::fail(cursor, "expected ',' or '}' in a TSD object");
+                        auto element = mutation.at(change.key.view());
+                        apply_parsed(TSOutputView{dict.base().output(), element, dict.evaluation_time()},
+                                     change.delta);
                     }
                 },
                 [&](TSSOutputView set) {
-                    if (json_fragment::peek(cursor) == '[')
+                    auto mutation = set.begin_mutation(set.evaluation_time());
+                    for (const ParsedChange &change : parsed.changes)
                     {
-                        // A bare array ADDS its members (release/0.5 parity):
-                        // it is a delta, not a whole-set replace, so members
-                        // absent from the payload are left alone. The explicit
-                        // {"added": [...], "removed": [...]} form below is the
-                        // only way to remove.
-                        static_cast<void>(json_fragment::consume(cursor, '['));
-                        auto additions = set.begin_mutation(set.evaluation_time());
-                        if (json_fragment::consume(cursor, ']')) { return; }
-                        while (true)
-                        {
-                            const Value value =
-                                json_fragment::parse_value(plan.element, cursor);
-                            static_cast<void>(additions.add(value.view()));
-                            if (json_fragment::consume(cursor, ',')) { continue; }
-                            if (json_fragment::consume(cursor, ']')) { break; }
-                            json_fragment::fail(cursor, "expected ',' or ']' in a TSS array");
-                        }
-                        return;
-                    }
-                    if (!json_fragment::consume(cursor, '{'))
-                    {
-                        json_fragment::fail(cursor, "expected '{' or '[' for a TSS");
-                    }
-                    auto        mutation = set.begin_mutation(set.evaluation_time());
-                    const auto &element  = plan.element;
-                    if (json_fragment::consume(cursor, '}')) { return; }
-                    while (true)
-                    {
-                        const std::string part = json_fragment::parse_string(cursor);
-                        if (!json_fragment::consume(cursor, ':') || !json_fragment::consume(cursor, '['))
-                        {
-                            json_fragment::fail(cursor, "expected an added/removed array");
-                        }
-                        if (!json_fragment::consume(cursor, ']'))
-                        {
-                            while (true)
-                            {
-                                const Value value = json_fragment::parse_value(element, cursor);
-                                if (part == "added") { static_cast<void>(mutation.add(value.view())); }
-                                else { static_cast<void>(mutation.remove(value.view())); }
-                                if (json_fragment::consume(cursor, ',')) { continue; }
-                                if (json_fragment::consume(cursor, ']')) { break; }
-                                json_fragment::fail(cursor, "expected ',' or ']' in a set delta");
-                            }
-                        }
-                        if (json_fragment::consume(cursor, ',')) { continue; }
-                        if (json_fragment::consume(cursor, '}')) { break; }
-                        json_fragment::fail(cursor, "expected ',' or '}' in a set delta");
+                        if (change.removes) { static_cast<void>(mutation.remove(change.key.view())); }
+                        else { static_cast<void>(mutation.add(change.key.view())); }
                     }
                 },
                 [&](TSLOutputView list) {
-                    const bool dynamic =
-                        list.schema() != nullptr && list.schema()->is_unbounded_tsl();
-                    if (json_fragment::peek(cursor) == '[')
+                    const bool        dynamic = list.schema()->is_unbounded_tsl();
+                    const std::size_t count   = parsed.changes.size();
+                    for (std::size_t index = 0; index < count; ++index)
                     {
-                        // Element-wise, because a null means "this element does
-                        // not tick" (release/0.5 parity). Parsing the array as
-                        // one value cannot express that: the whole-array
-                        // converter rejects null against a typed element.
-                        static_cast<void>(json_fragment::consume(cursor, '['));
-                        if (json_fragment::consume(cursor, ']'))
-                        {
-                            // The array IS a dynamic list, so an empty one
-                            // empties it (RFC 0031).
-                            if (dynamic) { list.resize(0); }
-                            return;
-                        }
-                        std::size_t count = 0;
-                        for (std::size_t index = 0;; ++index)
-                        {
-                            if (!dynamic && index >= list.size())
-                            {
-                                json_fragment::fail(cursor, "too many elements for a TSL");
-                            }
-                            if (!json_fragment::consume_null(cursor))
-                            {
-                                read_friendly(list.at(index), *plan.children[0], cursor);
-                            }
-                            else if (dynamic && index >= list.size())
-                            {
-                                // A trailing null still declares the position.
-                                list.resize(index + 1);
-                            }
-                            count = index + 1;
-                            if (json_fragment::consume(cursor, ',')) { continue; }
-                            if (json_fragment::consume(cursor, ']')) { break; }
-                            json_fragment::fail(cursor, "expected ',' or ']' in a TSL array");
-                        }
-                        // The array's length sets a dynamic list's length, so a
-                        // shorter array truncates it.
-                        if (dynamic && count < list.size()) { list.resize(count); }
-                        return;
+                        const ParsedChange &change = parsed.changes[index];
+                        if (!change.is_null) { apply_parsed(list.at(index), change.delta); }
+                        // A trailing null still declares the position.
+                        else if (dynamic && index >= list.size()) { list.resize(index + 1); }
                     }
-                    auto probe      = cursor;
-                    bool positional = false;
-                    if (json_fragment::consume(probe, '{') && json_fragment::peek(probe) == '"') {
-                        const auto key = json_fragment::parse_string(probe);
-                        positional     = !key.empty() && key.front() >= '0' && key.front() <= '9';
-                    }
-                    const auto &current = positional ? plan.list_indices : plan.delta;
-                    Value parsed;
-                    if (!plan.legacy_list)
-                    {
-                        parsed = json_fragment::parse_value(current, cursor);
-                    }
-                    else
-                    {
-                        // Before RFC 0007 modified children carried bare
-                        // arrivals. Stage 1/2 writers emitted canonical deltas
-                        // in the same untagged list patch. Decode fully before
-                        // applying anything to the output.
-                        auto candidate = cursor;
-                        try
-                        {
-                            parsed = json_fragment::parse_value(current, candidate);
-                        }
-                        catch (const std::invalid_argument &)
-                        {
-                            // Scalar arrivals can have a different JSON token type.
-                        }
-                        if (parsed.has_value() && has_window_event_fields(*list.schema(), parsed.view()))
-                        {
-                            cursor = candidate;
-                        }
-                        else
-                        {
-                            const auto &legacy = positional ? plan.legacy_list->indices : plan.legacy_list->patch;
-                            parsed = json_fragment::parse_value(legacy, cursor);
-                        }
-                    }
-                    apply_delta(list.base(), parsed.view());
+                    // The array IS a dynamic list, so its length sets the
+                    // list's: a shorter array truncates it, an empty one
+                    // empties it (RFC 0031).
+                    if (dynamic && (count == 0 || count < list.size())) { list.resize(count); }
                 },
-                [&](TSWOutputView window) {
-                    // The old JSON writer emitted its held list on each recorded
-                    // tick. Bare scalar arrival records use prune-on-push.
-                    if (json_fragment::peek(cursor) == '[')
-                    {
-                        const Value held = json_fragment::parse_value(plan.value, cursor);
-                        apply_current_value(window.base(), held.view());
-                    }
-                    else
-                    {
-                        const Value arrival = json_fragment::parse_value(plan.element, cursor);
-                        apply_delta(window.base(), arrival.view());
-                    }
-                },
-                [&](TSOutputView leaf) {
-                    const Value parsed = json_fragment::parse_value(
-                        plan.value, cursor);
-                    apply_current_value(leaf, parsed.view());
-                });
+                [&](TSOutputView) { throw std::logic_error("from_json: this output has no named children"); });
         }
+
         static void write_window_event(const TSInputView &ts, const TsJsonPlan &plan, std::string &out)
         {
             out += fmt::format("{{\"{}\": 1, \"event\": ", plan.window_record->marker);
@@ -1192,7 +1235,7 @@ namespace hgraph::stdlib
             out += '}';
         }
 
-        static void read_window_event(const TSOutputView &out, const TsJsonPlan &plan, json_fragment::Cursor &cursor)
+        static ParsedDelta parse_window_event(const TsJsonPlan &plan, json_fragment::Cursor &cursor)
         {
             // An untagged dictionary or window element can have a numeric key
             // named "$hgraph.window". Only the marker and an event form a record.
@@ -1237,12 +1280,12 @@ namespace hgraph::stdlib
                         json_fragment::fail(scan, "trailing window recording data");
                     }
                     if (!decoded.has_value()) { decode_event(*event); }
-                    apply_delta(out, decoded.view());
+                    validate_delta(*plan.schema, decoded.view());
                     cursor = scan;
-                    return;
+                    return {.form = ParsedDelta::Form::Delta, .value = std::move(decoded)};
                 }
             }
-            read_friendly(out, plan, cursor);
+            return parse_friendly(plan, cursor);
         }
 
         void write_ts_delta(const TSInputView &ts, const TsJsonPlan &plan, std::string &out)
@@ -1252,7 +1295,7 @@ namespace hgraph::stdlib
 
         void apply_ts_json(const TSOutputView &out, const TsJsonPlan &plan, json_fragment::Cursor &cursor)
         {
-            plan.read(out, plan, cursor);
+            apply_parsed(out, plan.parse(plan, cursor));
         }
     }  // namespace json_ts_detail
 
