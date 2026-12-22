@@ -555,6 +555,33 @@ struct MapInMeshF {
   }
 };
 
+struct WallClockProbe {
+  static inline std::vector<std::chrono::steady_clock::time_point> ticks{};
+};
+
+// Passes its input on, and records when it starts and when it is done.
+template <typename Schema> struct ProbedPassThrough {
+  static constexpr auto name = "mesh_probed_pass_through";
+  static void eval(In<"value", Schema> value, Out<Schema> out) {
+    WallClockProbe::ticks.push_back(std::chrono::steady_clock::now());
+    apply_delta(out.base(), value.delta_value());
+    WallClockProbe::ticks.push_back(std::chrono::steady_clock::now());
+  }
+};
+
+struct KeyedMapInMeshG {
+  static constexpr auto name = "mesh_keyed_map_in_g";
+  static Port<TSD<Int, TS<Int>>>
+  compose(Wiring &w, Port<TSD<Int, TS<Int>>> base,
+          Port<TSD<Int, TSD<Str, TS<Int>>>> group, Port<TSS<Int>> keys) {
+    auto probed = wire<ProbedPassThrough<TSD<Int, TSD<Str, TS<Int>>>>>(w, group);
+    auto result = wire<stdlib::mesh_>(w, fn<MapInMeshF>(), base, probed,
+                                      arg<"__keys__">(keys))
+                      .as<TSD<Int, TS<Int>>>();
+    return wire<ProbedPassThrough<TSD<Int, TS<Int>>>>(w, result);
+  }
+};
+
 // A cross-instance chain: instance ``key`` depends on instance ``link`` (the
 // per-key value of the multiplexed ``link`` TSD) and returns ``key +
 // result(link)``. Keys with no link entry have an invalid ``link`` element, so
@@ -639,6 +666,50 @@ template <typename Child> struct KeyedG {
                                          Port<TSS<Int>> keys) {
     return wire<stdlib::mesh_>(w, fn<Child>(), val, link, arg<"__keys__">(keys))
         .template as<TSD<Int, TS<Int>>>();
+  }
+};
+
+// Instance 0 counts the keys of the mesh; every other one adds up two peers.
+struct KeyCountG {
+  static constexpr auto name = "mesh_key_count_g";
+  static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>, Port<TS<Int>>) {
+    return wire<stdlib::len_>(w, stdlib::mesh_keys_ref<Int>(w)).as<TS<Int>>();
+  }
+};
+struct AddTwoPeersG {
+  static constexpr auto name = "mesh_add_two_peers_g";
+  static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> link1,
+                               Port<TS<Int>> link2) {
+    using namespace hgraph::stdlib::syntax;
+    auto zero = wire<stdlib::const_, TS<Int>>(w, Int{0});
+    auto first = wire<stdlib::default_>(w, stdlib::mesh_ref<TS<Int>>(w, link1), zero)
+                     .as<TS<Int>>();
+    auto second = wire<stdlib::default_>(w, stdlib::mesh_ref<TS<Int>>(w, link2), zero)
+                      .as<TS<Int>>();
+    return (first + second).as<TS<Int>>();
+  }
+};
+struct KeyCountOrPeersFn {
+  static constexpr auto name = "mesh_key_count_or_peers_fn";
+  static Port<TS<Int>> compose(Wiring &w, NamedPort<"key", TS<Int>> key,
+                               Port<TS<Int>> link1, Port<TS<Int>> link2) {
+    return wire<stdlib::switch_>(
+               w, key,
+               stdlib::switch_cases({{Value{Int{0}}, fn<KeyCountG>()}},
+                                    fn<AddTwoPeersG>()),
+               link1, link2)
+        .as<TS<Int>>();
+  }
+};
+struct KeyCountOrPeersG {
+  static constexpr auto name = "mesh_key_count_or_peers_g";
+  static Port<TSD<Int, TS<Int>>> compose(Wiring &w,
+                                         Port<TSD<Int, TS<Int>>> link1,
+                                         Port<TSD<Int, TS<Int>>> link2,
+                                         Port<TSS<Int>> keys) {
+    return wire<stdlib::mesh_>(w, fn<KeyCountOrPeersFn>(), link1, link2,
+                               arg<"__keys__">(keys))
+        .as<TSD<Int, TS<Int>>>();
   }
 };
 
@@ -1523,6 +1594,25 @@ TEST_CASE("mesh_: retargeting onto an instance whose own dependency is "
   }
 }
 
+TEST_CASE("mesh_: a reader waits again for a dependency that becomes due after "
+          "it was found idle",
+          "[hgraph#2372]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+
+  // Instance 0 counts the mesh's keys. In cycle 2 instance 1 first finds 0
+  // idle, then creates 5 on demand, which makes 0 due. It must read the new
+  // count when it resumes.
+  CHECK_OUTPUT(
+      (eval_node<KeyCountOrPeersG>(
+          values<Value>(dict_delta<Int, TS<Int>>({{1, 0}}), none),
+          values<Value>(dict_delta<Int, TS<Int>>({}),
+                        dict_delta<Int, TS<Int>>({{1, 5}})),
+          values<Value>(set_delta<Int>({0, 1}, {}), none))),
+      values<Value>(dict_delta<Int, TS<Int>>({{0, 2}, {1, 2}}),
+                    dict_delta<Int, TS<Int>>({{0, 3}, {1, 3}, {5, 0}})));
+}
+
 TEST_CASE("mesh_: retargeting onto an existing quiescent instance settles "
           "without a pause loop") {
   using namespace hgraph;
@@ -1778,5 +1868,90 @@ TEST_CASE("mesh_: a chain created and removed from its top scales linearly",
     std::cout << "mesh_chain_create_and_remove depth=" << depth
               << " run_ms=" << elapsed_ms << " us_per_instance="
               << elapsed_ms * 1000.0 / static_cast<double>(depth) << '\n';
+  }
+}
+
+// One instance reads ``width`` others; what it reads, or who reads it, changes
+// in cycle 2. The instances it reads are idle in that cycle, and each is
+// offered only because the reader waits for it, so the reader is woken once per
+// dependency. Rechecking all of them on every wake cost the square of the
+// width. ``us_per_dependency`` is the cost of cycle 2 alone.
+TEST_CASE("mesh_: an instance that reads many others settles in linear time",
+          "[.][mesh-scaling]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+  using Group = TSD<Str, TS<Int>>;
+
+  const auto group_of = [](Int first, Int count, Int removed) {
+    MapBuilder modified{TypeRegistry::instance().scalar_type<Str>(),
+                        TypeRegistry::instance().scalar_type<Int>()};
+    for (Int key = first; key < first + count; ++key) {
+      modified.set_item(Str{std::to_string(key)}, key);
+    }
+    const auto empty_delta = dict_delta<Str, TS<Int>>({});
+    SetBuilder gone{TypeRegistry::instance().scalar_type<Str>()};
+    for (Int key = 1; key <= removed; ++key) { gone.insert(Str{std::to_string(key)}); }
+    BundleBuilder delta{ValuePlanFactory::instance().type_for(empty_delta.schema())};
+    delta.set("removed", gone.build());
+    delta.set("modified", modified.build());
+    return delta.build();
+  };
+
+  const Int reader = -1, wide = -2;
+  const auto run = [&](std::string_view shape, bool leaves_exist, auto cycle1, auto cycle2) {
+    for (const Int width : {Int{250}, Int{500}, Int{1000}, Int{2000}}) {
+      std::vector<Int> requested{reader, wide};
+      if (leaves_exist) {
+        for (Int key = 1; key <= 2 * width; ++key) { requested.push_back(key); }
+      }
+      SetBuilder added{TypeRegistry::instance().scalar_type<Int>()};
+      for (const Int key : requested) { added.insert(key); }
+      const auto empty_keys = set_delta<Int>({}, {});
+      BundleBuilder keys{ValuePlanFactory::instance().type_for(empty_keys.schema())};
+      keys.set("removed", Value{empty_keys.as_bundle().at("removed")});
+      keys.set("added", added.build());
+      const Value key_delta = keys.build();
+
+      WallClockProbe::ticks.clear();
+      const auto result = eval_node<KeyedMapInMeshG>(
+          values<Value>(dict_delta<Int, TS<Int>>({{reader, 1}, {wide, 1}}), none),
+          values<Value>(cycle1(width), cycle2(width)),
+          values<Value>(key_delta, none));
+      REQUIRE(result.size() == 2);
+      REQUIRE(result[1].has_value());
+      // Two for the group before the mesh and two for its result after it, in
+      // each cycle.
+      const auto &ticks = WallClockProbe::ticks;
+      REQUIRE(ticks.size() == 8);
+      std::cout << "mesh_wide shape=" << shape << " width=" << width
+                << " us_per_dependency="
+                << std::chrono::duration<double, std::micro>(ticks[6] - ticks[5]).count() /
+                       static_cast<double>(width)
+                << '\n';
+    }
+  };
+
+  const auto one = [&](Int key, Value group) {
+    return dict_delta<Int, Group>({{key, std::move(group)}});
+  };
+  SECTION("another instance moves onto it") {
+    run("reader_moves", true,
+        [&](Int width) { return one(wide, group_of(1, width, 0)); },
+        [&](Int) { return one(reader, dict_delta<Str, TS<Int>>({{"p"s, wide}})); });
+  }
+  SECTION("it starts to read them") {
+    run("reads_existing", true,
+        [&](Int) { return one(wide, group_of(1, 1, 0)); },
+        [&](Int width) { return one(wide, group_of(2, width, 0)); });
+  }
+  SECTION("it replaces all of them") {
+    run("replaces", true,
+        [&](Int width) { return one(wide, group_of(1, width, 0)); },
+        [&](Int width) { return one(wide, group_of(width + 1, width, width)); });
+  }
+  SECTION("it creates them on demand") {
+    run("creates", false,
+        [&](Int) { return one(wide, group_of(1, 1, 0)); },
+        [&](Int width) { return one(wide, group_of(2, width, 0)); });
   }
 }

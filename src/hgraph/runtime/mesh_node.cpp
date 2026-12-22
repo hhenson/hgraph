@@ -103,6 +103,32 @@ struct MeshEntry {
   std::vector<std::size_t> waiters{};            // instances parked on this one
 };
 
+// The instances one requester reads, and how many of them it need not check
+// again in this cycle. A requester is offered again each time an instance it
+// waits for resolves; checking all it reads every time cost the square of their
+// number.
+struct MeshDependencies {
+  ValueSet keys{};
+  // The first ``resolved_count`` keys were found resolved at ``resolved_time``.
+  // It holds while no resolved instance has become due again since, which
+  // ``resolved_epoch`` records (see MeshNodeStorage::resolution_epoch).
+  std::size_t resolved_count{0};
+  DateTime resolved_time{MIN_DT};
+  std::uint64_t resolved_epoch{0};
+
+  void erase(const Value &key) {
+    const auto it = keys.find(key);
+    if (it == keys.end()) { return; }
+    const auto index = static_cast<std::size_t>(it - keys.begin());
+    keys.erase(it);
+    // The last key took the erased one's place. It was resolved only if every
+    // key was.
+    if (index < resolved_count) {
+      resolved_count = resolved_count > keys.size() ? keys.size() : index;
+    }
+  }
+};
+
 struct MeshNodeStorage final : SlotObserver {
   struct RequestedKeysObserver final : SlotObserver {
     explicit RequestedKeysObserver(MeshNodeStorage &owner_) noexcept
@@ -155,12 +181,15 @@ struct MeshNodeStorage final : SlotObserver {
   // removing an instance visits its own edges rather than every dependency in
   // the mesh. The two maps change together, and only through add_edge,
   // remove_edge and remove_requester_edges.
-  ankerl::unordered_dense::map<Value, ValueSet, ValueHash, ValueEqual>
+  ankerl::unordered_dense::map<Value, MeshDependencies, ValueHash, ValueEqual>
       dependencies{};
+  // Advances when an instance found quiescent becomes due again, which makes
+  // every recorded ``MeshDependencies::resolved_count`` out of date.
+  std::uint64_t resolution_epoch{0};
 
   void add_edge(const Value &depends_on, const Value &requester) {
     dependents[depends_on].insert(requester);
-    dependencies[requester].insert(depends_on);
+    dependencies[requester].keys.insert(depends_on);
   }
 
   /** True when ``depends_on`` lost its last dependent and left the map. */
@@ -170,7 +199,7 @@ struct MeshNodeStorage final : SlotObserver {
     it->second.erase(value_impl::graph_local_value(requester));
     if (auto forward = dependencies.find(requester); forward != dependencies.end()) {
       forward->second.erase(value_impl::graph_local_value(depends_on));
-      if (forward->second.empty()) { dependencies.erase(forward); }
+      if (forward->second.keys.empty()) { dependencies.erase(forward); }
     }
     if (!it->second.empty()) { return false; }
     dependents.erase(it);
@@ -231,6 +260,11 @@ struct MeshNodeStorage final : SlotObserver {
       // them directly avoids two heap operations per child on broadcast
       // ticks while future deadlines still use the priority queue.
       evaluation_candidates.set(schedule.slot);
+      if (MeshEntry *entry = entries.entry_at(schedule.slot);
+          entry != nullptr && entry->quiescent_time != MIN_DT) {
+        entry->quiescent_time = MIN_DT;
+        ++resolution_epoch;
+      }
       return;
     }
     push_child_schedule(MeshChildSchedule{when, schedule.slot, false});
@@ -624,7 +658,7 @@ void materialize_mesh_evaluation_order(MeshNodeStorage &storage) {
     if (dependencies == storage.dependencies.end()) {
       continue;
     }
-    for (const Value &dependency : dependencies->second) {
+    for (const Value &dependency : dependencies->second.keys) {
       include_slot(storage.find_slot(dependency.view()));
     }
   }
@@ -809,14 +843,26 @@ void park_on_dependency(MeshNodeStorage &storage, MeshEntry &requester,
 
 /** Return a recorded dependency which is not yet resolved in this cycle. */
 [[nodiscard]] std::size_t dependency_to_await(
-    const MeshNodeStorage &storage, const MeshEntry &requester,
+    MeshNodeStorage &storage, const MeshEntry &requester,
     DateTime evaluation_time) {
-  const auto dependencies = storage.dependencies.find(requester.key);
-  if (dependencies == storage.dependencies.end()) {
+  const auto recorded = storage.dependencies.find(requester.key);
+  if (recorded == storage.dependencies.end()) {
     return KeySlotStore::npos;
   }
 
-  for (const Value &dependency_key : dependencies->second) {
+  MeshDependencies &dependencies = recorded->second;
+  if (dependencies.resolved_time != evaluation_time ||
+      dependencies.resolved_epoch != storage.resolution_epoch) {
+    dependencies.resolved_time = evaluation_time;
+    dependencies.resolved_epoch = storage.resolution_epoch;
+    dependencies.resolved_count = 0;
+  }
+  // Keys are held in insertion order and a new one goes last, so this resumes
+  // where the previous check stopped.
+  for (; dependencies.resolved_count < dependencies.keys.size();
+       ++dependencies.resolved_count) {
+    const Value &dependency_key =
+        dependencies.keys.values()[dependencies.resolved_count];
     const std::size_t slot = storage.find_slot(dependency_key.view());
     if (slot == KeySlotStore::npos) {
       throw std::logic_error("mesh_ dependency has no live instance");
@@ -845,7 +891,7 @@ void remove_requester_edges(MeshNodeStorage &storage,
                             const ValueView &requester) {
   auto forward = storage.dependencies.find(requester);
   if (forward == storage.dependencies.end()) { return; }
-  const ValueSet depends_on = std::move(forward->second);
+  const ValueSet depends_on = std::move(forward->second.keys);
   storage.dependencies.erase(forward);
   const Value local_requester = value_impl::graph_local_value(requester);
   for (const Value &dependency : depends_on) {

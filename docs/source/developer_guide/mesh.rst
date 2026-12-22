@@ -374,6 +374,14 @@ multi-cycle-settle ordering:
     non-negative, as the checkpoint image requires, and the cascade remains for
     the real case of an existing dependency ranked at or above its requester.
 
+  A requester is offered again each time something it waits for resolves, so an
+  instance that reads N others can be woken N times. ``MeshDependencies`` keeps
+  its keys in insertion order with a count of the leading ones already found
+  resolved in this cycle, and each check resumes there. Checking all of them on
+  every wake was quadratic in N. A resolved instance can become due again in the
+  same cycle, for example when it reads the mesh's key set and another instance
+  is created. ``resolution_epoch`` then advances and the next check starts over.
+
   An instance still parked when the loop runs dry is waiting for a dependency
   that never settled; that raises the same ``mesh_ failed to settle within the
   cycle`` error the pass guard reports. The forward edges (requester → its
@@ -383,7 +391,7 @@ multi-cycle-settle ordering:
 
   ``tests/cpp/test_mesh.cpp`` ``[mesh-scaling]`` creates a chain on demand from
   its top: 1,000 deep went from 277 ms to 7.9 ms, flat at about 8 µs per
-  instance.
+  instance. The same tag covers one instance that reads up to 2,000 others.
 - **Wiring**: the ``mesh_`` operator (``wire_mesh``, peer instantiation = ``map_``),
   the wiring-time **mesh-context stack** (pushed around the child compile), and
   ``mesh_(func)[k]`` access via ``mesh_ref<OUT>(w, key)`` (resolves the scope, wires a
