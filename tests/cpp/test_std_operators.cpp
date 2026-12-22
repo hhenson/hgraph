@@ -2117,6 +2117,17 @@ namespace
         }
     };
 
+    // The first source goes away while ``condition`` is false.
+    struct MergeRoutedSetGraph
+    {
+        static constexpr auto name = "merge_routed_set_graph";
+
+        static Port<TSS<Int>> compose(Wiring &w, Port<IntTsd> tsd, Port<TS<Bool>> condition, Port<TSS<Int>> other)
+        {
+            return wire<stdlib::merge>(w, wire<IfTrueTsdKeySetGraph>(w, tsd, condition), other).as<TSS<Int>>();
+        }
+    };
+
     struct CreateInvalidTsdChild
     {
         static constexpr auto name = "create_invalid_tsd_child";
@@ -5755,6 +5766,63 @@ TEST_CASE("std operators: merge selects each bundle field and list position on i
                      values<Value>(list_delta<TS<Int>>({1, 2}), list_delta<TS<Int>>({{0, 3}})),
                      values<Value>(list_delta<TS<Int>>({10, 20}), list_delta<TS<Int>>({{1, 21}})))),
                  values<Value>(list_delta<TS<Int>>({1, 2}), list_delta<TS<Int>>({3, 21})));
+}
+
+// Sets merge to their union. Publishing the set of the source that ticked last
+// lost the members the other sources still held (issue #2449).
+TEST_CASE("std operators: merge publishes the union of its set sources")
+{
+    stdlib::register_standard_operators();
+    using Set      = TSS<Int>;
+    const auto set = [](std::vector<Int> added, std::vector<Int> removed = {}) {
+        return set_delta<Int>(std::move(added), std::move(removed));
+    };
+
+    // Both hold 1: it leaves with its last holder.
+    CHECK_OUTPUT((eval_node<stdlib::merge, Set, Set>(values<Value>(set({1, 2}), set({}, {1}), none),
+                                                     values<Value>(set({1, 3}), none, set({}, {1})))),
+                 values<Value>(set({1, 2, 3}), none, set({}, {1})));
+    // Both change in one cycle; then 1 moves from one source to the other.
+    CHECK_OUTPUT((eval_node<stdlib::merge, Set, Set>(values<Value>(set({1}), set({2}), set({}, {1})),
+                                                     values<Value>(set({5}), set({6}), set({1})))),
+                 values<Value>(set({1, 5}), set({2, 6}), none));
+    // A source that becomes valid late, with a shared member and with none.
+    CHECK_OUTPUT((eval_node<stdlib::merge, Set, Set>(values<Value>(set({1, 2}), none, none),
+                                                     values<Value>(none, set({2, 3}), set({}, {2})))),
+                 values<Value>(set({1, 2}), set({3}), none));
+    CHECK_OUTPUT((eval_node<stdlib::merge, Set, Set>(values<Value>(set({1}), none), values<Value>(none, set({})))),
+                 values<Value>(set({1}), none));
+    // Three sources that all change in one cycle.
+    CHECK_OUTPUT((eval_node<stdlib::merge, Set, Set, Set>(values<Value>(set({1}), set({2}, {1})),
+                                                          values<Value>(set({1}), set({3})),
+                                                          values<Value>(set({4}), set({1}, {4})))),
+                 values<Value>(set({1, 4}), set({2, 3}, {4})));
+
+    // A source that goes away takes only the members no other source holds.
+    // When it was the only valid one the output is empty, not invalid.
+    const auto keys  = values<Value>(dict_delta<Int, TS<Int>>({{1, 1}, {2, 2}}), none, none);
+    const auto route = values<Bool>(true, false, true);
+    CHECK_OUTPUT(eval_node<MergeRoutedSetGraph>(keys, route, values<Value>(set({2, 3}), none, none)),
+                 values<Value>(set({1, 2, 3}), set({}, {1}), set({1})));
+    CHECK_OUTPUT(eval_node<MergeRoutedSetGraph>(keys, route, values<Value>(none, none, none)),
+                 values<Value>(set({1, 2}), set({}, {1, 2}), set({1, 2})));
+
+    // Under a key; the last cycle removes one source's key.
+    using Dict     = TSD<Str, Set>;
+    const auto key = [](Value inner) { return dict_delta<Str, Set>({{Str{"p"}, std::move(inner)}}); };
+    CHECK_OUTPUT((eval_node<stdlib::merge, Dict, Dict>(
+                     values<Value>(key(set({1, 2})), key(set({}, {1})), dict_delta<Str, Set>({}, {Str{"p"}})),
+                     values<Value>(key(set({1, 3})), none, none))),
+                 values<Value>(key(set({1, 2, 3})), none, key(set({}, {2}))));
+
+    // In a bundle field.
+    using Bundle = UnNamedTSB<Field<"m", Set>, Field<"a", TS<Int>>>;
+    CHECK_OUTPUT((eval_node<stdlib::merge, Bundle, Bundle>(
+                     values<Value>(tsb_delta<Bundle>(Value{set({1})}, 1), tsb_delta<Bundle>(std::nullopt, 2), none),
+                     values<Value>(tsb_delta<Bundle>(Value{set({5})}, std::nullopt), none,
+                                   tsb_delta<Bundle>(Value{set({6})}, std::nullopt)))),
+                 values<Value>(tsb_delta<Bundle>(Value{set({1, 5})}, 1), tsb_delta<Bundle>(std::nullopt, 2),
+                               tsb_delta<Bundle>(Value{set({6})}, std::nullopt)));
 }
 
 TEST_CASE("std operators: fixed TSL REF composition flips through an empty reference")

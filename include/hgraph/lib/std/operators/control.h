@@ -37,6 +37,9 @@ namespace hgraph::stdlib
         dictionaries, distinct keys from all ticking inputs are combined; the leftmost
         input wins a same-key conflict.
         Bundles select per field and fixed lists per position in the same way.
+        Sets publish the union of the inputs instead: a member leaves when no input
+        holds it, and the set is empty, not invalid, when the last valid input goes
+        away. To switch between sets, select one with ``switch_`` or ``if_then_else``.
         When a source disappears without another valid source ticking, select the
         most recently modified original source still valid, breaking ties by input
         order. An equal fallback value does not tick; explicit equal writes do.

@@ -37,6 +37,9 @@ from hgraph import (
     TimeSeriesReference,
     CompoundScalar, DEFAULT,
     SIGNAL,
+    TSS,
+    Removed,
+    convert,
     stop_engine,
 )
 from hgraph.test import eval_node
@@ -291,6 +294,64 @@ def test_merge_does_not_reemit_when_a_removal_leaves_the_value_unchanged():
         [{"a": 1, "b": 2}, None, {"a": REMOVE, "b": REMOVE}],
         [{"a": 1, "b": 20}, None, None],
     ) == [{"a": 1, "b": 2}, None, {"b": 20}]
+
+
+@compute_node
+def _members(s: TSS[int]) -> TS[tuple[int, ...]]:
+    return tuple(sorted(s.value))
+
+
+@pytest.mark.parametrize(
+    ["x", "y", "expected"],
+    [
+        # Both hold 1: it leaves with its last holder.
+        [[{1, 2}, {Removed(1)}, None], [{1, 3}, None, {Removed(1)}], [(1, 2, 3), None, (2, 3)]],
+        [[{1}, {2}], [{5}, {6}], [(1, 5), (1, 2, 5, 6)]],
+        # 1 moves from one source to the other in one cycle.
+        [[{1}, {Removed(1)}], [{5}, {1}], [(1, 5), None]],
+        # y becomes valid late.
+        [[{1, 2}, None, None], [None, {2, 3}, {Removed(2)}], [(1, 2), (1, 2, 3), None]],
+        [[{1}, None], [None, set()], [(1,), None]],
+    ],
+)
+def test_merge_sets_publishes_the_union(x, y, expected):
+    """A member leaves only when no source holds it, as released 0.5.42 (issue #2449)."""
+
+    @graph
+    def g(x: TSS[int], y: TSS[int]) -> TS[tuple[int, ...]]:
+        return _members(merge(x, y))
+
+    assert eval_node(g, x, y) == expected
+
+
+def test_merge_sets_is_empty_when_the_only_valid_source_goes_away():
+    @graph
+    def g(on: TS[bool], x: TSS[int], y: TSS[int]) -> TS[tuple[int, ...]]:
+        source = switch_(on, {True: lambda s: s, False: lambda s: nothing(TSS[int])}, x)
+        return _members(merge(source, y))
+
+    assert eval_node(g, [True, False], [{1, 2}, None], [None, None]) == [(1, 2), ()]
+
+
+def test_switching_between_sets_without_merge():
+    """The two replacements the 0.9.38 release notes give for a graph that used
+    ``merge`` to switch from one set to another (issue #2449)."""
+
+    @graph
+    def selected(use_backup: TS[bool], primary: TSS[int], backup: TSS[int]) -> TS[tuple[int, ...]]:
+        return _members(if_then_else(use_backup, backup, primary))
+
+    @graph
+    def latest(primary: TSS[int], backup: TSS[int]) -> TS[tuple[int, ...]]:
+        whole_set = merge(convert[TS[frozenset[int]]](primary), convert[TS[frozenset[int]]](backup))
+        return _members(convert[TSS[int]](whole_set))
+
+    primary = [{1, 2}, None, {Removed(1)}, None, {5}]
+    backup = [None, {3}, None, {4}, None]
+    assert eval_node(selected, [False, True, None, None, False], primary, backup) == [
+        (1, 2), (3,), None, (3, 4), (2, 5),
+    ]
+    assert eval_node(latest, primary, backup) == [(1, 2), (3,), (2,), (3, 4), (2, 5)]
 
 
 def test_merge_compound_scalars():

@@ -471,7 +471,7 @@ Flow control
      - Forwards the first input to tick in input order; if the selected input
        invalidates, falls back to the most recent still-valid input.
        Dictionaries apply this per key, bundles per field and fixed lists per
-       position.
+       position. Sets publish the union of the inputs.
    * - ``all_``
      - variadic ``*args: TS<Bool>``; ``TSD<K, TS<Bool>>``
      - ``TS<Bool>``

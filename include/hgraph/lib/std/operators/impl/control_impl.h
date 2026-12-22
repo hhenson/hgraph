@@ -391,6 +391,26 @@ namespace hgraph::stdlib
         }
     };
 
+    /** merge over sets is the UNION of the sources (hgraph's merge_tss): a
+        member leaves only when no source holds it, and the output is empty,
+        not invalid, once no source is valid. */
+    struct merge_tss_graph_impl
+    {
+        static constexpr auto name = "merge_tss";
+
+        static void resolve_default_types(ResolutionMap &resolution, OperatorCallContext context)
+        {
+            if (output_bound(resolution)) { return; }
+            bind_output_like_arg(resolution, context, 0);
+        }
+
+        static auto compose(Wiring &w, VarIn<"tsl", TSS<ScalarVar<"K">>> ts)
+        {
+            if (ts.empty()) { throw std::invalid_argument("merge requires at least one input"); }
+            return wire<union_>(w, ts);
+        }
+    };
+
     struct merge_graph_impl
     {
         static constexpr auto name = "merge";
@@ -398,12 +418,14 @@ namespace hgraph::stdlib
         static bool requires_(const ResolutionMap &, OperatorCallContext context)
         {
             // TSD arguments merge PER-KEY (merge_tsd_graph_impl), bundles and
-            // fixed TSLs PER-ITEM (merge_items_graph_impl); ONE fixed TSL
-            // argument is the *tsl collection shape (merge_tsl_graph_impl).
+            // fixed TSLs PER-ITEM (merge_items_graph_impl), sets as their
+            // UNION (merge_tss_graph_impl); ONE fixed TSL argument is the
+            // *tsl collection shape (merge_tsl_graph_impl).
             if (merge_items_graph_impl::applies(context)) { return false; }
             const TSValueTypeMetaData *schema = time_series_schema_at(context, 0);
             if (schema == nullptr) { return true; }
             if (time_series_schema_as<AnyTSD>(schema) != nullptr) { return false; }
+            if (time_series_schema_as<AnyTSS>(schema) != nullptr) { return false; }
             const auto *tsl = time_series_schema_as<AnyTSL>(schema);
             return !(context.args.size() == 1 && tsl != nullptr && !tsl->is_unbounded_tsl());
         }
