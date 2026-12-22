@@ -39,6 +39,8 @@ class Item(TimeSeriesSchema):
 
 BUNDLE = TSD[int, TSB[Item]]
 LIST = TSD[int, TSL[TSS[int], Size[2]]]
+GROWING = TSD[int, TSL[TS[int], Size[-1]]]
+GROWING_SETS = TSD[int, TSL[TSS[int], Size[-1]]]
 
 # The first source's value, the second's, and what a copy shows after the move.
 # Equal values at an inner key show that a kept child is not lost.
@@ -53,6 +55,8 @@ MOVES = {
     ),
     "list": (LIST, {7: ({1, 2}, {5})}, {7: ({2, 3}, {5, 6})}, {7: ({2, 3}, {5, 6})}),
     "two levels": (DEEP, {7: {8: {1, 2}, 9: {4}}}, {7: {8: {2, 3}}}, {7: {8: {2, 3}}}),
+    "shorter list": (GROWING, {7: (10, 20)}, {7: (30,)}, {7: (30,)}),
+    "longer list": (GROWING, {7: (10,)}, {7: (10, 20)}, {7: (10, 20)}),
 }
 
 # A later change of the second source, for a lag that waits for the next tick.
@@ -62,6 +66,8 @@ LATER = {
     "bundle": {7: {"count": 4}},
     "list": {7: {1: {7}}},
     "two levels": {7: {8: {4}}},
+    "shorter list": {7: {0: 31}},
+    "longer list": {7: {0: 11}},
 }
 
 
@@ -404,6 +410,40 @@ def test_to_json_delta_through_a_list():
 
     result = eval_node(g, [True, None, False], [{7: ({1, 2}, {5})}], [{7: ({2, 3}, {5})}])[-1]
     assert "1" in result.split('"removed"', 1)[1]
+
+
+@pytest.mark.parametrize(
+    "tp, first, second, expected",
+    [
+        (GROWING, {7: (10, 20)}, {7: (30,)}, {7: (30,)}),
+        (GROWING, {7: (10,)}, {7: (30, 40)}, {7: (30, 40)}),
+        (GROWING, {7: (10, 20)}, {7: ()}, {7: ()}),
+        (GROWING_SETS, {7: ({1, 2}, {5})}, {7: ({2, 3},)}, {7: ({2, 3},)}),
+        (TSD[int, GROWING], {5: {7: (10, 20)}}, {5: {7: (30,)}}, {5: {7: (30,)}}),
+        (SET, {7: {1}, 8: {1, 2}}, {8: {1, 2}, 7: {1, 2}}, {7: {1, 2}, 8: {1, 2}}),
+    ],
+    ids=["shorter", "longer", "empty", "sets", "two levels", "keys in the other order"],
+)
+def test_json_delta_round_trip(tp, first, second, expected):
+    held = []
+
+    @sink_node
+    def show(ts: tp):
+        held.append(_plain(ts.value))
+
+    @graph
+    def g(first: TS[bool], a: tp, b: tp):
+        show(h.from_json[tp](h.to_json(_pick(tp)(first, a, b), delta=True)))
+
+    eval_node(g, [True, None, False], [first], [second])
+    assert held == [first, expected]
+
+
+def test_inner_sets_whose_keys_come_in_the_other_order():
+    # Slots follow the order the keys arrive in: 7, 8 in one and 8, 7 in the other.
+    seen = _reads(SET, lambda ts: {k: _set_change(v) for k, v in ts.items()},
+                  [{7: {1}}, {8: {1, 2}}], [{8: {1, 2}}, {7: {1, 2}}], selector=(True, None, None, False))
+    assert seen[-1] == {7: ({2}, set()), 8: (set(), set())}
 
 
 def test_recorded_change():
