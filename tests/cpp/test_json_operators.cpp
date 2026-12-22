@@ -525,6 +525,17 @@ namespace
             return parsed;
         }
     };
+
+    struct FromJsonKeyedGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "from_json_keyed_graph";
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Str>> text)
+        {
+            return wire<stdlib::to_json>(w, wire<stdlib::from_json, TSD<Optional<Str>, TS<Int>>>(w, text), true)
+                .as<TS<Str>>();
+        }
+    };
 }  // namespace
 
 TEST_CASE("json operators: a message that raises changes nothing")
@@ -554,6 +565,77 @@ TEST_CASE("json operators: a message that raises changes nothing")
                  values<Value>(dict_delta<Str, Pair>({{Str{"a"}, list_delta<TS<Int>>({{0, 1}, {1, 2}})}}),
                                none,
                                dict_delta<Str, Pair>({{Str{"a"}, list_delta<TS<Int>>({{1, 3}})}})));
+}
+
+TEST_CASE("json operators: a bundle message that raises changes no field")
+{
+    stdlib::register_standard_operators();
+    using Pair   = TSB<"tests.JsonGuardedPair", Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
+    using Nested = TSB<"tests.JsonGuardedNested", Field<"s", TSS<Int>>, Field<"p", Pair>>;
+    const auto pair = [](std::optional<Int> a, std::optional<Int> b) {
+        std::string text = "{";
+        if (a) { text += "\"a\": " + std::to_string(*a); }
+        if (b) { text += std::string{a ? ", " : ""} + "\"b\": " + std::to_string(*b); }
+        return text + "}";
+    };
+    const auto deltas = [](const auto &recorded) {
+        std::vector<std::string> out;
+        for (const auto &tick : recorded) { out.push_back(tick.has_value() ? to_json_string(tick->view()) : ""); }
+        return out;
+    };
+    CHECK(deltas(eval_node<GuardedFromJsonGraph<Pair>>(
+              values<Str>(Str{R"({"a": 1, "b": 2})"}, Str{R"({"a": 9, "b": "bad"})"}, Str{R"({"b": 3})"}))) ==
+          std::vector<std::string>{pair(1, 2), "", pair(std::nullopt, 3)});
+    const auto nested = deltas(eval_node<GuardedFromJsonGraph<Nested>>(
+        values<Str>(Str{R"({"s": [1]})"}, Str{R"({"s": [2], "p": {"a": 1, "b": "bad"}})"}, Str{R"({"s": [3]})"})));
+    CHECK(nested[1].empty());
+    CHECK(nested[2].find('3') != std::string::npos);
+    CHECK(nested[2].find('2') == std::string::npos);
+}
+
+TEST_CASE("json operators: text after the value is refused and publishes nothing")
+{
+    stdlib::register_standard_operators();
+    for (const char *text : {"NaNx", "Infinity1", "-Infinity.", "NaN NaN", "1 2", "1junk", "1,"})
+    {
+        CAPTURE(text);
+        CHECK_OUTPUT(eval_node<GuardedFromJsonGraph<TS<Float>>>(values<Str>(Str{text}, Str{" 2.5 \n"})),
+                     values<Float>(none, 2.5));
+    }
+    using Pair = TSL<TS<Int>, 2>;
+    CHECK_OUTPUT(eval_node<GuardedFromJsonGraph<Pair>>(values<Str>(Str{"[1, 2] ]"}, Str{"[3, null]"})),
+                 values<Value>(none, list_delta<TS<Int>>({{0, 3}})));
+}
+
+TEST_CASE("json operators: the depth limit counts the levels the operator reads itself")
+{
+    stdlib::register_standard_operators();
+    using Counted = TSB<"tests.JsonDepthCounted", Field<"n", TS<Int>>>;
+    using Outer   = TSD<Str, Counted>;
+    const auto nested = [](std::size_t depth) {
+        return R"({"n": 1, "extra": )" + std::string(depth, '[') + std::string(depth, ']') + "}";
+    };
+    const auto ticks = [](const auto &recorded) {
+        return std::ranges::count_if(recorded, [](const auto &tick) { return tick.has_value(); });
+    };
+    // The bundle's own brace is one level, and the dictionary's another.
+    CHECK(ticks(eval_node<GuardedFromJsonGraph<Counted>>(values<Str>(Str{nested(511)}))) == 1);
+    CHECK(ticks(eval_node<GuardedFromJsonGraph<Counted>>(values<Str>(Str{nested(512)}))) == 0);
+    CHECK(ticks(eval_node<GuardedFromJsonGraph<Outer>>(values<Str>(Str{"{\"k\": " + nested(510) + "}"}))) == 1);
+    CHECK(ticks(eval_node<GuardedFromJsonGraph<Outer>>(values<Str>(Str{"{\"k\": " + nested(511) + "}"}))) == 0);
+    // Closed levels are not counted.
+    CHECK(ticks(eval_node<GuardedFromJsonGraph<Outer>>(
+              values<Str>(Str{"{\"k\": " + nested(510) + ", \"l\": " + nested(510) + "}"}))) == 1);
+}
+
+TEST_CASE("json operators: an unset optional key and the text null round-trip as two keys")
+{
+    stdlib::register_standard_operators();
+    const auto recorded = eval_node<FromJsonKeyedGraph>(
+        values<Str>(Str{R"({"null": 1, "\"null\"": 2, "x": 3})"}, Str{R"({"null": null})"}));
+    REQUIRE(recorded.size() == 2);
+    CHECK(*recorded[0] == R"({"null": 1, "\"null\"": 2, "x": 3})");
+    CHECK(*recorded[1] == R"({"null": null})");
 }
 
 TEST_CASE("json operators: write a list length or clear one position")

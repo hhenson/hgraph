@@ -1400,7 +1400,12 @@ namespace hgraph::stdlib
 
         void apply_ts_json(const TSOutputView &out, const TsJsonPlan &plan, json_fragment::Cursor &cursor)
         {
-            apply_parsed(out, plan.parse(plan, cursor));
+            const ParsedDelta parsed = plan.parse(plan, cursor);
+            if (json_fragment::peek(cursor) != '\0' || cursor.offset != cursor.text.size())
+            {
+                json_fragment::fail(cursor, "trailing content");
+            }
+            apply_parsed(out, parsed);
         }
     }  // namespace json_ts_detail
 
