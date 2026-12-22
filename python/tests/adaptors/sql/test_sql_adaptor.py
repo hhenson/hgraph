@@ -11,6 +11,7 @@ from hgraph.adaptors.data_catalogue import (
     DataCatalogue, DataCatalogueEntry, DataEnvironment, DataEnvironmentEntry,
     Scope, subscribe, subscribe_adaptor_impl,
 )
+from hgraph.adaptors.data_catalogue.data_scopes import StringScope
 from hgraph.adaptors.data_catalogue.publish import publish, publish_adaptor_impl
 from hgraph.adaptors.sql import (
     BatchSqlDataSource,
@@ -294,6 +295,60 @@ def test_catalogue_publish_routes_to_sql_write_adaptor(tmp_path):
 
     with sqlite3.connect(database) as connection:
         assert connection.execute("select name, value from rows").fetchall() == [("a", 1)]
+
+
+@dataclass(frozen=True)
+class _Region(StringScope):
+    value: str = ""
+
+    def default(self):
+        return self.value
+
+
+@pytest.mark.parametrize("order", [("trades", "quotes"), ("quotes", "trades")])
+def test_catalogue_publish_writes_each_dataset_with_its_own_scope(
+    monkeypatch, tmp_path, order,
+):
+    database = tmp_path / "catalogue.sqlite"
+    frame = pa.table({"name": ["n"], "value": [1]})
+    get_entries = DataCatalogue.get_entries_for_store_type
+    # The catalogue returns a set: fix the order the cases are built in.
+    monkeypatch.setattr(
+        DataCatalogue, "get_entries_for_store_type",
+        lambda self, schema, store_type: sorted(
+            get_entries(self, schema, store_type),
+            key=lambda entry: order.index(entry.dataset)))
+    replied = set()
+
+    @hg.sink_node
+    def stop(dataset: str, response: hg.TSB[hg.stream.Stream[hg.stream.Data[datetime]]],
+             engine: hg.EvaluationEngineApi = None):
+        if response.status.value is StreamStatus.OK:
+            replied.add(dataset)
+            if len(replied) == 2:
+                engine.request_engine_stop()
+
+    @hg.graph
+    def app():
+        hg.register_adaptor("data-catalogue-publish", publish_adaptor_impl)
+        hg.register_adaptor("database", sql_write_adaptor_impl)
+        hg.register_adaptor(f"sqlite:///{database}", sql_write_adaptor_raw_impl)
+        data = hg.const(frame, tp=hg.TS[hg.Frame[_Row]])
+        for dataset in ("trades", "quotes"):
+            stop(dataset, publish[_Row](dataset, data))
+
+    with hg.GlobalContext(hg.GlobalState()):
+        with DataCatalogue() as catalogue, _environment(database):
+            for dataset in ("trades", "quotes"):
+                catalogue.add_entry(DataCatalogueEntry[SqlDataSink](
+                    _Row, dataset, frozendict(region=_Region(dataset)),
+                    SqlDataSink("database", dataset, mode=SQLWriteMode.OVERWRITE)))
+            hg.run_graph(app, run_mode=hg.EvaluationMode.REAL_TIME, end_time=_end_time())
+
+    with sqlite3.connect(database) as connection:
+        for dataset in ("trades", "quotes"):
+            assert connection.execute(f"select * from {dataset}").fetchall() == [
+                ("n", 1, dataset)]
 
 
 def test_sql_batch_adaptor_coalesces_and_filters_requests(tmp_path):
