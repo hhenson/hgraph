@@ -361,7 +361,8 @@ namespace hgraph
             [[nodiscard]] bool modified(DateTime evaluation_time) const;
             [[nodiscard]] bool invalidated(const TSDataView &source, DateTime evaluation_time) const;
             [[nodiscard]] TSDataView &checked_value_data(const char *what) const;
-            [[nodiscard]] InputDataCursor target_child(TSDataView child, std::size_t index) const;
+            [[nodiscard]] InputDataCursor target_child(TSDataView child, std::size_t index,
+                                                       const ValueView *entry_key = nullptr) const;
             void bind_target(const TSOutputView &output);
             bool bind_target_sampled(const TSOutputView &output, DateTime modified_time);
             void unbind_target(DateTime evaluation_time);
@@ -411,7 +412,10 @@ namespace hgraph
         [[nodiscard]] TSDataView resolve_target_data_view() const noexcept;
         [[nodiscard]] bool target_view_live() const noexcept;
         [[nodiscard]] TSDataView &checked_target_data_view(const char *what) const;
-        [[nodiscard]] TSInputView child_from_target(TSDataView child, std::size_t index) const;
+        /** ``entry_key`` names the dictionary key of a TSD child, so its path survives a
+         *  retarget to a producer that places the key in another slot (hgraph#2115). */
+        [[nodiscard]] TSInputView child_from_target(TSDataView child, std::size_t index,
+                                                    const ValueView *entry_key = nullptr) const;
         /**
          * Detached read view over a child that is being torn down.
          *
@@ -460,8 +464,8 @@ namespace hgraph
         read_fn read_{&read_empty};
         const TSValueTypeMetaData *schema_{nullptr};
         struct TargetStep {
-            TSDataView (*project)(const TSDataView &, std::size_t){nullptr};
-            std::size_t index{0};
+            const detail::TSInputTargetActiveNode *node{nullptr};
+            const TSValueTypeMetaData *parent_schema{nullptr};
         };
         TSDataStorageRef<> value_{};
         const detail::TSInputTargetLinkStorage *link_{nullptr};

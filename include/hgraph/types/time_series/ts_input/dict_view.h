@@ -35,6 +35,9 @@ namespace hgraph
         [[nodiscard]] std::size_t find_slot(const ValueView &key) const;
         [[nodiscard]] TSInputView at(const ValueView &key) const;
         [[nodiscard]] TSInputView operator[](const ValueView &key) const;
+        /** Make the child for ``key`` passive, also once the producer has lost
+            the key and ``at`` no longer reaches it. */
+        void make_passive_at(const ValueView &key) const;
         [[nodiscard]] Range<ValueView> keys() const &;
         Range<ValueView> keys() && = delete;
         [[nodiscard]] Range<TSInputView> values() const &;

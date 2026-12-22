@@ -110,7 +110,9 @@ namespace hgraph
     {
         auto child = data_view().at_slot(slot);
         if (view_.is_retained_position()) { return view_.child_from_retained(std::move(child)); }
-        return view_.child_from_target(std::move(child), slot);
+        // The key, not the slot, identifies the child across a retarget.
+        const auto key = data_view().key_at_slot(slot);
+        return view_.child_from_target(std::move(child), slot, &key);
     }
 
     bool TSDInputView::contains(const ValueView &key) const { return data_view().contains(key); }
@@ -126,6 +128,25 @@ namespace hgraph
     TSInputView TSDInputView::operator[](const ValueView &key) const
     {
         return at(key);
+    }
+
+    void TSDInputView::make_passive_at(const ValueView &key) const
+    {
+        if (view_.data_.is_target_position())
+        {
+            if (auto *node = detail::target_link_find_child_node(view_.data_.raw_data, view_.data_.target_path_node(),
+                                                                 key);
+                node != nullptr)
+            {
+                detail::make_target_link_passive(view_.data_.raw_data, node);
+            }
+            return;
+        }
+        // Without a target link the slots are the input's own.
+        const auto slot = data_view().find_stored_slot(key);
+        if (slot == TS_DATA_NO_CHILD_ID) { return; }
+        auto child = at_slot(slot);
+        child.make_passive();
     }
 
     Range<ValueView> TSDInputView::keys() const & { return data_view().keys(); }
