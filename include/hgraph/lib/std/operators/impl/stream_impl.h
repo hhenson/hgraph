@@ -735,12 +735,14 @@ namespace hgraph::stdlib
             void release_next(const TSOutputView &out, const NodeScheduler &scheduler, TimeDelta period)
             {
                 const DateTime now = scheduler.now();
-                if (!buffer.empty() && buffer.front().first + period <= now)
+                if (!buffer.empty() && now - buffer.front().first >= period)
                 {
                     apply_delta(out, buffer.front().second.view());
                     buffer.pop_front();
                 }
-                if (buffer.empty())
+                // A change that is due after the last representable time waits
+                // for a shorter period.
+                if (buffer.empty() || period > MAX_DT - buffer.front().first)
                 {
                     scheduler.un_schedule(alarm);
                     return;
