@@ -731,6 +731,51 @@ TEST_CASE("collections: rekey keeps every live entry when target keys swap or sh
                  shift);
 }
 
+// hgraph#2460: a source outside ts keeps its mapping but not its target.
+TEST_CASE("collections: rekey leaves a target alone when a source that gave it up changes its mapping")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    using Source = TSD<Int, TS<Int>>;
+    using Keys   = TSD<Int, TS<Str>>;
+    using Sets   = TSD<Int, TSS<Str>>;
+    const auto ticks = [](Int key, Int value) { return dict_delta<Int, TS<Int>>({{key, value}}); };
+    const auto out   = [](Str key, Int value) { return dict_delta<Str, TS<Int>>({{key, value}}); };
+    const auto gone  = dict_delta<Str, TS<Int>>({}, {"x"s});
+
+    // Source 1 leaves ts, source 2 takes "x", and then the mapping of 1 changes.
+    const auto leaves = dict_delta<Int, TS<Int>>({}, {1});
+    const auto absent = values<Value>(ticks(1, 10), leaves, ticks(2, 20), none, ticks(1, 12));
+    const auto by_key = [&](const auto &source, Value change) {
+        return eval_node<stdlib::rekey, Source, Keys>(
+            source, values<Value>(dict_delta<Int, TS<Str>>({{1, "x"s}}), none, dict_delta<Int, TS<Str>>({{2, "x"s}}),
+                                  std::move(change), none));
+    };
+    const auto by_set = [&](const auto &source, Value change) {
+        return eval_node<stdlib::rekey, Source, Sets>(
+            source, values<Value>(dict_delta<Int, TSS<Str>>({{1, set_delta<Str>({"x"s}, {})}}), none,
+                                  dict_delta<Int, TSS<Str>>({{2, set_delta<Str>({"x"s}, {})}}), std::move(change), none));
+    };
+    const auto key_change = dict_delta<Int, TS<Str>>({{1, "y"s}});
+    const auto set_change = dict_delta<Int, TSS<Str>>({{1, set_delta<Str>({"y"s}, {"x"s})}});
+
+    // Source 1 is still outside ts; the new mapping applies when it returns.
+    const auto changed = values<Value>(out("x"s, 10), gone, out("x"s, 20), none, out("y"s, 12));
+    CHECK_OUTPUT(by_key(absent, key_change), changed);
+    CHECK_OUTPUT(by_set(absent, set_change), changed);
+
+    const auto removed = values<Value>(out("x"s, 10), gone, out("x"s, 20), none, none);
+    CHECK_OUTPUT(by_key(absent, dict_delta<Int, TS<Str>>({}, {1})), removed);
+    CHECK_OUTPUT(by_set(absent, dict_delta<Int, TSS<Str>>({}, {1})), removed);
+
+    // Source 1 returns in the cycle that changes its mapping.
+    const auto returns  = values<Value>(ticks(1, 10), leaves, ticks(2, 20), ticks(1, 11), ticks(2, 21));
+    const auto returned = values<Value>(out("x"s, 10), gone, out("x"s, 20), out("y"s, 11), out("x"s, 21));
+    CHECK_OUTPUT(by_key(returns, key_change), returned);
+    CHECK_OUTPUT(by_set(returns, set_change), returned);
+}
+
 TEST_CASE("collections: rekey swaps targets that hold dictionaries")
 {
     using namespace hgraph;

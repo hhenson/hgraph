@@ -1172,6 +1172,17 @@ namespace hgraph::stdlib
             return previous;
         }
 
+        /** True when ``ts`` held ``source_key`` before this cycle and still
+            does, so the target ``rekey`` recorded for it is its own to remove.
+            A source outside ``ts`` keeps its mapping but has already given up
+            its target, which another source may own by now; one that joins in
+            this cycle has not written its target yet (hgraph#2460). */
+        inline bool rekey_source_owns_target(const TSDInputView &ts, const ValueView &source_key)
+        {
+            const std::size_t slot = ts.find_slot(source_key);
+            return slot != TS_DATA_NO_CHILD_ID && !ts.slot_added(slot);
+        }
+
         struct rekey_tsd_scalar
         {
             static constexpr auto name = "rekey_tsd_scalar";
@@ -1195,7 +1206,10 @@ namespace hgraph::stdlib
                 for (const ValueView &source_key : new_keys.removed_keys())
                 {
                     TSOutputView mapped_key = prev.at(source_key);
-                    if (mapped_key.valid()) { (void)out_mutation.erase(mapped_key.value()); }
+                    if (mapped_key.valid() && rekey_source_owns_target(ts, source_key))
+                    {
+                        (void)out_mutation.erase(mapped_key.value());
+                    }
                     (void)prev_mutation.erase(source_key);
                 }
 
@@ -1205,7 +1219,8 @@ namespace hgraph::stdlib
                 {
                     TSOutputView mapped_key = prev.at(source_key);
                     if (mapped_key.valid() &&
-                        (!new_key.valid() || !mapped_key.value().equals(new_key.base().value())))
+                        (!new_key.valid() || !mapped_key.value().equals(new_key.base().value())) &&
+                        rekey_source_owns_target(ts, source_key))
                     {
                         (void)out_mutation.erase(mapped_key.value());
                     }
@@ -1748,7 +1763,7 @@ namespace hgraph::stdlib
 
                 for (const ValueView &source_key : new_keys.removed_keys())
                 {
-                    erase_mapped(source_key);
+                    if (rekey_source_owns_target(ts, source_key)) { erase_mapped(source_key); }
                     (void)prev_mutation.erase(source_key);
                 }
 
@@ -1758,7 +1773,7 @@ namespace hgraph::stdlib
                 {
                     if (!mapping.valid())
                     {
-                        erase_mapped(source_key);
+                        if (rekey_source_owns_target(ts, source_key)) { erase_mapped(source_key); }
                         (void)prev_mutation.erase(source_key);
                         continue;
                     }
@@ -1768,7 +1783,7 @@ namespace hgraph::stdlib
                     auto               new_view     = new_set.as_set();
 
                     TSOutputView mapped = prev.at(source_key);
-                    if (mapped.valid())
+                    if (mapped.valid() && rekey_source_owns_target(ts, source_key))
                     {
                         auto mapped_set = mapped.data_view().as_set();
                         for (const ValueView &old_key : mapped_set.values())

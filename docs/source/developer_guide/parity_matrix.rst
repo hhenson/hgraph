@@ -253,7 +253,12 @@ fingerprinted.
   constant and ``flip`` values disjoint, so no campaign reaches it. Pinned by
   ``test_rekey_swap_and_shift_keep_every_live_entry`` and
   ``test_flip_swap_and_shift_keep_every_live_entry`` in
-  ``python/tests/ported/_operators/test_tsd_operators.py``.
+  ``python/tests/ported/_operators/test_tsd_operators.py``. Released ``rekey``
+  also removes a live entry when a source that has left ``ts`` changes or loses
+  its mapping after another source took its target; this runtime leaves that
+  entry alone (issue #2460). Pinned by
+  ``test_rekey_mapping_of_an_absent_source_keeps_the_new_owner`` in the same
+  file.
 - **``setattr_`` with an attribute the schema does not declare.** Released
   hgraph succeeds and leaves the value unchanged; this runtime raises a
   ``WiringError``. Rejecting a write to an undeclared field is the better

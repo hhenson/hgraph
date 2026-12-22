@@ -548,6 +548,34 @@ def test_rekey_swap_and_shift_keep_every_live_entry(set_valued, change, delta, v
 
 
 @pytest.mark.parametrize(
+    ("change", "fourth", "expected"),
+    [
+        ("y", None, [None, {"y": 12}]),
+        (REMOVE, None, [None, None]),
+        ("y", {1: 11}, [{"y": 11}, {"y": 12}]),
+    ],
+    ids=["changed", "removed", "changed-on-return"],
+)
+@pytest.mark.parametrize("set_valued", [False, True])
+def test_rekey_mapping_of_an_absent_source_keeps_the_new_owner(set_valued, change, fourth, expected):
+    """A source outside ``ts`` keeps its mapping but not its target (hgraph#2460)."""
+
+    @graph
+    def g(ts: TSD[int, TS[int]], new_keys: TSD[int, TSS[str] if set_valued else TS[str]]) -> TSD[str, TS[int]]:
+        return rekey(ts, new_keys)
+
+    target = {"x"} if set_valued else "x"
+    if set_valued and change is not REMOVE:
+        change = set_delta(added={change}, removed={"x"}, tp=str)
+
+    assert eval_node(
+        g,
+        [{1: 10}, {1: REMOVE}, {2: 20}, fourth, {1: 12}],
+        [{1: target}, None, {2: target}, {1: change}, None],
+    ) == [{"x": 10}, {"x": REMOVE}, {"x": 20}, *expected]
+
+
+@pytest.mark.parametrize(
     ("change", "delta", "value"),
     [
         ({1: "b", 2: "a"}, {"a": 2, "b": 1}, {"a": 2, "b": 1}),
