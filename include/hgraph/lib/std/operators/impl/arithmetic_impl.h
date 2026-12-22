@@ -866,6 +866,18 @@ namespace hgraph::stdlib
             }
         };
 
+        /** Number of members of a container scalar (tuple / list / set / map). */
+        [[nodiscard]] inline std::size_t container_size(const ValueView &container)
+        {
+            return visit(
+                container,
+                [](ListView selected) -> std::size_t { return selected.size(); },
+                [](TupleView selected) -> std::size_t { return selected.size(); },
+                [](SetView selected) -> std::size_t { return selected.size(); },
+                [](MapView selected) -> std::size_t { return selected.size(); },
+                [](ValueView) -> std::size_t { throw std::logic_error("not a sized container"); });
+        }
+
         /** Container truthiness (and_ / or_ over container scalars -> Bool). */
         template <bool IsAnd>
         struct container_truthy_impl
@@ -886,21 +898,11 @@ namespace hgraph::stdlib
                 }
             }
 
-            [[nodiscard]] static bool truthy(const ValueView &container)
-            {
-                switch (container.schema()->value_kind())
-                {
-                    case ValueTypeKind::Map: return container.as_map().size() != 0;
-                    case ValueTypeKind::Set: return container.as_set().size() != 0;
-                    default: return container.as_list().size() != 0;
-                }
-            }
-
             static void eval(In<"lhs", TS<ScalarVar<"T">>> lhs, In<"rhs", TS<ScalarVar<"T">>> rhs,
                              Out<TS<Bool>> out)
             {
-                const bool a = truthy(lhs.base().value());
-                const bool b = truthy(rhs.base().value());
+                const bool a = container_size(lhs.base().value()) != 0;
+                const bool b = container_size(rhs.base().value()) != 0;
                 out.set(IsAnd ? (a && b) : (a || b));
             }
         };
@@ -1006,15 +1008,7 @@ namespace hgraph::stdlib
 
             static void eval(In<"ts", TS<ScalarVar<"T">>> ts, Out<TS<Int>> out)
             {
-                const ValueView value = ts.base().value();
-                const auto size = visit(
-                    value,
-                    [](ListView selected) { return static_cast<Int>(selected.size()); },
-                    [](TupleView selected) { return static_cast<Int>(selected.size()); },
-                    [](SetView selected) { return static_cast<Int>(selected.size()); },
-                    [](MapView selected) { return static_cast<Int>(selected.size()); },
-                    [](ValueView) -> Int { throw std::logic_error("len_: not a sized container"); });
-                out.set(size);
+                out.set(static_cast<Int>(container_size(ts.base().value())));
             }
         };
     }  // namespace arithmetic_impl_detail

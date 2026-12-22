@@ -72,6 +72,15 @@ def test_or_tuples():
     assert eval_node(app, [(1, 2), (), ()], [(3, 4), (3, 4), ()]) == [True, True, False]
 
 
+@pytest.mark.parametrize("op", [and_, or_])
+def test_logic_over_fixed_tuples(op):
+    @graph
+    def g(lhs: TS[tuple[int, str]], rhs: TS[tuple[int, str]]) -> TS[bool]:
+        return op(lhs, rhs)
+
+    assert eval_node(g, [(1, "a")], [(2, "b")]) == [True]
+
+
 def test_min_tuple_unary():
     @graph
     def app(ts: TS[Tuple[int, ...]]) -> TS[int]:

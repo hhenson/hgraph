@@ -3051,6 +3051,16 @@ TEST_CASE("std operators: emit preserves a transitive concrete Bundle leaf")
         values<Value>(created));
 }
 
+TEST_CASE("std operators: and_ and or_ take the truth of a fixed tuple from its size")
+{
+    stdlib::register_standard_operators();
+    using Pair = TS<HeterogeneousTuple>;
+
+    const auto pair = values<Value>(heterogeneous_tuple("a", 1));
+    CHECK_OUTPUT((eval_node<stdlib::and_, Pair, Pair>(pair, pair)), values<Bool>(true));
+    CHECK_OUTPUT((eval_node<stdlib::or_, Pair, Pair>(pair, pair)), values<Bool>(true));
+}
+
 TEST_CASE("std operators: a TSS emit resolves its scalar output from the signature")
 {
     stdlib::register_standard_operators();
