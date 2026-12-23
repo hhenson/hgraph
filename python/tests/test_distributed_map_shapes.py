@@ -851,7 +851,8 @@ def test_large_scalar_and_import_paths_use_bootstrap_channel(monkeypatch):
 
 
 @pytest.mark.parametrize("timeout", [True, False, 0, -1, float("inf"), float("nan"),
-                                    86_401, 10 ** 1000, "60", None])
+                                    86_401, 10 ** 1000, "60", None],
+                         ids=lambda value: repr(value)[:44])
 def test_worker_timeout_requires_finite_positive_seconds(timeout):
     with pytest.raises(ValueError, match="__worker_timeout__"):
         hg.dmap_(add_one, __worker_timeout__=timeout)
