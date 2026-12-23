@@ -303,6 +303,7 @@ def _converter_id(converter):
         (302, b"", 500, "HTTP 302: "),
         (204, b"", 204, ""),
     ],
+    ids=lambda value: repr(value)[:44],
 )
 def test_http_error_response_never_stops_the_graph(
     converter, status_code, body, status, reason,
