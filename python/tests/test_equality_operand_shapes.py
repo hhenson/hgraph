@@ -5,7 +5,9 @@ node output, ``from_ts``, a ``REF``, an unnamed bundle, a bundle whose fields
 are in another order, ``TS[int]`` for ``TS[Optional[int]]``. A result is one
 character per cycle: ``T``, ``F`` or ``-`` for no tick.
 
-``COMPLETE`` holds the results of release 0.9.39, whose wheel produced them.
+``COMPLETE`` holds the results of release 0.9.39, whose wheel produced them,
+except that 0.9.39 swapped the values of a bundle with reordered fields inside
+a bundle behind a ``REF`` (hgraph#2556).
 ``MISSING`` lists the shapes that lack a member: hgraph#2473 changed some of
 them on purpose, and each such row keeps the 0.9.39 result beside the new one.
 ``ne_`` is the negation of ``eq_`` everywhere; 0.9.39 had no ``ne_`` over
@@ -143,7 +145,9 @@ SHAPES = {
         {
             "from_ts": lambda a, b: TSB[Deep].from_ts(x=named(a, b), b=b),
             "unnamed_from_ts": lambda a, b: TSB[Deep].from_ts(x=unnamed(a, b), b=b),
+            "reordered_from_ts": lambda a, b: TSB[Deep].from_ts(x=reordered(a, b), b=b),
             "ref": ref(TSB[Deep], lambda a, b: TSB[Deep].from_ts(x=unnamed(a, b), b=b)),
+            "ref_reordered": ref(TSB[Deep], lambda a, b: TSB[Deep].from_ts(x=reordered(a, b), b=b)),
         },
     ),
     "list": Shape(
@@ -245,15 +249,11 @@ def bundle_type(kind, port):
 
 
 def complete_result(form, kind, left, right):
-    """The 0.9.39 result, or None if 0.9.39 did not accept the combination or hgraph#2556 affects it."""
+    """The 0.9.39 result, or None for a combination that 0.9.39 did not accept."""
     passive_left = form.endswith(("passive left", "passive both")) and "from_ts" not in left
     passive_right = form.endswith(("passive right", "passive both")) and "from_ts" not in right
     if form == "field, other field passive":
         return "TFT-FTT"
-    if form.endswith("REF") and "reordered" in (left if form == "field, left behind REF" else left + right):
-        # Always unequal in 0.9.39 too, unless both sides are reordered in one
-        # way: a reference to a bundle pairs its fields by position (hgraph#2556).
-        return None
     if form.startswith("field"):
         return COMPLETE_FIELD[passive_left, passive_right]
     if kind in ("window", "list_of_windows") or (kind == "optional" and (left == "optional") != (right == "optional")):
