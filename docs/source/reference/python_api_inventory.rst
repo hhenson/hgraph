@@ -596,8 +596,8 @@ whose curated signatures remain authoritative.
      - ``17 overloads``
      - 17 native overloads; lazy operator
    * - :ref:`ne_ <python-operator-ne_>`
-     - ``11 overloads``
-     - 11 native overloads; lazy operator
+     - ``12 overloads``
+     - 12 native overloads; lazy operator
    * - :ref:`neg_ <python-operator-neg_>`
      - ``6 overloads``
      - 6 native overloads; lazy operator

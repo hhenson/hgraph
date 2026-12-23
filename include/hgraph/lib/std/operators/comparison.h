@@ -40,6 +40,9 @@ namespace hgraph::stdlib
 {
     /** Compare two current values for equality. Python's ``lhs == rhs`` syntax wires
         this operator, including structural overloads for hgraph collections.
+        Fixed lists and bundles compare element by element once an element has a value on
+        both sides. An element without a value, on one side or on both, then makes them
+        unequal. A dictionary that has never ticked compares as an empty one.
         @param lhs Left-hand value.
         @param rhs Right-hand value.
         @return True when the values compare equal.
@@ -52,6 +55,7 @@ namespace hgraph::stdlib
     };
 
     /** Compare two current values for inequality. Python's ``lhs != rhs`` syntax wires it.
+        Over fixed lists and bundles it is the negation of ``eq_``.
         @param lhs Left-hand value.
         @param rhs Right-hand value.
         @return True when the values do not compare equal.

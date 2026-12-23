@@ -4691,7 +4691,8 @@ namespace hgraph::stdlib
             }
         };
 
-        /** eq_ over TSBs: whole-bundle value equality. Bundles of DIFFERENT
+        /** eq_ over the TSBs that eq_tsb (comparison_impl.h) cannot compare
+            field by field: whole-bundle value equality. Bundles of DIFFERENT
             schemas are simply never equal. */
         struct eq_tsb_impl
         {
@@ -4700,7 +4701,8 @@ namespace hgraph::stdlib
             static bool requires_(const ResolutionMap &, OperatorCallContext context)
             {
                 return time_series_arg_matches<AnyTSB>(context, 0) &&
-                       time_series_arg_matches<AnyTSB>(context, 1);
+                       time_series_arg_matches<AnyTSB>(context, 1) &&
+                       !tsb_itemwise_impl_detail::compares_by_field(context);
             }
 
             static void eval(In<"lhs", TsVar<"L">> lhs, In<"rhs", TsVar<"R">> rhs, Out<TS<Bool>> out)
