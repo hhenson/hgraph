@@ -226,6 +226,70 @@ def test_zone_resolution_uses_the_global_state_provider():
         assert latest.instant - earliest.instant == dt.timedelta(hours=1)
 
 
+@pytest.mark.parametrize("year", [2038, 2050, 2100])
+@pytest.mark.parametrize(
+    ["name", "january", "july", "fold", "gap"],
+    [
+        ["Europe/London", 0, 1, [10, -1, 1], [3, -1, 1]],
+        ["America/New_York", -5, -4, [11, 1, 1], [3, 2, 2]],
+        ["Australia/Sydney", 11, 10, [4, 1, 2], [10, 1, 2]],
+        ["Asia/Tokyo", 9, 9, None, None],
+    ],
+)
+def test_zone_rules_continue_after_the_last_listed_change(year, name, january, july, fold, gap):
+    # hgraph#2541, the vectors of tests/cpp/test_temporal.cpp. The expected
+    # Sundays come from the calendar, not from a second time-zone database.
+    # fold and gap are [month, nth Sunday (-1: the last), hour].
+    zone = hg.ZoneId(name)
+
+    def sunday(month, nth):
+        days = [dt.date(year, month, day) for day in range(1, 31 + (month in (3, 10)))]
+        sundays = [day for day in days if day.weekday() == 6]
+        return sundays[nth if nth < 0 else nth - 1]
+
+    def resolve(day, hour, ambiguous="REJECT", nonexistent="REJECT"):
+        return hg.temporal.resolve_civil(
+            hg.CivilDateTime(day, hour, 30),
+            zone,
+            ambiguous=hg.AmbiguousTimePolicy[ambiguous],
+            nonexistent=hg.NonexistentTimePolicy[nonexistent],
+        )
+
+    with hg.GlobalContext(hg.GlobalState()):
+        hg.set_time_zone_provider()
+        for month, hours in ((1, january), (7, july)):
+            zoned = resolve(dt.date(year, month, 1), 9)
+            assert zoned.offset_seconds == hours * 3600
+            assert zoned.instant == dt.datetime(year, month, 1, 9, 30) - dt.timedelta(hours=hours)
+            assert hg.temporal.at_zone(zoned.instant, zone) == zoned
+
+        if fold is None:
+            assert resolve(dt.date(year, 3, 28), 1).offset_seconds == january * 3600
+            assert resolve(dt.date(year, 10, 31), 1).offset_seconds == january * 3600
+            return
+
+        summer, winter = max(january, july) * 3600, min(january, july) * 3600
+        month, nth, hour = fold
+        day = sunday(month, nth)
+        with pytest.raises(ValueError, match="ambiguous"):
+            resolve(day, hour)
+        earliest = resolve(day, hour, ambiguous="EARLIEST")
+        latest = resolve(day, hour, ambiguous="LATEST")
+        assert (earliest.offset_seconds, latest.offset_seconds) == (summer, winter)
+        assert latest.instant - earliest.instant == dt.timedelta(hours=1)
+        assert hg.temporal.checked_add(earliest, dt.timedelta(hours=1)) == latest
+
+        month, nth, hour = gap
+        day = sunday(month, nth)
+        with pytest.raises(ValueError, match="nonexistent"):
+            resolve(day, hour)
+        before = resolve(day, hour, nonexistent="PREVIOUS_VALID")
+        after = resolve(day, hour, nonexistent="NEXT_VALID")
+        assert before.civil == hg.CivilDateTime(day, hour - 1, 59, 59, 999999)
+        assert after.civil == hg.CivilDateTime(day, hour + 1)
+        assert (before.offset_seconds, after.offset_seconds) == (winter, summer)
+
+
 def test_provider_backed_value_operations_match_graph_operators_inside_compute_nodes():
     zone = hg.ZoneId("America/New_York")
     other_zone = hg.ZoneId("Europe/London")
