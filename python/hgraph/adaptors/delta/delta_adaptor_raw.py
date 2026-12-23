@@ -1,7 +1,9 @@
 import logging
 from concurrent.futures import Executor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from enum import Enum
+from threading import Lock
+from weakref import WeakValueDictionary
 
 import pyarrow as pa
 
@@ -77,6 +79,63 @@ def _credentials(credentials, path):
     return result.pop("path", path), result
 
 
+def _storage_options(path):
+    if path.startswith("s3://"):
+        boto3 = _require_boto3()
+        credentials = boto3.Session().get_credentials()
+        return {
+            "aws_access_key_id": credentials.access_key,
+            "aws_secret_access_key": credentials.secret_key,
+            "aws_session_token": credentials.token,
+        }
+    if path.startswith("efs://"):
+        return {"path": path.split("://")[1]}
+    return {}
+
+
+_table_locks = WeakValueDictionary()
+_table_locks_guard = Lock()
+
+
+def _table_lock(table_path):
+    """The lock that writes to one table take, from any thread or graph.
+
+    Delta refuses a commit when another one changed the table's metadata, as
+    creating it does. The rows of the refused write would be lost.
+    """
+    with _table_locks_guard:
+        return _table_locks.setdefault(table_path, Lock())
+
+
+def _write_frame(credentials, table_path, mode, schema_mode, keys, partition, data):
+    pl = _require_polars()
+    _, _, write_deltalake = _require_delta_lake()
+    frame = pl.from_arrow(data)
+    predicate = None
+    if keys:
+        if len(keys) > 1:
+            frame = frame.with_columns(__index__=pl.concat_str(
+                *[pl.col(key).cast(pl.String) for key in keys], separator=","))
+        if mode is DeltaWriteMode.OVERWRITE:
+            values = frame[keys[0]].unique().to_list() if len(keys) == 1 \
+                else frame["__index__"].unique().to_list()
+            column = keys[0] if len(keys) == 1 else "__index__"
+            rendered = ", ".join(
+                f"'{str(value).replace(chr(39), chr(39) * 2)}'"
+                for value in values)
+            predicate = f"{column} in ({rendered})"
+    with _table_lock(table_path):
+        write_deltalake(
+            table_path, frame.to_arrow(), mode=mode.value,
+            storage_options=credentials or None,
+            configuration={
+                "delta.deletedFileRetentionDuration": "interval 1 days",
+                "delta.logRetentionDuration": "interval 2 days"},
+            schema_mode=schema_mode.value,
+            partition_by=list(partition) if partition else None,
+            predicate=predicate)
+
+
 def _submit(executor, state, operation, *args):
     previous = getattr(state, "future", None)
     state.future = executor.submit(operation, *args, previous)
@@ -122,7 +181,8 @@ def delta_read_adaptor_raw_impl(
                     for name, ascending in sort])
             replies.publish(request_id, generation, {
                 "status": StreamStatus.OK, "status_msg": "",
-                "values": result, "timestamp": datetime.now(),
+                "values": result,
+                "timestamp": datetime.now(timezone.utc).replace(tzinfo=None),
             })
         except Exception as error:
             logger.exception("Error reading delta table %s", table_path)
@@ -201,7 +261,8 @@ def delta_query_adaptor_raw_impl(
                 result = pa.Table.from_batches(batches) if batches else pa.table({})
             sender({request_id: {
                 "status": StreamStatus.OK, "status_msg": "",
-                "values": result, "timestamp": datetime.now(),
+                "values": result,
+                "timestamp": datetime.now(timezone.utc).replace(tzinfo=None),
             }})
         except Exception as error:
             logger.exception("Error querying delta tables %s", tables)
@@ -257,31 +318,8 @@ def delta_write_adaptor_raw_impl(
         if previous is not None:
             previous.result()
         try:
-            pl = _require_polars()
-            _, _, write_deltalake = _require_delta_lake()
-            frame = pl.from_arrow(data)
-            predicate = None
-            if keys:
-                if len(keys) > 1:
-                    frame = frame.with_columns(__index__=pl.concat_str(
-                        *[pl.col(key).cast(pl.String) for key in keys], separator=","))
-                if mode is DeltaWriteMode.OVERWRITE:
-                    values = frame[keys[0]].unique().to_list() if len(keys) == 1 \
-                        else frame["__index__"].unique().to_list()
-                    column = keys[0] if len(keys) == 1 else "__index__"
-                    rendered = ", ".join(
-                        f"'{str(value).replace(chr(39), chr(39) * 2)}'"
-                        for value in values)
-                    predicate = f"{column} in ({rendered})"
-            write_deltalake(
-                table_path, frame.to_arrow(), mode=mode.value,
-                storage_options=credentials or None,
-                configuration={
-                    "delta.deletedFileRetentionDuration": "interval 1 days",
-                    "delta.logRetentionDuration": "interval 2 days"},
-                schema_mode=schema_mode.value,
-                partition_by=list(partition) if partition else None,
-                predicate=predicate)
+            _write_frame(
+                credentials, table_path, mode, schema_mode, keys, partition, data)
             sender({request_id: {
                 "status": StreamStatus.OK, "status_msg": "",
                 "timestamp": timestamp}})
@@ -349,16 +387,5 @@ def delta_table_maintenance(
 
 @generator
 def delta_storage_options(path: str, _state: STATE = None) -> TS[object]:
-    if path.startswith("s3://"):
-        boto3 = _require_boto3()
-        credentials = boto3.Session().get_credentials()
-        _state.storage_options = {
-            "aws_access_key_id": credentials.access_key,
-            "aws_secret_access_key": credentials.secret_key,
-            "aws_session_token": credentials.token,
-        }
-    elif path.startswith("efs://"):
-        _state.storage_options = {"path": path.split("://")[1]}
-    else:
-        _state.storage_options = {}
+    _state.storage_options = _storage_options(path)
     yield timedelta(), _state.storage_options

@@ -1,6 +1,7 @@
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
+import pytest
 from frozendict import frozendict
 
 from hgraph import CompoundScalar, TS, compute_node, eval_node
@@ -12,6 +13,8 @@ from hgraph.adaptors.data_catalogue import (
     DataSource,
     FixedDelayRetryOptions,
     IntegerScope,
+    MaxDateTimeScope,
+    MinDateTimeScope,
     Scope,
 )
 
@@ -99,3 +102,20 @@ def test_fixed_retry_scope_tracks_each_created_state_independently():
     assert first.next(start) == start + timedelta(seconds=2)
     assert first.next(start) is None
     assert second.next(start) == start + timedelta(seconds=2)
+
+
+@pytest.mark.parametrize("scope, last", [
+    (MinDateTimeScope(), False), (MaxDateTimeScope(), True)], ids=["min", "max"])
+def test_min_max_date_scopes_accept_one_value_or_several(scope, last):
+    early, late = datetime(2020, 1, 1), datetime(2021, 2, 3)
+    spellings = [
+        ("2020-01-01", "2021-02-03"),
+        (date(2020, 1, 1), date(2021, 2, 3)),
+        (early, late),
+    ]
+    for pair in spellings:
+        assert [scope.adjust(value) for value in pair] == [early, late]
+        assert scope.adjust(pair) == (late if last else early)
+    # A batch query collects one value per request, each in its own spelling.
+    assert scope.adjust([spellings[0][1], spellings[1][0], early]) == (
+        late if last else early)
