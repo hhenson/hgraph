@@ -151,10 +151,17 @@ namespace hgraph::python_bridge
     /** meta -> registered python Enum class (backs the core enum ops'
         python conversion; cleared on registry reset). */
     [[nodiscard]] std::unordered_map<const ValueTypeMetaData *, nb::object> &enum_class_registry();
+    /** An Enum class and its schema. The class is held: its address is the
+        key, and a freed class would leave the entry to the next one there. */
+    struct EnumTypeEntry
+    {
+        nb::object               python_type;
+        const ValueTypeMetaData *schema{nullptr};
+    };
     /** Exact Python Enum class -> nominal native enum schema.  This reverse
         index must be consulted before primitive conversion because IntEnum
         and StrEnum are also instances of int and str respectively. */
-    [[nodiscard]] std::unordered_map<PyTypeObject *, const ValueTypeMetaData *> &enum_type_registry();
+    [[nodiscard]] std::unordered_map<PyTypeObject *, EnumTypeEntry> &enum_type_registry();
     [[nodiscard]] std::unordered_map<const ValueTypeMetaData *,
                                      std::unordered_map<long long, nb::object>> &
     enum_to_python_registry();
