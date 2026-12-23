@@ -61,6 +61,17 @@ to the mesh ``TSD`` output's ``key_set()`` projection, not a copied set value,
 so ordinary operators such as ``contains_`` and ``len_`` observe the mesh key
 set directly.
 
+The key set can change after a reader in some instance has already run in the
+cycle: another instance creates a key on demand, or an unreferenced key is
+removed once the instances have settled. That reader runs again in the **next**
+cycle, with its input *sampled*, as on a rebind: ``added()`` lists every current
+member and ``removed()`` is empty. The key set itself does not tick again, so a
+reader that saw the change sees nothing more (ruling 2026-12-22, hgraph#2334).
+``map_`` and ``mesh_`` over the key set compare a sampled set with the children
+they have: a key they already have keeps its child, and one that left is
+dropped. A reader that only applies ``added()`` and ``removed()`` to a copy of
+its own cannot see from this that a key left.
+
 Same-cycle settlement
 ~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -245,6 +256,16 @@ pause, and the mesh node is the pause *boundary* that resolves it). The model:
   resolution later changes one of its inputs (that change is picked up next
   cycle, exactly as feedback is). Only the not-yet-evaluated (downstream) portion
   remains to run.
+- **A key change that a reader missed.** The mesh knows each ``mesh_key_set``
+  node in its instances. When a key is created or removed while they run, it
+  samples, for the next cycle, the input of each active reader that this cycle's
+  pass has gone by (``node_passed_in_cycle``). The first change of a cycle looks
+  at every key-set node, as its notification does. Later ones do not notify,
+  because the key set has already ticked, and look only at nodes that were
+  evaluated or resumed since the change before. A chain of keys created on
+  demand therefore stays linear. An unreferenced instance is removed before the
+  settle loop ends, so an instance that has not run yet sees the removal in the
+  same cycle.
 - Pausing does **not** freeze the engine. While the instance is parked the mesh
   evaluates the dependency, and any **downstream node of the paused graph**
   (anything past the yield) is scheduled for evaluation **as per normal** as its

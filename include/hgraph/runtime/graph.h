@@ -521,6 +521,13 @@ struct HGRAPH_CLASS_EXPORT GraphEdge
 
     static_assert(offsetof(GraphTypeMetaData, header) == 0);
 
+    /**
+     * True when the pass of ``now`` has gone by ``node``, which sits in a nested
+     * graph: it has run, or been skipped, and is not offered again in this cycle.
+     * A graph that has not run at ``now`` takes the answer of its host. Work that
+     * reaches such a node is for the next cycle (nested_graphs.rst).
+     */
+    [[nodiscard]] HGRAPH_EXPORT bool node_passed_in_cycle(const NodeView &node, DateTime now);
 }  // namespace hgraph
 
 #endif  // HGRAPH_RUNTIME_GRAPH_H

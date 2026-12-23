@@ -975,6 +975,33 @@ namespace hgraph
             }
         }
 
+        /** The key set was sampled where it stands: every member reads as added
+            and a member that left is not named (mesh.rst, hgraph#2334). Compare
+            the children with the current set. A key this map already has keeps
+            its child. A key whose slot was erased has lost its child already,
+            and leaves its output element here. */
+        void reconcile_sampled_keys(const NodeView &view, const MapNodeContext &context,
+                                    MapNodeStorage &storage, const TSSDataView &keys_set,
+                                    DateTime evaluation_time)
+        {
+            const auto erase_absent = [&](std::optional<TSDDataMutationView> mutation, const TSOutputView &output) {
+                if (!mutation) { return; }
+                std::vector<Value> absent;
+                const auto dict = output.as_dict();
+                for (const ValueView &key : dict.keys())
+                {
+                    if (!keys_set.contains(key)) { absent.push_back(value_impl::graph_local_value(key)); }
+                }
+                for (const Value &key : absent) { (void)mutation->erase(key.view()); }
+            };
+            reconcile_compatible_key_source(view, context, storage, keys_set, evaluation_time);
+            if (view.has_output()) { erase_absent(begin_map_output_mutation(view, evaluation_time), view.output(evaluation_time)); }
+            if (view.has_error_output())
+            {
+                erase_absent(begin_map_error_mutation(view, evaluation_time), view.error_output(evaluation_time));
+            }
+        }
+
         // Per-key lifecycle reconciliation (the cycle "setup"): re-point source handles,
         // create/remove children from the __keys__ set. Returns whether surviving children
         // need their inputs re-bound. Skipped on a pause/resume re-entry (the key set does
@@ -1136,6 +1163,10 @@ namespace hgraph
                     reconcile_compatible_key_source(view, context, storage, key_set,
                                                     evaluation_time);
                 }
+                else if (keys_input.delta_is_sampled_rebind())
+                {
+                    reconcile_sampled_keys(view, context, storage, key_set, evaluation_time);
+                }
                 else if (keys_input.modified())
                 {
                     auto output_mutation = begin_map_output_mutation(view, evaluation_time);
@@ -1193,6 +1224,23 @@ namespace hgraph
                 if (storage.due_now_slots.test(slot)) { add_map_evaluation_slot(storage, slot); }
             }
             storage.clear_due_now_entries();
+        }
+
+        /** Take the children notified while this pass was running. A child that
+            has run is due in the next cycle, not now, so these have not: a
+            sibling changed something they read (a key of the enclosing mesh). */
+        [[nodiscard]] bool take_children_notified_in_pass(MapNodeStorage &storage)
+        {
+            if (storage.due_now_entries.empty()) { return false; }
+            const std::size_t before = storage.evaluation_slots.size();
+            for (const auto slot : storage.due_now_entries)
+            {
+                if (!storage.due_now_slots.test(slot) || storage.entry_at(slot) == nullptr) { continue; }
+                storage.evaluation_slots.push_back(slot);
+                storage.evaluation_candidates.set(slot);
+            }
+            storage.clear_due_now_entries();
+            return storage.evaluation_slots.size() != before;
         }
 
         void materialize_map_evaluation_slots(MapNodeStorage &storage)
@@ -1398,7 +1446,8 @@ namespace hgraph
             // outputs (no post-evaluation collection). A child evaluation propagates its own
             // next scheduled time back to this node; unevaluated children pull theirs up.
             const std::size_t start_position = resuming ? storage.resume_position_plus_one - 1 : 0;
-            for (std::size_t position = start_position; position < storage.evaluation_slots.size(); ++position)
+            for (std::size_t position = start_position;
+                 position < storage.evaluation_slots.size() || take_children_notified_in_pass(storage); ++position)
             {
                 const std::size_t slot = storage.evaluation_slots[position];
                 auto *entry = storage.entry_at(slot);

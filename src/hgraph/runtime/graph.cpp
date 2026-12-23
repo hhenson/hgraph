@@ -1237,6 +1237,25 @@ void propagate_nested_parent_schedule(NestedGraphRuntimeStorage &state, bool not
   set_parent_child_wake(state, parent_graph, parent.node_index(), when);
 }
 
+/** ``node_passed_in_cycle`` for node ``index`` of the nested graph ``state``. */
+[[nodiscard]] bool pass_has_gone_by(NestedGraphRuntimeStorage &nested, std::size_t index, DateTime now) {
+  NestedGraphRuntimeStorage *state = &nested;
+  while (state->started && !state->stopping) {
+    if (state->evaluation_time == now && state->evaluation_cursor != invalid_cursor) {
+      // Idle with the cursor at 0 is a completed pass. Otherwise it runs, or
+      // is paused, at its cursor.
+      return (!state->evaluating && state->evaluation_cursor == 0) || index < state->evaluation_cursor;
+    }
+    const auto host = state->parent_node();
+    const auto graph = host.graph();
+    const auto &ops = graph.type().ops_ref();
+    if (ops.parent_kind != GraphParentKind::Nested) { return false; }
+    index = host.node_index();
+    state = &graph_header<NestedGraphRuntimeStorage>(graph_context(ops.context), graph.data());
+  }
+  return false;
+}
+
 // The **push** half of nested scheduling delegation (the RFC clock
 // invariant, executor-ops style): any schedule recorded on a child graph
 // immediately wakes the parent node no later than that time. The **pull**
@@ -1266,21 +1285,20 @@ void nested_schedule_node_impl(const void *context, const GraphView &graph,
   when = std::max(when, parent_time);
 
   // A child that has run at ``when`` takes no second pass in that cycle: it
-  // has completed (cursor at 0), or it is paused and resumes at its cursor.
-  // The nodes it has passed are committed, so their notification is for the
-  // next cycle, as feedback is (mesh.rst, "pause / resume"). Recorded for now
-  // it would replace the child's later wake and then be discarded unserved
-  // (hgraph#2432).
-  const bool ran = state.started && !state.evaluating && !state.stopping && when == state.evaluation_time &&
-                   state.evaluation_cursor != invalid_cursor;
-  if (ran) {
-    if (state.evaluation_cursor != 0 && node_index >= state.evaluation_cursor) {
+  // has completed, or it is paused and resumes at its cursor. The nodes it has
+  // passed are committed, so their notification is for the next cycle, as
+  // feedback is (mesh.rst, "pause / resume"). So is one for a child that its
+  // own host's graph has passed. Recorded for now it would replace a later
+  // wake and then be discarded unserved (hgraph#2432).
+  if (state.started && !state.evaluating && !state.stopping && when == parent_time) {
+    if (when == state.evaluation_time && state.evaluation_cursor != invalid_cursor &&
+        state.evaluation_cursor != 0 && node_index >= state.evaluation_cursor) {
       // Still ahead of the pause: the resumed pass finds the node due. The
       // cached next wake holds only later times and must stay that way.
       schedule_node_impl<NestedGraphRuntimeStorage>(context, graph, node_index, when);
       return;
     }
-    when += MIN_TD;
+    if (pass_has_gone_by(state, node_index, when)) { when += MIN_TD; }
   }
   schedule_node_impl<NestedGraphRuntimeStorage>(context, graph, node_index,
                                                 when);
@@ -2643,6 +2661,14 @@ NestedGraphView::NestedGraphView(GraphView graph) : GraphView(graph.pointer()) {
 
 NodeView NestedGraphView::parent_node() const {
   return ops().parent_node_impl(ops().context, data());
+}
+
+bool node_passed_in_cycle(const NodeView &node, DateTime now) {
+  const auto graph = node.graph();
+  const auto &ops = graph.type().ops_ref();
+  return ops.parent_kind == GraphParentKind::Nested &&
+         pass_has_gone_by(graph_header<NestedGraphRuntimeStorage>(graph_context(ops.context), graph.data()),
+                          node.node_index(), now);
 }
 
 void NestedGraphView::propagate_schedule() const {

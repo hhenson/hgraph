@@ -29,6 +29,7 @@
 #include <functional>
 #include <memory>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -101,6 +102,15 @@ struct MeshEntry {
   // one cycle cost D * D child evaluations.
   std::size_t awaiting_slot{KeySlotStore::npos}; // the dependency parked on, if any
   std::vector<std::size_t> waiters{};            // instances parked on this one
+  // Key-set nodes with a reader this instance has not reached yet in this
+  // cycle: a later key change must look at them again once it resumes.
+  std::vector<std::size_t> unread_key_sets{};
+};
+
+/** One ``mesh_key_set`` node inside an instance, while it is started. */
+struct MeshKeySetReader {
+  NodePtr node{};
+  std::size_t instance_slot{KeySlotStore::npos};
 };
 
 // The instances one requester reads, and how many of them it need not check
@@ -283,6 +293,15 @@ struct MeshNodeStorage final : SlotObserver {
   // dependency rather than simply be retried; read by the settle loop when that
   // evaluation pauses.
   std::size_t pause_dependency_slot{KeySlotStore::npos};
+  // The key-set nodes in the instances, by registration index. A key created or
+  // removed while the instances run is missed by the readers that have already
+  // run (publish_missed_keys). ``fresh_key_sets`` names the nodes whose readers
+  // may have run since the last such change, so each change looks only at
+  // those. An index in it may be stale: looking at a node again is harmless.
+  std::vector<MeshKeySetReader> key_set_readers{};
+  std::vector<std::size_t> free_key_set_readers{};
+  std::vector<std::size_t> fresh_key_sets{};
+  DateTime missed_keys_time{MIN_DT};
   // Instances currently parked. Non-zero when the settle loop runs dry means a
   // dependency never settled, which is the failure the pass guard reports.
   std::size_t parked_count{0};
@@ -515,6 +534,9 @@ struct MeshSubscribeContext {
 
 struct MeshKeySetStorage {
   bool owns_output_binding{false};
+  // Where this node is registered with the enclosing mesh.
+  MeshNodeStorage *mesh{nullptr};
+  std::size_t reader_index{KeySlotStore::npos};
 };
 
 struct MeshKeySetContext {
@@ -997,6 +1019,66 @@ void remove_requester_edges(MeshNodeStorage &storage,
   }
 }
 
+// ---- readers of the mesh's own key set ----
+
+/**
+ * Give the key set again, in the next cycle, to each reader inside an instance
+ * that had already run when its keys changed. Only that reader's input is
+ * sampled, as on a rebind: ``added()`` lists every current member. The key set
+ * does not tick again, so no other reader sees anything (hgraph#2334).
+ *
+ * The first change of a cycle looks at every registered node, which is no more
+ * than the notification it sends. Later ones are silent, because the key set
+ * has ticked, and look only at nodes evaluated or resumed since the last one.
+ */
+void publish_missed_keys(MeshNodeStorage &storage, DateTime evaluation_time) {
+  auto &fresh = storage.fresh_key_sets;
+  if (storage.missed_keys_time != evaluation_time) {
+    storage.missed_keys_time = evaluation_time;
+    fresh.resize(storage.key_set_readers.size());
+    std::iota(fresh.begin(), fresh.end(), std::size_t{0});
+  }
+  std::erase_if(fresh, [&](std::size_t index) {
+    const MeshKeySetReader reader = storage.key_set_readers[index];
+    if (reader.node.data() == nullptr) { return true; }
+    const NodeView node{reader.node};
+    const bool unread = node.output(evaluation_time)
+                            .resample_forwarding_readers(evaluation_time + MIN_TD, &node_passed_in_cycle);
+    // A node still to run in this cycle reports itself when it does.
+    if (!unread || !node_passed_in_cycle(node, evaluation_time)) { return true; }
+    // A node restored from a checkpoint has no slot until it first runs.
+    if (reader.instance_slot == KeySlotStore::npos) { return false; }
+    if (MeshEntry *entry = storage.entries.entry_at(reader.instance_slot); entry != nullptr) {
+      entry->unread_key_sets.push_back(index);
+    }
+    return true;
+  });
+}
+
+/** ``view`` is about to forward the key set to its readers in this cycle. */
+void note_key_set_reader(const NodeView &view, MeshKeySetStorage &node, MeshNodeStorage &mesh) {
+  if (node.mesh == nullptr) {
+    if (mesh.free_key_set_readers.empty()) {
+      node.reader_index = mesh.key_set_readers.size();
+      mesh.key_set_readers.emplace_back();
+    } else {
+      node.reader_index = mesh.free_key_set_readers.back();
+      mesh.free_key_set_readers.pop_back();
+    }
+    node.mesh = &mesh;
+  }
+  mesh.key_set_readers[node.reader_index] =
+      MeshKeySetReader{view.pointer(), mesh.evaluating_slot_plus_one - 1};
+  mesh.fresh_key_sets.push_back(node.reader_index);
+}
+
+void forget_key_set_reader(MeshKeySetStorage &node) {
+  if (node.mesh == nullptr) { return; }
+  node.mesh->key_set_readers[node.reader_index] = {};
+  node.mesh->free_key_set_readers.push_back(node.reader_index);
+  node.mesh = nullptr;
+}
+
 // ---- instance lifecycle ----
 
 void bind_instance_inputs(const NodeView &view, const MeshNodeContext &context,
@@ -1220,7 +1302,8 @@ void remove_instance(const NodeView &view, const MeshNodeContext &context,
   return keys_input.as_set().contains(key);
 }
 
-void process_graphs_to_remove(const NodeView &view,
+/** Returns whether a key was removed. */
+bool process_graphs_to_remove(const NodeView &view,
                               const MeshNodeContext &context,
                               MeshNodeStorage &storage,
                               DateTime evaluation_time) {
@@ -1228,6 +1311,7 @@ void process_graphs_to_remove(const NodeView &view,
   // queued: a whole chain goes in this evaluation, not one level per call. It
   // ends because each removal takes out a live instance and queues only the keys
   // that instance depended on.
+  bool removed = false;
   std::vector<Value> to_remove;
   while (!storage.graphs_to_remove.empty()) {
     to_remove.clear();
@@ -1238,10 +1322,12 @@ void process_graphs_to_remove(const NodeView &view,
           it != storage.dependents.end() && !it->second.empty();
       if (!has_dependents &&
           !keys_contains(view, context, k.view(), evaluation_time)) {
+        removed = storage.find_slot(k.view()) != KeySlotStore::npos || removed;
         remove_instance(view, context, storage, k.view(), evaluation_time);
       }
     }
   }
+  return removed;
 }
 
 void reconcile_requested_keys(const NodeView &view,
@@ -1365,7 +1451,9 @@ bool mesh_evaluate_impl(const void *, const NodeView &view,
         effective_output_handle(keys_input.bound_output());
     const bool source_changed =
         storage.observe_requested_keys_source(requested_keys_source);
-    if (!storage.primed || source_changed || recovering) {
+    // A sampled key set does not name the members that left.
+    if (!storage.primed || source_changed || recovering ||
+        keys_input.delta_is_sampled_rebind()) {
       reconcile_requested_keys(view, context, storage, key_set,
                                evaluation_time);
     } else if (keys_input.modified()) {
@@ -1387,7 +1475,7 @@ bool mesh_evaluate_impl(const void *, const NodeView &view,
   }
 
   // 2. Removals queued because a dependent went away (remove_dependency).
-  process_graphs_to_remove(view, context, storage, evaluation_time);
+  static_cast<void>(process_graphs_to_remove(view, context, storage, evaluation_time));
 
   // 3. Settle loop (pause/resume). Only children selected by an input
   //    notification, creation, pause, or internal schedule enter the worklist.
@@ -1492,6 +1580,9 @@ bool mesh_evaluate_impl(const void *, const NodeView &view,
       entry->paused = false;
       storage.pause_dependency_slot = KeySlotStore::npos;
       storage.evaluating_slot_plus_one = ranked.second + 1;
+      storage.fresh_key_sets.insert(storage.fresh_key_sets.end(), entry->unread_key_sets.begin(),
+                                    entry->unread_key_sets.end());
+      entry->unread_key_sets.clear();
       const bool completed = child.evaluate(evaluation_time);
       storage.evaluating_slot_plus_one = 0;
       if (completed) {
@@ -1541,7 +1632,11 @@ bool mesh_evaluate_impl(const void *, const NodeView &view,
     const bool added_during_pass =
         drain_due_mesh_schedules(storage, evaluation_time);
     if (!evaluated && !added_during_pass) {
-      break;
+      if (storage.parked_count != 0 || storage.graphs_to_remove.empty()) { break; }
+      // The instances have settled, so an unreferenced one can go. An instance
+      // that has not run in this cycle still can, and sees the key leave.
+      if (!process_graphs_to_remove(view, context, storage, evaluation_time)) { break; }
+      publish_missed_keys(storage, evaluation_time);
     }
   }
   // Nothing is left to evaluate. An instance still parked is waiting for a
@@ -1552,7 +1647,7 @@ bool mesh_evaluate_impl(const void *, const NodeView &view,
         "mesh_ failed to settle within the cycle: {}", unsettled_detail()));
   }
   storage.current_eval_key = {};
-  process_graphs_to_remove(view, context, storage, evaluation_time);
+  storage.fresh_key_sets.clear();
   storage.evaluation_candidates.reset();
   storage.evaluation_order.clear();
   storage.refresh_all_bindings = false;
@@ -1753,6 +1848,7 @@ bool mesh_key_set_evaluate_impl(const void *, const NodeView &view,
   auto source = self.as_dict().key_set();
   bind_input_to_source(bundle.at(key_set_value_field), source);
   publish_key_set_source(view, storage, source, evaluation_time);
+  note_key_set_reader(view, storage, *MemoryUtils::cast<MeshNodeStorage>(mesh->internal_storage()));
   return true;
 }
 
@@ -1827,6 +1923,7 @@ void mesh_subscribe_stop(const NodeView &view, DateTime evaluation_time) {
 void mesh_key_set_stop(const NodeView &view, DateTime evaluation_time) {
   auto &storage = mesh_key_set_storage_of(view);
   passivate_key_set_value_input(view, evaluation_time);
+  forget_key_set_reader(storage);
   storage.owns_output_binding = false;
 }
 
@@ -2290,7 +2387,9 @@ void restore_mesh_key_set_checkpoint(const NodeView &view, const NodeCheckpointS
   auto bundle = input.as_bundle();
   rebind_input_to_source_silent(bundle.at(key_set_value_field), source);
   output.restore_checkpoint_forwarding(source, image.endpoints.front());
-  mesh_key_set_storage_of(view).owns_output_binding = true;
+  auto &storage = mesh_key_set_storage_of(view);
+  note_key_set_reader(view, storage, *MemoryUtils::cast<MeshNodeStorage>(mesh->internal_storage()));
+  storage.owns_output_binding = true;
 }
 
 [[nodiscard]] const NodeCheckpointOps &mesh_key_set_checkpoint_ops() noexcept {
@@ -2418,6 +2517,7 @@ bool MeshNodeView::add_dependency(const ValueView &key,
     // everything above it up.
     create_instance(view_, context, storage, depends_on,
                     key_entry->rank > 0 ? key_entry->rank - 1 : 0, t);
+    publish_missed_keys(storage, t);
     ValueSet on_stack;
     re_rank(storage, key, depends_on, on_stack);
     // The new instance is evaluated next pass; wait for it.

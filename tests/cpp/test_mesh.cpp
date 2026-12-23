@@ -21,7 +21,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <algorithm>
 #include <iostream>
+#include <map>
 #include <chrono>
 #include <array>
 #include <map>
@@ -902,6 +904,117 @@ struct LateKeyFn {
   }
 };
 
+// What the readers of the mesh's own key set see. An entry of ``log`` is named
+// for its reader and instance ("early 1") and reads "cycle +added -removed".
+struct MissedKeys {
+  static inline std::map<std::string, std::vector<std::string>> log{};
+
+  template <typename Keys>
+  static std::string join(const Keys &keys) {
+    std::vector<Int> sorted;
+    for (const auto &key : keys) { sorted.push_back(key.template checked_as<Int>()); }
+    std::ranges::sort(sorted);
+    std::string text;
+    for (const Int key : sorted) { text += (text.empty() ? "" : ",") + std::to_string(key); }
+    return text;
+  }
+  static void add(std::string_view reader, Int instance, DateTime now, const std::string &text) {
+    log[std::string{reader} + " " + std::to_string(instance)].push_back(
+        std::to_string(LateKeyTrace::cycle(now)) + " " + text);
+  }
+};
+
+template <int Reader>
+struct MissedKeysRead {
+  static constexpr auto name = "mesh_missed_keys_read";
+  static constexpr std::array labels{"early", "late", "passed", "own"};
+  static void eval(In<"key", TS<Int>> key, In<"keys", TSS<Int>> keys,
+                   In<"after", TS<Int>, InputActivity::Passive, InputValidity::Unchecked>, DateTime now) {
+    MissedKeys::add(labels[Reader], key.value(), now,
+                    "+" + MissedKeys::join(keys.base().as_set().added()) + " -" +
+                        MissedKeys::join(keys.base().as_set().removed()));
+  }
+};
+
+// Its key ticks once for each time a child is started for it.
+struct MissedKeysChildStart {
+  static constexpr auto name = "mesh_missed_keys_child_start";
+  static void eval(In<"key", TS<Int>> key, In<"owner", TS<Int>, InputActivity::Passive> owner, DateTime now,
+                   Out<TS<Int>> out) {
+    MissedKeys::add("start", owner.value(), now, std::to_string(key.value()));
+    out.set(key.value());
+  }
+};
+
+struct MissedKeysChildG {
+  static constexpr auto name = "mesh_missed_keys_child_g";
+  static Port<TS<Int>> compose(Wiring &w, NamedPort<"key", TS<Int>> key, Port<TS<Int>> owner) {
+    return wire<MissedKeysChildStart>(w, key, owner);
+  }
+};
+
+struct MissedKeysMapped {
+  static constexpr auto name = "mesh_missed_keys_mapped";
+  static void eval(In<"key", TS<Int>> key, In<"mapped", TSD<Int, TS<Int>>> mapped, DateTime now) {
+    const auto dict = mapped.base().as_dict();
+    MissedKeys::add("mapped", key.value(), now, MissedKeys::join(dict.keys()));
+  }
+};
+
+template <bool Nested>
+struct MissedKeysFn {
+  static constexpr auto name = Nested ? "mesh_missed_keys_nested_fn" : "mesh_missed_keys_fn";
+
+  // Reads the key set it is given, and the one it asks the mesh for.
+  struct ReaderChildG {
+    static constexpr auto name = "mesh_missed_keys_reader_child_g";
+    static void compose(Wiring &w, Port<TS<Int>> owner, Port<TSS<Int>> given) {
+      wire<MissedKeysRead<2>>(w, owner, given, owner);
+      wire<MissedKeysRead<3>>(w, owner, stdlib::mesh_keys_ref<Int>(w, "late_key_mesh"), owner);
+    }
+  };
+
+  static Port<TS<Int>> compose(Wiring &w, NamedPort<"key", TS<Int>> key, Port<TS<Int>> link) {
+    using namespace hgraph::stdlib::syntax;
+    auto keys = stdlib::mesh_keys_ref<Int>(w, "late_key_mesh");
+    wire<LateKeyAlarm>(w, key, link);
+    wire<MissedKeysRead<0>>(w, key, keys, link);
+    if constexpr (Nested) {
+      auto only = wire<stdlib::const_, TSS<Int>>(w, stdlib::make_set<Int>({0}));
+      wire<stdlib::map_sink_>(w, fn<ReaderChildG>(), key, stdlib::pass_through(keys), arg<"__keys__">(only));
+    } else {
+      auto mapped = wire<stdlib::map_>(w, fn<MissedKeysChildG>(), key, arg<"__keys__">(keys));
+      wire<MissedKeysMapped>(w, key, mapped.template as<TSD<Int, TS<Int>>>());
+    }
+    auto to   = ((link + Int{0}).template as<TS<Int>>() + Int{0}).template as<TS<Int>>();
+    auto peer = wire<stdlib::switch_, TS<Int>>(
+                    w, to, stdlib::switch_cases({{Value{Int{0}}, fn<LateKeyNoneG>()}}, fn<LateKeyPeerG>()), to)
+                    .template as<TS<Int>>();
+    wire<MissedKeysRead<1>>(w, key, keys, peer);
+    return peer;
+  }
+};
+
+// One child per group entry. It reads the key set, then its peer in the mesh.
+struct MissedKeysGroupFn {
+  static constexpr auto name = "mesh_missed_keys_group_fn";
+  struct ChildG {
+    static constexpr auto name = "mesh_missed_keys_group_child_g";
+    static Port<TS<Int>> compose(Wiring &w, NamedPort<"key", TS<Int>> key, Port<TS<Int>> link) {
+      using namespace hgraph::stdlib::syntax;
+      wire<MissedKeysRead<3>>(w, key, stdlib::mesh_keys_ref<Int>(w, "late_key_mesh"), link);
+      auto to = ((link + Int{0}).template as<TS<Int>>() + Int{0}).template as<TS<Int>>();
+      return wire<stdlib::switch_, TS<Int>>(
+                 w, to, stdlib::switch_cases({{Value{Int{0}}, fn<LateKeyNoneG>()}}, fn<LateKeyPeerG>()), to)
+          .template as<TS<Int>>();
+    }
+  };
+  static Port<TS<Int>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> group) {
+    auto mapped = wire<stdlib::map_>(w, fn<ChildG>(), group).template as<TSD<Int, TS<Int>>>();
+    return wire<stdlib::len_>(w, mapped).template as<TS<Int>>();
+  }
+};
+
 // Only ``keys`` are requested; every other link of the chain is created on
 // demand by the instance above it.
 struct TopDownChainG {
@@ -1471,6 +1584,113 @@ TEST_CASE("mesh_: a key created after an instance has run does not cost it an al
     run(reader_last, {none, links({{1, 0}, {5, 0}}), none, none, none, none, links({{1, 5}, {5, 6}})});
     CHECK(LateKeyTrace::alarms == Cycles{5, 10});
     CHECK(LateKeyTrace::sizes == Cycles{202, 703});
+  }
+}
+
+TEST_CASE("mesh_: an instance that has run sees a later key change in the next cycle", "[hgraph#2334]") {
+  using namespace hgraph;
+  using Log = std::vector<std::string>;
+  stdlib::register_standard_operators();
+  auto &log = MissedKeys::log;
+  const auto run = []<typename Fn>(std::type_identity<Fn>, std::vector<std::optional<Value>> links) {
+    MissedKeys::log.clear();
+    LateKeyTrace::alarms.clear();
+    static_cast<void>(eval_node<stdlib::mesh_, TSD<Int, TS<Int>>>(
+        fn<Fn>(), links, arg<"__name__">(Str{"late_key_mesh"})));
+  };
+  const auto links = [](std::initializer_list<std::pair<Int, Int>> changes) {
+    return std::optional<Value>{dict_delta<Int, TS<Int>>(changes)};
+  };
+  constexpr std::type_identity<MissedKeysFn<false>> plain{};
+  constexpr std::type_identity<MissedKeysFn<true>>  nested{};
+
+  SECTION("the key set had already ticked in the cycle") {
+    // Cycle 2: 1 runs, then 2 creates 3.
+    run(plain, {none, links({{1, 0}, {2, 3}})});
+    CHECK(log["early 1"] == Log{"2 +1,2 -", "3 +1,2,3 -"});
+    CHECK(log["late 1"] == Log{"2 +1,2 -", "3 +1,2,3 -"});
+    CHECK(log["early 2"] == Log{"2 +1,2 -", "3 +1,2,3 -"});
+    // These two run after the change, so they have nothing to catch up on.
+    CHECK(log["late 2"] == Log{"2 +1,2,3 -"});
+    CHECK(log["early 3"] == Log{"2 +1,2,3 -"});
+    CHECK(log["mapped 1"] == Log{"2 1,2", "3 1,2,3"});
+    CHECK(log["start 1"] == Log{"2 1", "2 2", "3 3"});
+    CHECK(LateKeyTrace::alarms == std::vector<Int>{5});
+  }
+  SECTION("the instance has finished") {
+    run(plain, {none, links({{1, 0}, {2, 0}}), none, none, none, none, links({{1, 0}, {2, 3}})});
+    CHECK(log["early 1"] == Log{"2 +1,2 -", "8 +1,2,3 -"});
+    CHECK(log["late 2"] == Log{"2 +1,2 -", "7 +3 -"});
+    CHECK(log["mapped 1"] == Log{"2 1,2", "8 1,2,3"});
+    CHECK(log["start 1"] == Log{"2 1", "2 2", "8 3"});
+    CHECK(LateKeyTrace::alarms == std::vector<Int>{5, 10});
+  }
+  SECTION("the instance is paused between its readers") {
+    // Cycle 7: 1 waits for 5, and 5 creates 6.
+    run(plain, {none, links({{1, 0}, {5, 0}}), none, none, none, none, links({{1, 5}, {5, 6}})});
+    CHECK(log["early 1"] == Log{"2 +1,5 -", "8 +1,5,6 -"});
+    CHECK(log["late 1"] == Log{"2 +1,5 -", "7 +6 -"});
+    CHECK(log["start 1"] == Log{"2 1", "2 5", "8 6"});
+    CHECK(LateKeyTrace::alarms == std::vector<Int>{5, 10});
+  }
+  SECTION("several keys are created after it has run") {
+    // Cycle 2: 2 creates 3, and 4 creates 5.
+    run(plain, {none, links({{1, 0}, {2, 3}, {4, 5}})});
+    CHECK(log["early 1"] == Log{"2 +1,2,4 -", "3 +1,2,3,4,5 -"});
+    CHECK(log["start 1"] == Log{"2 1", "2 2", "2 4", "3 3", "3 5"});
+  }
+  SECTION("a key is removed after it has run") {
+    // Cycle 5: 2 drops 3, which goes once every instance has settled.
+    run(plain, {none, links({{1, 0}, {2, 3}}), none, none, links({{1, 0}, {2, 0}})});
+    CHECK(log["early 1"] == Log{"2 +1,2 -", "3 +1,2,3 -", "6 +1,2 -"});
+    CHECK(log["mapped 1"] == Log{"2 1,2", "3 1,2,3", "6 1,2"});
+    CHECK(log["start 1"] == Log{"2 1", "2 2", "3 3"});
+  }
+  SECTION("a key is removed and the instance has not run") {
+    run(plain, {none, links({{1, 0}, {2, 3}}), none, none, none, links({{2, 0}})});
+    CHECK(log["early 1"] == Log{"2 +1,2 -", "3 +1,2,3 -", "6 + -3"});
+    CHECK(log["mapped 1"] == Log{"2 1,2", "3 1,2,3", "6 1,2"});
+  }
+  SECTION("a key is removed, and added again before the reader runs") {
+    run(plain, {none, links({{1, 0}, {2, 3}}), none, none, links({{1, 0}, {2, 0}}), links({{3, 0}})});
+    CHECK(log["early 1"] == Log{"2 +1,2 -", "3 +1,2,3 -", "6 +1,2,3 -"});
+    CHECK(log["mapped 1"].back() == "6 1,2,3");
+    CHECK(log["start 1"] == Log{"2 1", "2 2", "3 3", "6 3"});
+  }
+  SECTION("a key is removed, and another takes its place before the reader runs") {
+    run(plain, {none, links({{1, 0}, {2, 3}}), none, none, links({{1, 0}, {2, 0}}), links({{9, 0}})});
+    CHECK(log["early 1"].back() == "6 +1,2,9 -");
+    CHECK(log["mapped 1"].back() == "6 1,2,9");
+    CHECK(log["start 1"] == Log{"2 1", "2 2", "3 3", "6 9"});
+  }
+  SECTION("the reader is in a graph nested in the instance") {
+    run(nested, {none, links({{1, 0}, {2, 0}}), none, none, none, none, links({{1, 0}, {2, 3}})});
+    CHECK(log["passed 1"] == Log{"2 +1,2 -", "8 +1,2,3 -"});
+    CHECK(log["own 1"] == Log{"2 +1,2 -", "8 +1,2,3 -"});
+    CHECK(LateKeyTrace::alarms == std::vector<Int>{5, 10});
+    run(nested, {none, links({{1, 0}, {2, 3}})});
+    CHECK(log["passed 1"] == Log{"2 +1,2 -", "3 +1,2,3 -"});
+    CHECK(log["own 1"] == Log{"2 +1,2 -", "3 +1,2,3 -"});
+  }
+}
+
+TEST_CASE("mesh_: a key asked for by one map_ child reaches its siblings", "[hgraph#2334]") {
+  using namespace hgraph;
+  using Log = std::vector<std::string>;
+  stdlib::register_standard_operators();
+  const auto group = [](std::initializer_list<std::pair<Int, Int>> links) {
+    return std::optional<Value>{dict_delta<Int, TSD<Int, TS<Int>>>({{Int{7}, dict_delta<Int, TS<Int>>(links)}})};
+  };
+  // Cycle 4: one child asks for key 9. Its sibling has nothing else to do.
+  for (const Int asking : {Int{1}, Int{2}}) {
+    CAPTURE(asking);
+    MissedKeys::log.clear();
+    static_cast<void>(eval_node<stdlib::mesh_, TSD<Int, TSD<Int, TS<Int>>>>(
+        fn<MissedKeysGroupFn>(),
+        std::vector<std::optional<Value>>{none, group({{1, 0}, {2, 0}}), none, group({{asking, 9}})},
+        arg<"__name__">(Str{"late_key_mesh"})));
+    CHECK(MissedKeys::log["own " + std::to_string(asking)] == Log{"2 +7 -", "5 +7,9 -"});
+    CHECK(MissedKeys::log["own " + std::to_string(3 - asking)] == Log{"2 +7 -", "4 +9 -"});
   }
 }
 

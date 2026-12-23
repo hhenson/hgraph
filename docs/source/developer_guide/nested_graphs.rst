@@ -381,7 +381,8 @@ past.
 
 A child gets one pass in a cycle. A notification for now can still reach a node
 that this pass has already gone by: the child has completed, or it is paused and
-the node is behind its cursor. The notification is then recorded for the next
+the node is behind its cursor, or the child did not run and the graph of its host
+has gone by the host. The notification is then recorded for the next
 cycle, as feedback is (:doc:`mesh`, "pause / resume"). Recorded for now, it would
 take the place of the child's later wake and be discarded with the parent's
 completed pass, and an alarm set for a later cycle would never fire
@@ -870,9 +871,10 @@ graph ops (no separate engine/clock object; see the recorded decision):
   map is idle, and the heap cost two ``O(log n)`` operations per child per
   cycle (plus a clock lookup per push in ``mesh``) for a set whose order is
   irrelevant. Future deadlines keep using the heap; the bit set is drained
-  into the evaluation candidates at the start of the next map evaluation,
-  bits raised during an evaluation are dropped exactly as the heap's stale
-  due entries were, and removal of an entry clears its bit.
+  into the evaluation candidates at the start of the next map evaluation, and
+  removal of an entry clears its bit. A bit raised while the map is evaluating
+  names a child that this pass has not run (one that has run is due in the next
+  cycle), so the map runs it before the pass ends (hgraph#2334).
 
 The push tells a keyed parent *when* but not *which child*. For ``map_`` and
 ``mesh_`` that identity matters: both operators keep sparse child worklists,
