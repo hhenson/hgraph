@@ -1896,10 +1896,10 @@ Parameters
 Time-series inputs are live graph edges. Wiring-time scalar choices
 are fixed when the graph is built.
 
-``lhs`` : time-series; ``TS[bool]``, ``TS[int]``, ``TS[str]``, ``TS[date]``, ``TS[datetime]``, ``TS[timedelta]``, ``TS[float]``, ``TSL[TIME_SERIES_TYPE, SIZE]``, ``TIME_SERIES_TYPE``, ``TS[SCALAR]``, ``TSS[K]``, ``TSD[K, V]``, ``TSD[K, TS[float]]``
+``lhs`` : time-series; ``TS[bool]``, ``TS[int]``, ``TS[str]``, ``TS[date]``, ``TS[datetime]``, ``TS[timedelta]``, ``TS[float]``, ``TSL[TIME_SERIES_TYPE, SIZE]``, ``TS[SCALAR]``, ``TIME_SERIES_TYPE``, ``TSS[K]``, ``TSD[K, V]``, ``TSD[K, TS[float]]``
    Left-hand value.
 
-``rhs`` : time-series; ``TS[bool]``, ``TS[int]``, ``TS[str]``, ``TS[date]``, ``TS[datetime]``, ``TS[timedelta]``, ``TS[float]``, ``TSL[TIME_SERIES_TYPE_1, SIZE]``, ``TIME_SERIES_TYPE_1``, ``TS[SCALAR]``, ``TSS[K]``, ``TSD[K, V]``, ``TSD[K, TS[float]]``
+``rhs`` : time-series; ``TS[bool]``, ``TS[int]``, ``TS[str]``, ``TS[date]``, ``TS[datetime]``, ``TS[timedelta]``, ``TS[float]``, ``TSL[TIME_SERIES_TYPE_1, SIZE]``, ``TS[SCALAR]``, ``TIME_SERIES_TYPE_1``, ``TSS[K]``, ``TSD[K, V]``, ``TSD[K, TS[float]]``
    Right-hand value.
 
 ``epsilon`` : scalar, time-series; ``float``, ``TS[float]``
@@ -1931,8 +1931,8 @@ Accepted native overloads
    eq_(lhs: TS[int], rhs: TS[float], epsilon: float = ...) -> TS[bool]
    eq_(lhs: TS[float], rhs: TS[int], epsilon: float = ...) -> TS[bool]
    eq_(lhs: TSL[TIME_SERIES_TYPE, SIZE], rhs: TSL[TIME_SERIES_TYPE_1, SIZE]) -> TS[bool]
-   eq_(lhs: TIME_SERIES_TYPE, rhs: TIME_SERIES_TYPE_1) -> TS[bool]
    eq_(lhs: TS[SCALAR], rhs: TS[SCALAR]) -> TS[bool]
+   eq_(lhs: TIME_SERIES_TYPE, rhs: TIME_SERIES_TYPE_1) -> TS[bool]
    eq_(lhs: TSS[K], rhs: TSS[K]) -> TS[bool]
    eq_(lhs: TSD[K, V], rhs: TSD[K, V]) -> TS[bool]
    eq_(lhs: TSD[K, TS[float]], rhs: TSD[K, TS[float]], epsilon: TS[float]) -> TS[bool]
@@ -4939,10 +4939,10 @@ Parameters
 Time-series inputs are live graph edges. Wiring-time scalar choices
 are fixed when the graph is built.
 
-``lhs`` : time-series; ``TS[bool]``, ``TS[int]``, ``TS[float]``, ``TS[str]``, ``TS[date]``, ``TS[datetime]``, ``TS[timedelta]``, ``TSL[TIME_SERIES_TYPE, SIZE]``, ``TIME_SERIES_TYPE``, ``TS[SCALAR]``
+``lhs`` : time-series; ``TS[bool]``, ``TS[int]``, ``TS[float]``, ``TS[str]``, ``TS[date]``, ``TS[datetime]``, ``TS[timedelta]``, ``TSL[TIME_SERIES_TYPE, SIZE]``, ``TS[SCALAR]``, ``TIME_SERIES_TYPE``
    Left-hand value.
 
-``rhs`` : time-series; ``TS[bool]``, ``TS[int]``, ``TS[float]``, ``TS[str]``, ``TS[date]``, ``TS[datetime]``, ``TS[timedelta]``, ``TSL[TIME_SERIES_TYPE_1, SIZE]``, ``TIME_SERIES_TYPE_1``, ``TS[SCALAR]``
+``rhs`` : time-series; ``TS[bool]``, ``TS[int]``, ``TS[float]``, ``TS[str]``, ``TS[date]``, ``TS[datetime]``, ``TS[timedelta]``, ``TSL[TIME_SERIES_TYPE_1, SIZE]``, ``TS[SCALAR]``, ``TIME_SERIES_TYPE_1``
    Right-hand value.
 
 Returns
@@ -4971,8 +4971,8 @@ Accepted native overloads
    ne_(lhs: TS[int], rhs: TS[float]) -> TS[bool]
    ne_(lhs: TS[float], rhs: TS[int]) -> TS[bool]
    ne_(lhs: TSL[TIME_SERIES_TYPE, SIZE], rhs: TSL[TIME_SERIES_TYPE_1, SIZE]) -> TS[bool]
-   ne_(lhs: TIME_SERIES_TYPE, rhs: TIME_SERIES_TYPE_1) -> TS[bool]
    ne_(lhs: TS[SCALAR], rhs: TS[SCALAR]) -> TS[bool]
+   ne_(lhs: TIME_SERIES_TYPE, rhs: TIME_SERIES_TYPE_1) -> TS[bool]
 
 .. _python-operator-neg_:
 
