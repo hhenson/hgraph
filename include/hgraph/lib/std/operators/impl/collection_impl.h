@@ -32,6 +32,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include <algorithm>
 #include <compare>
 #include <cmath>
 #include <limits>
@@ -98,10 +99,22 @@ namespace hgraph::stdlib
             }
         };
 
+        /** When each operand of a dictionary ``union`` was last re-pointed. */
+        struct OperandSamples
+        {
+            DateTime lhs{MIN_DT};
+            DateTime rhs{MIN_DT};
+        };
+
         /** The state of a ``tsd_binary`` operator. */
         struct DictSources
         {
             OperandSources operands{};
+            /** For ``union``: the samples from before a restore, which the
+                restored inputs do not report. Never per-tick state. */
+            OperandSamples restored_samples{};
+            /** Set by a restore, so that the start that follows keeps it. */
+            bool restored{false};
             /** For ``union``: whether the output's collection child of a key
                 follows lhs (or else rhs). It holds only keys that both
                 operands had when one of them ticked; a key without an entry
@@ -2514,7 +2527,10 @@ namespace hgraph::stdlib
                 return ops;
             }
 
-            static void start(State<DictSources> sources) { sources.set(DictSources{}); }
+            static void start(State<DictSources> sources)
+            {
+                if (!std::exchange(sources.modify().restored, false)) { sources.set(DictSources{}); }
+            }
 
           protected:
             static void reconcile(const TSDInputView &lhs, const TSDInputView &rhs, State<DictSources> &sources,
@@ -2526,13 +2542,16 @@ namespace hgraph::stdlib
                 };
                 const OperandSources current{storage(lhs), storage(rhs), now};
                 // Cleared until the output is written: see tss_binary.
-                DictSources previous    = std::exchange(sources.modify(), DictSources{});
+                const OperandSamples samples = sources.ref().restored_samples;
+                DictSources previous    = std::exchange(sources.modify(), DictSources{.restored_samples = samples});
                 auto       &follows_lhs = previous.follows_lhs;
                 const bool  incremental = out.valid() && current.follows(previous.operands, lhs, rhs);
                 if (!incremental) { follows_lhs.clear(); }
 
-                const auto changed_at = [&](const TSInputView &child) {
-                    return child.modified() ? now : child.last_modified_time();
+                // A re-pointed operand changed in all its children then.
+                const auto changed_at = [&](bool is_lhs, const TSInputView &child) {
+                    return child.modified() ? now
+                                            : std::max(child.last_modified_time(), is_lhs ? samples.lhs : samples.rhs);
                 };
                 // Whether the output child of a key takes this operand, whose
                 // valid child changed at ``changed``.
@@ -2544,7 +2563,8 @@ namespace hgraph::stdlib
                     {
                         const TSInputView rival = other.at_slot(slot);
                         if (!rival.valid()) { return true; }
-                        return is_lhs ? changed >= changed_at(rival) : changed > changed_at(rival);
+                        const DateTime rival_changed = changed_at(!is_lhs, rival);
+                        return is_lhs ? changed >= rival_changed : changed > rival_changed;
                     }
                     else { return is_lhs && Shared == SharedKey::Lhs; }
                 };
@@ -2602,7 +2622,7 @@ namespace hgraph::stdlib
                         for (const auto [key, child] : (is_lhs ? lhs : rhs).items())
                         {
                             if (!child.valid() || child.modified()) { continue; }
-                            if (supplies(is_lhs, key, child.last_modified_time()))
+                            if (supplies(is_lhs, key, changed_at(is_lhs, child)))
                             {
                                 adopt_tsd_child(mutation, out, key, child);
                             }
@@ -2663,11 +2683,69 @@ namespace hgraph::stdlib
         {
             static constexpr auto name = "union_tsd";
 
+            /**
+             * The state is derived but for one thing: when an operand was
+             * re-pointed. It decides which operand supplies a key that both
+             * hold, and a restored input does not know it: the link of a node
+             * input is not in the image at all (hgraph#2544). So the image
+             * holds that time for each operand, read from the inputs when the
+             * checkpoint is taken. An image without it, from before this was
+             * recorded, restores as if no operand had been re-pointed.
+             */
+            static const NodeCheckpointOps &checkpoint_ops() noexcept
+            {
+                static const NodeCheckpointOps ops{
+                    .supported = true, .capture_impl = &capture, .restore_impl = &restore};
+                return ops;
+            }
+
             static void eval(In<"lhs", TSD<ScalarVar<"K">, TsVar<"V">>, InputValidity::Unchecked> lhs,
                              In<"rhs", TSD<ScalarVar<"K">, TsVar<"V">>, InputValidity::Unchecked> rhs,
                              State<DictSources> sources, Out<TSD<ScalarVar<"K">, TsVar<"V">>> out)
             {
                 reconcile(lhs, rhs, sources, out);
+            }
+
+          private:
+            static constexpr Int image_version = 1;
+
+            static NodeCheckpointState capture(const NodeView &node, const CaptureGraphCheckpoint &)
+            {
+                const auto  input    = node.input(node.graph().evaluation_time());
+                const auto &restored = node.state().checked_as<DictSources>().restored_samples;
+                const auto  lhs      = std::max(input.indexed_child_at(0).last_sample_time(), restored.lhs);
+                const auto  rhs      = std::max(input.indexed_child_at(1).last_sample_time(), restored.rhs);
+                NodeCheckpointState image;
+                if (lhs == MIN_DT && rhs == MIN_DT) { return image; }
+                ListBuilder fields{TypeRegistry::instance().scalar_type<Int>()};
+                fields.push_back(Int{image_version});
+                for (const DateTime time : {lhs, rhs})
+                {
+                    fields.push_back(static_cast<Int>(time.time_since_epoch().count()));
+                }
+                image.payload = fields.build();
+                return image;
+            }
+
+            static void restore(const NodeView &node, const NodeCheckpointState &image, DateTime start,
+                                const RestoreGraphCheckpoint &)
+            {
+                if (!image.payload.has_value()) { return; }
+                const auto fields = image.payload.view().as_list();
+                if (fields.size() != 3 || fields.at(0).checked_as<Int>() != image_version)
+                {
+                    throw std::invalid_argument("component checkpoint: union image version is unknown");
+                }
+                const auto sample = [&](std::size_t index) {
+                    const DateTime time{DateTime::duration{fields.at(index).checked_as<Int>()}};
+                    if (time < MIN_DT || time >= start)
+                    {
+                        throw std::invalid_argument("component checkpoint: union operand sample is outside the cut");
+                    }
+                    return time;
+                };
+                State<DictSources>{node.state()}.set(
+                    DictSources{.restored_samples = {.lhs = sample(1), .rhs = sample(2)}, .restored = true});
             }
         };
 

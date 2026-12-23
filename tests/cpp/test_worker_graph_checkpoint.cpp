@@ -27,7 +27,9 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -293,6 +295,109 @@ namespace
         }
     };
 
+    /** The selector of ``MovingDictWorker``: bits 12 and 13 say which operand
+        to take from now on, or no tick for zero. */
+    struct Selection
+    {
+        static constexpr auto name = "worker_checkpoint_selection";
+        static void           eval(In<"in", TS<Int>> in, Out<TS<Int>> out)
+        {
+            const Int part = (in.value() >> 12) & 3;
+            if (part != 0) { out.set(part & 1); }
+        }
+    };
+    struct IsFirst
+    {
+        static constexpr auto name = "worker_checkpoint_is_first";
+        static void           eval(In<"pick", TS<Int>> pick, Out<TS<Bool>> out) { out.set(pick.value() == 1); }
+    };
+
+    using IntsPort = Port<KeyedInts>;
+    IntsPort select_dict(Wiring &w, Port<TS<Int>> pick, IntsPort first, IntsPort second)
+    {
+        auto condition = wire<IsFirst>(w, pick).as<TS<Bool>>();
+        return wire<stdlib::if_then_else>(w, condition, first, second).as<KeyedInts>();
+    }
+    template <typename L, typename R> IntsPort union_of(Wiring &w, L lhs, R rhs)
+    {
+        return wire<stdlib::bit_or>(w, lhs, rhs).template as<KeyedInts>();
+    }
+
+    struct MovingLhs
+    {
+        static IntsPort compose(Wiring &w, Port<TS<Int>> pick, IntsPort first, IntsPort second, IntsPort other)
+        {
+            return union_of(w, select_dict(w, pick, first, second), other);
+        }
+    };
+    struct MovingRhs
+    {
+        static IntsPort compose(Wiring &w, Port<TS<Int>> pick, IntsPort first, IntsPort second, IntsPort other)
+        {
+            return union_of(w, other, select_dict(w, pick, first, second));
+        }
+    };
+    struct MovingBoth
+    {
+        static IntsPort compose(Wiring &w, Port<TS<Int>> pick, IntsPort first, IntsPort second, IntsPort other)
+        {
+            auto lhs = select_dict(w, pick, first, second);
+            return union_of(w, lhs, select_dict(w, pick, other, lhs));
+        }
+    };
+    struct MovingPassive
+    {
+        static IntsPort compose(Wiring &w, Port<TS<Int>> pick, IntsPort first, IntsPort second, IntsPort other)
+        {
+            return union_of(w, passive(select_dict(w, pick, first, second)), other);
+        }
+    };
+    struct MovingBesidePassive
+    {
+        static IntsPort compose(Wiring &w, Port<TS<Int>> pick, IntsPort first, IntsPort second, IntsPort other)
+        {
+            return union_of(w, select_dict(w, pick, first, second), passive(other));
+        }
+    };
+    /** The operands do not move, but a new branch samples both of them. */
+    template <bool Swap> struct UnionBranch
+    {
+        static constexpr auto name = "worker_checkpoint_union_branch";
+        static IntsPort       compose(Wiring &w, IntsPort lhs, IntsPort rhs)
+        {
+            return Swap ? union_of(w, rhs, lhs) : union_of(w, lhs, rhs);
+        }
+    };
+    struct UnionInSwitch
+    {
+        static IntsPort compose(Wiring &w, Port<TS<Int>> pick, IntsPort first, IntsPort, IntsPort other)
+        {
+            return wire<stdlib::switch_, KeyedInts>(
+                w, pick, stdlib::switch_cases({{Value{Int{0}}, fn<UnionBranch<false>>()},
+                                               {Value{Int{1}}, fn<UnionBranch<true>>()}}),
+                first, other);
+        }
+    };
+
+    /** ``Body`` over three dictionaries and a selector that moves an operand. */
+    template <typename Body> struct MovingDictWorker
+    {
+        static constexpr auto name = "worker_checkpoint_moving_dict_graph";
+        static void           compose(Wiring &w)
+        {
+            const auto enclosing = w.checkpoint_component("worker");
+            auto       in        = wire<boundary_source_impl, TS<Int>>(w, Str{"in"});
+            auto       pick      = wire<Selection>(w, in).template as<TS<Int>>();
+            auto       first     = wire<Change<0>>(w, in).template as<KeyedInts>();
+            auto       second    = wire<Change<4>>(w, in).template as<KeyedInts>();
+            auto       other     = wire<Change<8>>(w, in).template as<KeyedInts>();
+            auto       scale     = wire<stdlib::const_>(w, Int{2}).template as<TS<Int>>();
+            auto       joined    = Body::compose(w, pick, first, second, other);
+            wire<boundary_sink_impl>(w, wire<Digest>(w, joined, scale), Str{"out"});
+            (void)w.checkpoint_component(enclosing);
+        }
+    };
+
     const DateTime test_end = MIN_ST + TimeDelta{1000};
 
     using Collected = std::vector<std::optional<Int>>;
@@ -329,6 +434,25 @@ namespace
         encode_graph_checkpoint(host.capture(), bytes, cycle_time(split));
         host.stop();
         return bytes;
+    }
+
+    /** Each generation restores the one before, so an image of a RESTORED graph
+        has to be as good as an image of one that ran from nothing. */
+    template <typename Graph = Worker> Collected run_with_every_break(const std::vector<Int> &masks)
+    {
+        Collected   collected;
+        std::string bytes = run_until<Graph>(masks, 1, collected);
+        for (std::size_t cycle = 1; cycle < masks.size(); ++cycle)
+        {
+            const auto           image = decode_graph_checkpoint(bytes);
+            DistributedChildHost host{build_graph<Graph>(), test_end};
+            host.start_restored(cycle_time(cycle), image);
+            drive(host, cycle, masks[cycle], collected);
+            bytes.clear();
+            encode_graph_checkpoint(host.capture(), bytes, cycle_time(cycle + 1));
+            host.stop();
+        }
+        return collected;
     }
 
     void register_types()
@@ -405,25 +529,66 @@ TEMPLATE_TEST_CASE("worker graph checkpoint: a break is invisible to an operator
     }
 }
 
+// A union takes the operand that changed last, and an operand that was
+// re-pointed changed then. A restored union must still know it (hgraph#2544).
+TEMPLATE_TEST_CASE("worker graph checkpoint: a break is invisible to a union whose operand was re-pointed",
+                   "[checkpoint][worker]", MovingLhs, MovingRhs, MovingBoth, MovingPassive, MovingBesidePassive,
+                   UnionInSwitch)
+{
+    register_types();
+    using Graph = MovingDictWorker<TestType>;
+    // From the right, one digit each for ``first``, ``second`` and ``other``;
+    // the fourth selects (1: ``first``, 2: ``second``).
+    std::vector<std::vector<Int>> runs{
+        // The issue: x in all three, the move, then a tick of another key.
+        {0x1055, 0x0500, 0x2000, 0x0600, 0x0060, 0x1000, 0x0700},
+        // The re-pointed operand is not the latest any more.
+        {0x1055, 0x0500, 0x2000, 0x0500, 0x0600, 0x0006, 0x0060, 0x0700},
+    };
+    for (std::uint32_t seed = 1; seed <= 6; ++seed)
+    {
+        std::minstd_rand random{seed};
+        std::vector<Int> run{0x1655};
+        while (run.size() < 16)
+        {
+            // At most two of the four change, so that a key often stands still.
+            Int change = 0;
+            for (int count = 0; count < 2; ++count)
+            {
+                const auto digit = random() % 4;
+                change |= static_cast<Int>(digit == 3 ? 1 + random() % 2 : 4 + random() % 8) << (4 * digit);
+            }
+            run.push_back(change);
+        }
+        runs.push_back(std::move(run));
+    }
+    for (std::size_t index = 0; index < runs.size(); ++index)
+    {
+        const auto &changes  = runs[index];
+        const auto  expected = run_uninterrupted<Graph>(changes);
+        for (std::size_t split = 1; split < changes.size(); ++split)
+        {
+            CAPTURE(index, split);
+            Collected            collected;
+            const auto           image = decode_graph_checkpoint(run_until<Graph>(changes, split, collected));
+            DistributedChildHost resumed{build_graph<Graph>(), test_end};
+            resumed.start_restored(cycle_time(split), image);
+            for (std::size_t cycle = split; cycle < changes.size(); ++cycle)
+            {
+                drive(resumed, cycle, changes[cycle], collected);
+            }
+            resumed.stop();
+            CHECK(collected == expected);
+        }
+        CAPTURE(index);
+        CHECK(run_with_every_break<Graph>(changes) == expected);
+    }
+}
+
 TEST_CASE("worker graph checkpoint: a break at every cycle boundary is invisible", "[checkpoint][worker]")
 {
     register_types();
-    // Each generation restores the one before, so an image of a RESTORED graph
-    // has to be as good as an image of one that ran from nothing.
-    Collected   collected;
-    std::string bytes = run_until(churn, 1, collected);
-    for (std::size_t cycle = 1; cycle < churn.size(); ++cycle)
-    {
-        CAPTURE(cycle);
-        const auto           image = decode_graph_checkpoint(bytes);
-        DistributedChildHost host{build_graph<Worker>(), test_end};
-        host.start_restored(cycle_time(cycle), image);
-        drive(host, cycle, churn[cycle], collected);
-        bytes.clear();
-        encode_graph_checkpoint(host.capture(), bytes, cycle_time(cycle + 1));
-        host.stop();
-    }
-    CHECK(collected == run_uninterrupted(churn));
+    CHECK(run_with_every_break(churn) == run_uninterrupted(churn));
 }
 
 TEST_CASE("worker graph checkpoint: starting from an image ticks nothing", "[checkpoint][worker]")
