@@ -2730,6 +2730,25 @@ namespace hgraph
             }
         }
 
+        /** Raise where ``size`` is above the limit of ``target`` and above what
+            its list holds, so that only the change would make it that long. */
+        void check_list_growth(const DeltaTarget &target, std::size_t size, std::string_view field)
+        {
+            if (target.growth == nullptr || size <= target.growth->size) { return; }
+            // A list an earlier part of the change writes may be shorter by then.
+            if (target.out != nullptr && !target.changed && size <= target.out->as_list().size()) { return; }
+            std::string name{field};
+            for (const auto *at = target.path; at != nullptr; at = at->parent)
+            {
+                const std::string_view separator = name.empty() || name.front() == '[' ? "" : ".";
+                name = fmt::format("{}{}{}", at->field.empty() ? std::string_view{"[]"} : at->field, separator, name);
+            }
+            throw std::invalid_argument(
+                fmt::format("{} would grow a list to {} elements, above the limit of {} that {} sets",
+                            name.empty() ? "a position" : fmt::format("'{}'", name), size, target.growth->size,
+                            target.growth->setting));
+        }
+
         /** Applying a set or dictionary delta reads every field, while a
             decoder leaves a field the text omits, or gives as null, unset. */
         void require_all_fields(const ValueView &delta, const char *message)
@@ -2745,12 +2764,20 @@ namespace hgraph
     void validate_delta(const TSValueTypeMetaData &schema, const ValueView &delta, const DeltaTarget &target)
     {
         if (!delta.has_value()) { return; }  // an unchanged or withdrawn child
-        // Only a window's own state decides, so nothing else looks its child up.
-        const bool stateful = target.out != nullptr && schema.contains_window();
+        // Only the state of a window or of a list with a limit decides, so
+        // nothing else looks its child up.
+        const bool stateful = target.out != nullptr &&
+                              (schema.contains_window() || (target.growth != nullptr && schema.contains_unbounded_tsl()));
         const auto validate_child = [&](const TSValueTypeMetaData &child_schema, const ValueView &child,
-                                        const std::optional<TSOutputView> &held, bool changed) {
+                                        const std::optional<TSOutputView> &held, bool changed,
+                                        std::string_view field = {}) {
+            const DeltaPath path{.parent = target.path, .field = field};
             validate_delta(child_schema, child,
-                           {.out = held ? &*held : nullptr, .now = target.now, .changed = target.changed || changed});
+                           {.out     = held ? &*held : nullptr,
+                            .now     = target.now,
+                            .changed = target.changed || changed,
+                            .growth  = target.growth,
+                            .path    = &path});
         };
         switch (schema.kind)
         {
@@ -2792,7 +2819,8 @@ namespace hgraph
                         const auto bundle = target.out->as_bundle();
                         held.emplace(bundle.at(index));
                     }
-                    validate_child(*schema.fields()[index].type, fields.at(index), held, false);
+                    validate_child(*schema.fields()[index].type, fields.at(index), held, false,
+                                   schema.fields()[index].name);
                 }
                 return;
             }
@@ -2824,6 +2852,7 @@ namespace hgraph
                     const auto length = size.checked_as<Int>();
                     if (length < 0 || !schema.is_unbounded_tsl()) { throw std::invalid_argument("invalid TSL resize"); }
                     limit = static_cast<std::size_t>(length);
+                    check_list_growth(target, limit, "size_modified");
                 }
                 if (modified.has_value())
                 {
@@ -2839,6 +2868,11 @@ namespace hgraph
                         }
                         std::optional<TSOutputView> held;
                         const auto                  index = static_cast<std::size_t>(position.checked_as<Int>());
+                        // A given length is checked already, and is not exceeded.
+                        if (!size.has_value() && schema.is_unbounded_tsl())
+                        {
+                            check_list_growth(target, index + 1, bare ? "" : "modified");
+                        }
                         if (stateful)
                         {
                             const auto list = target.out->as_list();
