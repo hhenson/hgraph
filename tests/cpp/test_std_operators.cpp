@@ -4738,8 +4738,8 @@ TEST_CASE("std operators: a dictionary that has never ticked compares as an empt
     };
     check(a, values<Value>(none, one()), values<Value>(none, one()), values<Bool>(true, true), values<Bool>(false, false));
     check(a, values<Value>(none, one()), values<Value>(one(), none), values<Bool>(false, true), values<Bool>(true, false));
-    // The integer is missing on the left, which is a difference.
-    check(late, values<Value>(none, none), values<Value>(none, none), values<Bool>(false, true), values<Bool>(true, false));
+    // The left bundle has no value until its integer ticks, so there is no result (hgraph#2565).
+    check(late, values<Value>(none, none), values<Value>(none, none), values<Bool>(none, true), values<Bool>(none, false));
 }
 
 TEST_CASE("std operators: fixed TSL comparisons and extrema match Python contracts")
