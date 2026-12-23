@@ -178,6 +178,14 @@ namespace hgraph::stdlib::tsb_equality_detail
 
         static bool requires_(const ResolutionMap &, OperatorCallContext context) { return compares_bundles(context); }
 
+        // The plan is derived: ``start`` makes it from the schema again, so a
+        // checkpoint has nothing to save for this node (hgraph#2568).
+        static const NodeCheckpointOps &checkpoint_ops() noexcept
+        {
+            static const NodeCheckpointOps ops{.supported = true};
+            return ops;
+        }
+
         static void start(In<"lhs", TsVar<"L">, InputValidity::Unchecked> lhs, State<PairPlan> plan)
         {
             const TSInputView &left = lhs;
