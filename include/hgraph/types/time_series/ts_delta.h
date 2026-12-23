@@ -92,18 +92,37 @@ namespace hgraph
         value and original evaluation time, in oldest-first order. */
     HGRAPH_EXPORT void validate_window_delta(const TSValueTypeMetaData &schema, const ValueView &delta);
 
+    /** How long a change may make an unbounded list. A few characters of text
+        can name any length, so a change read from text is given a limit. */
+    struct ListGrowthLimit
+    {
+        std::size_t      size{0};
+        std::string_view setting{};  ///< what an error names as the way to change it
+    };
+
+    /** Where a position is in a change, for an error to name. */
+    struct DeltaPath
+    {
+        const DeltaPath *parent{nullptr};
+        std::string_view field{};  ///< empty for an element of a list or dictionary
+    };
+
     /** The position a change is checked against before any of it is written. */
     struct DeltaTarget
     {
         const TSOutputView *out{nullptr};    ///< null where the change creates the position
         DateTime            now{MIN_DT};     ///< the cycle the change is for
         bool                changed{false};  ///< an earlier part of the same change writes it
+        const ListGrowthLimit *growth{nullptr};  ///< null where lists may grow to any length
+        const DeltaPath       *path{nullptr};    ///< null at the root of the change
     };
 
     /** Raise for a canonical delta of ``schema`` that ``apply_delta`` would
         refuse at ``target``: a set or dictionary delta with an unset field, a
         list position outside the declared size, or a window delta that is
-        malformed or does not fit what the window holds, at any depth. A caller
+        malformed or does not fit what the window holds, at any depth. With
+        ``target.growth``, also for a length or a position that would make an
+        unbounded list longer than both that limit and what it holds. A caller
         that must change nothing on failure asks before it applies the first
         change. */
     HGRAPH_EXPORT void validate_delta(const TSValueTypeMetaData &schema, const ValueView &delta,

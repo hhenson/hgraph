@@ -312,6 +312,16 @@ Wire-format decisions (vs Python, recorded):
   An empty array or object stands for no change; an omitted or null field is an
   error. A set that is not below such an object may leave either field out.
   A window event cannot follow another change to the same window in one message.
+- ``size_modified`` and the positions under ``modified`` may not grow an
+  unbounded ``TSL`` beyond ``json_list_size_limit``, at any depth, because a few
+  characters can name any length (hgraph#2521). ``validate_delta`` refuses the
+  message before anything is written, and the error names the field, the size and
+  the setting. The default is 1,000,000 elements. ``set_json_list_size_limit``
+  (Python: ``hgraph.set_json_list_size_limit``) changes it for the process, and
+  running graphs use it from the next message on. 0 (in Python also ``"off"``)
+  removes it. The limit is for each list, not for the sum over a message.
+  An array has as many elements as its text and is not limited. Neither is a
+  delta made inside a graph, nor a length or position that a list already has.
 - Not yet serialisable (throw at converter synthesis): ``bytes`` (no Python
   JSON form either), enum names (needs the runtime enum name table),
   ``Any``/CyclicBuffer/Queue.

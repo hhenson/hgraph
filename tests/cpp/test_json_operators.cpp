@@ -854,6 +854,87 @@ TEST_CASE("json operators: write a list length or clear one position")
                  values<Value>(list_delta<TS<Int>>({{1,20}})));
 }
 
+TEST_CASE("json operators: a short message cannot grow a list without a limit")
+{
+    stdlib::register_standard_operators();
+    // Each of these is a few characters, and would have taken all the memory.
+    using Fields = TSB<"tests.JsonGrownList", Field<"n", TS<Int>>, Field<"xs", TSL<TS<Int>>>>;
+    for (const char *bad : {R"({"n": 7, "xs": {"size_modified": 4000000000000000000}})",
+                            R"({"n": 7, "xs": {"modified": {"4000000000000000000": 1}}})",
+                            R"({"n": 7, "xs": {"4000000000000000000": 1}})"})
+    {
+        CAPTURE(bad);
+        CHECK_OUTPUT(eval_node<GuardedHeldGraph<Fields>>(values<Str>(Str{bad}, Str{R"({"xs": [1]})"})),
+                     values<Str>(none, Str{"{n: -, xs: [1]}"}));
+    }
+}
+
+TEST_CASE("json operators: the list size limit is for growth by a length or a position, at every depth")
+{
+    stdlib::register_standard_operators();
+    struct Restore
+    {
+        ~Restore() { set_json_list_size_limit(json_list_size_default); }
+    } restore;
+    CHECK(json_list_size_limit() == 1'000'000);
+    set_json_list_size_limit(3);
+
+    using List   = TSL<TS<Int>>;
+    using Fields = TSB<"tests.JsonLimitedList", Field<"n", TS<Int>>, Field<"xs", List>>;
+    using ByKey  = TSD<Str, Fields>;
+    const auto refused = [](auto graph, const char *bad, const char *good, const char *held) {
+        CAPTURE(bad);
+        CHECK_OUTPUT(eval_node<typename decltype(graph)::type>(values<Str>(Str{bad}, Str{good})),
+                     values<Str>(none, Str{held}));
+    };
+
+    // Up to the limit is accepted, one more is not. What the list has already
+    // is no growth, and an array is as long as its text.
+    CHECK_OUTPUT(eval_node<GuardedHeldGraph<List>>(values<Str>(
+                     Str{"[7]"}, Str{R"({"size_modified": 3})"}, Str{R"({"size_modified": 4})"}, Str{R"({"modified": {"2": 1}})"},
+                     Str{R"({"modified": {"3": 1}})"}, Str{R"({"3": 1})"}, Str{"[1, 2, 3, 4, 5]"}, Str{R"({"4": 6})"},
+                     Str{R"({"5": 7})"}, Str{R"({"size_modified": 6})"}, Str{R"({"size_modified": 4})"})),
+                 values<Str>(Str{"[7]"}, Str{"[7, -, -]"}, none, Str{"[7, -, 1]"}, none, none, Str{"[1, 2, 3, 4, 5]"},
+                             Str{"[1, 2, 3, 4, 6]"}, none, none, Str{"[1, 2, 3, 4]"}));
+
+    // Below each kind of collection, in both of a list's forms.
+    for (const char *xs : {R"({"size_modified": 4})", R"({"modified": {"3": 1}})", R"({"3": 1})"})
+    {
+        const std::string canonical = std::string_view{xs} == R"({"3": 1})" ? R"({"modified": {"3": 1}})" : xs;
+        const auto        bundle    = fmt::format(R"({{"n": 7, "xs": {}}})", xs);
+        refused(std::type_identity<GuardedHeldGraph<Fields>>{}, bundle.c_str(), R"({"xs": [1]})", "{n: -, xs: [1]}");
+        refused(std::type_identity<GuardedHeldGraph<ByKey>>{}, fmt::format(R"({{"a": {{"n": 1}}, "b": {}}})", bundle).c_str(),
+                R"({"c": {"n": 2}})", R"({"c": {n: 2, xs: []}})");
+        refused(std::type_identity<GuardedHeldGraph<TSL<List>>>{}, fmt::format("[[1], {}]", xs).c_str(), "[[2]]", "[[2]]");
+        refused(std::type_identity<GuardedHeldGraph<TSL<List>>>{}, fmt::format(R"({{"0": {}}})", canonical).c_str(), "[[2]]",
+                "[[2]]");
+        refused(std::type_identity<GuardedHeldGraph<TSL<ByKey, 1>>>{},
+                fmt::format(R"({{"0": {{"removed": [], "modified": {{"a": {{"xs": {}}}}}}}}})", canonical).c_str(),
+                R"([{"c": {"n": 2}}])", R"([{"c": {n: 2, xs: []}}])");
+    }
+    using Windows = TSL<TSW<Int, 2, 1>>;
+    refused(std::type_identity<GuardedHeldGraph<Windows>>{}, R"({"3": 1})", "[[2]]", "[[2]]");
+    refused(std::type_identity<GuardedHeldGraph<Windows>>{}, R"({"$hgraph.window": 1, "event": {"size_modified": 4}})",
+            "[[2]]", "[[2]]");
+
+    // A held list is looked up below each kind too. Once the same message has
+    // changed it, its length no longer allows for more.
+    CHECK_OUTPUT(eval_node<GuardedHeldGraph<ByKey>>(values<Str>(
+                     Str{R"({"a": {"xs": [1, 2, 3, 4]}})"}, Str{R"({"a": {"xs": {"3": 5}}})"},
+                     Str{R"({"a": null, "a": {"xs": {"3": 6}}})"}, Str{R"({"a": {"xs": [], "xs": {"3": 6}}})"},
+                     Str{R"({"b": {"xs": {"3": 6}}})"}, Str{R"({"a": {"n": 1}})"})),
+                 values<Str>(Str{R"({"a": {n: -, xs: [1, 2, 3, 4]}})"}, Str{R"({"a": {n: -, xs: [1, 2, 3, 5]}})"}, none,
+                             none, none, Str{R"({"a": {n: 1, xs: [1, 2, 3, 5]}})"}));
+    CHECK_OUTPUT(eval_node<GuardedHeldGraph<TSL<List>>>(values<Str>(
+                     Str{"[[1, 2, 3, 4]]"}, Str{R"({"0": {"modified": {"3": 5}}})"}, Str{R"([{"3": 6}])"},
+                     Str{R"([{"4": 6}])"})),
+                 values<Str>(Str{"[[1, 2, 3, 4]]"}, Str{"[[1, 2, 3, 5]]"}, Str{"[[1, 2, 3, 6]]"}, none));
+
+    // 0 removes the limit, and a delta made in a graph never had one.
+    set_json_list_size_limit(0);
+    CHECK_OUTPUT(eval_node<GuardedHeldGraph<List>>(values<Str>(Str{R"({"4": 1})"})), values<Str>(Str{"[-, -, -, -, 1]"}));
+}
+
 TEST_CASE("json operators: temporal parsing uses the shared native format registry")
 {
     stdlib::register_standard_operators();

@@ -1283,13 +1283,22 @@ namespace hgraph::stdlib
                 case ParsedDelta::Form::Delta: validate_delta(schema, parsed.value.view(), target); return;
                 case ParsedDelta::Form::Changes: break;
             }
-            // A set refuses nothing, and only a window's own state decides.
+            // A set refuses nothing. Only the state of a window or of a list with
+            // a limit decides. An array is as long as its text, so it has none.
             if (schema.kind == TSTypeKind::TSS) { return; }
             const bool  is_bundle = schema.kind == TSTypeKind::TSB;
-            const bool  stateful  = schema.contains_window();
+            const bool  stateful  = schema.contains_window() ||
+                                   (target.growth != nullptr && schema.contains_unbounded_tsl());
             const auto  child     = [&](const ParsedChange &change, const std::optional<TSOutputView> &held, bool changed) {
+                const DeltaPath path{.parent = target.path,
+                                     .field  = is_bundle ? std::string_view{schema.fields()[change.field].name}
+                                                         : std::string_view{}};
                 validate_parsed(is_bundle ? *schema.fields()[change.field].type : *schema.element_ts(),
-                                {.out = held ? &*held : nullptr, .now = target.now, .changed = target.changed || changed},
+                                {.out     = held ? &*held : nullptr,
+                                 .now     = target.now,
+                                 .changed = target.changed || changed,
+                                 .growth  = target.growth,
+                                 .path    = &path},
                                 change.delta);
             };
             ankerl::unordered_dense::set<Value, ValueHash, ValueEqual> named;
@@ -1477,7 +1486,10 @@ namespace hgraph::stdlib
             {
                 json_fragment::fail(cursor, "trailing content");
             }
-            validate_parsed(*plan.schema, {.out = &out, .now = out.evaluation_time()}, parsed);
+            const ListGrowthLimit growth{.size = json_list_size_limit(), .setting = "json_list_size_limit"};
+            validate_parsed(*plan.schema,
+                            {.out = &out, .now = out.evaluation_time(), .growth = growth.size != 0 ? &growth : nullptr},
+                            parsed);
             apply_parsed(out, parsed);
         }
     }  // namespace json_ts_detail

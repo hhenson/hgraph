@@ -104,6 +104,10 @@ namespace hgraph::stdlib
         {
             DateTime lhs{MIN_DT};
             DateTime rhs{MIN_DT};
+            /** An operand may have been re-pointed before this time without a
+                record of it here: the node restored a checkpoint that did not
+                say (hgraph#2572). ``MIN_DT`` when nothing is missing. */
+            DateTime unknown_before{MIN_DT};
         };
 
         /** The state of a ``tsd_binary`` operator. */
@@ -2553,6 +2557,16 @@ namespace hgraph::stdlib
                     return child.modified() ? now
                                             : std::max(child.last_modified_time(), is_lhs ? samples.lhs : samples.rhs);
                 };
+                // Whether no operand changed a key after its output child was
+                // written, so that the child already shows the operand that
+                // supplies it. Asked only where the times of the operands may
+                // not tell which one that is. A passive operand's later change
+                // has not reached the output, and its own time does tell.
+                const auto settled = [&](const ValueView &key, DateTime latest) {
+                    if (!out.contains(key)) { return false; }
+                    const TSOutputView child = out.at(key);
+                    return child.valid() && latest <= child.last_modified_time();
+                };
                 // Whether the output child of a key takes this operand, whose
                 // valid child changed at ``changed``.
                 const auto supplies = [&](bool is_lhs, const ValueView &key, DateTime changed) {
@@ -2564,6 +2578,8 @@ namespace hgraph::stdlib
                         const TSInputView rival = other.at_slot(slot);
                         if (!rival.valid()) { return true; }
                         const DateTime rival_changed = changed_at(!is_lhs, rival);
+                        const DateTime latest        = std::max(changed, rival_changed);
+                        if (latest < samples.unknown_before && settled(key, latest)) { return false; }
                         return is_lhs ? changed >= rival_changed : changed > rival_changed;
                     }
                     else { return is_lhs && Shared == SharedKey::Lhs; }
@@ -2689,8 +2705,13 @@ namespace hgraph::stdlib
              * hold, and a restored input does not know it: the link of a node
              * input is not in the image at all (hgraph#2544). So the image
              * holds that time for each operand, read from the inputs when the
-             * checkpoint is taken. An image without it, from before this was
-             * recorded, restores as if no operand had been re-pointed.
+             * checkpoint is taken.
+             *
+             * An image without it, from before this was recorded, does not say
+             * who supplied a shared key. The restored output does show the
+             * result, so it stays until a child of that key changes
+             * (hgraph#2572). The images that follow say up to when the record
+             * is missing.
              */
             static const NodeCheckpointOps &checkpoint_ops() noexcept
             {
@@ -2707,7 +2728,10 @@ namespace hgraph::stdlib
             }
 
           private:
+            /** The version, then the time of lhs and of rhs. */
             static constexpr Int image_version = 1;
+            /** As above, then the time before which the record is missing. */
+            static constexpr Int incomplete_image_version = 2;
 
             static NodeCheckpointState capture(const NodeView &node, const CaptureGraphCheckpoint &)
             {
@@ -2715,14 +2739,18 @@ namespace hgraph::stdlib
                 const auto &restored = node.state().checked_as<DictSources>().restored_samples;
                 const auto  lhs      = std::max(input.indexed_child_at(0).last_sample_time(), restored.lhs);
                 const auto  rhs      = std::max(input.indexed_child_at(1).last_sample_time(), restored.rhs);
+                const bool  complete = restored.unknown_before == MIN_DT;
                 NodeCheckpointState image;
-                if (lhs == MIN_DT && rhs == MIN_DT) { return image; }
-                ListBuilder fields{TypeRegistry::instance().scalar_type<Int>()};
-                fields.push_back(Int{image_version});
-                for (const DateTime time : {lhs, rhs})
-                {
+                ListBuilder         fields{TypeRegistry::instance().scalar_type<Int>()};
+                const auto          push_time = [&](DateTime time) {
                     fields.push_back(static_cast<Int>(time.time_since_epoch().count()));
-                }
+                };
+                // Written also when no operand was re-pointed: an absent
+                // payload means that it is not known.
+                fields.push_back(Int{complete ? image_version : incomplete_image_version});
+                push_time(lhs);
+                push_time(rhs);
+                if (!complete) { push_time(restored.unknown_before); }
                 image.payload = fields.build();
                 return image;
             }
@@ -2730,22 +2758,29 @@ namespace hgraph::stdlib
             static void restore(const NodeView &node, const NodeCheckpointState &image, DateTime start,
                                 const RestoreGraphCheckpoint &)
             {
-                if (!image.payload.has_value()) { return; }
-                const auto fields = image.payload.view().as_list();
-                if (fields.size() != 3 || fields.at(0).checked_as<Int>() != image_version)
+                OperandSamples samples{.unknown_before = start};
+                if (image.payload.has_value())
                 {
-                    throw std::invalid_argument("component checkpoint: union image version is unknown");
-                }
-                const auto sample = [&](std::size_t index) {
-                    const DateTime time{DateTime::duration{fields.at(index).checked_as<Int>()}};
-                    if (time < MIN_DT || time >= start)
+                    const auto fields   = image.payload.view().as_list();
+                    const Int  version  = fields.size() == 0 ? Int{0} : fields.at(0).checked_as<Int>();
+                    const bool complete = version == image_version;
+                    if ((!complete && version != incomplete_image_version) || fields.size() != (complete ? 3 : 4))
                     {
-                        throw std::invalid_argument("component checkpoint: union operand sample is outside the cut");
+                        throw std::invalid_argument("component checkpoint: union image version is unknown");
                     }
-                    return time;
-                };
-                State<DictSources>{node.state()}.set(
-                    DictSources{.restored_samples = {.lhs = sample(1), .rhs = sample(2)}, .restored = true});
+                    const auto time_at = [&](std::size_t index) {
+                        const DateTime time{DateTime::duration{fields.at(index).checked_as<Int>()}};
+                        if (time < MIN_DT || time >= start)
+                        {
+                            throw std::invalid_argument("component checkpoint: union operand sample is outside the cut");
+                        }
+                        return time;
+                    };
+                    samples = {.lhs            = time_at(1),
+                               .rhs            = time_at(2),
+                               .unknown_before = complete ? MIN_DT : time_at(3)};
+                }
+                State<DictSources>{node.state()}.set(DictSources{.restored_samples = samples, .restored = true});
             }
         };
 
