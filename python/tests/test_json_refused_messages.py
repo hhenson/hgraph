@@ -54,3 +54,25 @@ def test_a_complete_delta_is_taken():
         '{"n": 7, "sets": {"0": {"added": [2], "removed": [1]}},'
         ' "dicts": {"0": {"modified": {"b": 2}, "removed": ["a"]}}}',
     ]) == [{0: "[None, [1], {'a': 1}]"}, {0: "[7, [2], {'b': 2}]"}]
+
+
+@pytest.mark.parametrize("bad", ['{"typo": [7]}', '{"added": [8], "typo": [7]}', '{"": [7]}'])
+def test_a_set_delta_with_an_unknown_field_is_refused(bad):
+    """It is a mistake, not a removal (#2502)."""
+    @hg.graph
+    def read_set(text: hg.TS[str]) -> hg.TSL[hg.TS[str], hg.Size[2]]:
+        value = hg.from_json[hg.TSS[int]](text)
+        failed = hg.exception_time_series(value).error_msg
+        return hg.TSL.from_ts(members(value), failed)
+
+    first, refused, last = eval_node(
+        read_set, ["[7]", bad, '{"added": [9], "removed": []}'])
+    assert first == {0: "[7]"}
+    assert list(refused) == [1]
+    assert 'expected "added" or "removed" in a set delta' in refused[1]
+    assert last == {0: "[7, 9]"}
+
+
+@hg.compute_node
+def members(value: hg.TSS[int]) -> hg.TS[str]:
+    return repr(sorted(value.value))

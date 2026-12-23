@@ -8,7 +8,7 @@ import _hgraph
 
 from .._types import (SIGNAL, _ContextExpr, _GenericTsExpr, _TsExpr,
                       _TypeVarSentinel, _accepted_pattern_of, _pattern_of,
-                      _type_var_name)
+                      _ts_union_members, _type_var_name)
 from ._core import (IncorrectTypeBinding, ParseError,
                     RequirementsNotMetWiringError, WiringError, WiringPort,
                     _current_wiring, _graph_scope, _resolve_context, _unwrap,
@@ -16,7 +16,8 @@ from ._core import (IncorrectTypeBinding, ParseError,
 from ._markers import (LOGGER, _INJECTABLE_MARKERS, _RecordableStateExpr,
                        _StateExpr, _annotation_ts_kind, _is_object_vt)
 from ._node import (_PyNode, _is_time_series_annotation,
-                    _bind_partial, _check_graph_port_binding, _ensure_current_signature,
+                    _bind_partial, _bind_port_variables,
+                    _check_graph_port_binding, _ensure_current_signature,
                     _lift_time_series_argument, _partial_binding_plan,
                     _rewrite_variadic_callable,
                     _signature_registry_generation, _warn_deprecated,
@@ -531,10 +532,11 @@ def _graph_auto_resolve(signature, arguments, resolvers=None, requires=None,
             else _unwrap(value).ts_type if isinstance(value, WiringPort)
             else None
         )
-        if actual_type is not None and isinstance(
-                param.annotation, (_GenericTsExpr, _TypeVarSentinel)):
+        if actual_type is not None and (
+                isinstance(param.annotation, (_GenericTsExpr, _TypeVarSentinel))
+                or _ts_union_members(param.annotation, mixed=True)):
             try:
-                scope.match(_pattern_of(param.annotation), actual_type)
+                _bind_port_variables(param.annotation, actual_type, scope)
             except (RuntimeError, ValueError, TypeError):
                 pass   # the call's binding check refuses inconsistent bindings
             continue
