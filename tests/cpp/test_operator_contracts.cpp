@@ -118,6 +118,19 @@ namespace
             return wire<stdlib::zero_>(w, ts_type<TS<Int>>(), fn<stdlib::add_>()).as<TS<Int>>();
         }
     };
+
+    /** ``Operator(lhs, rhs)`` with one of the two inputs passive. */
+    template <typename Operator, bool PassiveLhs, typename Lhs, typename Rhs = Lhs>
+    struct PassiveOperandGraph
+    {
+        static constexpr auto name = "operator_contracts_passive_operand";
+
+        static Port<Lhs> compose(Wiring &w, Port<Lhs> lhs, Port<Rhs> rhs)
+        {
+            if constexpr (PassiveLhs) { return wire<Operator>(w, passive(lhs), rhs).template as<Lhs>(); }
+            else { return wire<Operator>(w, lhs, passive(rhs)).template as<Lhs>(); }
+        }
+    };
 }  // namespace
 
 TEST_CASE("operator contracts: a TSD union forwards the most recent tick (OP-4, OP-5)")
@@ -149,6 +162,89 @@ TEST_CASE("operator contracts: a TSD union forwards the most recent tick (OP-4, 
                  values<Value>(dict_delta<Int, TS<Int>>({{1, 1}}),
                                dict_delta<Int, TS<Int>>({{1, 20}}),
                                dict_delta<Int, TS<Int>>({{1, 3}})));
+}
+
+// hgraph#2513: the other operand's collection child replaces the one in the
+// output; its change of the cycle alone would leave a mix of the two.
+TEST_CASE("operator contracts: a TSD union never mixes the collection children of its operands (OP-5)")
+{
+    stdlib::register_standard_operators();
+    using SetDict  = TSD<Int, TSS<Int>>;
+    using DictDict = TSD<Int, IntDict>;
+
+    const auto set = [](std::vector<Int> added, std::vector<Int> removed = {}) {
+        return dict_delta<Int, TSS<Int>>({{1, set_delta<Int>(std::move(added), std::move(removed))}});
+    };
+    // rhs takes over, ticks again, lhs takes over, and loses the key.
+    CHECK_OUTPUT((eval_node<stdlib::bit_or, SetDict, SetDict>(
+                     values<Value>(set({1}), none, none, set({5}), dict_delta<Int, TSS<Int>>({}, {1})),
+                     values<Value>(set({2}), set({3}), set({4}), none, none))),
+                 values<Value>(set({1}), set({2, 3}, {1}), set({4}), set({1, 5}, {2, 3, 4}), set({2, 3, 4}, {1, 5})));
+
+    // The lhs child has no value until after rhs supplied the key.
+    CHECK_OUTPUT((eval_node<stdlib::bit_or, SetDict, SetDict>(values<Value>(none, set({1}), set({6})),
+                                                             values<Value>(set({2}), none, none))),
+                 values<Value>(set({2}), set({1}, {2}), set({6})));
+
+    const auto dict = [](std::initializer_list<std::pair<Int, Int>> items, std::vector<Int> removed = {}) {
+        return dict_delta<Int, IntDict>({{1, dict_delta<Int, TS<Int>>(items, std::move(removed))}});
+    };
+    CHECK_OUTPUT((eval_node<stdlib::bit_or, DictDict, DictDict>(
+                     values<Value>(dict({{1, 10}, {2, 20}}), none), values<Value>(dict({{2, 20}, {3, 30}}), dict({{4, 40}})))),
+                 values<Value>(dict({{1, 10}, {2, 20}}), dict({{3, 30}, {4, 40}}, {1})));
+}
+
+// hgraph#2512: a passive operand does not run the node, so what it did in an
+// earlier cycle is in no delta that the node reads.
+TEST_CASE("operator contracts: a TSD set operator sees what a passive operand did between evaluations")
+{
+    stdlib::register_standard_operators();
+    const auto ints = [](std::initializer_list<std::pair<Int, Int>> items, std::vector<Int> removed = {}) {
+        return dict_delta<Int, TS<Int>>(items, std::move(removed));
+    };
+    const auto active = values<Value>(ints({{1, 1}, {3, 1}}), none, ints({{9, 3}}));
+    const auto quiet  = values<Value>(ints({{2, 2}, {3, 9}}), ints({{4, 4}, {1, 5}}, {3}), none);
+
+    CHECK_OUTPUT((eval_node<PassiveOperandGraph<stdlib::bit_or, false, IntDict>>(active, quiet)),
+                 values<Value>(ints({{1, 1}, {2, 2}, {3, 1}}), none, ints({{1, 5}, {4, 4}, {9, 3}})));
+    CHECK_OUTPUT((eval_node<PassiveOperandGraph<stdlib::bit_or, true, IntDict>>(quiet, active)),
+                 values<Value>(ints({{1, 1}, {2, 2}, {3, 9}}), none, ints({{1, 5}, {3, 1}, {4, 4}, {9, 3}})));
+    CHECK_OUTPUT((eval_node<PassiveOperandGraph<stdlib::bit_and, false, IntDict>>(active, quiet)),
+                 values<Value>(ints({{3, 1}}), none, ints({{1, 1}}, {3})));
+    CHECK_OUTPUT((eval_node<PassiveOperandGraph<stdlib::bit_and, true, IntDict>>(quiet, active)),
+                 values<Value>(ints({{3, 9}}), none, ints({{1, 5}}, {3})));
+    CHECK_OUTPUT((eval_node<PassiveOperandGraph<stdlib::sub_, false, IntDict>>(active, quiet)),
+                 values<Value>(ints({{1, 1}}), none, ints({{3, 1}, {9, 3}}, {1})));
+    CHECK_OUTPUT((eval_node<PassiveOperandGraph<stdlib::sub_, true, IntDict>>(quiet, active)),
+                 values<Value>(ints({{2, 2}}), none, ints({{4, 4}})));
+    const auto exclusive = values<Value>(ints({{1, 1}, {2, 2}}), none, ints({{3, 1}, {4, 4}, {9, 3}}, {1}));
+    CHECK_OUTPUT((eval_node<PassiveOperandGraph<stdlib::bit_xor, false, IntDict>>(active, quiet)), exclusive);
+    CHECK_OUTPUT((eval_node<PassiveOperandGraph<stdlib::bit_xor, true, IntDict>>(quiet, active)), exclusive);
+
+    // The passive operand has a value before the active one ticks at all.
+    CHECK_OUTPUT((eval_node<PassiveOperandGraph<stdlib::bit_or, false, IntDict>>(values<Value>(none, ints({{1, 1}})),
+                                                                               values<Value>(ints({{2, 2}}), none))),
+                 values<Value>(none, ints({{1, 1}, {2, 2}})));
+}
+
+// hgraph#2512: the elements that past scalars added or took away stay so.
+TEST_CASE("operator contracts: a set adjusted by a scalar sees what the passive set did between evaluations")
+{
+    stdlib::register_standard_operators();
+    using Set = TSS<Int>;
+    const auto set = [](std::vector<Int> added, std::vector<Int> removed = {}) {
+        return set_delta<Int>(std::move(added), std::move(removed));
+    };
+    CHECK_OUTPUT((eval_node<PassiveOperandGraph<stdlib::add_, true, Set, TS<Int>>>(
+                     values<Value>(set({1}), set({2}, {1}), none, none), values<Int>(7, none, 8, 9))),
+                 values<Value>(set({1, 7}), none, set({2, 8}, {1}), set({9})));
+    CHECK_OUTPUT((eval_node<PassiveOperandGraph<stdlib::sub_, true, Set, TS<Int>>>(
+                     values<Value>(set({1, 2, 7}), set({3}, {2}), none, none), values<Int>(7, none, 1, 3))),
+                 values<Value>(set({1, 2}), none, set({3}, {1, 2}), set({}, {3})));
+    // The set takes up 7 and drops it again: it is no longer the scalar's.
+    CHECK_OUTPUT((eval_node<PassiveOperandGraph<stdlib::add_, true, Set, TS<Int>>>(
+                     values<Value>(set({1}), set({7}), none, set({}, {7}), none), values<Int>(7, none, 8, none, 9))),
+                 values<Value>(set({1, 7}), none, set({8}), none, set({9}, {7})));
 }
 
 TEST_CASE("operator contracts: TSD symmetric difference needs both operands (OP-6)")

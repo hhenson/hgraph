@@ -254,12 +254,18 @@ leaves out, and the member's tag is part of the node's key. A node that
 activates its own inputs in ``start`` must do so through
 ``activate_input_position`` (``merge``). ``dmap_`` and ``spawn_`` drop the tag
 from the inputs of their own node: it forwards every tick to its workers, so
-one that did not wake it would be lost. Marking every input passive throws
+one that did not wake it would be lost. The node that assembles a reference
+from the members of a structural argument (a ``REF`` input given a ``TSL`` or
+``TSB`` built in place) drops the tag of its members for the same reason
+(``active_usage``). Marking every input passive throws
 (the node could never fire). A node's delta reads cover one cycle, so a node
 that works from its inputs' changes misses what a passive input did in a cycle
 that did not run it. It must take that input's current value when the input may
-have changed since the last evaluation, as the binary set operators, ``rekey``,
-``partition`` and strict ``combine`` do. The motivating idiom is the feedback read —
+have changed since the last evaluation, as the binary set operators over sets
+and dictionaries, a set plus or minus a scalar, ``rekey``, ``partition`` and
+strict ``combine`` do. They keep the time of that evaluation as derived node
+state, so a passive input that stood still costs nothing and a restored node
+compares its output with the input in full once. The motivating idiom is the feedback read —
 ``add_(ts, passive(fb()))`` — which lets a bound feedback loop quiesce
 instead of re-ticking forever.
 

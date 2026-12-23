@@ -4,12 +4,16 @@ from hgraph import (
     TimeSeriesSchema,
     TS,
     TSB,
+    TSD,
+    TSL,
+    Size,
     graph,
     compute_node,
     TIME_SERIES_TYPE,
     REF,
     WiringError,
     eq_,
+    ne_,
     abs_,
     min_,
     max_,
@@ -212,6 +216,79 @@ def test_eq_tsbs():
         return eq_(lhs, rhs)
 
     assert eval_node(g, [{"a": 7, "b": 8}, {"a": 1, "b": 100}], [{"a": 5, "b": 9}, {"a": 1, "b": 100}]) == [False, True]
+
+
+@pytest.mark.parametrize(
+    ["lhs", "rhs", "expected"],
+    [
+        # One side lacks a field, then gets it.
+        ([{"a": 1}, {"b": 2}], [{"a": 1, "b": 2}, None], [False, True]),
+        ([{"a": 1, "b": 2}, None], [{"a": 1}, {"b": 2}], [False, True]),
+        # No field in common: no result until both are complete.
+        ([{"a": 1}, {"b": 2}], [{"b": 2}, {"a": 1}], [None, True]),
+        # Both lack the same field.
+        ([{"a": 1}, {"b": 2}], [{"a": 1}, {"b": 2}], [False, True]),
+        ([{"a": 1}, None], [{"a": 1}, None], [False, None]),
+    ],
+)
+def test_eq_ne_tsb_missing_field(lhs, rhs, expected):
+    class ABSchema(TimeSeriesSchema):
+        a: TS[int]
+        b: TS[int]
+
+    class Outer(TimeSeriesSchema):
+        x: TSB[ABSchema]
+        y: TSL[TSB[ABSchema], Size[1]]
+
+    @graph
+    def eq(lhs: TSB[ABSchema], rhs: TSB[ABSchema]) -> TS[bool]:
+        return eq_(lhs, rhs)
+
+    @graph
+    def ne(lhs: TSB[ABSchema], rhs: TSB[ABSchema]) -> TS[bool]:
+        return ne_(lhs, rhs)
+
+    @graph
+    def eq_outer(lhs: TSB[Outer], rhs: TSB[Outer]) -> TS[bool]:
+        return eq_(lhs, rhs)
+
+    @graph
+    def ne_outer(lhs: TSB[Outer], rhs: TSB[Outer]) -> TS[bool]:
+        return ne_(lhs, rhs)
+
+    def nest(ticks):
+        return [None if tick is None else {"x": tick, "y": {0: tick}} for tick in ticks]
+
+    negated = [None if value is None else not value for value in expected]
+    assert eval_node(eq, lhs, rhs) == expected
+    assert eval_node(ne, lhs, rhs) == negated
+    assert eval_node(eq_outer, nest(lhs), nest(rhs)) == expected
+    assert eval_node(ne_outer, nest(lhs), nest(rhs)) == negated
+
+
+def test_eq_tsb_compares_floats_as_eq_does():
+    class ABSchema(TimeSeriesSchema):
+        a: TS[float]
+
+    @graph
+    def g(lhs: TSB[ABSchema], rhs: TSB[ABSchema]) -> TS[bool]:
+        return eq_(lhs, rhs)
+
+    assert eval_node(g, [{"a": 1.0}], [{"a": 1.0 + 1e-11}]) == [True]
+
+
+def test_eq_tsb_dictionary_that_never_ticked_is_empty():
+    class ADSchema(TimeSeriesSchema):
+        a: TS[int]
+        d: TSD[int, TS[int]]
+
+    @graph
+    def g(lhs: TSB[ADSchema], rhs: TSB[ADSchema]) -> TS[bool]:
+        return eq_(lhs, rhs)
+
+    assert eval_node(g, [{"a": 1}], [{"a": 1}]) == [True]
+    assert eval_node(g, [{"a": 1, "d": {1: 1}}], [{"a": 1}]) == [False]
+    assert eval_node(g, [{"d": {1: 1}}], [{"d": {1: 1}}]) == [False]
 
 
 def test_neg_tsb():

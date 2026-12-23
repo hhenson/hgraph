@@ -4508,6 +4508,139 @@ TEST_CASE("std operators: fixed TSL bitwise operators map elementwise")
                  values<Value>(list_delta<TS<Int>>({{0, 8}, {1, 16}})));
 }
 
+namespace
+{
+    using EqPair = TSL<TS<Int>, 2>;
+    using EqNest = TSL<EqPair, 2>;
+    using EqDict = TSD<Int, TS<Int>>;
+
+    /** ``Op`` over two bundles whose fields arrive as separate inputs. */
+    template <typename Op, typename A, typename B>
+    struct BundleComparison
+    {
+        static constexpr auto name = "bundle_comparison";
+
+        static Port<TS<Bool>> compose(Wiring &w, Port<A> la, Port<B> lb, Port<A> ra, Port<B> rb)
+        {
+            using Bundle = UnNamedTSB<Field<"a", A>, Field<"b", B>>;
+            return wire<Op, TS<Bool>>(w, stdlib::to_tsb<Bundle>(w, la, lb), stdlib::to_tsb<Bundle>(w, ra, rb));
+        }
+    };
+
+    template <typename Op, typename A, typename B>
+    struct ListOfBundlesComparison
+    {
+        static constexpr auto name = "list_of_bundles_comparison";
+
+        static Port<TS<Bool>> compose(Wiring &w, Port<A> la, Port<B> lb, Port<A> ra, Port<B> rb)
+        {
+            using Bundle = UnNamedTSB<Field<"a", A>, Field<"b", B>>;
+            auto lhs = stdlib::to_tsl(w, stdlib::to_tsb<Bundle>(w, la, lb), stdlib::to_tsb<Bundle>(w, la, la));
+            auto rhs = stdlib::to_tsl(w, stdlib::to_tsb<Bundle>(w, ra, rb), stdlib::to_tsb<Bundle>(w, ra, ra));
+            return wire<Op, TS<Bool>>(w, lhs, rhs);
+        }
+    };
+}  // namespace
+
+TEST_CASE("std operators: eq_ and ne_ over fixed TSLs count a missing element as a difference")
+{
+    stdlib::register_standard_operators();
+    const auto at = [](Int index, Int value) { return list_delta<TS<Int>>({{index, value}}); };
+    const auto full = [] { return list_delta<TS<Int>>({{0, 1}, {1, 2}}); };
+
+    const auto check = [](const auto &lhs, const auto &rhs, const auto &equal, const auto &different) {
+        CHECK_OUTPUT((eval_node<stdlib::eq_, EqPair, EqPair>(lhs, rhs)), equal);
+        CHECK_OUTPUT((eval_node<stdlib::ne_, EqPair, EqPair>(lhs, rhs)), different);
+    };
+    // [1, -] and [1, 2], then the left side completes.
+    check(values<Value>(at(0, 1), at(1, 2)), values<Value>(full(), none),
+          values<Bool>(false, true), values<Bool>(true, false));
+    check(values<Value>(full(), none), values<Value>(at(0, 1), at(1, 2)),
+          values<Bool>(false, true), values<Bool>(true, false));
+    // [1, -] and [-, 2]: nothing to compare until both complete.
+    check(values<Value>(at(0, 1), at(1, 2)), values<Value>(at(1, 2), at(0, 1)),
+          values<Bool>(none, true), values<Bool>(none, false));
+    // [1, -] twice: released hgraph does not call them equal.
+    check(values<Value>(at(0, 1), at(1, 2)), values<Value>(at(0, 1), at(1, 2)),
+          values<Bool>(false, true), values<Bool>(true, false));
+    // Nothing has ticked at first.
+    check(values<Value>(none, full()), values<Value>(none, full()),
+          values<Bool>(none, true), values<Bool>(none, false));
+}
+
+TEST_CASE("std operators: ne_ over fixed TSLs is the negation of eq_")
+{
+    stdlib::register_standard_operators();
+    // Within eq_'s tolerance, so not different either.
+    CHECK_OUTPUT((eval_node<stdlib::ne_, TSL<TS<Float>, 2>, TSL<TS<Float>, 2>>(
+                     values<Value>(list_delta<TS<Float>>({{0, 1.0}, {1, 2.0}})),
+                     values<Value>(list_delta<TS<Float>>({{0, 1.0 + 1e-11}, {1, 2.0}})))),
+                 values<Bool>(false));
+}
+
+TEST_CASE("std operators: eq_ and ne_ over nested TSLs count a missing element as a difference")
+{
+    stdlib::register_standard_operators();
+    const auto pair = [](Int a, Int b) { return list_delta<TS<Int>>({{0, a}, {1, b}}); };
+    const auto one = [](Int index, Int value) { return list_delta<TS<Int>>({{index, value}}); };
+
+    const auto check = [](const auto &lhs, const auto &rhs, const auto &equal, const auto &different) {
+        CHECK_OUTPUT((eval_node<stdlib::eq_, EqNest, EqNest>(lhs, rhs)), equal);
+        CHECK_OUTPUT((eval_node<stdlib::ne_, EqNest, EqNest>(lhs, rhs)), different);
+    };
+    // [[1, 2], [3, -]] twice, then 4 on both.
+    check(values<Value>(list_delta<EqPair>({{0, pair(1, 2)}, {1, one(0, 3)}}), list_delta<EqPair>({{1, one(1, 4)}})),
+          values<Value>(list_delta<EqPair>({{0, pair(1, 2)}, {1, one(0, 3)}}), list_delta<EqPair>({{1, one(1, 4)}})),
+          values<Bool>(false, true), values<Bool>(true, false));
+    // [[1, 2], -] and [[1, 2], [3, 4]], then the left side completes.
+    check(values<Value>(list_delta<EqPair>({{0, pair(1, 2)}}), list_delta<EqPair>({{1, pair(3, 4)}})),
+          values<Value>(list_delta<EqPair>({{0, pair(1, 2)}, {1, pair(3, 4)}}), none),
+          values<Bool>(false, true), values<Bool>(true, false));
+}
+
+TEST_CASE("std operators: eq_ and ne_ over TSBs count a missing field as a difference")
+{
+    stdlib::register_standard_operators();
+    const auto check = [](const auto &la, const auto &lb, const auto &ra, const auto &rb,
+                          const auto &equal, const auto &different) {
+        CHECK_OUTPUT((eval_node<BundleComparison<stdlib::eq_, TS<Int>, TS<Int>>>(la, lb, ra, rb)), equal);
+        CHECK_OUTPUT((eval_node<BundleComparison<stdlib::ne_, TS<Int>, TS<Int>>>(la, lb, ra, rb)), different);
+        CHECK_OUTPUT((eval_node<ListOfBundlesComparison<stdlib::eq_, TS<Int>, TS<Int>>>(la, lb, ra, rb)), equal);
+        CHECK_OUTPUT((eval_node<ListOfBundlesComparison<stdlib::ne_, TS<Int>, TS<Int>>>(la, lb, ra, rb)),
+                     different);
+    };
+    const auto now = values<Int>(1, none), later = values<Int>(none, 2), never = values<Int>(none, none);
+    // One side lacks b, then gets it.
+    check(now, later, now, values<Int>(2, none), values<Bool>(false, true), values<Bool>(true, false));
+    // Both lack b, then get it.
+    check(now, later, now, later, values<Bool>(false, true), values<Bool>(true, false));
+    // Both lack b throughout.
+    check(now, never, now, never, values<Bool>(false, none), values<Bool>(true, none));
+
+    // {1, -} and {-, 2}: nothing to compare until both complete.
+    CHECK_OUTPUT((eval_node<BundleComparison<stdlib::eq_, TS<Int>, TS<Int>>>(
+                     now, later, values<Int>(none, 1), values<Int>(2, none))),
+                 values<Bool>(none, true));
+    CHECK_OUTPUT((eval_node<BundleComparison<stdlib::ne_, TS<Int>, TS<Int>>>(
+                     now, later, values<Int>(none, 1), values<Int>(2, none))),
+                 values<Bool>(none, false));
+}
+
+TEST_CASE("std operators: a dictionary that has never ticked compares as an empty one inside a TSB")
+{
+    stdlib::register_standard_operators();
+    const auto one = [] { return dict_delta<Int, TS<Int>>({{1, 1}}); };
+    const auto a = values<Int>(1, none), late = values<Int>(none, 1);
+    const auto check = [&](const auto &la, const auto &lb, const auto &rb, const auto &equal, const auto &different) {
+        CHECK_OUTPUT((eval_node<BundleComparison<stdlib::eq_, TS<Int>, EqDict>>(la, lb, a, rb)), equal);
+        CHECK_OUTPUT((eval_node<BundleComparison<stdlib::ne_, TS<Int>, EqDict>>(la, lb, a, rb)), different);
+    };
+    check(a, values<Value>(none, one()), values<Value>(none, one()), values<Bool>(true, true), values<Bool>(false, false));
+    check(a, values<Value>(none, one()), values<Value>(one(), none), values<Bool>(false, true), values<Bool>(true, false));
+    // The integer is missing on the left, which is a difference.
+    check(late, values<Value>(none, none), values<Value>(none, none), values<Bool>(false, true), values<Bool>(true, false));
+}
+
 TEST_CASE("std operators: fixed TSL comparisons and extrema match Python contracts")
 {
     stdlib::register_standard_operators();

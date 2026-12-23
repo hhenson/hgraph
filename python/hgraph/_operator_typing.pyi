@@ -1628,7 +1628,7 @@ class _drop_Operator(_Protocol):
 drop: _drop_Operator
 
 class _eq__Operator(_Protocol):
-    """Compare two current values for equality. Python's ``lhs == rhs`` syntax wires this operator, including structural overloads for hgraph collections.
+    """Compare two current values for equality. Python's ``lhs == rhs`` syntax wires this operator, including structural overloads for hgraph collections. Fixed lists and bundles compare element by element once an element has a value on both sides. An element without a value, on one side or on both, then makes them unequal. A dictionary that has never ticked compares as an empty one.
 
     Parameters
     ~~~~~~~~~~
@@ -1636,10 +1636,10 @@ class _eq__Operator(_Protocol):
     Time-series inputs are live graph edges. Wiring-time scalar choices
     are fixed when the graph is built.
 
-    ``lhs`` : time-series; ``TS[bool]``, ``TS[int]``, ``TS[str]``, ``TS[date]``, ``TS[datetime]``, ``TS[timedelta]``, ``TS[float]``, ``TSL[TIME_SERIES_TYPE, SIZE]``, ``TS[SCALAR]``, ``TIME_SERIES_TYPE``, ``TSS[K]``, ``TSD[K, V]``, ``TSD[K, TS[float]]``
+    ``lhs`` : time-series; ``TS[bool]``, ``TS[int]``, ``TS[str]``, ``TS[date]``, ``TS[datetime]``, ``TS[timedelta]``, ``TS[float]``, ``TSL[TIME_SERIES_TYPE, SIZE]``, ``TIME_SERIES_TYPE``, ``TS[SCALAR]``, ``TSS[K]``, ``TSD[K, V]``, ``TSD[K, TS[float]]``
        Left-hand value.
 
-    ``rhs`` : time-series; ``TS[bool]``, ``TS[int]``, ``TS[str]``, ``TS[date]``, ``TS[datetime]``, ``TS[timedelta]``, ``TS[float]``, ``TSL[TIME_SERIES_TYPE_1, SIZE]``, ``TS[SCALAR]``, ``TIME_SERIES_TYPE_1``, ``TSS[K]``, ``TSD[K, V]``, ``TSD[K, TS[float]]``
+    ``rhs`` : time-series; ``TS[bool]``, ``TS[int]``, ``TS[str]``, ``TS[date]``, ``TS[datetime]``, ``TS[timedelta]``, ``TS[float]``, ``TSL[TIME_SERIES_TYPE_1, SIZE]``, ``TIME_SERIES_TYPE_1``, ``TS[SCALAR]``, ``TSS[K]``, ``TSD[K, V]``, ``TSD[K, TS[float]]``
        Right-hand value.
 
     ``epsilon`` : scalar, time-series; ``float``, ``TS[float]``
@@ -1669,8 +1669,8 @@ class _eq__Operator(_Protocol):
     - ``eq_(lhs: TS[int], rhs: TS[float], epsilon: float = ...) -> TS[bool]``
     - ``eq_(lhs: TS[float], rhs: TS[int], epsilon: float = ...) -> TS[bool]``
     - ``eq_(lhs: TSL[TIME_SERIES_TYPE, SIZE], rhs: TSL[TIME_SERIES_TYPE_1, SIZE]) -> TS[bool]``
-    - ``eq_(lhs: TS[SCALAR], rhs: TS[SCALAR]) -> TS[bool]``
     - ``eq_(lhs: TIME_SERIES_TYPE, rhs: TIME_SERIES_TYPE_1) -> TS[bool]``
+    - ``eq_(lhs: TS[SCALAR], rhs: TS[SCALAR]) -> TS[bool]``
     - ``eq_(lhs: TSS[K], rhs: TSS[K]) -> TS[bool]``
     - ``eq_(lhs: TSD[K, V], rhs: TSD[K, V]) -> TS[bool]``
     - ``eq_(lhs: TSD[K, TS[float]], rhs: TSD[K, TS[float]], epsilon: TS[float]) -> TS[bool]``
@@ -4916,7 +4916,7 @@ class _mul__Operator(_Protocol):
 mul_: _mul__Operator
 
 class _ne__Operator(_Protocol):
-    """Compare two current values for inequality. Python's ``lhs != rhs`` syntax wires it.
+    """Compare two current values for inequality. Python's ``lhs != rhs`` syntax wires it. Over fixed lists and bundles it is the negation of ``eq_``.
 
     Parameters
     ~~~~~~~~~~
@@ -4924,10 +4924,10 @@ class _ne__Operator(_Protocol):
     Time-series inputs are live graph edges. Wiring-time scalar choices
     are fixed when the graph is built.
 
-    ``lhs`` : time-series; ``TS[bool]``, ``TS[int]``, ``TS[float]``, ``TS[str]``, ``TS[date]``, ``TS[datetime]``, ``TS[timedelta]``, ``TSL[TIME_SERIES_TYPE, SIZE]``, ``TS[SCALAR]``
+    ``lhs`` : time-series; ``TS[bool]``, ``TS[int]``, ``TS[float]``, ``TS[str]``, ``TS[date]``, ``TS[datetime]``, ``TS[timedelta]``, ``TSL[TIME_SERIES_TYPE, SIZE]``, ``TIME_SERIES_TYPE``, ``TS[SCALAR]``
        Left-hand value.
 
-    ``rhs`` : time-series; ``TS[bool]``, ``TS[int]``, ``TS[float]``, ``TS[str]``, ``TS[date]``, ``TS[datetime]``, ``TS[timedelta]``, ``TSL[TIME_SERIES_TYPE_1, SIZE]``, ``TS[SCALAR]``
+    ``rhs`` : time-series; ``TS[bool]``, ``TS[int]``, ``TS[float]``, ``TS[str]``, ``TS[date]``, ``TS[datetime]``, ``TS[timedelta]``, ``TSL[TIME_SERIES_TYPE_1, SIZE]``, ``TIME_SERIES_TYPE_1``, ``TS[SCALAR]``
        Right-hand value.
 
     Returns
@@ -4954,6 +4954,7 @@ class _ne__Operator(_Protocol):
     - ``ne_(lhs: TS[int], rhs: TS[float]) -> TS[bool]``
     - ``ne_(lhs: TS[float], rhs: TS[int]) -> TS[bool]``
     - ``ne_(lhs: TSL[TIME_SERIES_TYPE, SIZE], rhs: TSL[TIME_SERIES_TYPE_1, SIZE]) -> TS[bool]``
+    - ``ne_(lhs: TIME_SERIES_TYPE, rhs: TIME_SERIES_TYPE_1) -> TS[bool]``
     - ``ne_(lhs: TS[SCALAR], rhs: TS[SCALAR]) -> TS[bool]``
 
     Time-series parameters accept wiring ports and compatible plain

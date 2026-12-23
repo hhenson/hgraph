@@ -66,6 +66,27 @@ namespace hgraph::stdlib::tsb_itemwise_impl_detail
         });
     }
 
+    /** Whether ``eq_`` over these arguments compares field by field: two TSBs of
+        one schema whose fields all have an ``eq_``. A window, for one, has none. */
+    [[nodiscard]] inline bool compares_by_field(OperatorCallContext context)
+    {
+        if (context.args.size() != 2) { return false; }
+        const TSValueTypeMetaData *schema = tsb_schema(context.args[0]);
+        if (schema == nullptr || schema != tsb_schema(context.args[1])) { return false; }
+        for (std::size_t index = 0; index < schema->field_count(); ++index)
+        {
+            WiringArg field_arg;
+            field_arg.kind        = WiringArg::Kind::TimeSeries;
+            field_arg.port.schema = schema->fields()[index].type;
+            // Two bundles of one schema always have an eq_. Resolving it here would
+            // ask this question again of every nested bundle, twice for each level.
+            if (tsb_schema(field_arg) != nullptr) { continue; }
+            const std::array<WiringArg, 2> field_args{field_arg, field_arg};
+            if (resolve_field_operator_output("eq_", field_args) == nullptr) { return false; }
+        }
+        return true;
+    }
+
     template <typename Op>
     [[nodiscard]] const TSValueTypeMetaData *resolve_unary_output_schema(const TSValueTypeMetaData &input)
     {

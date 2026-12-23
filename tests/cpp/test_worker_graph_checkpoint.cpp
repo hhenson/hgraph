@@ -22,9 +22,11 @@
 #include <hgraph/types/static_node.h>
 #include <hgraph/types/static_schema.h>
 
+#include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <vector>
@@ -205,6 +207,92 @@ namespace
         }
     };
 
+    /** One change of a dictionary per cycle at most, from four bits of the
+        input: a key 0..3 and whether to erase it, or no tick for zero. */
+    template <int Shift> struct Change
+    {
+        static constexpr auto name = "worker_checkpoint_change";
+        static void           eval(In<"in", TS<Int>> in, Out<KeyedInts> out)
+        {
+            const Int part = (in.value() >> Shift) & 0xF;
+            if (part == 0) { return; }
+            const Int key = part & 3;
+            if ((part & 8) != 0) { (void)out.erase(key); }
+            else { out[key].set(in.value()); }
+        }
+    };
+    struct KeysOf
+    {
+        static constexpr auto name = "worker_checkpoint_keys_of";
+        static void           eval(In<"d", KeyedInts> d, Out<TSS<Int>> out)
+        {
+            for (const ValueView &key : d.added_keys()) { (void)out.add(key.checked_as<Int>()); }
+            for (const ValueView &key : d.removed_keys()) { (void)out.remove(key.checked_as<Int>()); }
+        }
+    };
+    struct SetDigest
+    {
+        static constexpr auto name = "worker_checkpoint_set_digest";
+        static void           eval(In<"s", TSS<Int>> s, Out<TS<Int>> out)
+        {
+            Int total = 0;
+            for (const Int key : s.values()) { total += Int{1} << key; }
+            out.set(total);
+        }
+    };
+    struct LargestKey
+    {
+        static constexpr auto name = "worker_checkpoint_largest_key";
+        static void           eval(In<"d", KeyedInts> d, Out<TS<Int>> out)
+        {
+            Int largest = 4;
+            for (const ValueView &key : d.keys()) { largest = std::max(largest, key.checked_as<Int>() + 5); }
+            out.set(largest);
+        }
+    };
+
+    struct UnionOfPassive
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<KeyedInts> active, Port<KeyedInts> quiet)
+        {
+            auto joined = wire<stdlib::bit_or>(w, active, passive(quiet)).template as<KeyedInts>();
+            return wire<Digest>(w, joined, wire<stdlib::const_>(w, Int{2}).template as<TS<Int>>()).template as<TS<Int>>();
+        }
+    };
+    struct RekeyOfPassive
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<KeyedInts> active, Port<KeyedInts> quiet)
+        {
+            auto keyed = wire<stdlib::rekey>(w, passive(quiet), active).template as<KeyedInts>();
+            return wire<Digest>(w, keyed, wire<stdlib::const_>(w, Int{2}).template as<TS<Int>>()).template as<TS<Int>>();
+        }
+    };
+    struct AdjustPassive
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<KeyedInts> active, Port<KeyedInts> quiet)
+        {
+            auto members = wire<KeysOf>(w, quiet).template as<TSS<Int>>();
+            auto scalar  = wire<LargestKey>(w, active).template as<TS<Int>>();
+            return wire<SetDigest>(w, wire<stdlib::add_>(w, passive(members), scalar).template as<TSS<Int>>())
+                .template as<TS<Int>>();
+        }
+    };
+
+    /** ``Body`` over two dictionaries that change in different cycles. */
+    template <typename Body> struct TwoDictWorker
+    {
+        static constexpr auto name = "worker_checkpoint_two_dict_graph";
+        static void           compose(Wiring &w)
+        {
+            const auto enclosing = w.checkpoint_component("worker");
+            auto       in        = wire<boundary_source_impl, TS<Int>>(w, Str{"in"});
+            auto       active    = wire<Change<0>>(w, in).template as<KeyedInts>();
+            auto       quiet     = wire<Change<4>>(w, in).template as<KeyedInts>();
+            wire<boundary_sink_impl>(w, Body::compose(w, active, quiet), Str{"out"});
+            (void)w.checkpoint_component(enclosing);
+        }
+    };
+
     const DateTime test_end = MIN_ST + TimeDelta{1000};
 
     using Collected = std::vector<std::optional<Int>>;
@@ -220,9 +308,9 @@ namespace
         collected.push_back(out.has_value() ? std::optional<Int>{out.view().checked_as<Int>()} : std::nullopt);
     }
 
-    Collected run_uninterrupted(const std::vector<Int> &masks)
+    template <typename Graph = Worker> Collected run_uninterrupted(const std::vector<Int> &masks)
     {
-        DistributedChildHost host{build_graph<Worker>(), test_end};
+        DistributedChildHost host{build_graph<Graph>(), test_end};
         host.start(MIN_ST);
         Collected collected;
         for (std::size_t cycle = 0; cycle < masks.size(); ++cycle) { drive(host, cycle, masks[cycle], collected); }
@@ -231,9 +319,10 @@ namespace
     }
 
     /** Run ``split`` cycles, and leave the worker's image as the bytes a channel would carry. */
+    template <typename Graph = Worker>
     std::string run_until(const std::vector<Int> &masks, std::size_t split, Collected &collected)
     {
-        DistributedChildHost host{build_graph<Worker>(), test_end};
+        DistributedChildHost host{build_graph<Graph>(), test_end};
         host.start(MIN_ST);
         for (std::size_t cycle = 0; cycle < split; ++cycle) { drive(host, cycle, masks[cycle], collected); }
         std::string bytes;
@@ -286,6 +375,33 @@ TEST_CASE("worker graph checkpoint: a break at any cycle boundary is invisible",
         for (std::size_t cycle = split; cycle < churn.size(); ++cycle) { drive(fresh, cycle, churn[cycle], amnesiac); }
         fresh.stop();
         CHECK(amnesiac != expected);
+    }
+}
+
+// These operators keep state about their last evaluation. A restored node must
+// neither lose a change that a passive input made on either side of the break
+// nor publish what it had published before.
+TEMPLATE_TEST_CASE("worker graph checkpoint: a break is invisible to an operator with a passive input",
+                   "[checkpoint][worker]", UnionOfPassive, RekeyOfPassive, AdjustPassive)
+{
+    register_types();
+    using Graph = TwoDictWorker<TestType>;
+    // The low four bits change the active dictionary, the next four the passive
+    // one: both have keys, keys pass from one to the other, and cycles in which
+    // only the passive one changes lie before, between and after the others.
+    const std::vector<Int> changes{0x155, 0x260, 0x305, 0x470, 0x5D6, 0x640, 0x707, 0x8E0, 0x95D, 0xA06, 0xB50, 0xC04};
+    const auto             expected = run_uninterrupted<Graph>(changes);
+    REQUIRE(std::ranges::count_if(expected, [](const auto &value) { return value.has_value(); }) >= 5);
+    for (std::size_t split = 1; split < changes.size(); ++split)
+    {
+        CAPTURE(split);
+        Collected            collected;
+        const auto           image = decode_graph_checkpoint(run_until<Graph>(changes, split, collected));
+        DistributedChildHost resumed{build_graph<Graph>(), test_end};
+        resumed.start_restored(cycle_time(split), image);
+        for (std::size_t cycle = split; cycle < changes.size(); ++cycle) { drive(resumed, cycle, changes[cycle], collected); }
+        resumed.stop();
+        CHECK(collected == expected);
     }
 }
 

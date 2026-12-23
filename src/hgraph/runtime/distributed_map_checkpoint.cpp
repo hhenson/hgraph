@@ -1,3 +1,5 @@
+#include "../types/detail/active_usage.h"
+
 #include <hgraph/runtime/distributed_map.h>
 
 #include <hgraph/lib/std/component.h>
@@ -115,23 +117,6 @@ namespace hgraph::distributed::worker_checkpoint
     HostedComponentScope::~HostedComponentScope()
     {
         if (component_) { (void)wiring_.checkpoint_component(previous_); }
-    }
-
-    namespace
-    {
-        // The usage without passive(), at any depth of an assembled argument.
-        WiringPortRef active_usage(WiringPortRef source)
-        {
-            if (source.arg_tag == WiringPortRef::ArgTag::Passive) { source.arg_tag = WiringPortRef::ArgTag::None; }
-            if (!source.is_structural_source()) { return source; }
-            std::vector<WiringPortRef> children;
-            children.reserve(source.structural_children().size());
-            for (const WiringPortRef &child : source.structural_children()) { children.push_back(active_usage(child)); }
-            WiringPortRef result = WiringPortRef::structural_source(source.schema, std::move(children));
-            result.observation_schema = source.observation_schema;
-            result.arg_tag            = source.arg_tag;
-            return result;
-        }
     }
 
     WiringPortRef HostedComponentScope::input(WiringPortRef source, std::string_view name)
