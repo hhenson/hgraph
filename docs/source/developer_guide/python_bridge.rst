@@ -996,6 +996,15 @@ size, takes the port's observed shape. A
 union with a scalar member (``TS[int] | int``) stays a scalar parameter that a
 port may fill; a wired port picks its member in the same way.
 
+**A graph's** ``AUTO_RESOLVE`` **reads what its inputs accept.** The type
+variables come from the rules that accept the port, not from an exact match
+alone: from the union member it takes, and from a declaration with ``object``
+in it, so ``x: TS[tuple[object, K]]`` binds ``K`` from a ``TS[tuple[str,
+int]]``. ``_bind_port_variables`` binds them and
+``_check_graph_port_binding`` refuses the port. The widening of a
+``tuple[E, ...]`` to other tuples of ``E`` is for that declaration only: an
+array compares its container and its size.
+
 **A graph parameter is held to its declaration, as a node input is.**
 ``_check_port_binding`` checks every port wired to a time-series parameter of a
 ``@graph`` or ``@component`` by ``binding_matches``, before the graph body runs:

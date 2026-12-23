@@ -120,6 +120,7 @@ def sql_adaptor_batch_impl(
         raise RuntimeError(f"No DataEnvironment set up for {path}")
     connection_string = environment.get_entry(path).environment_path
 
+    options = map_(with_filter_defaults, ds, scope, options)
     ds_batch = throttle(ds, period=batch_period, delay_first_tick=True)
     options_batch = throttle(options, period=batch_period, delay_first_tick=True)
     scope_batch = throttle(scope, period=batch_period, delay_first_tick=True)
@@ -155,6 +156,39 @@ def sql_adaptor_batch_impl(
         feedback(scope_batch)(),
         _schema=_schema,
     )
+
+
+@compute_node
+def with_filter_defaults(
+    ds: TS[BatchSqlDataSource],
+    scope: TS[Mapping[str, Scope]],
+    options: TS[dict[str, object]],
+) -> TS[dict[str, object]]:
+    """Name the default of every filter the request leaves out.
+
+    A shared query must select the rows of that default too, and the request
+    must be given those rows only. Both read the value from here, so a default
+    such as "now" is the same for both. A default of ``None`` stays left out.
+    """
+    defaults = {
+        name: value
+        for name in ds.value.filters
+        if name in scope.value and name not in options.value
+        and (value := scope.value[name].default()) is not None
+    }
+    return frozendict({**options.value, **defaults})
+
+
+def _adjust_collected(item: Scope, values: list) -> object:
+    """The scope's rendering of the values that share a query.
+
+    A scope without an ``adjust`` of its own cannot render several, but one
+    value is what it is.
+    """
+    if type(item).adjust is Scope.adjust and all(
+            value == values[0] for value in values):
+        return values[0]
+    return item.adjust(values)
 
 
 def _format_names(field: str, spec: str) -> set[str]:
@@ -201,12 +235,13 @@ def render_batch_query(
     Equal values are not enough, nor is equal ``str``: the query decides what is
     read, as ``{asof:%Z}`` does. An option is formatted once and the query is
     built from that text, since formatting again can give another. A request
-    whose text cannot be compared gets a query of its own.
+    whose text cannot be compared gets a query of its own, and so does one with
+    no value for a filter: the rows of the others are not its answer.
     """
     source = ds.value
     parts = _query_parts(source)
-    # A request can get its scope after its options: the two are throttled apart.
-    changed = dict.fromkeys((*options.modified_keys(), *scopes.added_keys()))
+    # A scope can come after the options, or change on its own.
+    changed = dict.fromkeys((*options.modified_keys(), *scopes.modified_keys()))
     requests = {
         request_id: (scopes[request_id].value, options[request_id].value)
         for request_id in changed
@@ -232,8 +267,10 @@ def render_batch_query(
         text = (None if parts is None or any(value is None for value in fixed.values())
                 else tuple(field.format(**fixed)
                            for _, field, filtered in parts if not filtered))
+        unfiltered = any(
+            name in source.filters and name not in request for name in scope)
         group = (
-            request_id if text is None else text,
+            request_id if text is None or unfiltered else text,
             frozenset((name, id(item)) for name, item in scope.items()
                       if name in source.filters),
         )
@@ -246,7 +283,7 @@ def render_batch_query(
                 values = [requests[request_id][1][name]
                           for request_id in request_ids
                           if name in requests[request_id][1]]
-                adjusted[name] = item.adjust(values) if values else default(item)
+                adjusted[name] = _adjust_collected(item, values) if values else None
         if any(value is None for value in adjusted.values()):
             logger.error(
                 "Collected None values for a batch query: %s, incoming options: %s",

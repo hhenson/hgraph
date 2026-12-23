@@ -12,6 +12,7 @@
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/table_config.h>
+#include <hgraph/util/scope.h>
 
 namespace nb = nanobind;
 using namespace hgraph;
@@ -181,14 +182,27 @@ namespace hgraph::python_bridge
         /** Report a log call that cannot be formatted, and let the node go on.
 
             ``logging`` prints such an error to ``sys.stderr`` and drops the
-            record (``Handler.handleError``). Its own handler formats the
-            record again here, so the report is the standard one, with the
-            node's call stack, and honours ``logging.raiseExceptions``. */
-        void report_logger_format_error(int native_level, nb::handle message, const nb::args &args)
+            record (``Handler.handleError``). Its own handler asks the record
+            for its message here and gets ``error`` again, so the report is the
+            standard one, with the node's call stack, and honours
+            ``logging.raiseExceptions``. The operands are not formatted a second
+            time: that would run user code twice, and could succeed (#2502). */
+        void report_logger_format_error(int native_level, nb::handle message, const nb::args &args,
+                                        const nb::python_error &error)
         {
             const nb::object logging = nb::module_::import_("logging");
             const nb::object record  = logging.attr("LogRecord")(
                 "hgraph", native_log_level_to_python(native_level), "", 0, message, args, nb::none());
+            record.attr("getMessage") = nb::cpp_function(
+                [type = nb::borrow(error.type()), value = nb::borrow(error.value())]() {
+                    PyErr_SetObject(type.ptr(), value.ptr());
+                    nb::raise_python_error();
+                });
+            // The error's traceback reaches the record, so the record must not
+            // keep the error.
+            auto release = make_scope_exit<true>([&record]() noexcept {
+                if (PyObject_SetAttrString(record.ptr(), "getMessage", nullptr) != 0) { PyErr_Clear(); }
+            });
             logging.attr("StreamHandler")().attr("emit")(record);
         }
 
@@ -279,7 +293,7 @@ namespace hgraph::python_bridge
                 // The two that logging lets through as well.
                 if (!error.matches(PyExc_Exception) || error.matches(PyExc_RecursionError)) { throw; }
                 // The destination can have a higher threshold than the run logger.
-                if (logger.is_enabled_for(native_level)) { report_logger_format_error(native_level, message, args); }
+                if (logger.is_enabled_for(native_level)) { report_logger_format_error(native_level, message, args, error); }
                 return;
             }
             append_logger_diagnostics(text, kwargs, exception_default);

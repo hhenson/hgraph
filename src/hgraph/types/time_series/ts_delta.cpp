@@ -2620,6 +2620,15 @@ namespace hgraph
         return ops.delta_is_observable_impl(in, delta);
     }
 
+    bool has_change_to_forward(const TSInputView &in)
+    {
+        if (!in.modified()) { return false; }
+        if (in.valid()) { return true; }
+        const auto kind = require_schema(in.schema(), "has_change_to_forward").kind;
+        return (kind == TSTypeKind::TSS || kind == TSTypeKind::TSD) &&
+               delta_is_observable(in, capture_delta(in).view());
+    }
+
     Value ts_data_detail::build_window_change(ValueTypeRef binding, bool cleared, ValueView arrival,
                                               bool replacement, Range<ValueView> samples, Range<DateTime> times)
     {

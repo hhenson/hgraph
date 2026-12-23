@@ -21,6 +21,7 @@ from hgraph import (
     SIGNAL,
     until_true,
     freeze,
+    feedback,
     sample,
     lag,
     dedup,
@@ -56,6 +57,7 @@ from hgraph import (
 )
 from hgraph.stream import combine_status_messages
 from hgraph.stream.stream import register_status_message_pattern
+from hgraph.nodes import pass_through_node
 from hgraph.test import eval_node, EvaluationTrace, wiring_context
 
 
@@ -1261,6 +1263,166 @@ def test_gate_with_buffer_overflow():
 
     with pytest.raises(NodeException):
         assert eval_node(g, [False], [1, 2], 1) == [1, 2]
+
+
+_LOST_SOURCE_OPERATORS = {
+    "throttle": (lambda x: throttle(x, const(MIN_TD)), 0),
+    "gate": (lambda x: gate(const(True), x), 0),
+    "take": (lambda x: take(x, 100), 0),
+    "take-duration": (lambda x: take(x, timedelta(seconds=1)), 0),
+    "take-reset": (lambda x: take(x, const(True, delay=20 * MIN_TD), 100), 0),
+    "drop": (lambda x: drop(x, 0), 0),
+    "pass_through_node": (lambda x: pass_through_node(x), 0),
+    "filter_": (lambda x: filter_(const(True), x), 0),
+    "freeze": (lambda x: freeze(const(False), x), 0),
+    "step": (lambda x: step(x, 1), 0),
+    "slice_": (lambda x: slice_(x, 0, 100, 1), 0),
+    "dedup": (lambda x: dedup(x), 0),
+    "lag-duration": (lambda x: lag(x, MIN_TD), 1),
+    "lag-duration-ts": (lambda x: lag(x, const(MIN_TD)), 1),
+    "lag-proxy": (lambda x: lag(x, 1, proxy=schedule(MIN_TD, initial_delay=False)), 1),
+}
+
+
+_lost_source_shapes = pytest.mark.parametrize(
+    ("tp", "first", "second", "more", "last"),
+    [
+        (TSS[int], {1, 2}, {2, 3}, {4}, {2, 3, 4}),
+        (TSD[int, TS[int]], {1: 1, 2: 2}, {2: 2, 3: 3}, {4: 4}, {2: 2, 3: 3, 4: 4}),
+        (TSD[int, TSS[int]], {7: {1, 2}, 8: {1}}, {7: {2, 3}}, {7: {4}}, {7: {2, 3, 4}}),
+    ],
+    ids=["set", "dict", "dict-of-sets"],
+)
+
+
+def _check_lost_source(op, late, tp, first, second, more, last):
+    """A set or dictionary source that goes takes its members along (hgraph#2466).
+
+    The next source lists its members as added and removes none. The values and
+    cycles are those of released hgraph 0.5.41.
+    """
+
+    @compute_node
+    def content(ts: tp) -> TS[object]:
+        return ts.value
+
+    @graph
+    def g(key: TS[int], d: TSD[int, tp]) -> TS[object]:
+        return content(op(d[key]))
+
+    result = eval_node(
+        g, [0], [{0: first}, None, None, {0: REMOVE}, None, None, {0: second}, None, None, {0: more}, None, None],
+        __end_time__=MIN_ST + 11 * MIN_TD,
+    )
+    seen = [(i - late, v) for i, v in enumerate(result) if v is not None]
+    assert seen == [(0, first), (3, type(first)()), (6, second), (9, last)]
+
+
+@_lost_source_shapes
+@pytest.mark.parametrize("name", _LOST_SOURCE_OPERATORS)
+def test_members_of_a_lost_source_leave_the_output(name, tp, first, second, more, last):
+    op, late = _LOST_SOURCE_OPERATORS[name]
+    _check_lost_source(op, late, tp, first, second, more, last)
+
+
+@_lost_source_shapes
+def test_members_of_a_lost_source_leave_a_feedback(tp, first, second, more, last):
+    def through_feedback(ts):
+        loop = feedback(tp)
+        loop(ts)
+        return loop()
+
+    _check_lost_source(through_feedback, 1, tp, first, second, more, last)
+
+
+@pytest.mark.parametrize(
+    ("op", "expected"),
+    [
+        (lambda x: lag(x, 1), [(3, {1, 2}), (6, set()), (9, {2, 3})]),
+        (lambda x: take(x, 2), [(0, {1, 2}), (3, set())]),
+        (lambda x: take(x, 3), [(0, {1, 2}), (3, set()), (6, {2, 3})]),
+        (lambda x: drop(x, 1), [(6, {2, 3}), (9, {2, 3, 4})]),
+        (lambda x: drop(x, 2), [(6, {2, 3}), (9, {2, 3, 4})]),
+        (lambda x: drop(x, 3), [(9, {2, 3, 4})]),
+        (lambda x: step(x, 2), [(0, {1, 2}), (6, {2, 3})]),
+        (lambda x: slice_(x, 0, 2, 1), [(0, {1, 2}), (3, set())]),
+    ],
+    ids=["lag-1", "take-2", "take-3", "drop-1", "drop-2", "drop-3", "step-2", "slice-0-2"],
+)
+def test_a_lost_source_counts_as_one_tick(op, expected):
+    """Counting operators count the loss, as in released hgraph 0.5.41 (hgraph#2466)."""
+
+    @compute_node
+    def content(ts: TSS[int]) -> TS[object]:
+        return ts.value
+
+    @graph
+    def g(key: TS[int], d: TSD[int, TSS[int]]) -> TS[object]:
+        return content(op(d[key]))
+
+    result = eval_node(
+        g, [0], [{0: {1, 2}}, None, None, {0: REMOVE}, None, None, {0: {2, 3}}, None, None, {0: {4}}, None, None]
+    )
+    assert [(i, v) for i, v in enumerate(result) if v is not None] == expected
+
+
+@pytest.mark.parametrize(
+    ("at", "expected"),
+    [(2, [(0, {1, 2})]), (3, [(0, {1, 2}), (3, set())]), (6, [(0, {1, 2}), (3, set()), (6, {2, 3})])],
+    ids=["before-the-loss", "with-the-loss", "with-the-next-source"],
+)
+def test_freeze_around_a_lost_source(at, expected):
+    """The frozen set is the one released hgraph 0.5.41 keeps (hgraph#2466)."""
+
+    @compute_node
+    def content(ts: TSS[int]) -> TS[object]:
+        return ts.value
+
+    @graph
+    def g(key: TS[int], d: TSD[int, TSS[int]], stop: TS[bool]) -> TS[object]:
+        return content(freeze(stop, d[key]))
+
+    result = eval_node(
+        g, [0], [{0: {1, 2}}, None, None, {0: REMOVE}, None, None, {0: {2, 3}}, None, {0: {4}}],
+        [False] + [None] * (at - 1) + [True],
+    )
+    assert [(i, v) for i, v in enumerate(result) if v is not None] == expected
+
+
+@_lost_source_shapes
+def test_a_filter_that_reopens_without_a_source_is_empty(tp, first, second, more, last):
+    """The source goes at cycle 3, while the filter is shut (hgraph#2466)."""
+
+    @compute_node
+    def content(ts: tp) -> TS[object]:
+        return ts.value
+
+    @graph
+    def g(key: TS[int], d: TSD[int, tp], condition: TS[bool]) -> TS[object]:
+        return content(filter_(condition, d[key]))
+
+    result = eval_node(
+        g, [0], [{0: first}, None, None, {0: REMOVE}, None, None, {0: second}, None, None, {0: more}],
+        [True, None, False, None, True],
+    )
+    seen = [(i, v) for i, v in enumerate(result) if v is not None]
+    assert seen == [(0, first), (4, type(first)()), (6, second), (9, last)]
+
+
+def test_take_with_reset_empties_what_it_took_from_a_lost_source():
+    """Members that left while take was passive go too (hgraph#2466)."""
+
+    @compute_node
+    def content(ts: TSS[int]) -> TS[object]:
+        return ts.value
+
+    @graph
+    def g(key: TS[int], d: TSD[int, TSS[int]], reset: TS[bool]) -> TS[object]:
+        return content(take(d[key], reset, 1))
+
+    # 1 leaves while the node is passive, so the lost source reports only 2.
+    result = eval_node(g, [0], [{0: {1, 2}}, {0: {Removed(1)}}, None, {0: REMOVE}], [None, None, True])
+    assert [v for v in result if v is not None] == [{1, 2}, set()]
 
 
 def test_batch():
