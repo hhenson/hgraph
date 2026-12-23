@@ -6,7 +6,10 @@ from hgraph import (
     TSB,
     TSD,
     TSL,
+    TSW,
     Size,
+    WindowSize,
+    to_window,
     graph,
     compute_node,
     TIME_SERIES_TYPE,
@@ -289,6 +292,26 @@ def test_eq_tsb_dictionary_that_never_ticked_is_empty():
     assert eval_node(g, [{"a": 1}], [{"a": 1}]) == [True]
     assert eval_node(g, [{"a": 1, "d": {1: 1}}], [{"a": 1}]) == [False]
     assert eval_node(g, [{"d": {1: 1}}], [{"d": {1: 1}}]) == [False]
+
+
+def test_eq_tsb_with_a_fixed_list_of_windows():
+    """A window has no ``eq_``, so the bundles are compared whole (hgraph#2549)."""
+
+    class WindowsSchema(TimeSeriesSchema):
+        a: TS[int]
+        w: TSL[TSW[int, WindowSize[3], WindowSize[1]], Size[2]]
+
+    @graph
+    def bundle(a: TS[int], b: TS[int]) -> TSB[WindowsSchema]:
+        return TSB[WindowsSchema].from_ts(a=a, w=TSL.from_ts(to_window(a, 3, 1), to_window(b, 3, 1)))
+
+    @graph
+    def g(la: TS[int], lb: TS[int], ra: TS[int], rb: TS[int]) -> TS[bool]:
+        return eq_(bundle(la, lb), bundle(ra, rb))
+
+    a, b = [1, 2, 3], [4, 5, 6]
+    assert eval_node(g, a, b, a, b) == [True, True, True]
+    assert eval_node(g, a, b, a, [4, 7, 6]) == [True, False, False]
 
 
 def test_neg_tsb():

@@ -4540,7 +4540,53 @@ namespace
             return wire<Op, TS<Bool>>(w, lhs, rhs);
         }
     };
+
+    using EqWindow = TSW<Int, 3, 1>;
+
+    /** ``eq_`` over two bundles that hold a fixed list of windows, or with
+        ``Nested`` a list of such lists. */
+    template <bool Nested>
+    struct WindowListBundleEquality
+    {
+        static constexpr auto name = "window_list_bundle_equality";
+
+        static auto bundle(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b)
+        {
+            const auto window = [&](Port<TS<Int>> ts) {
+                return wire<stdlib::to_window>(w, ts, Int{3}, Int{1}).template as<EqWindow>();
+            };
+            auto windows = stdlib::to_tsl(w, window(a), window(b));
+            if constexpr (Nested)
+            {
+                using Bundle = UnNamedTSB<Field<"a", TS<Int>>, Field<"b", TSL<TSL<EqWindow, 2>, 1>>>;
+                return stdlib::to_tsb<Bundle>(w, a, stdlib::to_tsl(w, windows));
+            }
+            else
+            {
+                using Bundle = UnNamedTSB<Field<"a", TS<Int>>, Field<"b", TSL<EqWindow, 2>>>;
+                return stdlib::to_tsb<Bundle>(w, a, windows);
+            }
+        }
+
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> la, Port<TS<Int>> lb, Port<TS<Int>> ra,
+                                      Port<TS<Int>> rb)
+        {
+            return wire<stdlib::eq_, TS<Bool>>(w, bundle(w, la, lb), bundle(w, ra, rb));
+        }
+    };
 }  // namespace
+
+TEST_CASE("std operators: eq_ over TSBs that hold a fixed list of windows compares the whole value")
+{
+    stdlib::register_standard_operators();
+    // The last elements agree again on the third tick, but the windows still
+    // hold the difference of the second.
+    const auto a = values<Int>(1, 2, 3), b = values<Int>(4, 5, 6), other = values<Int>(4, 7, 6);
+    CHECK_OUTPUT((eval_node<WindowListBundleEquality<false>>(a, b, a, b)), values<Bool>(true, true, true));
+    CHECK_OUTPUT((eval_node<WindowListBundleEquality<false>>(a, b, a, other)), values<Bool>(true, false, false));
+    CHECK_OUTPUT((eval_node<WindowListBundleEquality<true>>(a, b, a, b)), values<Bool>(true, true, true));
+    CHECK_OUTPUT((eval_node<WindowListBundleEquality<true>>(a, b, a, other)), values<Bool>(true, false, false));
+}
 
 TEST_CASE("std operators: eq_ and ne_ over fixed TSLs count a missing element as a difference")
 {
