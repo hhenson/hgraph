@@ -1,4 +1,5 @@
 #include <hgraph/lib/std/operators/impl/collection_impl.h>
+#include <hgraph/lib/std/operators/impl/tsb_equality_impl.h>
 
 namespace hgraph::stdlib
 {
@@ -12,7 +13,7 @@ namespace hgraph::stdlib
         register_overload<and_, collection_impl_detail::and_tss>();
         register_overload<or_, collection_impl_detail::or_tss>();
         register_overload<eq_, collection_impl_detail::eq_tss>();
-        register_overload<eq_, collection_impl_detail::eq_tsd>();
+        register_overload<eq_, tsb_equality_detail::eq_tsd>();
         register_overload<eq_, collection_impl_detail::eq_tsd_epsilon>();
 
         register_graph_overload<union_, collection_impl_detail::union_tss_fold>();

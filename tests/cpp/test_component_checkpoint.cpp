@@ -543,6 +543,31 @@ TEST_CASE("component checkpoint restores eq_ over bundles that hold a dictionary
                  values<Bool>(none, false, true));
 }
 
+// The plan of the elements is made at start as well (hgraph#2489).
+TEST_CASE("component checkpoint restores eq_ over dictionaries of bundles", "[checkpoint][component]")
+{
+    using namespace std::string_literals;
+    stdlib::register_standard_operators();
+    GlobalContext context;
+    std::optional<ComponentCheckpoint> completed;
+    configure_component_recovery(context.state().view(), {
+        .component_id = "strategy", .load = [&] { return completed; },
+        .commit = [&](const auto &image) { completed = image; }});
+    const auto at = [](std::optional<Float> price, std::optional<Int> size) {
+        return dict_delta<Str, ComparedBundle>({{"x"s, tsb_delta<ComparedBundle>(price, size)}});
+    };
+    using Compared = CompareComponent<stdlib::eq_, KeyedBundles>;
+    CHECK_OUTPUT(eval_node_with_options<Compared>(interval(0, 1), values<Value>(at(1.0, std::nullopt)),
+                                                  values<Value>(at(1.0, std::nullopt))),
+                 values<Bool>(false));
+    REQUIRE(completed);
+    // Still without a size, then with it; prices are equal within the tolerance.
+    CHECK_OUTPUT(eval_node_with_options<Compared>(
+                     interval(1, 3), values<Value>(at(1.0 + 1e-12, std::nullopt), at(std::nullopt, 5)),
+                     values<Value>(none, at(std::nullopt, 5))),
+                 values<Bool>(false, true));
+}
+
 TEST_CASE("component checkpoint restores eq_ over bundles inside map_", "[checkpoint][component][map]")
 {
     using namespace std::string_literals;

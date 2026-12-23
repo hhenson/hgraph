@@ -362,6 +362,83 @@ def test_missing_members(row, kind, op):
     assert {pair: run(op, row.form, kind, *pair, row.inputs) for pair in pairs} == dict.fromkeys(pairs, expected)
 
 
+IntList = TSL[TS[int], Size[2]]
+
+
+class DictionaryRow(NamedTuple):
+    """``eq_`` over two ``TSD[int, element]``. ``expected`` is the result of
+    0.5.41 too, except for ``other_key``; before hgraph#2489 a gap on both sides compared equal."""
+
+    element: object
+    left: list
+    right: list
+    expected: list
+
+
+def on_both(element, *ticks):
+    return DictionaryRow(element, list(ticks), list(ticks), [False, True])
+
+
+DICTIONARY_ROWS = {
+    # The second cycle ticks the missing element on both sides.
+    "list": on_both(IntList, {7: {0: 1}}, {7: {1: 2}}),
+    "bundle": on_both(Named, {7: {"a": 1}}, {7: {"b": 2}}),
+    "bundle_in_bundle": on_both(TSB[Deep], {7: {"x": {"a": 1}, "b": 1}}, {7: {"x": {"b": 2}}}),
+    "list_in_list": on_both(TSL[IntList, Size[2]], {7: {0: {0: 1, 1: 1}, 1: {0: 1}}}, {7: {1: {1: 2}}}),
+    "list_in_dictionary": on_both(TSD[int, IntList], {7: {1: {0: 1}}}, {7: {1: {1: 2}}}),
+    "one_key_of_two": on_both(IntList, {7: {0: 1, 1: 2}, 8: {0: 1}}, {8: {1: 2}}),
+    # The gap is on one side only.
+    "list_left": DictionaryRow(IntList, [{7: {0: 1}}, {7: {1: 2}}], [{7: {0: 1, 1: 2}}, None], [False, True]),
+    "bundle_right": DictionaryRow(Named, [{7: {"a": 1, "b": 2}}, None], [{7: {"a": 1}}, {7: {"b": 2}}], [False, True]),
+    # [1, -] and [-, 2]: nothing to compare under the key, which is a difference.
+    "list_apart": DictionaryRow(IntList, [{7: {0: 1}}, {7: {1: 2}}], [{7: {1: 2}}, {7: {0: 1}}], [False, True]),
+    # A dictionary that never ticked is an empty one, under a key as well.
+    "bundle_with_dictionary": DictionaryRow(
+        TSB[ts_schema(d=TSD[int, TS[int]], b=TS[int])],
+        [{7: {"b": 1}}, {7: {"d": {1: 1}}}],
+        [{7: {"b": 1}}, None],
+        [True, False],
+    ),
+    # Two empty dictionaries under different keys: 0.5.41 calls these equal.
+    "other_key": DictionaryRow(TSD[int, TS[int]], [{7: {}}, {8: {}}], [{8: {}}, {7: {}}], [False, True]),
+    # Floats compare within the tolerance of eq_, as they do in a list or bundle.
+    "float": DictionaryRow(TS[float], [{7: 1.0}, {7: 2.0}], [{7: 1.0 + 1e-12}, None], [True, False]),
+    "float_in_list": DictionaryRow(
+        TSL[TS[float], Size[2]], [{7: {0: 1.0, 1: 1.0}}, {7: {1: 2.0}}], [{7: {0: 1.0, 1: 1.0 + 1e-12}}, None], [True, False]
+    ),
+}
+
+
+@pytest.mark.parametrize("as_field", [False, True], ids=["operand", "field"])
+@pytest.mark.parametrize("behind_ref", [False, True], ids=["port", "ref"])
+@pytest.mark.parametrize("row", DICTIONARY_ROWS.values(), ids=DICTIONARY_ROWS)
+def test_elements_under_a_key_compare_as_elsewhere(row, behind_ref, as_field):
+    dictionary = TSD[int, row.element]
+    outer = TSB[ts_schema(d=dictionary)]
+
+    @compute_node
+    def through_ref(ts: REF[dictionary]) -> REF[dictionary]:
+        return ts.value
+
+    @graph
+    def g(lhs: dictionary, rhs: dictionary) -> TS[bool]:
+        if behind_ref:
+            lhs = through_ref(lhs)
+        return eq_(outer.from_ts(d=lhs), outer.from_ts(d=rhs)) if as_field else eq_(lhs, rhs)
+
+    assert eval_node(g, row.left, row.right) == row.expected
+
+
+def test_windows_under_a_key_compare_whole():
+    """0.5.41 cannot compare them; as elsewhere, the whole value decides."""
+
+    @graph
+    def g(lhs: TSD[int, TS[int]], rhs: TSD[int, TS[int]]) -> TS[bool]:
+        return eq_(map_(lambda ts: to_window(ts, 2, 1), lhs), map_(lambda ts: to_window(ts, 2, 1), rhs))
+
+    assert eval_node(g, [{7: 1}, {7: 2}], [{7: 1}, {7: 3}]) == [True, False]
+
+
 def test_every_member_passive_on_both_sides_is_refused():
     @graph
     def g(a: TS[int], b: TS[int]) -> TS[bool]:
