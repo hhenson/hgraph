@@ -298,7 +298,7 @@ def test_versioned_window_rejects_wrong_nested_timestamp_or_unknown_version(stor
         hg.eval_node(hg.replay[window], key="bad", recordable_id="book")
 
 
-def test_window_preserves_and_validates_the_time_zone_version_of_its_samples(store):
+def test_window_of_zoned_samples_replays_under_any_time_zone_version(store):
     from datetime import datetime
 
     window = hg.TSW[hg.ZonedDateTime, hg.Size[2], hg.Size[1]]
@@ -311,5 +311,5 @@ def test_window_preserves_and_validates_the_time_zone_version_of_its_samples(sto
         assert hg.eval_node(hg.replay[window], key="out", recordable_id="py") == [moment]
         store.frames["py.out"] = frame.replace_schema_metadata(
             frame.schema.metadata | {b"hgraph.tzdb.version": b"another-version"})
-        with pytest.raises(RuntimeError, match="uses TZDB version"):
-            hg.eval_node(hg.replay[window], key="out", recordable_id="py")
+        # The marker names the writer's release; it does not decide the read (hgraph#2567).
+        assert hg.eval_node(hg.replay[window], key="out", recordable_id="py") == [moment]
