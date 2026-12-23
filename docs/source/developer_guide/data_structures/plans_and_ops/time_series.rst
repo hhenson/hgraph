@@ -1877,6 +1877,13 @@ made by ``with_fields_paired_by_name`` keeps the lifetime guard of the peer it
 replaced, so it expires in the cycle after the removal, before the slot is
 erased.
 
+The adapter of a dictionary leaves the source to its ``TSDProxy``, which drops it
+when the source is destroyed. The adapter keeps the source's address, and that
+address does not show whether the proxy is still bound. When the store binds the
+adapter again, the adapter therefore asks the proxy whether it observes the
+source, and binds it if not. So the next key in the slot reaches its readers
+(hgraph#2576).
+
 Delta clocks and delta windows are **monotonic**. A record that carries an
 *older* time than the current window — the canonical producer is a freshly
 bound link replaying its source's historical timestamp (plain ``bind``
