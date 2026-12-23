@@ -3,15 +3,18 @@
 An image loads only where every node signs what it signed when the image was
 taken, so each case compares the signatures of its nodes with the release's.
 ``released_checkpoints_0_9_41.json`` holds one day of each case, written by the
-published 0.9.41. NEVER write it again from the current code. To add a case,
-install hgraph and hgraph-persistence 0.9.41 and run this file with a path: it
-writes the images of all cases there.
+published 0.9.41. ``released_checkpoints_0_8_27.json`` holds the cases of the
+renamed results in the version 1 format, written by the published 0.8.27. NEVER
+write them again from the current code. To add a case, install hgraph and
+hgraph-persistence of the release and run this file with a path, and with the
+names of the cases for only some of them: it writes their images there.
 """
 import base64
 import json
 import sys
 from datetime import timedelta
 from pathlib import Path
+from typing import Generic
 
 import hgraph as hg
 import hgraph_persistence as persistence
@@ -19,6 +22,7 @@ import pytest
 from hgraph.nodes import keys_where_true, pass_through_node, where_true
 
 IMAGES = Path(__file__).with_name("released_checkpoints_0_9_41.json")
+VERSION_1_IMAGES = Path(__file__).with_name("released_checkpoints_0_8_27.json")
 
 
 # A bundle and a Python callback sign their module. Pinned, because this file
@@ -31,6 +35,13 @@ class Pair(hg.TimeSeriesSchema):
 
     a: hg.TS[int]
     b: hg.TS[int]
+
+
+class Box(hg.TimeSeriesSchema, Generic[hg.TIME_SERIES_TYPE]):
+    """Has the name of its argument in its own name."""
+    __module__ = MODULE
+
+    item: hg.TIME_SERIES_TYPE
 
 
 SET, DICT, FLAGS = hg.TSS[int], hg.TSD[int, hg.TS[int]], hg.TSD[int, hg.TS[bool]]
@@ -88,14 +99,71 @@ def when_true(ts: CHOICE) -> hg.REF[INT]:
     return ts["true"].value
 
 
+def chosen(ts: CHOICE) -> hg.TS[str]:
+    return ",".join(name for name in ("true", "false") if ts[name].modified)
+
+
 def is_odd(ts: INT) -> hg.TS[bool]:
     return ts.value % 2 == 1
 
 
-for _function in (result, results, total, map_result, choice, when_true, is_odd):
-    _function.__module__ = MODULE
-result, results, total, map_result, choice, when_true, is_odd = map(
-    hg.compute_node, (result, results, total, map_result, choice, when_true, is_odd))
+BOX, BOX_OF_DICT = hg.TSB[Box[RESULT]], hg.TSB[Box[hg.TSD[int, RESULT]]]
+BOX_OF_LIST, BOX_OF_BOX = hg.TSB[Box[hg.TSL[RESULT, hg.Size[2]]]], hg.TSB[Box[BOX]]
+BOX_OF_MAP, BOX_OF_CHOICE = hg.TSB[Box[MAP_RESULT]], hg.TSB[Box[CHOICE]]
+BOX_OF_REF = hg.TSB[Box[hg.REF[RESULT]]]
+
+
+def box(ts: INT) -> BOX:
+    return {"item": {"out": ts.value}}
+
+
+def box_of_dict(ts: INT) -> BOX_OF_DICT:
+    return {"item": {ts.value: {"out": ts.value}}}
+
+
+def box_of_list(ts: INT) -> BOX_OF_LIST:
+    return {"item": {ts.value % 2: {"out": ts.value}}}
+
+
+def box_of_box(ts: INT) -> BOX_OF_BOX:
+    return {"item": {"item": {"out": ts.value}}}
+
+
+def box_of_map(ts: DICT) -> BOX_OF_MAP:
+    return {"item": {"out": ts.delta_value}}
+
+
+def box_of_choice(ts: hg.REF[INT], odd: hg.TS[bool]) -> BOX_OF_CHOICE:
+    nothing = hg.TimeSeriesReference.make()
+    return {"item": {"true": ts.value, "false": nothing} if odd.value else {"true": nothing, "false": ts.value}}
+
+
+def box_of_ref(ts: hg.REF[RESULT]) -> BOX_OF_REF:
+    return {"item": ts.value}
+
+
+def boxed_ref(ts: BOX_OF_REF) -> hg.REF[RESULT]:
+    return ts["item"].value
+
+
+def boxed_true(ts: BOX_OF_CHOICE) -> hg.REF[INT]:
+    return ts["item"]["true"].value
+
+
+def result_out(ts: RESULT) -> INT:
+    return ts.out.value
+
+
+def _node(function):
+    function.__module__ = MODULE
+    return hg.compute_node(function)
+
+
+result, results, total, map_result, choice, when_true, chosen, is_odd = map(
+    _node, (result, results, total, map_result, choice, when_true, chosen, is_odd))
+box, box_of_dict, box_of_list, box_of_box, box_of_map, box_of_choice, box_of_ref = map(
+    _node, (box, box_of_dict, box_of_list, box_of_box, box_of_map, box_of_choice, box_of_ref))
+boxed_ref, boxed_true, result_out = map(_node, (boxed_ref, boxed_true, result_out))
 
 
 def _zero():
@@ -127,9 +195,20 @@ CASES = {
     "try-except-map-result": (DICT, DICT, lambda x: map_result(x).out),
     "bool-result": (INT, INT, lambda x: hg.merge(choice(x, is_odd(x))["true"], x)),
     "bool-result-input": (INT, INT, lambda x: hg.merge(when_true(choice(x, is_odd(x))), x)),
+    "bool-result-chosen": (INT, hg.TS[str], lambda x: chosen(choice(x, is_odd(x)))),
     # pass_through_node reads the values that the references name, so its bundle
     # has a name derived from that of the result.
     "bool-result-values": (INT, INT, lambda x: hg.merge(pass_through_node(choice(x, is_odd(x)))["true"], x)),
+    # A generic bundle has the names of its arguments in its own name.
+    "box-of-result": (INT, BOX, lambda x: box(x)),
+    "box-of-results-by-key": (INT, BOX_OF_DICT, lambda x: box_of_dict(x)),
+    "box-of-result-list": (INT, BOX_OF_LIST, lambda x: box_of_list(x)),
+    "box-of-box-of-result": (INT, BOX_OF_BOX, lambda x: box_of_box(x)),
+    "box-of-map-result": (DICT, BOX_OF_MAP, lambda x: box_of_map(x)),
+    "box-of-result-reference": (INT, INT, lambda x: result_out(boxed_ref(box_of_ref(result(x))))),
+    "box-of-bool-result": (INT, INT, lambda x: hg.merge(boxed_true(box_of_choice(x, is_odd(x))), x)),
+    "box-of-bool-result-values": (
+        INT, INT, lambda x: hg.merge(pass_through_node(box_of_choice(x, is_odd(x)))["item"]["true"], x)),
     # Loaded all along: these show that the fixture is sound.
     "difference-dict": (DICT, DICT, lambda x: x - hg.filter_(hg.valid(x), x)),
     "filter-set": (SET, SET, lambda x: hg.filter_(hg.valid(x), x)),
@@ -162,15 +241,24 @@ def _run(name, events, start, store=None, key=None, previous=None):
     return out + [None] * (len(events) - len(out))
 
 
-@pytest.mark.parametrize("name", CASES)
-def test_an_image_of_0_9_41_loads(tmp_path, name):
+def _check_loads(images, name, tmp_path):
     first, second = DAYS[CASES[name][0]]
-    (tmp_path / "day-1").write_bytes(base64.b64decode(json.loads(IMAGES.read_text())[name]))
+    (tmp_path / "day-1").write_bytes(base64.b64decode(json.loads(images.read_text())[name]))
     store = persistence.ComponentCheckpointStore(tmp_path)
 
     resumed = _run(name, second, len(first), store, "day-2", "day-1")
 
     assert resumed == _run(name, first + second, 0)[len(first):]
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_an_image_of_0_9_41_loads(tmp_path, name):
+    _check_loads(IMAGES, name, tmp_path)
+
+
+@pytest.mark.parametrize("name", json.loads(VERSION_1_IMAGES.read_text()))
+def test_a_version_1_image_of_0_8_27_loads(tmp_path, name):
+    _check_loads(VERSION_1_IMAGES, name, tmp_path)
 
 
 def test_a_released_name_does_not_stand_for_another_specialization(tmp_path, monkeypatch):
@@ -189,9 +277,10 @@ def test_a_released_name_does_not_stand_for_another_specialization(tmp_path, mon
         _run("try-except-result", [3, 4], 2, persistence.ComponentCheckpointStore(tmp_path), "day-2", "day-1")
 
 
-def write_images(path, directory):
+def write_images(path, directory, names):
     images = {}
-    for name, (shape, _, _) in CASES.items():
+    for name in names:
+        shape = CASES[name][0]
         store = persistence.ComponentCheckpointStore(Path(directory) / name)
         _run(name, DAYS[shape][0], 0, store, "day-1")
         images[name] = base64.b64encode((Path(directory) / name / "day-1").read_bytes()).decode()
@@ -202,4 +291,4 @@ if __name__ == "__main__":
     import tempfile
 
     with tempfile.TemporaryDirectory() as scratch:
-        write_images(sys.argv[1], scratch)
+        write_images(sys.argv[1], scratch, sys.argv[2:] or CASES)

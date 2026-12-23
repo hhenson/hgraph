@@ -303,7 +303,10 @@ namespace hgraph::manifest
                 append_string(nominal_scope, k_tag_discriminator, nominal.discriminator);
                 if (nominal.discriminator_value != nullptr)
                 {
-                    append_string(nominal_scope, k_tag_discriminator_value, nominal.discriminator_value);
+                    // By default this is the registered name, so it is renamed with it.
+                    append_string(nominal_scope, k_tag_discriminator_value,
+                                  meta->name() == nominal.discriminator_value ? released.c_str()
+                                                                              : nominal.discriminator_value);
                 }
                 scope.tag(k_tag_nominal);
                 scope.scope(nominal_scope);

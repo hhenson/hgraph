@@ -80,11 +80,9 @@ namespace hgraph
             bool                                             renamed{false};
         };
 
-        /** The schema that earlier releases called ``name`` and described so,
-            or null. ``find`` looks one up by the name it has now. */
         template <typename Find, typename Describe>
-        [[nodiscard]] auto find_renamed(std::string_view name, std::string_view description, Find &&find,
-                                        Describe &&describe) -> decltype(find(name))
+        [[nodiscard]] auto find_released(std::string_view name, std::string_view description, Find &&find,
+                                         Describe &&describe) -> decltype(find(name))
         {
             for (const std::string &candidate : TypeRegistry::instance().names_released_as(name))
             {
@@ -188,6 +186,20 @@ namespace hgraph
                 default: malformed("unsupported value schema recipe");
             }
         }
+    }
+
+    const ValueTypeMetaData *find_released_value(std::string_view name, std::string_view description)
+    {
+        return find_released(name, description,
+                             [](std::string_view now) { return TypeRegistry::instance().value_type(now); },
+                             [](const auto *found) { return manifest::value_descriptor(found); });
+    }
+
+    const TSValueTypeMetaData *find_released_time_series(std::string_view name, std::string_view description)
+    {
+        return find_released(name, description,
+                             [](std::string_view now) { return TypeRegistry::instance().time_series_type(now); },
+                             [](const auto *found) { return manifest::ts_descriptor(found); });
     }
 
     std::size_t SchemaTableWriter::value_ref(const ValueTypeMetaData *schema) { return value_ref(schema, 0); }
@@ -369,9 +381,7 @@ namespace hgraph
                     schema = registry.value_type(name);
                     if (schema == nullptr)
                     {
-                        schema = find_renamed(name, description,
-                                              [&](std::string_view now) { return registry.value_type(now); },
-                                              [](const auto *found) { return manifest::value_descriptor(found); });
+                        schema = find_released_value(name, description);
                         substitutes.renamed = schema != nullptr;
                     }
                     break;
@@ -439,9 +449,7 @@ namespace hgraph
                 schema = registry.time_series_type(name);
                 if (schema == nullptr)
                 {
-                    schema = find_renamed(name, description,
-                                          [&](std::string_view now) { return registry.time_series_type(now); },
-                                          [](const auto *found) { return manifest::ts_descriptor(found); });
+                    schema = find_released_time_series(name, description);
                     renamed_endpoint.renamed = schema != nullptr;
                 }
             }

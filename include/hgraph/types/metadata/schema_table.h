@@ -8,12 +8,26 @@
 
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace hgraph
 {
     struct ValueTypeMetaData;
     struct TSValueTypeMetaData;
+
+    /**
+     * The schema that earlier releases called ``name`` and described with
+     * ``description`` (its manifest descriptor), or null: the bundle whose
+     * released name is ``name`` (``TypeRegistry::declare_released_name``). A
+     * reader asks this when no schema is registered as ``name``, and then
+     * expects another name, but the same descriptor, of every schema it builds
+     * over the one found.
+     */
+    [[nodiscard]] HGRAPH_EXPORT const ValueTypeMetaData *find_released_value(std::string_view name,
+                                                                             std::string_view description);
+    [[nodiscard]] HGRAPH_EXPORT const TSValueTypeMetaData *find_released_time_series(std::string_view name,
+                                                                                    std::string_view description);
 
     /**
      * A table of the schemas a byte stream refers to, so that each is written

@@ -471,6 +471,12 @@ namespace hgraph
         void declare_released_name(std::string_view name, std::string_view released);
         /** The released name of the bundle ``name``: ``name`` unless declared otherwise. */
         [[nodiscard]] std::string released_name(std::string_view name) const;
+        /**
+         * The name of ``schema`` with every bundle in it under its released
+         * name. A bundle that puts the name of a type argument in its own name
+         * builds its released name from this.
+         */
+        [[nodiscard]] std::string released_name(const TSValueTypeMetaData *schema) const;
         /** The names of the bundles that were called ``released``, in the order declared. */
         [[nodiscard]] std::vector<std::string> names_released_as(std::string_view released) const;
         /**

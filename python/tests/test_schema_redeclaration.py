@@ -10,11 +10,12 @@ raises, because the existing schema is already in use.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Generic
 
 import pytest
 
-from hgraph import (TS, TSB, BoolResult, CompoundScalar, TimeSeriesSchema, TryExceptResult,
-                    TryExceptTsdMapResult, pass_through)
+from hgraph import (REF, TIME_SERIES_TYPE, TS, TSB, TSD, BoolResult, CompoundScalar, TimeSeriesSchema,
+                    TryExceptResult, TryExceptTsdMapResult, pass_through)
 from hgraph.test import eval_node
 
 
@@ -101,6 +102,28 @@ def test_generic_result_schemas_keep_same_named_classes_apart(schema):
 
     assert TSB[schema(left)].handle != TSB[schema(right)].handle
     assert TSB[schema(left)].handle == TSB[schema(left)].handle
+
+
+def test_a_reference_argument_names_the_same_if_result():
+    # REF[REF[T]] is REF[T], so the fields are the same.
+    assert TSB[BoolResult[REF[TS[int]]]].handle == TSB[BoolResult[TS[int]]].handle
+
+
+def test_a_bundle_over_a_renamed_result_has_the_name_earlier_releases_used():
+    class Box(TimeSeriesSchema, Generic[TIME_SERIES_TYPE]):
+        item: TIME_SERIES_TYPE
+
+    result = "python::tsb::hgraph._compat::TryExceptResult"
+    inner = TSB[TryExceptResult[TS[int]]]
+    box = TSB[Box[TSD[int, inner]]].handle
+    prefix = repr(box)[:repr(box).index("[")]
+
+    assert repr(box) == f"{prefix}[TSD[int,{inner.handle!r}]]"
+    assert box.released_name == f"{prefix}[TSD[int,{result}]]"
+    assert TSB[Box[TSB[Box[inner]]]].handle.released_name == f"{prefix}[{prefix}[{result}]]"
+    # A name that nothing renamed is its own released name.
+    plain = TSB[Box[TSD[int, TS[int]]]].handle
+    assert plain.released_name == repr(plain)
 
 
 def _declare(*, defaulted=False, extra_field=False):

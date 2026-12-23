@@ -220,7 +220,10 @@ class BoolResult:
     def __class_getitem__(cls, ts_type):
         from ._types import REF
 
-        return _result_schema("BoolResult", (ts_type,), {"true": REF[ts_type], "false": REF[ts_type]})
+        # The argument is the field type: ``REF[REF[T]]`` is ``REF[T]``, so
+        # both spellings are one schema.
+        field = REF[ts_type]
+        return _result_schema("BoolResult", (field,), {"true": field, "false": field})
 
 
 _COMPOUND_SCALAR_CLASSES = []
