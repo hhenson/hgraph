@@ -49,7 +49,10 @@ namespace hgraph::stdlib
         previous = hg.lag(price, 1)
         delayed = hg.lag(price, timedelta(seconds=5))
         @endcode
-        @note Cost: O(delta) per tick; retains up to ``period`` pending deltas. */
+        @note Cost: O(delta) per tick. Tick-count lag retains up to ``period`` pending deltas.
+              Duration lag retains every arrival that has not come out yet: those of the last
+              ``period``, those before a ``TS[timedelta]`` period is valid, and the overdue ones
+              that follow one in each cycle. */
     struct lag : Operator<"lag", In<"ts", TsVar<"S">>, In<"period", TS<ScalarVar<"P", Int, TimeDelta>>>, Out<TsVar<"S">>>
     {
     };

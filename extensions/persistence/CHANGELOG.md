@@ -4,7 +4,9 @@
 
 - `replay_const` returns the right value for a recording that its store returns
   in more than one Arrow chunk. It could return a value recorded after the
-  requested time. A recording with a null value time or as-of is now an error.
+  requested time. A null value time in any row is now an error, and so is a null
+  as-of in a row that is not later than the requested time. The as-of of a later
+  row is not read.
 - `record` refuses a `Frame` that holds no table. It dropped it silently before.
 - `record` no longer stops on a `Frame` with no rows, alone or under a `TSD`
   key. The empty frame is not written, so a replay keeps the rows from before

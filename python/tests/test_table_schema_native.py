@@ -7,6 +7,8 @@ value, the eager ``.value`` and a user-built value are one type.
 
 import datetime
 
+import pytest
+
 import hgraph as hg
 from hgraph import TS, TSD, graph
 from hgraph._table import TableSchema
@@ -62,3 +64,14 @@ def test_evaluate_const_takes_a_time_series_type_argument():
     with hg.GlobalState():
         value = hg.evaluate_const("table_schema", (TS[int],))
     assert value == hg.table_schema(TS[int]).value
+
+
+def test_a_bundle_with_a_dictionary_field_has_no_table_schema():
+    """hgraph#2365: it named the columns of a table that ``to_table`` never wrote."""
+
+    class Book(hg.TimeSeriesSchema):
+        size: TS[int]
+        prices: TSD[str, TS[int]]
+
+    with pytest.raises(ValueError, match="the TSD field 'prices' of a bundle has no table form"):
+        hg.table_schema(hg.TSB[Book]).value

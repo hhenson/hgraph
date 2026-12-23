@@ -699,6 +699,8 @@ namespace hgraph::python_bridge
         // runtime callables during schema-free inference.
         if (PyType_Check(object.ptr()) == 0 && PyCallable_Check(object.ptr()) != 0)
         {
+            // A registered bundle whose class defines ``__call__`` is not one.
+            if (auto bundle = try_python_bundle_value(object)) { return std::move(*bundle); }
             return Value{python_value_callable(object)};
         }
         if (nb::hasattr(object, "__arrow_c_stream__"))

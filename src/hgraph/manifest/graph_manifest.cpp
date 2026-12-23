@@ -318,14 +318,27 @@ namespace hgraph::manifest
             }
         }
 
+        /** A count of entries that follow it. Each takes at least one byte, so
+            a larger count is corrupt, and must not size an allocation. */
+        [[nodiscard]] std::size_t entry_count(CanonicalReader &reader, const char *what)
+        {
+            const auto count = reader.varint();
+            if (count > reader.remaining())
+            {
+                throw CanonicalDecodeError(fmt::format("{} count {} exceeds the {} bytes that remain", what, count,
+                                                       reader.remaining()));
+            }
+            return static_cast<std::size_t>(count);
+        }
+
         DecodedEndpoint decode_endpoint(CanonicalReader reader)
         {
             DecodedEndpoint endpoint;
             if (reader.at_end()) { return endpoint; }
             endpoint.role = reader.varint();
-            const auto child_count = reader.varint();
-            endpoint.children.reserve(static_cast<std::size_t>(child_count));
-            for (std::uint64_t i = 0; i < child_count; ++i)
+            const auto child_count = entry_count(reader, "endpoint child");
+            endpoint.children.reserve(child_count);
+            for (std::size_t i = 0; i < child_count; ++i)
             {
                 endpoint.children.push_back(decode_endpoint(reader.scope()));
             }
@@ -432,18 +445,18 @@ namespace hgraph::manifest
                 case k_graph_tag_version: graph.format_version = reader.varint(); break;
                 case k_graph_tag_label: graph.label = reader.string_field(); break;
                 case k_graph_tag_nodes: {
-                    const auto count = reader.varint();
-                    graph.nodes.reserve(static_cast<std::size_t>(count));
-                    for (std::uint64_t i = 0; i < count; ++i)
+                    const auto count = entry_count(reader, "node");
+                    graph.nodes.reserve(count);
+                    for (std::size_t i = 0; i < count; ++i)
                     {
                         graph.nodes.push_back(decode_node(reader.scope()));
                     }
                     break;
                 }
                 case k_graph_tag_edges: {
-                    const auto count = reader.varint();
-                    graph.edges.reserve(static_cast<std::size_t>(count));
-                    for (std::uint64_t i = 0; i < count; ++i)
+                    const auto count = entry_count(reader, "edge");
+                    graph.edges.reserve(count);
+                    for (std::size_t i = 0; i < count; ++i)
                     {
                         graph.edges.push_back(decode_edge(reader.scope()));
                     }

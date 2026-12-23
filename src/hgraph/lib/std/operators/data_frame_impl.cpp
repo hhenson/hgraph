@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <span>
 #include <unordered_map>
 
 namespace hgraph::stdlib
@@ -270,7 +271,14 @@ namespace hgraph::stdlib
                             const auto remaining = std::ranges::find_if(names, [&](const auto &name) {
                                 return name != plan->dt_col && name != plan->key_col;
                             });
-                            if (remaining != names.end()) { column = *remaining; }
+                            if (remaining == names.end())
+                            {
+                                throw std::invalid_argument(fmt::format(
+                                    "from_data_frame: the frame has no value column '{}', and no column beside "
+                                    "the date '{}' and the key '{}'",
+                                    value_col, plan->dt_col, plan->key_col));
+                            }
+                            column = *remaining;
                         }
                         plan->fields.push_back(FieldRead{std::move(column), child->value_schema, 0});
                     }
@@ -1156,9 +1164,20 @@ namespace hgraph::stdlib
         {
             if (!lhs.has_value()) { return rhs; }
             if (!rhs.has_value()) { return lhs; }
-            if (!frame_metadata_equal(lhs, rhs))
+            // A side with no rows adds nothing, so its Arrow types do not
+            // decide the result's. One that states no metadata, such as the
+            // frame of an emptied ``ungroup``, has none to disagree with.
+            const bool lhs_empty = frame_rows(lhs) == 0;
+            const bool rhs_empty = frame_rows(rhs) == 0;
+            const bool unstated  = (lhs_empty && !lhs.has_metadata()) || (rhs_empty && !rhs.has_metadata());
+            if (!unstated && !frame_metadata_equal(lhs, rhs))
             {
                 throw std::invalid_argument("concat: frame metadata must be equal");
+            }
+            if (lhs_empty || rhs_empty)
+            {
+                const bool take_rhs = lhs_empty && (!rhs_empty || !lhs.has_metadata());
+                return concatenate_rows({take_rhs ? rhs.table : lhs.table}, row, "concat");
             }
 
             return concatenate_rows({lhs.table, rhs.table}, row, "concat");
@@ -1253,6 +1272,38 @@ namespace hgraph::stdlib
                                           std::move(columns), joined->num_rows());
             }
 
+            /** ``table``, which has no rows, with the key columns of ``other``'s
+                Arrow types. A hash join wants equal key types, and a side with
+                no rows has no key to convert. */
+            [[nodiscard]] std::shared_ptr<arrow::Table> with_key_types_of(
+                std::shared_ptr<arrow::Table> table, const arrow::Table &other,
+                const std::vector<std::string> &keys)
+            {
+                for (const std::string &key : keys)
+                {
+                    const int  index  = table->schema()->GetFieldIndex(key);
+                    const auto wanted = other.schema()->GetFieldByName(key);
+                    // The join reports a key column that is missing.
+                    if (index < 0 || wanted == nullptr) { continue; }
+                    if (table->field(index)->type()->Equals(*wanted->type())) { continue; }
+                    auto column = arrow::ChunkedArray::MakeEmpty(wanted->type());
+                    if (!column.ok())
+                    {
+                        throw std::runtime_error("join: could not make an empty key column: " +
+                                                 column.status().ToString());
+                    }
+                    auto changed = table->SetColumn(index, table->field(index)->WithType(wanted->type()),
+                                                    std::move(*column));
+                    if (!changed.ok())
+                    {
+                        throw std::runtime_error("join: could not set a key column: " +
+                                                 changed.status().ToString());
+                    }
+                    table = std::move(*changed);
+                }
+                return table;
+            }
+
             [[nodiscard]] const ValueTypeMetaData *field_type(
                 const ValueTypeMetaData *row, std::string_view name)
             {
@@ -1325,6 +1376,10 @@ namespace hgraph::stdlib
         {
             if (!lhs.has_value() || !rhs.has_value()) { return {}; }
             const auto keys = join_keys(on);
+            auto       lhs_table = lhs.table;
+            auto       rhs_table = rhs.table;
+            if (frame_rows(rhs) == 0) { rhs_table = with_key_types_of(rhs_table, *lhs_table, keys); }
+            else if (frame_rows(lhs) == 0) { lhs_table = with_key_types_of(lhs_table, *rhs_table, keys); }
             std::vector<arrow::FieldRef> left_keys;
             std::vector<arrow::FieldRef> right_keys;
             std::vector<arrow::FieldRef> left_output;
@@ -1374,9 +1429,9 @@ namespace hgraph::stdlib
             }
 
             arrow::acero::Declaration left{
-                "table_source", arrow::acero::TableSourceNodeOptions{lhs.table}};
+                "table_source", arrow::acero::TableSourceNodeOptions{lhs_table}};
             arrow::acero::Declaration right{
-                "table_source", arrow::acero::TableSourceNodeOptions{rhs.table}};
+                "table_source", arrow::acero::TableSourceNodeOptions{rhs_table}};
             std::vector<arrow::acero::Declaration::Input> inputs;
             inputs.emplace_back(std::move(left));
             inputs.emplace_back(std::move(right));
@@ -1393,7 +1448,7 @@ namespace hgraph::stdlib
                                          result.status().ToString());
             }
             if (!restore_keys) { return Frame{std::move(*result)}; }
-            return Frame{restore_join_keys(*result, *lhs.table->schema(), keys,
+            return Frame{restore_join_keys(*result, *lhs_table->schema(), keys,
                                            type == arrow::acero::JoinType::FULL_OUTER)};
         }
 
@@ -1616,7 +1671,8 @@ namespace hgraph::stdlib
                     throw std::invalid_argument(
                         "ungroup: key column count does not match the key shape");
                 }
-                const bool tuple_key = parts.size() > 1;
+                // A tuple of one part is still a tuple (hgraph#2365).
+                const bool tuple_key = key_meta->value_kind() == ValueTypeKind::Tuple;
                 for (std::size_t index = 0; index < names.size(); ++index)
                 {
                     if (table->GetColumnByName(names[index]) != nullptr)
@@ -1650,6 +1706,16 @@ namespace hgraph::stdlib
                     table = std::move(*added);
                 }
                 return table;
+            }
+
+            /** Whether ``table`` has every column of ``row`` but the ``keys``. */
+            [[nodiscard]] bool holds_columns(const arrow::Table &table, const ValueTypeMetaData *row,
+                                             const std::vector<std::string> &keys)
+            {
+                return std::ranges::all_of(std::span{row->fields, row->field_count}, [&](const auto &field) {
+                    const std::string name{field.name != nullptr ? field.name : ""};
+                    return contains_name(keys, name) != (table.schema()->GetFieldIndex(name) >= 0);
+                });
             }
 
             [[nodiscard]] std::shared_ptr<arrow::Table> project_columns(
@@ -1759,11 +1825,18 @@ namespace hgraph::stdlib
             const auto names = key_col != nullptr ? key_column_names(*key_col)
                                                   : std::vector<std::string>{};
             std::vector<std::shared_ptr<arrow::Table>> tables;
+            // The first group with no rows, used when no group has any: it
+            // still states the groups' Arrow types and metadata.
+            bool only_empty = false;
             for (auto &&[key, child] : dict.valid_items())
             {
                 const auto frame_value = child.value();
                 const auto &frame = frame_value.checked_as<Frame>();
-                if (!frame.has_value() || frame.table->num_rows() == 0) { continue; }
+                if (!frame.has_value()) { continue; }
+                const bool empty = frame.table->num_rows() == 0;
+                if (empty && (!tables.empty() || !holds_columns(*frame.table, output_row, names))) { continue; }
+                if (only_empty) { tables.clear(); }
+                only_empty = empty;
                 auto table = frame.table;
                 if (key_col != nullptr)
                 {
@@ -2049,21 +2122,24 @@ namespace hgraph::stdlib
         {
             // Frame projections are atomic Series values; legacy callers may
             // still supply indexed tuple columns.
+            // Columns can tick apart and so differ in length. The longest one
+            // gives the row count, and a shorter one is null after its end.
             auto        bundle = const_cast<TSInputView &>(ts).as_bundle();
             std::size_t rows_n = 0;
+            for (const auto &column : plan.columns)
             {
-                auto first = bundle.at(plan.columns.front().ts_field);
-                if (!first.valid()) { return; }
-                const auto *meta = first.schema()->value_schema;
-                if (TypeRegistry::instance().is_series(meta))
+                auto child = bundle.at(column.ts_field);
+                if (!child.valid()) { continue; }
+                const ValueView value = child.value();
+                if (TypeRegistry::instance().is_series(child.schema()->value_schema))
                 {
-                    const ValueView first_value = first.value();
-                    const auto &series = first_value.checked_as<Series>();
-                    rows_n = series.has_value()
-                                 ? static_cast<std::size_t>(series.array->length())
-                                 : 0;
+                    const auto &series = value.checked_as<Series>();
+                    if (series.has_value())
+                    {
+                        rows_n = std::max(rows_n, static_cast<std::size_t>(series.array->length()));
+                    }
                 }
-                else { rows_n = first.value().as_indexed_view().size(); }
+                else { rows_n = std::max(rows_n, value.as_indexed_view().size()); }
             }
             std::vector<Value> rows;
             rows.reserve(rows_n);

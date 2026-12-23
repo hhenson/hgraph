@@ -239,29 +239,55 @@ def test_concat_and_ungroup_join_frames_of_one_row_schema(kind):
     assert out.equals(expected)
 
 
+def _rows_then_nothing(nothing_left):
+    from hgraph import REMOVE
+
+    rows = pa.table({"k": ["a", "b"], "v": [1, 2]})
+    empty = rows.slice(0, 0)
+    return rows, empty, [fd({"p": rows}), fd({"p": REMOVE if nothing_left == "last key removed" else empty})]
+
+
 @pytest.mark.parametrize("nothing_left", ["last key removed", "every frame empty"])
 def test_ungroup_with_nothing_left_is_a_frame_with_no_rows(nothing_left):
     """hgraph#2523: it was a frame with no table, which ``to_table`` refuses."""
-    from hgraph import REMOVE, to_table
     from hgraph.adaptors.data_frame import ungroup
 
     @graph
     def plain(ts: TSD[str, TS[Frame[Row]]]) -> TS[Frame[Row]]:
         return ungroup(ts)
 
+    rows, empty, ticks = _rows_then_nothing(nothing_left)
+    first, last = eval_node(plain, ts=ticks)
+    assert first.equals(rows)
+    assert last.equals(empty)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("nothing_left", ["last key removed", "every frame empty"])
+def test_ungroup_with_nothing_left_is_a_table_with_no_rows(nothing_left):
+    from hgraph import to_table
+    from hgraph.adaptors.data_frame import ungroup
+
     @graph
     def table(ts: TSD[str, TS[Frame[Row]]]) -> TS[tuple[tuple[datetime, datetime, str, int], ...]]:
         return to_table(ungroup(ts))
 
-    rows = pa.table({"k": ["a", "b"], "v": [1, 2]})
-    empty = rows.slice(0, 0)
-    ticks = [fd({"p": rows}), fd({"p": REMOVE if nothing_left == "last key removed" else empty})]
-    first, last = eval_node(plain, ts=ticks)
-    assert first.equals(rows)
-    assert last.equals(empty)
+    _, _, ticks = _rows_then_nothing(nothing_left)
     first, last = eval_node(table, ts=ticks)
     assert [row[2:] for row in first] == [("a", 1), ("b", 2)]
     assert last == ()
+
+
+def test_ungroup_reads_the_one_column_tuple_key_that_group_by_makes():
+    """hgraph#2365: ``by="k"`` worked, and ``by=("k",)`` raised."""
+    from hgraph.adaptors.data_frame import group_by, ungroup
+
+    @graph
+    def g(ts: TS[Frame[Row]]) -> TS[Frame]:
+        return ungroup(group_by(ts, by=("k",)), key_col=("key",))
+
+    (out,) = eval_node(g, ts=[pa.table({"k": ["a", "a"], "v": [1, 2]})])
+    assert pa.table(out).to_pylist() == [{"k": "a", "v": 1, "key": "a"}, {"k": "a", "v": 2, "key": "a"}]
 
 
 def test_with_columns_public_delegate():

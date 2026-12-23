@@ -287,8 +287,9 @@ Wire-format decisions (vs Python, recorded):
   Parsing recurses, so without the limit the text could exhaust the stack. A
   stack of 1 MB, the default of a Windows program, holds 512 levels of a
   recursive bundle with room to spare. ``set_json_depth_limit`` (Python:
-  ``hgraph.set_json_depth_limit``) sets a lower limit for the process, and
-  running graphs use it from the next message on. A value outside 1 to 512
+  ``hgraph.set_json_depth_limit``) sets a lower limit for the process. A running
+  graph uses it from the next array or object it reads, so a change made while a
+  message is read applies to the rest of that message. A value outside 1 to 512
   raises and leaves the limit as it was. ``json_depth_limit`` shows it.
   ``json_fragment::Cursor`` carries the open levels, so the levels that an
   operator reads itself count too.
@@ -297,7 +298,9 @@ Wire-format decisions (vs Python, recorded):
 - ``from_json`` reads each field of a ``TSB`` as a delta of its own shape, so
   text from ``to_json(delta=True)`` reproduces the tick, removals included. An
   empty ``TSD`` or ``TSS`` makes an output with no value yet valid and empty,
-  because that is how the writer records such a tick.
+  because that is how the writer records such a tick. An empty ``TSB`` object,
+  or one that names no field of the bundle, makes the bundle valid once, with no
+  field ticked, as an empty bundle delta does.
 - ``from_json`` reads a message to its end before it writes any of it. A message
   that raises changes nothing, so under error capture the output still holds
   what the last good message left, and the next message starts from there.
@@ -793,8 +796,13 @@ reachable through ``TS[Frame[...]]`` payloads below). Python-parity rules:
   key's frame is empty. ``record`` does not write a frame with no rows, alone
   or under a key. The recording holds no trace of it, so **a replay keeps the
   rows before it**. ``record`` logs one warning for each recording, at the
-  first such frame, with the recording's name and the time. A ``Frame`` that
-  holds no table is an error in all of them. The typed wiring marker
+  first such frame, with the recording's name and the time. An extension built
+  before 0.9.38 cannot do that, and used to drop every row it held at such a
+  frame; for it the core leaves the frame out and logs the warning itself, once
+  for each such tick. A ``Frame`` that holds no table is an error in all of them.
+  A ``TSD`` inside a ``TSB`` has no table form, because each key needs a row of
+  its own, so ``table_schema`` and ``to_table`` refuse it at wiring. The typed
+  wiring marker
   ``Frame[Schema]`` maps to an interned typed frame meta
   (``TypeRegistry::frame(bundle)`` — the ``series(element)`` pattern:
   shared storage plan + ops, distinct meta carrying the column schema).
@@ -804,6 +812,10 @@ reachable through ``TS[Frame[...]]`` payloads below). Python-parity rules:
   ``to_data_frame`` emits one-tick frames, ``from_data_frame`` replays a
   frame VALUE by its date column (TSD forms take ``key_col``). These ride
   the tuple-row/frame codecs — no third serialisation path.
+- **Building a frame from columns**: ``combine[TS[Frame[Row]]](...)`` takes one
+  tuple or series for each column. The longest valid column sets the number of
+  rows; a shorter or unset one is padded with null, so columns that tick apart
+  lose no row.
 
 The TS-level walkers live with the operator impls (the ``json_ts_detail``
 precedent): layout synthesis + row emission in ``lib/std/operators/impl``

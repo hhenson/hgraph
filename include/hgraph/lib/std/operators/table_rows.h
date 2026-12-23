@@ -95,8 +95,9 @@ namespace hgraph::stdlib
          *
          * A ``Frame`` with no rows emits no row, alone or under a TSD key. The
          * rows cannot show it, so a caller that must know asks
-         * ``has_empty_frame``. ``reject_empty_frames`` raises instead; the
-         * persistence extension passed it before 0.9.38.
+         * ``has_empty_frame``. ``reject_empty_frames`` logs a warning for such a
+         * frame; the persistence extension passed it before 0.9.38. It raised
+         * then, and the extension dropped the rows it held.
          */
         HGRAPH_EXPORT void emit_rows_to(const TsTableLayout &layout, const TSInputView &ts,
                                         Int mode, DateTime now, DateTime as_of, bool emit_removals,
