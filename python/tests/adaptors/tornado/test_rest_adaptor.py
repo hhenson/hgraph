@@ -1027,3 +1027,129 @@ def test_rest_create_sends_the_id_as_a_json_string(monkeypatch, text):
     # hgraph's own server reads the same id.
     assert hg.eval_node(_convert_to_request, [request]) == [
         RestCreateRequest[MyCS](url=URL, id=text, value=MyCS(a=1, b="b"))]
+
+
+# The id and the path segment that carries it.
+_ID_SEGMENTS = {
+    "id1": "id1",
+    "a?b": "a%3Fb",
+    "a#b": "a%23b",
+    "a%20b": "a%2520b",
+    "a b": "a%20b",
+    "50%": "50%25",
+    "a/b": "a%2Fb",
+    "a+b&c=d": "a%2Bb%26c%3Dd",
+    "é😀": "%C3%A9%F0%9F%98%80",
+    "two\nlines": "two%0Alines",
+    ".": "%2E",
+    "..": "%2E%2E",
+    "../x": "..%2Fx",
+    "v1.2": "v1.2",
+}
+
+
+@pytest.mark.parametrize(("id_", "segment"), _ID_SEGMENTS.items())
+def test_rest_client_sends_the_id_as_one_path_segment(monkeypatch, id_, segment):
+    sent = []
+
+    @hg.compute_node
+    def http_client(request: hg.TS[HttpRequest]) -> hg.TS[HttpResponse]:
+        sent.append(request.value)
+        return HttpResponse(status_code=204)
+
+    monkeypatch.setattr(_rest_client, "http_client_adaptor", http_client)
+
+    @hg.graph
+    def call(id_: hg.TS[str]) -> hg.TS[bool]:
+        url = hg.const(URL)
+        hg.null_sink(rest_read[MyCS](url, id_))
+        hg.null_sink(rest_update(url, id_, hg.const(MyCS(a=1, b="b"))))
+        hg.null_sink(rest_delete(url, id_))
+        return hg.const(True)
+
+    hg.eval_node(call, [id_])
+    assert {type(request): request.url for request in sent} == {
+        tp: f"{URL}/{segment}"
+        for tp in (HttpGetRequest, HttpPutRequest, HttpDeleteRequest)
+    }
+
+
+@pytest.mark.integration
+def test_rest_handler_receives_the_id_the_client_sent(free_tcp_port):
+    route = f"/rest-ids-{free_tcp_port}"
+    value = MyCS(a=1, b="b")
+    received = []
+    responses = {}
+
+    @rest_handler(url=route, data_type=MyCS)
+    @hg.compute_node
+    def handler(
+        request: hg.TSD[int, hg.TS[RestRequest]],
+    ) -> hg.TSD[int, hg.TS[RestResponse]]:
+        result = {key: hg.REMOVE_IF_EXISTS for key in request.removed_keys()}
+        for key, item in request.modified_items():
+            item = item.value
+            received.append((type(item), getattr(item, "id", None)))
+            if isinstance(item, RestReadRequest):
+                result[key] = RestReadResponse[MyCS](
+                    status=RestResultEnum.OK, id=item.id, value=value)
+            elif isinstance(item, RestUpdateRequest):
+                result[key] = RestUpdateResponse[MyCS](
+                    status=RestResultEnum.OK, id=item.id, value=item.value)
+            elif isinstance(item, RestDeleteRequest):
+                result[key] = RestDeleteResponse(status=RestResultEnum.OK)
+            else:
+                result[key] = RestResponse(status=RestResultEnum.BAD_REQUEST)
+        return result
+
+    @hg.sink_node
+    def capture(
+        id_: hg.TS[str],
+        read: hg.TS[RestReadResponse[MyCS]],
+        updated: hg.TS[RestUpdateResponse[MyCS]],
+        deleted: hg.TS[RestDeleteResponse],
+        _engine: hg.EvaluationEngineApi = None,
+    ) -> None:
+        responses[id_.value] = (read.value, updated.value, deleted.value)
+        if len(responses) == len(_ID_SEGMENTS):
+            _engine.request_engine_stop()
+
+    @hg.graph
+    def application() -> None:
+        register_http_server_adaptor(free_tcp_port)
+        register_rest_client()
+        url = hg.const(f"http://127.0.0.1:{free_tcp_port}{route}")
+        for text in _ID_SEGMENTS:
+            id_ = hg.const(text)
+            capture(
+                id_,
+                rest_read[MyCS](url, id_),
+                rest_update(url, id_, hg.const(value)),
+                rest_delete(url, id_),
+            )
+
+    with hg.GlobalContext(hg.GlobalState()):
+        hg.run_graph(
+            application,
+            # Only a guard against a hang: capture stops the graph.
+            end_time=datetime.now(timezone.utc).replace(tzinfo=None)
+            + timedelta(seconds=30),
+            run_mode=hg.EvaluationMode.REAL_TIME,
+        )
+
+    assert sorted(received, key=str) == sorted(
+        (
+            (tp, text)
+            for text in _ID_SEGMENTS
+            for tp in (RestReadRequest, RestUpdateRequest, RestDeleteRequest)
+        ),
+        key=str,
+    )
+    assert responses == {
+        text: (
+            RestReadResponse[MyCS](status=RestResultEnum.OK, id=text, value=value),
+            RestUpdateResponse[MyCS](status=RestResultEnum.OK, id=text, value=value),
+            RestDeleteResponse(status=RestResultEnum.OK),
+        )
+        for text in _ID_SEGMENTS
+    }
