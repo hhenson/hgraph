@@ -370,6 +370,7 @@ KEPT = {
     "bundle": (DECLARED, lambda s: s, lambda v: v),
     "nested": (TSB[Outer], lambda s: TSB[ts_schema(f=s)], lambda v: {"f": v}),
     "list": (TSL[DECLARED, Size[1]], lambda s: TSL[s, Size[1]], lambda v: (v,)),
+    "dictionary": (TSD[int, DECLARED], lambda s: TSD[int, s], lambda v: {7: v}),
 }
 
 
@@ -448,3 +449,40 @@ def test_returned_reference_that_cannot_be_paired_is_refused(supplied, value):
 
     with pytest.raises(Exception, match="requires dereference-compatible schemas"):
         eval_node(g, [1])
+
+
+@pytest.mark.parametrize("supplied", [DECLARED, REORDERED], ids=["declared", "reordered"])
+@pytest.mark.parametrize("key", [1, 2], ids=["same key", "other key"])
+@pytest.mark.parametrize("shape", KEPT)
+def test_next_key_in_a_removed_keys_slot_reaches_its_reader(shape, key, supplied):
+    """The new key's reader gets its values and its ticks (hgraph#2576)."""
+    declared, build, expected = KEPT[shape]
+    element = build(supplied)
+
+    def value(a):
+        return expected({"a": a, "b": a + 1})
+
+    @compute_node
+    def make(change: TS[object]) -> TSD[int, element]:
+        return {k: value(a) if a else REMOVE for k, a in change.value.items()}
+
+    @compute_node(valid=())
+    def read(ts: declared, tick: TS[int]) -> TS[str]:
+        return f"{ts.value} {ts.modified}" if ts.valid else "invalid"
+
+    @graph
+    def g(change: TS[object], tick: TS[int]) -> TSL[TS[str], Size[2]]:
+        items = make(change)
+        forward = returned_as(element, declared)
+        return TSL.from_ts(read(forward(items[1]), tick), read(forward(items[key]), tick))
+
+    # Cycle 2 removes key 1; cycle 4 adds the new key, which takes its slot.
+    actual = eval_node(g, [{1: 10}, None, {1: 0}, None, {key: 20}, None, {key: 30}, None], list(range(8)))
+    assert [cycle[1] for cycle in actual[2:]] == [
+        "invalid",
+        "invalid",
+        f"{value(20)} True",
+        f"{value(20)} False",
+        f"{value(30)} True",
+        f"{value(30)} False",
+    ]
