@@ -538,7 +538,9 @@ Standing residue is limited to recorded deviations:
   a result. The elements under a key of two dictionaries compare by the same
   rules, floats within the tolerance of ``eq_`` and dictionaries under keys
   included, and a key whose elements have no result makes the dictionaries
-  unequal (hgraph#2489). Two dictionaries with different keys are never equal;
+  unequal (hgraph#2489). Two published fixed lists of length zero have no
+  element that could differ and are equal, under a key and in a bundle too
+  (hgraph#2600). Two dictionaries with different keys are never equal;
   upstream calls ``{7: {}}`` and ``{8: {}}`` equal. Upstream cannot compare a
   bundle with a field that has no ``eq_``, such as a window or a fixed list of
   windows; the native library compares its whole value, also under a key, where
