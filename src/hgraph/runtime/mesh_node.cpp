@@ -46,15 +46,27 @@ constexpr std::string_view mesh_key_set_storage_field_name{"mesh_key_set"};
 using ValueSet =
     ankerl::unordered_dense::set<Value, ValueHash, ValueEqual>;
 
-/** What a requester's link to one dependency carries. */
+/** A requester's link to one dependency. */
 struct MeshLink {
-  NodePtr reader{};           // the mesh_subscribe node that asked for it
-  DateTime asked{MIN_DT};     // when it last asked
-  // Out of the ranking: not ranked yet, or set aside because a newer link
-  // closes a cycle through it. A link set aside is asked again in this cycle,
-  // or in the next pass if a captured failure abandons this one.
-  bool unranked{true};
-  bool set_aside{false};
+  enum class State : std::uint8_t {
+    Waiting,  // asked for, and not answered yet
+    Ranked,   // answered: the requester ranks above the dependency
+    SetAside, // left from an earlier cycle and in the way of a newer link: its
+              // reader is to ask again, and nothing waits for it until then
+    Refused,  // it closed a dependency cycle, which was raised
+  };
+
+  NodePtr reader{}; // the mesh_subscribe node that asked for it
+  State state{State::Waiting};
+
+  /** Its reader has let go of what it read before and not bound this yet. */
+  [[nodiscard]] bool unanswered() const noexcept {
+    return state == State::Waiting || state == State::SetAside;
+  }
+  /** Whether the requester runs only after the dependency has resolved. */
+  [[nodiscard]] bool orders() const noexcept {
+    return state == State::Waiting || state == State::Ranked;
+  }
 };
 
 struct MeshNodeStorage;
@@ -972,7 +984,7 @@ void park_on_dependency(MeshNodeStorage &storage, MeshEntry &requester,
     // for it, or for another, when it runs.
     if (dependency != nullptr) {
       const auto it = dependencies.links.find(dependency->key);
-      if (it != dependencies.links.end() && !it->second.unranked &&
+      if (it != dependencies.links.end() && it->second.orders() &&
           !resolved_this_cycle(*dependency, evaluation_time)) {
         return slot;
       }
@@ -985,7 +997,7 @@ void park_on_dependency(MeshNodeStorage &storage, MeshEntry &requester,
        ++dependencies.resolved_count) {
     const auto &[dependency_key, link] =
         dependencies.links.values()[dependencies.resolved_count];
-    if (link.unranked) { continue; } // set aside; asking again reopens it
+    if (!link.orders()) { continue; } // asking again reopens it
     const std::size_t slot = storage.find_slot(dependency_key.view());
     if (slot == KeySlotStore::npos) {
       throw std::logic_error("mesh_ dependency has no live instance");
@@ -1009,8 +1021,9 @@ void unpark(MeshNodeStorage &storage, MeshEntry &entry) {
 }
 
 /** Drop the waits of an abandoned pass. They hold within one cycle only: what
-    an instance waited for then may have nothing to do now. A link set aside in
-    that pass lost the wake that would have asked for it again, so ask now. */
+    an instance waited for then may have nothing to do now. A reader that was
+    still unanswered lost the wake that would have completed its link, and its
+    instance would stay without one, so it asks again now. */
 void expire_waits(MeshNodeStorage &storage, DateTime evaluation_time) {
   for (std::size_t slot = 0; slot < storage.entries.slot_capacity(); ++slot) {
     if (MeshEntry *entry = storage.entries.entry_at(slot); entry != nullptr) {
@@ -1022,9 +1035,10 @@ void expire_waits(MeshNodeStorage &storage, DateTime evaluation_time) {
   }
   storage.parked_count = 0;
   storage.fresh_key_sets.clear();
-  for (const auto &[requester, dependencies] : storage.dependencies) {
-    for (const auto &[dependency, link] : dependencies.links) {
-      if (!link.set_aside || link.reader.is_unbound()) { continue; }
+  for (auto &[requester, dependencies] : storage.dependencies) {
+    for (auto &[dependency, link] : dependencies.links) {
+      if (!link.unanswered() || link.reader.is_unbound()) { continue; }
+      link.state = MeshLink::State::SetAside;
       const NodeView reader{link.reader};
       reader.graph().schedule_node(reader.node_index(), evaluation_time);
     }
@@ -1402,69 +1416,105 @@ void reconcile_requested_keys(const NodeView &view,
   storage.primed = true;
 }
 
-/** Whether the link may still go in this cycle: its requester has work due and
-    has not started on it, and has not asked for the link again. */
-[[nodiscard]] bool link_may_go(const MeshEntry &requester, const MeshLink &link,
-                               DateTime evaluation_time) {
-  return link.asked != evaluation_time && !link.reader.is_unbound() &&
-         !requester.paused && requester.settled_time != evaluation_time &&
-         requester.graph.view().next_scheduled_time() <= evaluation_time;
-}
+/**
+ * Whether ``requester``, which waits for nothing yet, would wait for itself if
+ * it waited for ``dependency``. A parked instance waits for exactly one other,
+ * so every deadlock is a cycle of waits, and the last wait closes it.
+ *
+ * Follows what the dependency waits for and, in step, what waits for the
+ * requester, and stops with the shorter of the two. Following one alone would
+ * cost the depth of the chain for each instance that joins its end.
+ */
+[[nodiscard]] bool closes_wait_cycle(const MeshNodeStorage &storage,
+                                     std::size_t requester,
+                                     std::size_t dependency) {
+  std::vector<std::pair<std::size_t, std::size_t>> above; // slot, next waiter
+  above.emplace_back(requester, 0);
+  std::size_t below = dependency;
+  while (true) {
+    if (below == requester) { return true; }
+    below = storage.entries.entry_at(below)->awaiting_slot;
+    if (below == KeySlotStore::npos) { return false; }
 
-/** Take a link out of the ranking and have its reader ask again. The requester
-    then evaluates without waiting for the dependency: it drops the link, or
-    asks for it again and meets the cycle. */
-void set_link_aside(MeshNodeStorage &storage, MeshEntry &requester,
-                    MeshLink &link, std::size_t dependency_slot,
-                    DateTime evaluation_time) {
-  link.unranked = true;
-  link.set_aside = true;
-  const NodeView reader{link.reader};
-  reader.graph().schedule_node(reader.node_index(), evaluation_time);
-  if (requester.awaiting_slot == dependency_slot) {
-    const std::size_t slot = requester.schedule_context.slot;
-    unpark(storage, requester);
-    storage.evaluation_candidates.set(slot);
-    storage.evaluation_order.emplace_back(requester.rank, slot);
-  }
-}
-
-using MeshReachMemo =
-    ankerl::unordered_dense::map<Value, bool, ValueHash, ValueEqual>;
-
-/** Whether ``root`` depends on ``key`` through links that stand. Each link on
-    such a path that may still go is set aside instead. ``root`` outranks every
-    instance on the path, so this visits no more than ``re_rank`` then does. */
-[[nodiscard]] bool depends_through_standing_links(
-    MeshNodeStorage &storage, const Value &key, const Value &root, int root_rank,
-    DateTime evaluation_time, MeshReachMemo &memo) {
-  const auto it = storage.dependents.find(key);
-  if (it == storage.dependents.end()) { return false; }
-  for (const Value &dependent : it->second) {
-    MeshLink &link = storage.link(dependent, key);
-    MeshEntry *entry = storage.find(dependent.view());
-    if (link.unranked || entry == nullptr) { continue; }
-    bool reaches = dependent.equals(root);
-    if (!reaches && entry->rank < root_rank) {
-      const auto [known, first_visit] = memo.try_emplace(dependent, false);
-      reaches = known->second;
-      if (first_visit) {
-        reaches = depends_through_standing_links(storage, dependent, root, root_rank,
-                                                 evaluation_time, memo);
-        memo[dependent] = reaches;
-      }
+    auto &[slot, next] = above.back();
+    const auto &waiters = storage.entries.entry_at(slot)->waiters;
+    if (next == waiters.size()) {
+      above.pop_back();
+      if (above.empty()) { return false; }
+      continue;
     }
-    if (!reaches) { continue; }
-    if (!link_may_go(*entry, link, evaluation_time)) { return true; }
-    set_link_aside(storage, *entry, link, storage.find_slot(key.view()), evaluation_time);
+    const std::size_t waiter = waiters[next++];
+    const MeshEntry *entry = storage.entries.entry_at(waiter);
+    if (entry == nullptr || entry->awaiting_slot != slot) { continue; }
+    if (waiter == dependency) { return true; }
+    above.emplace_back(waiter, 0);
   }
-  return false;
 }
 
-/** Rank ``key`` above ``depends_on``, and what depends on ``key`` above it.
-    The ranked links hold no cycle: ``rank_link`` rejects one first. */
+/**
+ * Break the cycle of waits that ``requester`` waiting for ``dependency`` closes.
+ *
+ * A link left from an earlier cycle may have to go in this one, if its
+ * requester has not started. Each such link is set aside and its reader asks
+ * again, so the requester runs without waiting: it drops the link, or asks for
+ * it again and meets the cycle. With no such link the cycle is real and raises.
+ * A requester with nothing due is asked too: a captured failure may have
+ * dropped the wake that would have moved its link. All of them are set aside
+ * together, because trying one at a time would walk the cycle once for each
+ * (hgraph#2375).
+ */
+void break_wait_cycle(MeshNodeStorage &storage, std::size_t requester,
+                      std::size_t dependency, DateTime evaluation_time) {
+  const auto for_each_wait = [&](const auto &visit) {
+    std::size_t waiting = requester;
+    std::size_t awaited = dependency;
+    do {
+      MeshEntry &entry = *storage.entries.entry_at(waiting);
+      const std::size_t next = storage.entries.entry_at(awaited)->awaiting_slot;
+      visit(waiting, entry,
+            storage.link(entry.key, storage.entries.entry_at(awaited)->key));
+      waiting = awaited;
+      awaited = next;
+    } while (waiting != requester);
+  };
+
+  bool broken = false;
+  for_each_wait([&](std::size_t slot, MeshEntry &entry, MeshLink &link) {
+    if (link.state != MeshLink::State::Ranked || link.reader.is_unbound() ||
+        entry.paused || slot + 1 == storage.evaluating_slot_plus_one) {
+      return;
+    }
+    broken = true;
+    link.state = MeshLink::State::SetAside;
+    const NodeView reader{link.reader};
+    reader.graph().schedule_node(reader.node_index(), evaluation_time);
+    if (entry.awaiting_slot != KeySlotStore::npos) {
+      unpark(storage, entry);
+      storage.evaluation_candidates.set(slot);
+      storage.evaluation_order.emplace_back(entry.rank, slot);
+    }
+  });
+  if (broken) { return; }
+
+  // What was asked for in this cycle has had its answer. It is not waited for
+  // again, so a corrected link gets through in a later cycle.
+  for_each_wait([](std::size_t, MeshEntry &, MeshLink &link) {
+    if (link.state == MeshLink::State::Waiting) { link.state = MeshLink::State::Refused; }
+  });
+  throw std::runtime_error("mesh_ has a dependency cycle");
+}
+
+/**
+ * Rank ``key`` above ``depends_on``, and what depends on ``key`` above it.
+ *
+ * Only an answered link is ranked. A requester that still waits is ranked when
+ * it resumes, by which time its dependency has its place; moving it with every
+ * change below it made a chain formed in one cycle cost the square of its
+ * depth. ``on_stack`` holds the keys of the re-ranking in progress. It is a
+ * set: scanning a list cost the depth of the recursion for every edge visited.
+ */
 void re_rank(MeshNodeStorage &storage, const ValueView &key,
-             const ValueView &depends_on) {
+             const ValueView &depends_on, ValueSet &on_stack) {
   MeshEntry *key_entry = storage.find(key);
   MeshEntry *dep_entry = storage.find(depends_on);
   if (key_entry == nullptr || dep_entry == nullptr) {
@@ -1478,30 +1528,18 @@ void re_rank(MeshNodeStorage &storage, const ValueView &key,
   storage.max_rank = std::max(storage.max_rank, key_entry->rank);
 
   const Value local_key = value_impl::graph_local_value(key);
+  on_stack.insert(local_key);
   // Re-rank everything that depends on ``key``.
   if (auto it = storage.dependents.find(key); it != storage.dependents.end()) {
     for (const Value &dependent : it->second) {
-      if (!storage.link(dependent, local_key).unranked) {
-        re_rank(storage, dependent.view(), key);
+      if (storage.link(dependent, local_key).state != MeshLink::State::Ranked) { continue; }
+      if (on_stack.contains(dependent)) {
+        throw std::runtime_error("mesh_ has a dependency cycle");
       }
+      re_rank(storage, dependent.view(), key, on_stack);
     }
   }
-}
-
-/** Bring a link its reader has just asked for into the ranking. */
-void rank_link(MeshNodeStorage &storage, const Value &key, const Value &depends_on,
-               DateTime evaluation_time) {
-  const MeshEntry &requester = *storage.find(key.view());
-  const MeshEntry &dependency = *storage.find(depends_on.view());
-  if (requester.rank <= dependency.rank) {
-    MeshReachMemo memo;
-    if (depends_through_standing_links(storage, key, depends_on, dependency.rank,
-                                       evaluation_time, memo)) {
-      throw std::runtime_error("mesh_ has a dependency cycle");
-    }
-    re_rank(storage, key.view(), depends_on.view());
-  }
-  storage.link(key, depends_on).unranked = false;
+  on_stack.erase(local_key);
 }
 
 // ---- evaluation ----
@@ -1647,9 +1685,14 @@ bool mesh_evaluate_impl(const void *, const NodeView &view,
         continue;
       } // parked: it runs when what it waits for settles, not before
 
-      if (const std::size_t awaited =
-              dependency_to_await(storage, *entry, evaluation_time);
-          awaited != KeySlotStore::npos) {
+      std::size_t awaited = dependency_to_await(storage, *entry, evaluation_time);
+      while (awaited != KeySlotStore::npos &&
+             closes_wait_cycle(storage, ranked.second, awaited)) {
+        break_wait_cycle(storage, ranked.second, awaited, evaluation_time);
+        // If its own link was set aside, it may have another to wait for.
+        awaited = dependency_to_await(storage, *entry, evaluation_time);
+      }
+      if (awaited != KeySlotStore::npos) {
         park_on_dependency(storage, *entry, ranked.second, awaited);
         continue;
       }
@@ -2271,7 +2314,7 @@ void prepare_mesh_checkpoint(const NodeView &view, const NodeCheckpointState &im
   storage.instance_keys->restore_free_slots(free);
   for (auto [dependency, requester] : edges) {
     storage.add_edge(storage.entries.entry_at(dependency)->key,
-                     storage.entries.entry_at(requester)->key).unranked = false;
+                     storage.entries.entry_at(requester)->key).state = MeshLink::State::Ranked;
   }
   for (auto slot : pending) { storage.graphs_to_remove.push_back(storage.entries.entry_at(slot)->key); }
   storage.max_rank = static_cast<int>(max_rank);
@@ -2609,15 +2652,13 @@ bool MeshNodeView::add_dependency(const ValueView &key,
   const Value requester = value_impl::graph_local_value(key);
   const Value dependency = value_impl::graph_local_value(depends_on);
   MeshLink &link = storage.add_edge(dependency, requester);
-  if (link.unranked) {
-    // Set aside earlier in this cycle, so it was passed over as if resolved.
+  if (!link.orders()) {
+    // It was passed over as if resolved, and is waited for again from here.
     storage.dependencies.find(requester)->second.reopen(
         dependency, storage.find_slot(depends_on), t);
   }
   link.reader = reader.pointer();
-  link.asked = t;
-  link.unranked = true;
-  link.set_aside = false;
+  link.state = MeshLink::State::Waiting;
 
   MeshEntry *key_entry = storage.find(key);
   if (key_entry == nullptr) {
@@ -2627,39 +2668,36 @@ bool MeshNodeView::add_dependency(const ValueView &key,
   MeshEntry *dep_entry = storage.find(depends_on);
   if (dep_entry == nullptr) {
     // Create the dependency on demand, same cycle, ranked just below the
-    // requester, which therefore already outranks it and nothing is re-ranked.
-    // Only a requester that has reached rank zero falls back to pushing
-    // everything above it up.
+    // requester if there is room.
     create_instance(view_, context, storage, depends_on,
                     key_entry->rank > 0 ? key_entry->rank - 1 : 0, t);
     publish_missed_keys(storage, t);
-    rank_link(storage, requester, dependency, t);
     // The new instance is evaluated next pass; wait for it.
     storage.pause_dependency_slot = storage.find_slot(depends_on);
     return false;
   }
 
-  const bool outranked = key_entry->rank <= dep_entry->rank;
-  rank_link(storage, requester, dependency, t);
-  if (outranked) {
-    // The requester must outrank its dependency; re-evaluate in order.
-    if (!resolved_this_cycle(*dep_entry, t)) {
-      storage.pause_dependency_slot = storage.find_slot(depends_on);
+  // The dependency is available once this cycle has resolved it: it settled, or
+  // it was offered and had no work. An instance nobody selected this cycle has
+  // not been offered yet, and something it depends on may be about to tick, so
+  // its current output cannot be trusted on sight. Parking on it makes the
+  // settle loop offer it, and in turn its own dependencies, before this
+  // requester resumes and asks again.
+  if (!resolved_this_cycle(*dep_entry, t)) {
+    const std::size_t slot = storage.find_slot(key);
+    const std::size_t awaited = storage.find_slot(depends_on);
+    if (closes_wait_cycle(storage, slot, awaited)) {
+      break_wait_cycle(storage, slot, awaited, t);
     }
+    storage.pause_dependency_slot = awaited;
     return false;
   }
 
-  // The dependency exists and is ranked below us. It is available once this
-  // cycle has resolved it: it settled, or it was offered and had no work. An
-  // instance nobody selected this cycle has not been offered yet, and something
-  // it depends on may be about to tick, so its current output cannot be trusted
-  // on sight. Parking on it makes the settle loop offer it, and in turn its own
-  // dependencies, before this requester resumes.
-  if (resolved_this_cycle(*dep_entry, t)) {
-    return true;
-  }
-  storage.pause_dependency_slot = storage.find_slot(depends_on);
-  return false;
+  link.state = MeshLink::State::Refused; // unless it can be ranked
+  ValueSet on_stack;
+  re_rank(storage, key, depends_on, on_stack);
+  link.state = MeshLink::State::Ranked;
+  return true;
 }
 
 void MeshNodeView::remove_dependency(const ValueView &key,

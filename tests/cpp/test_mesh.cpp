@@ -620,6 +620,20 @@ struct ExprFn {
   }
 };
 
+// val + what each of two links reads.
+struct TwoLinkFn {
+  static constexpr auto name = "mesh_two_link_fn";
+  static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> val, Port<TS<Int>> a,
+                               Port<TS<Int>> b) {
+    using namespace hgraph::stdlib::syntax;
+    Port<TS<Int>> zero = wire<stdlib::const_, TS<Int>>(w, Int{0});
+    const auto read = [&](Port<TS<Int>> link) {
+      return wire<stdlib::default_>(w, stdlib::mesh_ref<TS<Int>>(w, link), zero).as<TS<Int>>();
+    };
+    return ((val + read(a)).as<TS<Int>>() + read(b)).as<TS<Int>>();
+  }
+};
+
 // ``ExprFn`` whose output does not tick when the result is unchanged.
 struct DedupExprFn {
   static constexpr auto name = "mesh_dedup_expr_fn";
@@ -1819,6 +1833,17 @@ TEST_CASE("mesh_: links reversed in one cycle are not a dependency cycle", "[hgr
                  values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 6}, {2, 5}, {3, 3}}),
                                dict_delta<Int, TS<Int>>({{1, 1}, {2, 3}, {3, 6}})));
   }
+  SECTION("both links of one instance, each from its other end") {
+    // 1 reads 2 and 3; then 2 and 3 both read 1.
+    CHECK_OUTPUT((eval_node<stdlib::mesh_, TSD<Int, TS<Int>>, TSD<Int, TS<Int>>, TSD<Int, TS<Int>>>(
+                     fn<TwoLinkFn>(),
+                     values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 1}, {2, 20}, {3, 300}}), none),
+                     values<Value>(dict_delta<Int, TS<Int>>({{1, 2}}),
+                                   dict_delta<Int, TS<Int>>({{1, 0}, {2, 1}, {3, 1}})),
+                     values<Value>(dict_delta<Int, TS<Int>>({{1, 3}}), dict_delta<Int, TS<Int>>({{1, 0}})))),
+                 values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 321}, {2, 20}, {3, 300}}),
+                               dict_delta<Int, TS<Int>>({{1, 1}, {2, 21}, {3, 301}})));
+  }
   SECTION("an old link that stays is still waited for") {
     // 1 -> 2 -> 3 becomes 3 -> 1 -> 2 -> 0. The link 1 -> 2 is on the old path
     // from 1 to 3 and stays, while 1's own value ticks.
@@ -2440,6 +2465,44 @@ TEST_CASE("mesh_: a chain created and removed from its top scales linearly",
     std::cout << "mesh_chain_create_and_remove depth=" << depth
               << " run_ms=" << elapsed_ms << " us_per_instance="
               << elapsed_ms * 1000.0 / static_cast<double>(depth) << '\n';
+  }
+}
+
+// A chain n deep whose links are all reversed in cycle 2 (hgraph#2375). Each
+// instance asks for the one that still reads it. ``us_per_instance`` is the cost
+// of cycle 2 alone.
+TEST_CASE("mesh_: a chain reversed in one cycle settles in linear time",
+          "[.][mesh-scaling]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+  const auto chain = [](Int depth, bool down) {
+    MapBuilder modified{TypeRegistry::instance().scalar_type<Int>(),
+                        TypeRegistry::instance().scalar_type<Int>()};
+    for (Int key = 1; key <= depth; ++key) {
+      modified.set_item(key, down ? key - 1 : (key == depth ? 0 : key + 1));
+    }
+    const auto empty_delta = dict_delta<Int, TS<Int>>({});
+    BundleBuilder delta{ValuePlanFactory::instance().type_for(empty_delta.schema())};
+    delta.set("removed", Value{empty_delta.as_bundle().at("removed")});
+    delta.set("modified", modified.build());
+    return delta.build();
+  };
+  for (const bool down : {true, false}) {
+    for (const Int depth : {Int{125}, Int{250}, Int{500}, Int{1000}}) {
+      double elapsed_ms[2];
+      for (const bool reverse : {false, true}) {
+        std::vector<std::optional<Value>> links{chain(depth, down)};
+        if (reverse) { links.emplace_back(chain(depth, !down)); }
+        const auto started = std::chrono::steady_clock::now();
+        const auto result = eval_node<stdlib::mesh_, TSD<Int, TS<Int>>>(fn<ChainFn>(), links);
+        elapsed_ms[reverse] = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - started)
+                                  .count();
+        REQUIRE(result.size() == links.size());
+      }
+      std::cout << "mesh_chain_reversed down=" << down << " depth=" << depth << " us_per_instance="
+                << (elapsed_ms[1] - elapsed_ms[0]) * 1000.0 / static_cast<double>(depth) << '\n';
+    }
   }
 }
 

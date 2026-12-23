@@ -964,8 +964,8 @@ the flag and compares whole state instead of deltas (hgraph#2376, hgraph#2377):
 - ``reduce`` reconciles every leaf and rebuilds its structure. Ordered
   ``reduce`` checks its size again and rebinds from the first link.
 - the dynamic-TSL ``map_`` rebinds every child.
-- ``mesh_`` also ends every wait: a parked requester is offered again
-  (:doc:`mesh`).
+- ``mesh_`` also ends every wait: a parked requester is offered again, and a
+  link that was not answered is asked for again (:doc:`mesh`).
 
 **A first evaluation is kept** (hgraph#2434, hgraph#2454). The first pass of a
 nested graph after its start is the exception to all of this. A node that was due

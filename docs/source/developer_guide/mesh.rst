@@ -305,14 +305,17 @@ pause, and the mesh node is the pause *boundary* that resolves it). The model:
   recursion): a parked instance is set aside, its dependency is run, then it is
   resumed. This bounds the C++ call stack regardless of dependency depth — the
   reason pause/resume is preferred over the inline re-entrant alternative.
-- **Cycle detection:** if satisfying a dependency requires evaluating an instance
-  already on the waiting stack, that is a dependency cycle → error, in the same
-  cycle. A path back to the requester may run through a link recorded in an
-  earlier cycle whose reader is still to run in this one. Such a link is **set
-  aside**: it stops ordering the two instances, and its ``mesh_subscribe`` is
-  scheduled for now. If the reader asks for the same key again, the link closes
-  the cycle and raises; if it asks for another, the link is removed. The error
-  is raised only when every link on the path stands.
+- **Cycle detection:** a parked instance waits for exactly one other, so a
+  deadlock is a cycle of waits, and the last wait closes it. The mesh looks for
+  one before it parks an instance (``closes_wait_cycle``). It follows the waits
+  below the dependency and those above the requester in step and stops with the
+  shorter, so an instance that joins the end of a long chain does not walk it.
+  A wait on the cycle may come from a link recorded in an earlier cycle, whose
+  reader has not run in this one. Every such link is **set aside**: nothing
+  waits for it, and its ``mesh_subscribe`` is scheduled for now. If the reader
+  asks for another key, the link is removed. If it asks for the same key, it
+  meets the cycle again. The error is raised only when every link on the cycle
+  was asked for in this cycle.
 
 This requires a **resumable instance-evaluation entry point**: the instance
 graph is evaluated by a mesh-owned evaluator that runs due nodes in order,
@@ -382,9 +385,11 @@ multi-cycle-settle ordering:
   materialize only input-notified, newly created, paused, or internally due
   instances by ascending rank, then repeat while same-cycle dependency work is
   added. ``add_dependency`` creates the target on demand (same cycle, ranked
-  below the requester) and ``re_rank`` keeps the requester above it; a cycle of
-  standing links is a runtime error. The schedule queue's future minimum
-  re-arms the mesh parent once after the settle loop.
+  below the requester) and ``re_rank`` puts the requester above it once the link
+  is **answered**, which is when the dependency has resolved. A requester that
+  still waits is not ranked: moving it with every change below it made reversing
+  a chain in one cycle quadratic in its depth (hgraph#2375). The schedule
+  queue's future minimum re-arms the mesh parent once after the settle loop.
 
   The loop is **dependency-aware** (2026-09-18). An instance that pauses on a
   dependency which will settle this cycle is *parked* on it: it leaves the
@@ -435,7 +440,10 @@ multi-cycle-settle ordering:
   cycle`` error the pass guard reports. A wait lasts for one cycle: when a
   captured failure abandons the pass, every parked or paused instance is
   released and is offered again on the next pass (hgraph#2267;
-  :doc:`nested_graphs`, "A failed pass"). The forward edges (requester → its
+  :doc:`nested_graphs`, "A failed pass"). A ``mesh_subscribe`` whose request was
+  not answered by then has let go of what it read before, so the next pass has
+  it ask again. A request that was refused as a cycle is not repeated, and
+  nothing waits for its link, so a corrected link gets through later. The forward edges (requester → its
   dependencies) mirror the reverse ``dependents`` map so that removing an
   instance visits its own edges only; the pair changes through ``add_edge``,
   ``remove_edge`` and ``remove_requester_edges`` alone.

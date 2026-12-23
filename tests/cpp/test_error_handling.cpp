@@ -3107,6 +3107,62 @@ TEST_CASE("error handling: a mesh_ requester runs again after its dependency fai
     CHECK_OUTPUT((eval_node<CapturedErrorCount<RiskyMeshG, Dict, Dict, TSS<Int>>>(val, link, keys)), values<Int>(none, 1, none, none));
 }
 
+TEST_CASE("error handling: a mesh_ wait and a half-made link do not outlive the failed pass (hgraph#2267, hgraph#2375)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using namespace abandoned_pass;
+
+    stdlib::register_standard_operators();
+    const auto dict = [](std::initializer_list<std::pair<Int, Int>> changes) {
+        return dict_delta<Int, TS<Int>>(changes);
+    };
+    const auto check = [](const auto &val, const auto &link, const auto &keys, const auto &expected) {
+        CHECK_OUTPUT((eval_node<CapturedField<RiskyMeshG, 1, Dict, Dict, Dict, TSS<Int>>>(val, link, keys)), expected);
+        CHECK_OUTPUT((eval_node<CapturedErrorCount<RiskyMeshG, Dict, Dict, TSS<Int>>>(val, link, keys)),
+                     val.size() == 3 ? values<Int>(none, 1, none) : values<Int>(none, 1, none, none));
+    };
+
+    SECTION("a tick of another key, and then of the dependency")
+    {
+        // Cycle 2: 1 moves to 2, which is new, and waits; 2 raises. Cycle 3
+        // ticks 4 alone. Cycle 4 gives 2 a value, which 1 follows.
+        check(values<Value>(dict({{1, 10}, {4, 40}}), dict({{2, -1}}), dict({{4, 41}}), dict({{2, 7}})),
+              values<Value>(dict({}), dict({{1, 2}}), none, none),
+              values<Value>(set_delta<Int>({1, 4}, {}), none, none, none),
+              values<Value>(dict({{1, 10}, {4, 40}}), dict({}), dict({{4, 41}}), dict({{2, 7}, {1, 17}})));
+    }
+    SECTION("a link corrected after a real cycle")
+    {
+        // Cycle 2: 2 asks for 1, which reads it, and that raises. Cycle 3
+        // corrects 2, which must not first wait for 1.
+        check(values<Value>(dict({{1, 100}, {2, 10}, {3, 1}}), none, none),
+              values<Value>(dict({{1, 2}}), dict({{2, 1}}), dict({{2, 3}})),
+              values<Value>(set_delta<Int>({1, 2, 3}, {}), none, none),
+              values<Value>(dict({{1, 110}, {2, 10}, {3, 1}}), none, dict({{1, 111}, {2, 11}})));
+    }
+    SECTION("a link asked for in the failed pass, and reversed after it")
+    {
+        // Cycle 2: 1 asks for 2 and waits, and 2 raises. In cycle 3, 2 asks for
+        // 1, which must not still be waiting for 2.
+        check(values<Value>(dict({{0, 0}, {1, 10}, {2, 20}}), dict({{2, -1}}), dict({{2, 7}})),
+              values<Value>(dict({}), dict({{1, 2}}), dict({{1, 0}, {2, 1}})),
+              values<Value>(set_delta<Int>({0, 1, 2}, {}), none, none),
+              values<Value>(dict({{0, 0}, {1, 10}, {2, 20}}), none, dict({{1, 10}, {2, 17}})));
+    }
+    SECTION("links that were being reversed")
+    {
+        // Cycle 2: 1 -> 2 becomes 2 -> 1. 2 asks for 1, which sets 1's old link
+        // aside; 3 then raises, before 1 has run. Cycle 3 ticks 3 alone.
+        // Cycle 4 ticks 1, which no longer reads 2, and 2 follows it.
+        check(values<Value>(dict({{0, 0}, {1, 10}, {2, 20}, {3, 30}}), dict({{3, -1}}), dict({{3, 31}}), dict({{1, 11}})),
+              values<Value>(dict({{1, 2}}), dict({{1, 0}, {2, 1}}), none, none),
+              values<Value>(set_delta<Int>({0, 1, 2, 3}, {}), none, none, none),
+              values<Value>(dict({{0, 0}, {1, 30}, {2, 20}, {3, 30}}), none, dict({{1, 10}, {2, 30}, {3, 31}}),
+                            dict({{1, 11}, {2, 31}})));
+    }
+}
+
 TEST_CASE("error handling: a resumed child that throws leaves its keyed host's next pass a fresh one (hgraph#2269)")
 {
     using namespace hgraph;
