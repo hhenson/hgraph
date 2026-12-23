@@ -116,8 +116,12 @@ Cycle detection
 ~~~~~~~~~~~~~~~~
 
 A dependency cycle among instances (``A`` depends on ``B`` … depends on ``A``) is
-a **runtime error** ("mesh has a dependency cycle"), detected in the cycle the
+a **runtime error** ("mesh_ has a dependency cycle"), detected in the cycle the
 closing edge is introduced.
+
+Only links that hold in the current cycle count. When links are reversed in one
+cycle (``A`` read ``B``; now ``B`` reads ``A``), the new link can be asked for
+before the old one is withdrawn. That is not a cycle (hgraph#2375).
 
 Scoping / visibility
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -303,7 +307,12 @@ pause, and the mesh node is the pause *boundary* that resolves it). The model:
   reason pause/resume is preferred over the inline re-entrant alternative.
 - **Cycle detection:** if satisfying a dependency requires evaluating an instance
   already on the waiting stack, that is a dependency cycle → error, in the same
-  cycle.
+  cycle. A path back to the requester may run through a link recorded in an
+  earlier cycle whose reader is still to run in this one. Such a link is **set
+  aside**: it stops ordering the two instances, and its ``mesh_subscribe`` is
+  scheduled for now. If the reader asks for the same key again, the link closes
+  the cycle and raises; if it asks for another, the link is removed. The error
+  is raised only when every link on the path stands.
 
 This requires a **resumable instance-evaluation entry point**: the instance
 graph is evaluated by a mesh-owned evaluator that runs due nodes in order,
@@ -373,9 +382,9 @@ multi-cycle-settle ordering:
   materialize only input-notified, newly created, paused, or internally due
   instances by ascending rank, then repeat while same-cycle dependency work is
   added. ``add_dependency`` creates the target on demand (same cycle, ranked
-  below the requester) and ``re_rank`` keeps the requester above it; a cycle is
-  a runtime error. The schedule queue's future minimum re-arms the mesh parent
-  once after the settle loop.
+  below the requester) and ``re_rank`` keeps the requester above it; a cycle of
+  standing links is a runtime error. The schedule queue's future minimum
+  re-arms the mesh parent once after the settle loop.
 
   The loop is **dependency-aware** (2026-09-18). An instance that pauses on a
   dependency which will settle this cycle is *parked* on it: it leaves the

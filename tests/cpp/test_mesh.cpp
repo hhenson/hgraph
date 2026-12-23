@@ -1797,6 +1797,59 @@ TEST_CASE("mesh_: a dependency cycle is a runtime error") {
       values<Value>(dict_delta<Int, TS<Int>>({{1, 2}, {2, 1}})))));
 }
 
+TEST_CASE("mesh_: links reversed in one cycle are not a dependency cycle", "[hgraph#2375]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+  const auto run = [](std::initializer_list<std::pair<Int, Int>> before,
+                      std::initializer_list<std::pair<Int, Int>> after) {
+    return eval_node<stdlib::mesh_, TSD<Int, TS<Int>>>(
+        fn<ChainFn>(), values<Value>(dict_delta<Int, TS<Int>>(before), dict_delta<Int, TS<Int>>(after)));
+  };
+
+  SECTION("a pair, from either end") {
+    CHECK_OUTPUT(run({{1, 2}, {2, 0}}, {{1, 0}, {2, 1}}),
+                 values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 3}, {2, 2}}),
+                               dict_delta<Int, TS<Int>>({{1, 1}, {2, 3}})));
+    CHECK_OUTPUT(run({{2, 1}, {1, 0}}, {{2, 0}, {1, 2}}),
+                 values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 1}, {2, 3}}),
+                               dict_delta<Int, TS<Int>>({{1, 3}, {2, 2}})));
+  }
+  SECTION("a chain of three") {
+    CHECK_OUTPUT(run({{1, 2}, {2, 3}, {3, 0}}, {{1, 0}, {2, 1}, {3, 2}}),
+                 values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 6}, {2, 5}, {3, 3}}),
+                               dict_delta<Int, TS<Int>>({{1, 1}, {2, 3}, {3, 6}})));
+  }
+  SECTION("an old link that stays is still waited for") {
+    // 1 -> 2 -> 3 becomes 3 -> 1 -> 2 -> 0. The link 1 -> 2 is on the old path
+    // from 1 to 3 and stays, while 1's own value ticks.
+    CHECK_OUTPUT((eval_node<stdlib::mesh_, TSD<Int, TS<Int>>, TSD<Int, TS<Int>>>(
+                     fn<ExprFn>(),
+                     values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 1}, {2, 2}, {3, 3}}),
+                                   dict_delta<Int, TS<Int>>({{1, 10}})),
+                     values<Value>(dict_delta<Int, TS<Int>>({{1, 2}, {2, 3}}),
+                                   dict_delta<Int, TS<Int>>({{2, 0}, {3, 1}})))),
+                 values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 6}, {2, 5}, {3, 3}}),
+                               dict_delta<Int, TS<Int>>({{1, 12}, {2, 2}, {3, 15}})));
+  }
+}
+
+TEST_CASE("mesh_: an old link that stays still closes a dependency cycle", "[hgraph#2375]") {
+  using namespace hgraph;
+  using Catch::Matchers::ContainsSubstring;
+  stdlib::register_standard_operators();
+  const auto run = [](std::initializer_list<std::pair<Int, Int>> val, std::initializer_list<std::pair<Int, Int>> link) {
+    return eval_node<stdlib::mesh_, TSD<Int, TS<Int>>, TSD<Int, TS<Int>>>(
+        fn<ExprFn>(),
+        values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 1}, {2, 2}}), dict_delta<Int, TS<Int>>(val)),
+        values<Value>(dict_delta<Int, TS<Int>>({{1, 2}, {2, 0}}), dict_delta<Int, TS<Int>>(link)));
+  };
+  // 1 reads 2 throughout: with nothing to do, with only its value ticking, and
+  // asking for 2 again.
+  CHECK_THROWS_WITH(run({}, {{2, 1}}), ContainsSubstring("mesh_ has a dependency cycle"));
+  CHECK_THROWS_WITH(run({{1, 10}}, {{2, 1}}), ContainsSubstring("mesh_ has a dependency cycle"));
+  CHECK_THROWS_WITH(run({}, {{1, 2}, {2, 1}}), ContainsSubstring("mesh_ has a dependency cycle"));
+}
+
 TEST_CASE("mesh_: removing a key tears its instance down") {
   using namespace hgraph;
   stdlib::register_standard_operators();
