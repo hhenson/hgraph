@@ -1749,6 +1749,12 @@ namespace hgraph
         }
     }
 
+    bool TSInputView::sample_afresh() const
+    {
+        return data_.is_target_root() && data_.link_storage() != nullptr &&
+               detail::sample_target_link_afresh(data_.raw_data, evaluation_time_);
+    }
+
     void TSInputView::unbind_output()
     {
         if (!is_bindable())

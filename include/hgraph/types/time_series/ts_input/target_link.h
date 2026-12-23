@@ -316,6 +316,10 @@ namespace hgraph::detail
             keyed or its producer is not valid. The producer does not move
             (P6), so nothing else changes. */
         bool resample_current(DateTime modified_time);
+        /** Sample at ``when``, as ``resample_current`` does, only the active
+            links below this one whose node ``selected`` accepts. This link and
+            the others are untouched. Returns whether it refused an active one. */
+        bool resample_followers(DateTime when, bool (*selected)(const NodeView &, DateTime), DateTime now);
         /** Quiet import of an owner-reconstructed alias into a fresh link. */
         void restore_binding(const TSValueTypeMetaData &schema, const TSOutputView &output,
                              DateTime modified_time, DateTime key_set_time,
@@ -432,6 +436,7 @@ namespace hgraph::detail
                        DateTime modified_time, bool sampled, bool replay_source_time,
                        bool quiet_replay = true);
         void detach_target(bool retain_structural_target, DateTime modified_time);
+        bool sample_producer(DateTime modified_time);
 
         mutable const TSValueTypeMetaData *declared_schema_{nullptr};
         mutable TSOutputHandle declared_source_{};
@@ -477,6 +482,10 @@ namespace hgraph::detail
                                                                   const ValueView *entry_key = nullptr);
     void bind_target_link(const TSDataView &view, const TSOutputView &output);
     bool resample_target_link(const TSDataView &view, DateTime modified_time);
+    /** The same, forgetting any source the link moved from in this cycle. */
+    bool sample_target_link_afresh(const TSDataView &view, DateTime modified_time);
+    bool resample_target_link_followers(const TSDataView &view, DateTime when,
+                                        bool (*selected)(const NodeView &, DateTime), DateTime now);
     bool bind_target_link_sampled(const TSDataView &view, const TSOutputView &output,
                                   DateTime modified_time);
     void unbind_target_link(const TSDataView &view, DateTime evaluation_time = MIN_DT);

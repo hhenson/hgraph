@@ -282,6 +282,9 @@ namespace hgraph
             // had cleared has_future_combiner_schedule and may not have
             // reached combiners with later deadlines (hgraph#2252).
             bool                     combiner_pass_unfinished{false};
+            // A captured failure abandoned the last pass: this cycle's delta
+            // does not say how the collection differs from the leaves.
+            bool                     pass_abandoned{false};
 
             // RFC 0047: a lifted reduce keeps plain partial-sum cells in place
             // of combiner graphs. ``combiners`` still carries the tree width
@@ -2171,6 +2174,7 @@ namespace hgraph
         [[nodiscard]] bool reduce_reconcile(const NodeView &view, const ReduceNodeContext &context,
                                             ReduceNodeStorage &storage, DateTime evaluation_time)
         {
+            const bool recovering = std::exchange(storage.pass_abandoned, false);
             auto root_input = view.input(evaluation_time);
             auto collection_input = root_input.indexed_child_at(0);
             const bool captures_changed = runtime_detail::refresh_reduce_captures(
@@ -2193,15 +2197,16 @@ namespace hgraph
             storage.structural_leaves.clear();
             storage.structural_positions.clear();
             bool structural = false;
-            bool full_structure = collection_repointed || !storage.published;
+            bool full_structure = recovering || collection_repointed || !storage.published;
             const bool collection_available = context.collection_ops->available(collection_input);
             if (collection_available)
             {
-                if (!storage.primed || collection_repointed ||
+                const bool full = recovering || !storage.primed || collection_repointed;
+                if (full ||
                     context.collection_ops->structure_modified(collection_input, evaluation_time))
                 {
                     structural = context.collection_ops->reconcile(
-                                     context, storage, collection_input, !storage.primed || collection_repointed) ||
+                                     context, storage, collection_input, full) ||
                                  structural;
                     full_structure = full_structure || !storage.primed;
                     storage.primed  = true;
@@ -2496,6 +2501,14 @@ namespace hgraph
         bool reduce_evaluate_impl(const void *, const NodeView &view, DateTime evaluation_time)
         {
             return reduce_evaluate(view, evaluation_time);
+        }
+
+        void reduce_pass_abandoned(const NodeView &view) noexcept
+        {
+            auto &storage = *MemoryUtils::cast<ReduceNodeStorage>(view.as<ReduceNodeView>().internal_storage());
+            storage.pass_abandoned = true;
+            // A paused pass will not be resumed: its cycle is over.
+            storage.resume_candidate_plus_one = 0;
         }
 
         void reduce_node_stop(const NodeView &view, DateTime)
@@ -3232,6 +3245,7 @@ namespace hgraph
 
         descriptor.callbacks.stop            = &reduce_node_stop;
         descriptor.ops.evaluate_impl         = &reduce_evaluate_impl;
+        descriptor.ops.pass_abandoned_impl   = &reduce_pass_abandoned;
         descriptor.ops.storage_metrics_impl  = &reduce_storage_metrics;
         descriptor.ops.extended_view_type_id = ReduceNodeView::node_view_type_id();
         descriptor.ops.checkpoint_ops = &reduce_checkpoint_ops();

@@ -150,6 +150,9 @@ namespace hgraph
          * call when the node has no scheduler state.
          */
         void advance() const;
+        /** Make every request that is due by now due at ``when`` instead, tags
+            included. Allocates nothing, for ``noexcept`` cleanup. */
+        void defer_due(DateTime when) const noexcept;
 
       private:
         friend class SingleShotScheduler;
