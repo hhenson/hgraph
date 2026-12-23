@@ -39,7 +39,7 @@ Accepted deviations (decision list, 2026-09-09)
 
 The differential parity campaign (``tools/parity``) reported 47 outstanding
 discrepancies against released hgraph 0.5.41. Each was decided individually on
-issue #810 as *accept*, *fix* or *discuss*. The twenty-eight accepted here are
+issue #810 as *accept*, *fix* or *discuss*. The twenty-nine accepted here are
 permanent: released behaviour this runtime deliberately does not reproduce.
 Thirteen came from #810; ``if_`` over an already-empty TSD joined them on
 2026-09-15 under the same no-change ruling as ``index_of``, and issue #819's
@@ -59,6 +59,7 @@ What a context's ``__exit__`` receives from a failed node joined on
 2026-12-22 (issue #2331).
 The first result of a TSS and a later scalar joined with the fix of
 issue #2350.
+What a format string refuses joined with the fix of issue #2291.
 ``rekey`` and unique ``flip`` with swapped or shifted targets joined
 with the fix of issue #2345.
 Every one of them is either bounded in

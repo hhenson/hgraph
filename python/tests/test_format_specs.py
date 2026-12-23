@@ -184,12 +184,19 @@ def test_a_bad_format_that_ticks_names_its_field(sink):
         eval_node(g, ["{:.2f}"], ["a"])
 
 
-def test_sinks_with_no_arguments_write_the_text_as_it_is(capsys):
+def test_print_with_no_arguments_writes_the_text_as_it_is(capsys):
+    @hg.graph
+    def g(ts: hg.TS[bool]):
+        hg.print_("{{x}} {:.2f} {")
+
+    eval_node(g, [True])
+    assert "{{x}} {:.2f} {" in capsys.readouterr().out.splitlines()
+
+
+def test_assert_with_no_arguments_raises_the_text_as_it_is():
     @hg.graph
     def g(ok: hg.TS[bool]):
-        hg.print_("{{x}} {:.2f} {")
         hg.assert_(ok, "bad {:.2f} {{x}}")
 
     with pytest.raises(hg.NodeException, match=r"bad \{:\.2f\} \{\{x\}\}"):
         eval_node(g, [False])
-    assert "{{x}} {:.2f} {" in capsys.readouterr().out.splitlines()
