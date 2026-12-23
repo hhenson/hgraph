@@ -2228,6 +2228,71 @@ TEST_CASE("TimeSeriesReference: elementwise from-REF dict reorders bundle fields
     REQUIRE_FALSE(ticked.field("status").modified());
 }
 
+TEST_CASE("TimeSeriesReference: with_fields_paired_by_name puts bundle fields in the declared order (WIR-15)",
+          "[hgraph#2557]")
+{
+    using namespace hgraph;
+    auto       &registry  = TypeRegistry::instance();
+    const auto *ts_int    = registry.ts(registry.register_scalar<std::int32_t>("int32"));
+    const auto *declared  = registry.un_named_tsb({{"a", ts_int}, {"b", ts_int}});
+    const auto *reordered = registry.un_named_tsb({{"b", ts_int}, {"a", ts_int}});
+    const auto  time      = MIN_ST;
+
+    TSOutput target{*reordered};
+    for (const auto &[index, value] : {std::pair{0, 2}, std::pair{1, 1}})
+    {
+        REQUIRE(target.view(time).indexed_child_at(index).begin_mutation(time).copy_value_from(Value{value}.view()));
+    }
+    const TimeSeriesReference peer{target.view(time)};
+
+    const auto fields_of = [&](const TimeSeriesReference &reference) {
+        const auto view = reference.target_output().view(time);
+        return std::pair{view.indexed_child_at(0).value().checked_as<int>(),
+                         view.indexed_child_at(1).value().checked_as<int>()};
+    };
+
+    SECTION("a peer is replaced by its adapter, once")
+    {
+        const auto paired = peer.with_fields_paired_by_name(declared, time);
+        REQUIRE(paired.target_schema() == declared);
+        REQUIRE(fields_of(paired) == std::pair{1, 2});
+        REQUIRE(paired == peer.with_fields_paired_by_name(declared, time));
+        REQUIRE(paired == paired.with_fields_paired_by_name(declared, time));
+    }
+    SECTION("a reference in the declared order is kept, and takes no registry lock")
+    {
+        const auto locks = type_system_lock_count();
+        const auto same  = peer.with_fields_paired_by_name(reordered, time);
+        REQUIRE(type_system_lock_count() == locks);
+        REQUIRE(same == peer);
+    }
+    SECTION("the children of a composite are put in the declared order")
+    {
+        TSOutput a{*ts_int}, b{*ts_int};
+        const TimeSeriesReference to_a{a.view(time)}, to_b{b.view(time)};
+        const auto composite = TimeSeriesReference::non_peered(reordered, {to_b, to_a});
+        REQUIRE(composite.with_fields_paired_by_name(declared, time) ==
+                TimeSeriesReference::non_peered(declared, {to_a, to_b}));
+
+        const auto list = TimeSeriesReference::non_peered(registry.tsl(reordered, 1), {peer});
+        const auto paired = list.with_fields_paired_by_name(registry.tsl(registry.ref(declared), 1), time);
+        REQUIRE(fields_of(paired[0]) == std::pair{1, 2});
+    }
+    SECTION("fields that cannot be paired are refused")
+    {
+        const auto *other = registry.un_named_tsb({{"x", ts_int}, {"y", ts_int}});
+        REQUIRE_THROWS_AS(peer.with_fields_paired_by_name(other, time), std::invalid_argument);
+        const auto composite = TimeSeriesReference::non_peered(
+            reordered, {TimeSeriesReference::empty(ts_int), TimeSeriesReference::empty(ts_int)});
+        REQUIRE_THROWS_AS(composite.with_fields_paired_by_name(other, time), std::invalid_argument);
+        const auto *wider = registry.un_named_tsb({{"b", ts_int}, {"a", ts_int}, {"c", ts_int}});
+        const TimeSeriesReference none = TimeSeriesReference::empty(ts_int);
+        REQUIRE_THROWS_AS(TimeSeriesReference::non_peered(wider, {none, none, none})
+                              .with_fields_paired_by_name(declared, time),
+                          std::invalid_argument);
+    }
+}
+
 TEST_CASE("TimeSeriesReference: from-REF dict alternative rebinds target links")
 {
     using namespace hgraph;

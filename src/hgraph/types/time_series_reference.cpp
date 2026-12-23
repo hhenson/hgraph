@@ -1,9 +1,12 @@
 #include <hgraph/types/time_series_reference.h>
 
+#include "detail/field_pairing.h"
 #include "time_series/ts_data/ownership.h"
 
 #include <hgraph/runtime/executor.h>
 #include <hgraph/runtime/graph.h>
+#include <hgraph/types/metadata/type_registry.h>
+#include <hgraph/types/time_series/endpoint_schema.h>
 #include <hgraph/types/time_series/ts_input.h>
 #include <hgraph/util/scope.h>
 
@@ -295,6 +298,62 @@ namespace hgraph
         TimeSeriesReference result{*this};
         result.target_schema_ = target_schema;
         return result;
+    }
+
+    TimeSeriesReference TimeSeriesReference::with_fields_paired_by_name(const TSValueTypeMetaData *declared,
+                                                                        DateTime evaluation_time) const
+    {
+        while (declared != nullptr && declared->kind == TSTypeKind::REF) { declared = declared->referenced_ts(); }
+        if (declared == nullptr) { return *this; }
+
+        if (is_peered())
+        {
+            // The peer's own type decides: a relabelled reference still names
+            // storage in the peer's field order.
+            const TSOutputHandle &target = target_output();
+            if (!time_series_reorders_bundle_fields(target.schema(), declared)) { return *this; }
+            const auto *values = TypeRegistry::instance().dereference(declared);
+            return peered(target.view(evaluation_time).binding_for(*values));
+        }
+        if (!is_non_peered()) { return *this; }
+
+        const auto *source = target_schema_;
+        while (source != nullptr && source->kind == TSTypeKind::REF) { source = source->referenced_ts(); }
+        if (source == nullptr || source->kind != declared->kind) { return *this; }
+
+        const auto &children = storage_.items;
+        std::vector<TimeSeriesReference> paired;
+        paired.reserve(children.size());
+        bool reordered = false;
+        if (declared->kind == TSTypeKind::TSB)
+        {
+            const bool same_size =
+                source->field_count() == children.size() && declared->field_count() == children.size();
+            if (!same_size && !time_series_reorders_bundle_fields(source, declared)) { return *this; }
+            const bool complete = same_size && detail::pair_fields_by_name(
+                declared->field_count(), [&](std::size_t i) { return detail::tsb_field_name(*declared, i); },
+                source->field_count(), [&](std::size_t i) { return detail::tsb_field_name(*source, i); },
+                [&](std::size_t index, std::size_t other) {
+                    reordered = reordered || index != other;
+                    paired.push_back(children[other].with_fields_paired_by_name(
+                        declared->fields()[index].type, evaluation_time));
+                    return true;
+                });
+            if (!complete)
+            {
+                throw std::invalid_argument("reference to '" + std::string{source->name()} +
+                                            "' does not have the fields of '" + std::string{declared->name()} + "'");
+            }
+        }
+        else if (declared->kind == TSTypeKind::TSL)
+        {
+            for (const auto &child : children)
+            {
+                paired.push_back(child.with_fields_paired_by_name(declared->element_ts(), evaluation_time));
+            }
+        }
+        else { return *this; }
+        return !reordered && paired == children ? *this : non_peered(declared, std::move(paired));
     }
 
     bool TimeSeriesReference::release_expired_peers() noexcept

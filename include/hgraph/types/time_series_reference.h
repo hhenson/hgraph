@@ -165,6 +165,20 @@ namespace hgraph
             const TSValueTypeMetaData *target_schema) const;
 
         /**
+         * This reference as a value of ``REF<declared>``, with bundle fields
+         * paired by name (runtime spec WIR-15). A reader takes the fields of a
+         * reference by their positions in the declared type. So a peer that
+         * holds a bundle in another field order is replaced by its adapter to
+         * the declared value type, and the children of a composite are put in
+         * the declared order. A reference in the declared order is returned as
+         * it is. Throws when a field is not in its declared position and the
+         * fields cannot be paired. Only fields are paired: no other difference
+         * between the two types is checked here.
+         */
+        [[nodiscard]] TimeSeriesReference with_fields_paired_by_name(
+            const TSValueTypeMetaData *declared, DateTime evaluation_time) const;
+
+        /**
          * Replace every expired peer in this retained token, including
          * NON_PEERED children, with a typed EMPTY. Returns true when one was
          * released. ``operator==`` cannot see that change (TS-16), so a REF

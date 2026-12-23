@@ -255,36 +255,6 @@ void evaluate_structural_ref_node(const NodeView &view,
   static_cast<void>(publisher.publish(evaluation_time));
 }
 
-/** Whether a bundle in ``source`` holds its fields in another order than the
-    same bundle in ``declared``, at any depth and through references. */
-[[nodiscard]] bool reorders_bundle_fields(const TSValueTypeMetaData *source,
-                                          const TSValueTypeMetaData *declared) {
-  if (source == declared || source == nullptr || declared == nullptr ||
-      source->kind != declared->kind) {
-    return false;
-  }
-  switch (source->kind) {
-  case TSTypeKind::TSB:
-    if (source->field_count() != declared->field_count()) {
-      return false;
-    }
-    for (std::size_t index = 0; index < source->field_count(); ++index) {
-      if (detail::tsb_field_name(*source, index) !=
-              detail::tsb_field_name(*declared, index) ||
-          reorders_bundle_fields(source->fields()[index].type,
-                                 declared->fields()[index].type)) {
-        return true;
-      }
-    }
-    return false;
-  case TSTypeKind::TSL:
-  case TSTypeKind::TSD:
-    return reorders_bundle_fields(source->element_ts(), declared->element_ts());
-  default:
-    return false;
-  }
-}
-
 /** The input type of one source of a structural REF. The source keeps its own
     type, and with it its REF-ness, unless its bundle fields are in another
     order than declared: a reference is read by the positions of its declared
@@ -294,10 +264,9 @@ void evaluate_structural_ref_node(const NodeView &view,
 [[nodiscard]] const TSValueTypeMetaData *
 structural_ref_source_schema(const TSValueTypeMetaData *declared,
                              const TSValueTypeMetaData *source) {
-  auto &registry = TypeRegistry::instance();
-  const auto *values = registry.dereference(declared);
-  return reorders_bundle_fields(registry.dereference(source), values) ? values
-                                                                      : source;
+  return time_series_reorders_bundle_fields(source, declared)
+             ? TypeRegistry::instance().dereference(declared)
+             : source;
 }
 
 /** The ts-input schema preserving the SOURCE children's REF-ness.
