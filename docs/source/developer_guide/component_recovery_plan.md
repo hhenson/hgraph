@@ -37,6 +37,11 @@ day-by-day simulation components whose external inputs are explicit ports.
   before static import; each dynamic child is validated before its own import.
   Changed strategy code must use an explicit application
   revision; arbitrary function bodies cannot be identified by the runtime.
+- A node that reads a checkpoint without a field it needs either refuses it,
+  with a message that says what is missing, or keeps the restored output until
+  its inputs decide it again. It never computes another value from what is left
+  (hgraph#2572). So a field added to a node's image is written always, also when
+  it holds nothing, and an absent field means "not known".
 - Unsupported endpoint representations, semantic local State in compute nodes,
   sources inside the component, and unsupported dynamic owners fail closed.
   Stateless compute `schedule_on_start` bootstraps are discarded on resume.

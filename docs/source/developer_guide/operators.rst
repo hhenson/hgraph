@@ -969,7 +969,9 @@ under ``include/hgraph/lib/std/operators/``, grouped by family and pulled togeth
   dictionaries each output child mirrors one operand, the one whose child ticked
   last (lhs on a tie). An operand that is re-pointed ticks in all its children
   then. A checkpoint of the union records when each operand was last re-pointed,
-  because a restored input does not report it. A collection child that changes
+  because a restored input does not report it. After a checkpoint without that
+  record, such as one of 0.9.39, a key that both operands hold keeps its restored output
+  until one of the two changes it. A collection child that changes
   operand takes the new operand's whole current state, so it never holds a mix
   of the two;
 - ``conversion.h`` — ``const_`` / ``convert`` / ``combine`` / ``collect`` / ``emit`` /
