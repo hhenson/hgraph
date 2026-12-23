@@ -769,7 +769,7 @@ Accepted native overloads
 ``combine``
 -----------
 
-Build one composite time-series value from component ports. The selected output type determines whether inputs become tuple/list elements, bundle fields, mapping entries, set members, temporal components, or JSON fields. Strict structural forms wait for every required component to become valid.
+Build one composite time-series value from component ports. The selected output type determines whether inputs become tuple/list elements, bundle fields, mapping entries, set members, temporal components, or JSON fields. Strict structural forms wait for every required component to become valid. A date or duration that its components put out of range raises.
 
 Python entry point: ``combine(*args, **kwargs)`` (explicit helper).
 
@@ -1570,7 +1570,7 @@ Accepted native overloads
 ``dispatch_``
 -------------
 
-``dispatch_`` — select a child graph from the active concrete Bundle leaf types of one or more ``TS[Bundle]`` arguments. The small native selector feeds the existing ``switch_`` runtime; branch arguments are checked-downcast to their declared case types inside the child graph. @note The selector retains O(C·A) type pointers for C cases and A dispatch arguments. Per-tick selection is O(C·A·H), where H is the maximum cost of walking the fixed Bundle parent graph, without allocation or registry lookup. The shared switch runtime reserves exactly two child payload regions, each sized and aligned for the largest branch (2·Bmax plus alignment); it never reserves one payload per case. Compiled branch descriptions remain part of the immutable graph definition. Registered Bundle descendants do not increase the plan size.
+``dispatch_`` — select a child graph from the active concrete Bundle leaf types of one or more ``TS[Bundle]`` arguments. The small native selector feeds the existing ``switch_`` runtime; branch arguments are checked-downcast to their declared case types inside the child graph. A case whose class is a sibling of the argument's own class takes part when a registered class derives from both. @note The selector retains O(C·A) type pointers for C cases and A dispatch arguments. Per-tick selection is O(C·A·H), where H is the maximum cost of walking the fixed Bundle parent graph, without allocation or registry lookup. The shared switch runtime reserves exactly two child payload regions, each sized and aligned for the largest branch (2·Bmax plus alignment); it never reserves one payload per case. Compiled branch descriptions remain part of the immutable graph definition. Registered Bundle descendants do not increase the plan size.
 
 Python entry point: ``dispatch_(overloaded, *args, __on__=None, __output_type=None, **kwargs)`` (explicit helper).
 
@@ -1696,6 +1696,9 @@ are fixed when the graph is built.
 ``rhs`` : time-series; ``TS[int]``, ``TS[float]``
    Divisor.
 
+``divide_by_zero`` : scalar; ``DivideByZero``
+   Behaviour for a zero divisor: raise (the default) or suppress the tick. No other policy has a value for both results: with one, integers raise and floating-point values suppress the tick. Optional in overloads that show ``= ...``.
+
 Returns
 ~~~~~~~
 
@@ -1712,10 +1715,10 @@ Accepted native overloads
 
 .. code-block:: text
 
-   divmod_(lhs: TS[int], rhs: TS[int]) -> TSL[TS[int], 2]
-   divmod_(lhs: TS[float], rhs: TS[float]) -> TSL[TS[float], 2]
-   divmod_(lhs: TS[int], rhs: TS[float]) -> TSL[TS[float], 2]
-   divmod_(lhs: TS[float], rhs: TS[int]) -> TSL[TS[float], 2]
+   divmod_(lhs: TS[int], rhs: TS[int], divide_by_zero: DivideByZero = ...) -> TSL[TS[int], 2]
+   divmod_(lhs: TS[float], rhs: TS[float], divide_by_zero: DivideByZero = ...) -> TSL[TS[float], 2]
+   divmod_(lhs: TS[int], rhs: TS[float], divide_by_zero: DivideByZero = ...) -> TSL[TS[float], 2]
+   divmod_(lhs: TS[float], rhs: TS[int], divide_by_zero: DivideByZero = ...) -> TSL[TS[float], 2]
 
 .. _python-operator-downcast_:
 
@@ -4395,7 +4398,7 @@ Accepted native overloads
 ``merge``
 ---------
 
-Forward the first input modified in each evaluation cycle. Input order is the tie-breaker when several streams tick together. For keyed dictionaries, distinct keys from all ticking inputs are combined; the leftmost input wins a same-key conflict. Bundles select per field and fixed lists per position in the same way. Sets publish the union of the inputs instead: a member leaves when no input holds it, and the set is empty, not invalid, when the last valid input goes away. To switch between sets, select one with ``switch_`` or ``if_then_else``. When a source disappears without another valid source ticking, select the most recently modified original source still valid, breaking ties by input order. An equal fallback value does not tick; explicit equal writes do.
+Forward the first input modified in each evaluation cycle. Input order is the tie-breaker when several streams tick together. For keyed dictionaries, distinct keys from all ticking inputs are combined; the leftmost input wins a same-key conflict. Bundles select per field and fixed lists per position in the same way. Sets publish the union of the inputs instead: a member leaves when no input holds it, and the set is empty, not invalid, when the last valid input goes away. To switch between sets, select one with ``switch_`` or ``if_then_else``. When a source disappears without another valid source ticking, select the most recently modified original source still valid, breaking ties by input order. An equal fallback value does not tick; explicit equal writes do. A checkpoint records when each source last changed, so the choice is the same after a restart.
 
 Python exposure: lazy native operator proxy.
 
@@ -8220,7 +8223,7 @@ are fixed when the graph is built.
    Maximum tick count or elapsed horizon. Wiring rejects a negative period.
 
 ``min_window_period`` : scalar; ``int``, ``timedelta``
-   Optional minimum population before output becomes valid. Optional in overloads that show ``= ...``.
+   Minimum tick count or elapsed span before output becomes valid. Omission waits for the full period; an explicit zero is ready on the first tick. Optional in overloads that show ``= ...``.
 
 Returns
 ~~~~~~~

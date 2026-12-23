@@ -258,6 +258,12 @@ namespace hgraph
             const ValueTypeMetaData *base,
             bool include_base = true,
             bool include_abstract = false) const;
+        /**
+         * Whether one value can be both ``lhs`` and ``rhs``: one of the two
+         * derives from the other, or a registered concrete Bundle derives from
+         * both. Reads every registered Bundle, so it is for wiring only.
+         */
+        [[nodiscard]] bool bundles_share_leaf(const ValueTypeMetaData *lhs, const ValueTypeMetaData *rhs) const;
         /** Snapshot all currently registered named Bundles in registration order. */
         [[nodiscard]] std::vector<const ValueTypeMetaData *> named_bundles() const;
         /** Current hierarchy generation; incremented whenever a bundle edge or abstract flag is added. */

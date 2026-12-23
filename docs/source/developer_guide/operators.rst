@@ -251,7 +251,12 @@ A scalar **variable** parameter binds to the argument's own schema. A scalar
 schema, and the chosen candidate writes the converted ``Value`` into the scalar
 bundle. This mirrors the ordinary ``wire<>`` scalar path: standard numeric
 arguments can be supplied as narrower explicit C++ types and are coerced into the
-implementation's declared scalar type.
+implementation's declared scalar type. No conversion may lose the value: an
+integer parameter accepts no floating-point argument, whatever its value, and no
+integer outside its range. Such an argument is an ordinary candidate mismatch, so
+another overload can still take it; ``step(ts, 2.9)`` and ``step(ts, 2.0)`` are
+both refused at wiring (hgraph#2442). An integer still converts to a
+floating-point parameter and a ``bool`` to a numeric one.
 
 When a candidate expects a time-series input and the call supplies a scalar value,
 the matcher tries the Python-style auto-const rule: the scalar value must match the
@@ -273,8 +278,8 @@ base schema after overload selection. Inheritance distance ranks an exact or
 nearer overload ahead of a wider base. Unrelated Python classes remain
 incompatible. Existing structural current-value compatibility, including
 declared bundle inheritance, is also preserved. Scalar (configuration)
-parameters are unaffected and keep the standard numeric conversions of the
-ordinary ``wire<>`` scalar path.
+parameters are unaffected and keep the numeric conversions of the ordinary
+``wire<>`` scalar path described above.
 
 Pattern matching refuses, as an ordinary candidate mismatch, every scalar shape
 the selected candidate could not wire as a const (hgraph#2224): a ``TSWAny``
@@ -985,7 +990,12 @@ under ``include/hgraph/lib/std/operators/``, grouped by family and pulled togeth
   registered numerical transforms, statistical estimators, rolling means,
   resampling, and shaped-array analytics;
 - ``control.h`` — ``merge`` / ``race`` / ``all_`` / ``any_`` / ``if_`` / ``if_then_else`` /
-  ``if_cmp`` / ``route_by_index`` / ``if_true``;
+  ``if_cmp`` / ``route_by_index`` / ``if_true``. When its source loses its value,
+  ``merge`` falls back to the valid source that changed last. A checkpoint of
+  ``merge`` records when each source changed, because a restored input that was
+  re-pointed does not report it (hgraph#2550). After a checkpoint without that
+  record, such as one of 0.9.39, the times are those the restored inputs report,
+  until each source changes again;
 - ``temporal.h`` — date components (``year`` / ``month_of_year`` / …) and time-series
   introspection (``valid`` / ``modified`` / ``last_modified_time`` / …);
 - ``io.h`` — sinks and record/replay (``debug_print`` / ``null_sink`` / ``print_`` /

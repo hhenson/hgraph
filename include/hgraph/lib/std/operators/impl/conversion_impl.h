@@ -30,6 +30,8 @@
 
 #include <arrow/array.h>
 
+#include <hgraph/types/temporal.h>
+
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -545,12 +547,21 @@ namespace hgraph::stdlib
         Dispatch selects the branch from the same active type before this node
         runs. The check remains here so ``downcast_`` is also safe when wired
         directly: a mismatched runtime leaf fails instead of interpreting the
-        base union's storage as the requested derived Bundle. */
+        base union's storage as the requested derived Bundle. The target may be
+        a sibling of the input type where some registered Bundle is both
+        (hgraph#2367). */
     struct downcast_bundle_impl
     {
         static constexpr auto name = "downcast_bundle";
 
         static bool requires_(const ResolutionMap &resolution, OperatorCallContext context)
+        {
+            return converts(resolution, context, &TypeRegistry::bundles_share_leaf);
+        }
+
+        /** Whether both ends are named Bundles and ``related`` holds for them. */
+        static bool converts(const ResolutionMap &resolution, OperatorCallContext context,
+                             bool (TypeRegistry::*related)(const ValueTypeMetaData *, const ValueTypeMetaData *) const)
         {
             const auto *out = output_schema(resolution);
             const auto *in = value_schema_without_storage(ts_value_schema_at(context, 0));
@@ -559,7 +570,7 @@ namespace hgraph::stdlib
                                      : nullptr;
             return out != nullptr && output_matches<AnyTS>(resolution) && in != nullptr &&
                    target != nullptr && in->is_named_bundle() && target->is_named_bundle() &&
-                   TypeRegistry::instance().value_is_a(target, in);
+                   (TypeRegistry::instance().*related)(target, in);
         }
 
         static void eval(In<"ts", TsVar<"S">> ts, State<convert_detail::BundleLeafCheckState> cache,
@@ -598,7 +609,7 @@ namespace hgraph::stdlib
         static bool requires_(const ResolutionMap &resolution, OperatorCallContext context)
         {
             return time_series_schema_at(context, 0) != output_schema(resolution) &&
-                   downcast_bundle_impl::requires_(resolution, context);
+                   downcast_bundle_impl::converts(resolution, context, &TypeRegistry::value_is_a);
         }
     };
 
@@ -1580,7 +1591,9 @@ namespace hgraph::stdlib
     /** combine[TS[timedelta]](weeks=, days=, ..., microseconds=): every
         component optional (the py bridge fills absent ones with const 0).
         STRICT is the default validity (all supplied inputs valid); the
-        lenient variant treats not-yet-valid components as zero. */
+        lenient variant treats not-yet-valid components as zero. Raises where
+        the components, added in the order weeks to microseconds, leave the
+        range of 64-bit microseconds (hgraph#2494). */
     template <bool Strict>
     struct combine_timedelta_impl_base
     {
@@ -1597,12 +1610,18 @@ namespace hgraph::stdlib
                             const auto &seconds, const auto &milliseconds, const auto &microseconds,
                             Out<TS<TimeDelta>> &out)
         {
-            const Int total_days = value_or_zero(weeks) * 7 + value_or_zero(days);
-            const Int total_seconds =
-                (value_or_zero(hours) * 60 + value_or_zero(minutes)) * 60 + value_or_zero(seconds);
-            out.set(TimeDelta{((total_days * 86'400 + total_seconds) * 1'000 + value_or_zero(milliseconds)) *
-                                  1'000 +
-                              value_or_zero(microseconds)});
+            TimeDelta  total{};
+            const auto add = [&total](TimeDelta unit, Int count) {
+                total = checked_add(total, checked_multiply(unit, count));
+            };
+            add(std::chrono::weeks{1}, value_or_zero(weeks));
+            add(std::chrono::days{1}, value_or_zero(days));
+            add(std::chrono::hours{1}, value_or_zero(hours));
+            add(std::chrono::minutes{1}, value_or_zero(minutes));
+            add(std::chrono::seconds{1}, value_or_zero(seconds));
+            add(std::chrono::milliseconds{1}, value_or_zero(milliseconds));
+            add(std::chrono::microseconds{1}, value_or_zero(microseconds));
+            out.set(total);
         }
 
     };
@@ -3074,10 +3093,12 @@ namespace hgraph::stdlib
             }
             if (ts.modified() && ts.valid())
             {
+                // What ticked, and every key when the input was re-pointed: the
+                // cost of a tick is that of its changes (hgraph#2367).
                 const TSDInputView in_dict{ts.base().borrowed_ref()};
-                for (auto &&[k, child] : in_dict.items())
+                for (auto &&[k, child] : in_dict.modified_items())
                 {
-                    if (!child.modified() || !child.valid() || excluded(k)) { continue; }
+                    if (!child.valid() || excluded(k)) { continue; }
                     auto element = mutation.at(k);
                     if (!fresh && element.has_current_value() && element.value().equals(child.value()))
                     {
@@ -3442,7 +3463,7 @@ namespace hgraph::stdlib
                 if (index != 0) { text += ", "; }
                 text += fields.at(index).to_string();
             }
-            text += ")";
+            text += fields.size() == 1 ? ",)" : ")";
             out.set(Str{std::move(text)});
         }
     };

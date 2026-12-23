@@ -204,7 +204,7 @@ namespace hgraph::stdlib
         evict entries older than the requested horizon.
         @param ts Values to retain.
         @param period Maximum tick count or elapsed horizon. Wiring rejects a negative period.
-        @param min_window_period Optional minimum population before output becomes valid.
+        @param min_window_period Minimum tick count or elapsed span before output becomes valid. Omission waits for the full period; an explicit zero is ready on the first tick.
         @return A bundle containing the trailing values and corresponding timestamps.
         @par Python example
         @code{.py}

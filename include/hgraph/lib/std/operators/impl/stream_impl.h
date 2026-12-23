@@ -1814,6 +1814,12 @@ namespace hgraph::stdlib
             }
         }
 
+        /** ``min_window_period`` of a ``window`` call that does not give one: the
+            window then waits for the full period. Any given minimum is used as it
+            is, so zero is ready on the first tick (hgraph#2494). */
+        inline constexpr Int       omitted_window_minimum_ticks = std::numeric_limits<Int>::min();
+        inline constexpr TimeDelta omitted_window_minimum_span  = TimeDelta::min();
+
         /** Emit the {buffer, index} bundle for the queued (time, value) entries. */
         inline void emit_window_result(const TSOutputView &out, const WindowState &state)
         {
@@ -1867,9 +1873,10 @@ namespace hgraph::stdlib
             {
                 current.buffer.pop_front();
             }
-            const auto minimum = static_cast<std::size_t>(
-                min_window_period.value() > 0 ? min_window_period.value() : period.value());
-            if (current.buffer.size() >= minimum)
+            const Int minimum = min_window_period.value() == stream_impl_detail::omitted_window_minimum_ticks
+                                    ? period.value()
+                                    : min_window_period.value();
+            if (std::cmp_greater_equal(current.buffer.size(), minimum))
             {
                 stream_impl_detail::emit_window_result(static_cast<const TSOutputView &>(out), current);
             }
@@ -1877,7 +1884,7 @@ namespace hgraph::stdlib
 
         static auto defaults()
         {
-            return std::tuple{arg<"min_window_period">(Int{0})};
+            return std::tuple{arg<"min_window_period">(stream_impl_detail::omitted_window_minimum_ticks)};
         }
     };
 
@@ -1913,7 +1920,9 @@ namespace hgraph::stdlib
                 current.buffer.pop_front();
             }
             const TimeDelta minimum =
-                min_window_period.value() > TimeDelta{0} ? min_window_period.value() : period.value();
+                min_window_period.value() == stream_impl_detail::omitted_window_minimum_span
+                    ? period.value()
+                    : min_window_period.value();
             if (now - current.buffer.front().first >= minimum)
             {
                 stream_impl_detail::emit_window_result(static_cast<const TSOutputView &>(out), current);
@@ -1922,7 +1931,7 @@ namespace hgraph::stdlib
 
         static auto defaults()
         {
-            return std::tuple{arg<"min_window_period">(TimeDelta{0})};
+            return std::tuple{arg<"min_window_period">(stream_impl_detail::omitted_window_minimum_span)};
         }
     };
 

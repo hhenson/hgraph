@@ -359,8 +359,8 @@ def test_formatting_a_whole_tsd_does_not_name_a_dictionary_class(capsys):
 
     ``str_`` of the same TSD agrees -- it has its own overload on both sides.
     ``print_`` is pinned beside ``format_`` rather than assumed to follow it:
-    the two render through different engines (``format_bundle`` against
-    ``collect_format_values``) and have disagreed before (review).
+    the two now share one engine (``impl/format_string.h``) but have disagreed
+    before.
     """
 
     @graph

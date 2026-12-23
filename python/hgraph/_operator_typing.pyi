@@ -1542,6 +1542,9 @@ class _divmod__Operator(_Protocol):
     ``rhs`` : time-series; ``TS[int]``, ``TS[float]``
        Divisor.
 
+    ``divide_by_zero`` : scalar; ``DivideByZero``
+       Behaviour for a zero divisor: raise (the default) or suppress the tick. No other policy has a value for both results: with one, integers raise and floating-point values suppress the tick. Optional in overloads that show ``= ...``.
+
     Returns
     ~~~~~~~
 
@@ -1556,10 +1559,10 @@ class _divmod__Operator(_Protocol):
 
     Accepted native overloads:
 
-    - ``divmod_(lhs: TS[int], rhs: TS[int]) -> TSL[TS[int], 2]``
-    - ``divmod_(lhs: TS[float], rhs: TS[float]) -> TSL[TS[float], 2]``
-    - ``divmod_(lhs: TS[int], rhs: TS[float]) -> TSL[TS[float], 2]``
-    - ``divmod_(lhs: TS[float], rhs: TS[int]) -> TSL[TS[float], 2]``
+    - ``divmod_(lhs: TS[int], rhs: TS[int], divide_by_zero: DivideByZero = ...) -> TSL[TS[int], 2]``
+    - ``divmod_(lhs: TS[float], rhs: TS[float], divide_by_zero: DivideByZero = ...) -> TSL[TS[float], 2]``
+    - ``divmod_(lhs: TS[int], rhs: TS[float], divide_by_zero: DivideByZero = ...) -> TSL[TS[float], 2]``
+    - ``divmod_(lhs: TS[float], rhs: TS[int], divide_by_zero: DivideByZero = ...) -> TSL[TS[float], 2]``
 
     Time-series parameters accept wiring ports and compatible plain
     values that can be lifted to constant sources. Generic names use
@@ -1567,13 +1570,13 @@ class _divmod__Operator(_Protocol):
     ``SIZE``, ``OUT``, ``K`` and ``V``."""
 
     @_overload
-    def __call__(self, lhs: _WiringPort | int, rhs: _WiringPort | int) -> _WiringPort: ...
+    def __call__(self, lhs: _WiringPort | int, rhs: _WiringPort | int, divide_by_zero: _DivideByZero = ...) -> _WiringPort: ...
     @_overload
-    def __call__(self, lhs: _WiringPort | float, rhs: _WiringPort | float) -> _WiringPort: ...
+    def __call__(self, lhs: _WiringPort | float, rhs: _WiringPort | float, divide_by_zero: _DivideByZero = ...) -> _WiringPort: ...
     @_overload
-    def __call__(self, lhs: _WiringPort | int, rhs: _WiringPort | float) -> _WiringPort: ...
+    def __call__(self, lhs: _WiringPort | int, rhs: _WiringPort | float, divide_by_zero: _DivideByZero = ...) -> _WiringPort: ...
     @_overload
-    def __call__(self, lhs: _WiringPort | float, rhs: _WiringPort | int) -> _WiringPort: ...
+    def __call__(self, lhs: _WiringPort | float, rhs: _WiringPort | int, divide_by_zero: _DivideByZero = ...) -> _WiringPort: ...
     def __getitem__(self, item: _Any, /) -> _Self: ...
 
 divmod_: _divmod__Operator
@@ -4357,7 +4360,7 @@ class _mean_Operator(_Protocol):
 mean: _mean_Operator
 
 class _merge_Operator(_Protocol):
-    """Forward the first input modified in each evaluation cycle. Input order is the tie-breaker when several streams tick together. For keyed dictionaries, distinct keys from all ticking inputs are combined; the leftmost input wins a same-key conflict. Bundles select per field and fixed lists per position in the same way. Sets publish the union of the inputs instead: a member leaves when no input holds it, and the set is empty, not invalid, when the last valid input goes away. To switch between sets, select one with ``switch_`` or ``if_then_else``. When a source disappears without another valid source ticking, select the most recently modified original source still valid, breaking ties by input order. An equal fallback value does not tick; explicit equal writes do.
+    """Forward the first input modified in each evaluation cycle. Input order is the tie-breaker when several streams tick together. For keyed dictionaries, distinct keys from all ticking inputs are combined; the leftmost input wins a same-key conflict. Bundles select per field and fixed lists per position in the same way. Sets publish the union of the inputs instead: a member leaves when no input holds it, and the set is empty, not invalid, when the last valid input goes away. To switch between sets, select one with ``switch_`` or ``if_then_else``. When a source disappears without another valid source ticking, select the most recently modified original source still valid, breaking ties by input order. An equal fallback value does not tick; explicit equal writes do. A checkpoint records when each source last changed, so the choice is the same after a restart.
 
     Parameters
     ~~~~~~~~~~
@@ -8368,7 +8371,7 @@ class _window_Operator(_Protocol):
        Maximum tick count or elapsed horizon. Wiring rejects a negative period.
 
     ``min_window_period`` : scalar; ``int``, ``timedelta``
-       Optional minimum population before output becomes valid. Optional in overloads that show ``= ...``.
+       Minimum tick count or elapsed span before output becomes valid. Omission waits for the full period; an explicit zero is ready on the first tick. Optional in overloads that show ``= ...``.
 
     Returns
     ~~~~~~~

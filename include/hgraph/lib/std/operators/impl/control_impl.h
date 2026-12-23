@@ -18,6 +18,7 @@
 #include <hgraph/types/static_schema.h>
 #include <hgraph/types/time_series_reference.h>
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
@@ -37,6 +38,28 @@ namespace hgraph::stdlib
             std::size_t           winner{no_race_winner};
         };
 
+        /** For ``merge``: when each input had last changed as of the checkpoint
+            that this node restored, empty when it restored none. */
+        struct MergeSources
+        {
+            std::vector<DateTime> restored_times{};
+        };
+    }  // namespace control_impl_detail
+}  // namespace hgraph::stdlib
+
+namespace hgraph::static_schema_detail
+{
+    template <>
+    struct scalar_name<stdlib::control_impl_detail::MergeSources>
+    {
+        static constexpr std::string_view value{"stdlib.merge_sources"};
+    };
+}  // namespace hgraph::static_schema_detail
+
+namespace hgraph::stdlib
+{
+    namespace control_impl_detail
+    {
         inline void ensure_race_state_size(RaceState &state, std::size_t size)
         {
             if (state.first_valid_times.size() == size) { return; }
@@ -59,10 +82,23 @@ namespace hgraph::stdlib
 
         /** Select from original sources in O(N) time and O(1) auxiliary space.
             Folding binary merges loses source ages when an intermediate
-            fallback republishes an older value (issue #846). */
+            fallback republishes an older value (issue #846).
+
+            An input that is re-pointed changes then, and a restored input does
+            not report that time. So a checkpoint holds when each input last
+            changed, and the restored node takes the later of that and what the
+            input reports (hgraph#2550). An image without the record, such as
+            one of 0.9.41, restores with what the inputs report. */
         struct merge_list
         {
             static constexpr auto name = "merge_list";
+
+            static const NodeCheckpointOps &checkpoint_ops() noexcept
+            {
+                static const NodeCheckpointOps ops{
+                    .supported = true, .capture_impl = &capture, .restore_impl = &restore};
+                return ops;
+            }
 
             static void start(In<"tsl", TSL<TsVar<"S">, SIZE<"N">>, InputActivity::Passive,
                                  InputValidity::Unchecked> tsl)
@@ -90,8 +126,9 @@ namespace hgraph::stdlib
 
             static void eval(In<"tsl", TSL<TsVar<"S">, SIZE<"N">>, InputActivity::Passive,
                                 InputValidity::Unchecked> tsl,
-                             Out<TsVar<"S">> out)
+                             State<MergeSources> sources, Out<TsVar<"S">> out)
             {
+                const auto &restored = sources.ref().restored_times;
                 std::size_t selected = tsl.size();
                 DateTime latest = MIN_DT;
                 for (std::size_t index = 0; index < tsl.size(); ++index)
@@ -104,7 +141,7 @@ namespace hgraph::stdlib
                         out.apply(input.value());
                         return;
                     }
-                    const DateTime modified = input.base().last_modified_time();
+                    const DateTime modified = changed_at(input.base(), restored, index);
                     if (selected == tsl.size() || modified > latest)
                     {
                         selected = index;
@@ -117,6 +154,59 @@ namespace hgraph::stdlib
                     // an equal value must remain silent (issue #823).
                     apply_if_changed(out, tsl[selected].value());
                 }
+            }
+
+          private:
+            static constexpr Int image_version = 1;
+
+            [[nodiscard]] static DateTime changed_at(const TSInputView &input, const std::vector<DateTime> &restored,
+                                                     std::size_t index)
+            {
+                const DateTime reported = input.last_modified_time();
+                return restored.empty() ? reported : std::max(reported, restored[index]);
+            }
+
+            /** The version, then the time of each input, ``MIN_DT`` for one
+                without a value. */
+            static NodeCheckpointState capture(const NodeView &node, const CaptureGraphCheckpoint &)
+            {
+                const auto  inputs   = node.input(node.graph().evaluation_time()).indexed_child_at(0);
+                const auto &restored = node.state().checked_as<MergeSources>().restored_times;
+                ListBuilder fields{TypeRegistry::instance().scalar_type<Int>()};
+                fields.push_back(Int{image_version});
+                for (std::size_t index = 0; index < inputs.schema()->fixed_size(); ++index)
+                {
+                    const auto     input = inputs.indexed_child_at(index);
+                    const DateTime time  = input.valid() ? changed_at(input, restored, index) : MIN_DT;
+                    fields.push_back(static_cast<Int>(time.time_since_epoch().count()));
+                }
+                NodeCheckpointState image;
+                image.payload = fields.build();
+                return image;
+            }
+
+            static void restore(const NodeView &node, const NodeCheckpointState &image, DateTime start,
+                                const RestoreGraphCheckpoint &)
+            {
+                if (!image.payload.has_value()) { return; }
+                const auto fields = image.payload.view().as_list();
+                const auto size   = node.input(start).indexed_child_at(0).schema()->fixed_size();
+                if (fields.size() != size + 1 || fields.at(0).checked_as<Int>() != image_version)
+                {
+                    throw std::invalid_argument("component checkpoint: merge image is not one of its inputs");
+                }
+                MergeSources sources;
+                sources.restored_times.reserve(size);
+                for (std::size_t index = 0; index < size; ++index)
+                {
+                    const DateTime time{DateTime::duration{fields.at(index + 1).checked_as<Int>()}};
+                    if (time < MIN_DT || time >= start)
+                    {
+                        throw std::invalid_argument("component checkpoint: merge input time is outside the cut");
+                    }
+                    sources.restored_times.push_back(time);
+                }
+                State<MergeSources>{node.state()}.set(std::move(sources));
             }
         };
 

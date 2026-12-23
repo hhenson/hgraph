@@ -39,7 +39,7 @@ Accepted deviations (decision list, 2026-09-09)
 
 The differential parity campaign (``tools/parity``) reported 47 outstanding
 discrepancies against released hgraph 0.5.41. Each was decided individually on
-issue #810 as *accept*, *fix* or *discuss*. The twenty-nine accepted here are
+issue #810 as *accept*, *fix* or *discuss*. The thirty-two accepted here are
 permanent: released behaviour this runtime deliberately does not reproduce.
 Thirteen came from #810; ``if_`` over an already-empty TSD joined them on
 2026-09-15 under the same no-change ruling as ``index_of``, and issue #819's
@@ -62,6 +62,9 @@ issue #2350.
 What a format string refuses joined with the fix of issue #2291.
 ``rekey`` and unique ``flip`` with swapped or shifted targets joined
 with the fix of issue #2345.
+The end of a daily window that crosses midnight joined with the fix of issue
+#2296, and lists that declare different bundle types and the range of a
+combined duration with the fix of issue #2585.
 Every one of them is either bounded in
 ``tools/parity/known_divergences.json``, so the campaign exercises it and stops
 reporting it, or recorded below as out of the corpus's reach.
@@ -305,7 +308,18 @@ fingerprinted.
   is refused at wiring, where released hgraph fails when it ticks. With
   ``__strict__=False`` a missing value prints ``None`` even where its field has a
   spec, where Python raises. ``{!r}`` of a date or time writes the value, as a
-  container does above.
+  container does above. An ``IntEnum`` is formatted as its name: ``{}`` of member
+  ``A`` with value 1 gives ``A`` and ``{:>5}`` pads that text, where Python gives
+  the integer ``1`` for both. The integer types (``{:d}``, ``{:x}``) are refused
+  at wiring.
+- **``eq_`` and ``ne_`` over lists that declare different bundle types.** Lists
+  of the same declared type compare their elements as that type, also when an
+  element was assembled from an unnamed bundle or one with its fields in another
+  order (hgraph#2549). Two lists whose declared element types differ are
+  unequal, as two such bundles are.
+- **``combine[TS[timedelta]]`` past the range of a duration.** Released hgraph
+  holds up to 999,999,999 days; this runtime's durations are 64-bit microseconds
+  and end near 106,751,991 days. A component or a sum beyond that raises.
 - **The exact end of a daily ``evaluation_time_in_range`` window that crosses
   midnight.** For a window from 22:00 to 02:00, released hgraph answers ``LT``
   at 02:00 exactly, although a window within one day includes its end. This

@@ -782,6 +782,47 @@ TEST_CASE("dispatch_: C++ wiring rejects ambiguous multiple inheritance")
         Catch::Matchers::ContainsSubstring("Ambiguous dispatch"));
 }
 
+namespace
+{
+    /** Dispatches a value whose port was narrowed to ``Left``. */
+    template <bool WithLeft>
+    struct DispatchFromLeft
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Animal>> animal)
+        {
+            using namespace hgraph;
+            const auto types = register_dispatch_types();
+            std::vector<stdlib::DispatchCase> cases;
+            if constexpr (WithLeft) { cases.push_back(stdlib::dispatch_case(types.left, fn<LeftBranch>())); }
+            cases.push_back(stdlib::dispatch_case(types.right, fn<RightBranch>()));
+            const auto left = stdlib::higher_order_impl_detail::wire_checked_downcast(
+                w, animal.erased(), TypeRegistry::instance().ts(types.left));
+            return wire<stdlib::dispatch_>(w, stdlib::DispatchCases{.cases = std::move(cases),
+                                                                    .default_branch = fn<DefaultBranch>()},
+                                           Port<void>{w, left})
+                .template as<TS<Str>>();
+        }
+    };
+}  // namespace
+
+TEST_CASE("dispatch_: a case of a sibling class serves a value that is both")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const auto types = register_dispatch_types();
+    const auto both  = both_value(types, 1);
+
+    auto &registry = TypeRegistry::instance();
+    CHECK(registry.bundles_share_leaf(types.left, types.right));
+    CHECK_FALSE(registry.bundles_share_leaf(types.left, types.cat));
+
+    // The port is a Left and the case a Right, neither of which is the other.
+    CHECK_OUTPUT(testing::eval_node<DispatchFromLeft<false>>(testing::values<Value>(both)),
+                 testing::values<Str>(Str{"right"}));
+    REQUIRE_THROWS_WITH(testing::eval_node<DispatchFromLeft<true>>(testing::values<Value>(both)),
+                        Catch::Matchers::ContainsSubstring("Ambiguous dispatch"));
+}
+
 TEST_CASE("dispatch_: a later exact case dominates incomparable parent cases")
 {
     using namespace hgraph;

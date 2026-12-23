@@ -7738,3 +7738,187 @@ TEST_CASE("std operators: a dictionary difference gives back the keys only the o
                                dict_delta<Int, TS<Int>>({{1, 10}, {2, 20}}), dict_delta<Int, TS<Int>>({{4, 41}}),
                                dict_delta<Int, TS<Int>>({}, {2, 3})));
 }
+
+namespace window_minimum
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+
+    template <typename Period, bool Zero>
+    struct WindowSizes
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> ts)
+        {
+            Period period{};
+            if constexpr (std::is_same_v<Period, Int>) { period = 3; }
+            else { period = 3 * MIN_TD; }
+            const auto window = [&] {
+                if constexpr (Zero) { return wire<stdlib::window>(w, ts, period, Period{}); }
+                else { return wire<stdlib::window>(w, ts, period); }
+            }();
+            auto buffer = wire<stdlib::getattr_>(w, window, Str{"buffer"});
+            return wire<stdlib::len_>(w, buffer).template as<TS<Int>>();
+        }
+    };
+}  // namespace window_minimum
+
+TEST_CASE("std operators: window waits for the full period only when no minimum is given")
+{
+    using namespace window_minimum;
+    stdlib::register_standard_operators();
+    // The results of released hgraph 0.5.41 (hgraph#2494).
+    const auto ts = values<Int>(1, 2, 3, 4, 5);
+    CHECK_OUTPUT((eval_node<WindowSizes<Int, true>>(ts)), values<Int>(1, 2, 3, 3, 3));
+    CHECK_OUTPUT((eval_node<WindowSizes<Int, false>>(ts)), values<Int>(none, none, 3, 3, 3));
+    CHECK_OUTPUT((eval_node<WindowSizes<TimeDelta, true>>(ts)), values<Int>(1, 2, 3, 4, 4));
+    CHECK_OUTPUT((eval_node<WindowSizes<TimeDelta, false>>(ts)), values<Int>(none, none, none, 4, 4));
+}
+
+namespace divmod_policy
+{
+    using namespace hgraph;
+
+    template <typename T, stdlib::DivideByZero Policy>
+    struct Quotient
+    {
+        static Port<TS<T>> compose(Wiring &w, Port<TS<T>> lhs, Port<TS<T>> rhs)
+        {
+            auto parts = wire<stdlib::divmod_>(w, lhs, rhs, arg<"divide_by_zero">(Policy));
+            return tsl_element(parts.template as<TSL<TS<T>, 2>>(), 0);
+        }
+    };
+}  // namespace divmod_policy
+
+TEST_CASE("std operators: divmod_ takes a divide_by_zero policy")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using divmod_policy::Quotient;
+    using stdlib::DivideByZero;
+    stdlib::register_standard_operators();
+    // As released hgraph 0.5.41 (hgraph#2494).
+    const auto ints  = [] { return std::pair{values<Int>(1, 7), values<Int>(0, 2)}; }();
+    const auto reals = [] { return std::pair{values<Float>(1.0, 7.0), values<Float>(0.0, 2.0)}; }();
+    CHECK_OUTPUT((eval_node<Quotient<Int, DivideByZero::NoTick>>(ints.first, ints.second)), values<Int>(none, 3));
+    CHECK_THROWS((eval_node<Quotient<Int, DivideByZero::Error>>(ints.first, ints.second)));
+    CHECK_THROWS((eval_node<Quotient<Int, DivideByZero::Zero>>(ints.first, ints.second)));
+    CHECK_OUTPUT((eval_node<Quotient<Float, DivideByZero::NoTick>>(reals.first, reals.second)),
+                 values<Float>(none, 3.0));
+    CHECK_OUTPUT((eval_node<Quotient<Float, DivideByZero::Zero>>(reals.first, reals.second)),
+                 values<Float>(none, 3.0));
+    CHECK_THROWS((eval_node<Quotient<Float, DivideByZero::Error>>(reals.first, reals.second)));
+}
+
+TEST_CASE("std operators: combine to a duration raises when the duration does not fit")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+
+    struct Days
+    {
+        static Port<TS<TimeDelta>> compose(Wiring &w, Port<TS<Int>> days, Port<TS<Int>> seconds)
+        {
+            const auto zero = wire<stdlib::const_, TS<Int>>(w, Int{0});
+            return wire<stdlib::combine, TS<TimeDelta>>(
+                w, arg<"weeks">(zero), arg<"days">(days), arg<"hours">(zero), arg<"minutes">(zero),
+                arg<"seconds">(seconds), arg<"milliseconds">(zero), arg<"microseconds">(zero));
+        }
+    };
+    CHECK_OUTPUT(eval_node<Days>(values<Int>(1, -1), values<Int>(1, 1)),
+                 values<TimeDelta>(std::chrono::seconds{86'401}, std::chrono::seconds{-86'399}));
+    CHECK_OUTPUT(eval_node<Days>(values<Int>(106'751'991), values<Int>(0)),
+                 values<TimeDelta>(std::chrono::days{106'751'991}));
+    CHECK_THROWS(eval_node<Days>(values<Int>(200'000'000), values<Int>(0)));
+    CHECK_THROWS(eval_node<Days>(values<Int>(-200'000'000), values<Int>(0)));
+    CHECK_THROWS(eval_node<Days>(values<Int>(106'751'991), values<Int>(86'400)));
+}
+
+TEST_CASE("std operators: str_ of a one-element list has Python's trailing comma")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+
+    struct One
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> ts)
+        {
+            return wire<stdlib::str_, TS<Str>>(w, stdlib::to_tsl<TSL<TS<Int>, 1>>(w, ts));
+        }
+    };
+    struct Two
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> ts)
+        {
+            return wire<stdlib::str_, TS<Str>>(w, stdlib::to_tsl<TSL<TS<Int>, 2>>(w, ts, ts));
+        }
+    };
+    CHECK_OUTPUT(eval_node<One>(values<Int>(3)), values<Str>(Str{"(3,)"}));
+    CHECK_OUTPUT(eval_node<Two>(values<Int>(3)), values<Str>(Str{"(3, 3)"}));
+}
+
+TEST_CASE("std operators: an integer argument takes no float and no integer outside its range")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+
+    const auto ts = values<Int>(1, 2, 3, 4, 5);
+    CHECK_OUTPUT(eval_node<stdlib::step>(ts, Int{2}), values<Int>(1, none, 3, none, 5));
+    CHECK_OUTPUT(eval_node<stdlib::step>(ts, std::int8_t{2}), values<Int>(1, none, 3, none, 5));
+    // The type decides, not the value (hgraph#2442).
+    for (const Float given : {2.9, -2.9, 2.0, -0.0, 1e300, std::numeric_limits<Float>::infinity(),
+                              -std::numeric_limits<Float>::infinity(), std::numeric_limits<Float>::quiet_NaN()})
+    {
+        CAPTURE(given);
+        CHECK_THROWS(eval_node<stdlib::step>(ts, given));
+    }
+    CHECK_THROWS(eval_node<stdlib::step>(ts, std::numeric_limits<std::uint64_t>::max()));
+}
+
+namespace declared_list
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+
+    using Named   = TSB<"tests.declared_list::Named", Field<"x", TS<Int>>>;
+    using Unnamed = UnNamedTSB<Field<"x", TS<Int>>>;
+
+    template <typename S>
+    struct MakeBundle
+    {
+        static void eval(In<"ts", TS<Int>> ts, Out<S> out)
+        {
+            auto field = out.base().indexed_child_at(0);
+            static_cast<void>(field.begin_mutation(out.evaluation_time()).move_value_from(Value{ts.value()}));
+        }
+    };
+
+    template <typename Operator>
+    struct ComparedLists
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> lhs, Port<TS<Int>> rhs)
+        {
+            // The list declares the named bundle, its element is an unnamed one.
+            const auto *declared = TypeRegistry::instance().tsl(schema_descriptor<Named>::ts_meta(), 1);
+            const auto  list     = [&](WiringPortRef element) {
+                return Port<void>{w, WiringPortRef::structural_source(declared, {std::move(element)})};
+            };
+            return wire<Operator>(w, list(wire<MakeBundle<Unnamed>>(w, lhs).erased()),
+                                  list(wire<MakeBundle<Named>>(w, rhs).erased()))
+                .template as<TS<Bool>>();
+        }
+    };
+}  // namespace declared_list
+
+TEST_CASE("std operators: eq_ compares the elements of a list as the type the list declares")
+{
+    using namespace declared_list;
+    stdlib::register_standard_operators();
+    // hgraph#2549: this was always False.
+    CHECK_OUTPUT(eval_node<ComparedLists<stdlib::eq_>>(values<Int>(1, 2, none), values<Int>(1, none, 2)),
+                 values<Bool>(true, false, true));
+    CHECK_OUTPUT(eval_node<ComparedLists<stdlib::ne_>>(values<Int>(1, 2, none), values<Int>(1, none, 2)),
+                 values<Bool>(false, true, false));
+}

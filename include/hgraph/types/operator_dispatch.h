@@ -830,13 +830,16 @@ namespace hgraph
             static_cast<TTarget>(source);
         };
 
+        /** Leaves ``out`` empty, so that the candidate does not match, where
+            ``scalar_argument_accepted`` refuses the value. */
         template <typename TTarget, typename TSource>
         void try_coerce_standard_scalar_from(const Value &source, std::optional<Value> &out)
         {
             if (out.has_value()) { return; }
             if constexpr (scalar_static_castable<TTarget, TSource>)
             {
-                if (const auto *value = source.try_as<TSource>())
+                if (const auto *value = source.try_as<TSource>();
+                    value != nullptr && graph_wiring_detail::scalar_argument_accepted<TTarget>(*value))
                 {
                     out = Value{static_cast<TTarget>(*value)};
                 }

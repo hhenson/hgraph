@@ -43,6 +43,8 @@ namespace hgraph::stdlib
         When a source disappears without another valid source ticking, select the
         most recently modified original source still valid, breaking ties by input
         order. An equal fallback value does not tick; explicit equal writes do.
+        A checkpoint records when each source last changed, so the choice is the
+        same after a restart.
         @param tsl Ordered input streams.
         @param disjoint When true, selects the faster TSD path and promises that input
                         dictionaries have no overlapping keys.

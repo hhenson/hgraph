@@ -266,6 +266,8 @@ namespace hgraph::stdlib
      * leaf types of one or more ``TS[Bundle]`` arguments. The small native
      * selector feeds the existing ``switch_`` runtime; branch arguments are
      * checked-downcast to their declared case types inside the child graph.
+     * A case whose class is a sibling of the argument's own class takes part
+     * when a registered class derives from both.
      * @param overloaded Operator or dispatch function whose registered implementations form the cases.
      * @param ts Runtime values whose concrete types select the implementation.
      * @param kwargs Named runtime values forwarded to the implementation.

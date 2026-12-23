@@ -9,12 +9,14 @@
 #include <hgraph/lib/std/operators/conversion.h>
 #include <hgraph/lib/std/operators/higher_order.h>
 #include <hgraph/lib/std/operators/json.h>
+#include <hgraph/lib/std/operators/impl/tsb_equality_impl.h>
 #include <hgraph/lib/std/operators/impl/tsb_itemwise_impl.h>
 #include <hgraph/lib/std/operators/impl/tsl_itemwise_impl.h>
 #include <hgraph/lib/std/operators/logical.h>
 #include <hgraph/types/operator_dispatch.h>
 #include <hgraph/types/lift.h>
 #include <hgraph/types/subgraph_wiring.h>
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <string_view>
@@ -95,6 +97,30 @@ namespace hgraph::stdlib
                 .output.template as<TS<Bool>>();
         }
 
+        /** Whether ``list``, or a list inside it, was assembled from an element
+            of another type than it declares, such as an unnamed bundle. */
+        [[nodiscard]] inline bool has_undeclared_element(const WiringPortRef &list)
+        {
+            const auto *schema = time_series_schema(list);
+            if (!list.is_structural_source() || schema == nullptr || schema->kind != TSTypeKind::TSL) { return false; }
+            const auto *declared = TypeRegistry::instance().value_element_ts(schema);
+            return std::ranges::any_of(list.structural_children(), [&](const WiringPortRef &element) {
+                return time_series_schema(element) != declared || has_undeclared_element(element);
+            });
+        }
+
+        /** Two lists of one type compared in one node. Binding a list whole gives
+            its elements the type it declares, as for the fields of a bundle. */
+        struct eq_declared_tsl : tsb_equality_detail::eq_tsb
+        {
+            static constexpr auto name = "eq_declared_tsl";
+
+            static bool requires_(const ResolutionMap &, OperatorCallContext) { return true; }
+        };
+
+        /** One ``eq_`` per element pair, which also compares lists of two types,
+            each element as the port it came from. Two lists of one type compare
+            their elements as that type (hgraph#2549). */
         struct eq_tsl
         {
             static constexpr auto name = "eq_tsl";
@@ -109,6 +135,11 @@ namespace hgraph::stdlib
                                           NamedPort<"rhs", TSL<TsVar<"R">, SIZE<"N">>> rhs)
             {
                 const TSValueTypeMetaData *schema = time_series_schema(lhs.erased());
+                if ((has_undeclared_element(lhs.erased()) || has_undeclared_element(rhs.erased())) &&
+                    schema == time_series_schema(rhs.erased()))
+                {
+                    return wire<eq_declared_tsl>(w, lhs, rhs).template as<TS<Bool>>();
+                }
                 const WiringPortRef pairs = wire<map_>(w, fn<eq_>(), lhs, rhs).erased();
                 std::vector<WiringArg> equalities;
                 equalities.reserve(schema->fixed_size());

@@ -147,6 +147,9 @@ namespace hgraph::stdlib
     /** Compute floor quotient and remainder together.
         @param lhs Dividend.
         @param rhs Divisor.
+        @param divide_by_zero Behaviour for a zero divisor: raise (the default) or suppress
+                              the tick. No other policy has a value for both results: with
+                              one, integers raise and floating-point values suppress the tick.
         @return A two-element time-series list containing quotient then remainder.
         @par Python example
         @code{.py}
