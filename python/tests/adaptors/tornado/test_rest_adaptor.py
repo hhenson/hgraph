@@ -324,7 +324,12 @@ def test_http_error_response_never_stops_the_graph(
             b'{"id": 1, "value": {"a": 1, "b": "b"}}',
             b'{"id": "1", "value": {"a": "z", "b": "b"}}',
             b'{"id": "\\ud800", "value": {"a": 1, "b": "b"}}',
+            # An object, but as the text of a JSON string.
+            json.dumps('{"id": "1", "value": {"a": 1, "b": "b"}}').encode(),
             b"[" * 100_000)),
+        *((_convert_to_read_response, body) for body in (
+            b"{}", b'{"id": "1"}', b'{"value": {"a": 1, "b": "b"}}',
+            b'{"id": "1", "value": null}')),
     ],
     ids=lambda value: _converter_id(value) if callable(value) else repr(value[:44]),
 )
@@ -332,6 +337,24 @@ def test_http_success_response_with_an_invalid_body_is_an_error(converter, body)
     (result,) = hg.eval_node(converter, [HttpResponse(status_code=200, body=body)])
     assert (result.status, result.reason) == (
         RestResultEnum.BAD_REQUEST, "Invalid response body")
+
+
+def test_an_incomplete_read_response_does_not_affect_the_next():
+    good = b'{"id": "1", "value": {"a": 1, "b": "b"}}'
+    results = hg.eval_node(_convert_to_read_response, [
+        HttpResponse(status_code=200, body=body) for body in (b'{"id": "x"}', good)])
+    assert [result.status for result in results] == [
+        RestResultEnum.BAD_REQUEST, RestResultEnum.OK]
+    assert results[1].value == MyCS(a=1, b="b")
+
+
+@pytest.mark.parametrize("converter, status_code", [
+    (_convert_to_create_response, 201), (_convert_to_update_response, 200)])
+def test_a_write_response_without_the_value_is_still_a_success(converter, status_code):
+    (result,) = hg.eval_node(
+        converter, [HttpResponse(status_code=status_code, body=b'{"id": "1"}')])
+    assert (result.status, result.id, result.value) == (
+        RestResultEnum(status_code), "1", None)
 
 
 def test_http_response_with_an_unlisted_success_code_is_a_success():

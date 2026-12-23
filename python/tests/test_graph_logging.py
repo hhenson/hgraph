@@ -5,8 +5,10 @@ nothing below WARNING, so a missing handler makes it a silent no-op rather than
 a failure. Released hgraph attaches a stdout handler from its own
 ``GraphConfiguration`` default, which is what these tests pin.
 """
+import gc
 import logging
 import sys
+import weakref
 
 import pytest
 from frozendict import frozendict
@@ -233,3 +235,58 @@ def test_a_recursion_error_in_a_log_argument_still_fails_the_run(caplog):
 
     with caplog.at_level(logging.INFO, logger="hgraph"), pytest.raises(Exception, match="deep"):
         _log_then_return("%s", Deep())
+
+
+class _TextOnTheSecondCall:
+    def __init__(self):
+        self.calls = 0
+
+    def __str__(self):
+        self.calls += 1
+        if self.calls == 1:
+            raise ValueError("first call")
+        return "ok"
+
+    def __repr__(self):
+        return "operand"
+
+
+@pytest.mark.parametrize("raise_exceptions", [True, False])
+def test_a_bad_log_argument_is_formatted_once(caplog, capsys, monkeypatch, raise_exceptions):
+    """The report repeats the first error, not the formatting (#2502)."""
+    monkeypatch.setattr(logging, "raiseExceptions", raise_exceptions)
+    operand = _TextOnTheSecondCall()
+
+    @hg.compute_node
+    def noisy(ts: hg.TS[int], logger: hg.LOGGER = None) -> hg.TS[int]:
+        logger.info("%s", operand)
+        return ts.value
+
+    with caplog.at_level(logging.INFO, logger="hgraph"):
+        assert eval_node(noisy, [1]) == [1]
+
+    assert operand.calls == 1
+    report = capsys.readouterr().err
+    assert report.count("ValueError: first call") == int(raise_exceptions)
+    assert "ok" not in report.split()
+
+
+def test_a_reported_log_error_is_not_kept(capsys):
+    class Failing:
+        def __str__(self):
+            raise ValueError("no text")
+
+    operand = Failing()
+    kept = weakref.ref(operand)
+
+    @hg.compute_node
+    def noisy(ts: hg.TS[int], logger: hg.LOGGER = None) -> hg.TS[int]:
+        nonlocal operand
+        logger.error("%s", operand)
+        operand = None
+        return ts.value
+
+    assert eval_node(noisy, [1]) == [1]
+    assert "ValueError: no text" in capsys.readouterr().err
+    gc.collect()
+    assert kept() is None

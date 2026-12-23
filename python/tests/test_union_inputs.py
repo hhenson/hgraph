@@ -8,9 +8,9 @@ from typing import Optional, Union
 
 import pytest
 
-from hgraph import (CompoundScalar, IncorrectTypeBinding, KEYABLE_SCALAR, REF,
+from hgraph import (AUTO_RESOLVE, SCALAR, CompoundScalar, IncorrectTypeBinding, KEYABLE_SCALAR, REF,
                     TIME_SERIES_TYPE, TS, TSD, TSS, TSW, WindowSize,
-                    compute_node, graph, map_, operator, sink_node, switch_,
+                    compute_node, const, graph, map_, operator, sink_node, switch_,
                     to_window)
 from hgraph.test import eval_node
 
@@ -251,3 +251,60 @@ def test_scalar_union_stays_a_scalar_parameter():
         return n(t, "z")
 
     assert eval_node(g, [1]) == ["1z"]
+
+
+@pytest.mark.parametrize("given, value", [(TS[int], 1), (TSS[int], {1})])
+def test_auto_resolve_reads_the_union_member_a_graph_input_takes(given, value):
+    """The type argument comes from the member that matched (#2502)."""
+    @graph
+    def name(x: TS[SCALAR] | TSS[SCALAR], tp: type[SCALAR] = AUTO_RESOLVE) -> TS[str]:
+        return const(tp.__name__)
+
+    @graph
+    def direct(x: given) -> TS[str]:
+        return name(x)
+
+    @graph
+    def by_reference(d: TSD[str, given]) -> TS[str]:
+        return name(d["a"])
+
+    assert eval_node(direct, [value]) == ["int"]
+    assert eval_node(by_reference, [{"a": value}]) == ["int"]
+
+
+def test_auto_resolve_reads_a_reference_member_of_a_graph_union():
+    @graph
+    def name(x: REF[TS[SCALAR]] | TSS[SCALAR], tp: type[SCALAR] = AUTO_RESOLVE) -> TS[str]:
+        return const(tp.__name__)
+
+    @graph
+    def g(x: TS[int]) -> TS[str]:
+        return name(x)
+
+    assert eval_node(g, [1]) == ["int"]
+
+
+def test_auto_resolve_binds_a_variable_beside_an_object():
+    """``object`` takes the ``str``, and ``K`` is still found (#2502)."""
+    @graph
+    def name(x: TS[tuple[object, SCALAR]], tp: type[SCALAR] = AUTO_RESOLVE) -> TS[str]:
+        return const(tp.__name__)
+
+    @graph
+    def g(x: TS[tuple[str, int]]) -> TS[str]:
+        return name(x)
+
+    assert eval_node(g, [("a", 1)]) == ["int"]
+
+
+def test_auto_resolve_does_not_accept_a_port_no_union_member_takes():
+    @graph
+    def name(x: TS[SCALAR] | TSS[SCALAR], tp: type[SCALAR] = AUTO_RESOLVE) -> TS[str]:
+        return const(tp.__name__)
+
+    @graph
+    def g(x: TSD[str, TS[int]]) -> TS[str]:
+        return name(x)
+
+    with pytest.raises(Exception, match="could not resolve 'tp'|expects one of"):
+        eval_node(g, [{"a": 1}])

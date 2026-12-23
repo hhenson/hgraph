@@ -1147,7 +1147,12 @@ namespace hgraph::stdlib
                 {
                     json_fragment::fail(cursor, "expected an added/removed array");
                 }
-                parse_members(plan, cursor, part != "added", parsed.changes);
+                // Any other name is a mistake, not a removal (#2502).
+                if (part != "added" && part != "removed")
+                {
+                    json_fragment::fail(cursor, "expected \"added\" or \"removed\" in a set delta");
+                }
+                parse_members(plan, cursor, part == "removed", parsed.changes);
                 if (json_fragment::consume(cursor, ',')) { continue; }
                 if (json_fragment::consume(cursor, '}')) { return parsed; }
                 json_fragment::fail(cursor, "expected ',' or '}' in a set delta");

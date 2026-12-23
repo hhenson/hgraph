@@ -334,7 +334,8 @@ components:
   spdlog logger, exactly like native ``log_``, trace and runner messages.
   A call whose arguments do not fit its message is handled as ``logging``
   does: the error goes to ``sys.stderr`` (unless ``logging.raiseExceptions``
-  is off), the record is dropped and the node goes on. A
+  is off), the record is dropped and the node goes on. The report shows that
+  first error; the arguments are not formatted a second time. A
   configured Python ``graph_logger`` is an optional bridge sink rather than
   the injected object. ``logger_formatter`` receives native node context for
   both Python-authored and native nodes. Plain-value keyword arguments to

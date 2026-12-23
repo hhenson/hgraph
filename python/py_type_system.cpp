@@ -1137,6 +1137,9 @@ namespace hgraph::python_bridge
         .def_prop_ro("is_opaque_python", [](const PyValueType &self) {
             return self.meta != nullptr && self.meta->is_opaque_python();
         })
+        .def_prop_ro("is_variadic_tuple", [](const PyValueType &self) {
+            return self.meta != nullptr && self.meta->is_variadic_tuple();
+        })
         .def_prop_ro("fields", [](const PyValueType &self) {
             nb::list result;
             if (self.meta == nullptr) { return result; }
