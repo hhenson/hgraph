@@ -826,6 +826,16 @@ namespace hgraph::stdlib
             if (value <= TimeDelta{}) { throw std::invalid_argument(std::string{name} + " must be positive"); }
         }
 
+        /** Take the members of a set or dictionary source that has no value out
+            of the output. The delta of the loss names only what the source
+            still held then: after a skipped tick, the output can hold more. */
+        inline void clear_lost_members(const TSOutputView &out, const TSInputView &in)
+        {
+            const auto kind = in.schema()->kind;
+            if (in.valid() || !out.valid() || (kind != TSTypeKind::TSS && kind != TSTypeKind::TSD)) { return; }
+            static_cast<void>(out.data_view().clear_collection(out.evaluation_time()));
+        }
+
         /** Whether the output holds all that its source has reported. False
             before the first forwarded tick of a run, and after a tick that was
             not forwarded or a source that lost its value. */
@@ -837,12 +847,14 @@ namespace hgraph::stdlib
         /** Forward the source's current tick: its change when the output is in
             step, else the whole state. The whole state is also due from
             another source, because what the old one held is in no delta when
-            the input had none in between. */
+            the input had none in between. A lost set or dictionary source
+            takes all its members along (hgraph#2466). */
         inline void forward_tick(const TSOutputView &out, const TSInputView &in, State<ForwardState> &state)
         {
             const bool in_step = std::exchange(state.modify().in_step, in.valid());
             if (in_step && out.valid() && !in.delta_is_sampled_rebind()) { forward_delta(out, in); }
             else if (in.valid()) { reconcile_current_state(out, in, {TSCurrentReconcileScope::Sample}); }
+            else { clear_lost_members(out, in); }
         }
 
         /** Record a tick that is not forwarded. */
@@ -1089,6 +1101,12 @@ namespace hgraph::stdlib
                     apply_delta(out, delta.view());
                 }
             }
+            else if (condition_true && !was_true)
+            {
+                // The source went while the filter was shut. The next one
+                // lists its members as added and removes none (hgraph#2466).
+                stream_impl_detail::clear_lost_members(out, ts.base());
+            }
             last_condition.set(condition_true);
         }
     };
@@ -1102,11 +1120,12 @@ namespace hgraph::stdlib
             stream_impl_detail::require_positive(period.value(), "period");
         }
 
-        static void eval(In<"ts", TsVar<"S">> ts,
+        static void eval(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts,
                          Scalar<"period", Int> period,
                          State<stream_impl_detail::DeltaQueueState> state,
                          Out<TsVar<"S">> out)
         {
+            if (!has_change_to_forward(ts.base())) { return; }
             auto &current = state.modify();
             current.buffer.push_back(capture_delta(ts.base()));
 
@@ -1137,7 +1156,7 @@ namespace hgraph::stdlib
                          Out<TsVar<"S">> out)
         {
             auto &current = state.modify();
-            if (ts.modified() && ts.valid()) { current.buffer.emplace_back(scheduler.now(), capture_delta(ts.base())); }
+            if (has_change_to_forward(ts.base())) { current.buffer.emplace_back(scheduler.now(), capture_delta(ts.base())); }
             if (current.buffer.empty() || !period.valid()) { return; }
 
             stream_impl_detail::require_positive(period.value(), "period");
@@ -1167,7 +1186,7 @@ namespace hgraph::stdlib
                          Out<TsVar<"S">> out)
         {
             auto &current = state.modify();
-            if (ts.modified() && ts.valid())
+            if (has_change_to_forward(ts.base()))
             {
                 lag_c.make_active();
                 current.cache[c.value()].emplace_back(ts.base());
@@ -1360,7 +1379,7 @@ namespace hgraph::stdlib
                          Out<TsVar<"S">> out)
         {
             auto &current = state.modify();
-            if (ts.modified() && ts.valid())
+            if (has_change_to_forward(ts.base()))
             {
                 // The wait is measured on the requested clock. A late real-time
                 // graph can find several changes due in one cycle.
@@ -1499,12 +1518,13 @@ namespace hgraph::stdlib
             if (predicate.value())
             {
                 if (ts.valid()) { reconcile_current_state(out, ts.base(), {TSCurrentReconcileScope::Sample}); }
+                else if (has_change_to_forward(ts.base())) { forward_delta(out, ts.base()); }
                 predicate.make_passive();
                 ts.make_passive();
                 return;
             }
 
-            if (ts.modified() && ts.valid()) { forward_delta(out, ts.base()); }
+            if (has_change_to_forward(ts.base())) { forward_delta(out, ts.base()); }
         }
     };
 
@@ -1709,7 +1729,7 @@ namespace hgraph::stdlib
             const bool condition_true = condition.valid() && condition.value();
             bool       emitted        = false;
 
-            if (ts.modified() && ts.valid())
+            if (has_change_to_forward(ts.base()))
             {
                 stream_impl_detail::BufferedDelta event{ts.base()};
                 if (condition_true && current.buffer.empty())
@@ -2006,7 +2026,7 @@ namespace hgraph::stdlib
                 current.has_period = true;
             }
 
-            if (ts.modified() && ts.valid())
+            if (has_change_to_forward(ts.base()))
             {
                 if (!current.has_period) { throw std::invalid_argument("throttle requires a valid period"); }
 
@@ -2126,9 +2146,10 @@ namespace hgraph::stdlib
             return context.scalar_as<TimeDelta>("count") != nullptr;
         }
 
-        static void eval(In<"ts", TsVar<"S">> ts, Scalar<"count", TimeDelta> count,
+        static void eval(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts, Scalar<"count", TimeDelta> count,
                          RecordableState<TS<DateTime>> opened, Out<TsVar<"S">> out)
         {
+            if (!has_change_to_forward(ts.base())) { return; }
             stream_impl_detail::take_time_eval(
                 ts, count.value(), opened,
                 [&] { forward_delta(out, ts.base()); });
@@ -2173,9 +2194,10 @@ namespace hgraph::stdlib
             stream_impl_detail::take_start(ts, count.value(), seen);
         }
 
-        static void eval(In<"ts", TsVar<"S">> ts, Scalar<"count", Int> count,
+        static void eval(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts, Scalar<"count", Int> count,
                          RecordableState<TS<Int>> seen, Out<TsVar<"S">> out)
         {
+            if (!has_change_to_forward(ts.base())) { return; }
             stream_impl_detail::take_eval(
                 ts, count.value(), seen,
                 [&] { forward_delta(out, ts.base()); });
@@ -2207,14 +2229,17 @@ namespace hgraph::stdlib
 
         static auto defaults() { return std::tuple{arg<"count">(Int{1})}; }
 
-        static void eval(In<"ts", TsVar<"S">> ts, Scalar<"count", Int> count,
+        static void eval(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts, Scalar<"count", Int> count,
                          RecordableState<TS<Int>> seen, Out<TsVar<"S">> out)
         {
+            if (!has_change_to_forward(ts.base())) { return; }
             const Int index = stream_impl_detail::recorded_index(seen);
-            if (index == count.value()) { reconcile_current_state(out, ts.base(), {TSCurrentReconcileScope::Sample}); }
-            else if (index > count.value())
+            if (index > count.value()) { forward_delta(out, ts.base()); }
+            // A source lost at this point leaves nothing to publish; the next
+            // one lists all its members as added.
+            else if (index == count.value() && ts.valid())
             {
-                forward_delta(out, ts.base());
+                reconcile_current_state(out, ts.base(), {TSCurrentReconcileScope::Sample});
             }
             seen.set(index + 1);
         }
@@ -2253,7 +2278,7 @@ namespace hgraph::stdlib
                 // zero-count take resurrects a node that can never emit.
                 if (limit > 0) { ts.make_active(); }
             }
-            if (!ts.modified() || limit <= 0)
+            if (!has_change_to_forward(ts.base()) || limit <= 0)
             {
                 if (!ts.valid()) { stream_impl_detail::skip_tick(forwarded); }
                 return;
@@ -2296,7 +2321,7 @@ namespace hgraph::stdlib
                          State<stream_impl_detail::ForwardState> forwarded, NodeScheduler scheduler,
                          DateTime now, Out<TsVar<"S">> out)
         {
-            if (!ts.valid())
+            if (!ts.valid() && (!first.valid() || !has_change_to_forward(ts.base())))
             {
                 stream_impl_detail::skip_tick(forwarded);
                 return;
@@ -2329,7 +2354,7 @@ namespace hgraph::stdlib
                          RecordableState<TS<Int>> seen, State<stream_impl_detail::ForwardState> forwarded,
                          Out<TsVar<"S">> out)
         {
-            if (!ts.valid())
+            if (!has_change_to_forward(ts.base()))
             {
                 stream_impl_detail::skip_tick(forwarded);
                 return;
@@ -2354,7 +2379,7 @@ namespace hgraph::stdlib
                          RecordableState<TS<Int>> seen, State<stream_impl_detail::ForwardState> forwarded,
                          Out<TsVar<"S">> out)
         {
-            if (!ts.valid())
+            if (!has_change_to_forward(ts.base()))
             {
                 stream_impl_detail::skip_tick(forwarded);
                 return;
@@ -2497,13 +2522,19 @@ namespace hgraph::stdlib
      *
      * A set that arrives after a time without a source lists every member as
      * added and none as removed, so the members only the old source had are
-     * found by comparing with the output (hgraph#2451).
+     * found by comparing with the output (hgraph#2451). While there is no
+     * source the output is empty (hgraph#2461).
      */
     struct dedup_tss_impl
     {
-        static void eval(In<"ts", TSS<ScalarVar<"K">>> ts,
+        static void eval(In<"ts", TSS<ScalarVar<"K">>, InputValidity::Unchecked> ts,
                          Out<TSS<ScalarVar<"K">>> out)
         {
+            if (!ts.valid())
+            {
+                stream_impl_detail::clear_lost_members(out.base(), ts.base());
+                return;
+            }
             const TSSInputView &set = ts;
             std::vector<Value>  stale;
             if (ts.base().delta_is_sampled_rebind())

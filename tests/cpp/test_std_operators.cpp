@@ -1449,6 +1449,19 @@ namespace
         }
     };
 
+    /** ``Op`` over ``d[0]``: the key leaves and comes back, so the source of a
+        set or dictionary is lost and another one follows (hgraph#2466). */
+    template <typename S, auto Op>
+    struct LostSourceGraph
+    {
+        static constexpr auto name = "lost_source_graph";
+
+        static Port<S> compose(Wiring &w, Port<TSD<Int, S>> d)
+        {
+            return Op(w, wire<stdlib::getitem_>(w, d, Int{0})).template as<S>();
+        }
+    };
+
     struct TakeByTimeDictGraph
     {
         static constexpr auto name = "take_by_time_dict_graph";
@@ -6917,6 +6930,96 @@ TEST_CASE("a count-based drop forwards withdrawals without changing its neighbor
                  values<Str>("7/42", "invalid/42", "invalid/43", "11/43", "11/43"));
 }
 
+TEST_CASE("std operators: a set or dictionary that loses its source gives up its members downstream")
+{
+    stdlib::register_standard_operators();
+
+    // hgraph#2466. {1, 2}, then no source, then {2, 3}, then 4 joins. The next
+    // source reports no removal, so an operator that skips the loss keeps 1.
+    using S = TSS<Int>;
+    const auto source = [](Value members) { return dict_delta<Int, S>({{0, std::move(members)}}); };
+    const auto lost   = dict_delta<Int, S>({}, {0});
+    const auto first = set_delta<Int>({1, 2}, {}), gone = set_delta<Int>({}, {1, 2}), next = set_delta<Int>({2, 3}, {}),
+               more  = set_delta<Int>({4}, {});
+    const auto ticks = values<Value>(source(first), none, lost, none, source(next), none, source(more), none, none);
+    const auto at_once = values<Value>(first, none, gone, none, next, none, more, none, none);
+    const auto one_late = values<Value>(none, first, none, gone, none, next, none, more, none);
+
+    CHECK_OUTPUT((eval_node<LostSourceGraph<S, [](Wiring &w, auto x) {
+                     return wire<stdlib::pass_through_node>(w, x);
+                 }>>(ticks)),
+                 at_once);
+    CHECK_OUTPUT((eval_node<LostSourceGraph<S, [](Wiring &w, auto x) {
+                     return wire<stdlib::throttle>(w, x, MIN_TD);
+                 }>>(ticks)),
+                 at_once);
+    CHECK_OUTPUT((eval_node<LostSourceGraph<S, [](Wiring &w, auto x) {
+                     return wire<stdlib::gate>(w, wire<stdlib::const_>(w, true), x);
+                 }>>(ticks)),
+                 at_once);
+    CHECK_OUTPUT((eval_node<LostSourceGraph<S, [](Wiring &w, auto x) {
+                     return wire<stdlib::freeze>(w, wire<stdlib::const_>(w, false), x);
+                 }>>(ticks)),
+                 at_once);
+    CHECK_OUTPUT((eval_node<LostSourceGraph<S, [](Wiring &w, auto x) {
+                     return wire<stdlib::take>(w, x, Int{100});
+                 }>>(ticks)),
+                 at_once);
+    CHECK_OUTPUT((eval_node<LostSourceGraph<S, [](Wiring &w, auto x) {
+                     return wire<stdlib::take>(w, x, MIN_TD * 100);
+                 }>>(ticks)),
+                 at_once);
+    CHECK_OUTPUT((eval_node<LostSourceGraph<S, [](Wiring &w, auto x) { return wire<stdlib::lag>(w, x, MIN_TD); }>>(ticks)),
+                 one_late);
+    CHECK_OUTPUT((eval_node<LostSourceGraph<S, [](Wiring &w, auto x) {
+                     return wire<stdlib::lag>(w, x, wire<stdlib::const_>(w, MIN_TD));
+                 }>>(ticks)),
+                 one_late);
+    CHECK_OUTPUT((eval_node<LostSourceGraph<S, [](Wiring &w, auto x) {
+                     auto loop = stdlib::feedback<TSS<Int>>(w);
+                     loop(x.template as<TSS<Int>>());
+                     return loop();
+                 }>>(ticks)),
+                 one_late);
+    CHECK_OUTPUT((eval_node<LostSourceGraph<S, [](Wiring &w, auto x) { return wire<stdlib::step>(w, x, Int{1}); }>>(ticks)),
+                 at_once);
+    CHECK_OUTPUT((eval_node<LostSourceGraph<S, [](Wiring &w, auto x) {
+                     return wire<stdlib::slice_>(w, x, Int{0}, Int{100}, Int{1});
+                 }>>(ticks)),
+                 at_once);
+    // The loss is one source tick: it moves a lag by ticks on, and uses up one
+    // of the ticks that take and drop count.
+    CHECK_OUTPUT((eval_node<LostSourceGraph<S, [](Wiring &w, auto x) { return wire<stdlib::lag>(w, x, Int{1}); }>>(ticks)),
+                 values<Value>(none, none, first, none, gone, none, next, none, none));
+    CHECK_OUTPUT((eval_node<LostSourceGraph<S, [](Wiring &w, auto x) { return wire<stdlib::take>(w, x, Int{2}); }>>(ticks)),
+                 values<Value>(first, none, gone, none, none, none, none, none, none));
+    CHECK_OUTPUT((eval_node<LostSourceGraph<S, [](Wiring &w, auto x) { return wire<stdlib::drop>(w, x, Int{0}); }>>(ticks)),
+                 at_once);
+    CHECK_OUTPUT((eval_node<LostSourceGraph<S, [](Wiring &w, auto x) { return wire<stdlib::drop>(w, x, Int{1}); }>>(ticks)),
+                 values<Value>(none, none, none, none, next, none, more, none, none));
+
+    // The same for the keys of a dictionary.
+    using D = TSD<Int, TS<Int>>;
+    const auto dict_ticks = values<Value>(dict_delta<Int, D>({{0, dict_delta<Int, TS<Int>>({{1, 10}, {2, 20}})}}), none,
+                                          dict_delta<Int, D>({}, {0}), none,
+                                          dict_delta<Int, D>({{0, dict_delta<Int, TS<Int>>({{2, 20}, {3, 30}})}}));
+    const auto dict_out = values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 20}}), none,
+                                        dict_delta<Int, TS<Int>>({}, {1, 2}), none,
+                                        dict_delta<Int, TS<Int>>({{2, 20}, {3, 30}}));
+    CHECK_OUTPUT((eval_node<LostSourceGraph<D, [](Wiring &w, auto x) {
+                     return wire<stdlib::pass_through_node>(w, x);
+                 }>>(dict_ticks)),
+                 dict_out);
+    CHECK_OUTPUT((eval_node<LostSourceGraph<D, [](Wiring &w, auto x) {
+                     return wire<stdlib::throttle>(w, x, MIN_TD);
+                 }>>(dict_ticks)),
+                 dict_out);
+    CHECK_OUTPUT((eval_node<LostSourceGraph<D, [](Wiring &w, auto x) {
+                     return wire<stdlib::take>(w, x, Int{100});
+                 }>>(dict_ticks)),
+                 dict_out);
+}
+
 TEST_CASE("std operators: drop with a duration publishes the held value at the boundary")
 {
     stdlib::register_standard_operators();
@@ -7368,17 +7471,22 @@ TEST_CASE("std operators: set operators drop the members of a source that went a
         return set_delta<Int>(std::move(added), std::move(removed));
     };
 
+    // They go when the source goes, and the output stays valid (hgraph#2461).
+    // The values are those of released hgraph 0.5.41.
     CHECK_OUTPUT(eval_node<Dedup>(gap(set({1, 2}, {}), set({2, 3}, {}))),
-                 values<Value>(set({1, 2}, {}), none, none, none, set({3}, {1})));
+                 values<Value>(set({1, 2}, {}), none, set({}, {1, 2}), none, set({2, 3}, {})));
     CHECK_OUTPUT(eval_node<Dedup>(gap(set({1, 2}, {}), set({}, {}))),
-                 values<Value>(set({1, 2}, {}), none, none, none, set({}, {1, 2})));
+                 values<Value>(set({1, 2}, {}), none, set({}, {1, 2}), none, none));
     CHECK_OUTPUT(eval_node<Adjust<stdlib::add_>>(gap(set({1, 2}, {}), set({2, 3}, {})), values<Int>(9)),
-                 values<Value>(set({1, 2, 9}, {}), none, none, none, set({3}, {1})));
+                 values<Value>(set({1, 2, 9}, {}), none, set({}, {1, 2}), none, set({2, 3}, {})));
     // The scalar keeps a member that only the old source had.
     CHECK_OUTPUT(eval_node<Adjust<stdlib::add_>>(gap(set({1, 2}, {}), set({2, 3}, {})), values<Int>(1)),
-                 values<Value>(set({1, 2}, {}), none, none, none, set({3}, {})));
+                 values<Value>(set({1, 2}, {}), none, set({}, {2}), none, set({2, 3}, {})));
     CHECK_OUTPUT(eval_node<Adjust<stdlib::sub_>>(gap(set({1, 2}, {}), set({2, 3}, {})), values<Int>(2)),
-                 values<Value>(set({1}, {}), none, none, none, set({3}, {1})));
+                 values<Value>(set({1}, {}), none, set({}, {1}), none, set({3}, {})));
+    // A scalar that arrives meanwhile finds an empty set.
+    CHECK_OUTPUT(eval_node<Adjust<stdlib::add_>>(gap(set({1, 2}, {}), set({2, 9}, {})), values<Int>(8, none, none, 9)),
+                 values<Value>(set({1, 2, 8}, {}), none, set({}, {1, 2}), set({9}, {}), set({2}, {8})));
 }
 
 TEST_CASE("std operators: a set that switches source keeps the elements of earlier scalars")
@@ -7413,6 +7521,7 @@ TEST_CASE("std operators: a dictionary difference gives back the keys only the o
                      values<Value>(dict_delta<Int, Dict>({{0, dict_delta<Int, TS<Int>>({{1, 0}, {2, 0}})}}), none,
                                    dict_delta<Int, Dict>({}, {0}), none,
                                    dict_delta<Int, Dict>({{0, dict_delta<Int, TS<Int>>({{2, 0}, {3, 0}})}}))),
-                 values<Value>(dict_delta<Int, TS<Int>>({{3, 30}, {4, 40}}), none, none, none,
-                               dict_delta<Int, TS<Int>>({{1, 10}, {4, 41}}, {3})));
+                 values<Value>(dict_delta<Int, TS<Int>>({{3, 30}, {4, 40}}), none,
+                               dict_delta<Int, TS<Int>>({{1, 10}, {2, 20}}), dict_delta<Int, TS<Int>>({{4, 41}}),
+                               dict_delta<Int, TS<Int>>({}, {2, 3})));
 }

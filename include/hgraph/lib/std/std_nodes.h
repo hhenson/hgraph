@@ -29,8 +29,9 @@ namespace hgraph::stdlib
         static constexpr auto name = "pass_through_node";
         static constexpr bool replays_output_events = true;
 
-        static void eval(In<"ts", TsVar<"S">> ts, Out<TsVar<"S">> out)
+        static void eval(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts, Out<TsVar<"S">> out)
         {
+            if (!has_change_to_forward(ts.base())) { return; }
             const Value delta = capture_delta(ts.base());
             apply_delta(out, delta.view());
         }

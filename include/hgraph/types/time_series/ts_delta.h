@@ -87,6 +87,14 @@ namespace hgraph
     [[nodiscard]] HGRAPH_EXPORT bool delta_is_observable(
         const TSInputView &in, const ValueView &delta);
 
+    /** True when a node that passes on the changes of ``in`` has one to pass on
+        this cycle. That is a tick of a valid input, or a set or dictionary that
+        lost its source: it reads invalid and modified, and its delta removes
+        the members it showed (TS-15, TS-17). The next source lists its members
+        as added and removes none, so a node that skips the loss keeps the old
+        members (hgraph#2466). No other kind reports what it lost. */
+    [[nodiscard]] HGRAPH_EXPORT bool has_change_to_forward(const TSInputView &in);
+
     /** Validate the portable window change set before mutating a destination.
         An arrival is represented by a zero-or-one list. Each removal owns its
         value and original evaluation time, in oldest-first order. */

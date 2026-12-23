@@ -1056,7 +1056,7 @@ namespace hgraph::stdlib
         {
             static constexpr auto name = Add ? "add_tss_scalar" : "sub_tss_scalar";
 
-            // ``evaluated`` is derived: a restored node starts without it and
+            // ``source`` is derived: a restored node starts without it and
             // reconciles with a passive lhs in full once.
             static const NodeCheckpointOps &checkpoint_ops() noexcept
             {
@@ -1064,17 +1064,20 @@ namespace hgraph::stdlib
                 return ops;
             }
 
-            static void start(State<DateTime> evaluated) { evaluated.set(MIN_DT); }
+            static void start(State<OperandSources> source) { source.set(OperandSources{}); }
 
             /** ``adjusted`` holds, for a passive lhs only, the elements in which
                 past scalars made the output differ from lhs: those lhs does not
                 hold (Add), or those it holds (sub). lhs can change in a cycle
                 that does not run the node, and the output is then compared with
                 lhs; ``adjusted`` tells what to leave alone (hgraph#2512). */
-            static void eval(In<"lhs", TSS<ScalarVar<"K">>> lhs, In<"rhs", TS<ScalarVar<"K">>> rhs,
-                             State<DateTime> evaluated, RecordableState<TSS<ScalarVar<"K">>> adjusted,
-                             Out<TSS<ScalarVar<"K">>> out)
+            static void eval(In<"lhs", TSS<ScalarVar<"K">>, InputValidity::Unchecked> lhs,
+                             In<"rhs", TS<ScalarVar<"K">>> rhs, State<OperandSources> source,
+                             RecordableState<TSS<ScalarVar<"K">>> adjusted, Out<TSS<ScalarVar<"K">>> out)
             {
+                // Once there is a result, an lhs that loses its source counts
+                // as empty until the next one (hgraph#2461).
+                if (!lhs.valid() && !out.valid()) { return; }
                 // hgraph parity (add_tss_and_scalar / sub_tss_and_scalar):
                 // forward lhs's DELTA, adjusted for the scalar - elements
                 // added by PAST scalar ticks persist unless lhs removes them.
@@ -1083,9 +1086,13 @@ namespace hgraph::stdlib
                 const auto          scalar = rhs.base().value();
                 const TSSInputView &set    = lhs;   // erased delta accessors
                 const bool          quiet  = !set.active();
-                const bool          missed = quiet && set.last_modified_time() > evaluated.get();
-                // Until the output is written: see tss_binary.
-                evaluated.set(MIN_DT);
+                // Cleared until the output is written: see tss_binary.
+                const OperandSources previous = std::exchange(source.modify(), OperandSources{});
+                const OperandSources current{.lhs       = set.valid() ? set.data_view().base().data() : nullptr,
+                                             .evaluated = out.evaluation_time()};
+                // The time of a set does not tell that it lost its source.
+                const bool missed = quiet && (previous.evaluated == MIN_DT || current.lhs != previous.lhs ||
+                                              set.last_modified_time() > previous.evaluated);
 
                 std::vector<Value> added;
                 std::vector<Value> removed;
@@ -1105,7 +1112,7 @@ namespace hgraph::stdlib
                 {
                     apply_tss_delta(adjusted, {}, {Value{scalar}});
                 }
-                evaluated.set(out.evaluation_time());
+                source.set(current);
             }
 
           private:
@@ -1130,7 +1137,7 @@ namespace hgraph::stdlib
                 // so the output is compared with it instead. Elements of past
                 // scalars cannot be told from the old source's, and go too
                 // (hgraph#2451).
-                if (!lhs_removed && set.base().delta_is_sampled_rebind() && all_added(set))
+                if (!lhs_removed && set.valid() && set.base().delta_is_sampled_rebind() && all_added(set))
                 {
                     for (const ValueView &key : out.values())
                     {
@@ -2683,6 +2690,17 @@ namespace hgraph::stdlib
         struct difference_tsd_binary : strict_tsd_binary<true, false, SharedKey::Dropped>
         {
             static constexpr auto name = "difference_tsd";
+
+            // Once there is a result, an operand that loses its source counts
+            // as empty until the next one (hgraph#2461). Only the first result
+            // waits for both (OP-6).
+            static void eval(In<"lhs", TSD<ScalarVar<"K">, TsVar<"V">>, InputValidity::Unchecked> lhs,
+                             In<"rhs", TSD<ScalarVar<"K">, TsVar<"V">>, InputValidity::Unchecked> rhs,
+                             State<DictSources> sources, Out<TSD<ScalarVar<"K">, TsVar<"V">>> out)
+            {
+                if (out.valid() || (lhs.valid() && rhs.valid())) { reconcile(lhs, rhs, sources, out); }
+                else { sources.set(DictSources{}); }
+            }
         };
 
         struct intersection_tsd_binary : strict_tsd_binary<false, false, SharedKey::Lhs>
@@ -4472,7 +4490,10 @@ namespace hgraph::stdlib
                                 (remove_key->modified() || key.modified());
             const bool publish = !remove && key.valid() && value.valid() &&
                                  (key.modified() || value.modified());
-            if (!remove && !publish) { return; }
+            // A value that lost its source takes its members out of the element.
+            const bool withdraw = !remove && !publish && key.valid() && has_change_to_forward(value) &&
+                                  out.as_dict().contains(key.value());
+            if (!remove && !publish && !withdraw) { return; }
 
             auto dict = out.as_dict();
             auto mutation = dict.begin_mutation(out.evaluation_time());
@@ -4485,7 +4506,7 @@ namespace hgraph::stdlib
 
             auto element = mutation.at(key_value);
             TSOutputView child{out.output(), element, out.evaluation_time()};
-            if (key.modified() || !element.has_current_value())
+            if (publish && (key.modified() || !element.has_current_value()))
             {
                 apply_current_value(child, value.value());
             }
