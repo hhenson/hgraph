@@ -32,7 +32,7 @@ from hgraph import (
 from hgraph.stream import Data, Stream, StreamStatus
 from hgraph.reflection import scalar_type
 
-from .catalogue import DataCatalogue, DataCatalogueEntry, DataSource
+from .catalogue import DataCatalogue, DataCatalogueEntry, DataSource, entry_key
 
 __all__ = (
     "FindDCEResult",
@@ -76,6 +76,11 @@ def _make_request(selection: TS[FindDCEResult]) -> TS[_SubscribeRequest]:
     return _SubscribeRequest(selection.value.dce, selection.value.options)
 
 
+@compute_node
+def _entry_key(dataset: TS[str], source: TS[DataSource]) -> TS[object]:
+    return entry_key(dataset.value, source.value)
+
+
 @service_adaptor
 def subscribe_adaptor(
     request: TS[_SubscribeRequest],
@@ -113,8 +118,9 @@ def subscribe_adaptor_impl(
                         request.options, response)
                     return const(True, tp=TS[bool])
                 return call
-            cases[entry.dataset] = make_case(source_type)
-        return switch_(request.entry.dataset, cases, request, response, key)
+            cases[entry_key(entry.dataset, entry.store)] = make_case(source_type)
+        selected = _entry_key(request.entry.dataset, request.entry.store)
+        return switch_(selected, cases, request, response, key)
 
     null_sink(map_(route_from, request=requests, response=replies()))
 
@@ -135,8 +141,9 @@ def subscribe_adaptor_impl(
                         rid, d.dataset, downcast_ref(source_type, d.store),
                         request.options)
                 return call
-            cases[entry.dataset] = make_case(source_type)
-        return switch_(request.entry.dataset, cases, request, key)
+            cases[entry_key(entry.dataset, entry.store)] = make_case(source_type)
+        selected = _entry_key(request.entry.dataset, request.entry.store)
+        return switch_(selected, cases, request, key)
 
     result = map_(route_to, request=requests)
     replies(result)
@@ -237,11 +244,11 @@ def subscriber_impl_from_graph(fn=None):
                     fn[SCHEMA:_schema](**kwargs)
                     return const(True, tp=TS[bool])
                 return call
-            cases[entry.dataset] = make_case(entry)
+            cases[entry_key(entry.dataset, entry.store)] = make_case(entry)
         if not cases:
             null_sink(request_id)
             return const(True, tp=TS[bool])
-        return switch_(dataset, cases, ds, options, request_id, feedback)
+        return switch_(_entry_key(dataset, ds), cases, ds, options, request_id, feedback)
     return fn
 
 
@@ -268,10 +275,10 @@ def subscriber_impl_to_graph(fn=None):
                     return fn[SCHEMA:_schema](
                         dce=entry, ds=ds, options=opts, request_id=rid)
                 return call
-            cases[entry.dataset] = make_case(entry)
+            cases[entry_key(entry.dataset, entry.store)] = make_case(entry)
         if not cases:
             return nothing[TSB[Stream[Data[Frame[_schema]]]]]()
-        return switch_(dataset, cases, ds, options, request_id)
+        return switch_(_entry_key(dataset, ds), cases, ds, options, request_id)
     return fn
 
 

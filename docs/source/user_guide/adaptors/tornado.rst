@@ -36,6 +36,12 @@ the server handler/registration functions, and the client adaptor and its
 implementation token.  These names are the explicit
 ``hgraph.adaptors.tornado.__all__`` contract.
 
+``rest_read``, ``rest_update`` and ``rest_delete`` percent-encode the ID as one
+path segment, so an ID may hold any text: ``a?b`` is sent as ``a%3Fb`` and
+``a/b`` as ``a%2Fb``. ``rest_handler`` receives the original ID. Pass the ID as
+it is; one that is already encoded is encoded again. The base URL is used
+unchanged.
+
 Handlers accept either one request or a keyed ``TSD`` batch.  A handler with
 no additional required arguments is wired by its server registration
 function.  A handler with application inputs is called explicitly from the

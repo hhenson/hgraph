@@ -1,5 +1,7 @@
+import logging
 from dataclasses import dataclass
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pyarrow as pa
 from frozendict import frozendict
@@ -8,6 +10,7 @@ from hgraph import (
     SCALAR, CompoundScalar, Frame, GlobalState, MIN_ST, MIN_TD, TS, TSB,
     TSD, graph, set_as_of,
 )
+from hgraph.adaptors.delta import delta_tsd_publisher
 from hgraph.adaptors.delta.delta_tsd_publisher import tsd_to_frame_batched
 from hgraph.test import eval_node
 
@@ -104,3 +107,33 @@ def test_tsd_to_frame_stringifies_compound_keys():
     # Display spelling may evolve, but persisted keys retain the publisher's
     # original structural compatibility encoding.
     assert out[0]["key"].to_pylist() == ["{venue: X, identifier: 1}"]
+
+
+def test_tsd_to_frame_batched_reports_the_rows_dropped_at_stop(caplog):
+    @graph
+    def app(tsd: TSD[str, TS[_Row]]) -> TS[Frame]:
+        return tsd_to_frame_batched(tsd, max_rows=100)
+
+    with caplog.at_level(logging.ERROR):
+        eval_node(app, _inputs()[:2], __end_time__=MIN_ST + timedelta(milliseconds=10))
+
+    assert "2 unwritten rows dropped at stop" in caplog.text
+
+
+def test_tsd_batching_appends_to_one_list_across_ticks():
+    state = SimpleNamespace()
+    delta_tsd_publisher._batch_table_start(_state=state)
+    held = state.table
+    max_rows = SimpleNamespace(value=3, modified=False)
+    flush = SimpleNamespace(modified=False)
+
+    def tick(row):
+        table = SimpleNamespace(value=(row,), modified=True)
+        return delta_tsd_publisher._batch_table.fn(
+            table, max_rows, flush, _state=state)
+
+    assert tick("first") is None
+    assert tick("second") is None
+    # A new container on every tick copies every row held so far.
+    assert state.table is held
+    assert tick("third") == ("first", "second", "third")

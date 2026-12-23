@@ -13,7 +13,8 @@ from dataclasses import dataclass
 
 import pytest
 
-from hgraph import TS, TSB, CompoundScalar, TimeSeriesSchema, pass_through
+from hgraph import (TS, TSB, BoolResult, CompoundScalar, TimeSeriesSchema, TryExceptResult,
+                    TryExceptTsdMapResult, pass_through)
 from hgraph.test import eval_node
 
 
@@ -87,6 +88,19 @@ def test_time_series_schema_redeclaration_preserves_nominal_identity():
     assert TSB[first].handle == TSB[duplicate].handle
     with pytest.raises(ValueError, match="already registered with a different schema"):
         TSB[changed]
+
+
+@pytest.mark.parametrize("schema", [
+    lambda key: TryExceptResult[TS[key]],
+    lambda key: TryExceptTsdMapResult[key, TS[int]],
+    lambda key: BoolResult[TS[key]],
+], ids=["try-except", "try-except-map", "if"])
+def test_generic_result_schemas_keep_same_named_classes_apart(schema):
+    left = _schema_class(f"{__name__}.result_left", "Key", int, compound=True)
+    right = _schema_class(f"{__name__}.result_right", "Key", str, compound=True)
+
+    assert TSB[schema(left)].handle != TSB[schema(right)].handle
+    assert TSB[schema(left)].handle == TSB[schema(left)].handle
 
 
 def _declare(*, defaulted=False, extra_field=False):

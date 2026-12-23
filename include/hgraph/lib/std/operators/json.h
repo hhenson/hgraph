@@ -162,8 +162,9 @@ namespace hgraph::stdlib
 
         Being a delta, an absent member is UNCHANGED rather than removed: a bare
         ``[..]`` for a ``TSS`` adds its members, and removal needs the explicit
-        ``{"added": [..], "removed": [..]}`` form. A ``null`` element of a ``TSL``
-        array means that element does not tick. A growing list takes its length from the array.
+        ``{"added": [..], "removed": [..]}`` form, which refuses any other name.
+        A ``null`` element of a ``TSL`` array means that element does not tick.
+        A growing list takes its length from the array.
         Both kinds accept a delta object with a ``modified`` index map and
         ``removed`` indices. Supply ``size_modified`` to resize a growing list.
         A message that would grow such a list beyond ``json_list_size_limit``

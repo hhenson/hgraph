@@ -23,7 +23,7 @@ from ._core import (IncorrectTypeBinding, RequirementsNotMetWiringError,
                     _resolve_context, _unwrap, wire)
 from ._markers import (STATE, _INJECTABLE_MARKERS, _MISSING,
                        _RecordableStateExpr, _StateExpr, _annotation_ts_kind,
-                       _is_object_vt, _tsw_kind, _unbounded_tuple_kind)
+                       _is_object_vt, _tsw_kind)
 from ._operator import _register_overload, _run_requires
 from ._resolution import (_apply_resolvers as _apply_wiring_resolvers,
                           _bind_resolution, _invoke_resolution_callable,
@@ -125,7 +125,9 @@ def binding_matches(annotation, port_tp, scope, pattern=None):
         return True
     if isinstance(annotation, _TsExpr) and annotation.handle.is_ts:
         vt = _hgraph.ts_value_vt(annotation.handle)
-        if _hgraph.vt_kind(vt) == _unbounded_tuple_kind():
+        # An array and a fixed list have the kind of a ``tuple[E, ...]`` and
+        # declare a size as well, which this rule does not compare.
+        if vt.is_variadic_tuple:
             homogeneous = _hgraph.type_pattern_ts(
                 _hgraph.scalar_pattern_homogeneous_tuple(
                     _hgraph.scalar_pattern_value(_hgraph.vt_element(vt))))
@@ -196,6 +198,24 @@ def _union_member_shape(members, port_tp, scope):
                     else scope.resolve_ts(_pattern_of(member))
                     or _declared_shape(member, observed))
     return None
+
+
+def _bind_port_variables(annotation, port_tp, scope):
+    """Bind the type variables of ``annotation`` that a port of type
+    ``port_tp`` determines, by the rules ``_check_graph_port_binding`` accepts
+    it with. It refuses nothing: that check does, with the call's names."""
+    members = _ts_union_members(annotation, mixed=True)
+    if not members:
+        if not scope.match(_pattern_of(annotation), port_tp):
+            _matches_accepted(annotation, port_tp, scope)
+        return
+    if _union_member_shape(members, port_tp, scope) is None:
+        for member in members:
+            observed = _observed_annotation(member)
+            if (observed is not None
+                    and binding_matches(observed, port_tp, _copy_scope(scope))):
+                binding_matches(observed, port_tp, scope)
+                return
 
 
 def _check_port_binding(owner, name, annotation, port, scope):
