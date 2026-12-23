@@ -128,6 +128,12 @@ Homepage = "https://github.com/hhenson/hgraph"
 Repository = "https://github.com/hhenson/hgraph.git"
 Issues = "https://github.com/hhenson/hgraph/issues"
 
+[tool.uv]
+# docutils < 0.23.1 has two security advisories. The Sphinx releases that run
+# on Python 3.12 cap it below 0.23; the docs build shows that they work with it.
+# Remove this when Sphinx on the oldest supported Python allows 0.23.1.
+override-dependencies = ["docutils>=0.23.1,<0.24"]
+
 [tool.uv.sources]
 hgraph = {workspace = true}
 hgraph-persistence = {workspace = true}

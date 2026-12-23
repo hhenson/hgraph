@@ -139,50 +139,6 @@ namespace hgraph::stdlib
                 return wire<not_, TS<Bool>>(w, wire<eq_, TS<Bool>>(w, lhs, rhs));
             }
         };
-
-        /** ``eq_`` over two TSBs of one schema, field by field. */
-        struct eq_tsb
-        {
-            static constexpr auto name = "eq_tsb_fields";
-
-            static bool requires_(const ResolutionMap &, OperatorCallContext context)
-            {
-                return tsb_itemwise_impl_detail::compares_by_field(context);
-            }
-
-            static Port<TS<Bool>> compose(Wiring &w, NamedPort<"lhs", TsVar<"L">> lhs, NamedPort<"rhs", TsVar<"R">> rhs)
-            {
-                using tsb_itemwise_impl_detail::project_field;
-                const WiringPortRef        left   = lhs.erased();
-                const WiringPortRef        right  = rhs.erased();
-                const TSValueTypeMetaData *schema = time_series_schema(left);
-                std::vector<WiringArg>     equalities;
-                equalities.reserve(schema->field_count());
-                for (std::size_t index = 0; index < schema->field_count(); ++index)
-                {
-                    auto equal = wire<eq_, TS<Bool>>(w, Port<void>{w, project_field(w, left, *schema, index)},
-                                                     Port<void>{w, project_field(w, right, *schema, index)});
-                    equalities.push_back(element_equality(w, equal, time_series_schema(schema->fields()[index].type)));
-                }
-                return all_elements_equal(w, equalities);
-            }
-        };
-
-        /** ``ne_`` over two TSBs of one schema: the negation of ``eq_tsb``. */
-        struct ne_tsb
-        {
-            static constexpr auto name = "ne_tsb";
-
-            static bool requires_(const ResolutionMap &, OperatorCallContext context)
-            {
-                return tsb_itemwise_impl_detail::compares_by_field(context);
-            }
-
-            static Port<TS<Bool>> compose(Wiring &w, NamedPort<"lhs", TsVar<"L">> lhs, NamedPort<"rhs", TsVar<"R">> rhs)
-            {
-                return wire<not_, TS<Bool>>(w, wire<eq_, TS<Bool>>(w, lhs, rhs));
-            }
-        };
     }  // namespace comparison_impl_detail
 
     namespace comparison_impl_detail

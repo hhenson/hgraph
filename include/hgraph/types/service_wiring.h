@@ -514,9 +514,11 @@ namespace hgraph::service
             }
             else
             {
-                std::string user_path = service_name<Service>("default");
-                user_path.append("_default");
-                return ServicePath{std::move(user_path)};
+                // In place: GCC 14 reports the move of a local string as out of
+                // bounds (-Warray-bounds), on a branch only a short string takes.
+                ServicePath result{service_name<Service>("default")};
+                result.value.append("_default");
+                return result;
             }
         }
 
@@ -1689,9 +1691,11 @@ namespace hgraph::service_adaptor
             }
             else
             {
-                std::string value = adaptor_name<Interface>();
-                value.append("_default");
-                return ServiceAdaptorPath{std::move(value)};
+                // In place: GCC 14 reports the move of a local string as out of
+                // bounds (-Warray-bounds), on a branch only a short string takes.
+                ServiceAdaptorPath result{adaptor_name<Interface>()};
+                result.value.append("_default");
+                return result;
             }
         }
 

@@ -4588,6 +4588,61 @@ TEST_CASE("std operators: eq_ over TSBs that hold a fixed list of windows compar
     CHECK_OUTPUT((eval_node<WindowListBundleEquality<true>>(a, b, a, other)), values<Bool>(true, false, false));
 }
 
+namespace
+{
+    using EqDeclared  = TSB<"EqDeclaredInner", Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
+    using EqUnnamed   = UnNamedTSB<Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
+    using EqReordered = UnNamedTSB<Field<"b", TS<Int>>, Field<"a", TS<Int>>>;
+
+    /** Forwards ``ts`` through a node, so its output has the type ``Bundle``. */
+    template <typename Bundle>
+    struct EqBundleSource
+    {
+        static constexpr auto name = "eq_bundle_source";
+
+        static void eval(In<"a", TS<Int>> a, In<"b", TS<Int>> b, Out<Bundle> out)
+        {
+            out.template field<"a">().set(a.value());
+            out.template field<"b">().set(b.value());
+        }
+    };
+
+    /** ``eq_`` over two bundles that declare a named bundle field, the left one
+        assembled from a port of type ``Bundle``. */
+    template <typename Bundle, bool PassiveField = false>
+    struct AssembledBundleEquality
+    {
+        static constexpr auto name = "assembled_bundle_equality";
+
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b, Port<TS<Int>> c)
+        {
+            using Outer = UnNamedTSB<Field<"x", EqDeclared>, Field<"y", TS<Int>>>;
+            const auto outer = [&](WiringPortRef x) {
+                if constexpr (PassiveField) { x = x.with_arg_tag(WiringPortRef::ArgTag::Passive); }
+                return Port<void>{w, WiringPortRef::structural_source(schema_descriptor<Outer>::ts_meta(),
+                                                                      {std::move(x), a.erased()})};
+            };
+            return wire<stdlib::eq_, TS<Bool>>(w, outer(wire<EqBundleSource<Bundle>>(w, a, b).erased()),
+                                               outer(wire<EqBundleSource<EqDeclared>>(w, a, c).erased()));
+        }
+    };
+}  // namespace
+
+TEST_CASE("std operators: eq_ compares the fields of an assembled TSB as the types it declares")
+{
+    stdlib::register_standard_operators();
+    const auto a = values<Int>(1, none, 5, none, 6), b = values<Int>(2, 3, none, 8, none),
+               c = values<Int>(2, none, 3, 8, 9);
+    const auto equal = values<Bool>(true, false, true, true, false);
+    CHECK_OUTPUT((eval_node<AssembledBundleEquality<EqDeclared>>(a, b, c)), equal);
+    CHECK_OUTPUT((eval_node<AssembledBundleEquality<EqUnnamed>>(a, b, c)), equal);
+    // Fields pair by name, not by position.
+    CHECK_OUTPUT((eval_node<AssembledBundleEquality<EqReordered>>(a, b, c)), equal);
+    // A field passive on both sides is sampled when another field ticks.
+    CHECK_OUTPUT((eval_node<AssembledBundleEquality<EqUnnamed, true>>(a, b, c)),
+                 values<Bool>(true, none, true, none, false));
+}
+
 TEST_CASE("std operators: eq_ and ne_ over fixed TSLs count a missing element as a difference")
 {
     stdlib::register_standard_operators();
