@@ -93,6 +93,13 @@ The web extension's ``test_bad_input.py`` serves on a real socket and carries th
 same mark. Its tier is ``web``: ``test-platform-wheel.yml`` runs it with the
 extension's wheel installed when ``run-web-integration`` is set.
 
+Test node IDs are bounded. pytest puts the ID of the running test in the
+``PYTEST_CURRENT_TEST`` environment variable, and Windows refuses a variable longer
+than 32767 characters, so a parametrised case named after a large value fails there
+and nowhere else. ``python/tests/conftest.py`` therefore fails collection, on every
+platform, when a node ID is longer than the pytest ini option
+``max_node_id_length`` (default 1000). Give such a ``parametrize`` short ``ids=``.
+
 The graph unit-testing toolkit (design record)
 ----------------------------------------------
 
