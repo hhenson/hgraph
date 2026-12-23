@@ -121,6 +121,11 @@ namespace hgraph
 
         /** Latest modification time observed at this view, including structural children. */
         [[nodiscard]] DateTime last_modified_time() const;
+        /** Latest cycle in which a link at or above this position was
+            re-pointed to a live source, or ``MIN_DT``. A checkpoint does not
+            carry it, so a node whose result depends on it must record it
+            (hgraph#2544). */
+        [[nodiscard]] DateTime last_sample_time() const noexcept;
 
         /** True when this view or a structural child was modified at the view's evaluation time. */
         [[nodiscard]] bool modified() const;
@@ -418,8 +423,6 @@ namespace hgraph
         [[nodiscard]] bool is_target_position() const noexcept;
         [[nodiscard]] bool is_retained_position() const noexcept { return !data_.raw_data.valid() && data_.value_data.valid(); }
         [[nodiscard]] bool sampled_structural_transition() const noexcept;
-        /** Latest cycle in which a link at or above this position sampled. */
-        [[nodiscard]] DateTime last_sample_time() const noexcept;
         /** ``sampled_move`` in the link's own storage, for ranges that outlive the view. */
         [[nodiscard]] const detail::SampledMove &retained_sampled_move() const;
         /** A bundle or list that a link above moved to no value, or a position in one (TS-17). */
