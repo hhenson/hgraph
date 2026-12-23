@@ -980,7 +980,7 @@ under ``include/hgraph/lib/std/operators/``, grouped by family and pulled togeth
 - ``string.h`` — ``match_`` / ``replace`` / ``substr`` / ``split`` / ``join`` / ``format_``;
 - ``stream.h`` — ``sample`` / ``lag`` / ``filter_`` / ``filter_by`` /
   ``until_true`` / ``freeze`` / ``throttle`` / ``take`` / ``drop`` / ``gate`` / ``window`` /
-  ``to_window`` / …;
+  ``to_window`` / …. See `When a set or dictionary loses its source`_;
 - ``extensions/analytics/include/hgraph/analytics/operators.h`` — the separately
   registered numerical transforms, statistical estimators, rolling means,
   resampling, and shaped-array analytics;
@@ -1091,6 +1091,34 @@ Python-style format strings, ``impl/format_string.h``. It renders from the typed
 so a spec such as ``{:.2f}`` applies to the number and not to its text. Their composes
 call the same reader with the argument types, so a constant format that cannot render
 those types is refused at wiring; a format that ticks is checked when it is rendered.
+
+When a set or dictionary loses its source
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A set or dictionary input that loses its source is invalid, and is modified in
+that cycle: its delta removes the members it showed (runtime spec TS-15 and
+TS-17). The next source lists its members as added and removes none. An
+operator whose output follows the members therefore applies the loss when it
+happens. Its output stays valid and is empty, or holds what its other operands
+give (hgraph#2466, hgraph#2461).
+
+- A node that passes changes on asks ``has_change_to_forward()``
+  (``ts_delta.h``) in place of ``modified() && valid()``: ``lag`` / ``gate`` /
+  ``throttle`` / ``take`` / ``drop`` / ``step`` / ``slice_`` / ``freeze`` /
+  ``feedback`` / ``pass_through_node`` / ``make_tsd``. The loss is one tick for
+  an operator that counts ticks. It is no tick when the source held nothing.
+- A bundle or list that loses its source reads unmodified and reports nothing
+  for the sets and dictionaries in it (TS-17). ``capture_change_to_forward()``
+  therefore reads their members from what the input showed before the cycle, and
+  ``forward_change()`` empties them in the output. A scalar beside them keeps
+  its last value (hgraph#2490). Use this pair in place of ``capture_delta()``
+  and ``forward_delta()`` in a node that passes changes on.
+- A node that skips ticks can hold members that the loss does not name, so it
+  empties its output: ``take`` with a reset, ``drop`` by time, ``step``,
+  ``slice_``, and ``filter_`` when it opens after the loss.
+- ``dedup`` of a set, a set plus or minus an item, and ``difference_`` of two
+  dictionaries take an operand without a source as empty once they have a
+  result. The first result still waits for every operand (OP-6).
 
 Registration translation units
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

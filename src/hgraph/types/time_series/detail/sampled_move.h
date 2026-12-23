@@ -32,6 +32,11 @@ namespace hgraph::detail
     [[nodiscard]] HGRAPH_EXPORT SampledMove indexed_child_move(const SampledMove &parent, std::size_t index,
                                                                TSDataView child);
 
+    /** The number of positions the prior bundle or list had before the cycle. A
+        growing list keeps the ones it dropped in the cycle until the cycle ends.
+        One it added in the cycle was never shown. */
+    [[nodiscard]] HGRAPH_EXPORT std::size_t positions_before(const SampledMove &move);
+
     /** A bundle or list with no value. It and everything in it report nothing:
         a value lost with its parent gives no removals (TS-17). */
     [[nodiscard]] HGRAPH_EXPORT bool vacant_structure(const TSDataView &data);

@@ -1012,6 +1012,12 @@ namespace hgraph::python_bridge
              "Return a keyed child output, or None when the key is absent.")
         .def("pop", &PyOutput::pop, nb::arg("key"),
              "Remove a dictionary child output and return it, or None when absent.")
+        .def("_clear_lost_structures",
+             [](const PyOutput &self, const PyTimeSeries &input) {
+                 clear_lost_structures(self.checked(), input.checked());
+             },
+             nb::arg("input"),
+             "Empty the sets and dictionaries of each bundle or list that has no source in ``input``.")
         .def_prop_ro("key_set", &PyOutput::key_set,
                      "A zero-copy set output over the keys of a dictionary output.")
         .def("keys", &PyOutput::keys,

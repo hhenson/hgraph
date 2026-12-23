@@ -132,6 +132,9 @@ namespace hgraph
             {
                 unsubscribe_keys_noexcept();
                 destroy_entries_without_output_noexcept();
+                // The banks can hold entries in each other's memory
+                // (adopt_surviving_entries), so empty both before either goes.
+                previous_entries.destroy_all();
             }
 
             // Slot ids and payload lifetime mirror the current __keys__ source:
@@ -160,6 +163,9 @@ namespace hgraph
             // deltas do not say what changed since the children were last
             // reconciled. The next pass compares whole state and rebinds.
             bool               pass_abandoned{false};
+            // The kept children changed slots, so whatever named them by slot
+            // was dropped and the next evaluation looks at every child.
+            bool               entries_moved{false};
             bool               selective_repoint_bindings{false};
             std::vector<Value> membership_changed_keys{};
             std::vector<Value> repoint_modified_keys{};
@@ -293,6 +299,34 @@ namespace hgraph
                 }
                 entries.swap(previous_entries);
                 previous_entries_retired_at = evaluation_time;
+            }
+
+            /** Take the running children whose key is in ``keys_set`` back from
+                the retired bank, each at the slot its key has there. Returns
+                whether any child was kept. */
+            [[nodiscard]] bool adopt_surviving_entries(const TSSDataView &keys_set)
+            {
+                entries.reserve_to(keys_set.slot_capacity());
+                bool any = false;
+                for (std::size_t slot = 0; slot < previous_entries.slot_capacity(); ++slot)
+                {
+                    auto *entry = previous_entries.entry_at(slot);
+                    if (entry == nullptr || !entry->graph.has_value() || !entry->graph.view().started()) { continue; }
+                    const auto target = keys_set.find_slot(entry->key.view());
+                    if (target >= keys_set.slot_capacity())
+                    {
+                        throw std::logic_error("map_ kept a child whose key left the key source");
+                    }
+                    previous_entries.move_entry_to(slot, entries, target);
+                    entry->schedule_context.slot        = target;
+                    entry->schedule_context.pulled_when = MAX_DT;
+                    any = true;
+                }
+                clear_evaluation_slots();
+                clear_due_now_entries();
+                child_schedule_queue.clear();
+                entries_moved = any;
+                return any;
             }
 
             [[nodiscard]] MapKeyEntry *entry_at(std::size_t slot)
@@ -616,6 +650,25 @@ namespace hgraph
                 failures.capture([&] {
                     remove_entry_at_slot(view, context, storage, output_mutation, error_mutation,
                                          slot, evaluation_time);
+                });
+            }
+            failures.rethrow_if_any();
+        }
+
+        /** Remove the children whose key ``keys_set`` does not hold. */
+        void remove_departed_entries(const NodeView &view, const MapNodeContext &context, MapNodeStorage &storage,
+                                     const TSSDataView &keys_set, DateTime evaluation_time)
+        {
+            auto output_mutation = begin_map_output_mutation(view, evaluation_time);
+            auto error_mutation  = begin_map_error_mutation(view, evaluation_time);
+            FirstExceptionRecorder failures;
+            for (std::size_t slot = 0; slot < storage.entries.slot_capacity(); ++slot)
+            {
+                const auto *entry = storage.entries.entry_at(slot);
+                if (entry == nullptr || keys_set.contains(entry->key.view())) { continue; }
+                failures.capture([&] {
+                    remove_entry_at_slot(view, context, storage, output_mutation ? &*output_mutation : nullptr,
+                                         error_mutation ? &*error_mutation : nullptr, slot, evaluation_time);
                 });
             }
             failures.rethrow_if_any();
@@ -1117,14 +1170,29 @@ namespace hgraph
             if (keys_source_replaced && storage.entries.has_entries() &&
                 !preserve_compatible_entries)
             {
-                auto output_mutation = begin_map_output_mutation(view, evaluation_time);
-                auto error_mutation  = begin_map_error_mutation(view, evaluation_time);
-                remove_all_entries(view, context, storage,
-                                   output_mutation ? &*output_mutation : nullptr,
-                                   error_mutation ? &*error_mutation : nullptr, evaluation_time);
-                storage.unsubscribe_keys_noexcept();
-                storage.retire_entries(evaluation_time);
-                storage.primed = false;
+                if (keys_input.valid())
+                {
+                    // A key in both sources keeps its child, at the slot the new
+                    // source gives it. A new child would write what it adds over
+                    // the element of the old one, and lose its state
+                    // (hgraph#2483).
+                    const auto key_set = keys_input.data_view().as_set();
+                    remove_departed_entries(view, context, storage, key_set, evaluation_time);
+                    storage.unsubscribe_keys_noexcept();
+                    storage.retire_entries(evaluation_time);
+                    preserve_compatible_entries = storage.adopt_surviving_entries(key_set);
+                }
+                else
+                {
+                    auto output_mutation = begin_map_output_mutation(view, evaluation_time);
+                    auto error_mutation  = begin_map_error_mutation(view, evaluation_time);
+                    remove_all_entries(view, context, storage,
+                                       output_mutation ? &*output_mutation : nullptr,
+                                       error_mutation ? &*error_mutation : nullptr, evaluation_time);
+                    storage.unsubscribe_keys_noexcept();
+                    storage.retire_entries(evaluation_time);
+                }
+                storage.primed = preserve_compatible_entries;
             }
             const bool keys_observer_changed = storage.observe_keys_source(keys_source.handle());
             if (!keys_input.valid())
@@ -1289,7 +1357,7 @@ namespace hgraph
 
             auto root_input = view.input(evaluation_time);
             auto keys_input = root_input.indexed_child_at(*context.spec.keys_input_index);
-            bool full_scan = storage.refresh_all_bindings || !was_primed;
+            bool full_scan = storage.refresh_all_bindings || !was_primed || storage.entries_moved;
 
             for (const auto &arg : context.access.args)
             {
@@ -1416,6 +1484,29 @@ namespace hgraph
             (void)mutation.move_value_from(std::move(error_value));
         }
 
+        /** Bind the running child at ``slot`` again when a source it reads moved. */
+        void refresh_child_bindings(const NodeView &view, const MapNodeContext &context, MapNodeStorage &storage,
+                                    std::size_t slot, DateTime evaluation_time)
+        {
+            const bool membership_changed = storage.membership_changed_slots.test(slot);
+            if (!storage.refresh_all_bindings && !membership_changed) { return; }
+            auto *entry = storage.entry_at(slot);
+            if (entry == nullptr || !entry->graph.has_value() || !entry->graph.view().started()) { return; }
+
+            auto        child      = entry->graph.view();
+            const auto &child_spec = entry_child_spec(context.spec, *entry);
+            const bool silent_repoint = storage.selective_repoint_bindings && !membership_changed &&
+                                        !storage.repoint_modified_slots.test(slot);
+            const TSOutputView key_source = entry->key_source.bound() ? entry->key_source.view(evaluation_time)
+                                                                      : TSOutputView{};
+            runtime_detail::bind_mapped_child_inputs(view, child, evaluation_time, child_spec, context.access,
+                                                     entry->key.view(), key_source, std::nullopt, silent_repoint);
+            runtime_detail::bind_mapped_child_output(view, child, evaluation_time, child_spec.output_binding,
+                                                     context.access, entry->key.view(), key_source,
+                                                     entry_output_binding_mode(context.spec, child_spec),
+                                                     silent_repoint);
+        }
+
         // Evaluates the keyed children, supporting pause/resume: a child that pauses (a
         // mesh nested in the child needs a sibling) propagates the pause — we save the slot
         // cursor and return false so the enclosing mesh resolves the dependency and
@@ -1438,6 +1529,19 @@ namespace hgraph
                     map_reconcile_keys(view, context, storage, evaluation_time,
                                        std::exchange(storage.pass_abandoned, false));
                 prepare_map_evaluation_slots(view, context, storage, evaluation_time, was_primed);
+                if (storage.entries_moved)
+                {
+                    // A new child is bound when it is created. Bind the kept
+                    // ones before any child runs too, so that one that raises
+                    // leaves no other on the old source.
+                    for (const auto slot : storage.evaluation_slots)
+                    {
+                        refresh_child_bindings(view, context, storage, slot, evaluation_time);
+                    }
+                    storage.refresh_all_bindings = false;
+                    storage.membership_changed_slots.clear();
+                    storage.entries_moved = false;
+                }
             }
             const bool captures_errors = view.has_error_output() && view.schema() != nullptr &&
                                          view.schema()->captures_errors;
@@ -1459,24 +1563,7 @@ namespace hgraph
                 // stopped children never evaluate.
                 if (!child.started()) { continue; }
                 const auto &child_spec = entry_child_spec(spec, *entry);
-                const bool membership_changed = storage.membership_changed_slots.test(slot);
-                if (storage.refresh_all_bindings || membership_changed)
-                {
-                    const bool silent_repoint = storage.selective_repoint_bindings &&
-                                                !membership_changed &&
-                                                !storage.repoint_modified_slots.test(slot);
-                    const TSOutputView key_source = entry->key_source.bound()
-                                                        ? entry->key_source.view(evaluation_time)
-                                                        : TSOutputView{};
-                    runtime_detail::bind_mapped_child_inputs(view, child, evaluation_time, child_spec,
-                                                             context.access, entry->key.view(), key_source,
-                                                             std::nullopt, silent_repoint);
-                    runtime_detail::bind_mapped_child_output(view, child, evaluation_time,
-                                                             child_spec.output_binding, context.access,
-                                                             entry->key.view(), key_source,
-                                                             entry_output_binding_mode(spec, child_spec),
-                                                             silent_repoint);
-                }
+                refresh_child_bindings(view, context, storage, slot, evaluation_time);
 
                 const bool resume_this = resuming && position == start_position;
                 if (child.next_scheduled_time() <= evaluation_time || resume_this)
@@ -1584,6 +1671,7 @@ namespace hgraph
             storage.primed = false;
             storage.pass_abandoned = false;
             storage.refresh_all_bindings = false;
+            storage.entries_moved = false;
             storage.selective_repoint_bindings = false;
             storage.membership_changed_keys.clear();
             storage.repoint_modified_keys.clear();

@@ -6,6 +6,8 @@
 #include <hgraph/types/time_series/ts_output/apply_value.h>
 #include <hgraph/types/time_series/ts_data/current_state_ops.h>
 
+#include <optional>
+
 namespace hgraph
 {
     class TSDataView;
@@ -86,6 +88,44 @@ namespace hgraph
         events, while excluding scheduling-only empty structural deltas. */
     [[nodiscard]] HGRAPH_EXPORT bool delta_is_observable(
         const TSInputView &in, const ValueView &delta);
+
+    /** True when a node that passes on the changes of ``in`` has one to pass on
+        this cycle. That is a tick of a valid input, or the loss of a source
+        that showed members of a set or dictionary (TS-15, TS-17). A set or
+        dictionary input reports such a loss itself. A bundle or list reads
+        unmodified and reports nothing, so the members come from what it showed
+        before the cycle. The next source lists its members as added and removes
+        none, so a node that skips the loss keeps the old members (hgraph#2466,
+        hgraph#2490). No other kind has a loss to pass on. */
+    [[nodiscard]] HGRAPH_EXPORT bool has_change_to_forward(const TSInputView &in);
+
+    /** The delta of the change ``has_change_to_forward`` reports. It is
+        ``capture_delta``, and for a bundle or list that lost its source, at the
+        root or inside one that is still valid, the removals of the members of
+        each set and dictionary in it. It names no other child of a lost one:
+        those keep their last value. */
+    [[nodiscard]] HGRAPH_EXPORT Value capture_change_to_forward(const TSInputView &in);
+
+    /** Write that change to ``out``. A lost source takes every member of
+        ``out`` along, also those an earlier skipped tick left there. */
+    HGRAPH_EXPORT void forward_change(const TSOutputView &out, const TSInputView &in);
+
+    /** Empty each set and dictionary at or below ``data`` that holds a value.
+        A scalar beside them in a bundle or list keeps its value. */
+    HGRAPH_EXPORT void clear_members(const TSDataView &data, DateTime evaluation_time);
+
+    /** ``clear_members`` for each part of ``out`` whose bundle or list in ``in``
+        has no source. A caller that writes the delta of ``in`` itself needs it:
+        that delta names no such loss. */
+    HGRAPH_EXPORT void clear_lost_structures(const TSOutputView &out, const TSInputView &in);
+
+    namespace ts_data_detail
+    {
+        /** The delta of a valid bundle or list together with the withdrawals of
+            the bundles and lists inside it that lost their source. None when no
+            such child did: ``capture_delta`` is the whole change then. */
+        [[nodiscard]] HGRAPH_EXPORT std::optional<Value> capture_with_lost_children(const TSInputView &in);
+    }
 
     /** Validate the portable window change set before mutating a destination.
         An arrival is represented by a zero-or-one list. Each removal owns its

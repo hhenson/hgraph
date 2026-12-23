@@ -1,3 +1,5 @@
+#include "../types/time_series/detail/sampled_move.h"
+
 #include <hgraph/runtime/feedback_node.h>
 
 #include <hgraph/runtime/graph.h>
@@ -330,7 +332,16 @@ namespace hgraph
             }
             else if (cache == nullptr || !try_copy_native_feedback_delta(source, input, *cache))
             {
-                copy_feedback_delta(source, input);
+                if (input.valid())
+                {
+                    if (auto change = ts_data_detail::capture_with_lost_children(input))
+                    {
+                        source.replace_state(std::move(*change));
+                    }
+                    else { copy_feedback_delta(source, input); }
+                }
+                else if (has_change_to_forward(input)) { source.replace_state(capture_change_to_forward(input)); }
+                else { return false; }
             }
             return true;
         }
@@ -435,7 +446,10 @@ namespace hgraph
         node_schema.input_schema = input_schema;
         node_schema.node_kind    = NodeKind::Sink;
         node_schema.active_inputs = std::vector<std::size_t>{0};
-        node_schema.valid_inputs  = std::vector<std::size_t>{0};
+        // A set or dictionary that loses its source is invalid, and what it
+        // held has to go, also in a bundle or list (hgraph#2466, hgraph#2490).
+        const bool reports_loss = detail::contains_keyed(&schema) && !schema.contains_window();
+        node_schema.valid_inputs = reports_loss ? std::vector<std::size_t>{} : std::vector<std::size_t>{0};
 
         NodeCallbacks callbacks;
         callbacks.start    = &start_feedback_sink;

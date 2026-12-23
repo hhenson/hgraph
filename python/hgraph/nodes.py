@@ -1,7 +1,7 @@
 """hgraph.nodes - helper nodes (hgraph parity; python impls as upstream)."""
 from typing import Type
 
-from ._wiring import (compute_node, graph, wire, REMOVE_IF_EXISTS, TSD_OUT, TSS_OUT,
+from ._wiring import (compute_node, graph, wire, REMOVE_IF_EXISTS, TSB_OUT, TSD_OUT, TSS_OUT,
                       operator_function)
 from ._types import (TS, TSD, TSS, K, K_1,
                      COMPOUND_SCALAR, NUMBER, SCALAR, TIME_SERIES_TYPE,
@@ -139,10 +139,13 @@ def _stale_keys(ts, output):
 
 
 def _keys_where_true_for(tp):
-    @compute_node
+    @compute_node(valid=())
     def keys_where_true(ts: TSD[tp, TS[bool]], _output: TSS_OUT[tp] = None) -> TSS[tp]:
         from ._wiring import Removed
 
+        if not ts.valid:
+            # Without a source no key is true (hgraph#2461).
+            return {Removed(key) for key in _stale_keys(ts, _output)} or None
         delta = {Removed(key) for key in _stale_keys(ts, _output)}
         for key in ts.removed_keys():
             delta.add(Removed(key))
@@ -157,10 +160,12 @@ def _keys_where_true_for(tp):
 
 
 def _where_true_for(tp):
-    @compute_node
+    @compute_node(valid=())
     def where_true(ts: TSD[tp, TS[bool]], _output: TSD_OUT[tp, TS[bool]] = None) -> TSD[tp, TS[bool]]:
         from ._wiring import REMOVE_IF_EXISTS
 
+        if not ts.valid:
+            return {key: REMOVE_IF_EXISTS for key in _stale_keys(ts, _output)} or None
         out = {key: REMOVE_IF_EXISTS for key in _stale_keys(ts, _output)}
         for key, value in ts.modified_items():
             if value.value:
@@ -190,10 +195,14 @@ from ._wiring import compute_node as _compute_node
 from ._types import TIME_SERIES_TYPE as _TST
 
 
-@_compute_node
-def pass_through_node(ts: _TST) -> _TST:
+@_compute_node(valid=())
+def pass_through_node(ts: _TST, _output: TSB_OUT = None) -> _TST:
     """hgraph's pass_through_node: forward each tick unchanged."""
-    return ts.delta_value
+    # An input that loses its source is invalid, and the members it showed have
+    # to go. The delta of a set or dictionary removes them (hgraph#2466). A
+    # bundle or list reports nothing for the ones in it (hgraph#2490).
+    _output._clear_lost_structures(ts)
+    return ts.delta_value if ts.valid else ts.delta_value or None
 
 
 class _FlattenTslValues:
