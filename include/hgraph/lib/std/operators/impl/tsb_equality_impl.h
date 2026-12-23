@@ -198,6 +198,14 @@ namespace hgraph::stdlib::tsb_equality_detail
             return (lhs == time_series_schema_at(context, 1) && answers_at_start(*lhs)) == AtStart;
         }
 
+        // The plan is derived: ``start`` makes it from the schema again, so a
+        // checkpoint has nothing to save for this node (hgraph#2568).
+        static const NodeCheckpointOps &checkpoint_ops() noexcept
+        {
+            static const NodeCheckpointOps ops{.supported = true};
+            return ops;
+        }
+
         static void start(In<"lhs", TsVar<"L">, InputValidity::Unchecked> lhs, State<PairPlan> plan)
         {
             const TSInputView &left = lhs;
