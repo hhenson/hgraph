@@ -245,7 +245,7 @@ def bundle_type(kind, port):
 
 
 def complete_result(form, kind, left, right):
-    """The 0.9.39 result, or None for a combination that 0.9.39 did not accept."""
+    """The 0.9.39 result, or None if 0.9.39 did not accept the combination or hgraph#2556 affects it."""
     passive_left = form.endswith(("passive left", "passive both")) and "from_ts" not in left
     passive_right = form.endswith(("passive right", "passive both")) and "from_ts" not in right
     if form == "field, other field passive":
@@ -278,26 +278,32 @@ def run(op, form, kind, left, right, inputs):
     return "".join("-" if value is None else "FT"[value] for value in results)
 
 
-def compared_as_operands_without_ne(form, kind):
+def has_operator(op, form, kind):
     """``ne_`` has no overload for two sets or two dictionaries, in 0.9.39 either."""
-    return form.startswith("operand") and kind in {"set", *DICTIONARIES}
+    return op is eq_ or not (form.startswith("operand") and kind in {"set", *DICTIONARIES})
 
 
-@pytest.mark.parametrize("op", [eq_, ne_], ids=["eq_", "ne_"])
-@pytest.mark.parametrize("kind", SHAPES)
-@pytest.mark.parametrize("form", FORMS)
-def test_complete_operands(form, kind, op):
-    if op is ne_ and compared_as_operands_without_ne(form, kind):
-        pytest.skip("no ne_ overload")
-    expected, actual = {}, {}
-    for left, right in itertools.product(SHAPES[kind].ports, repeat=2):
-        result = complete_result(form, kind, left, right)
-        if result is not None:
-            expected[left, right] = negated(result) if op is ne_ else result
-            actual[left, right] = run(op, form, kind, left, right, COMPLETE_INPUTS)
-    if not expected:
-        pytest.skip("0.9.39 did not accept this shape")
-    assert actual == expected
+def complete_results(form, kind):
+    """The 0.9.39 results by pair of ports, without the pairs that have none to compare with."""
+    pairs = itertools.product(SHAPES[kind].ports, repeat=2)
+    results = {pair: complete_result(form, kind, *pair) for pair in pairs}
+    return {pair: result for pair, result in results.items() if result is not None}
+
+
+#: Only what can be compared is a case, so that no case is skipped.
+COMPLETE = [
+    pytest.param(form, kind, op, results, id=f"{form}-{kind}-{op_name}")
+    for form, kind in itertools.product(FORMS, SHAPES)
+    if (results := complete_results(form, kind))
+    for op_name, op in (("eq_", eq_), ("ne_", ne_))
+    if has_operator(op, form, kind)
+]
+
+
+@pytest.mark.parametrize(["form", "kind", "op", "results"], COMPLETE)
+def test_complete_operands(form, kind, op, results):
+    expected = {pair: negated(result) if op is ne_ else result for pair, result in results.items()}
+    assert {pair: run(op, form, kind, *pair, COMPLETE_INPUTS) for pair in results} == expected
 
 
 LEFT_LACKS_MEMBER = {"a": [1, None, None], "b": [None, 2, None], "c": [2, None, None], "y": [1, None, 2]}
