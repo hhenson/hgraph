@@ -11,7 +11,7 @@ from hgraph.adaptors.data_catalogue import (
     DataCatalogue, DataCatalogueEntry, DataEnvironment, DataEnvironmentEntry,
     Scope, subscribe, subscribe_adaptor_impl,
 )
-from hgraph.adaptors.data_catalogue.data_scopes import StringScope
+from hgraph.adaptors.data_catalogue.data_scopes import IntegerScope, StringScope
 from hgraph.adaptors.data_catalogue.publish import publish, publish_adaptor_impl
 from hgraph.adaptors.sql import (
     BatchSqlDataSource,
@@ -25,7 +25,8 @@ from hgraph.adaptors.sql import (
     sql_write_adaptor,
     sql_write_adaptor_impl,
 )
-from hgraph.adaptors.sql.sql_adaptor_batch import render_batch_query
+from hgraph.adaptors.sql.sql_adaptor_batch import (
+    render_batch_query, with_filter_defaults)
 from hgraph.adaptors.sql.sql_connection import parse_connection_params
 from hgraph.adaptors.sql.sql_publisher import SqlDataSink
 from hgraph.adaptors.sql.sql_subscriber import SqlDataSource
@@ -607,6 +608,117 @@ def test_batch_sql_request_waits_for_its_own_scope():
         {(1,): _batch_query("'A'", 5)},
         {(2,): _batch_query("'B'", 5)},
     ]
+
+
+class _DefaultSymbolScope(_SymbolSequenceScope):
+    def default(self):
+        return "A"
+
+
+@pytest.mark.integration
+def test_sql_batch_adaptor_answers_a_request_with_the_scope_default(tmp_path):
+    """Alone, and in one batch with a request that names another value."""
+    database = tmp_path / "batch-defaults.sqlite"
+    with sqlite3.connect(database) as connection:
+        connection.execute("create table rows (symbol text, value integer)")
+        connection.executemany(
+            "insert into rows values (?, ?)", [("A", 1), ("B", 2), ("C", 3)])
+
+    scope = frozendict({"symbol": _DefaultSymbolScope(), "minimum": _MinimumScope()})
+    requests = {
+        ("alone", "default"): {},
+        ("mixed", "default"): {},
+        ("mixed", "B"): {"symbol": "B"},
+    }
+    captured = {}
+
+    @hg.sink_node
+    def capture(
+        name: tuple[str, ...],
+        response: hg.TSB[hg.stream.Stream[hg.stream.Data[hg.Frame[_BatchRow]]]],
+        engine: hg.EvaluationEngineApi = None,
+    ):
+        if response.status.value in (StreamStatus.ERROR, StreamStatus.FATAL):
+            raise RuntimeError(f"{name}: {response.status_msg.value}")
+        if response.status.value is StreamStatus.OK:
+            captured[name] = [
+                row["symbol"] for row in response["values"].value.to_pylist()]
+            if len(captured) == len(requests):
+                engine.request_engine_stop()
+
+    @hg.graph
+    def app():
+        hg.register_adaptor(
+            "database", sql_adaptor_batch_impl,
+            batch_period=timedelta(milliseconds=10))
+        hg.register_adaptor(
+            f"sqlite:///{database}", sql_read_adaptor_raw_impl)
+        for name, options in requests.items():
+            capture(name, sql_adaptor_batch[_BatchRow](
+                replace(_MINIMUM_SOURCE, name=name[0]), scope,
+                hg.const(frozendict(options), hg.TS[dict[str, object]]),
+                path="database"))
+
+    with hg.GlobalContext(hg.GlobalState()):
+        with _environment(database):
+            hg.run_graph(
+                app, run_mode=hg.EvaluationMode.REAL_TIME, end_time=_end_time())
+
+    assert captured == {
+        ("alone", "default"): ["A"],
+        ("mixed", "default"): ["A"],
+        ("mixed", "B"): ["B"],
+    }
+
+
+def test_batch_sql_filter_default_is_named_in_the_options():
+    defaulted = frozendict({"symbol": _DefaultSymbolScope(), "minimum": _MinimumScope()})
+    out = hg.eval_node(
+        with_filter_defaults, [_MINIMUM_SOURCE], [defaulted, None, _MINIMUM_SCOPE],
+        [frozendict(), frozendict({"symbol": "B"}), frozendict()])
+
+    # Only filters are named, and only when the scope has a default for them.
+    assert [dict(value) for value in out] == [{"symbol": "A"}, {"symbol": "B"}, {}]
+
+
+def test_batch_sql_request_without_a_filter_value_does_not_share(caplog):
+    options = {1: frozendict(), 2: frozendict({"symbol": "B"})}
+
+    out = _render_batch(
+        [frozendict({key: _MINIMUM_SCOPE for key in options})], [frozendict(options)])
+
+    assert dict(out[0]) == {(2,): _batch_query("'B'", 0)}
+    assert "Collected None values" in caplog.text
+
+
+def test_batch_sql_renders_one_value_of_a_plain_scope_as_it_is():
+    source = BatchSqlDataSource(
+        source_path="database", name="rows", query="value = {value}",
+        filters={"value": "value = {0}"})
+    scope = frozendict({"value": IntegerScope(5)})
+
+    def render(*values):
+        keys = range(1, len(values) + 1)
+        (out,) = hg.eval_node(
+            render_batch_query, [source], [frozendict({key: scope for key in keys})],
+            [frozendict({key: frozendict({"value": value})
+                         for key, value in zip(keys, values)})])
+        return dict(out)
+
+    assert render(5) == {(1,): "value = 5"}
+    assert render(5, 5) == {(1, 2): "value = 5"}
+
+
+def test_batch_sql_query_is_rendered_again_when_a_scope_changes():
+    options = frozendict({1: frozendict({"symbol": "A"})})
+
+    out = _render_batch(
+        [frozendict({1: _MINIMUM_SCOPE}),
+         frozendict({1: frozendict({"symbol": _SYMBOL, "minimum": _MinimumScope(10)})})],
+        [options, None])
+
+    assert [dict(tick) for tick in out] == [
+        {(1,): _batch_query("'A'", 0)}, {(1,): _batch_query("'A'", 10)}]
 
 
 def test_catalogue_subscribe_routes_batch_sql_source(tmp_path):

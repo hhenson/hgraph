@@ -16,7 +16,8 @@ from hgraph.adaptors.data_catalogue import DataEnvironment
 from hgraph.stream import StreamStatus
 
 from .delta_adaptor_raw import (
-    DeltaSchemaMode, DeltaWriteMode, _TIME_STREAM, delta_write_adaptor_raw,
+    DeltaSchemaMode, DeltaWriteMode, _TIME_STREAM, _base_path, _credentials,
+    _storage_options, _write_frame, delta_write_adaptor_raw,
 )
 
 __all__ = ("publish_tsd_to_delta_table", "tsd_to_frame_batched")
@@ -81,10 +82,12 @@ def _frame_schema(key_type, names, types):
 
 @compute_node(valid=("table", "max_rows"))
 def _batch_table(
-    table: TS[TABLE], max_rows: TS[int], flush: TS[bool], _state: STATE = None,
+    table: TS[TABLE], max_rows: TS[int], flush: TS[bool],
+    table_name: str = "", schema_names: tuple[str, ...] = (),
+    write_at_stop: object = None, _state: STATE = None,
 ) -> TS[TABLE]:
     if table.modified:
-        _state.table += table.value
+        _state.table.extend(table.value)
         publish = len(_state.table) >= max_rows.value
     else:
         publish = False
@@ -93,13 +96,46 @@ def _batch_table(
     elif max_rows.modified and len(_state.table) >= max_rows.value:
         publish = True
     if publish:
-        result, _state.table = _state.table, ()
+        result, _state.table = tuple(_state.table), []
         return result
 
 
 @_batch_table.start
 def _batch_table_start(_state: STATE = None):
-    _state.table = ()
+    _state.table = []
+
+
+@_batch_table.stop
+def _batch_table_stop(
+    table_name: str, schema_names: tuple[str, ...], write_at_stop: object = None,
+    _state: STATE = None,
+):
+    # The node cannot tick while it stops, so the publisher writes directly.
+    if not _state.table:
+        return
+    if write_at_stop is not None:
+        try:
+            write_at_stop(_rows_to_frame(_state.table, schema_names))
+            return
+        except Exception:
+            logger.exception("Delta table write error for %s at stop", table_name)
+    logger.error(
+        "Delta batch for %s: %d unwritten rows dropped at stop",
+        table_name, len(_state.table))
+
+
+def _rows_to_frame(table_rows, schema_names):
+    rows = []
+    for row in table_rows:
+        timestamp = row[0]
+        rows.append({
+            "__date__": timestamp.date(),
+            "__timestamp__": timestamp,
+            "__is_deleted__": row[2],
+            "key": row[3],
+            **dict(zip(schema_names, row[4:])),
+        })
+    return pa.Table.from_pylist(rows)
 
 
 @compute_node
@@ -108,17 +144,7 @@ def _table_to_frame(
     _schema: type[SCHEMA] = AUTO_RESOLVE,
 ) -> TS[Frame[SCHEMA]]:
     try:
-        rows = []
-        for row in table.value:
-            timestamp = row[0]
-            rows.append({
-                "__date__": timestamp.date(),
-                "__timestamp__": timestamp,
-                "__is_deleted__": row[2],
-                "key": row[3],
-                **dict(zip(schema_names, row[4:])),
-            })
-        return pa.Table.from_pylist(rows)
+        return _rows_to_frame(table.value, schema_names)
     except Exception:
         logger.exception("Failed to create Delta frame from TABLE for %s", _schema)
         raise
@@ -128,6 +154,8 @@ def _tsd_to_frame_batched(
     tsd: TSD,
     max_rows: TS[int] = DEFAULT_DELTA_PUBLISH_BATCH_SIZE,
     flush_period: TS[timedelta] = DEFAULT_DELTA_PUBLISH_FLUSH_PERIOD,
+    table_name: str = "tsd_to_frame_batched",
+    write_at_stop: object = None,
 ):
     """Convert native TSD table deltas to reference-compatible Delta batches."""
     ts_type = _TsExpr(_unwrap(tsd).ts_type, repr(_unwrap(tsd).ts_type))
@@ -138,7 +166,8 @@ def _tsd_to_frame_batched(
             __key_arg__="key")
         return _tsd_to_frame_batched(
             rekey(tsd, scalar_keys), max_rows=max_rows,
-            flush_period=flush_period)
+            flush_period=flush_period, table_name=table_name,
+            write_at_stop=write_at_stop)
 
     key_type = schema.types[3]
     names = tuple(schema.keys[4:])
@@ -146,6 +175,7 @@ def _tsd_to_frame_batched(
     batched = _batch_table(
         to_table(tsd), max_rows,
         schedule(flush_period, initial_delay=True),
+        table_name, names, write_at_stop,
     )
     return (_table_to_frame[SCHEMA:frame_schema](
         batched, schema_names=names), frame_schema)
@@ -168,13 +198,23 @@ def publish_tsd_to_delta_table(
     max_rows: TS[int] = DEFAULT_DELTA_PUBLISH_BATCH_SIZE,
     flush_period: TS[timedelta] = DEFAULT_DELTA_PUBLISH_FLUSH_PERIOD,
 ) -> _TIME_STREAM:
-    frame, frame_schema = _tsd_to_frame_batched(
-        tsd, max_rows=max_rows, flush_period=flush_period)
     cache_location = DataEnvironment.current().get_entry(
         "table_history_path").environment_path
+    target = table_name.replace(" ", "_")
+
+    def write_at_stop(data):
+        base = _base_path(cache_location)
+        base, options = _credentials(_storage_options(base), base)
+        _write_frame(
+            options, base + target, DeltaWriteMode.APPEND, DeltaSchemaMode.MERGE,
+            (), ("__date__",), data)
+
+    frame, frame_schema = _tsd_to_frame_batched(
+        tsd, max_rows=max_rows, flush_period=flush_period,
+        table_name=table_name, write_at_stop=write_at_stop)
     written = delta_write_adaptor_raw(
         path=cache_location,
-        table=table_name.replace(" ", "_"),
+        table=target,
         data=frame,
         write_mode=DeltaWriteMode.APPEND,
         keys=(),
