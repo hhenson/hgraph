@@ -49,6 +49,7 @@
 #include <optional>
 #include <stdexcept>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 
 #include <string>
 #include <vector>
@@ -1459,6 +1460,81 @@ namespace
         static Port<S> compose(Wiring &w, Port<TSD<Int, S>> d)
         {
             return Op(w, wire<stdlib::getitem_>(w, d, Int{0})).template as<S>();
+        }
+    };
+
+    using HeldInner = UnNamedTSB<Field<"s", TSS<Int>>, Field<"d", TSD<Int, TS<Int>>>, Field<"v", TS<Int>>>;
+    using HeldOuter = UnNamedTSB<Field<"inner", HeldInner>, Field<"w", TS<Int>>>;
+
+    /** Phase 0 holds {1, 2}, phase 1 has no value, phase 2 holds {2, 3}. The
+        bundle is invalidated in place, so no link moves (hgraph#2490). */
+    struct WriteHeld
+    {
+        static constexpr auto name = "write_held";
+        static void eval(In<"phase", TS<Int>> phase, Out<HeldInner> out)
+        {
+            const auto &erased = out.base();
+            if (phase.value() == 1)
+            {
+                static_cast<void>(erased.begin_mutation(out.evaluation_time()).invalidate());
+                return;
+            }
+            const Int first = phase.value() == 0 ? 1 : 2;
+            const auto fields = erased.as_bundle();
+            apply_delta(fields.at(0), set_delta<Int>({first, first + 1}, {}).view());
+            apply_delta(fields.at(1), dict_delta<Int, TS<Int>>({{first, first}, {first + 1, first + 1}}).view());
+            if (phase.value() == 0) { out.field<"v">().set(Int{7}); }
+        }
+    };
+
+    struct ReadHeld
+    {
+        static constexpr auto name = "read_held";
+        static std::string text(const TSInputView &held)
+        {
+            const auto fields = held.as_bundle();
+            const auto s = fields.at(0), d = fields.at(1), v = fields.at(2);
+            std::vector<Int> members, keys;
+            if (s.valid()) { const auto set = s.as_set(); for (const auto m : set.values()) { members.push_back(m.checked_as<Int>()); } }
+            if (d.valid()) { const auto dict = d.as_dict(); for (const auto &[k, c] : dict.items()) { keys.push_back(k.checked_as<Int>()); } }
+            std::ranges::sort(members);
+            std::ranges::sort(keys);
+            return fmt::format("{} {} {}", s.valid() ? fmt::format("{}", fmt::join(members, ",")) : "-",
+                               d.valid() ? fmt::format("{}", fmt::join(keys, ",")) : "-",
+                               v.valid() ? std::to_string(v.value().checked_as<Int>()) : "-");
+        }
+        static void eval(In<"ts", HeldInner, InputValidity::Unchecked> ts, Out<TS<Str>> out) { out.set(text(ts.base())); }
+    };
+
+    struct ReadHeldOuter
+    {
+        static constexpr auto name = "read_held_outer";
+        static void eval(In<"ts", HeldOuter, InputValidity::Unchecked> ts, Out<TS<Str>> out)
+        {
+            const auto fields = ts.base().as_bundle();
+            out.set(ReadHeld::text(fields.at(0)));
+        }
+    };
+
+    template <auto Op>
+    struct InvalidatedHeldGraph
+    {
+        static constexpr auto name = "invalidated_held_graph";
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> phase)
+        {
+            return wire<ReadHeld>(w, Op(w, wire<WriteHeld>(w, phase)).template as<HeldInner>());
+        }
+    };
+
+    /** The same inside a bundle that stays valid. */
+    template <auto Op>
+    struct NestedHeldGraph
+    {
+        static constexpr auto name = "nested_held_graph";
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> phase)
+        {
+            auto outer = stdlib::to_tsb<HeldOuter>(w, wire<WriteHeld>(w, phase), wire<stdlib::const_>(w, Int{1}).as<TS<Int>>());
+            return wire<ReadHeldOuter>(w, Op(w, outer).template as<HeldOuter>());
         }
     };
 
@@ -6928,6 +7004,44 @@ TEST_CASE("a count-based drop forwards withdrawals without changing its neighbor
     CHECK_OUTPUT(eval_node<DropForwardedQuote>(values<Int>(0, 1, 2, 3, none),
                                                values<Bool>(true, true, true, true, true)),
                  values<Str>("7/42", "invalid/42", "invalid/43", "11/43", "11/43"));
+}
+
+TEST_CASE("std operators: the members in a bundle go when it loses its value")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    // hgraph#2490. The scalar beside them keeps its value, as in 0.5.41.
+    const auto phases = values<Int>(0, none, 1, none, 2, none, none);
+    const auto at_once = values<Str>(Str{"1,2 1,2 7"}, none, Str{"  7"}, none, Str{"2,3 2,3 7"}, none, none);
+    const auto one_late = values<Str>(none, Str{"1,2 1,2 7"}, none, Str{"  7"}, none, Str{"2,3 2,3 7"}, none);
+
+    constexpr auto pass     = [](Wiring &w, auto x) { return wire<stdlib::pass_through_node>(w, x); };
+    constexpr auto open     = [](Wiring &w, auto x) { return wire<stdlib::filter_>(w, wire<stdlib::const_>(w, true), x); };
+    constexpr auto throttle = [](Wiring &w, auto x) { return wire<stdlib::throttle>(w, x, MIN_TD); };
+    constexpr auto gate     = [](Wiring &w, auto x) { return wire<stdlib::gate>(w, wire<stdlib::const_>(w, true), x); };
+    constexpr auto take     = [](Wiring &w, auto x) { return wire<stdlib::take>(w, x, Int{100}); };
+    constexpr auto lag      = [](Wiring &w, auto x) { return wire<stdlib::lag>(w, x, MIN_TD); };
+    constexpr auto loop     = [](Wiring &w, auto x) {
+        using S = typename decltype(x)::schema;
+        auto held = stdlib::feedback<S>(w);
+        held(x);
+        return held();
+    };
+
+    CHECK_OUTPUT(eval_node<InvalidatedHeldGraph<pass>>(phases), at_once);
+    CHECK_OUTPUT(eval_node<InvalidatedHeldGraph<open>>(phases), at_once);
+    CHECK_OUTPUT(eval_node<InvalidatedHeldGraph<throttle>>(phases), at_once);
+    CHECK_OUTPUT(eval_node<InvalidatedHeldGraph<gate>>(phases), at_once);
+    CHECK_OUTPUT(eval_node<InvalidatedHeldGraph<take>>(phases), at_once);
+    CHECK_OUTPUT(eval_node<InvalidatedHeldGraph<lag>>(phases), one_late);
+    CHECK_OUTPUT(eval_node<InvalidatedHeldGraph<loop>>(phases), one_late);
+
+    CHECK_OUTPUT(eval_node<NestedHeldGraph<pass>>(phases), at_once);
+    CHECK_OUTPUT(eval_node<NestedHeldGraph<throttle>>(phases), at_once);
+    CHECK_OUTPUT(eval_node<NestedHeldGraph<gate>>(phases), at_once);
+    CHECK_OUTPUT(eval_node<NestedHeldGraph<lag>>(phases), one_late);
+    CHECK_OUTPUT(eval_node<NestedHeldGraph<loop>>(phases), one_late);
 }
 
 TEST_CASE("std operators: a set or dictionary that loses its source gives up its members downstream")

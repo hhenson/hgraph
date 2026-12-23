@@ -143,8 +143,6 @@ def _last_value(tp, node, first, second, *, selector=(True, None, False), ticks_
     [(shape, node) for shape in MOVES for node in NODES if (node, MOVES[shape][0]) != ("dedup", GROWING)],
 )
 def test_a_copy_follows_the_move(node, shape):
-    if (node, shape) == ("dedup", "two levels"):
-        pytest.skip("gap: a nested map_ keeps a removed member when an inner key goes with the move (hgraph#2483)")
     tp, first, second, expected = MOVES[shape]
     if node == "drop":
         # ``drop`` leaves out the first tick, so it starts at the second.
