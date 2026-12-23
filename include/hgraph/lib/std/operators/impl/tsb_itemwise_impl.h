@@ -66,8 +66,31 @@ namespace hgraph::stdlib::tsb_itemwise_impl_detail
         });
     }
 
+    /** Whether two time-series of ``type`` have an ``eq_`` that also wires. The
+        ``eq_`` of a fixed list resolves on the sizes alone and then compares the
+        elements, so the elements of a list must have one too (hgraph#2549). */
+    [[nodiscard]] inline bool has_element_equality(const TSValueTypeMetaData *type)
+    {
+        while (true)
+        {
+            WiringArg arg;
+            arg.kind        = WiringArg::Kind::TimeSeries;
+            arg.port.schema = type;
+            const TSValueTypeMetaData *schema = time_series_schema(arg);
+            if (schema == nullptr) { return false; }
+            // Two bundles of one schema always have an eq_. Resolving it here would
+            // ask this question again of every nested bundle, twice for each level.
+            if (schema->kind == TSTypeKind::TSB) { return true; }
+            const std::array<WiringArg, 2> args{arg, arg};
+            if (resolve_field_operator_output("eq_", args) == nullptr) { return false; }
+            if (schema->kind != TSTypeKind::TSL) { return true; }
+            type = schema->element_ts();
+        }
+    }
+
     /** Whether ``eq_`` over these arguments compares field by field: two TSBs of
-        one schema whose fields all have an ``eq_``. A window, for one, has none. */
+        one schema whose fields all have an ``eq_``. A window, for one, has none,
+        and neither has a fixed list of windows. */
     [[nodiscard]] inline bool compares_by_field(OperatorCallContext context)
     {
         if (context.args.size() != 2) { return false; }
@@ -75,14 +98,7 @@ namespace hgraph::stdlib::tsb_itemwise_impl_detail
         if (schema == nullptr || schema != tsb_schema(context.args[1])) { return false; }
         for (std::size_t index = 0; index < schema->field_count(); ++index)
         {
-            WiringArg field_arg;
-            field_arg.kind        = WiringArg::Kind::TimeSeries;
-            field_arg.port.schema = schema->fields()[index].type;
-            // Two bundles of one schema always have an eq_. Resolving it here would
-            // ask this question again of every nested bundle, twice for each level.
-            if (tsb_schema(field_arg) != nullptr) { continue; }
-            const std::array<WiringArg, 2> field_args{field_arg, field_arg};
-            if (resolve_field_operator_output("eq_", field_args) == nullptr) { return false; }
+            if (!has_element_equality(schema->fields()[index].type)) { return false; }
         }
         return true;
     }

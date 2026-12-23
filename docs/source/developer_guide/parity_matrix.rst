@@ -536,8 +536,9 @@ Standing residue is limited to recorded deviations:
   unequal, so ``[1, -]`` does not equal ``[1, -]``. A dictionary that has never
   ticked compares as an empty one, so a pair of dictionaries always has a
   result. Upstream cannot compare a bundle with a
-  field that has no ``eq_``, such as a window; the native library compares its
-  whole value, where a field missing on both sides is equal (hgraph#2473).
+  field that has no ``eq_``, such as a window or a fixed list of windows; the
+  native library compares its whole value, where a field missing on both sides
+  is equal (hgraph#2473, hgraph#2549).
 - **Float ``TSW`` aggregates follow upstream's recurrence (2026-09-15,
   reversing an audit reading)** — the same 2026-08-15 audit kept ``sum_`` and
   ``mean`` over a ``TSW`` as an O(W) full-window recompute, for bit-exact
