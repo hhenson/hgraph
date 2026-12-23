@@ -1084,6 +1084,12 @@ higher-order subset (``reduce``, ``switch_`` and ``map_`` in
 ``<hgraph/lib/std/std_operators.h>`` umbrella pulls in both the definitions and the
 implementations, plus opt-in expression sugar in ``operators/syntax.h``.
 
+``format_``, ``print_``, ``log_`` and the formatting ``assert_`` share one reader of
+Python-style format strings, ``impl/format_string.h``. It renders from the typed values,
+so a spec such as ``{:.2f}`` applies to the number and not to its text. Their composes
+call the same reader with the argument types, so a constant format that cannot render
+those types is refused at wiring; a format that ticks is checked when it is rendered.
+
 Registration translation units
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

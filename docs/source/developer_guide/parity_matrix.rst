@@ -39,7 +39,7 @@ Accepted deviations (decision list, 2026-09-09)
 
 The differential parity campaign (``tools/parity``) reported 47 outstanding
 discrepancies against released hgraph 0.5.41. Each was decided individually on
-issue #810 as *accept*, *fix* or *discuss*. The twenty-eight accepted here are
+issue #810 as *accept*, *fix* or *discuss*. The twenty-nine accepted here are
 permanent: released behaviour this runtime deliberately does not reproduce.
 Thirteen came from #810; ``if_`` over an already-empty TSD joined them on
 2026-09-15 under the same no-change ruling as ``index_of``, and issue #819's
@@ -59,6 +59,7 @@ What a context's ``__exit__`` receives from a failed node joined on
 2026-12-22 (issue #2331).
 The first result of a TSS and a later scalar joined with the fix of
 issue #2350.
+What a format string refuses joined with the fix of issue #2291.
 ``rekey`` and unique ``flip`` with swapped or shifted targets joined
 with the fix of issue #2345.
 Every one of them is either bounded in
@@ -295,6 +296,16 @@ fingerprinted.
   runtime writes ``{'a': 1}``. ``str_`` of the same TSD agrees -- it has its
   own overload on both sides -- so only the format-placeholder spelling
   differs, and only by the name of the reference's dictionary class.
+- **What a format string refuses.** ``format_``, ``print_``, ``log_`` and
+  ``assert_`` read Python's format strings themselves (``impl/format_string.h``,
+  hgraph#2291); released hgraph calls ``str.format``. They refuse, naming the
+  field, attribute and index access (``{a.b}``, ``{a[0]}``), a field inside a
+  spec, the locale-dependent ``n`` type, and a spec on a type that has no native
+  one, including a Python object with its own ``__format__``. A constant format
+  is refused at wiring, where released hgraph fails when it ticks. With
+  ``__strict__=False`` a missing value prints ``None`` even where its field has a
+  spec, where Python raises. ``{!r}`` of a date or time writes the value, as a
+  container does above.
 - **``json_decode`` of malformed JSON.** Released hgraph silently produces
   nothing; this runtime raises a ``RuntimeError`` naming the parse error.
 - **``to_data_frame``.** Released hgraph yields a ``polars.DataFrame``, this

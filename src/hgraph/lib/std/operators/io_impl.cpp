@@ -1,5 +1,7 @@
 #include <hgraph/lib/std/operators/impl/io_impl.h>
 
+#include <hgraph/lib/std/operators/impl/format_string.h>
+
 namespace hgraph::stdlib
 {
     void register_io_operators()
@@ -107,37 +109,62 @@ namespace hgraph::stdlib
 
     namespace io_impl_detail
     {
+        namespace
+        {
+            /** ``pack_format_args`` names a positional argument ``$<index>``. */
+            [[nodiscard]] std::string positional_name(std::size_t index) { return fmt::format("${}", index); }
+
+            template <typename Argument>
+            [[nodiscard]] std::size_t positional_format_args(const std::vector<Argument> &arguments)
+            {
+                std::size_t count = 0;
+                while (count < arguments.size() && arguments[count].name == positional_name(count)) { ++count; }
+                return count;
+            }
+        }  // namespace
+
         std::string format_bundle(std::string_view format, const TSInputView &packed)
         {
             auto bundle = const_cast<TSInputView &>(packed).as_bundle();
             if (bundle.empty()) { return std::string{format}; }
-            std::string result;
-            result.reserve(format.size());
-            std::size_t positional = 0;
-            for (std::size_t i = 0; i < format.size(); ++i)
+            std::vector<FormatArgument> arguments;
+            arguments.reserve(bundle.size());
+            for (auto [name, child] : bundle.items())
             {
-                if (format[i] != '{')
-                {
-                    result.push_back(format[i]);
-                    continue;
-                }
-                const auto close = format.find('}', i);
-                if (close == std::string_view::npos)
-                {
-                    result.append(format.substr(i));
-                    break;
-                }
-                const std::string_view name = format.substr(i + 1, close - i - 1);
-                auto child = name.empty() ? bundle.at(positional++) : bundle.at(name);
                 // Callers format only once format_arguments_ready holds.
                 if (!child.valid()) { throw std::logic_error("format argument is not valid"); }
-                // A Str renders WITHOUT quoting (python print semantics).
-                const ValueView value = child.value();
-                if (const auto *text = value.try_as<Str>(); text != nullptr) { result.append(*text); }
-                else { result.append(value.to_string()); }
-                i = close;
+                arguments.push_back(FormatArgument{name, child.value()});
             }
-            return result;
+            return render_format_string(format, arguments, positional_format_args(arguments));
+        }
+
+        namespace
+        {
+            /** The types a packed structural bundle was built from. */
+            [[nodiscard]] std::vector<FormatArgumentType> format_argument_types(const WiringPortRef &packed)
+            {
+                std::vector<FormatArgumentType> types;
+                types.reserve(packed.schema->field_count());
+                for (std::size_t index = 0; index < packed.schema->field_count(); ++index)
+                {
+                    const auto &field = packed.schema->fields()[index];
+                    types.push_back(FormatArgumentType{field.name, field.type});
+                }
+                return types;
+            }
+        }  // namespace
+
+        void check_format(std::string_view format, const WiringPortRef &packed)
+        {
+            const auto types = format_argument_types(packed);
+            // With no arguments the text is written as it is, braces included.
+            if (!types.empty()) { check_format_string(format, types, positional_format_args(types)); }
+        }
+
+        void check_format(const WiringPortRef &format, const WiringPortRef &packed)
+        {
+            const auto types = format_argument_types(packed);
+            if (!types.empty()) { check_constant_format_string(format, types, positional_format_args(types)); }
         }
 
         bool format_arguments_ready(const TSInputView &packed)
@@ -156,7 +183,7 @@ namespace hgraph::stdlib
             std::size_t index = 0;
             for (WiringPortRef &port : positional)
             {
-                fields.emplace_back(fmt::format("${}", index++), port.schema);
+                fields.emplace_back(positional_name(index++), port.schema);
                 children.push_back(std::move(port));
             }
             for (auto &[name, port] : named)
