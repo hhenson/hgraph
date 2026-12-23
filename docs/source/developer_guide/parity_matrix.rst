@@ -538,7 +538,12 @@ Standing residue is limited to recorded deviations:
   result. Upstream cannot compare a bundle with a
   field that has no ``eq_``, such as a window or a fixed list of windows; the
   native library compares its whole value, where a field missing on both sides
-  is equal (hgraph#2473, hgraph#2549).
+  is equal (hgraph#2473, hgraph#2549). The fields are compared as the types
+  the bundle declares, whatever ports it was assembled from: an unnamed bundle
+  compares with the named one its field declares, by field name
+  (``declared_source``, ``graph_wiring.rst``). A field that is ``passive()`` on
+  both sides does not tick the result; its current values count when another
+  field ticks (hgraph#2553).
 - **Float ``TSW`` aggregates follow upstream's recurrence (2026-09-15,
   reversing an audit reading)** — the same 2026-08-15 audit kept ``sum_`` and
   ``mean`` over a ``TSW`` as an O(W) full-window recompute, for bit-exact

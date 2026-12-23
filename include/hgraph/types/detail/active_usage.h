@@ -1,5 +1,5 @@
-#ifndef HGRAPH_SRC_TYPES_DETAIL_ACTIVE_USAGE_H
-#define HGRAPH_SRC_TYPES_DETAIL_ACTIVE_USAGE_H
+#ifndef HGRAPH_TYPES_DETAIL_ACTIVE_USAGE_H
+#define HGRAPH_TYPES_DETAIL_ACTIVE_USAGE_H
 
 #include <hgraph/types/graph_wiring_core.h>
 
@@ -25,4 +25,4 @@ namespace hgraph
     }
 }  // namespace hgraph
 
-#endif  // HGRAPH_SRC_TYPES_DETAIL_ACTIVE_USAGE_H
+#endif  // HGRAPH_TYPES_DETAIL_ACTIVE_USAGE_H

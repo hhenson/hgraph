@@ -1,3 +1,5 @@
+from typing import Optional
+
 import pytest
 
 from hgraph import (
@@ -10,6 +12,8 @@ from hgraph import (
     Size,
     WindowSize,
     to_window,
+    passive,
+    ts_schema,
     graph,
     compute_node,
     TIME_SERIES_TYPE,
@@ -312,6 +316,183 @@ def test_eq_tsb_with_a_fixed_list_of_windows():
     a, b = [1, 2, 3], [4, 5, 6]
     assert eval_node(g, a, b, a, b) == [True, True, True]
     assert eval_node(g, a, b, a, [4, 7, 6]) == [True, False, False]
+
+
+class _InnerAB(TimeSeriesSchema):
+    a: TS[int]
+    b: TS[int]
+
+
+class _OuterX(TimeSeriesSchema):
+    x: TSB[_InnerAB]
+    y: TS[int]
+
+
+class _OuterList(TimeSeriesSchema):
+    x: TSL[TSB[_InnerAB], Size[1]]
+
+
+class _OptionalField(TimeSeriesSchema):
+    x: TS[Optional[int]]
+
+
+_UNNAMED = TSB[ts_schema(a=TS[int], b=TS[int])]
+_REVERSED = TSB[ts_schema(b=TS[int], a=TS[int])]
+
+
+@compute_node
+def _named(a: TS[int], b: TS[int]) -> TSB[_InnerAB]:
+    return {"a": a.value, "b": b.value}
+
+
+@compute_node
+def _unnamed(a: TS[int], b: TS[int]) -> _UNNAMED:
+    return {"a": a.value, "b": b.value}
+
+
+@compute_node
+def _reversed(a: TS[int], b: TS[int]) -> _REVERSED:
+    return {"a": a.value, "b": b.value}
+
+
+@compute_node
+def _unnamed_list(a: TS[int], b: TS[int]) -> TSL[_UNNAMED, Size[1]]:
+    return {0: {"a": a.value, "b": b.value}}
+
+
+@compute_node
+def _optional(a: TS[int]) -> TS[Optional[int]]:
+    return a.value
+
+
+@compute_node
+def _ref_unnamed(ts: REF[_UNNAMED]) -> REF[_UNNAMED]:
+    return ts.value
+
+
+@compute_node
+def _ref_reversed(ts: REF[_REVERSED]) -> REF[_REVERSED]:
+    return ts.value
+
+
+@compute_node
+def _ref_unnamed_list(ts: REF[TSL[_UNNAMED, Size[1]]]) -> REF[TSL[_UNNAMED, Size[1]]]:
+    return ts.value
+
+
+@compute_node
+def _ref_outer(ts: REF[TSB[_OuterX]]) -> REF[TSB[_OuterX]]:
+    return ts.value
+
+
+def _outer(x, y):
+    return TSB[_OuterX].from_ts(x=x, y=y)
+
+
+def _list(x):
+    return TSB[_OuterList].from_ts(x=x)
+
+
+def _opt(x):
+    return TSB[_OptionalField].from_ts(x=x)
+
+
+@pytest.mark.parametrize("negate", [False, True])
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize(
+    ["lhs", "rhs"],
+    [
+        pytest.param(lambda a, b: _outer(_unnamed(a, b), a), lambda a, c: _outer(_named(a, c), a), id="unnamed"),
+        # Fields pair by name, not by position.
+        pytest.param(lambda a, b: _outer(_reversed(a, b), a), lambda a, c: _outer(_named(a, c), a), id="reversed"),
+        pytest.param(
+            lambda a, b: _outer(_ref_unnamed(_unnamed(a, b)), a),
+            lambda a, c: _outer(_named(a, c), a),
+            id="ref-field",
+        ),
+        pytest.param(
+            lambda a, b: _outer(_ref_reversed(_reversed(a, b)), a),
+            lambda a, c: _outer(_named(a, c), a),
+            id="reversed-ref-field",
+        ),
+        pytest.param(
+            lambda a, b: _outer(_unnamed(a, b), a),
+            lambda a, c: _ref_outer(_outer(_named(a, c), a)),
+            id="other-side-ref",
+        ),
+        pytest.param(
+            lambda a, b: _ref_outer(_outer(_unnamed(a, b), a)),
+            lambda a, c: _ref_outer(_outer(_named(a, c), a)),
+            id="both-sides-ref",
+        ),
+        pytest.param(
+            lambda a, b: _list(_unnamed_list(a, b)), lambda a, c: _list(TSL.from_ts(_named(a, c))), id="list"
+        ),
+        pytest.param(
+            lambda a, b: _list(TSL.from_ts(_reversed(a, b))),
+            lambda a, c: _list(TSL.from_ts(_named(a, c))),
+            id="assembled-list",
+        ),
+        pytest.param(
+            lambda a, b: _list(_ref_unnamed_list(_unnamed_list(a, b))),
+            lambda a, c: _list(TSL.from_ts(_named(a, c))),
+            id="ref-list",
+        ),
+        pytest.param(lambda a, b: _opt(b), lambda a, c: _opt(_optional(c)), id="optional"),
+    ],
+)
+def test_eq_tsb_assembled_from_ports_of_another_type(lhs, rhs, swap, negate):
+    """The fields are compared as the types the bundle declares (hgraph#2553)."""
+
+    @graph
+    def g(a: TS[int], b: TS[int], c: TS[int]) -> TS[bool]:
+        left, right = lhs(a, b), rhs(a, c)
+        if swap:
+            left, right = right, left
+        return ne_(left, right) if negate else eq_(left, right)
+
+    expected = [True, False, True, True, False]
+    assert eval_node(g, [1, None, 5, None, 6], [2, 3, None, 8, None], [2, None, 3, 8, 9]) == [
+        value != negate for value in expected
+    ]
+
+
+def test_eq_tsb_refuses_a_field_bundle_of_other_fields():
+    @graph
+    def g(a: TS[int], b: TS[int]) -> TS[bool]:
+        partial = TSB[ts_schema(a=TS[int])].from_ts(a=a)
+        return eq_(_outer(partial, a), _outer(_named(a, b), a))
+
+    with pytest.raises(WiringError, match="cannot bind the declared type"):
+        eval_node(g, [1], [1])
+
+
+def test_eq_tsb_samples_a_field_that_is_passive_on_both_sides():
+    """A passive field does not tick the result, and is current when it ticks (hgraph#2553)."""
+
+    @graph
+    def scalar(a: TS[int], b: TS[int], c: TS[int]) -> TS[bool]:
+        return eq_(
+            TSB[_InnerAB].from_ts(a=a, b=passive(b)),
+            TSB[_InnerAB].from_ts(a=a, b=passive(c)),
+        )
+
+    @graph
+    def bundle(a: TS[int], b: TS[int], c: TS[int]) -> TS[bool]:
+        return eq_(_outer(passive(_unnamed(a, b)), a), _outer(passive(_named(a, c)), a))
+
+    @graph
+    def every_field(a: TS[int], b: TS[int], c: TS[int]) -> TS[bool]:
+        return eq_(
+            TSB[_InnerAB].from_ts(a=passive(a), b=passive(b)),
+            TSB[_InnerAB].from_ts(a=passive(a), b=passive(c)),
+        )
+
+    inputs = [1, None, 5, None, 6], [2, 3, None, 8, None], [2, None, 3, 8, 9]
+    assert eval_node(scalar, *inputs) == [True, None, True, None, False]
+    assert eval_node(bundle, *inputs) == [True, None, True, None, False]
+    with pytest.raises(WiringError, match="passive would deactivate every input"):
+        eval_node(every_field, *inputs)
 
 
 def test_neg_tsb():

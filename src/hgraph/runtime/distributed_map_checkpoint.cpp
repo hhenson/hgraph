@@ -1,4 +1,4 @@
-#include "../types/detail/active_usage.h"
+#include <hgraph/types/detail/active_usage.h>
 
 #include <hgraph/runtime/distributed_map.h>
 

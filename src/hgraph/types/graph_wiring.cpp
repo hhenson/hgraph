@@ -1,5 +1,4 @@
 #include "../runtime/checkpoint_signature.h"
-#include "detail/active_usage.h"
 #include "detail/field_pairing.h"
 #include "wiring_scalar_comparison.h"
 #include <hgraph/runtime/map_node.h>
@@ -11,6 +10,8 @@
 #include <hgraph/types/operator_dispatch.h> // context scope stack (OperatorRegistry)
 #include <hgraph/types/subgraph_wiring.h>
 #include <hgraph/types/time_series/ts_input/impl/reference_publication.h>
+#include <hgraph/types/detail/active_usage.h>
+#include <hgraph/types/detail/declared_source.h>
 #include <hgraph/types/detail/reference_child_projection.h>
 #include <hgraph/util/scope.h>
 
@@ -1495,6 +1496,73 @@ WiringPortRef graph_wiring_detail::add_concrete_node(
 WiringPortRef graph_wiring_detail::adapt_source_for_input(
     Wiring &w, const TSValueTypeMetaData *input_schema, WiringPortRef source) {
   return adapt_source_for_input_impl(w, input_schema, std::move(source), true);
+}
+
+WiringPortRef graph_wiring_detail::declared_source(
+    Wiring &w, const TSValueTypeMetaData *declared, WiringPortRef source) {
+  if (declared == nullptr || source.schema == nullptr) { return source; }
+  const auto *observed = TypeRegistry::instance().dereference(source.schema);
+  // An assembled source can already have the declared type while its members
+  // still have their own: binding describes it so.
+  if (observed == declared && !source.is_structural_source()) { return source; }
+
+  const auto refuse = [&]() {
+    throw std::invalid_argument("wire<T>: a source of type '" +
+                                std::string{source.schema->name()} +
+                                "' cannot bind the declared type '" +
+                                std::string{declared->name()} + "'");
+  };
+  const bool reference = source.schema->kind == TSTypeKind::REF;
+  std::vector<WiringPortRef> children;
+  const auto rebuilt = [&]() {
+    auto result = WiringPortRef::structural_source(declared, std::move(children));
+    result.arg_tag = source.arg_tag;
+    return result;
+  };
+
+  if (declared->kind == TSTypeKind::TSB && observed->kind == TSTypeKind::TSB) {
+    if (declared->field_count() != observed->field_count()) { refuse(); }
+    children.reserve(declared->field_count());
+    if (!detail::pair_fields_by_name(
+            declared->field_count(),
+            [&](std::size_t i) { return detail::tsb_field_name(*declared, i); },
+            observed->field_count(),
+            [&](std::size_t i) { return detail::tsb_field_name(*observed, i); },
+            [&](std::size_t i, std::size_t position) {
+              children.push_back(declared_source(
+                  w, declared->fields()[i].type,
+                  reference ? project_reference_child(w, source, position,
+                                                      observed->fields()[position].type)
+                            : subgraph_wiring_detail::tsb_field_ref(
+                                  source, position,
+                                  source.schema->fields()[position].type)));
+              return true;
+            })) {
+      refuse();
+    }
+    return rebuilt();
+  }
+
+  const auto fixed_list = [](const TSValueTypeMetaData &schema) {
+    return schema.kind == TSTypeKind::TSL && !schema.is_unbounded_tsl();
+  };
+  if (fixed_list(*declared) && fixed_list(*observed)) {
+    if (declared->fixed_size() != observed->fixed_size()) { refuse(); }
+    children.reserve(declared->fixed_size());
+    for (std::size_t i = 0; i < declared->fixed_size(); ++i) {
+      children.push_back(declared_source(
+          w, declared->element_ts(),
+          reference ? project_reference_child(w, source, i, observed->element_ts())
+                    : subgraph_wiring_detail::tsl_element_ref(
+                          source, i, source.schema->element_ts())));
+    }
+    return rebuilt();
+  }
+
+  // Input binding adapts what is left, so only the description changes.
+  source = adapt_source_for_input(w, declared, std::move(source));
+  source.schema = declared;
+  return source;
 }
 
 NodeBuilder graph_wiring_detail::reference_terminal_builder(
