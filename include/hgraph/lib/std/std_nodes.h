@@ -36,7 +36,7 @@ namespace hgraph::stdlib
         static void eval(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts, Out<TsVar<"S">> out)
         {
             if (!has_change_to_forward(ts.base())) { return; }
-            const Value delta = capture_delta(ts.base());
+            const Value delta = capture_change_to_forward(ts.base());
             apply_delta(out, delta.view());
         }
     };

@@ -64,6 +64,7 @@ namespace hgraph
 
             static constexpr std::size_t npos = static_cast<std::size_t>(-1);
             std::size_t                  resume_index{npos};
+            bool                         pass_abandoned{false};  // a captured failure ended the last pass
 
             [[nodiscard]] std::size_t active_count() const noexcept {
                 std::size_t count = 0;
@@ -532,7 +533,7 @@ namespace hgraph
             if (!resuming) {
                 auto root_input                  = view.input(evaluation_time);
                 const TslMapSourceStatus sources = update_tsl_map_sources(root_input, storage, context.spec);
-                bindings_changed                 = sources.bindings_changed;
+                bindings_changed = std::exchange(storage.pass_abandoned, false) || sources.bindings_changed;
                 if (!bindings_changed) {
                     for (const auto &arg : context.access.args) {
                         if (arg.source.kind == MapArgSourceKind::OuterInput &&
@@ -624,6 +625,12 @@ namespace hgraph
             }
             storage.resume_index = TslMapNodeStorage::npos;
             return true;
+        }
+
+        void tsl_map_pass_abandoned(const NodeView &view) noexcept {
+            auto &storage = *MemoryUtils::cast<TslMapNodeStorage>(view.as<TslMapNodeView>().internal_storage());
+            storage.pass_abandoned = true;
+            storage.resume_index   = TslMapNodeStorage::npos;
         }
 
         void tsl_map_node_stop(const NodeView &view, DateTime evaluation_time) {
@@ -1102,6 +1109,7 @@ namespace hgraph
 
         descriptor.callbacks.stop            = &tsl_map_node_stop;
         descriptor.ops.evaluate_impl         = &tsl_map_evaluate_impl;
+        descriptor.ops.pass_abandoned_impl   = &tsl_map_pass_abandoned;
         descriptor.ops.checkpoint_ops        = &tsl_map_checkpoint_ops();
         descriptor.ops.storage_metrics_impl  = &tsl_map_storage_metrics;
         descriptor.ops.extended_view_type_id = TslMapNodeView::node_view_type_id();

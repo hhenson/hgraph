@@ -254,6 +254,11 @@ namespace hgraph
         /** Publish a running boundary change. An empty source withdraws the
             previous observation, as when a mapped key disappears. */
         void bind_output_sampled(const TSOutputView &output, DateTime modified_time);
+        /** Sample the current source at the view's evaluation time, for a
+            reader that has never run: a set or dictionary reads every member
+            as added, even if the source moved in this cycle. Returns false
+            without a valid source. */
+        bool sample_afresh() const;
         /** Detach explicitly. Only keyed removals publish a change (TS-15). */
         void unbind_output();
 

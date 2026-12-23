@@ -61,6 +61,17 @@ to the mesh ``TSD`` output's ``key_set()`` projection, not a copied set value,
 so ordinary operators such as ``contains_`` and ``len_`` observe the mesh key
 set directly.
 
+The key set can change after a reader in some instance has already run in the
+cycle: another instance creates a key on demand, or an unreferenced key is
+removed once the instances have settled. That reader runs again in the **next**
+cycle, with its input *sampled*, as on a rebind: ``added()`` lists every current
+member and ``removed()`` is empty. The key set itself does not tick again, so a
+reader that saw the change sees nothing more (ruling 2026-12-22, hgraph#2334).
+``map_`` and ``mesh_`` over the key set compare a sampled set with the children
+they have: a key they already have keeps its child, and one that left is
+dropped. A reader that only applies ``added()`` and ``removed()`` to a copy of
+its own cannot see from this that a key left.
+
 Same-cycle settlement
 ~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -105,8 +116,12 @@ Cycle detection
 ~~~~~~~~~~~~~~~~
 
 A dependency cycle among instances (``A`` depends on ``B`` … depends on ``A``) is
-a **runtime error** ("mesh has a dependency cycle"), detected in the cycle the
+a **runtime error** ("mesh_ has a dependency cycle"), detected in the cycle the
 closing edge is introduced.
+
+Only links that hold in the current cycle count. When links are reversed in one
+cycle (``A`` read ``B``; now ``B`` reads ``A``), the new link can be asked for
+before the old one is withdrawn. That is not a cycle (hgraph#2375).
 
 Scoping / visibility
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -245,6 +260,16 @@ pause, and the mesh node is the pause *boundary* that resolves it). The model:
   resolution later changes one of its inputs (that change is picked up next
   cycle, exactly as feedback is). Only the not-yet-evaluated (downstream) portion
   remains to run.
+- **A key change that a reader missed.** The mesh knows each ``mesh_key_set``
+  node in its instances. When a key is created or removed while they run, it
+  samples, for the next cycle, the input of each active reader that this cycle's
+  pass has gone by (``node_passed_in_cycle``). The first change of a cycle looks
+  at every key-set node, as its notification does. Later ones do not notify,
+  because the key set has already ticked, and look only at nodes that were
+  evaluated or resumed since the change before. A chain of keys created on
+  demand therefore stays linear. An unreferenced instance is removed before the
+  settle loop ends, so an instance that has not run yet sees the removal in the
+  same cycle.
 - Pausing does **not** freeze the engine. While the instance is parked the mesh
   evaluates the dependency, and any **downstream node of the paused graph**
   (anything past the yield) is scheduled for evaluation **as per normal** as its
@@ -280,9 +305,17 @@ pause, and the mesh node is the pause *boundary* that resolves it). The model:
   recursion): a parked instance is set aside, its dependency is run, then it is
   resumed. This bounds the C++ call stack regardless of dependency depth — the
   reason pause/resume is preferred over the inline re-entrant alternative.
-- **Cycle detection:** if satisfying a dependency requires evaluating an instance
-  already on the waiting stack, that is a dependency cycle → error, in the same
-  cycle.
+- **Cycle detection:** a parked instance waits for exactly one other, so a
+  deadlock is a cycle of waits, and the last wait closes it. The mesh looks for
+  one before it parks an instance (``closes_wait_cycle``). It follows the waits
+  below the dependency and those above the requester in step and stops with the
+  shorter, so an instance that joins the end of a long chain does not walk it.
+  A wait on the cycle may come from a link recorded in an earlier cycle, whose
+  reader has not run in this one. Every such link is **set aside**: nothing
+  waits for it, and its ``mesh_subscribe`` is scheduled for now. If the reader
+  asks for another key, the link is removed. If it asks for the same key, it
+  meets the cycle again. The error is raised only when every link on the cycle
+  was asked for in this cycle.
 
 This requires a **resumable instance-evaluation entry point**: the instance
 graph is evaluated by a mesh-owned evaluator that runs due nodes in order,
@@ -352,9 +385,11 @@ multi-cycle-settle ordering:
   materialize only input-notified, newly created, paused, or internally due
   instances by ascending rank, then repeat while same-cycle dependency work is
   added. ``add_dependency`` creates the target on demand (same cycle, ranked
-  below the requester) and ``re_rank`` keeps the requester above it; a cycle is
-  a runtime error. The schedule queue's future minimum re-arms the mesh parent
-  once after the settle loop.
+  below the requester) and ``re_rank`` puts the requester above it once the link
+  is **answered**, which is when the dependency has resolved. A requester that
+  still waits is not ranked: moving it with every change below it made reversing
+  a chain in one cycle quadratic in its depth (hgraph#2375). The schedule
+  queue's future minimum re-arms the mesh parent once after the settle loop.
 
   The loop is **dependency-aware** (2026-09-18). An instance that pauses on a
   dependency which will settle this cycle is *parked* on it: it leaves the
@@ -402,7 +437,14 @@ multi-cycle-settle ordering:
 
   An instance still parked when the loop runs dry is waiting for a dependency
   that never settled; that raises the same ``mesh_ failed to settle within the
-  cycle`` error the pass guard reports. The forward edges (requester → its
+  cycle`` error the pass guard reports. A wait lasts for one cycle: when a
+  captured failure abandons the pass, every parked or paused instance is
+  released and is offered again on the next pass (hgraph#2267;
+  :doc:`nested_graphs`, "A failed pass"). A ``mesh_subscribe`` whose request was
+  not answered by then is asked again by the next pass. It has let go of what it
+  read before and not bound the new key, or its link was set aside and orders
+  nothing. A request that was refused as a cycle is not repeated, and
+  nothing waits for its link, so a corrected link gets through later. The forward edges (requester → its
   dependencies) mirror the reverse ``dependents`` map so that removing an
   instance visits its own edges only; the pair changes through ``add_edge``,
   ``remove_edge`` and ``remove_requester_edges`` alone.

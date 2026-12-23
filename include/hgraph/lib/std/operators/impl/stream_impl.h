@@ -671,7 +671,7 @@ namespace hgraph::stdlib
             Value change;
 
             explicit BufferedDelta(const TSInputView &input)
-                : source_time(input.evaluation_time()), change(capture_delta(input)) {}
+                : source_time(input.evaluation_time()), change(capture_change_to_forward(input)) {}
         };
 
         // One window delta can add at most one observation. Fold a group on
@@ -826,16 +826,6 @@ namespace hgraph::stdlib
             if (value <= TimeDelta{}) { throw std::invalid_argument(std::string{name} + " must be positive"); }
         }
 
-        /** Take the members of a set or dictionary source that has no value out
-            of the output. The delta of the loss names only what the source
-            still held then: after a skipped tick, the output can hold more. */
-        inline void clear_lost_members(const TSOutputView &out, const TSInputView &in)
-        {
-            const auto kind = in.schema()->kind;
-            if (in.valid() || !out.valid() || (kind != TSTypeKind::TSS && kind != TSTypeKind::TSD)) { return; }
-            static_cast<void>(out.data_view().clear_collection(out.evaluation_time()));
-        }
-
         /** Whether the output holds all that its source has reported. False
             before the first forwarded tick of a run, and after a tick that was
             not forwarded or a source that lost its value. */
@@ -854,7 +844,7 @@ namespace hgraph::stdlib
             const bool in_step = std::exchange(state.modify().in_step, in.valid());
             if (in_step && out.valid() && !in.delta_is_sampled_rebind()) { forward_delta(out, in); }
             else if (in.valid()) { reconcile_current_state(out, in, {TSCurrentReconcileScope::Sample}); }
-            else { clear_lost_members(out, in); }
+            else { forward_change(out, in); }
         }
 
         /** Record a tick that is not forwarded. */
@@ -1101,11 +1091,12 @@ namespace hgraph::stdlib
                     apply_delta(out, delta.view());
                 }
             }
-            else if (condition_true && !was_true)
+            else if (condition_true && !ts.valid() && (!was_true || has_change_to_forward(ts.base())))
             {
-                // The source went while the filter was shut. The next one
-                // lists its members as added and removes none (hgraph#2466).
-                stream_impl_detail::clear_lost_members(out, ts.base());
+                // The source went while the filter was shut, or a bundle or
+                // list lost it now and reads unmodified. The next one lists its
+                // members as added and removes none (hgraph#2466, hgraph#2490).
+                forward_change(out, ts.base());
             }
             last_condition.set(condition_true);
         }
@@ -1127,7 +1118,7 @@ namespace hgraph::stdlib
         {
             if (!has_change_to_forward(ts.base())) { return; }
             auto &current = state.modify();
-            current.buffer.push_back(capture_delta(ts.base()));
+            current.buffer.push_back(capture_change_to_forward(ts.base()));
 
             const auto delay = static_cast<std::size_t>(period.value());
             if (current.buffer.size() > delay)
@@ -1156,7 +1147,10 @@ namespace hgraph::stdlib
                          Out<TsVar<"S">> out)
         {
             auto &current = state.modify();
-            if (has_change_to_forward(ts.base())) { current.buffer.emplace_back(scheduler.now(), capture_delta(ts.base())); }
+            if (has_change_to_forward(ts.base()))
+            {
+                current.buffer.emplace_back(scheduler.now(), capture_change_to_forward(ts.base()));
+            }
             if (current.buffer.empty() || !period.valid()) { return; }
 
             stream_impl_detail::require_positive(period.value(), "period");
@@ -1383,7 +1377,7 @@ namespace hgraph::stdlib
             {
                 // The wait is measured on the requested clock. A late real-time
                 // graph can find several changes due in one cycle.
-                current.buffer.emplace_back(scheduler.scheduling_time(on_wall_clock.value()), capture_delta(ts.base()));
+                current.buffer.emplace_back(scheduler.scheduling_time(on_wall_clock.value()), capture_change_to_forward(ts.base()));
             }
             current.release_next(out, scheduler, period.value());
         }
@@ -1518,13 +1512,13 @@ namespace hgraph::stdlib
             if (predicate.value())
             {
                 if (ts.valid()) { reconcile_current_state(out, ts.base(), {TSCurrentReconcileScope::Sample}); }
-                else if (has_change_to_forward(ts.base())) { forward_delta(out, ts.base()); }
+                else if (has_change_to_forward(ts.base())) { forward_change(out, ts.base()); }
                 predicate.make_passive();
                 ts.make_passive();
                 return;
             }
 
-            if (has_change_to_forward(ts.base())) { forward_delta(out, ts.base()); }
+            if (has_change_to_forward(ts.base())) { forward_change(out, ts.base()); }
         }
     };
 
@@ -2158,7 +2152,7 @@ namespace hgraph::stdlib
             if (!has_change_to_forward(ts.base())) { return; }
             stream_impl_detail::take_time_eval(
                 ts, count.value(), opened,
-                [&] { forward_delta(out, ts.base()); });
+                [&] { forward_change(out, ts.base()); });
         }
     };
 
@@ -2210,7 +2204,7 @@ namespace hgraph::stdlib
             if (!has_change_to_forward(ts.base())) { return; }
             stream_impl_detail::take_eval(
                 ts, count.value(), seen,
-                [&] { forward_delta(out, ts.base()); });
+                [&] { forward_change(out, ts.base()); });
         }
     };
 
@@ -2248,7 +2242,7 @@ namespace hgraph::stdlib
         {
             if (!has_change_to_forward(ts.base())) { return; }
             const Int index = stream_impl_detail::recorded_index(seen);
-            if (index > count.value()) { forward_delta(out, ts.base()); }
+            if (index > count.value()) { forward_change(out, ts.base()); }
             // A source lost at this point leaves nothing to publish; the next
             // one lists all its members as added.
             else if (index == count.value() && ts.valid())
@@ -2549,7 +2543,7 @@ namespace hgraph::stdlib
         {
             if (!ts.valid())
             {
-                stream_impl_detail::clear_lost_members(out.base(), ts.base());
+                forward_change(out.base(), ts.base());
                 return;
             }
             const TSSInputView &set = ts;

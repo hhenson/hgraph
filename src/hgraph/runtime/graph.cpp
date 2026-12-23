@@ -255,11 +255,17 @@ struct GraphRuntimeBaseStorage {
   DateTime next_scheduled_time{MAX_DT};
   DateTime evaluation_time{MIN_DT};
   std::size_t evaluation_cursor{invalid_cursor};
+  // The first pass of a started graph: a failure moves the evaluation of each
+  // due node it did not reach one step on, instead of retiring it. Nodes from
+  // this index on have not been reached yet. ``invalid_cursor`` once a pass has
+  // completed (hgraph#2434, hgraph#2454).
+  std::size_t first_pass_from{invalid_cursor};
   bool started{false};
   bool starting{false};
   bool stopping{false};
   bool evaluating{false};
   bool evaluation_failed{false};
+  bool first_pass_deferred{false};
   // Graphs with scheduled children keep one registration per child, ordered
   // by owner and deadline. Leaf graphs do not construct the tree.
   std::optional<ChildWakes> child_wakes{};
@@ -966,27 +972,72 @@ void retire_due_children(GraphRuntimeBaseStorage &state, GraphNodeSchedule &sche
   schedule.children = std::min(earliest, remaining);
 }
 
+/** Sample the inputs that have a value. One without must stay as it is: the
+    sample would wake a node that was not due. */
+void sample_inputs(TSInputView input) {
+  const auto *schema = input.schema();
+  if (schema == nullptr || !input.valid() || input.sample_afresh() || input.is_bindable()) { return; }
+  const std::size_t children = schema->kind == TSTypeKind::TSB   ? schema->field_count()
+                               : schema->kind == TSTypeKind::TSL ? schema->fixed_size()
+                                                                 : 0;
+  for (std::size_t index = 0; index < children; ++index) {
+    sample_inputs(input.indexed_child_at(index));
+  }
+}
+
+/** The nodes from ``first`` on run for the first time only now, in a later
+    cycle, because a failed pass never reached them. Sample their valid inputs,
+    so that they read what they would if the graph had started in this cycle. */
+void sample_first_evaluation(const GraphRuntimeContext &runtime, void *memory, std::size_t first, DateTime now) {
+  for (std::size_t index = first; index < runtime.layout.node_count; ++index) {
+    const auto node = graph_node_view(runtime, memory, index);
+    if (node.has_input()) { sample_inputs(node.input(now)); }
+  }
+}
+
 /** End a pass at ``now`` that a failure stopped, in this graph and in every
     nested graph it left with work due: nodes the pass never reached lose
     their due alarms and notifications without running, keep their later
-    ones, and the graph's next wake is rebuilt from what remains. */
+    ones, and the graph's next wake is rebuilt from what remains. In a graph's
+    first pass, what was due at the nodes it never reached becomes due one step
+    later instead. A paused node has not finished its evaluation, so it counts
+    as not reached. */
 void retire_failed_pass(const GraphRuntimeContext &runtime, GraphRuntimeBaseStorage &state, void *memory,
                         DateTime now) noexcept {
-  state.evaluation_cursor = 0;
+  const DateTime next_step = now + MIN_TD;
+  if (state.evaluation_time == now && state.evaluation_cursor != invalid_cursor) {
+    if (state.first_pass_from != invalid_cursor) {
+      state.first_pass_from =
+          std::max(state.first_pass_from, state.evaluation_cursor + (state.evaluation_failed ? 1U : 0U));
+    }
+    state.evaluation_cursor = 0;
+  }
+  // A graph that this pass never came to keeps only what its start, or an
+  // earlier failed pass, made due now.
+  const bool first_pass = state.evaluation_time == now || state.first_pass_deferred;
+  const std::size_t first_kept = first_pass ? state.first_pass_from : invalid_cursor;
   state.evaluation_failed = false;
+  state.first_pass_deferred = false;
   state.next_scheduled_time = MAX_DT;
   for (std::size_t index = 0; index < runtime.layout.node_count; ++index) {
     auto &scheduled = graph_schedule(runtime, memory, index);
     auto node = graph_node_view(runtime, memory, index);
+    const bool due = next_node_wake(state, scheduled, index, now) == now;
+    const bool keep = due && index >= first_kept;
+    if (const auto abandoned = node.type().ops_ref().pass_abandoned_impl; abandoned != nullptr && due) { abandoned(node); }
     if (node.has_scheduler()) {
       NodeScheduler scheduler{node.scheduler_state(), nullptr, index, now};
-      scheduler.advance();
+      if (keep) { scheduler.defer_due(next_step); }
+      else { scheduler.advance(); }
       scheduled.scheduler = scheduler.next_scheduled_time();
     }
-    if (scheduled.notification <= now) { scheduled.notification = MIN_DT; }
+    if (scheduled.notification <= now) {
+      scheduled.notification = keep && scheduled.notification == now ? next_step : MIN_DT;
+    }
+    state.first_pass_deferred = state.first_pass_deferred || keep;
     retire_due_children(state, scheduled, index, now);
     state.next_scheduled_time = std::min(state.next_scheduled_time,
-        next_node_wake(state, scheduled, index, now + MIN_TD));
+        next_node_wake(state, scheduled, index, next_step));
   }
 }
 
@@ -1186,6 +1237,25 @@ void propagate_nested_parent_schedule(NestedGraphRuntimeStorage &state, bool not
   set_parent_child_wake(state, parent_graph, parent.node_index(), when);
 }
 
+/** ``node_passed_in_cycle`` for node ``index`` of the nested graph ``state``. */
+[[nodiscard]] bool pass_has_gone_by(NestedGraphRuntimeStorage &nested, std::size_t index, DateTime now) {
+  NestedGraphRuntimeStorage *state = &nested;
+  while (state->started && !state->stopping) {
+    if (state->evaluation_time == now && state->evaluation_cursor != invalid_cursor) {
+      // Idle with the cursor at 0 is a completed pass. Otherwise it runs, or
+      // is paused, at its cursor.
+      return (!state->evaluating && state->evaluation_cursor == 0) || index < state->evaluation_cursor;
+    }
+    const auto host = state->parent_node();
+    const auto graph = host.graph();
+    const auto &ops = graph.type().ops_ref();
+    if (ops.parent_kind != GraphParentKind::Nested) { return false; }
+    index = host.node_index();
+    state = &graph_header<NestedGraphRuntimeStorage>(graph_context(ops.context), graph.data());
+  }
+  return false;
+}
+
 // The **push** half of nested scheduling delegation (the RFC clock
 // invariant, executor-ops style): any schedule recorded on a child graph
 // immediately wakes the parent node no later than that time. The **pull**
@@ -1213,6 +1283,23 @@ void nested_schedule_node_impl(const void *context, const GraphView &graph,
   // graph back at the child's stale clock.
   const DateTime parent_time = parent_graph.evaluation_time();
   when = std::max(when, parent_time);
+
+  // A child that has run at ``when`` takes no second pass in that cycle: it
+  // has completed, or it is paused and resumes at its cursor. The nodes it has
+  // passed are committed, so their notification is for the next cycle, as
+  // feedback is (mesh.rst, "pause / resume"). So is one for a child that its
+  // own host's graph has passed. Recorded for now it would replace a later
+  // wake and then be discarded unserved (hgraph#2432).
+  if (state.started && !state.evaluating && !state.stopping && when == parent_time) {
+    if (when == state.evaluation_time && state.evaluation_cursor != invalid_cursor &&
+        state.evaluation_cursor != 0 && node_index >= state.evaluation_cursor) {
+      // Still ahead of the pause: the resumed pass finds the node due. The
+      // cached next wake holds only later times and must stay that way.
+      schedule_node_impl<NestedGraphRuntimeStorage>(context, graph, node_index, when);
+      return;
+    }
+    if (pass_has_gone_by(state, node_index, when)) { when += MIN_TD; }
+  }
   schedule_node_impl<NestedGraphRuntimeStorage>(context, graph, node_index,
                                                 when);
 
@@ -1351,6 +1438,10 @@ void start_impl(const void *context, const GraphView &graph,
   state.lifecycle_observers->notify_before_start_graph(graph);
 
   state.evaluation_time = start_time;
+  state.first_pass_from = 0;
+  state.first_pass_deferred = false;
+  // Not run yet at this time, whatever an earlier incarnation left here.
+  state.evaluation_cursor = invalid_cursor;
   // Fresh ordinary-to-REF adaptations have a designation before start.
   // Sample its first input observation at activation, preserving every
   // producer timestamp and leaving already-REF sources alone.
@@ -1585,6 +1676,8 @@ void clear_restored_schedule_impl(const void *context, const GraphView &graph, s
   auto &schedule = graph_schedule(runtime, graph.data(), index);
   schedule.notification = MIN_DT;
   schedule.scheduler = MIN_DT;
+  state.first_pass_from = invalid_cursor;
+  state.first_pass_deferred = false;
   // Recovery clears one node at a time from its post-start hook. start_impl
   // takes the minimum over every schedule once the last node has started, so
   // recomputing it here as well made restoring V nodes cost V * V.
@@ -1653,6 +1746,9 @@ bool evaluate_nodes(const void *context, const GraphView &graph,
 
   if (!resuming) {
     state.lifecycle_observers->notify_before_graph_evaluation(graph);
+    if (std::exchange(state.first_pass_deferred, false)) {
+      sample_first_evaluation(runtime, graph.data(), state.first_pass_from, evaluation_time);
+    }
     state.next_scheduled_time = MAX_DT;
 
     if constexpr (std::is_same_v<Storage, RootGraphRuntimeStorage>) {
@@ -1737,6 +1833,7 @@ bool evaluate_nodes(const void *context, const GraphView &graph,
   }
 
   state.evaluation_cursor = 0; // completed: reset the cursor
+  state.first_pass_from = invalid_cursor;
 
   return true;
 }
@@ -2564,6 +2661,14 @@ NestedGraphView::NestedGraphView(GraphView graph) : GraphView(graph.pointer()) {
 
 NodeView NestedGraphView::parent_node() const {
   return ops().parent_node_impl(ops().context, data());
+}
+
+bool node_passed_in_cycle(const NodeView &node, DateTime now) {
+  const auto graph = node.graph();
+  const auto &ops = graph.type().ops_ref();
+  return ops.parent_kind == GraphParentKind::Nested &&
+         pass_has_gone_by(graph_header<NestedGraphRuntimeStorage>(graph_context(ops.context), graph.data()),
+                          node.node_index(), now);
 }
 
 void NestedGraphView::propagate_schedule() const {

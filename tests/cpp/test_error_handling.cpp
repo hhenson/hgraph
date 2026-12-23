@@ -1,10 +1,12 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/lib/testing/mock_runtime.h>
 #include <hgraph/lib/testing/record_replay.h>
 #include <hgraph/lib/testing/runtime_support.h>
+#include <hgraph/lib/std/operators/impl/higher_order_impl.h>  // mesh_ref
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/runtime/map_node.h>
 #include <hgraph/runtime/mesh_node.h>
@@ -14,6 +16,7 @@
 #include <hgraph/runtime/reduce_node.h>
 #include <hgraph/runtime/tsl_map_node.h>
 #include <hgraph/types/compiled_subgraph.h>
+#include <hgraph/types/context_wiring.h>
 #include <hgraph/runtime/node_error.h>
 #include <hgraph/runtime/node_scheduler.h>
 #include <hgraph/types/graph_wiring.h>
@@ -22,6 +25,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <typeindex>
@@ -1535,6 +1539,141 @@ namespace wake_2252
             return wire<SumQuotes>(w, Port<PriceList>{w, compiled::map_(w, xs.erased(), {}, std::move(child))});
         }
     };
+
+    // A keyed host inside a mesh instance, whose child pauses on a peer
+    // instance and throws once resumed (hgraph#2269). An operand of 1000 or
+    // more names a peer: instance 1001 answers 0, any other answers 2. A
+    // smaller operand is its own value, and its request is the settled peer 1000.
+    struct PeerOf
+    {
+        static constexpr auto name = "wake_peer_of";
+        static void eval(In<"x", TS<Int>> x, Out<TS<Int>> out)
+        {
+            const Int peer = x.value() >= 1000 ? x.value() : 1000;
+            if (!out.valid() || out.value().checked_as<Int>() != peer) { out.set(peer); }
+        }
+    };
+
+    struct Resolve
+    {
+        static constexpr auto name = "wake_resolve";
+        static void eval(In<"x", TS<Int>> x, In<"peer", TS<Int>> peer, Out<TS<Int>> out)
+        {
+            if (x.value() >= 1000) { out.set(peer.value()); }
+            else if (x.modified()) { out.set(x.value()); }
+        }
+    };
+
+    struct OperandG
+    {
+        static constexpr auto name = "wake_operand_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            return wire<Resolve>(w, x, stdlib::mesh_ref<TS<Int>>(w, wire<PeerOf>(w, x)));
+        }
+    };
+
+    struct PausingChildG
+    {
+        static constexpr auto name = "wake_pausing_child_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            return KeyedChildG::compose(w, OperandG::compose(w, x));
+        }
+    };
+
+    // A reduction whose combiner reads an outer input keeps its due combiners
+    // in a heap of their own.
+    template <bool Captured>
+    struct PausingCombinerG
+    {
+        static constexpr auto name = "wake_pausing_combiner_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> lhs, Port<TS<Int>> rhs)
+        {
+            auto operand = OperandG::compose(w, rhs);
+            if constexpr (Captured)
+            {
+                operand = wire<stdlib::add_>(w, operand, context::get<TS<Int>>(w, "wake_bias")).template as<TS<Int>>();
+            }
+            return wire<Combiner>(w, lhs, operand);
+        }
+    };
+
+    enum class PausingHost { Map, ListMap, Reduce, CapturedReduce, OrderedReduce };
+
+    struct SumPrices
+    {
+        static constexpr auto name = "wake_sum_prices";
+        static void eval(In<"d", Prices, InputValidity::Unchecked> d, Out<TS<Int>> out)
+        {
+            Int total = 0;
+            for (const auto &[key, child] : d.valid_items()) { total += child.value(); }
+            out.set(total);
+        }
+    };
+
+    // A peer instance answers from its key, every other from its host.
+    struct InstanceValue
+    {
+        static constexpr auto name = "wake_instance_value";
+        static void eval(In<"key", TS<Int>> key, In<"own", TS<Int>, InputValidity::Unchecked> own, Out<TS<Int>> out)
+        {
+            if (key.value() >= 1000)
+            {
+                if (key.modified()) { out.set(key.value() == 1001 ? 0 : 2); }
+            }
+            else if (own.valid() && own.modified()) { out.set(own.value()); }
+        }
+    };
+
+    template <PausingHost Host>
+    using PausingInput = std::conditional_t<Host == PausingHost::ListMap, PriceList, Prices>;
+
+    template <PausingHost Host>
+    struct PausingInstanceG
+    {
+        static constexpr auto name = "wake_pausing_instance_g";
+        static Port<TS<Int>> compose(Wiring &w, NamedPort<"key", TS<Int>> key, Port<PausingInput<Host>> xs)
+        {
+            auto own = [&]() -> Port<TS<Int>> {
+                if constexpr (Host == PausingHost::Map)
+                {
+                    return wire<SumPrices>(w, wire<stdlib::map_>(w, fn<PausingChildG>(), xs).template as<Prices>());
+                }
+                else if constexpr (Host == PausingHost::ListMap)
+                {
+                    return wire<SumQuotes>(
+                        w, Port<PriceList>{w, compiled::map_(w, xs.erased(), {}, compile_subgraph<PausingChildG>(w))});
+                }
+                else if constexpr (Host == PausingHost::Reduce)
+                {
+                    return wire<stdlib::reduce_>(w, fn<PausingCombinerG<false>>(), xs).template as<TS<Int>>();
+                }
+                else if constexpr (Host == PausingHost::CapturedReduce)
+                {
+                    context::scope<"wake_bias"> bias{w, wire<stdlib::const_, TS<Int>>(w, Int{0})};
+                    return Port<TS<Int>>{w, compiled::reduce_(w, xs.erased(), compile_subgraph<PausingCombinerG<true>>(w))};
+                }
+                else
+                {
+                    auto zero = wire<stdlib::const_, TS<Int>>(w, Int{100});
+                    return wire<stdlib::reduce_>(w, fn<PausingCombinerG<false>>(), xs, zero, Bool{false}).template as<TS<Int>>();
+                }
+            }();
+            return wire<InstanceValue>(w, key, own);
+        }
+    };
+
+    template <PausingHost Host>
+    struct PausingMeshG
+    {
+        static constexpr auto name = "wake_pausing_mesh_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TSD<Int, PausingInput<Host>>> xs)
+        {
+            auto mesh = wire<stdlib::mesh_>(w, fn<PausingInstanceG<Host>>(), xs).template as<Prices>();
+            return wire<stdlib::getitem_>(w, mesh, Int{1}).template as<TS<Int>>();
+        }
+    };
 }  // namespace wake_2252
 
 TEST_CASE("uncaught errors use the executor diagnostic policy")
@@ -2163,14 +2302,22 @@ TEST_CASE("error handling: a captured failure keeps a future-only wake and a coi
         // price fails, so nothing is due on the failed pass. The reminder
         // runs once at 3us and sees no price. A map_ skipped on its first
         // pass has created no child yet, so depth 3 has no reminder here.
+        // At depths 1 and 2 the reminder is in a nested graph that the failed
+        // pass never ran, and its start scheduled a first evaluation, which
+        // accepts an unset price: it is kept one step (hgraph#2434).
         if constexpr (Depth != 3)
         {
             wake_2252::reset(Depth, MIN_ST);
             CHECK_OUTPUT((eval_node<OuterG<LaterWake::Only, false, Depth>>(values<Int>(0))),
                          values<Int>(-1, none, none, -101));
-            CHECK(trace.reminder == std::vector<Int>{3});
+            CHECK(trace.reminder == (Depth > 0 ? std::vector<Int>{1, 3} : std::vector<Int>{3}));
             CHECK(trace.starts == 1);
             CHECK(trace.stops == 1);
+
+            // With no failure the same first evaluation runs at once.
+            wake_2252::reset(Depth, MIN_ST);
+            static_cast<void>(eval_node<OuterG<LaterWake::Only, false, Depth>>(values<Int>(1)));
+            CHECK(trace.reminder == std::vector<Int>{0, 3});
         }
 
         // A new price at the later deadline: one call delivers both.
@@ -2410,4 +2557,913 @@ TEST_CASE("error handling: a skipped child's registration retires with its key a
     CHECK(trace.reminder == std::vector<Int>{55});
     CHECK(trace.starts == 2);
     CHECK(trace.stops == 2);
+}
+
+namespace abandoned_pass
+{
+    using namespace hgraph;
+
+    using Dict = TSD<Int, TS<Int>>;
+
+    struct Risky
+    {
+        static constexpr auto name = "abandoned_risky";
+        static void eval(In<"x", TS<Int>> x, Out<TS<Int>> out)
+        {
+            if (x.value() < 0) { throw std::runtime_error("negative"); }
+            out.set(x.value());
+        }
+    };
+
+    struct Add
+    {
+        static constexpr auto name = "abandoned_add";
+        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs, Out<TS<Int>> out)
+        {
+            out.set(lhs.value() + rhs.value());
+        }
+    };
+
+    struct Digits
+    {
+        static constexpr auto name = "abandoned_digits";
+        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs, Out<TS<Int>> out)
+        {
+            out.set(lhs.value() * 10 + rhs.value());
+        }
+    };
+
+    enum class Host { Map, Mesh, Reduce, Ordered };
+
+    // The keyed host ranks after ``risky``, so it is skipped when that raises.
+    template <Host H>
+    struct SkippedG
+    {
+        static constexpr auto name = "abandoned_skipped_g";
+        static auto compose(Wiring &w, Port<TS<Int>> x, Port<Dict> d)
+        {
+            auto risky = wire<Risky>(w, x);
+            if constexpr (H == Host::Map) { return wire<stdlib::map_>(w, fn<Add>(), d, risky).template as<Dict>(); }
+            else if constexpr (H == Host::Mesh)
+            {
+                return wire<stdlib::mesh_>(w, fn<Add>(), d, risky).template as<Dict>();
+            }
+            else if constexpr (H == Host::Reduce)
+            {
+                return wire<stdlib::reduce_>(w, fn<Add>(), d, risky).template as<TS<Int>>();
+            }
+            else { return wire<stdlib::reduce_>(w, fn<Digits>(), d, risky, Bool{false}).template as<TS<Int>>(); }
+        }
+    };
+
+    struct PickDict
+    {
+        static constexpr auto name = "abandoned_pick_dict";
+        static void eval(In<"first", TS<Bool>> first, In<"a", REF<Dict>> a, In<"b", REF<Dict>> b, Out<REF<Dict>> out)
+        {
+            out.set(first.value() ? a.value() : b.value());
+        }
+    };
+
+    struct RiskyMapG
+    {
+        static constexpr auto name = "abandoned_risky_map_g";
+        static Port<Dict> compose(Wiring &w, Port<TS<Bool>> first, Port<Dict> a, Port<Dict> b)
+        {
+            return wire<stdlib::map_>(w, fn<Risky>(), wire<PickDict>(w, first, a, b)).template as<Dict>();
+        }
+    };
+
+    struct RiskyExprFn
+    {
+        static constexpr auto name = "abandoned_risky_expr_fn";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> val, Port<TS<Int>> link)
+        {
+            auto dep  = stdlib::mesh_ref<TS<Int>>(w, link);
+            auto zero = wire<stdlib::const_, TS<Int>>(w, Int{0});
+            auto base = wire<stdlib::default_>(w, dep, zero).as<TS<Int>>();
+            return wire<Add>(w, wire<Risky>(w, val), base);
+        }
+    };
+
+    struct RiskyMeshG
+    {
+        static constexpr auto name = "abandoned_risky_mesh_g";
+        static Port<Dict> compose(Wiring &w, Port<Dict> val, Port<Dict> link, Port<TSS<Int>> keys)
+        {
+            return wire<stdlib::mesh_>(w, fn<RiskyExprFn>(), val, link, arg<"__keys__">(keys)).template as<Dict>();
+        }
+    };
+
+    // Field 0 of the capture is its error, field 1 the output of ``G``.
+    template <typename G, std::size_t Field, typename Out, typename... In>
+    struct CapturedField
+    {
+        static constexpr auto name = "abandoned_captured_field";
+        static Port<Out> compose(Wiring &w, Port<In>... in)
+        {
+            const WiringPortRef captured = try_except_<G>(w, in...).erased();
+            return Port<Out>{w, subgraph_wiring_detail::tsb_field_ref(captured, Field, ts_type<Out>())};
+        }
+    };
+
+    struct CountTicks
+    {
+        static constexpr auto name = "abandoned_count_ticks";
+        static void eval(In<"error", TS<NodeError>>, State<Int> count, Out<TS<Int>> out)
+        {
+            count.set(count.get() + 1);
+            out.set(count.get());
+        }
+    };
+
+    // The number of errors the capture has published, at each one.
+    template <typename G, typename... In>
+    struct CapturedErrorCount
+    {
+        static constexpr auto name = "abandoned_captured_error_count";
+        static Port<TS<Int>> compose(Wiring &w, Port<In>... in)
+        {
+            return wire<CountTicks>(w, CapturedField<G, 0, TS<NodeError>, In...>::compose(w, in...));
+        }
+    };
+
+    // Acts only on a new value, so its first evaluation counts only if the
+    // input reads as sampled then.
+    struct FreshOnly
+    {
+        static constexpr auto name = "abandoned_fresh_only";
+        static void eval(In<"x", TS<Int>> x, Out<TS<Int>> out)
+        {
+            if (!x.modified()) { return; }
+            if (x.value() < 0) { throw std::runtime_error("negative"); }
+            out.set(x.value());
+        }
+    };
+
+    struct FreshAdd
+    {
+        static constexpr auto name = "abandoned_fresh_add";
+        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs, Out<TS<Int>> out)
+        {
+            if (!lhs.modified() && !rhs.modified()) { return; }
+            if (lhs.value() < 0 || rhs.value() < 0) { throw std::runtime_error("negative"); }
+            out.set(lhs.value() + rhs.value());
+        }
+    };
+
+    struct FreshDigits
+    {
+        static constexpr auto name = "abandoned_fresh_digits";
+        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs, Out<TS<Int>> out)
+        {
+            if (!lhs.modified() && !rhs.modified()) { return; }
+            if (rhs.value() < 0) { throw std::runtime_error("negative"); }
+            out.set(lhs.value() * 10 + rhs.value());
+        }
+    };
+
+    // The sum of the members it was told were added.
+    struct AddedSum
+    {
+        static constexpr auto name = "abandoned_added_sum";
+        static void eval(In<"x", TSS<Int>> x, Out<TS<Int>> out)
+        {
+            Int total = 0;
+            for (const Int member : x.added()) { total += member; }
+            if (total < 0) { throw std::runtime_error("negative"); }
+            out.set(total);
+        }
+    };
+
+    // Publishes only on the alarm that its start asks for.
+    struct StartAlarm
+    {
+        static constexpr auto name = "abandoned_start_alarm";
+        static void start(NodeScheduler scheduler)
+        {
+            REQUIRE(scheduler.schedule(scheduler.now(), std::string{"first"}));
+            REQUIRE(scheduler.schedule(scheduler.now() + MIN_TD * 2, std::string{"second"}));
+        }
+        static void eval(In<"x", TS<Int>> x, NodeScheduler scheduler, Out<TS<Int>> out)
+        {
+            if (x.value() < 0) { throw std::runtime_error("negative"); }
+            if (scheduler.is_scheduled_now()) { out.set(x.value() + (out.valid() ? Int{100} : Int{0})); }
+        }
+    };
+
+    struct FreshChildG
+    {
+        static constexpr auto name = "abandoned_fresh_child_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x) { return wire<FreshOnly>(w, x); }
+    };
+
+    struct GuardedFresh
+    {
+        static constexpr auto name = "abandoned_guarded_fresh";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            auto guarded = try_except_<FreshChildG>(w, x).erased();
+            auto value   = Port<TS<Int>>{w, subgraph_wiring_detail::tsb_field_ref(guarded, 1, ts_type<TS<Int>>())};
+            return wire<Add>(w, wire<Risky>(w, x), value);
+        }
+    };
+
+    template <typename Child, typename In_ = Dict>
+    struct MapOf
+    {
+        static constexpr auto name = "abandoned_map_of";
+        static Port<Dict> compose(Wiring &w, Port<In_> d)
+        {
+            return wire<stdlib::map_>(w, fn<Child>(), d).template as<Dict>();
+        }
+    };
+
+    using Sets = TSD<Int, TSS<Int>>;
+
+    struct PickSets
+    {
+        static constexpr auto name = "abandoned_pick_sets";
+        static void eval(In<"first", TS<Bool>> first, In<"a", REF<Sets>> a, In<"b", REF<Sets>> b, Out<REF<Sets>> out)
+        {
+            out.set(first.value() ? a.value() : b.value());
+        }
+    };
+
+    struct MapOfPickedSets
+    {
+        static constexpr auto name = "abandoned_map_of_picked_sets";
+        static Port<Dict> compose(Wiring &w, Port<TS<Bool>> first, Port<Sets> a, Port<Sets> b)
+        {
+            return wire<stdlib::map_>(w, fn<AddedSum>(), wire<PickSets>(w, first, a, b)).template as<Dict>();
+        }
+    };
+
+    struct MeshOfFresh
+    {
+        static constexpr auto name = "abandoned_mesh_of_fresh";
+        static Port<Dict> compose(Wiring &w, Port<Dict> d)
+        {
+            return wire<stdlib::mesh_>(w, fn<FreshOnly>(), d).template as<Dict>();
+        }
+    };
+
+    struct ReduceOfFresh
+    {
+        static constexpr auto name = "abandoned_reduce_of_fresh";
+        static Port<TS<Int>> compose(Wiring &w, Port<Dict> d)
+        {
+            return wire<stdlib::reduce_>(w, fn<FreshAdd>(), d).template as<TS<Int>>();
+        }
+    };
+
+    struct OrderedOfFresh
+    {
+        static constexpr auto name = "abandoned_ordered_of_fresh";
+        static Port<TS<Int>> compose(Wiring &w, Port<Dict> d)
+        {
+            auto zero = wire<stdlib::const_, TS<Int>>(w, Int{0});
+            return wire<stdlib::reduce_>(w, fn<FreshDigits>(), d, zero, Bool{false}).template as<TS<Int>>();
+        }
+    };
+
+    using List = TSL<TS<Int>>;
+
+    struct ListTotal
+    {
+        static constexpr auto name = "abandoned_list_total";
+        static void eval(In<"l", List, InputValidity::Unchecked> l, Out<TS<Int>> out)
+        {
+            Int total = 0;
+            for (std::size_t index = 0; index < l.size(); ++index)
+            {
+                if (l[index].valid()) { total += l[index].value(); }
+            }
+            out.set(total);
+        }
+    };
+
+    struct ListOfFresh
+    {
+        static constexpr auto name = "abandoned_list_of_fresh";
+        static Port<TS<Int>> compose(Wiring &w, Port<List> l)
+        {
+            auto mapped = compiled::map_(w, l.erased(), {}, compile_subgraph<FreshChildG>(w));
+            return wire<ListTotal>(w, Port<List>{w, std::move(mapped)});
+        }
+    };
+
+    // Raises on ``Bad``. It ranks after ``after``, and runs only for ``x``.
+    template <Int Bad>
+    struct RaiseOn
+    {
+        static constexpr auto name = "abandoned_raise_on";
+        static void eval(In<"x", TS<Int>> x, In<"after", TS<Int>, InputActivity::Passive, InputValidity::Unchecked>,
+                         Out<TS<Int>> out)
+        {
+            if (x.value() == Bad) { throw std::runtime_error("bad"); }
+            out.set(x.value());
+        }
+    };
+
+    // Copies its input, and ranks after ``after``.
+    struct Third
+    {
+        static constexpr auto name = "abandoned_third";
+        static void eval(In<"x", TS<Int>> x, In<"after", TS<Int>, InputActivity::Passive, InputValidity::Unchecked>,
+                         Out<TS<Int>> out)
+        {
+            if (x.modified()) { out.set(x.value()); }
+        }
+    };
+
+    struct Relay
+    {
+        static constexpr auto name = "abandoned_relay";
+        static void eval(In<"x", TS<Int>> x, Out<TS<Int>> out) { out.set(x.value()); }
+    };
+
+    // The set {x, 100}, then {x', 100}.
+    struct Members
+    {
+        static constexpr auto name = "abandoned_members";
+        static void eval(In<"x", TS<Int>> x, Out<TSS<Int>> out)
+        {
+            std::vector<Value> old;
+            for (const auto &member : out.values()) { old.emplace_back(member); }
+            auto mutation = out.begin_mutation(out.evaluation_time());
+            for (const Value &member : old) { if (member.view().checked_as<Int>() != 100) { (void)mutation.remove(member.view()); } }
+            (void)mutation.add(Value{x.value()}.view());
+            (void)mutation.add(Value{Int{100}}.view());
+        }
+    };
+
+    struct ThirdSum
+    {
+        static constexpr auto name = "abandoned_third_sum";
+        static void eval(In<"x", TSS<Int>> x, In<"after", TS<Int>, InputActivity::Passive, InputValidity::Unchecked>,
+                         Out<TS<Int>> out)
+        {
+            Int total = 0;
+            for (const Int member : x.added()) { total += member; }
+            out.set(total);
+        }
+    };
+
+    // Asks at its start for an alarm now and one two steps later.
+    struct ThirdAlarm
+    {
+        static constexpr auto name = "abandoned_third_alarm";
+        static void start(NodeScheduler scheduler)
+        {
+            REQUIRE(scheduler.schedule(scheduler.now(), std::string{"first"}));
+            REQUIRE(scheduler.schedule(scheduler.now() + MIN_TD * 2, std::string{"second"}));
+        }
+        static void eval(In<"x", TS<Int>> x, In<"after", TS<Int>, InputActivity::Passive, InputValidity::Unchecked>,
+                         NodeScheduler scheduler, Out<TS<Int>> out)
+        {
+            if (scheduler.is_scheduled_now()) { out.set(x.value() + (out.valid() ? Int{100} : Int{0})); }
+        }
+    };
+
+    template <typename Last>
+    struct Partial
+    {
+        static constexpr auto name = "abandoned_partial";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x) { return wire<Last>(w, x, wire<RaiseOn<-2>>(w, x, x)); }
+    };
+
+    template <typename Before, typename Last>
+    struct PartialAfter
+    {
+        static constexpr auto name = "abandoned_partial_after";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            auto before = wire<Before>(w, x);
+            auto ranked = wire<stdlib::valid>(w, before);
+            auto after  = wire<stdlib::convert, TS<Int>>(w, ranked).template as<TS<Int>>();
+            return wire<Last>(w, before, wire<RaiseOn<-2>>(w, x, after));
+        }
+    };
+
+    struct NeverSet
+    {
+        static constexpr auto name = "abandoned_never_set";
+        static void eval(In<"x", TS<Int>>, Out<TS<Int>>) {}
+    };
+
+    // Runs on any wake, also while ``x`` has no value.
+    struct ThirdUnchecked
+    {
+        static constexpr auto name = "abandoned_third_unchecked";
+        static void eval(In<"x", TS<Int>, InputActivity::Active, InputValidity::Unchecked> x,
+                         In<"after", TS<Int>, InputActivity::Passive, InputValidity::Unchecked>, Out<TS<Int>> out)
+        {
+            out.set(x.valid() ? x.value() : Int{-100});
+        }
+    };
+
+    // The cycles in which each node of each mesh instance ran, by node name.
+    struct InstanceRuns : LifecycleObserver
+    {
+        std::map<const void *, std::map<std::string, std::vector<Int>>> graphs;
+
+        void on_before_node_evaluation(const NodeView &node) override
+        {
+            const auto graph = node.graph();
+            if (graph.is_root() || !graph.as_nested().parent_node().is<MeshNodeView>()) { return; }
+            graphs[graph.data()][std::string{node.schema()->name()}].push_back((graph.evaluation_time() - MIN_ST) / MIN_TD + 1);
+        }
+    };
+
+    struct TwoRaise
+    {
+        static constexpr auto name = "abandoned_two_raise";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            return wire<Third>(w, x, wire<RaiseOn<-2>>(w, x, wire<RaiseOn<-2>>(w, x, x)));
+        }
+    };
+
+    struct MapOfLate
+    {
+        static constexpr auto name = "abandoned_map_of_late";
+        struct Child
+        {
+            static constexpr auto name = "abandoned_late_child";
+            static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>, Port<TS<Int>> late)
+            {
+                return wire<Third>(w, late, wire<RaiseOn<-2>>(w, late, late));
+            }
+        };
+        static Port<Dict> compose(Wiring &w, Port<Dict> d, Port<TS<Int>> late)
+        {
+            return wire<stdlib::map_>(w, fn<Child>(), d, late).template as<Dict>();
+        }
+    };
+
+    struct SwitchOfPartial
+    {
+        static constexpr auto name = "abandoned_switch_of_partial";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> x)
+        {
+            return wire<stdlib::switch_, TS<Int>>(
+                       w, key, stdlib::switch_cases({{Value{Int{1}}, fn<Relay>()}}, fn<Partial<Third>>()), x)
+                .template as<TS<Int>>();
+        }
+    };
+}  // namespace abandoned_pass
+
+TEST_CASE("error handling: a keyed host skipped by a captured failure sees the keys it missed (hgraph#2377)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using namespace abandoned_pass;
+
+    stdlib::register_standard_operators();
+    const auto tick = [](std::initializer_list<std::pair<Int, Int>> changes, std::initializer_list<Int> removed = {}) {
+        return std::optional<Value>{dict_delta<Int, TS<Int>>(changes, removed)};
+    };
+
+    SECTION("map_ and mesh_")
+    {
+        // Cycle 2 raises, adds key 2 and removes key 9. In cycle 3 the key set
+        // changes again, so its own delta cannot name what was missed.
+        const auto x = values<Int>(0, -1, 0, none);
+        const std::vector<std::optional<Value>> d{tick({{1, 1}, {9, 9}}), tick({{2, 2}}, {9}), tick({{1, 5}, {3, 3}}),
+                                                  tick({{2, 4}})};
+        const auto expected = values<Value>(dict_delta<Int, TS<Int>>({{1, 1}, {9, 9}}), none,
+                                            dict_delta<Int, TS<Int>>({{1, 5}, {2, 2}, {3, 3}}, {9}),
+                                            dict_delta<Int, TS<Int>>({{2, 4}}));
+        CHECK_OUTPUT((eval_node<CapturedField<SkippedG<Host::Map>, 1, Dict, TS<Int>, Dict>>(x, d)), expected);
+        CHECK_OUTPUT((eval_node<CapturedField<SkippedG<Host::Mesh>, 1, Dict, TS<Int>, Dict>>(x, d)), expected);
+    }
+
+    SECTION("map_: the source erased the removed key's slot before the next pass")
+    {
+        const auto x = values<Int>(0, -1, -1, 0);
+        const std::vector<std::optional<Value>> d{tick({{1, 1}, {9, 9}}), tick({}, {9}), tick({{3, 3}}), tick({{4, 4}})};
+        CHECK_OUTPUT((eval_node<CapturedField<SkippedG<Host::Map>, 1, Dict, TS<Int>, Dict>>(x, d)),
+                     values<Value>(dict_delta<Int, TS<Int>>({{1, 1}, {9, 9}}), none, none,
+                                   dict_delta<Int, TS<Int>>({{1, 1}, {3, 3}, {4, 4}}, {9})));
+    }
+
+    SECTION("reduce")
+    {
+        const std::vector<std::optional<Value>> d{tick({{1, 1}, {8, 8}, {9, 9}}), tick({{2, 2}}, {9}), tick({{1, 5}}),
+                                                  tick({{2, 3}})};
+        CHECK_OUTPUT((eval_node<CapturedField<SkippedG<Host::Reduce>, 1, TS<Int>, TS<Int>, Dict>>(
+                         values<Int>(0, -1, none, none), d)),
+                     values<Int>(18, none, 15, 16));
+    }
+
+    SECTION("ordered reduce, woken by its zero alone")
+    {
+        const std::vector<std::optional<Value>> grown{tick({{0, 1}, {1, 2}}), tick({{2, 3}})};
+        CHECK_OUTPUT((eval_node<CapturedField<SkippedG<Host::Ordered>, 1, TS<Int>, TS<Int>, Dict>>(
+                         values<Int>(0, -1, 0, 7), grown)),
+                     values<Int>(12, none, 123, 7123));
+        const std::vector<std::optional<Value>> shrunk{tick({{0, 1}, {1, 2}, {2, 3}}), tick({}, {2})};
+        CHECK_OUTPUT((eval_node<CapturedField<SkippedG<Host::Ordered>, 1, TS<Int>, TS<Int>, Dict>>(
+                         values<Int>(0, -1, 0, 7), shrunk)),
+                     values<Int>(123, none, 12, 712));
+    }
+}
+
+TEST_CASE("error handling: a map_ interrupted while its source moves rebinds every child (hgraph#2376)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using namespace abandoned_pass;
+
+    stdlib::register_standard_operators();
+    // Cycle 2 moves the map from a to b. Key 1 raises there before key 2 is
+    // rebound. Key 2 then follows b and ignores a, and the failure is not repeated.
+    const auto first = values<Bool>(true, false, none, none);
+    const auto a = values<Value>(dict_delta<Int, TS<Int>>({{1, 1}, {2, 2}}), none, none, dict_delta<Int, TS<Int>>({{2, 3}}));
+    const auto b = values<Value>(dict_delta<Int, TS<Int>>({{1, -1}, {2, 20}}), none, dict_delta<Int, TS<Int>>({{2, 21}}), none);
+    CHECK_OUTPUT((eval_node<CapturedField<RiskyMapG, 1, Dict, TS<Bool>, Dict, Dict>>(first, a, b)),
+                 values<Value>(dict_delta<Int, TS<Int>>({{1, 1}, {2, 2}}), none, dict_delta<Int, TS<Int>>({{2, 21}}), none));
+    CHECK_OUTPUT((eval_node<CapturedErrorCount<RiskyMapG, TS<Bool>, Dict, Dict>>(first, a, b)), values<Int>(none, 1, none, none));
+}
+
+TEST_CASE("error handling: a mesh_ requester runs again after its dependency failed (hgraph#2267)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using namespace abandoned_pass;
+
+    stdlib::register_standard_operators();
+    // Cycle 2: 1 requests 2 for the first time and waits; 2 raises and then has
+    // nothing to do (its key is published with no value). Cycle 3 ticks 1 alone. Cycle 4 moves 1 to a healthy key.
+    const auto val = values<Value>(dict_delta<Int, TS<Int>>({{1, 10}}), dict_delta<Int, TS<Int>>({{2, -1}}),
+                                   dict_delta<Int, TS<Int>>({{1, 20}}), dict_delta<Int, TS<Int>>({{3, 5}}));
+    const auto link = values<Value>(dict_delta<Int, TS<Int>>({}), dict_delta<Int, TS<Int>>({{1, 2}}), none,
+                                    dict_delta<Int, TS<Int>>({{1, 3}}));
+    const auto keys = values<Value>(set_delta<Int>({1}, {}), none, none, none);
+    CHECK_OUTPUT((eval_node<CapturedField<RiskyMeshG, 1, Dict, Dict, Dict, TSS<Int>>>(val, link, keys)),
+                 values<Value>(dict_delta<Int, TS<Int>>({{1, 10}}), dict_delta<Int, TS<Int>>({}),
+                               dict_delta<Int, TS<Int>>({{1, 20}}), dict_delta<Int, TS<Int>>({{1, 25}, {3, 5}})));
+    CHECK_OUTPUT((eval_node<CapturedErrorCount<RiskyMeshG, Dict, Dict, TSS<Int>>>(val, link, keys)), values<Int>(none, 1, none, none));
+}
+
+TEST_CASE("error handling: a mesh_ wait and a half-made link do not outlive the failed pass (hgraph#2267, hgraph#2375)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using namespace abandoned_pass;
+
+    stdlib::register_standard_operators();
+    const auto dict = [](std::initializer_list<std::pair<Int, Int>> changes) {
+        return dict_delta<Int, TS<Int>>(changes);
+    };
+    const auto check = [](const auto &val, const auto &link, const auto &keys, const auto &expected) {
+        CHECK_OUTPUT((eval_node<CapturedField<RiskyMeshG, 1, Dict, Dict, Dict, TSS<Int>>>(val, link, keys)), expected);
+        CHECK_OUTPUT((eval_node<CapturedErrorCount<RiskyMeshG, Dict, Dict, TSS<Int>>>(val, link, keys)),
+                     val.size() == 3 ? values<Int>(none, 1, none) : values<Int>(none, 1, none, none));
+    };
+
+    SECTION("a tick of another key, and then of the dependency")
+    {
+        // Cycle 2: 1 moves to 2, which is new, and waits; 2 raises. Cycle 3
+        // ticks 4 alone. Cycle 4 gives 2 a value, which 1 follows.
+        check(values<Value>(dict({{1, 10}, {4, 40}}), dict({{2, -1}}), dict({{4, 41}}), dict({{2, 7}})),
+              values<Value>(dict({}), dict({{1, 2}}), none, none),
+              values<Value>(set_delta<Int>({1, 4}, {}), none, none, none),
+              values<Value>(dict({{1, 10}, {4, 40}}), dict({}), dict({{4, 41}}), dict({{2, 7}, {1, 17}})));
+    }
+    SECTION("a link corrected after a real cycle")
+    {
+        // Cycle 2: 2 asks for 1, which reads it, and that raises. Cycle 3
+        // corrects 2, which must not first wait for 1.
+        check(values<Value>(dict({{1, 100}, {2, 10}, {3, 1}}), none, none),
+              values<Value>(dict({{1, 2}}), dict({{2, 1}}), dict({{2, 3}})),
+              values<Value>(set_delta<Int>({1, 2, 3}, {}), none, none),
+              values<Value>(dict({{1, 110}, {2, 10}, {3, 1}}), none, dict({{1, 111}, {2, 11}})));
+    }
+    SECTION("a link asked for in the failed pass, and reversed after it")
+    {
+        // Cycle 2: 1 asks for 2 and waits, and 2 raises. In cycle 3, 2 asks for
+        // 1, which must not still be waiting for 2.
+        check(values<Value>(dict({{0, 0}, {1, 10}, {2, 20}}), dict({{2, -1}}), dict({{2, 7}})),
+              values<Value>(dict({}), dict({{1, 2}}), dict({{1, 0}, {2, 1}})),
+              values<Value>(set_delta<Int>({0, 1, 2}, {}), none, none),
+              values<Value>(dict({{0, 0}, {1, 10}, {2, 20}}), none, dict({{1, 10}, {2, 17}})));
+    }
+    SECTION("links that were being reversed")
+    {
+        // Cycle 2: 1 -> 2 becomes 2 -> 1. 2 asks for 1, which sets 1's old link
+        // aside; 3 then raises, before 1 has run. Cycle 3 ticks 3 alone.
+        // Cycle 4 ticks 1, which no longer reads 2, and 2 follows it.
+        check(values<Value>(dict({{0, 0}, {1, 10}, {2, 20}, {3, 30}}), dict({{3, -1}}), dict({{3, 31}}), dict({{1, 11}})),
+              values<Value>(dict({{1, 2}}), dict({{1, 0}, {2, 1}}), none, none),
+              values<Value>(set_delta<Int>({0, 1, 2, 3}, {}), none, none, none),
+              values<Value>(dict({{0, 0}, {1, 30}, {2, 20}, {3, 30}}), none, dict({{1, 10}, {2, 30}, {3, 31}}),
+                            dict({{1, 11}, {2, 31}})));
+    }
+}
+
+TEST_CASE("error handling: a resumed child that throws leaves its keyed host's next pass a fresh one (hgraph#2269)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using wake_2252::PausingHost;
+    using wake_2252::trace;
+
+    stdlib::register_standard_operators();
+    // At 1us an earlier child takes its alarm, a later one pauses on peer
+    // 1001, the peer settles, and the later child throws on its answer. The
+    // capture is outside the mesh. At 3us every child's alarm runs once.
+    const auto run = [&]<PausingHost Host>(const std::vector<std::optional<Value>> &input, std::string node) {
+        using Input = TSD<Int, wake_2252::PausingInput<Host>>;
+        trace = {};
+        trace.failure_node = std::move(node);
+        static_cast<void>(eval_node<wake_2252::CaptureOf<wake_2252::PausingMeshG<Host>, Input>>(input));
+        CHECK(trace.nodes.size() == 1);
+    };
+    const auto prices = [](std::initializer_list<std::pair<Int, Int>> changes) {
+        return std::optional<Value>{dict_delta<Int, wake_2252::Prices>({{1, dict_delta<Int, TS<Int>>(changes)}})};
+    };
+
+    SECTION("map_")
+    {
+        run.operator()<PausingHost::Map>({prices({{1, 3}, {2, 3}}), prices({{2, 1001}})}, "wake_quote");
+        CHECK(trace.reminder == std::vector<Int>{0, 0, 1, 3, 3});
+        CHECK(trace.starts == 2);
+        CHECK(trace.stops == 2);
+    }
+
+    SECTION("map_ reconciles a key added after the failure")
+    {
+        run.operator()<PausingHost::Map>({prices({{1, 3}, {2, 3}}), prices({{2, 1001}}), prices({{3, 4}})}, "wake_quote");
+        // Key 3 starts at 2us and takes its own alarms at 3us and 5us.
+        CHECK(trace.reminder == std::vector<Int>{0, 0, 1, 2, 3, 3, 3, 5});
+        CHECK(trace.starts == 3);
+        CHECK(trace.stops == 3);
+    }
+
+    SECTION("dynamic list map_")
+    {
+        const auto list = [](std::initializer_list<std::pair<std::size_t, Int>> changes) {
+            return std::optional<Value>{
+                dict_delta<Int, wake_2252::PriceList>({{1, dynamic_list_delta<TS<Int>>(changes, {}, 2)}})};
+        };
+        run.operator()<PausingHost::ListMap>({list({{0, 3}, {1, 3}}), list({{1, 1001}})}, "wake_quote");
+        CHECK(trace.reminder == std::vector<Int>{0, 0, 1, 3, 3});
+        CHECK(trace.starts == 2);
+        CHECK(trace.stops == 2);
+    }
+
+    SECTION("associative reduce")
+    {
+        // The pair (2, 3) runs first and takes its alarm; the pair (0, 1) throws.
+        run.operator()<PausingHost::Reduce>({prices({{0, 1}, {1, 1}, {2, 1}, {3, 1}}), prices({{1, 1001}})},
+                                            "wake_combiner");
+        CHECK(trace.reminder == std::vector<Int>{1, 3, 3, 3});
+    }
+
+    SECTION("associative reduce with a captured input")
+    {
+        run.operator()<PausingHost::CapturedReduce>({prices({{0, 1}, {1, 1}, {2, 1}, {3, 1}}), prices({{1, 1001}})},
+                                                    "wake_combiner");
+        CHECK(trace.reminder == std::vector<Int>{1, 3, 3, 3});
+    }
+
+    SECTION("ordered reduce")
+    {
+        // Link 0 takes its alarm; link 1 throws before links 2 and 3 run.
+        run.operator()<PausingHost::OrderedReduce>({prices({{0, 1}, {1, 1}, {2, 1}, {3, 1}}), prices({{1, 1001}})},
+                                                   "wake_combiner");
+        CHECK(trace.reminder == std::vector<Int>{1, 3, 3, 3, 3});
+    }
+}
+
+TEST_CASE("error handling: the nodes that a graph's failed first pass never reached run one step later (hgraph#2454)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using namespace abandoned_pass;
+
+    stdlib::register_standard_operators();
+    const auto tick = [](std::initializer_list<std::pair<Int, Int>> changes, std::initializer_list<Int> removed = {}) {
+        return std::optional<Value>{dict_delta<Int, TS<Int>>(changes, removed)};
+    };
+    const auto out = [](std::initializer_list<std::pair<Int, Int>> changes) { return dict_delta<Int, TS<Int>>(changes); };
+    // Child 2 is new in cycle 2, where a node before its last one raises.
+    const std::vector<std::optional<Value>> fresh{tick({{1, 1}}), tick({{2, -2}}), none, none};
+    const auto kept = values<Value>(out({{1, 1}}), out({}), out({{2, -2}}), none);
+
+    SECTION("map_: the last node reads the child's own input")
+    {
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<Partial<Third>>, 1, Dict, Dict>>(fresh)), kept);
+        CHECK_OUTPUT((eval_node<CapturedErrorCount<MapOf<Partial<Third>>, Dict>>(fresh)), values<Int>(none, 1, none, none));
+    }
+
+    SECTION("map_: the last node was due only because an earlier node published")
+    {
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<PartialAfter<Relay, Third>>, 1, Dict, Dict>>(fresh)), kept);
+        // The earlier node publishes again in the cycle of the kept evaluation.
+        const std::vector<std::optional<Value>> again{tick({{1, 1}}), tick({{2, -2}}), tick({{2, 5}}), none};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<PartialAfter<Relay, Third>>, 1, Dict, Dict>>(again)),
+                     values<Value>(out({{1, 1}}), out({}), out({{2, 5}}), none));
+    }
+
+    SECTION("map_: the last node follows the changes of a set that an earlier node publishes")
+    {
+        using G = MapOf<PartialAfter<Members, ThirdSum>>;
+        CHECK_OUTPUT((eval_node<CapturedField<G, 1, Dict, Dict>>(fresh)),
+                     values<Value>(out({{1, 101}}), out({}), out({{2, 98}}), none));
+        const std::vector<std::optional<Value>> again{tick({{1, 1}}), tick({{2, -2}}), tick({{2, 5}}), none};
+        CHECK_OUTPUT((eval_node<CapturedField<G, 1, Dict, Dict>>(again)),
+                     values<Value>(out({{1, 101}}), out({}), out({{2, 105}}), none));
+    }
+
+    SECTION("map_: the kept pass fails too, at a node between the two")
+    {
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<TwoRaise>, 1, Dict, Dict>>(fresh)),
+                     values<Value>(out({{1, 1}}), out({}), none, out({{2, -2}})));
+        CHECK_OUTPUT((eval_node<CapturedErrorCount<MapOf<TwoRaise>, Dict>>(fresh)), values<Int>(none, 1, 2, none));
+    }
+
+    SECTION("map_: an earlier node raises again in the kept pass")
+    {
+        // Cycle 3 ticks the first node, which raises again. No pass has
+        // reached the second or the last, so both are kept again.
+        const std::vector<std::optional<Value>> d{tick({{1, 1}}), tick({{2, -2}}), tick({{2, -2}}), none, none};
+        CHECK_OUTPUT((eval_node<CapturedErrorCount<MapOf<TwoRaise>, Dict>>(d)), values<Int>(none, 1, 2, 3, none));
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<TwoRaise>, 1, Dict, Dict>>(d)),
+                     values<Value>(out({{1, 1}}), out({}), none, none, out({{2, -2}})));
+    }
+
+    SECTION("map_: a graph that has completed a pass keeps nothing")
+    {
+        const std::vector<std::optional<Value>> d{tick({{1, 1}}), tick({{1, -2}}), none, tick({{1, 3}})};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<PartialAfter<Relay, Third>>, 1, Dict, Dict>>(d)),
+                     values<Value>(out({{1, 1}}), none, none, out({{1, 3}})));
+    }
+
+    SECTION("map_: a node that was not due, because its input has no value, does not run")
+    {
+        // Child 2 raises before its last node. The pass never comes to child 3.
+        const std::vector<std::optional<Value>> d{tick({{1, 1}}), tick({{2, -2}, {3, 3}}), none, none};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<PartialAfter<NeverSet, ThirdUnchecked>>, 1, Dict, Dict>>(d)),
+                     values<Value>(out({}), out({}), none, none));
+    }
+
+    SECTION("map_: the alarms that the last node's start asked for")
+    {
+        // The due one is kept for one step later. The other keeps its time.
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<Partial<ThirdAlarm>>, 1, Dict, Dict>>(
+                         std::vector<std::optional<Value>>{tick({{2, -2}}), none, none, none})),
+                     values<Value>(out({}), out({{2, -2}}), out({{2, 98}}), none));
+    }
+
+    SECTION("map_: the first pass comes later than the start")
+    {
+        // Both children start in cycle 1 with nothing to do. In cycle 2 child 1
+        // raises, and its last node is kept. The pass never comes to child 2,
+        // which loses the tick (hgraph#2252).
+        CHECK_OUTPUT((eval_node<CapturedField<MapOfLate, 1, Dict, Dict, TS<Int>>>(
+                         std::vector<std::optional<Value>>{tick({{1, 10}, {2, 20}})}, values<Int>(none, -2, none, none))),
+                     values<Value>(out({}), none, out({{1, -2}}), none));
+    }
+
+    SECTION("a new switch_ branch")
+    {
+        CHECK_OUTPUT((eval_node<CapturedField<SwitchOfPartial, 1, TS<Int>, TS<Int>, TS<Int>>>(
+                         values<Int>(1, 2, none, none), values<Int>(7, -2, none, none))),
+                     values<Int>(7, none, -2, none));
+    }
+
+    SECTION("the first cycle of a try_except_ child")
+    {
+        CHECK_OUTPUT((eval_node<CapturedField<Partial<Third>, 1, TS<Int>, TS<Int>>>(values<Int>(-2, none, none))),
+                     values<Int>(none, -2, none));
+    }
+
+    SECTION("a new mesh_ instance that waits when the pass fails")
+    {
+        // Cycle 2: 5 is new and waits for 6, which raises. In cycle 3, 5 has two
+        // reasons to run: its kept evaluation, and the end of its wait. It must
+        // run once, also when 6 has work there and 5 has to follow it.
+        const bool ticks = GENERATE(false, true);
+        CAPTURE(ticks);
+        InstanceRuns runs;
+        CHECK_OUTPUT((eval_node_with_options<CapturedField<RiskyMeshG, 1, Dict, Dict, Dict, TSS<Int>>>(
+                         {.observer = &runs},
+                         values<Value>(out({{1, 10}}), out({{5, 50}, {6, -1}}), ticks ? out({{6, 7}}) : out({}), none),
+                         values<Value>(out({}), out({{5, 6}}), none, none),
+                         values<Value>(set_delta<Int>({1}, {}), set_delta<Int>({5}, {}), none, none))),
+                     values<Value>(out({{1, 10}}), out({}), ticks ? out({{5, 57}, {6, 7}}) : out({{5, 50}}), none));
+        // Only 5 has a link, so only its requesting node ever runs.
+        std::size_t requesters = 0;
+        for (auto &[graph, nodes] : runs.graphs)
+        {
+            if (!nodes.contains("mesh_subscribe")) { continue; }
+            ++requesters;
+            CHECK(nodes["abandoned_risky"] == std::vector<Int>{2});
+            CHECK(nodes["mesh_subscribe"] == std::vector<Int>{2, 3});
+            CHECK(nodes["abandoned_add"] == std::vector<Int>{3});
+        }
+        CHECK(requesters == 1);
+    }
+}
+
+TEST_CASE("error handling: a child that a failed pass created and never ran runs one step later (hgraph#2434)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using namespace abandoned_pass;
+
+    stdlib::register_standard_operators();
+    const auto tick = [](std::initializer_list<std::pair<Int, Int>> changes, std::initializer_list<Int> removed = {}) {
+        return std::optional<Value>{dict_delta<Int, TS<Int>>(changes, removed)};
+    };
+    const auto out = [](std::initializer_list<std::pair<Int, Int>> changes) { return dict_delta<Int, TS<Int>>(changes); };
+    // Cycle 2: child 1 raises, child 3 was due, and child 2 is new. Child 2
+    // runs in cycle 3, in which nothing ticks. Child 3 has run before, so its
+    // wake is retired with the pass.
+    const std::vector<std::optional<Value>> one_failure{tick({{1, 1}, {3, 3}}), tick({{1, -1}, {2, 2}, {3, 9}}), none,
+                                                        tick({{3, 4}})};
+    const auto expected = values<Value>(out({{1, 1}, {3, 3}}), out({}), out({{2, 2}}),
+                                        out({{3, 4}}));
+
+    SECTION("map_")
+    {
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<FreshOnly>, 1, Dict, Dict>>(one_failure)), expected);
+        CHECK_OUTPUT((eval_node<CapturedErrorCount<MapOf<FreshOnly>, Dict>>(one_failure)), values<Int>(none, 1, none, none));
+    }
+
+    SECTION("mesh_") { CHECK_OUTPUT((eval_node<CapturedField<MeshOfFresh, 1, Dict, Dict>>(one_failure)), expected); }
+
+    SECTION("map_: the next pass fails too")
+    {
+        const std::vector<std::optional<Value>> d{tick({{1, 1}}), tick({{1, -1}, {2, 2}}), tick({{1, -2}}), none, none};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<FreshOnly>, 1, Dict, Dict>>(d)),
+                     values<Value>(out({{1, 1}}), out({}), none, out({{2, 2}}), none));
+    }
+
+    SECTION("map_: the key leaves before the child runs")
+    {
+        const std::vector<std::optional<Value>> d{tick({{1, 1}}), tick({{1, -1}, {2, 2}}), tick({{1, 5}}, {2}), none};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<FreshOnly>, 1, Dict, Dict>>(d)),
+                     values<Value>(out({{1, 1}}), out({}), out({{1, 5}}), none));
+    }
+
+    SECTION("map_: a child that follows a set by its changes is told every member")
+    {
+        const auto sets = [](std::initializer_list<std::pair<Int, Value>> changes) {
+            return std::optional<Value>{dict_delta<Int, TSS<Int>>(changes)};
+        };
+        const std::vector<std::optional<Value>> d{sets({{1, set_delta<Int>({1}, {})}}),
+                                                  sets({{1, set_delta<Int>({-5}, {})}, {2, set_delta<Int>({3, 4}, {})}}),
+                                                  sets({{2, set_delta<Int>({6}, {4})}}), none};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<AddedSum, Sets>, 1, Dict, Sets>>(d)),
+                     values<Value>(out({{1, 1}}), out({}), out({{2, 9}}), none));
+        // The map moves to another source in the cycle in which child 2 runs.
+        const std::vector<std::optional<Value>> other{sets({{1, set_delta<Int>({1}, {})}, {2, set_delta<Int>({4, 8}, {})}})};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOfPickedSets, 1, Dict, TS<Bool>, Sets, Sets>>(
+                         values<Bool>(true, none, false), std::vector<std::optional<Value>>{d[0], d[1]}, other)),
+                     values<Value>(out({{1, 1}}), out({}),
+                                   out({{1, 0}, {2, 12}})));
+    }
+
+    SECTION("map_: the alarms that the child's start asked for")
+    {
+        // The due one is kept for one step later. The other keeps its time.
+        const std::vector<std::optional<Value>> d{tick({{1, 1}}), none, none, tick({{1, -1}, {2, 2}}), none, none};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<StartAlarm>, 1, Dict, Dict>>(d)),
+                     values<Value>(out({{1, 1}}), none, out({{1, 101}}),
+                                   out({}), out({{2, 2}}),
+                                   out({{2, 102}})));
+    }
+
+    SECTION("map_: a graph nested in the child")
+    {
+        const std::vector<std::optional<Value>> d{tick({{1, 1}}), tick({{1, -1}, {2, 2}}), none};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<GuardedFresh>, 1, Dict, Dict>>(d)),
+                     values<Value>(out({{1, 2}}), out({}), out({{2, 4}})));
+    }
+
+    SECTION("dynamic list map_")
+    {
+        const std::vector<std::optional<Value>> l{std::optional<Value>{dynamic_list_delta<TS<Int>>({{0, 1}}, {}, 1)},
+                                                  std::optional<Value>{dynamic_list_delta<TS<Int>>({{0, -1}, {1, 2}}, {}, 2)},
+                                                  none};
+        CHECK_OUTPUT((eval_node<CapturedField<ListOfFresh, 1, TS<Int>, List>>(l)), values<Int>(1, none, 3));
+    }
+
+    SECTION("reduce")
+    {
+        // Leaf 6 needs a new combiner above the pair (4, 5), which raises first.
+        const std::vector<std::optional<Value>> d{tick({{0, 1}, {1, 1}, {2, 1}, {3, 1}, {4, 1}, {5, 1}}),
+                                                  tick({{6, 7}, {4, -1}}), none};
+        CHECK_OUTPUT((eval_node<CapturedField<ReduceOfFresh, 1, TS<Int>, Dict>>(d)), values<Int>(6, none, 13));
+    }
+
+    SECTION("ordered reduce")
+    {
+        const std::vector<std::optional<Value>> d{tick({{0, 1}, {1, 2}}), tick({{1, -1}, {2, 3}}), none};
+        CHECK_OUTPUT((eval_node<CapturedField<OrderedOfFresh, 1, TS<Int>, Dict>>(d)), values<Int>(12, none, 123));
+    }
 }

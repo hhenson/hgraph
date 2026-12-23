@@ -4486,7 +4486,7 @@ namespace hgraph::stdlib
             }
             else
             {
-                const Value delta = capture_delta(value);
+                const Value delta = capture_change_to_forward(value);
                 apply_delta(child, delta.view());
             }
         }

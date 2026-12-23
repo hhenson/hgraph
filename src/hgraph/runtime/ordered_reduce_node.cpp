@@ -197,6 +197,9 @@ namespace hgraph
             // it names a link an exception interrupted after it left the due
             // heap; that pass re-admits it (hgraph#2252).
             std::size_t evaluating_index_plus_one{0};
+            // A captured failure abandoned the last pass: this cycle's delta
+            // does not say how the collection differs from the chain.
+            bool pass_abandoned{false};
         };
 
         constexpr std::size_t unvalidated = static_cast<std::size_t>(-1);
@@ -592,7 +595,8 @@ namespace hgraph
             const NodeView &view,
             const OrderedReduceContext &context,
             OrderedReduceStorage &storage,
-            DateTime evaluation_time)
+            DateTime evaluation_time,
+            bool recovering)
         {
             auto root = view.input(evaluation_time);
             auto ts = root.indexed_child_at(0);
@@ -605,7 +609,7 @@ namespace hgraph
 
             const std::size_t next_count =
                 ts.valid() ? context.collection_ops->size(
-                                 ts, storage.primed && !collection_repointed ? storage.live_count : unvalidated)
+                                 ts, storage.primed && !collection_repointed && !recovering ? storage.live_count : unvalidated)
                            : 0;
             const std::size_t old_count = storage.live_count;
             const std::size_t kept = std::min(old_count, next_count);
@@ -622,7 +626,7 @@ namespace hgraph
             // Everything from there down may publish something different, so it
             // is rebound too -- and nothing above it is touched.
             std::size_t rebind_from = kept;
-            if (collection_repointed || captures_changed) { rebind_from = 0; }
+            if (recovering || collection_repointed || captures_changed) { rebind_from = 0; }
             else if (zero_repointed && kept != 0) { rebind_from = 0; }
             else if (ts.valid() && ts.modified() && ts.schema()->kind == TSTypeKind::TSD)
             {
@@ -667,14 +671,16 @@ namespace hgraph
             auto &storage = *MemoryUtils::cast<OrderedReduceStorage>(typed.internal_storage());
             storage.initialise(context.graph_layout);
 
-            const bool resuming = storage.resume_index_plus_one != 0;
+            const std::size_t resume_plus_one = std::exchange(storage.resume_index_plus_one, 0);
+            const bool resuming = resume_plus_one != 0;
             // Set before reconciling: a link bound or started below is scheduled
             // for this cycle and must land on the due heap.
             storage.evaluating_time = evaluation_time;
             if (!resuming)
             {
                 storage.destroy_retired_before(evaluation_time);
-                reconcile_chain(view, context, storage, evaluation_time);
+                reconcile_chain(view, context, storage, evaluation_time,
+                                std::exchange(storage.pass_abandoned, false));
                 storage.admit_due(evaluation_time);
                 if (storage.evaluating_index_plus_one != 0)
                 {
@@ -684,10 +690,10 @@ namespace hgraph
             }
             else
             {
-                storage.note_schedule(storage.resume_index_plus_one - 1, evaluation_time);
+                storage.note_schedule(resume_plus_one - 1, evaluation_time);
             }
 
-            const std::size_t resumed = resuming ? storage.resume_index_plus_one - 1 : static_cast<std::size_t>(-1);
+            const std::size_t resumed = resuming ? resume_plus_one - 1 : static_cast<std::size_t>(-1);
             // Lowest index first: a link's tick schedules the link after it,
             // which is always still ahead of the cursor.
             for (std::size_t index = storage.pop_due(); index != static_cast<std::size_t>(-1);
@@ -715,7 +721,6 @@ namespace hgraph
                 const DateTime next = child.next_scheduled_time();
                 storage.set_future(index, next > evaluation_time ? next : MAX_DT);
             }
-            storage.resume_index_plus_one = 0;
             if (storage.sample_tail_after_retarget)
             {
                 // The fold can still alias a quiet endpoint, for example the
@@ -729,6 +734,18 @@ namespace hgraph
         bool ordered_reduce_evaluate_impl(const void *, const NodeView &view, DateTime evaluation_time)
         {
             return ordered_reduce_evaluate(view, evaluation_time);
+        }
+
+        void ordered_reduce_pass_abandoned(const NodeView &view) noexcept
+        {
+            auto &storage =
+                *MemoryUtils::cast<OrderedReduceStorage>(view.as<OrderedReduceNodeView>().internal_storage());
+            storage.pass_abandoned = true;
+            // A paused link had left the due heap; the next pass re-admits it.
+            if (storage.resume_index_plus_one != 0)
+            {
+                storage.evaluating_index_plus_one = std::exchange(storage.resume_index_plus_one, 0);
+            }
         }
 
         void ordered_reduce_stop(const NodeView &view, DateTime)
@@ -1068,6 +1085,7 @@ namespace hgraph
             ordered_collection_ops_for(*descriptor.schema.input_schema->fields()[0].type);
         descriptor.callbacks.stop = &ordered_reduce_stop;
         descriptor.ops.evaluate_impl = &ordered_reduce_evaluate_impl;
+        descriptor.ops.pass_abandoned_impl = &ordered_reduce_pass_abandoned;
         descriptor.ops.storage_metrics_impl = &ordered_reduce_storage_metrics;
         descriptor.ops.extended_view_type_id = OrderedReduceNodeView::node_view_type_id();
         descriptor.ops.checkpoint_ops = &ordered_reduce_checkpoint_ops();
