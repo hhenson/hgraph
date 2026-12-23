@@ -1,13 +1,18 @@
+#include "../../src/hgraph/types/time_zone_closing_rule.h"
+
 #include <hgraph/lib/std/standard_types.h>
 #include <hgraph/types/temporal.h>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace
@@ -531,6 +536,193 @@ TEST_CASE("date tz provider covers non-hour transitions, skipped days, history, 
     CHECK(linked.same_instant(canonical_value));
     CHECK(linked.offset_seconds() ==
           canonical_value.offset_seconds());
+}
+
+TEST_CASE("provider applies a zone's closing rule after its last listed change")
+{
+    // hgraph#2541: compiled zone files list changes up to 2037 and end with
+    // the rule that continues.  python/tests/test_temporal_types.py holds the
+    // same vectors, which every platform's wheel runs.
+    const auto provider = make_time_zone_provider();
+    REQUIRE(provider);
+
+    struct Vector
+    {
+        const char   *zone;
+        int           year;
+        CivilDate     fold_day;
+        int           fold_hour;
+        CivilDate     gap_day;
+        int           gap_hour;
+        std::int32_t  january;
+        std::int32_t  july;
+    };
+    const std::vector<Vector> vectors{
+        {"Europe/London", 2038, date(2038, 10, 31), 1, date(2038, 3, 28), 1, 0, 3600},
+        {"Europe/London", 2050, date(2050, 10, 30), 1, date(2050, 3, 27), 1, 0, 3600},
+        {"Europe/London", 2100, date(2100, 10, 31), 1, date(2100, 3, 28), 1, 0, 3600},
+        {"America/New_York", 2038, date(2038, 11, 7), 1, date(2038, 3, 14), 2, -18000, -14400},
+        {"America/New_York", 2050, date(2050, 11, 6), 1, date(2050, 3, 13), 2, -18000, -14400},
+        {"America/New_York", 2100, date(2100, 11, 7), 1, date(2100, 3, 14), 2, -18000, -14400},
+        {"Australia/Sydney", 2038, date(2038, 4, 4), 2, date(2038, 10, 3), 2, 39600, 36000},
+        {"Australia/Sydney", 2050, date(2050, 4, 3), 2, date(2050, 10, 2), 2, 39600, 36000},
+        {"Australia/Sydney", 2100, date(2100, 4, 4), 2, date(2100, 10, 3), 2, 39600, 36000},
+    };
+    for (const auto &vector : vectors)
+    {
+        CAPTURE(vector.zone, vector.year);
+        const ZoneId zone{vector.zone};
+        const auto   summer = std::max(vector.january, vector.july);
+        const auto   winter = std::min(vector.january, vector.july);
+
+        for (const auto &[month_value, offset] :
+             {std::pair{1U, vector.january}, std::pair{7U, vector.july}})
+        {
+            const CivilDateTime local{date(vector.year, month_value, 1), 9, 30};
+            const auto          resolved = resolve(local, zone, *provider);
+            CHECK(resolved.offset_seconds() == offset);
+            CHECK(at_zone(resolved.instant(), zone, *provider) == resolved);
+        }
+
+        const CivilDateTime fold{vector.fold_day, vector.fold_hour, 30};
+        CHECK_THROWS_AS(resolve(fold, zone, *provider), std::invalid_argument);
+        const auto early = resolve(fold, zone, *provider, AmbiguousTimePolicy::Earliest);
+        const auto late  = resolve(fold, zone, *provider, AmbiguousTimePolicy::Latest);
+        CHECK(early.offset_seconds() == summer);
+        CHECK(late.offset_seconds() == winter);
+        CHECK(checked_subtract(late.instant(), early.instant()) == std::chrono::hours{1});
+        CHECK(convert_zone(late, zone, *provider) == late);
+        CHECK(checked_add(early, std::chrono::hours{1}, *provider) == late);
+
+        const CivilDateTime gap{vector.gap_day, vector.gap_hour, 30};
+        CHECK_THROWS_AS(resolve(gap, zone, *provider), std::invalid_argument);
+        const auto before = resolve(gap, zone, *provider, AmbiguousTimePolicy::Reject,
+                                    NonexistentTimePolicy::PreviousValid);
+        const auto after  = resolve(gap, zone, *provider, AmbiguousTimePolicy::Reject,
+                                    NonexistentTimePolicy::NextValid);
+        CHECK(before.civil() == CivilDateTime{vector.gap_day, vector.gap_hour - 1, 59, 59, 999999});
+        CHECK(after.civil() == CivilDateTime{vector.gap_day, vector.gap_hour + 1});
+        CHECK(before.offset_seconds() == winter);
+        CHECK(after.offset_seconds() == summer);
+        CHECK(checked_subtract(after.instant(), before.instant()) == Duration{1});
+
+        // The stretches the provider reports meet at the change.
+        const auto summer_start = provider->at(after.instant(), zone);
+        CHECK(summer_start.begin == after.instant());
+        CHECK(provider->at(before.instant(), zone).end == after.instant());
+    }
+
+    const ZoneId tokyo{"Asia/Tokyo"};
+    for (const int year_value : {2038, 2050, 2100, 9999})
+    {
+        CAPTURE(year_value);
+        for (const unsigned month_value : {1U, 7U})
+        {
+            const CivilDateTime local{date(year_value, month_value, 1), 9, 30};
+            CHECK(resolve(local, tokyo, *provider).offset_seconds() == 9 * 3600);
+        }
+        // The hours London repeats and skips are ordinary ones here.
+        CHECK(resolve(CivilDateTime{date(year_value, 10, 31), 1, 30}, tokyo, *provider).offset_seconds() == 9 * 3600);
+        CHECK(resolve(CivilDateTime{date(year_value, 3, 28), 1, 30}, tokyo, *provider).offset_seconds() == 9 * 3600);
+    }
+
+    const ZoneId london{"Europe/London"};
+    CHECK(resolve(CivilDateTime{date(9999, 7, 1), 9, 30}, london, *provider).offset_seconds() == 3600);
+    CHECK(resolve(CivilDateTime{date(9999, 12, 31), 23, 59}, london, *provider).offset_seconds() == 0);
+}
+
+TEST_CASE("closing rules cover the forms zone files use")
+{
+    using hgraph::detail::ZoneClosingRule;
+    using hgraph::detail::ZoneOffsetPeriod;
+    const auto seconds_at = [](CivilDate day, int hour = 0, int minute = 0, int second = 0) {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+                   instant(day, time_of_day(hour, minute, second)).time_since_epoch())
+            .count();
+    };
+
+    CHECK(ZoneClosingRule::parse("JST-9").at(0) == ZoneOffsetPeriod{9 * 3600});
+    CHECK(ZoneClosingRule::parse("<+0545>-5:45").at(0).offset_seconds == 20700);
+    CHECK(ZoneClosingRule::parse("LMT0:01:15").at(0).offset_seconds == -75);
+
+    // A change more than a day after the day it is counted from (Gaza).
+    const auto gaza = ZoneClosingRule::parse("EET-2EEST,M3.4.4/50,M10.4.4/50").at(seconds_at(date(2050, 7, 1)));
+    CHECK(gaza == ZoneOffsetPeriod{10800, seconds_at(date(2050, 3, 26)), seconds_at(date(2050, 10, 28), 23)});
+    // A change before the day it is counted from (Nuuk).
+    const auto nuuk = ZoneClosingRule::parse("<-02>2<-01>,M3.5.0/-1,M10.5.0/0").at(seconds_at(date(2050, 7, 1)));
+    CHECK(nuuk == ZoneOffsetPeriod{-3600, seconds_at(date(2050, 3, 27), 1), seconds_at(date(2050, 10, 30), 1)});
+    // Winter time as the exception, an hour behind the standard (Dublin).
+    const auto dublin = ZoneClosingRule::parse("IST-1GMT0,M10.5.0,M3.5.0/1");
+    CHECK(dublin.at(seconds_at(date(2050, 7, 1))).offset_seconds == 3600);
+    CHECK(dublin.at(seconds_at(date(2050, 1, 1))) ==
+          ZoneOffsetPeriod{0, seconds_at(date(2049, 10, 31), 1), seconds_at(date(2050, 3, 27), 1)});
+
+    // Day-of-year forms: J60 is always 1 March, 59 only in a common year.
+    const auto fixed_day = ZoneClosingRule::parse("AAA0BBB,J60/0,J300/0");
+    CHECK(fixed_day.at(seconds_at(date(2048, 7, 1))).begin == seconds_at(date(2048, 3, 1)));
+    CHECK(fixed_day.at(seconds_at(date(2050, 7, 1))).begin == seconds_at(date(2050, 3, 1)));
+    const auto counted_day = ZoneClosingRule::parse("AAA0BBB,59/0,299/0");
+    CHECK(counted_day.at(seconds_at(date(2048, 7, 1))).begin == seconds_at(date(2048, 2, 29)));
+    CHECK(counted_day.at(seconds_at(date(2050, 7, 1))).begin == seconds_at(date(2050, 3, 1)));
+
+    // Summer time that ends as the next one begins never lapses.
+    const auto permanent = ZoneClosingRule::parse("XXX3EDT4,0/0,J365/23");
+    for (const auto day : {date(2049, 12, 31), date(2050, 1, 1), date(2050, 7, 1)})
+    {
+        CHECK(permanent.at(seconds_at(day, 4)) == ZoneOffsetPeriod{-4 * 3600});
+    }
+
+    for (const auto text : {"", "AB1", "GMT", "GMT0BST", "GMT0BST,M3.5.0/1", "GMT0BST,M13.5.0,M10.5.0",
+                            "GMT0BST,M3.6.0,M10.5.0", "GMT0BST,M3.5.7,M10.5.0", "GMT0BST,J0,J300", "GMT25",
+                            "GMT0BST,M3.5.0/168,M10.5.0", "GMT0BST,M3.5.0,M10.5.0x", "<+000"})
+    {
+        CAPTURE(text);
+        CHECK_THROWS_AS(ZoneClosingRule::parse(text), std::runtime_error);
+    }
+}
+
+TEST_CASE("compiled zone files yield their closing rule and where it starts")
+{
+    using hgraph::detail::read_zone_file_closing;
+    const auto number = [](std::uint64_t value, int bytes) {
+        std::string result;
+        for (int shift = (bytes - 1) * 8; shift >= 0; shift -= 8)
+        {
+            result.push_back(static_cast<char>(value >> static_cast<unsigned>(shift) & 0xffU));
+        }
+        return result;
+    };
+    const auto header = [&](char version, unsigned changes) {
+        std::string result{"TZif"};
+        result.push_back(version);
+        result.append(15, '\0');
+        for (const unsigned count : {0U, 0U, 0U, changes, 1U, 4U}) { result += number(count, 4); }
+        return result;
+    };
+    const std::string type  = number(0, 4) + std::string(2, '\0') + std::string{"GMT\0", 4};
+    const std::string first = header('2', 0) + type;
+    const auto        read  = [](const std::string &bytes) {
+        std::istringstream input{bytes};
+        return read_zone_file_closing(input);
+    };
+
+    const std::string listed =
+        first + header('2', 2) + number(100, 8) + number(200, 8) + std::string(2, '\0') + type;
+    const auto closing = read(listed + "\nGMT0BST,M3.5.0/1,M10.5.0\n");
+    REQUIRE(closing);
+    CHECK(closing->from == 200);
+    CHECK(closing->rule.at(2'540'000'000).offset_seconds == 3600);
+
+    // With no listed change the rule covers all time.
+    const auto unlisted = read(first + header('2', 0) + type + "\nJST-9\n");
+    REQUIRE(unlisted);
+    CHECK(unlisted->from == std::numeric_limits<std::int64_t>::min());
+
+    CHECK_FALSE(read(listed + "\n\n"));
+    CHECK_FALSE(read(header('\0', 0) + type));
+    CHECK_THROWS_AS(read("not a zone file, but long enough"), std::runtime_error);
+    CHECK_THROWS_AS(read(listed), std::runtime_error);
+    CHECK_THROWS_AS(read(listed + "\nJST-9"), std::runtime_error);
 }
 
 TEST_CASE("provider boundary handles unique, ambiguous, nonexistent, and unknown zones")

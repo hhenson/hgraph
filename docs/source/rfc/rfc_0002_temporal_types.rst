@@ -484,6 +484,13 @@ The initial backend-selection policy is:
    When ``date/tz`` reads an operating-system TZDB that does not materialize
    IANA links as files, the adapter resolves the link records from the
    installed ``tzdata.zi`` while preserving the caller's original ``ZoneId``.
+   A compiled zone file lists changes only up to some year, often 2037, and
+   ends with the rule that continues (RFC 9636, "TZif Footer").  ``date/tz``
+   3.0.4 does not read that rule and holds the last listed offset for ever, so
+   the adapter reads it from the same file (``ZoneClosingRule``, in the private
+   header ``time_zone_closing_rule.h``) and applies it from the last listed
+   change onwards, for both ``at`` and ``resolve``.  A file whose rule cannot be
+   read makes its zone unusable; it never falls back to the last offset.
 
 The ``HGRAPH_TIME_ZONE_BACKEND`` CMake cache variable accepts ``auto``,
 ``std``, and ``date``.  ``auto`` selects the standard provider only when its
@@ -506,6 +513,7 @@ Every backend must:
 * produce the same results on supported platforms for a pinned data set;
 * expose the data version;
 * support second-resolution historical offsets;
+* apply a zone's continuing rule after its last listed change, up to year 9999;
 * avoid Python in the C++ runtime path; and
 * pass the same provider conformance vectors.
 
