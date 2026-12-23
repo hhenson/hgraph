@@ -12,7 +12,9 @@
  * ``Bundle{...}``, ``TSB{...}``) is built through the registry constructor
  * that printed it, so the result is the interned schema itself. A named type
  * must be registered in the decoding process first, as the binary codec
- * already requires of a named bundle.
+ * already requires of a named bundle. A name that an earlier release printed
+ * resolves too (``TypeRegistry::declare_released_name``), unless it was the name
+ * of several schemas of this process.
  *
  * A type value's serialised form names its kind too, because a named TSB and
  * its value-side bundle share one name: ``scalar:int``, ``ts:TS[int]``,

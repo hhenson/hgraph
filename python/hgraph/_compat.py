@@ -208,6 +208,8 @@ def _result_schema(name, arguments, fields):
     schema = type(name, (), {})
     tokens = ",".join(map(_compound_specialization_token, arguments))
     schema.__time_series_namespace__ = f"python::tsb::{__name__}::[{tokens}]"
+    # Up to 0.9.41 the name had no arguments; checkpoints still use that one.
+    schema.__released_time_series_name__ = f"python::tsb::{__name__}::{name}"
     schema.__annotations__ = fields
     return schema
 
@@ -218,7 +220,10 @@ class BoolResult:
     def __class_getitem__(cls, ts_type):
         from ._types import REF
 
-        return _result_schema("BoolResult", (ts_type,), {"true": REF[ts_type], "false": REF[ts_type]})
+        # The argument is the field type: ``REF[REF[T]]`` is ``REF[T]``, so
+        # both spellings are one schema.
+        field = REF[ts_type]
+        return _result_schema("BoolResult", (field,), {"true": field, "false": field})
 
 
 _COMPOUND_SCALAR_CLASSES = []

@@ -1,4 +1,5 @@
 #include <hgraph/types/time_series/ts_data/checkpoint.h>
+#include <hgraph/manifest/schema_descriptor.h>
 #include <hgraph/types/time_series/ts_data/impl/checkpoint.h>
 #include <hgraph/types/time_series/ts_data/base_view.h>
 #include <hgraph/types/time_series/ts_data/ops.h>
@@ -201,7 +202,12 @@ namespace hgraph
 
         void validate_header(const TSDataView &view, const TSCheckpointImage &image)
         {
-            if (image.version != TSCheckpointImage::current_version || image.schema != view.schema())
+            // Two bundles that share a released name and their fields are two
+            // schemas with one descriptor, and an image holds no more than that
+            // (``TypeRegistry::declare_released_name``).
+            if (image.version != TSCheckpointImage::current_version ||
+                (image.schema != view.schema() &&
+                 manifest::ts_descriptor(image.schema) != manifest::ts_descriptor(view.schema())))
                 throw std::invalid_argument("checkpoint version or time-series schema mismatch");
             if (image.schema->kind != TSTypeKind::REF && image.reference)
                 throw std::invalid_argument("non-reference checkpoint contains reference metadata");

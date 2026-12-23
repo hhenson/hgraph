@@ -3,6 +3,8 @@
 
 #include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/graph_wiring.h>
+#include <hgraph/manifest/schema_descriptor.h>
+#include <hgraph/types/metadata/schema_table.h>
 #include <hgraph/types/time_series/endpoint_schema.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/type_pattern.h>
@@ -2455,4 +2457,85 @@ TEST_CASE("TypeRegistry nominal ancestry is one lock-free walk shared by "
     }
     CHECK(type_system_lock_count() == before);
   }
+}
+
+TEST_CASE("TypeRegistry: a released name goes into every name composed from it") {
+  using namespace hgraph;
+  auto &registry = TypeRegistry::instance();
+  const auto *integer = registry.register_scalar<Int>("int");
+  const auto *ticks = registry.ts(integer);
+  const auto *bundle = registry.tsb("tests.released::[TS[int]]::Result", {{"out", ticks}});
+  registry.declare_released_name("tests.released::[TS[int]]::Result", "tests.released::Result");
+  const auto *value = registry.value_type("tests.released::[TS[int]]::Result");
+  REQUIRE(value != nullptr);
+
+  const std::vector<std::pair<std::string, std::string>> composed{
+      {std::string{bundle->name()}, "tests.released::Result"},
+      {std::string{registry.ref(bundle)->name()}, "REF[tests.released::Result]"},
+      {std::string{registry.tsd(integer, bundle)->name()}, "TSD[int,tests.released::Result]"},
+      {std::string{registry.tsl(bundle, 2)->name()}, "TSL[tests.released::Result,2]"},
+      {std::string{registry.tsl(bundle)->name()}, "TSL[tests.released::Result]"},
+      {std::string{registry.un_named_tsb({{"a", ticks}, {"b", registry.tsd(integer, bundle)}, {"c", ticks}})->name()},
+       "TSB{a: TS[int], b: TSD[int,tests.released::Result], c: TS[int]}"},
+      {std::string{registry.ts(registry.tuple({integer, registry.map(integer, value)}))->name()},
+       "TS[Tuple[int,Map[int,tests.released::Result]]]"},
+      {std::string{registry.un_named_bundle({{"a", registry.list(value, 0, true)}})->name()},
+       "Bundle{a:VariadicTuple[tests.released::Result]}"},
+      {std::string{bundle->name()} + "_deref", "tests.released::Result_deref"},
+      {"TSD[int," + std::string{bundle->name()} + "_deref]", "TSD[int,tests.released::Result_deref]"},
+  };
+  for (const auto &[name, released] : composed) {
+    INFO(name);
+    CHECK(registry.released_name(name) == released);
+  }
+  // A name with no renamed bundle in it stays, whatever its brackets.
+  for (const std::string_view name :
+       {"", "int", "TSS[int]", "TSW[int,3,1]", "SIGNAL", "TSD[int,TSL[REF[TS[int]],2]]", "TSB{a: TS[int], b: TS[int]}",
+        "TSB{}", "Tuple[]", "[", "]", "}{", "tests.released::Result", "other[TS[int]]::Result", "_deref", "other_deref"}) {
+    CHECK(registry.released_name(name) == name);
+  }
+
+  // A bundle named after it, at any depth, is found by its released name.
+  const auto *box = registry.tsb("tests.released::Box[TSD[int," + std::string{bundle->name()} + "]]",
+                                 {{"item", registry.tsd(integer, bundle)}});
+  const auto *outer = registry.tsb("tests.released::Box[" + std::string{box->name()} + "]", {{"item", box}});
+  CHECK(registry.names_released_as("tests.released::Box[TSD[int,tests.released::Result]]") ==
+        std::vector<std::string>{std::string{box->name()}});
+  CHECK(registry.names_released_as("tests.released::Box[tests.released::Box[TSD[int,tests.released::Result]]]") ==
+        std::vector<std::string>{std::string{outer->name()}});
+}
+
+TEST_CASE("TypeRegistry: a renamed value bundle is described and found as the released one") {
+  using namespace hgraph;
+  auto &registry = TypeRegistry::instance();
+  const std::vector<std::pair<std::string, const ValueTypeMetaData *>> fields{
+      {"out", registry.register_scalar<Int>("int")}};
+  // What a release wrote, from a bundle whose name has the same length.
+  const auto *written = registry.bundle("tests.released::ValueX", fields);
+  SchemaTableWriter writer;
+  const auto bundle_at = writer.value_ref(written);
+  const auto list_at = writer.value_ref(registry.list(written));
+  std::string bytes;
+  writer.write(bytes);
+  const auto in_release = [](std::string text) {
+    for (auto at = text.find("ValueX"); at != std::string::npos; at = text.find("ValueX")) { text[at + 5] = 'Y'; }
+    return text;
+  };
+  bytes = in_release(bytes);
+  const auto text = [](const std::vector<std::byte> &descriptor) {
+    return std::string{reinterpret_cast<const char *>(descriptor.data()), descriptor.size()};
+  };
+  const auto description = in_release(text(manifest::value_descriptor(written)));
+  CHECK(find_released_value("tests.released::ValueY", description) == nullptr);
+
+  const auto *renamed = registry.bundle("tests.released::[int]::ValueY", fields);
+  registry.declare_released_name("tests.released::[int]::ValueY", "tests.released::ValueY");
+
+  CHECK(text(manifest::value_descriptor(renamed)) == description);
+  CHECK(find_released_value("tests.released::ValueY", description) == renamed);
+  BinaryReader reader{bytes};
+  SchemaTableReader table;
+  table.read(reader);
+  CHECK(table.value_at(bundle_at) == renamed);
+  CHECK(table.value_at(list_at) == registry.list(renamed));
 }

@@ -461,6 +461,27 @@ namespace hgraph
          */
         [[nodiscard]] const TSValueTypeMetaData *named_tsb(std::string_view name) const;
         /**
+         * Say that the bundle ``name`` was called ``released`` in earlier
+         * releases (hgraph#2608). Checkpoints sign the released name and find
+         * the bundle by it, so their images load after the rename. Several
+         * bundles can share a released name; their fields tell them apart.
+         * The dereferenced form of a renamed ``TSB`` is renamed with it, and
+         * so is a bundle that has the name of a renamed one in its own name,
+         * as a type argument at any depth: it is declared when it is registered.
+         * Repeating a declaration is allowed, changing one is refused.
+         */
+        void declare_released_name(std::string_view name, std::string_view released);
+        /**
+         * What earlier releases called the schema named ``name``. This is the
+         * one place that maps a present name to a released one, for bundles
+         * and for the names composed from theirs (``TSD[int,<bundle>]``,
+         * ``TSB{a: <bundle>}``, ``Generic[<bundle>]``). ``name`` itself where
+         * nothing in it was renamed.
+         */
+        [[nodiscard]] std::string released_name(std::string_view name) const;
+        /** The names of the bundles that were called ``released``, in the order declared. */
+        [[nodiscard]] std::vector<std::string> names_released_as(std::string_view released) const;
+        /**
          * Run ``fn`` as a *registration probe* and return its result
          * (hgraph#2251). Inside a probe every factory applies exactly the
          * rules it applies outside one, and refuses what it would refuse
@@ -1016,6 +1037,11 @@ namespace hgraph
         // identity caches above; do not own the metadata.
         std::unordered_map<std::string, const ValueTypeMetaData *> value_name_cache_;
         std::unordered_map<std::string, const TSValueTypeMetaData *> ts_name_cache_;
+        // ``declare_released_name``: by registered name, and the reverse.
+        // Declare ``name`` where it is composed from a renamed bundle's.
+        void declare_composed_released_name(const std::string &name);
+        std::unordered_map<std::string, std::string>              released_names_;
+        std::unordered_map<std::string, std::vector<std::string>> names_by_released_;
         // What the open probes staged, visible only while a probe runs:
         // names (to value_type / time_series_type), dereference results (so
         // deref_cache_ never holds a staged schema) and projections by their

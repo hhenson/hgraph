@@ -3,6 +3,7 @@
 #include <hgraph/persistence/store_location.h>
 #include <hgraph/manifest/schema_descriptor.h>
 #include <hgraph/runtime/checkpoint_codec.h>
+#include <hgraph/types/metadata/schema_table.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/value/json_codec.h>
 
@@ -67,6 +68,9 @@ namespace hgraph::persistence
         {
             std::string_view bytes;
             std::size_t offset{0};
+            // The schema being read is a bundle that has another name now
+            // (``TypeRegistry::declare_released_name``), or is built over one.
+            bool renamed{false};
 
             [[nodiscard]] std::uint64_t number()
             {
@@ -118,7 +122,16 @@ namespace hgraph::persistence
             const auto description = reader.text();
             auto &registry = TypeRegistry::instance();
             const ValueTypeMetaData *schema{};
-            if (reader.boolean()) { schema = registry.value_type(name); }
+            const bool sibling_renamed = std::exchange(reader.renamed, false);
+            if (reader.boolean())
+            {
+                schema = registry.value_type(name);
+                if (schema == nullptr)
+                {
+                    schema = find_released_value(name, description);
+                    reader.renamed = schema != nullptr;
+                }
+            }
             else
             {
                 const auto kind = reader.number();
@@ -185,10 +198,11 @@ namespace hgraph::persistence
                 }
             }
             if (schema == nullptr) { malformed("unknown value schema " + std::string{name}); }
-            if (schema->name() != name || value_description(schema) != description)
+            if ((!reader.renamed && schema->name() != name) || value_description(schema) != description)
             {
                 malformed("value schema changed");
             }
+            reader.renamed = reader.renamed || sibling_renamed;
             return schema;
         }
 
@@ -199,7 +213,16 @@ namespace hgraph::persistence
             const auto description = reader.text();
             auto &registry = TypeRegistry::instance();
             const TSValueTypeMetaData *schema{};
-            if (reader.boolean()) { schema = registry.time_series_type(name); }
+            const bool sibling_renamed = std::exchange(reader.renamed, false);
+            if (reader.boolean())
+            {
+                schema = registry.time_series_type(name);
+                if (schema == nullptr)
+                {
+                    schema = find_released_time_series(name, description);
+                    reader.renamed = schema != nullptr;
+                }
+            }
             else
             {
                 const auto kind = reader.number();
@@ -266,10 +289,11 @@ namespace hgraph::persistence
                 }
             }
             if (schema == nullptr) { malformed("unknown endpoint schema " + std::string{name}); }
-            if (schema->name() != name || ts_description(schema) != description)
+            if ((!reader.renamed && schema->name() != name) || ts_description(schema) != description)
             {
                 malformed("endpoint schema changed");
             }
+            reader.renamed = reader.renamed || sibling_renamed;
             return schema;
         }
 

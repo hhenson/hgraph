@@ -6,7 +6,7 @@ from pathlib import Path
 import pickle
 import time
 import threading
-from typing import Optional
+from typing import Generic, Optional
 
 import hgraph as hg
 import numpy as np
@@ -531,3 +531,58 @@ def test_recursive_compound_scalar_reaches_the_stage(tmp_path):
     source = Linked(1, Linked(2, Linked(3)))
     hg.eval_node(app, [source])
     assert [value for _, value, _ in trace.values()] == [source]
+
+
+class Box(hg.TimeSeriesSchema, Generic[hg.TIME_SERIES_TYPE]):
+    item: hg.TIME_SERIES_TYPE
+
+
+CHOICE = hg.TSB[hg.BoolResult[hg.TS[int]]]
+
+
+@hg.compute_node
+def choose(value: hg.REF[hg.TS[int]], condition: hg.TS[bool]) -> CHOICE:
+    nothing = hg.TimeSeriesReference.make()
+    return {"true": value.value, "false": nothing} if condition.value else {"true": nothing, "false": value.value}
+
+
+@hg.graph
+def record_choice(value: CHOICE, path: str) -> None:
+    record(value["true"], path)
+
+
+# hgraph#2608: the owner describes these bundles by the name that earlier
+# releases used. This module names none of them while a worker imports it, so the
+# worker knows them from its recipe only.
+@pytest.mark.parametrize("shape", ["result", "map-result", "by-key", "box", "box-by-key"])
+def test_a_generic_stage_takes_a_renamed_result(tmp_path, shape):
+    result = hg.TSB[hg.TryExceptResult[hg.TS[int]]]
+    schema, events = {
+        "result": (result, [{"out": 1}, {"out": 2}]),
+        "map-result": (hg.TSB[hg.TryExceptTsdMapResult[int, hg.TSD[int, hg.TS[int]]]],
+                       [{"out": {1: 1}}, {"out": {2: 2}}]),
+        "by-key": (hg.TSD[int, result], [{1: {"out": 1}}, {2: {"out": 2}}]),
+        "box": (hg.TSB[Box[result]], [{"item": {"out": 1}}, {"item": {"out": 2}}]),
+        "box-by-key": (hg.TSB[Box[hg.TSD[int, result]]], [{"item": {1: {"out": 1}}}, {"item": {2: {"out": 2}}}]),
+    }[shape]
+    trace = Trace(tmp_path / "trace")
+
+    @hg.graph
+    def app(value: schema):
+        hg.spawn_(trace.stage(), value)
+
+    hg.eval_node(app, events)
+    assert [delta for _, _, delta in trace.values()] == events
+
+
+@pytest.mark.parametrize("source", [choose, lambda value, condition: hg.if_(condition, value)], ids=["python", "native"])
+def test_a_stage_that_names_an_if_result_takes_one(tmp_path, source):
+    # The boundary is the bundle of the values, whose name derives from the result's.
+    trace = Trace(tmp_path / "trace")
+
+    @hg.graph
+    def app(value: hg.TS[int], condition: hg.TS[bool]):
+        hg.spawn_(hg.bind_(record_choice, path=trace.path), source(value, condition))
+
+    hg.eval_node(app, [1, None, 3], [True, None, None])
+    assert [value for _, value, _ in trace.values()] == [1, 3]

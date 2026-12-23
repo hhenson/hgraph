@@ -181,3 +181,28 @@ TEST_CASE("type values: decoding an untrusted name is bounded")
     CHECK_THROWS_WITH(parse_type_value("scalar:Map[str, int]"),
                       Catch::Matchers::ContainsSubstring("not the canonical spelling"));
 }
+
+TEST_CASE("type names: a type value that an earlier release wrote resolves by its released name")
+{
+    stdlib::register_standard_operators();
+    auto       &registry = TypeRegistry::instance();
+    const auto *i        = scalar("int");
+    const auto *ts_int   = registry.ts(i);
+    const auto *renamed  = registry.tsb("hgraph.test.names::[TS[int]]::Answer", {{"out", ts_int}});
+    registry.declare_released_name("hgraph.test.names::[TS[int]]::Answer", "hgraph.test.names::Answer");
+    const auto *box = registry.tsb("hgraph.test.names::Box[" + std::string{renamed->name()} + "]", {{"item", renamed}});
+
+    CHECK(parse_type_value("ts:hgraph.test.names::Answer").ts() == renamed);
+    CHECK(parse_type_value("ts:TSD[int,hgraph.test.names::Answer]").ts() == registry.tsd(i, renamed));
+    CHECK(parse_type_value("ts:hgraph.test.names::Box[hgraph.test.names::Answer]").ts() == box);
+    CHECK(parse_type_value("scalar:hgraph.test.names::Answer").scalar() == registry.value_type(renamed->name()));
+    // It is written under its present name.
+    CHECK(serialise_type_value(TypeCarrier::of_ts(renamed)) == "ts:" + std::string{renamed->name()});
+    CHECK(parse_type_value("ts:" + std::string{renamed->name()}).ts() == renamed);
+
+    // The name alone cannot say which of two it was.
+    registry.tsb("hgraph.test.names::[TS[str]]::Answer", {{"out", registry.ts(scalar("str"))}});
+    registry.declare_released_name("hgraph.test.names::[TS[str]]::Answer", "hgraph.test.names::Answer");
+    CHECK_THROWS_WITH(parse_type_value("ts:hgraph.test.names::Answer"),
+                      Catch::Matchers::ContainsSubstring("was the name of both"));
+}

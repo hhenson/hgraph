@@ -1431,7 +1431,7 @@ namespace hgraph::python_bridge
     m.def("tsl", [](PyTsType e, std::int64_t size) {
         return PyTsType{TypeRegistry::instance().tsl(e.meta, native_size(size))};
     }, nb::arg("element"), nb::arg("size") = -1);
-    m.def("tsb", [](const std::string &name, nb::list fields) {
+    m.def("tsb", [](const std::string &name, nb::list fields, const std::string &released_name) {
         std::vector<std::pair<std::string, const TSValueTypeMetaData *>> entries;
         entries.reserve(nb::len(fields));
         for (nb::handle field : fields)
@@ -1439,8 +1439,10 @@ namespace hgraph::python_bridge
             auto pair = nb::cast<nb::tuple>(field);
             entries.emplace_back(nb::cast<std::string>(pair[0]), nb::cast<PyTsType &>(pair[1]).meta);
         }
-        return PyTsType{TypeRegistry::instance().tsb(name, entries)};
-    });
+        const auto *schema = TypeRegistry::instance().tsb(name, entries);
+        if (!released_name.empty()) { TypeRegistry::instance().declare_released_name(name, released_name); }
+        return PyTsType{schema};
+    }, nb::arg("name"), nb::arg("fields"), nb::arg("released_name") = "");
     m.def("tsb", [](PyValueType bundle) {
         return PyTsType{TypeRegistry::instance().tsb(bundle.meta)};
     });

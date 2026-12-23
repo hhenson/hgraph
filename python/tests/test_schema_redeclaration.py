@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from hgraph import (TS, TSB, BoolResult, CompoundScalar, TimeSeriesSchema, TryExceptResult,
+from hgraph import (REF, TS, TSB, BoolResult, CompoundScalar, TimeSeriesSchema, TryExceptResult,
                     TryExceptTsdMapResult, pass_through)
 from hgraph.test import eval_node
 
@@ -101,6 +101,11 @@ def test_generic_result_schemas_keep_same_named_classes_apart(schema):
 
     assert TSB[schema(left)].handle != TSB[schema(right)].handle
     assert TSB[schema(left)].handle == TSB[schema(left)].handle
+
+
+def test_a_reference_argument_names_the_same_if_result():
+    # REF[REF[T]] is REF[T], so the fields are the same.
+    assert TSB[BoolResult[REF[TS[int]]]].handle == TSB[BoolResult[TS[int]]].handle
 
 
 def _declare(*, defaulted=False, extra_field=False):
