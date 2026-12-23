@@ -30,8 +30,7 @@ namespace hgraph::stdlib
         register_overload<sum_, tsb_numeric_aggregate_impl<TsbAggregate::Sum, Float>>();
         register_overload<mean, tsb_numeric_aggregate_impl<TsbAggregate::Mean, Int>>();
         register_overload<mean, tsb_numeric_aggregate_impl<TsbAggregate::Mean, Float>>();
-        register_overload<eq_, tsb_equality_detail::eq_tsb<false>>();
-        register_overload<eq_, tsb_equality_detail::eq_tsb<true>>();
+        register_overload<eq_, tsb_equality_detail::eq_tsb>();
         register_graph_overload<ne_, tsb_equality_detail::ne_tsb>();
         register_graph_overload<sub_, collection_impl_detail::sub_str_invalid>();
     }

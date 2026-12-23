@@ -534,8 +534,8 @@ Standing residue is limited to recorded deviations:
   lists or two bundles have a result once one element has a value on both
   sides. An element without a value, on one side or on both, then makes them
   unequal, so ``[1, -]`` does not equal ``[1, -]``. A dictionary that has never
-  ticked compares as an empty one, so a pair of dictionaries always has a
-  result. Upstream cannot compare a bundle with a
+  ticked compares as an empty one, so a pair of dictionary elements always has
+  a result. Upstream cannot compare a bundle with a
   field that has no ``eq_``, such as a window or a fixed list of windows; the
   native library compares its whole value, where a field missing on both sides
   is equal (hgraph#2473, hgraph#2549). One node compares two bundles, bound
@@ -543,9 +543,11 @@ Standing residue is limited to recorded deviations:
   field its declared type whatever port it was assembled from (an unnamed or
   reordered bundle, ``TS[T]`` for ``TS[Optional[T]]``, a ``REF``), and a
   ``passive()`` field is read when another field ticks. Bundles of two
-  different types are never equal. An unbound bundle, such as the operand of a
-  mapped key that only the other side has, has no members: the comparison has no
-  result, and as a field it is an element without a value (hgraph#2561).
+  different types are never equal. Two bundles have no result while either has
+  no value, whatever its fields: an operand behind an empty ``REF``, one that
+  has never ticked (hgraph#2565), or an unbound one, such as the operand of a
+  mapped key that only the other side has. As a field, an unbound bundle is an
+  element without a value (hgraph#2561).
   ``ne_`` is the negation for every pair of bundles.
   ``python/tests/test_equality_operand_shapes.py`` holds the results
   of 0.9.39 for each shape and marks those hgraph#2473 changed (hgraph#2553).

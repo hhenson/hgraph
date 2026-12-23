@@ -520,7 +520,7 @@ TEST_CASE("component checkpoint restores eq_ and ne_ over bundles", "[checkpoint
     check(std::type_identity<stdlib::ne_>{}, false);
 }
 
-// This one also evaluates at start, which a restored node must not repeat.
+// A dictionary compares by its own rule, which the restored plan must keep.
 TEST_CASE("component checkpoint restores eq_ over bundles that hold a dictionary", "[checkpoint][component]")
 {
     using namespace std::string_literals;
