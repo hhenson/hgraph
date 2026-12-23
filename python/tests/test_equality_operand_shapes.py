@@ -22,6 +22,7 @@ import pytest
 from hgraph import (
     JSON,
     REF,
+    REMOVE,
     TS,
     TSB,
     TSD,
@@ -36,6 +37,7 @@ from hgraph import (
     compute_node,
     eq_,
     graph,
+    map_,
     ne_,
     passive,
     to_window,
@@ -391,3 +393,56 @@ def test_a_member_that_loses_its_value_is_a_difference():
         return eq_(Named.from_ts(a=a, b=forward(b, keep)), Named.from_ts(a=a, b=b))
 
     assert eval_node(g, [1, None, 1], [2, None, None], [True, False, None])[-1] is False
+
+
+class WithDictionary(TimeSeriesSchema):
+    d: TSD[int, TS[int]]
+    b: TS[int]
+
+
+class WithList(TimeSeriesSchema):
+    x: TSL[TS[int], Size[2]]
+    b: TS[int]
+
+
+ELEMENTS = {
+    "bundle": (Named, {"a": 1, "b": 2}),
+    "nested": (TSB[Deep], {"x": {"a": 1, "b": 2}, "b": 3}),
+    "with_dictionary": (TSB[WithDictionary], {"d": {1: 1}, "b": 2}),
+    "with_list": (TSB[WithList], {"x": {0: 1, 1: 2}, "b": 3}),
+}
+
+
+@pytest.mark.parametrize(["op", "equal"], [(eq_, True), (ne_, False)], ids=["eq_", "ne_"])
+@pytest.mark.parametrize("kind", ["bundle", "nested", "with_dictionary", "with_list"])
+@pytest.mark.parametrize("swapped", [False, True], ids=["left_only", "right_only"])
+def test_a_mapped_key_on_one_side_has_no_result(kind, op, equal, swapped):
+    """The operand without the key is unbound (hgraph#2561). As in 0.9.39 the
+    key has no result until both sides have it, and keeps its last one when a
+    side drops it."""
+    element, value = ELEMENTS[kind]
+
+    @graph
+    def g(lhs: TSD[str, element], rhs: TSD[str, element]) -> TSD[str, TS[bool]]:
+        return map_(lambda l, r: op(l, r), lhs, rhs)
+
+    both = [{"p": value, "q": value}, None, None, None]
+    late = [{"p": value}, {"q": value}, {"q": REMOVE}, {"q": value}]
+    operands = (late, both) if swapped else (both, late)
+    assert eval_node(g, *operands) == [{"p": equal}, {"q": equal}, None, {"q": equal}]
+
+
+@pytest.mark.parametrize(["op", "equal"], [(eq_, True), (ne_, False)], ids=["eq_", "ne_"])
+@pytest.mark.parametrize("kind", ["bundle", "nested", "with_dictionary", "with_list", "dictionary", "list"])
+def test_an_unbound_field_is_a_difference(kind, op, equal):
+    """An unbound field has no value, so it differs once another field compares."""
+    extra = {"dictionary": (TSD[int, TS[int]], {1: 1}), "list": (TSL[TS[int], Size[2]], {0: 1, 1: 2})}
+    element, value = {**ELEMENTS, **extra}[kind]
+    outer = TSB[type(f"Unbound_{kind}", (TimeSeriesSchema,), {"__annotations__": {"f": element, "y": TS[int]}})]
+
+    @graph
+    def g(lhs: TSD[str, element], rhs: TSD[str, element], y: TS[int]) -> TSD[str, TS[bool]]:
+        return map_(lambda l, r, y: op(outer.from_ts(f=l, y=y), outer.from_ts(f=r, y=y)), lhs, rhs, y)
+
+    results = eval_node(g, [{"p": value}, None], [None, {"p": value}], [1, None])
+    assert results == [{"p": not equal}, {"p": equal}]

@@ -543,8 +543,11 @@ Standing residue is limited to recorded deviations:
   field its declared type whatever port it was assembled from (an unnamed or
   reordered bundle, ``TS[T]`` for ``TS[Optional[T]]``, a ``REF``), and a
   ``passive()`` field is read when another field ticks. Bundles of two
-  different types are never equal. ``ne_`` is the negation for every pair of
-  bundles. ``python/tests/test_equality_operand_shapes.py`` holds the results
+  different types are never equal. An unbound bundle, such as the operand of a
+  mapped key that only the other side has, has no members: the comparison has no
+  result, and as a field it is an element without a value (hgraph#2561).
+  ``ne_`` is the negation for every pair of bundles.
+  ``python/tests/test_equality_operand_shapes.py`` holds the results
   of 0.9.39 for each shape and marks those hgraph#2473 changed (hgraph#2553).
 - **Float ``TSW`` aggregates follow upstream's recurrence (2026-09-15,
   reversing an audit reading)** — the same 2026-08-15 audit kept ``sum_`` and
