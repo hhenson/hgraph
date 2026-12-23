@@ -295,6 +295,16 @@ fingerprinted.
   runtime writes ``{'a': 1}``. ``str_`` of the same TSD agrees -- it has its
   own overload on both sides -- so only the format-placeholder spelling
   differs, and only by the name of the reference's dictionary class.
+- **What a format string refuses.** ``format_``, ``print_``, ``log_`` and
+  ``assert_`` read Python's format strings themselves (``impl/format_string.h``,
+  hgraph#2291); released hgraph calls ``str.format``. They refuse, naming the
+  field, attribute and index access (``{a.b}``, ``{a[0]}``), a field inside a
+  spec, the locale-dependent ``n`` type, and a spec on a type that has no native
+  one, including a Python object with its own ``__format__``. A constant format
+  is refused at wiring, where released hgraph fails when it ticks. With
+  ``__strict__=False`` a missing value prints ``None`` even where its field has a
+  spec, where Python raises. ``{!r}`` of a date or time writes the value, as a
+  container does above.
 - **``json_decode`` of malformed JSON.** Released hgraph silently produces
   nothing; this runtime raises a ``RuntimeError`` naming the parse error.
 - **``to_data_frame``.** Released hgraph yields a ``polars.DataFrame``, this

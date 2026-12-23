@@ -96,7 +96,11 @@ namespace hgraph::stdlib
 
     /** Format positional and named time-series values with a Python-style format string.
         ``__sample__`` can reduce output frequency, while ``__strict__`` controls whether
-        every referenced input must be valid before formatting.
+        every referenced input must be valid before formatting. Fields take the conversions
+        ``!s``, ``!r`` and ``!a`` and Python's format specs, for ``bool``, ``int``, ``float``,
+        ``str`` and enum values, and ``strftime`` patterns for dates and times. Attribute and
+        index access, nested fields, and a spec on another type are refused: at wiring when
+        ``fmt`` is a constant, otherwise when it ticks.
         @param fmt Format string; positional fields consume ``args`` and named fields consume ``kwargs``.
         @param args Positional values used by the format string.
         @param kwargs Named values used by the format string.

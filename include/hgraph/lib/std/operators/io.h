@@ -93,7 +93,8 @@ namespace hgraph::stdlib
     };
 
     /** Format time-series values and write a line to standard output when they tick.
-        @param fmt Python-style format string, supplied as a port or liftable value.
+        @param fmt Python-style format string, as ``format_`` reads it, supplied as a port or
+        liftable value. With no arguments it is written as it is.
         @param args Positional and packed named values referenced by the format string.
         @param __sample__ Optional sampling interval for reducing output frequency.
         @return No output.
@@ -106,7 +107,8 @@ namespace hgraph::stdlib
     };
 
     /** Format time-series values and send them to the configured logger.
-        @param fmt Python-style format string.
+        @param fmt Python-style format string, as ``format_`` reads it. With no arguments it is
+        logged as it is.
         @param args Positional and packed named values used by the format string.
         @param level Wiring-time logging severity.
         @param sample_count Emit one message for every ``sample_count`` qualifying ticks.
@@ -123,7 +125,8 @@ namespace hgraph::stdlib
     /** Raise ``AssertionError`` when a ticking condition is false.
         Additional overloads format the error message from live arguments.
         @param condition Boolean stream to enforce.
-        @param error_msg Wiring-time error message or format string.
+        @param error_msg Wiring-time error message, or a format string, as ``format_`` reads it,
+        when there are arguments.
         @param args Values used to format the message.
         @param kwargs Named values used to format the message.
         @return No output.

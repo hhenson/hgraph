@@ -183,6 +183,7 @@ set(HGRAPH_STDLIB_SOURCES
     hgraph/lib/std/operators/conversion_impl_collection.cpp
     hgraph/lib/std/operators/conversion_impl_combine.cpp
     hgraph/lib/std/operators/higher_order_impl.cpp
+    hgraph/lib/std/operators/format_string.cpp
     hgraph/lib/std/operators/io_impl.cpp
     hgraph/lib/std/operators/data_frame_impl.cpp
     hgraph/lib/std/operators/json_impl.cpp
