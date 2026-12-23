@@ -1,0 +1,387 @@
+"""``eq_`` and ``ne_`` over every operand shape (hgraph#2553).
+
+Each shape is wired in every combination of the ports that can supply it: a
+node output, ``from_ts``, a ``REF``, an unnamed bundle, a bundle whose fields
+are in another order, ``TS[int]`` for ``TS[Optional[int]]``. A result is one
+character per cycle: ``T``, ``F`` or ``-`` for no tick.
+
+``COMPLETE`` holds the results of release 0.9.39, whose wheel produced them.
+``MISSING`` lists the shapes that lack a member: hgraph#2473 changed some of
+them on purpose, and each such row keeps the 0.9.39 result beside the new one.
+``ne_`` is the negation of ``eq_`` everywhere; 0.9.39 had no ``ne_`` over
+bundles.
+"""
+
+import itertools
+from typing import NamedTuple, Optional
+
+import pytest
+
+from hgraph import (
+    JSON,
+    REF,
+    TS,
+    TSB,
+    TSD,
+    TSL,
+    TSS,
+    TSW,
+    TimeSeriesReference,
+    Size,
+    TimeSeriesSchema,
+    WindowSize,
+    WiringError,
+    compute_node,
+    eq_,
+    graph,
+    ne_,
+    passive,
+    to_window,
+    ts_schema,
+)
+from hgraph.test import eval_node
+
+
+class Inner(TimeSeriesSchema):
+    a: TS[int]
+    b: TS[int]
+
+
+class Deep(TimeSeriesSchema):
+    x: TSB[Inner]
+    b: TS[int]
+
+
+Window = TSW[int, WindowSize[2], WindowSize[1]]
+
+
+class WithWindow(TimeSeriesSchema):
+    b: TS[int]
+    w: Window
+
+
+Named = TSB[Inner]
+Unnamed = TSB[ts_schema(a=TS[int], b=TS[int])]
+Reordered = TSB[ts_schema(b=TS[int], a=TS[int])]
+
+
+def node(tp, make):
+    @compute_node
+    def source(a: TS[int], b: TS[int]) -> tp:
+        return make(a.value, b.value)
+
+    return source
+
+
+def ref(tp, port):
+    @compute_node
+    def through_ref(ts: REF[tp]) -> REF[tp]:
+        return ts.value
+
+    return lambda a, b: through_ref(port(a, b))
+
+
+def fields(a, b):
+    return {"a": a, "b": b}
+
+
+def value(a, b):
+    return b
+
+
+named, unnamed, reordered = (node(tp, fields) for tp in (Named, Unnamed, Reordered))
+optional = node(TS[Optional[int]], value)
+int_dict = node(TSD[int, TS[int]], lambda a, b: {a: b})
+int_list = node(TSL[TS[int], Size[2]], lambda a, b: {0: a, 1: b})
+named_list = node(TSL[Named, Size[1]], lambda a, b: {0: fields(a, b)})
+unnamed_list = node(TSL[Unnamed, Size[1]], lambda a, b: {0: fields(a, b)})
+
+
+class Shape(NamedTuple):
+    type_: object
+    #: Ports of the shape, by name, as functions of the inputs ``a`` and ``b``.
+    #: ``from_ts`` in a name: assembled in place, so ``passive()`` around it
+    #: does not make its members passive.
+    ports: dict
+
+
+SHAPES = {
+    "int": Shape(TS[int], {"port": value, "ref": ref(TS[int], value)}),
+    "float": Shape(TS[float], {"port": node(TS[float], lambda a, b: b / 3)}),
+    "str": Shape(TS[str], {"port": node(TS[str], lambda a, b: str(b))}),
+    "tuple": Shape(TS[tuple[int, ...]], {"port": node(TS[tuple[int, ...]], lambda a, b: (a, b))}),
+    "json": Shape(TS[JSON], {"port": node(TS[JSON], lambda a, b: JSON(fields(a, b)))}),
+    "optional": Shape(
+        TS[Optional[int]],
+        {"optional": optional, "int": value, "ref_int": ref(TS[int], value)},
+    ),
+    "set": Shape(TSS[int], {"port": node(TSS[int], lambda a, b: frozenset({b}))}),
+    "dict": Shape(TSD[int, TS[int]], {"port": int_dict, "ref": ref(TSD[int, TS[int]], int_dict)}),
+    "dict_of_bundles": Shape(
+        TSD[int, Named],
+        {
+            "named": node(TSD[int, Named], lambda a, b: {a: fields(a, b)}),
+            "unnamed": node(TSD[int, Unnamed], lambda a, b: {a: fields(a, b)}),
+        },
+    ),
+    "bundle": Shape(
+        Named,
+        {
+            "named": named,
+            "unnamed": unnamed,
+            "reordered": reordered,
+            "from_ts": lambda a, b: Named.from_ts(a=a, b=b),
+            "unnamed_from_ts": lambda a, b: Unnamed.from_ts(a=a, b=b),
+            "reordered_from_ts": lambda a, b: Reordered.from_ts(a=a, b=b),
+            "ref": ref(Named, named),
+            "ref_unnamed": ref(Unnamed, unnamed),
+            "ref_reordered": ref(Reordered, reordered),
+        },
+    ),
+    "nested": Shape(
+        TSB[Deep],
+        {
+            "from_ts": lambda a, b: TSB[Deep].from_ts(x=named(a, b), b=b),
+            "unnamed_from_ts": lambda a, b: TSB[Deep].from_ts(x=unnamed(a, b), b=b),
+            "ref": ref(TSB[Deep], lambda a, b: TSB[Deep].from_ts(x=unnamed(a, b), b=b)),
+        },
+    ),
+    "list": Shape(
+        TSL[TS[int], Size[2]],
+        {
+            "port": int_list,
+            "from_ts": lambda a, b: TSL.from_ts(a, b),
+            "ref": ref(TSL[TS[int], Size[2]], int_list),
+        },
+    ),
+    "list_of_bundles": Shape(
+        TSL[Named, Size[1]],
+        {
+            "named": named_list,
+            "unnamed": unnamed_list,
+            "from_ts": lambda a, b: TSL.from_ts(named(a, b)),
+            "unnamed_from_ts": lambda a, b: TSL.from_ts(unnamed(a, b)),
+            "reordered_from_ts": lambda a, b: TSL.from_ts(reordered(a, b)),
+            "ref_unnamed": ref(TSL[Unnamed, Size[1]], unnamed_list),
+        },
+    ),
+    "window": Shape(Window, {"port": lambda a, b: to_window(b, 2, 1)}),
+    "list_of_windows": Shape(TSL[Window, Size[1]], {"from_ts": lambda a, b: TSL.from_ts(to_window(b, 2, 1))}),
+    "bundle_with_window": Shape(
+        TSB[WithWindow], {"from_ts": lambda a, b: TSB[WithWindow].from_ts(b=b, w=to_window(b, 2, 1))}
+    ),
+}
+DICTIONARIES = {"dict", "dict_of_bundles"}
+
+OUTER = {
+    kind: TSB[type(f"Outer_{kind}", (TimeSeriesSchema,), {"__annotations__": {"f": shape.type_, "y": TS[int]}})]
+    for kind, shape in SHAPES.items()
+}
+
+
+# ``left``/``right`` are the two ports of one shape; ``o`` is the bundle that
+# declares it as field ``f``, beside the field ``y``.
+FORMS = {
+    "field": lambda o, left, right, y: (o.from_ts(f=left, y=y), o.from_ts(f=right, y=y)),
+    "field, passive left": lambda o, left, right, y: (
+        o.from_ts(f=passive(left), y=y),
+        o.from_ts(f=right, y=y),
+    ),
+    "field, passive right": lambda o, left, right, y: (
+        o.from_ts(f=left, y=y),
+        o.from_ts(f=passive(right), y=y),
+    ),
+    "field, passive both": lambda o, left, right, y: (
+        o.from_ts(f=passive(left), y=y),
+        o.from_ts(f=passive(right), y=y),
+    ),
+    "field, other field passive": lambda o, left, right, y: (
+        o.from_ts(f=left, y=passive(y)),
+        o.from_ts(f=right, y=passive(y)),
+    ),
+    "field, left behind REF": lambda o, left, right, y: (
+        ref(o, lambda a, b: o.from_ts(f=left, y=y))(None, None),
+        o.from_ts(f=right, y=y),
+    ),
+    "field, both behind REF": lambda o, left, right, y: (
+        ref(o, lambda a, b: o.from_ts(f=left, y=y))(None, None),
+        ref(o, lambda a, b: o.from_ts(f=right, y=y))(None, None),
+    ),
+    "operand": lambda o, left, right, y: (left, right),
+    "operand, passive left": lambda o, left, right, y: (passive(left), right),
+    "list": lambda o, left, right, y: (TSL.from_ts(left), TSL.from_ts(right)),
+}
+
+#: Every member has a value from the first cycle. The left value is b, the
+#: right value c. ``y`` is the same on both sides.
+COMPLETE_INPUTS = {
+    "a": [1, None, None, None, None, None, None],
+    "b": [2, 3, None, None, None, 4, 5],
+    "c": [2, None, 3, None, 4, None, 5],
+    "y": [1, None, None, 2, None, None, None],
+}
+#: Release 0.9.39, by (left is passive, right is passive).
+COMPLETE_FIELD = {
+    (False, False): "TFTTFTT",
+    (True, False): "T-TTF-T",
+    (False, True): "TF-T-TT",
+    (True, True): "T--T---",
+}
+#: Release 0.9.39, by (both ports have one type, left is passive). Bundles of
+#: two types are never equal as operands; as a field they have the declared type.
+COMPLETE_OPERAND = {
+    (True, False): "TFT-FTT",
+    (True, True): "T-T-F-T",
+    (False, False): "FFF-FFF",
+    (False, True): "F-F-F-F",
+}
+
+
+def bundle_type(kind, port):
+    """The bundle type a port has of its own, where the ports of a shape differ."""
+    if kind in ("bundle", "list_of_bundles"):
+        return next((name for name in ("unnamed", "reordered") if name in port), "named")
+    return None
+
+
+def complete_result(form, kind, left, right):
+    """The 0.9.39 result, or None for a combination that 0.9.39 did not accept."""
+    passive_left = form.endswith(("passive left", "passive both")) and "from_ts" not in left
+    passive_right = form.endswith(("passive right", "passive both")) and "from_ts" not in right
+    if form == "field, other field passive":
+        return "TFT-FTT"
+    if form.endswith("REF") and "reordered" in (left if form == "field, left behind REF" else left + right):
+        # Always unequal in 0.9.39 too, unless both sides are reordered in one
+        # way: a reference to a bundle pairs its fields by position (hgraph#2556).
+        return None
+    if form.startswith("field"):
+        return COMPLETE_FIELD[passive_left, passive_right]
+    if kind in ("window", "list_of_windows") or (kind == "optional" and (left == "optional") != (right == "optional")):
+        return None
+    # A list of bundles is mapped element by element, which ignores passive().
+    passive_left = passive_left and kind != "list_of_bundles"
+    return COMPLETE_OPERAND[bundle_type(kind, left) == bundle_type(kind, right), passive_left]
+
+
+def negated(results):
+    return results.translate(str.maketrans("TF", "FT"))
+
+
+def run(op, form, kind, left, right, inputs):
+    ports = SHAPES[kind].ports
+
+    @graph
+    def g(a: TS[int], b: TS[int], c: TS[int], y: TS[int]) -> TS[bool]:
+        return op(*FORMS[form](OUTER[kind], ports[left](a, b), ports[right](a, c), y))
+
+    results = eval_node(g, *(inputs[name] for name in "abcy")) or []
+    return "".join("-" if value is None else "FT"[value] for value in results)
+
+
+def compared_as_operands_without_ne(form, kind):
+    """``ne_`` has no overload for two sets or two dictionaries, in 0.9.39 either."""
+    return form.startswith("operand") and kind in {"set", *DICTIONARIES}
+
+
+@pytest.mark.parametrize("op", [eq_, ne_], ids=["eq_", "ne_"])
+@pytest.mark.parametrize("kind", SHAPES)
+@pytest.mark.parametrize("form", FORMS)
+def test_complete_operands(form, kind, op):
+    if op is ne_ and compared_as_operands_without_ne(form, kind):
+        pytest.skip("no ne_ overload")
+    expected, actual = {}, {}
+    for left, right in itertools.product(SHAPES[kind].ports, repeat=2):
+        result = complete_result(form, kind, left, right)
+        if result is not None:
+            expected[left, right] = negated(result) if op is ne_ else result
+            actual[left, right] = run(op, form, kind, left, right, COMPLETE_INPUTS)
+    if not expected:
+        pytest.skip("0.9.39 did not accept this shape")
+    assert actual == expected
+
+
+LEFT_LACKS_MEMBER = {"a": [1, None, None], "b": [None, 2, None], "c": [2, None, None], "y": [1, None, 2]}
+BOTH_LACK_MEMBER = {"a": [1, None, None], "b": [None, 2, None], "c": [None, 2, None], "y": [1, None, None]}
+BOTH_LACK_Y = {"a": [1, None, None], "b": [2, None, 3], "c": [2, None, 3], "y": [None, 1, None]}
+
+WHOLE = {"window", "list_of_windows"}
+BY_MEMBER = SHAPES.keys() - WHOLE - DICTIONARIES
+
+
+class Missing(NamedTuple):
+    form: str
+    kinds: set
+    inputs: dict
+    release_0_9_39: str
+    expected: str
+    #: hgraph#2473 changed the result on purpose.
+    changed_by_2473: bool
+    port: Optional[str] = None
+
+
+#: An element without a value, on one side or on both, is a difference once
+#: another pair has both sides. A dictionary that never ticked is an empty one.
+#: Bundles with a window among their fields compare whole, as in 0.9.39.
+MISSING = [
+    Missing("field", set(SHAPES), LEFT_LACKS_MEMBER, "FTT", "FTT", False),
+    Missing("field", BY_MEMBER, BOTH_LACK_MEMBER, "TT-", "FT-", True),
+    Missing("field", WHOLE | DICTIONARIES, BOTH_LACK_MEMBER, "TT-", "TT-", False),
+    Missing("field", SHAPES.keys() - WHOLE, BOTH_LACK_Y, "TTT", "FTT", True),
+    Missing("field", WHOLE, BOTH_LACK_Y, "TTT", "TTT", False),
+    Missing("operand", {"bundle"}, LEFT_LACKS_MEMBER, "FT-", "FT-", False, "from_ts"),
+    Missing("operand", {"bundle"}, BOTH_LACK_MEMBER, "TT-", "FT-", True, "from_ts"),
+    Missing("operand", {"list"}, LEFT_LACKS_MEMBER, "TT-", "FT-", True, "from_ts"),
+    Missing("operand", {"list"}, BOTH_LACK_MEMBER, "TT-", "FT-", True, "from_ts"),
+    Missing("list", {"int", "bundle", "list"}, BOTH_LACK_MEMBER, "TT-", "-T-", True, "ref"),
+    Missing("list", DICTIONARIES, BOTH_LACK_MEMBER, "TT-", "TT-", False),
+]
+
+
+@pytest.mark.parametrize("op", [eq_, ne_], ids=["eq_", "ne_"])
+@pytest.mark.parametrize(
+    ["row", "kind"],
+    [
+        pytest.param(row, kind, id=f"{index}-{row.form}-{kind}{'-changed-by-2473' if row.changed_by_2473 else ''}")
+        for index, row in enumerate(MISSING)
+        for kind in sorted(row.kinds)
+    ],
+)
+def test_missing_members(row, kind, op):
+    assert row.changed_by_2473 == (row.release_0_9_39 != row.expected)
+    expected = negated(row.expected) if op is ne_ else row.expected
+    ports = [row.port] if row.port else SHAPES[kind].ports
+    pairs = list(itertools.product(ports, repeat=2))
+    assert {pair: run(op, row.form, kind, *pair, row.inputs) for pair in pairs} == dict.fromkeys(pairs, expected)
+
+
+def test_every_member_passive_on_both_sides_is_refused():
+    @graph
+    def g(a: TS[int], b: TS[int]) -> TS[bool]:
+        return eq_(Named.from_ts(a=passive(a), b=passive(b)), Named.from_ts(a=passive(a), b=passive(b)))
+
+    with pytest.raises(WiringError, match="passive would deactivate every input"):
+        eval_node(g, [1], [1])
+
+
+def test_a_field_bundle_of_other_fields_is_refused():
+    outer = OUTER["bundle"]
+
+    @graph
+    def g(a: TS[int], b: TS[int]) -> TS[bool]:
+        partial = TSB[ts_schema(a=TS[int])].from_ts(a=a)
+        return eq_(outer.from_ts(f=partial, y=a), outer.from_ts(f=named(a, b), y=a))
+
+    with pytest.raises(WiringError, match="does not match the input schema"):
+        eval_node(g, [1], [1])
+
+
+def test_a_member_that_loses_its_value_is_a_difference():
+    @compute_node
+    def forward(ts: REF[TS[int]], keep: TS[bool]) -> REF[TS[int]]:
+        return ts.value if keep.value else TimeSeriesReference.make()
+
+    @graph
+    def g(a: TS[int], b: TS[int], keep: TS[bool]) -> TS[bool]:
+        return eq_(Named.from_ts(a=a, b=forward(b, keep)), Named.from_ts(a=a, b=b))
+
+    assert eval_node(g, [1, None, 1], [2, None, None], [True, False, None])[-1] is False

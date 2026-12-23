@@ -538,12 +538,14 @@ Standing residue is limited to recorded deviations:
   result. Upstream cannot compare a bundle with a
   field that has no ``eq_``, such as a window or a fixed list of windows; the
   native library compares its whole value, where a field missing on both sides
-  is equal (hgraph#2473, hgraph#2549). The fields are compared as the types
-  the bundle declares, whatever ports it was assembled from: an unnamed bundle
-  compares with the named one its field declares, by field name
-  (``declared_source``, ``graph_wiring.rst``). A field that is ``passive()`` on
-  both sides does not tick the result; its current values count when another
-  field ticks (hgraph#2553).
+  is equal (hgraph#2473, hgraph#2549). One node compares two bundles, bound
+  whole (``tsb_equality_impl.h``), not one ``eq_`` per field: binding gives each
+  field its declared type whatever port it was assembled from (an unnamed or
+  reordered bundle, ``TS[T]`` for ``TS[Optional[T]]``, a ``REF``), and a
+  ``passive()`` field is read when another field ticks. Bundles of two
+  different types are never equal. ``ne_`` is the negation for every pair of
+  bundles. ``python/tests/test_equality_operand_shapes.py`` holds the results
+  of 0.9.39 for each shape and marks those hgraph#2473 changed (hgraph#2553).
 - **Float ``TSW`` aggregates follow upstream's recurrence (2026-09-15,
   reversing an audit reading)** — the same 2026-08-15 audit kept ``sum_`` and
   ``mean`` over a ``TSW`` as an O(W) full-window recompute, for bit-exact

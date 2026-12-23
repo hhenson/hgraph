@@ -257,9 +257,7 @@ from the inputs of their own node: it forwards every tick to its workers, so
 one that did not wake it would be lost. The node that assembles a reference
 from the members of a structural argument (a ``REF`` input given a ``TSL`` or
 ``TSB`` built in place) drops the tag of its members for the same reason
-(``active_usage``), and so does ``eq_`` over two bundles for a field that is
-passive on both sides: it compares the pair in a node of its own and passes
-the tag on to the node that combines the fields. Marking every input passive throws
+(``active_usage``). Marking every input passive throws
 (the node could never fire). A node's delta reads cover one cycle, so a node
 that works from its inputs' changes misses what a passive input did in a cycle
 that did not run it. It must take that input's current value when the input may
@@ -324,14 +322,6 @@ structural source whose cardinality is not known from the declared schema, such
 as a dynamic ``TSL`` assembled from independent ports, must therefore first be
 materialized as a peered output. Fixed ``TSL``/``TSB`` structural sources,
 their projections, and key-set projections from a delayed ``TSD`` are supported.
-
-The members of an assembled ``TSL``/``TSB`` keep the schema of the port they
-came from, which can differ from the declared one: an unnamed bundle for a named
-one, or ``TS[T]`` for ``TS[Optional[T]]``. Binding the whole source adapts them.
-A graph that takes the source apart and wires its members one by one, as ``eq_``
-over bundles does, asks ``declared_source`` (``detail/declared_source.h``) for
-each member as the declared type. It pairs bundle fields by name (WIR-15), goes
-through references, and refuses a bundle or fixed list of another shape.
 
 - ``add_node`` keys the instance on ``(def, resolved schemas, input edges,
   scalars)`` — ``def`` is the node type's identity (``typeid(T)``), the resolved

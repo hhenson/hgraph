@@ -12,8 +12,6 @@
 #include <hgraph/lib/std/operators/impl/tsb_itemwise_impl.h>
 #include <hgraph/lib/std/operators/impl/tsl_itemwise_impl.h>
 #include <hgraph/lib/std/operators/logical.h>
-#include <hgraph/types/detail/active_usage.h>
-#include <hgraph/types/detail/declared_source.h>
 #include <hgraph/types/operator_dispatch.h>
 #include <hgraph/types/lift.h>
 #include <hgraph/types/subgraph_wiring.h>
@@ -137,66 +135,6 @@ namespace hgraph::stdlib
             static Port<TS<Bool>> compose(Wiring &w,
                                           NamedPort<"lhs", TSL<TsVar<"L">, SIZE<"N">>> lhs,
                                           NamedPort<"rhs", TSL<TsVar<"R">, SIZE<"N">>> rhs)
-            {
-                return wire<not_, TS<Bool>>(w, wire<eq_, TS<Bool>>(w, lhs, rhs));
-            }
-        };
-
-        /** ``eq_`` over two TSBs of one schema, field by field. */
-        struct eq_tsb
-        {
-            static constexpr auto name = "eq_tsb_fields";
-
-            static bool requires_(const ResolutionMap &, OperatorCallContext context)
-            {
-                return tsb_itemwise_impl_detail::compares_by_field(context);
-            }
-
-            static Port<TS<Bool>> compose(Wiring &w, NamedPort<"lhs", TsVar<"L">> lhs, NamedPort<"rhs", TsVar<"R">> rhs)
-            {
-                using graph_wiring_detail::declared_source;
-                using tsb_itemwise_impl_detail::project_field;
-                const WiringPortRef        left   = lhs.erased();
-                const WiringPortRef        right  = rhs.erased();
-                const TSValueTypeMetaData *schema = time_series_schema(left);
-                std::vector<WiringArg>     equalities;
-                equalities.reserve(schema->field_count());
-                for (std::size_t index = 0; index < schema->field_count(); ++index)
-                {
-                    // A field of an assembled bundle has the type of the port it was
-                    // assembled from: compare the types the bundle declares (hgraph#2553).
-                    const TSValueTypeMetaData *field = time_series_schema(schema->fields()[index].type);
-                    WiringPortRef left_field  = declared_source(w, field, project_field(w, left, *schema, index));
-                    WiringPortRef right_field = declared_source(w, field, project_field(w, right, *schema, index));
-                    // A pair that is passive() on both sides must still be compared: its
-                    // result is what the other fields then sample.
-                    const bool passive = left_field.is_passive_usage() && right_field.is_passive_usage();
-                    if (passive)
-                    {
-                        left_field  = active_usage(std::move(left_field));
-                        right_field = active_usage(std::move(right_field));
-                    }
-                    auto equal = wire<eq_, TS<Bool>>(w, Port<void>{w, std::move(left_field)},
-                                                     Port<void>{w, std::move(right_field)});
-                    WiringArg equality = element_equality(w, equal, field);
-                    if (passive) { equality.port = equality.port.with_arg_tag(WiringPortRef::ArgTag::Passive); }
-                    equalities.push_back(std::move(equality));
-                }
-                return all_elements_equal(w, equalities);
-            }
-        };
-
-        /** ``ne_`` over two TSBs of one schema: the negation of ``eq_tsb``. */
-        struct ne_tsb
-        {
-            static constexpr auto name = "ne_tsb";
-
-            static bool requires_(const ResolutionMap &, OperatorCallContext context)
-            {
-                return tsb_itemwise_impl_detail::compares_by_field(context);
-            }
-
-            static Port<TS<Bool>> compose(Wiring &w, NamedPort<"lhs", TsVar<"L">> lhs, NamedPort<"rhs", TsVar<"R">> rhs)
             {
                 return wire<not_, TS<Bool>>(w, wire<eq_, TS<Bool>>(w, lhs, rhs));
             }
