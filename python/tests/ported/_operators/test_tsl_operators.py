@@ -3,7 +3,9 @@ import pytest
 from hgraph import (
     Size,
     TS,
+    TSD,
     TSL,
+    TSS,
     MIN_TD,
     SIZE,
     TIME_SERIES_TYPE,
@@ -332,6 +334,94 @@ def test_ne_tsl(lhs, rhs, expected):
         return ne_(lhs, rhs)
 
     assert eval_node(g, [lhs], [rhs]) == [expected]
+
+
+MISSING_ELEMENT_CASES = [
+    # One side lacks an element, then gets it.
+    ([{0: 1}, {1: 2}], [{0: 1, 1: 2}, None], [False, True]),
+    ([{0: 1, 1: 2}, None], [{0: 1}, {1: 2}], [False, True]),
+    # No element in common: no result until both are complete.
+    ([{0: 1}, {1: 2}], [{1: 2}, {0: 1}], [None, True]),
+    # Both lack the same element.
+    ([{0: 1}, {1: 2}], [{0: 1}, {1: 2}], [False, True]),
+    ([{0: 1}, None], [{0: 1}, None], [False, None]),
+    ([None, {0: 1, 1: 2}], [None, {0: 1, 1: 2}], [None, True]),
+]
+
+
+def _negated(results):
+    return [None if value is None else not value for value in results]
+
+
+@pytest.mark.parametrize(["lhs", "rhs", "expected"], MISSING_ELEMENT_CASES)
+def test_eq_ne_tsl_missing_element(lhs, rhs, expected):
+    @graph
+    def eq(lhs: TSL[TS[int], Size[2]], rhs: TSL[TS[int], Size[2]]) -> TS[bool]:
+        return lhs == rhs
+
+    @graph
+    def ne(lhs: TSL[TS[int], Size[2]], rhs: TSL[TS[int], Size[2]]) -> TS[bool]:
+        return lhs != rhs
+
+    assert eval_node(eq, lhs, rhs) == expected
+    assert eval_node(ne, lhs, rhs) == _negated(expected)
+
+
+@pytest.mark.parametrize(["lhs", "rhs", "expected"], MISSING_ELEMENT_CASES)
+def test_eq_ne_nested_tsl_missing_element(lhs, rhs, expected):
+    def nest(ticks):
+        return [None if tick is None else {0: tick, 1: tick} for tick in ticks]
+
+    @graph
+    def eq(
+        lhs: TSL[TSL[TS[int], Size[2]], Size[2]], rhs: TSL[TSL[TS[int], Size[2]], Size[2]]
+    ) -> TS[bool]:
+        return lhs == rhs
+
+    @graph
+    def ne(
+        lhs: TSL[TSL[TS[int], Size[2]], Size[2]], rhs: TSL[TSL[TS[int], Size[2]], Size[2]]
+    ) -> TS[bool]:
+        return lhs != rhs
+
+    assert eval_node(eq, nest(lhs), nest(rhs)) == expected
+    assert eval_node(ne, nest(lhs), nest(rhs)) == _negated(expected)
+
+
+def test_ne_tsl_uses_the_tolerance_of_eq():
+    @graph
+    def g(lhs: TSL[TS[float], Size[2]], rhs: TSL[TS[float], Size[2]]) -> TS[bool]:
+        return ne_(lhs, rhs)
+
+    assert eval_node(g, [(1.0, 2.0)], [(1.0 + 1e-11, 2.0)]) == [False]
+
+
+def test_eq_ne_tsl_of_sets_and_dictionaries():
+    """Released hgraph takes a dictionary that has never ticked as empty, but not a set."""
+
+    @graph
+    def eq_sets(lhs: TSL[TSS[int], Size[2]], rhs: TSL[TSS[int], Size[2]]) -> TS[bool]:
+        return lhs == rhs
+
+    @graph
+    def ne_sets(lhs: TSL[TSS[int], Size[2]], rhs: TSL[TSS[int], Size[2]]) -> TS[bool]:
+        return lhs != rhs
+
+    @graph
+    def eq_dicts(lhs: TSL[TSD[int, TS[int]], Size[2]], rhs: TSL[TSD[int, TS[int]], Size[2]]) -> TS[bool]:
+        return lhs == rhs
+
+    @graph
+    def ne_dicts(lhs: TSL[TSD[int, TS[int]], Size[2]], rhs: TSL[TSD[int, TS[int]], Size[2]]) -> TS[bool]:
+        return lhs != rhs
+
+    sets = [{0: {1}}, {1: {2}}]
+    assert eval_node(eq_sets, sets, sets) == [False, True]
+    assert eval_node(ne_sets, sets, sets) == [True, False]
+    dicts = [{0: {1: 1}}, {1: {2: 2}}]
+    assert eval_node(eq_dicts, dicts, dicts) == [True, True]
+    assert eval_node(ne_dicts, dicts, dicts) == [False, False]
+    assert eval_node(eq_dicts, dicts, [{0: {1: 1}, 1: {2: 2}}, None]) == [False, True]
 
 
 def test_neg_tsl():

@@ -5,6 +5,8 @@
 #include <hgraph/lib/std/operators/comparison.h>
 #include <hgraph/lib/std/operators/impl/higher_order_impl.h>   // eq_ / ne_ / lt_ / ...
 #include <hgraph/types/operator_type_resolution.h>
+#include <hgraph/lib/std/operators/control.h>
+#include <hgraph/lib/std/operators/conversion.h>
 #include <hgraph/lib/std/operators/higher_order.h>
 #include <hgraph/lib/std/operators/json.h>
 #include <hgraph/lib/std/operators/impl/tsb_itemwise_impl.h>
@@ -12,6 +14,7 @@
 #include <hgraph/lib/std/operators/logical.h>
 #include <hgraph/types/operator_dispatch.h>
 #include <hgraph/types/lift.h>
+#include <hgraph/types/subgraph_wiring.h>
 #include <cmath>
 #include <limits>
 #include <string_view>
@@ -67,6 +70,31 @@ namespace hgraph::stdlib
 
     namespace comparison_impl_detail
     {
+        /** One element pair of a structural ``eq_``. A dictionary that has
+            never ticked compares as an empty one, as in released hgraph, so a
+            pair of dictionaries always has an answer. */
+        [[nodiscard]] inline WiringArg element_equality(Wiring &w, Port<TS<Bool>> equal,
+                                                        const TSValueTypeMetaData *element)
+        {
+            if (element != nullptr && element->kind == TSTypeKind::TSD)
+            {
+                equal = wire<default_>(w, equal, wire<const_, TS<Bool>>(w, Bool{true})).template as<TS<Bool>>();
+            }
+            WiringArg arg;
+            arg.kind = WiringArg::Kind::TimeSeries;
+            arg.port = equal.erased();
+            return arg;
+        }
+
+        /** Released hgraph's ``all_(*(eq_(a, b) for ...))``: no result until one
+            pair has both sides, and from then on a pair without a result, on
+            one side or on both, counts as unequal (hgraph#2473). */
+        [[nodiscard]] inline Port<TS<Bool>> all_elements_equal(Wiring &w, const std::vector<WiringArg> &equalities)
+        {
+            return wire_operator(w, all_::name, {equalities.data(), equalities.size()}, true)
+                .output.template as<TS<Bool>>();
+        }
+
         struct eq_tsl
         {
             static constexpr auto name = "eq_tsl";
@@ -80,8 +108,18 @@ namespace hgraph::stdlib
                                           NamedPort<"lhs", TSL<TsVar<"L">, SIZE<"N">>> lhs,
                                           NamedPort<"rhs", TSL<TsVar<"R">, SIZE<"N">>> rhs)
             {
-                auto comparisons = wire<map_>(w, fn<eq_>(), lhs, rhs);
-                return wire<reduce_, TS<Bool>>(w, fn<and_>(), comparisons, Bool{true});
+                const TSValueTypeMetaData *schema = time_series_schema(lhs.erased());
+                const WiringPortRef pairs = wire<map_>(w, fn<eq_>(), lhs, rhs).erased();
+                std::vector<WiringArg> equalities;
+                equalities.reserve(schema->fixed_size());
+                for (std::size_t index = 0; index < schema->fixed_size(); ++index)
+                {
+                    equalities.push_back(element_equality(
+                        w,
+                        Port<TS<Bool>>{w, subgraph_wiring_detail::tsl_element_ref(pairs, index, ts_type<TS<Bool>>())},
+                        schema->element_ts()));
+                }
+                return all_elements_equal(w, equalities);
             }
         };
 
@@ -98,8 +136,51 @@ namespace hgraph::stdlib
                                           NamedPort<"lhs", TSL<TsVar<"L">, SIZE<"N">>> lhs,
                                           NamedPort<"rhs", TSL<TsVar<"R">, SIZE<"N">>> rhs)
             {
-                auto comparisons = wire<map_>(w, fn<ne_>(), lhs, rhs);
-                return wire<reduce_, TS<Bool>>(w, fn<or_>(), comparisons, Bool{false});
+                return wire<not_, TS<Bool>>(w, wire<eq_, TS<Bool>>(w, lhs, rhs));
+            }
+        };
+
+        /** ``eq_`` over two TSBs of one schema, field by field. */
+        struct eq_tsb
+        {
+            static constexpr auto name = "eq_tsb_fields";
+
+            static bool requires_(const ResolutionMap &, OperatorCallContext context)
+            {
+                return tsb_itemwise_impl_detail::compares_by_field(context);
+            }
+
+            static Port<TS<Bool>> compose(Wiring &w, NamedPort<"lhs", TsVar<"L">> lhs, NamedPort<"rhs", TsVar<"R">> rhs)
+            {
+                using tsb_itemwise_impl_detail::project_field;
+                const WiringPortRef        left   = lhs.erased();
+                const WiringPortRef        right  = rhs.erased();
+                const TSValueTypeMetaData *schema = time_series_schema(left);
+                std::vector<WiringArg>     equalities;
+                equalities.reserve(schema->field_count());
+                for (std::size_t index = 0; index < schema->field_count(); ++index)
+                {
+                    auto equal = wire<eq_, TS<Bool>>(w, Port<void>{w, project_field(w, left, *schema, index)},
+                                                     Port<void>{w, project_field(w, right, *schema, index)});
+                    equalities.push_back(element_equality(w, equal, time_series_schema(schema->fields()[index].type)));
+                }
+                return all_elements_equal(w, equalities);
+            }
+        };
+
+        /** ``ne_`` over two TSBs of one schema: the negation of ``eq_tsb``. */
+        struct ne_tsb
+        {
+            static constexpr auto name = "ne_tsb";
+
+            static bool requires_(const ResolutionMap &, OperatorCallContext context)
+            {
+                return tsb_itemwise_impl_detail::compares_by_field(context);
+            }
+
+            static Port<TS<Bool>> compose(Wiring &w, NamedPort<"lhs", TsVar<"L">> lhs, NamedPort<"rhs", TsVar<"R">> rhs)
+            {
+                return wire<not_, TS<Bool>>(w, wire<eq_, TS<Bool>>(w, lhs, rhs));
             }
         };
     }  // namespace comparison_impl_detail

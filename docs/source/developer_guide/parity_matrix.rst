@@ -517,6 +517,16 @@ Standing residue is limited to recorded deviations:
   ``eq_`` and ``ne_`` are true. The native library reproduces this exactly
   (``eq_numeric_epsilon`` vs the exact lifted ``ne_``); flagged by the
   2026-08-15 std-operator audit and deliberately retained as parity.
+  Over a fixed ``TSL`` or a ``TSB``, upstream's ``ne_`` is the negation of
+  ``eq_``, so there the tolerance applies to both (hgraph#2473).
+- **Missing elements in ``eq_`` / ``ne_`` (upstream parity)** — two fixed
+  lists or two bundles have a result once one element has a value on both
+  sides. An element without a value, on one side or on both, then makes them
+  unequal, so ``[1, -]`` does not equal ``[1, -]``. A dictionary that has never
+  ticked compares as an empty one, so a pair of dictionaries always has a
+  result. Upstream cannot compare a bundle with a
+  field that has no ``eq_``, such as a window; the native library compares its
+  whole value, where a field missing on both sides is equal (hgraph#2473).
 - **Float ``TSW`` aggregates follow upstream's recurrence (2026-09-15,
   reversing an audit reading)** — the same 2026-08-15 audit kept ``sum_`` and
   ``mean`` over a ``TSW`` as an O(W) full-window recompute, for bit-exact
