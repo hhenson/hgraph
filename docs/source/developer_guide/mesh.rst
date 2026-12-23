@@ -402,7 +402,10 @@ multi-cycle-settle ordering:
 
   An instance still parked when the loop runs dry is waiting for a dependency
   that never settled; that raises the same ``mesh_ failed to settle within the
-  cycle`` error the pass guard reports. The forward edges (requester → its
+  cycle`` error the pass guard reports. A wait lasts for one cycle: when a
+  captured failure abandons the pass, every parked or paused instance is
+  released and is offered again on the next pass (hgraph#2267;
+  :doc:`nested_graphs`, "A failed pass"). The forward edges (requester → its
   dependencies) mirror the reverse ``dependents`` map so that removing an
   instance visits its own edges only; the pair changes through ``add_edge``,
   ``remove_edge`` and ``remove_requester_edges`` alone.

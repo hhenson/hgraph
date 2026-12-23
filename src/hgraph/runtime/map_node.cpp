@@ -156,6 +156,10 @@ namespace hgraph
             // specific key whose membership changed in a multiplexed input.
             // Retain this cycle state across a paused child evaluation.
             bool               refresh_all_bindings{false};
+            // A captured failure abandoned the last pass, so this cycle's
+            // deltas do not say what changed since the children were last
+            // reconciled. The next pass compares whole state and rebinds.
+            bool               pass_abandoned{false};
             bool               selective_repoint_bindings{false};
             std::vector<Value> membership_changed_keys{};
             std::vector<Value> repoint_modified_keys{};
@@ -584,6 +588,23 @@ namespace hgraph
             failures.rethrow_if_any();
         }
 
+        /** Erase published elements whose key left in an abandoned pass. The
+            source may since have erased the slot, which destroyed the entry
+            without publishing the removal. */
+        void erase_departed_elements(TSDDataMutationView *mutation, const TSSDataView *keys_set)
+        {
+            if (mutation == nullptr) { return; }
+            std::vector<Value> departed;
+            for (const ValueView &key : mutation->keys())
+            {
+                if (keys_set == nullptr || !keys_set->contains(key))
+                {
+                    departed.push_back(value_impl::graph_local_value(key));
+                }
+            }
+            for (const Value &key : departed) { (void)mutation->erase(key.view()); }
+        }
+
         void remove_all_entries(const NodeView &view, const MapNodeContext &context,
                                 MapNodeStorage &storage, TSDDataMutationView *output_mutation,
                                 TSDDataMutationView *error_mutation,
@@ -959,7 +980,8 @@ namespace hgraph
         // need their inputs re-bound. Skipped on a pause/resume re-entry (the key set does
         // not change mid-cycle).
         [[nodiscard]] bool map_reconcile_keys(const NodeView &view, const MapNodeContext &context,
-                                              MapNodeStorage &storage, DateTime evaluation_time)
+                                              MapNodeStorage &storage, DateTime evaluation_time,
+                                              bool recovering)
         {
             const auto &spec       = context.spec;
             const auto  keys_index = *spec.keys_input_index;
@@ -971,8 +993,9 @@ namespace hgraph
             auto root_input = view.input(evaluation_time);
             SourceRepointStatus source_status =
                 update_source_handles(root_input.borrowed_ref(), storage, spec.multiplexed_inputs, keys_index);
-            bool bindings_need_refresh = source_status.mux_repointed || source_status.broadcast_repointed;
-            storage.selective_repoint_bindings = source_status.mux_repointed &&
+            bool bindings_need_refresh = recovering || source_status.mux_repointed ||
+                                         source_status.broadcast_repointed;
+            storage.selective_repoint_bindings = !recovering && source_status.mux_repointed &&
                                                   !source_status.broadcast_repointed;
             storage.repoint_modified_keys.clear();
             if (storage.selective_repoint_bindings)
@@ -1108,7 +1131,7 @@ namespace hgraph
                     if (publish_initial_empty && output_mutation) { output_mutation->touch(); }
                     storage.primed = true;
                 }
-                else if (keys_source_replaced || keys_observer_changed)
+                else if (recovering || keys_source_replaced || keys_observer_changed)
                 {
                     reconcile_compatible_key_source(view, context, storage, key_set,
                                                     evaluation_time);
@@ -1137,6 +1160,18 @@ namespace hgraph
                         create_entry_at_slot(view, context, storage, mutation, key_set, slot,
                                              evaluation_time);
                     }
+                }
+            }
+            if (recovering)
+            {
+                auto output_mutation = begin_map_output_mutation(view, evaluation_time);
+                auto error_mutation  = begin_map_error_mutation(view, evaluation_time);
+                std::optional<TSSDataView> live_keys;
+                if (keys_input.valid()) { live_keys.emplace(keys_input.data_view().as_set()); }
+                for (auto *mutation : {output_mutation ? &*output_mutation : nullptr,
+                                       error_mutation ? &*error_mutation : nullptr})
+                {
+                    erase_departed_elements(mutation, live_keys ? &*live_keys : nullptr);
                 }
             }
             return bindings_need_refresh;
@@ -1352,7 +1387,8 @@ namespace hgraph
             {
                 const bool was_primed = storage.primed;
                 storage.refresh_all_bindings =
-                    map_reconcile_keys(view, context, storage, evaluation_time);
+                    map_reconcile_keys(view, context, storage, evaluation_time,
+                                       std::exchange(storage.pass_abandoned, false));
                 prepare_map_evaluation_slots(view, context, storage, evaluation_time, was_primed);
             }
             const bool captures_errors = view.has_error_output() && view.schema() != nullptr &&
@@ -1474,6 +1510,14 @@ namespace hgraph
             return true;
         }
 
+        void map_pass_abandoned(const NodeView &view) noexcept
+        {
+            auto &storage = *MemoryUtils::cast<MapNodeStorage>(view.as<MapNodeView>().internal_storage());
+            storage.pass_abandoned = true;
+            // A paused pass will not be resumed: its cycle is over.
+            storage.resume_position_plus_one = 0;
+        }
+
         void map_node_stop(const NodeView &view, DateTime evaluation_time)
         {
             auto  map_view = view.as<MapNodeView>();
@@ -1489,6 +1533,7 @@ namespace hgraph
             });
             storage.unsubscribe_keys_noexcept();
             storage.primed = false;
+            storage.pass_abandoned = false;
             storage.refresh_all_bindings = false;
             storage.selective_repoint_bindings = false;
             storage.membership_changed_keys.clear();
@@ -2168,6 +2213,7 @@ namespace hgraph
 
         descriptor.callbacks.stop            = &map_node_stop;
         descriptor.ops.evaluate_impl         = &map_evaluate_impl;
+        descriptor.ops.pass_abandoned_impl   = &map_pass_abandoned;
         descriptor.ops.storage_metrics_impl  = &map_storage_metrics;
         descriptor.ops.extended_view_type_id = MapNodeView::node_view_type_id();
         descriptor.ops.checkpoint_ops = &map_checkpoint_ops();

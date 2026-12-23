@@ -978,6 +978,10 @@ void retire_failed_pass(const GraphRuntimeContext &runtime, GraphRuntimeBaseStor
   for (std::size_t index = 0; index < runtime.layout.node_count; ++index) {
     auto &scheduled = graph_schedule(runtime, memory, index);
     auto node = graph_node_view(runtime, memory, index);
+    if (const auto abandoned = node.type().ops_ref().pass_abandoned_impl;
+        abandoned != nullptr && next_node_wake(state, scheduled, index, now) == now) {
+      abandoned(node);
+    }
     if (node.has_scheduler()) {
       NodeScheduler scheduler{node.scheduler_state(), nullptr, index, now};
       scheduler.advance();

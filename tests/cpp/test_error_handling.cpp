@@ -5,6 +5,7 @@
 #include <hgraph/lib/testing/mock_runtime.h>
 #include <hgraph/lib/testing/record_replay.h>
 #include <hgraph/lib/testing/runtime_support.h>
+#include <hgraph/lib/std/operators/impl/higher_order_impl.h>  // mesh_ref
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/runtime/map_node.h>
 #include <hgraph/runtime/mesh_node.h>
@@ -2410,4 +2411,227 @@ TEST_CASE("error handling: a skipped child's registration retires with its key a
     CHECK(trace.reminder == std::vector<Int>{55});
     CHECK(trace.starts == 2);
     CHECK(trace.stops == 2);
+}
+
+namespace abandoned_pass
+{
+    using namespace hgraph;
+
+    using Dict = TSD<Int, TS<Int>>;
+
+    struct Risky
+    {
+        static constexpr auto name = "abandoned_risky";
+        static void eval(In<"x", TS<Int>> x, Out<TS<Int>> out)
+        {
+            if (x.value() < 0) { throw std::runtime_error("negative"); }
+            out.set(x.value());
+        }
+    };
+
+    struct Add
+    {
+        static constexpr auto name = "abandoned_add";
+        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs, Out<TS<Int>> out)
+        {
+            out.set(lhs.value() + rhs.value());
+        }
+    };
+
+    struct Digits
+    {
+        static constexpr auto name = "abandoned_digits";
+        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs, Out<TS<Int>> out)
+        {
+            out.set(lhs.value() * 10 + rhs.value());
+        }
+    };
+
+    enum class Host { Map, Mesh, Reduce, Ordered };
+
+    // The keyed host ranks after ``risky``, so it is skipped when that raises.
+    template <Host H>
+    struct SkippedG
+    {
+        static constexpr auto name = "abandoned_skipped_g";
+        static auto compose(Wiring &w, Port<TS<Int>> x, Port<Dict> d)
+        {
+            auto risky = wire<Risky>(w, x);
+            if constexpr (H == Host::Map) { return wire<stdlib::map_>(w, fn<Add>(), d, risky).template as<Dict>(); }
+            else if constexpr (H == Host::Mesh)
+            {
+                return wire<stdlib::mesh_>(w, fn<Add>(), d, risky).template as<Dict>();
+            }
+            else if constexpr (H == Host::Reduce)
+            {
+                return wire<stdlib::reduce_>(w, fn<Add>(), d, risky).template as<TS<Int>>();
+            }
+            else { return wire<stdlib::reduce_>(w, fn<Digits>(), d, risky, Bool{false}).template as<TS<Int>>(); }
+        }
+    };
+
+    struct PickDict
+    {
+        static constexpr auto name = "abandoned_pick_dict";
+        static void eval(In<"first", TS<Bool>> first, In<"a", REF<Dict>> a, In<"b", REF<Dict>> b, Out<REF<Dict>> out)
+        {
+            out.set(first.value() ? a.value() : b.value());
+        }
+    };
+
+    struct RiskyMapG
+    {
+        static constexpr auto name = "abandoned_risky_map_g";
+        static Port<Dict> compose(Wiring &w, Port<TS<Bool>> first, Port<Dict> a, Port<Dict> b)
+        {
+            return wire<stdlib::map_>(w, fn<Risky>(), wire<PickDict>(w, first, a, b)).template as<Dict>();
+        }
+    };
+
+    struct RiskyExprFn
+    {
+        static constexpr auto name = "abandoned_risky_expr_fn";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> val, Port<TS<Int>> link)
+        {
+            auto dep  = stdlib::mesh_ref<TS<Int>>(w, link);
+            auto zero = wire<stdlib::const_, TS<Int>>(w, Int{0});
+            auto base = wire<stdlib::default_>(w, dep, zero).as<TS<Int>>();
+            return wire<Add>(w, wire<Risky>(w, val), base);
+        }
+    };
+
+    struct RiskyMeshG
+    {
+        static constexpr auto name = "abandoned_risky_mesh_g";
+        static Port<Dict> compose(Wiring &w, Port<Dict> val, Port<Dict> link, Port<TSS<Int>> keys)
+        {
+            return wire<stdlib::mesh_>(w, fn<RiskyExprFn>(), val, link, arg<"__keys__">(keys)).template as<Dict>();
+        }
+    };
+
+    // Field 0 of the capture is its error, field 1 the output of ``G``.
+    template <typename G, std::size_t Field, typename Out, typename... In>
+    struct CapturedField
+    {
+        static constexpr auto name = "abandoned_captured_field";
+        static Port<Out> compose(Wiring &w, Port<In>... in)
+        {
+            const WiringPortRef captured = try_except_<G>(w, in...).erased();
+            return Port<Out>{w, subgraph_wiring_detail::tsb_field_ref(captured, Field, ts_type<Out>())};
+        }
+    };
+
+    struct CountTicks
+    {
+        static constexpr auto name = "abandoned_count_ticks";
+        static void eval(In<"error", TS<NodeError>>, State<Int> count, Out<TS<Int>> out)
+        {
+            count.set(count.get() + 1);
+            out.set(count.get());
+        }
+    };
+
+    // The number of errors the capture has published, at each one.
+    template <typename G, typename... In>
+    struct CapturedErrorCount
+    {
+        static constexpr auto name = "abandoned_captured_error_count";
+        static Port<TS<Int>> compose(Wiring &w, Port<In>... in)
+        {
+            return wire<CountTicks>(w, CapturedField<G, 0, TS<NodeError>, In...>::compose(w, in...));
+        }
+    };
+}  // namespace abandoned_pass
+
+TEST_CASE("error handling: a keyed host skipped by a captured failure sees the keys it missed (hgraph#2377)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using namespace abandoned_pass;
+
+    stdlib::register_standard_operators();
+    const auto tick = [](std::initializer_list<std::pair<Int, Int>> changes, std::initializer_list<Int> removed = {}) {
+        return std::optional<Value>{dict_delta<Int, TS<Int>>(changes, removed)};
+    };
+
+    SECTION("map_ and mesh_")
+    {
+        // Cycle 2 raises, adds key 2 and removes key 9. In cycle 3 the key set
+        // changes again, so its own delta cannot name what was missed.
+        const auto x = values<Int>(0, -1, 0, none);
+        const std::vector<std::optional<Value>> d{tick({{1, 1}, {9, 9}}), tick({{2, 2}}, {9}), tick({{1, 5}, {3, 3}}),
+                                                  tick({{2, 4}})};
+        const auto expected = values<Value>(dict_delta<Int, TS<Int>>({{1, 1}, {9, 9}}), none,
+                                            dict_delta<Int, TS<Int>>({{1, 5}, {2, 2}, {3, 3}}, {9}),
+                                            dict_delta<Int, TS<Int>>({{2, 4}}));
+        CHECK_OUTPUT((eval_node<CapturedField<SkippedG<Host::Map>, 1, Dict, TS<Int>, Dict>>(x, d)), expected);
+        CHECK_OUTPUT((eval_node<CapturedField<SkippedG<Host::Mesh>, 1, Dict, TS<Int>, Dict>>(x, d)), expected);
+    }
+
+    SECTION("map_: the source erased the removed key's slot before the next pass")
+    {
+        const auto x = values<Int>(0, -1, -1, 0);
+        const std::vector<std::optional<Value>> d{tick({{1, 1}, {9, 9}}), tick({}, {9}), tick({{3, 3}}), tick({{4, 4}})};
+        CHECK_OUTPUT((eval_node<CapturedField<SkippedG<Host::Map>, 1, Dict, TS<Int>, Dict>>(x, d)),
+                     values<Value>(dict_delta<Int, TS<Int>>({{1, 1}, {9, 9}}), none, none,
+                                   dict_delta<Int, TS<Int>>({{1, 1}, {3, 3}, {4, 4}}, {9})));
+    }
+
+    SECTION("reduce")
+    {
+        const std::vector<std::optional<Value>> d{tick({{1, 1}, {8, 8}, {9, 9}}), tick({{2, 2}}, {9}), tick({{1, 5}}),
+                                                  tick({{2, 3}})};
+        CHECK_OUTPUT((eval_node<CapturedField<SkippedG<Host::Reduce>, 1, TS<Int>, TS<Int>, Dict>>(
+                         values<Int>(0, -1, none, none), d)),
+                     values<Int>(18, none, 15, 16));
+    }
+
+    SECTION("ordered reduce, woken by its zero alone")
+    {
+        const std::vector<std::optional<Value>> grown{tick({{0, 1}, {1, 2}}), tick({{2, 3}})};
+        CHECK_OUTPUT((eval_node<CapturedField<SkippedG<Host::Ordered>, 1, TS<Int>, TS<Int>, Dict>>(
+                         values<Int>(0, -1, 0, 7), grown)),
+                     values<Int>(12, none, 123, 7123));
+        const std::vector<std::optional<Value>> shrunk{tick({{0, 1}, {1, 2}, {2, 3}}), tick({}, {2})};
+        CHECK_OUTPUT((eval_node<CapturedField<SkippedG<Host::Ordered>, 1, TS<Int>, TS<Int>, Dict>>(
+                         values<Int>(0, -1, 0, 7), shrunk)),
+                     values<Int>(123, none, 12, 712));
+    }
+}
+
+TEST_CASE("error handling: a map_ interrupted while its source moves rebinds every child (hgraph#2376)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using namespace abandoned_pass;
+
+    stdlib::register_standard_operators();
+    // Cycle 2 moves the map from a to b. Key 1 raises there before key 2 is
+    // rebound. Key 2 then follows b and ignores a, and the failure is not repeated.
+    const auto first = values<Bool>(true, false, none, none);
+    const auto a = values<Value>(dict_delta<Int, TS<Int>>({{1, 1}, {2, 2}}), none, none, dict_delta<Int, TS<Int>>({{2, 3}}));
+    const auto b = values<Value>(dict_delta<Int, TS<Int>>({{1, -1}, {2, 20}}), none, dict_delta<Int, TS<Int>>({{2, 21}}), none);
+    CHECK_OUTPUT((eval_node<CapturedField<RiskyMapG, 1, Dict, TS<Bool>, Dict, Dict>>(first, a, b)),
+                 values<Value>(dict_delta<Int, TS<Int>>({{1, 1}, {2, 2}}), none, dict_delta<Int, TS<Int>>({{2, 21}}), none));
+    CHECK_OUTPUT((eval_node<CapturedErrorCount<RiskyMapG, TS<Bool>, Dict, Dict>>(first, a, b)), values<Int>(none, 1, none, none));
+}
+
+TEST_CASE("error handling: a mesh_ requester runs again after its dependency failed (hgraph#2267)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using namespace abandoned_pass;
+
+    stdlib::register_standard_operators();
+    // Cycle 2: 1 requests 2 for the first time and waits; 2 raises and then has
+    // nothing to do (its key is published with no value). Cycle 3 ticks 1 alone. Cycle 4 moves 1 to a healthy key.
+    const auto val = values<Value>(dict_delta<Int, TS<Int>>({{1, 10}}), dict_delta<Int, TS<Int>>({{2, -1}}),
+                                   dict_delta<Int, TS<Int>>({{1, 20}}), dict_delta<Int, TS<Int>>({{3, 5}}));
+    const auto link = values<Value>(dict_delta<Int, TS<Int>>({}), dict_delta<Int, TS<Int>>({{1, 2}}), none,
+                                    dict_delta<Int, TS<Int>>({{1, 3}}));
+    const auto keys = values<Value>(set_delta<Int>({1}, {}), none, none, none);
+    CHECK_OUTPUT((eval_node<CapturedField<RiskyMeshG, 1, Dict, Dict, Dict, TSS<Int>>>(val, link, keys)),
+                 values<Value>(dict_delta<Int, TS<Int>>({{1, 10}}), dict_delta<Int, TS<Int>>({}),
+                               dict_delta<Int, TS<Int>>({{1, 20}}), dict_delta<Int, TS<Int>>({{1, 25}, {3, 5}})));
+    CHECK_OUTPUT((eval_node<CapturedErrorCount<RiskyMeshG, Dict, Dict, TSS<Int>>>(val, link, keys)), values<Int>(none, 1, none, none));
 }

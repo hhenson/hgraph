@@ -936,6 +936,29 @@ child is due instead:
   that was evaluating, which had left its due heap. In every case a recheck of
   a child that is not due only queues it again at its deadline.
 
+A retired wake also takes the cycle's deltas with it: a key added, a source
+moved or a list resized in the abandoned cycle is not reported again. Before it
+retires a node's wake, the cleanup therefore calls the node's optional
+``NodeOps::pass_abandoned_impl`` if that node was still due, whether it raised,
+was paused or was never reached. Every keyed host implements it by setting one
+flag and dropping the position at which a paused pass would have resumed. The
+hook runs ``noexcept`` and only sets plain state. The host's next pass consumes
+the flag and compares whole state instead of deltas (hgraph#2376, hgraph#2377):
+
+- ``map_`` and ``mesh_`` compare the key set with their children, rebind every
+  child, and publish the removals they missed. ``map_`` also erases published
+  elements whose key has left, because the source may since have erased the
+  slot.
+- ``reduce`` reconciles every leaf and rebuilds its structure. Ordered
+  ``reduce`` checks its size again and rebinds from the first link.
+- the dynamic-TSL ``map_`` rebinds every child.
+- ``mesh_`` also ends every wait: a parked requester is offered again
+  (:doc:`mesh`).
+
+That pass costs one walk of the host's children, once per abandoned pass. A
+host that was not due keeps its incremental path. The flag is not part of a
+component checkpoint.
+
 Each keyed host also records the child it is evaluating, in one store before the
 child runs and one clear after it returns or pauses (``evaluating_slot_plus_one``
 in ``map_`` and ``mesh_``, the combiner and link records of ``reduce`` and

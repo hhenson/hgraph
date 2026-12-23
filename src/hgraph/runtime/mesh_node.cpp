@@ -198,6 +198,10 @@ struct MeshNodeStorage final : SlotObserver {
   // require every surviving child boundary to be rebound.
   std::vector<TSOutputHandle> outer_sources{};
   bool refresh_all_bindings{false};
+  // A captured failure abandoned the last pass. Its waits belong to a cycle
+  // that is over, and this cycle's deltas do not say what changed since the
+  // instances were last reconciled (hgraph#2267, hgraph#2377).
+  bool pass_abandoned{false};
   // depends_on -> set of keys that depend on it (reverse edges).
   ankerl::unordered_dense::map<Value, ValueSet, ValueHash, ValueEqual>
       dependents{};
@@ -395,6 +399,7 @@ struct MeshNodeStorage final : SlotObserver {
     graphs_to_remove.clear();
     outer_sources.clear();
     refresh_all_bindings = false;
+    pass_abandoned = false;
     evaluation_candidates.reset();
     evaluation_closure.reset();
     parked_count = 0;
@@ -746,11 +751,14 @@ void materialize_mesh_evaluation_order(MeshNodeStorage &storage,
 void prepare_mesh_evaluation_candidates(const NodeView &view,
                                         const MeshNodeContext &context,
                                         MeshNodeStorage &storage,
-                                        DateTime evaluation_time) {
+                                        DateTime evaluation_time,
+                                        bool recovering) {
   auto root_input = view.input(evaluation_time);
   bool input_event = false;
-  storage.refresh_all_bindings = update_mesh_source_handles(
-      root_input.borrowed_ref(), storage, context.spec.keys_input_index);
+  storage.refresh_all_bindings =
+      update_mesh_source_handles(root_input.borrowed_ref(), storage,
+                                 context.spec.keys_input_index) ||
+      recovering;
 
   const auto root_bundle = root_input.as_bundle();
   for (std::size_t index = 0; index < root_bundle.size(); ++index) {
@@ -954,6 +962,19 @@ void unpark(MeshNodeStorage &storage, MeshEntry &entry) {
   if (entry.awaiting_slot == KeySlotStore::npos) { return; }
   entry.awaiting_slot = KeySlotStore::npos;
   --storage.parked_count;
+}
+
+/** Drop the waits of an abandoned pass. They hold within one cycle only: what
+    an instance waited for then may have nothing to do now. */
+void expire_waits(MeshNodeStorage &storage) {
+  for (std::size_t slot = 0; slot < storage.entries.slot_capacity(); ++slot) {
+    if (MeshEntry *entry = storage.entries.entry_at(slot); entry != nullptr) {
+      entry->paused = false;
+      entry->awaiting_slot = KeySlotStore::npos;
+      entry->waiters.clear();
+    }
+  }
+  storage.parked_count = 0;
 }
 
 // Walks the requester's own edges. Sweeping every dependency in the mesh for
@@ -1314,6 +1335,8 @@ bool mesh_evaluate_impl(const void *, const NodeView &view,
       output.as_dict().data_view().layout().key_binding;
   initialise_mesh_storage(storage, context, runtime_key_binding);
   storage.erase_retired_before(evaluation_time);
+  const bool recovering = std::exchange(storage.pass_abandoned, false);
+  if (recovering) { expire_waits(storage); }
 
   auto root_input = view.input(evaluation_time);
   auto keys_input = root_input.indexed_child_at(spec.keys_input_index);
@@ -1342,7 +1365,7 @@ bool mesh_evaluate_impl(const void *, const NodeView &view,
         effective_output_handle(keys_input.bound_output());
     const bool source_changed =
         storage.observe_requested_keys_source(requested_keys_source);
-    if (!storage.primed || source_changed) {
+    if (!storage.primed || source_changed || recovering) {
       reconcile_requested_keys(view, context, storage, key_set,
                                evaluation_time);
     } else if (keys_input.modified()) {
@@ -1370,7 +1393,8 @@ bool mesh_evaluate_impl(const void *, const NodeView &view,
   //    notification, creation, pause, or internal schedule enter the worklist.
   //    Those candidates still evaluate in dependency-rank order, and a pause
   //    can add/rank a missing dependency for the next pass.
-  prepare_mesh_evaluation_candidates(view, context, storage, evaluation_time);
+  prepare_mesh_evaluation_candidates(view, context, storage, evaluation_time,
+                                     recovering);
 
   const auto unsettled_detail = [&] {
     std::string detail;
@@ -1539,6 +1563,11 @@ bool mesh_evaluate_impl(const void *, const NodeView &view,
   static_cast<void>(drain_due_mesh_schedules(storage, evaluation_time));
   storage.evaluation_candidates.reset();
   return true;
+}
+
+void mesh_pass_abandoned(const NodeView &view) noexcept {
+  MemoryUtils::cast<MeshNodeStorage>(view.as<MeshNodeView>().internal_storage())
+      ->pass_abandoned = true;
 }
 
 // ---- mesh_subscribe node (inside an instance: mesh_(func)[item]) ----
@@ -2490,6 +2519,7 @@ NodeBuilder mesh_node(NodeTypeMetaData meta, MeshNodeSpec spec) {
 
   descriptor.callbacks.stop = &mesh_node_stop;
   descriptor.ops.evaluate_impl = &mesh_evaluate_impl;
+  descriptor.ops.pass_abandoned_impl = &mesh_pass_abandoned;
   descriptor.ops.checkpoint_ops = &mesh_checkpoint_ops();
   descriptor.ops.storage_metrics_impl = &mesh_storage_metrics;
   descriptor.ops.extended_view_type_id = MeshNodeView::node_view_type_id();
