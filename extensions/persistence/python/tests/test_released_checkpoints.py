@@ -44,6 +44,13 @@ class Box(hg.TimeSeriesSchema, Generic[hg.TIME_SERIES_TYPE]):
     item: hg.TIME_SERIES_TYPE
 
 
+class Mark(hg.TimeSeriesSchema, Generic[hg.TIME_SERIES_TYPE]):
+    """Does not use its argument in a field."""
+    __module__ = MODULE
+
+    n: hg.TS[int]
+
+
 SET, DICT, FLAGS = hg.TSS[int], hg.TSD[int, hg.TS[int]], hg.TSD[int, hg.TS[bool]]
 LIST, PAIR = hg.TSL[hg.TS[int], hg.Size[2]], hg.TSB[Pair]
 SETS, PAIRS = hg.TSD[int, SET], hg.TSD[int, PAIR]
@@ -154,6 +161,13 @@ def result_out(ts: RESULT) -> INT:
     return ts.out.value
 
 
+MARK = hg.TSB[Mark[RESULT]]
+
+
+def mark(ts: INT) -> MARK:
+    return {"n": ts.value}
+
+
 TABLES = hg.TS[hg.TableSchema]
 RESULT_TABLE = hg.table_schema(RESULT).value
 BOXES_TABLE = hg.table_schema(hg.TSD[int, BOX]).value
@@ -176,8 +190,8 @@ result, results, total, map_result, choice, when_true, chosen, is_odd = map(
     _node, (result, results, total, map_result, choice, when_true, chosen, is_odd))
 box, box_of_dict, box_of_list, box_of_box, box_of_map, box_of_choice, box_of_ref = map(
     _node, (box, box_of_dict, box_of_list, box_of_box, box_of_map, box_of_choice, box_of_ref))
-boxed_ref, boxed_true, result_out, table_of_result, table_of_results = map(
-    _node, (boxed_ref, boxed_true, result_out, table_of_result, table_of_results))
+boxed_ref, boxed_true, result_out, table_of_result, table_of_results, mark = map(
+    _node, (boxed_ref, boxed_true, result_out, table_of_result, table_of_results, mark))
 
 
 def _zero():
@@ -223,6 +237,7 @@ CASES = {
     "box-of-bool-result": (INT, INT, lambda x: hg.merge(boxed_true(box_of_choice(x, is_odd(x))), x)),
     "box-of-bool-result-values": (
         INT, INT, lambda x: hg.merge(pass_through_node(box_of_choice(x, is_odd(x)))["item"]["true"], x)),
+    "mark-of-result": (INT, MARK, lambda x: mark(x)),
     # A type held as a value is stored by its name only.
     "table-of-result": (INT, TABLES, lambda x: table_of_result(x)),
     "table-of-boxes-by-key": (INT, TABLES, lambda x: table_of_results(x)),
@@ -292,6 +307,20 @@ def test_a_released_name_does_not_stand_for_another_specialization(tmp_path, mon
 
     with pytest.raises(Exception, match="component checkpoint"):
         _run("try-except-result", [3, 4], 2, persistence.ComponentCheckpointStore(tmp_path), "day-2", "day-1")
+
+
+def test_a_released_name_stands_for_a_specialization_with_the_same_fields(tmp_path, monkeypatch):
+    """The image cannot tell which of the two it was, and nothing in it depends on that."""
+    other = hg.TSB[Mark[hg.TSB[hg.TryExceptResult[hg.TS[str]]]]]
+    assert other.handle != MARK.handle
+
+    def mark(ts: INT) -> other:
+        return {"n": ts.value}
+
+    mark.__module__, mark.__qualname__ = MODULE, "mark"
+    node = hg.compute_node(mark)
+    monkeypatch.setitem(CASES, "mark-of-result", (INT, other, lambda x: node(x)))
+    _check_loads(IMAGES, "mark-of-result", tmp_path)
 
 
 def write_images(path, directory, names):

@@ -771,6 +771,11 @@ namespace hgraph
         {
             return found->second;
         }
+        // ``dereference`` names the bundle of the values after the bundle.
+        if (constexpr std::string_view suffix{"_deref"}; name.ends_with(suffix))
+        {
+            return released_name(name.substr(0, name.size() - suffix.size())).append(suffix);
+        }
         // ``Family[a,b]`` or ``Family{f: a, g:b}``: the arguments are what the
         // last bracket closes. The family can hold brackets of its own, as in
         // ``results::[TS[int]]::Result``, which is why it is found from the end.
@@ -3017,11 +3022,6 @@ namespace hgraph
                 {
                     std::string deref_name = std::string(meta->bundle_name()) + "_deref";
                     result = tsb(deref_name, deref_fields);
-                    if (const auto released = released_names_.find(meta->bundle_name());
-                        released != released_names_.end())
-                    {
-                        declare_released_name(deref_name, std::string{released->second} + "_deref");
-                    }
                 }
                 break;
             }

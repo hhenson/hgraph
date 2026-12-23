@@ -2481,6 +2481,8 @@ TEST_CASE("TypeRegistry: a released name goes into every name composed from it")
        "TS[Tuple[int,Map[int,tests.released::Result]]]"},
       {std::string{registry.un_named_bundle({{"a", registry.list(value, 0, true)}})->name()},
        "Bundle{a:VariadicTuple[tests.released::Result]}"},
+      {std::string{bundle->name()} + "_deref", "tests.released::Result_deref"},
+      {"TSD[int," + std::string{bundle->name()} + "_deref]", "TSD[int,tests.released::Result_deref]"},
   };
   for (const auto &[name, released] : composed) {
     INFO(name);
@@ -2489,7 +2491,7 @@ TEST_CASE("TypeRegistry: a released name goes into every name composed from it")
   // A name with no renamed bundle in it stays, whatever its brackets.
   for (const std::string_view name :
        {"", "int", "TSS[int]", "TSW[int,3,1]", "SIGNAL", "TSD[int,TSL[REF[TS[int]],2]]", "TSB{a: TS[int], b: TS[int]}",
-        "TSB{}", "Tuple[]", "[", "]", "}{", "tests.released::Result", "other[TS[int]]::Result"}) {
+        "TSB{}", "Tuple[]", "[", "]", "}{", "tests.released::Result", "other[TS[int]]::Result", "_deref", "other_deref"}) {
     CHECK(registry.released_name(name) == name);
   }
 

@@ -148,6 +148,13 @@ it registers the bundle. Everything that stores a name uses this mapping:
 - A type held as a value, such as the `tp` of a `TableSchema`, is stored by name
   only (`parse_type_value`). It resolves by its released name if one schema of the
   process had that name, and is refused if several had it.
+- The recipe of a bundle that `dmap_` or `spawn_` sends to a worker process holds
+  both names. A worker need not import what declares the released one, and it
+  compares descriptors with its owner.
+
+Two bundles can share a released name and all their fields, such as two
+specializations that do not use their argument. An image cannot tell them apart,
+so a restore accepts a schema with the same descriptor.
 
 `extensions/persistence/python/tests/test_released_checkpoints.py` holds images
 that 0.9.41 and 0.8.27 wrote and loads them. The latter are in version 1.
