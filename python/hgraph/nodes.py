@@ -156,6 +156,7 @@ def _keys_where_true_for(tp):
                 delta.add(Removed(key))
         return delta
 
+    keys_where_true.fn.__checkpoint_layout__ = "to"  # hgraph#2608
     return keys_where_true
 
 
@@ -176,6 +177,7 @@ def _where_true_for(tp):
             out[key] = REMOVE_IF_EXISTS
         return out
 
+    where_true.fn.__checkpoint_layout__ = "to"  # hgraph#2608
     return where_true
 
 
@@ -201,6 +203,10 @@ def pass_through_node(ts: _TST) -> _TST:
     # A set or dictionary that loses its source is invalid, and its delta
     # removes the members it showed (hgraph#2466).
     return ts.delta_value if ts.valid else ts.delta_value or None
+
+
+# Images taken before the node accepted an invalid input still load (hgraph#2608).
+pass_through_node.fn.__checkpoint_layout__ = "t"
 
 
 class _FlattenTslValues:

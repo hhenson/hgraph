@@ -116,6 +116,21 @@ of the `TSS` set operators are such state. A node with scalar arguments then als
 supplies `signature_impl`, because the coordinator signs the scalars of nodes
 without operations only.
 
+Each member signs its input validity, and an image loads only where the
+signature is the same byte for byte. A change to a node's `InputValidity` or to
+`valid=` therefore makes every earlier image of the node unusable. A node that
+has to see an input without a value, and still computes the same for the others,
+keeps the signature it had (hgraph#2608):
+
+- A native node declares the earlier selectors as `signature_args`. Its `eval`
+  takes the input `Unchecked` and applies the gate itself.
+- A Python node sets `__checkpoint_layout__` on its function to the layout
+  markers that earlier releases signed. It must cover every marker change that
+  keeps the state's meaning, such as an added `_output`.
+
+`extensions/persistence/python/tests/test_released_checkpoints.py` holds images
+that 0.9.41 wrote and loads them.
+
 Recovery uses these phases:
 
 1. Load the explicitly selected predecessor and validate version, component,

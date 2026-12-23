@@ -1024,6 +1024,12 @@ namespace hgraph::stdlib
         {
             static constexpr auto name = Add ? "add_tss_scalar" : "sub_tss_scalar";
 
+            // The validity that checkpoints sign (component_recovery_plan.md,
+            // hgraph#2608). ``eval`` applies its own.
+            using signature_args = std::tuple<In<"lhs", TSS<ScalarVar<"K">>>, In<"rhs", TS<ScalarVar<"K">>>,
+                                              State<OperandSources>, RecordableState<TSS<ScalarVar<"K">>>,
+                                              Out<TSS<ScalarVar<"K">>>>;
+
             // ``source`` is derived: a restored node starts without it and
             // reconciles with a passive lhs in full once.
             static const NodeCheckpointOps &checkpoint_ops() noexcept
