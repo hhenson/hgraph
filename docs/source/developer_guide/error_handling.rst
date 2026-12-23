@@ -262,7 +262,8 @@ Python exposes the corresponding public result schemas and call:
 
 ``TryExceptTsdMapResult[K, O]`` describes the keyed ``map_`` form. Its
 ``exception`` field is ``TSD[K, TS[NodeError]]`` and follows mapped-child
-lifetime.
+lifetime. The registered name of each result schema includes its arguments, so
+one process can capture errors of any number of output types.
 
 
 Files
