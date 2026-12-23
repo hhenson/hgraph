@@ -366,6 +366,68 @@ def test_returned_reference_expires_with_its_element(supplied):
     ]
 
 
+KEPT = {
+    "bundle": (DECLARED, lambda s: s, lambda v: v),
+    "nested": (TSB[Outer], lambda s: TSB[ts_schema(f=s)], lambda v: {"f": v}),
+    "list": (TSL[DECLARED, Size[1]], lambda s: TSL[s, Size[1]], lambda v: (v,)),
+}
+
+
+@pytest.mark.parametrize("supplied", [DECLARED, REORDERED], ids=["declared", "reordered"])
+@pytest.mark.parametrize("shape", KEPT)
+def test_kept_reference_expires_when_another_key_takes_the_slot(shape, supplied):
+    """A node with a passive input keeps the reference of a removed element, and
+    a new key takes the element's slot. The kept reference stays expired
+    (hgraph#2563)."""
+    declared, build, expected = KEPT[shape]
+    element = build(supplied)
+
+    def value(a):
+        return expected({"a": a, "b": a + 1})
+
+    @compute_node
+    def make(k: TS[int], a: TS[int]) -> TSD[int, element]:
+        return {k.value: value(a.value) if a.value else REMOVE}
+
+    @compute_node(active=("ask",))
+    def keep(ask: TS[bool], ts: REF[element]) -> REF[declared]:
+        return ts.value
+
+    @compute_node(valid=())
+    def read(ts: declared, tick: TS[int]) -> TS[str]:
+        return str(ts.value) if ts.valid else "invalid"
+
+    @compute_node(active=("tick",))
+    def designates(tick: TS[int], ts: REF[declared]) -> TS[str]:
+        return str(ts.value.has_output)
+
+    @graph
+    def g(k: TS[int], a: TS[int], first: TS[bool], second: TS[bool], tick: TS[int]) -> TSL[TS[str], Size[3]]:
+        items = make(k, a)
+        kept = keep(first, items[1])
+        return TSL.from_ts(read(kept, tick), read(keep(second, items[2]), tick), designates(tick, kept))
+
+    # Cycle 2 removes key 1; cycle 4 adds key 2, which takes its slot.
+    actual = eval_node(
+        g,
+        [1, None, None, None, 2, None, None],
+        [10, None, 0, None, 20, None, 30],
+        [None, True],
+        [None, None, None, None, None, True],
+        list(range(7)),
+    )
+
+    def text(a):
+        return str(expected({"a": a, "b": a + 1}))
+
+    kept, new, has_output = ([row.get(index) for row in actual] for index in range(3))
+    assert kept[1] == text(10)
+    assert kept[4:] == ["invalid"] * 3
+    assert new[4:] == ["invalid", text(20), text(30)]
+    # The slot expires from the cycle after the removal, before it is taken.
+    assert has_output[1:] == ["True", "True", "False", "False", "False", "False"]
+
+
 @pytest.mark.parametrize(
     ["supplied", "value"],
     [

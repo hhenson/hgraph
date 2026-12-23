@@ -2259,6 +2259,21 @@ TEST_CASE("TimeSeriesReference: with_fields_paired_by_name puts bundle fields in
         REQUIRE(paired == peer.with_fields_paired_by_name(declared, time));
         REQUIRE(paired == paired.with_fields_paired_by_name(declared, time));
     }
+    SECTION("the adapter expires with its peer, also when a new peer takes the storage (hgraph#2563)")
+    {
+        const auto                paired = peer.with_fields_paired_by_name(declared, time);
+        const TimeSeriesReference adapter{target.view(time).binding_for(*declared)};
+        REQUIRE(adapter == paired);
+
+        detail::invalidate_owned_ts_data_tree(target.data_view().borrowed_ref());
+        CHECK_FALSE(paired.has_output());
+        CHECK_FALSE(adapter.has_output());
+
+        const auto next = TimeSeriesReference{target.view(time)}.with_fields_paired_by_name(declared, time);
+        CHECK(fields_of(next) == std::pair{1, 2});
+        CHECK_FALSE(paired.has_output());
+        CHECK_FALSE(adapter.has_output());
+    }
     SECTION("a reference in the declared order is kept, and takes no registry lock")
     {
         const auto locks = type_system_lock_count();

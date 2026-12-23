@@ -1865,6 +1865,18 @@ unattached parent, so that its notifications are its own. Its ownership table
 names the dictionary's parent as its ``lifetime_parent``, and the walk starts
 there. Implements TS-23 for hgraph#2126.
 
+A reference to an adapter, made because the bundle's fields are in another
+order than declared, expires with the element it adapts (hgraph#2563). The
+output's alternative store finds an adapter by its source's address, so it binds
+the same adapter again when a new key takes the slot. Two rules keep an old
+reference from following that key. When the source is destroyed, the interior
+adapter ends the lifetime of its own tree (``invalidate_owned_ts_data_tree``),
+as the key adapters and ``TSDProxy`` do: every reference to it expires and every
+reader's link to it is dropped, before the store can use it again. And a token
+made by ``with_fields_paired_by_name`` keeps the lifetime guard of the peer it
+replaced, so it expires in the cycle after the removal, before the slot is
+erased.
+
 Delta clocks and delta windows are **monotonic**. A record that carries an
 *older* time than the current window — the canonical producer is a freshly
 bound link replaying its source's historical timestamp (plain ``bind``

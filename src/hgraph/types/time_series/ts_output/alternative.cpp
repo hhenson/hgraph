@@ -3084,6 +3084,10 @@ namespace hgraph::detail
                 release_links(MIN_DT);
                 return true;
             }));
+            // A new element can take the same storage, and the store then binds
+            // this adapter to it. Whoever follows the adapter followed the old
+            // element, so they expire with it (hgraph#2563).
+            invalidate_owned_ts_data_tree(data.view());
         }
 
         void release_links(DateTime release_time)
