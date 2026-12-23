@@ -955,6 +955,20 @@ the flag and compares whole state instead of deltas (hgraph#2376, hgraph#2377):
 - ``mesh_`` also ends every wait: a parked requester is offered again
   (:doc:`mesh`).
 
+**A first evaluation is kept** (hgraph#2434). A nested graph that the failed pass
+started and never ran is the exception to all of this. What its ``start``, or the
+sampling of its inputs, scheduled for that cycle answers no event, so nothing
+would ask for it again and the child would stay silent. The cleanup makes it due
+one step (``MIN_TD``) later instead, tagged alarms included, and the child wakes
+its host then through its ordinary registration. The rule applies at every depth
+and to every host, and it repeats if that pass fails too. Before the graph runs,
+its valid inputs are sampled in that cycle, so its nodes read what they would if
+it had started then: ``modified`` is true, and a set or dictionary lists every
+member as added, also when its source has moved. The graph header's
+``first_evaluation`` records the cycle in which this evaluation is due and is
+cleared when the graph runs. A graph that has begun its first pass is not
+covered: its later nodes lose their due wakes as above.
+
 That pass costs one walk of the host's children, once per abandoned pass. A
 host that was not due keeps its incremental path. The flag is not part of a
 component checkpoint.

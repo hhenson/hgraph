@@ -3002,6 +3002,14 @@ namespace hgraph::detail
         return link->resample_current(modified_time);
     }
 
+    bool sample_target_link_afresh(const TSDataView &view, DateTime modified_time)
+    {
+        auto *link = mutable_target_link_storage(view);
+        if (link == nullptr) { throw std::logic_error("Sampled TSInput target requires TargetLink storage"); }
+        link->structural_ops().clear_transition(*link);
+        return link->resample_current(modified_time);
+    }
+
     bool bind_target_link_sampled(const TSDataView &view, const TSOutputView &output,
                                  DateTime modified_time)
     {

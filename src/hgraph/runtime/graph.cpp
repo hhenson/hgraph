@@ -255,6 +255,10 @@ struct GraphRuntimeBaseStorage {
   DateTime next_scheduled_time{MAX_DT};
   DateTime evaluation_time{MIN_DT};
   std::size_t evaluation_cursor{invalid_cursor};
+  // The cycle in which the evaluation that ``start`` scheduled is due, until
+  // the graph runs. It answers no event, so a failed pass moves it on instead
+  // of retiring it (hgraph#2434).
+  DateTime first_evaluation{MIN_DT};
   bool started{false};
   bool starting{false};
   bool stopping{false};
@@ -966,12 +970,58 @@ void retire_due_children(GraphRuntimeBaseStorage &state, GraphNodeSchedule &sche
   schedule.children = std::min(earliest, remaining);
 }
 
+void sample_inputs(TSInputView input) {
+  const auto *schema = input.schema();
+  if (schema == nullptr || input.sample_afresh() || input.is_bindable()) { return; }
+  const std::size_t children = schema->kind == TSTypeKind::TSB   ? schema->field_count()
+                               : schema->kind == TSTypeKind::TSL ? schema->fixed_size()
+                                                                 : 0;
+  for (std::size_t index = 0; index < children; ++index) {
+    sample_inputs(input.indexed_child_at(index));
+  }
+}
+
+/** A started graph runs for the first time only now, in a later cycle, because
+    a failed pass never reached it. Sample its valid inputs, so that its nodes
+    read what they would if it had started in this cycle. */
+void sample_first_evaluation(const GraphRuntimeContext &runtime, void *memory, DateTime now) {
+  for (std::size_t index = 0; index < runtime.layout.node_count; ++index) {
+    const auto node = graph_node_view(runtime, memory, index);
+    if (node.has_input()) { sample_inputs(node.input(now)); }
+  }
+}
+
+/** ``retire_failed_pass`` for a graph the pass started and never ran: what its
+    start scheduled for ``now`` becomes due one step later. */
+void defer_first_evaluation(const GraphRuntimeContext &runtime, GraphRuntimeBaseStorage &state, void *memory,
+                            DateTime now) noexcept {
+  const DateTime next = now + MIN_TD;
+  state.first_evaluation = next;
+  state.next_scheduled_time = MAX_DT;
+  for (std::size_t index = 0; index < runtime.layout.node_count; ++index) {
+    auto &scheduled = graph_schedule(runtime, memory, index);
+    auto node = graph_node_view(runtime, memory, index);
+    if (node.has_scheduler()) {
+      NodeScheduler scheduler{node.scheduler_state(), nullptr, index, now};
+      scheduler.defer_due(next);
+      scheduled.scheduler = scheduler.next_scheduled_time();
+    }
+    if (scheduled.notification == now) { scheduled.notification = next; }
+    retire_due_children(state, scheduled, index, now);
+    state.next_scheduled_time = std::min(state.next_scheduled_time, next_node_wake(state, scheduled, index, next));
+  }
+}
+
 /** End a pass at ``now`` that a failure stopped, in this graph and in every
     nested graph it left with work due: nodes the pass never reached lose
     their due alarms and notifications without running, keep their later
     ones, and the graph's next wake is rebuilt from what remains. */
 void retire_failed_pass(const GraphRuntimeContext &runtime, GraphRuntimeBaseStorage &state, void *memory,
                         DateTime now) noexcept {
+  if (state.first_evaluation == now) {
+    defer_first_evaluation(runtime, state, memory, now);
+    return;
+  }
   state.evaluation_cursor = 0;
   state.evaluation_failed = false;
   state.next_scheduled_time = MAX_DT;
@@ -1355,6 +1405,7 @@ void start_impl(const void *context, const GraphView &graph,
   state.lifecycle_observers->notify_before_start_graph(graph);
 
   state.evaluation_time = start_time;
+  state.first_evaluation = start_time;
   // Fresh ordinary-to-REF adaptations have a designation before start.
   // Sample its first input observation at activation, preserving every
   // producer timestamp and leaving already-REF sources alone.
@@ -1589,6 +1640,7 @@ void clear_restored_schedule_impl(const void *context, const GraphView &graph, s
   auto &schedule = graph_schedule(runtime, graph.data(), index);
   schedule.notification = MIN_DT;
   schedule.scheduler = MIN_DT;
+  state.first_evaluation = MIN_DT;
   // Recovery clears one node at a time from its post-start hook. start_impl
   // takes the minimum over every schedule once the last node has started, so
   // recomputing it here as well made restoring V nodes cost V * V.
@@ -1634,6 +1686,8 @@ bool evaluate_nodes(const void *context, const GraphView &graph,
   const bool resuming =
       state.evaluation_cursor != 0 && state.evaluation_cursor != invalid_cursor;
 
+  const bool deferred = std::exchange(state.first_evaluation, MIN_DT) == evaluation_time &&
+                        state.evaluation_time < evaluation_time;
   state.evaluation_time = evaluation_time;
   state.evaluation_failed = false;
   state.evaluating = true;
@@ -1657,6 +1711,7 @@ bool evaluate_nodes(const void *context, const GraphView &graph,
 
   if (!resuming) {
     state.lifecycle_observers->notify_before_graph_evaluation(graph);
+    if (deferred) { sample_first_evaluation(runtime, graph.data(), evaluation_time); }
     state.next_scheduled_time = MAX_DT;
 
     if constexpr (std::is_same_v<Storage, RootGraphRuntimeStorage>) {

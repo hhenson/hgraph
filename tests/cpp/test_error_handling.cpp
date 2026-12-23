@@ -2300,12 +2300,15 @@ TEST_CASE("error handling: a captured failure keeps a future-only wake and a coi
         // price fails, so nothing is due on the failed pass. The reminder
         // runs once at 3us and sees no price. A map_ skipped on its first
         // pass has created no child yet, so depth 3 has no reminder here.
+        // At depths 1 and 2 the reminder is in a nested graph that the failed
+        // pass never ran, and its start scheduled a first evaluation, which
+        // accepts an unset price: it is kept one step (hgraph#2434).
         if constexpr (Depth != 3)
         {
             wake_2252::reset(Depth, MIN_ST);
             CHECK_OUTPUT((eval_node<OuterG<LaterWake::Only, false, Depth>>(values<Int>(0))),
                          values<Int>(-1, none, none, -101));
-            CHECK(trace.reminder == std::vector<Int>{3});
+            CHECK(trace.reminder == (Depth > 0 ? std::vector<Int>{1, 3} : std::vector<Int>{3}));
             CHECK(trace.starts == 1);
             CHECK(trace.stops == 1);
         }
@@ -2677,6 +2680,171 @@ namespace abandoned_pass
             return wire<CountTicks>(w, CapturedField<G, 0, TS<NodeError>, In...>::compose(w, in...));
         }
     };
+
+    // Acts only on a new value, so its first evaluation counts only if the
+    // input reads as sampled then.
+    struct FreshOnly
+    {
+        static constexpr auto name = "abandoned_fresh_only";
+        static void eval(In<"x", TS<Int>> x, Out<TS<Int>> out)
+        {
+            if (!x.modified()) { return; }
+            if (x.value() < 0) { throw std::runtime_error("negative"); }
+            out.set(x.value());
+        }
+    };
+
+    struct FreshAdd
+    {
+        static constexpr auto name = "abandoned_fresh_add";
+        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs, Out<TS<Int>> out)
+        {
+            if (!lhs.modified() && !rhs.modified()) { return; }
+            if (lhs.value() < 0 || rhs.value() < 0) { throw std::runtime_error("negative"); }
+            out.set(lhs.value() + rhs.value());
+        }
+    };
+
+    struct FreshDigits
+    {
+        static constexpr auto name = "abandoned_fresh_digits";
+        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs, Out<TS<Int>> out)
+        {
+            if (!lhs.modified() && !rhs.modified()) { return; }
+            if (rhs.value() < 0) { throw std::runtime_error("negative"); }
+            out.set(lhs.value() * 10 + rhs.value());
+        }
+    };
+
+    // The sum of the members it was told were added.
+    struct AddedSum
+    {
+        static constexpr auto name = "abandoned_added_sum";
+        static void eval(In<"x", TSS<Int>> x, Out<TS<Int>> out)
+        {
+            Int total = 0;
+            for (const Int member : x.added()) { total += member; }
+            if (total < 0) { throw std::runtime_error("negative"); }
+            out.set(total);
+        }
+    };
+
+    // Publishes only on the alarm that its start asks for.
+    struct StartAlarm
+    {
+        static constexpr auto name = "abandoned_start_alarm";
+        static void start(NodeScheduler scheduler)
+        {
+            REQUIRE(scheduler.schedule(scheduler.now(), std::string{"first"}));
+            REQUIRE(scheduler.schedule(scheduler.now() + MIN_TD * 2, std::string{"second"}));
+        }
+        static void eval(In<"x", TS<Int>> x, NodeScheduler scheduler, Out<TS<Int>> out)
+        {
+            if (x.value() < 0) { throw std::runtime_error("negative"); }
+            if (scheduler.is_scheduled_now()) { out.set(x.value() + (out.valid() ? Int{100} : Int{0})); }
+        }
+    };
+
+    struct FreshChildG
+    {
+        static constexpr auto name = "abandoned_fresh_child_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x) { return wire<FreshOnly>(w, x); }
+    };
+
+    struct GuardedFresh
+    {
+        static constexpr auto name = "abandoned_guarded_fresh";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            auto guarded = try_except_<FreshChildG>(w, x).erased();
+            auto value   = Port<TS<Int>>{w, subgraph_wiring_detail::tsb_field_ref(guarded, 1, ts_type<TS<Int>>())};
+            return wire<Add>(w, wire<Risky>(w, x), value);
+        }
+    };
+
+    template <typename Child, typename In_ = Dict>
+    struct MapOf
+    {
+        static constexpr auto name = "abandoned_map_of";
+        static Port<Dict> compose(Wiring &w, Port<In_> d)
+        {
+            return wire<stdlib::map_>(w, fn<Child>(), d).template as<Dict>();
+        }
+    };
+
+    using Sets = TSD<Int, TSS<Int>>;
+
+    struct PickSets
+    {
+        static constexpr auto name = "abandoned_pick_sets";
+        static void eval(In<"first", TS<Bool>> first, In<"a", REF<Sets>> a, In<"b", REF<Sets>> b, Out<REF<Sets>> out)
+        {
+            out.set(first.value() ? a.value() : b.value());
+        }
+    };
+
+    struct MapOfPickedSets
+    {
+        static constexpr auto name = "abandoned_map_of_picked_sets";
+        static Port<Dict> compose(Wiring &w, Port<TS<Bool>> first, Port<Sets> a, Port<Sets> b)
+        {
+            return wire<stdlib::map_>(w, fn<AddedSum>(), wire<PickSets>(w, first, a, b)).template as<Dict>();
+        }
+    };
+
+    struct MeshOfFresh
+    {
+        static constexpr auto name = "abandoned_mesh_of_fresh";
+        static Port<Dict> compose(Wiring &w, Port<Dict> d)
+        {
+            return wire<stdlib::mesh_>(w, fn<FreshOnly>(), d).template as<Dict>();
+        }
+    };
+
+    struct ReduceOfFresh
+    {
+        static constexpr auto name = "abandoned_reduce_of_fresh";
+        static Port<TS<Int>> compose(Wiring &w, Port<Dict> d)
+        {
+            return wire<stdlib::reduce_>(w, fn<FreshAdd>(), d).template as<TS<Int>>();
+        }
+    };
+
+    struct OrderedOfFresh
+    {
+        static constexpr auto name = "abandoned_ordered_of_fresh";
+        static Port<TS<Int>> compose(Wiring &w, Port<Dict> d)
+        {
+            auto zero = wire<stdlib::const_, TS<Int>>(w, Int{0});
+            return wire<stdlib::reduce_>(w, fn<FreshDigits>(), d, zero, Bool{false}).template as<TS<Int>>();
+        }
+    };
+
+    using List = TSL<TS<Int>>;
+
+    struct ListTotal
+    {
+        static constexpr auto name = "abandoned_list_total";
+        static void eval(In<"l", List, InputValidity::Unchecked> l, Out<TS<Int>> out)
+        {
+            Int total = 0;
+            for (std::size_t index = 0; index < l.size(); ++index)
+            {
+                if (l[index].valid()) { total += l[index].value(); }
+            }
+            out.set(total);
+        }
+    };
+
+    struct ListOfFresh
+    {
+        static constexpr auto name = "abandoned_list_of_fresh";
+        static Port<TS<Int>> compose(Wiring &w, Port<List> l)
+        {
+            auto mapped = compiled::map_(w, l.erased(), {}, compile_subgraph<FreshChildG>(w));
+            return wire<ListTotal>(w, Port<List>{w, std::move(mapped)});
+        }
+    };
 }  // namespace abandoned_pass
 
 TEST_CASE("error handling: a keyed host skipped by a captured failure sees the keys it missed (hgraph#2377)")
@@ -2844,5 +3012,104 @@ TEST_CASE("error handling: a resumed child that throws leaves its keyed host's n
         run.operator()<PausingHost::OrderedReduce>({prices({{0, 1}, {1, 1}, {2, 1}, {3, 1}}), prices({{1, 1001}})},
                                                    "wake_combiner");
         CHECK(trace.reminder == std::vector<Int>{1, 3, 3, 3, 3});
+    }
+}
+
+TEST_CASE("error handling: a child that a failed pass created and never ran runs one step later (hgraph#2434)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using namespace abandoned_pass;
+
+    stdlib::register_standard_operators();
+    const auto tick = [](std::initializer_list<std::pair<Int, Int>> changes, std::initializer_list<Int> removed = {}) {
+        return std::optional<Value>{dict_delta<Int, TS<Int>>(changes, removed)};
+    };
+    const auto out = [](std::initializer_list<std::pair<Int, Int>> changes) { return dict_delta<Int, TS<Int>>(changes); };
+    // Cycle 2: child 1 raises, child 3 was due, and child 2 is new. Child 2
+    // runs in cycle 3, in which nothing ticks. Child 3 has run before, so its
+    // wake is retired with the pass.
+    const std::vector<std::optional<Value>> one_failure{tick({{1, 1}, {3, 3}}), tick({{1, -1}, {2, 2}, {3, 9}}), none,
+                                                        tick({{3, 4}})};
+    const auto expected = values<Value>(out({{1, 1}, {3, 3}}), out({}), out({{2, 2}}),
+                                        out({{3, 4}}));
+
+    SECTION("map_")
+    {
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<FreshOnly>, 1, Dict, Dict>>(one_failure)), expected);
+        CHECK_OUTPUT((eval_node<CapturedErrorCount<MapOf<FreshOnly>, Dict>>(one_failure)), values<Int>(none, 1, none, none));
+    }
+
+    SECTION("mesh_") { CHECK_OUTPUT((eval_node<CapturedField<MeshOfFresh, 1, Dict, Dict>>(one_failure)), expected); }
+
+    SECTION("map_: the next pass fails too")
+    {
+        const std::vector<std::optional<Value>> d{tick({{1, 1}}), tick({{1, -1}, {2, 2}}), tick({{1, -2}}), none, none};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<FreshOnly>, 1, Dict, Dict>>(d)),
+                     values<Value>(out({{1, 1}}), out({}), none, out({{2, 2}}), none));
+    }
+
+    SECTION("map_: the key leaves before the child runs")
+    {
+        const std::vector<std::optional<Value>> d{tick({{1, 1}}), tick({{1, -1}, {2, 2}}), tick({{1, 5}}, {2}), none};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<FreshOnly>, 1, Dict, Dict>>(d)),
+                     values<Value>(out({{1, 1}}), out({}), out({{1, 5}}), none));
+    }
+
+    SECTION("map_: a child that follows a set by its changes is told every member")
+    {
+        const auto sets = [](std::initializer_list<std::pair<Int, Value>> changes) {
+            return std::optional<Value>{dict_delta<Int, TSS<Int>>(changes)};
+        };
+        const std::vector<std::optional<Value>> d{sets({{1, set_delta<Int>({1}, {})}}),
+                                                  sets({{1, set_delta<Int>({-5}, {})}, {2, set_delta<Int>({3, 4}, {})}}),
+                                                  sets({{2, set_delta<Int>({6}, {4})}}), none};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<AddedSum, Sets>, 1, Dict, Sets>>(d)),
+                     values<Value>(out({{1, 1}}), out({}), out({{2, 9}}), none));
+        // The map moves to another source in the cycle in which child 2 runs.
+        const std::vector<std::optional<Value>> other{sets({{1, set_delta<Int>({1}, {})}, {2, set_delta<Int>({4, 8}, {})}})};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOfPickedSets, 1, Dict, TS<Bool>, Sets, Sets>>(
+                         values<Bool>(true, none, false), std::vector<std::optional<Value>>{d[0], d[1]}, other)),
+                     values<Value>(out({{1, 1}}), out({}),
+                                   out({{1, 0}, {2, 12}})));
+    }
+
+    SECTION("map_: the alarms that the child's start asked for")
+    {
+        // The due one is kept for one step later. The other keeps its time.
+        const std::vector<std::optional<Value>> d{tick({{1, 1}}), none, none, tick({{1, -1}, {2, 2}}), none, none};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<StartAlarm>, 1, Dict, Dict>>(d)),
+                     values<Value>(out({{1, 1}}), none, out({{1, 101}}),
+                                   out({}), out({{2, 2}}),
+                                   out({{2, 102}})));
+    }
+
+    SECTION("map_: a graph nested in the child")
+    {
+        const std::vector<std::optional<Value>> d{tick({{1, 1}}), tick({{1, -1}, {2, 2}}), none};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<GuardedFresh>, 1, Dict, Dict>>(d)),
+                     values<Value>(out({{1, 2}}), out({}), out({{2, 4}})));
+    }
+
+    SECTION("dynamic list map_")
+    {
+        const std::vector<std::optional<Value>> l{std::optional<Value>{dynamic_list_delta<TS<Int>>({{0, 1}}, {}, 1)},
+                                                  std::optional<Value>{dynamic_list_delta<TS<Int>>({{0, -1}, {1, 2}}, {}, 2)},
+                                                  none};
+        CHECK_OUTPUT((eval_node<CapturedField<ListOfFresh, 1, TS<Int>, List>>(l)), values<Int>(1, none, 3));
+    }
+
+    SECTION("reduce")
+    {
+        // Leaf 6 needs a new combiner above the pair (4, 5), which raises first.
+        const std::vector<std::optional<Value>> d{tick({{0, 1}, {1, 1}, {2, 1}, {3, 1}, {4, 1}, {5, 1}}),
+                                                  tick({{6, 7}, {4, -1}}), none};
+        CHECK_OUTPUT((eval_node<CapturedField<ReduceOfFresh, 1, TS<Int>, Dict>>(d)), values<Int>(6, none, 13));
+    }
+
+    SECTION("ordered reduce")
+    {
+        const std::vector<std::optional<Value>> d{tick({{0, 1}, {1, 2}}), tick({{1, -1}, {2, 3}}), none};
+        CHECK_OUTPUT((eval_node<CapturedField<OrderedOfFresh, 1, TS<Int>, Dict>>(d)), values<Int>(12, none, 123));
     }
 }

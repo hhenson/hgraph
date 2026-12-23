@@ -477,6 +477,8 @@ namespace hgraph::detail
                                                                   const ValueView *entry_key = nullptr);
     void bind_target_link(const TSDataView &view, const TSOutputView &output);
     bool resample_target_link(const TSDataView &view, DateTime modified_time);
+    /** The same, forgetting any source the link moved from in this cycle. */
+    bool sample_target_link_afresh(const TSDataView &view, DateTime modified_time);
     bool bind_target_link_sampled(const TSDataView &view, const TSOutputView &output,
                                   DateTime modified_time);
     void unbind_target_link(const TSDataView &view, DateTime evaluation_time = MIN_DT);
